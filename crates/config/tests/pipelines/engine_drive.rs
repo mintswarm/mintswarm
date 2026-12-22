@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use mintswarm_domain::engine::{
     Advanced, Bound, Closing, EdgeEnd, EnteredBy, EscalationAnswer, Fate, Finished, Frame,
     FrameRef, FrameState, InteractionKind, Invocations, JobEnd, JobRef, JobResult, LiveJob,
-    LiveWork, NewFrame, NewResource, Owner, PayloadChange, Plan, Planned, PlannedWork, PreviousRun,
-    RecordedResult, ReportedFact, Resource, Revision, RevisionKey, RunEnding, RunState, StepError,
-    Validity, step,
+    LiveWork, NewFrame, NewResource, Owner, PayloadChange, Plan, PlaneTime, Planned, PlannedWork,
+    PreviousRun, RecordedResult, ReportedFact, Resource, Revision, RevisionKey, RunEnding,
+    RunState, StepError, TimeoutClock, Validity, due, step,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RunId};
 use mintswarm_domain::pipeline::builtins;
@@ -61,6 +61,9 @@ pub(super) struct Script {
     /// The calls each of whose visits that end with an outcome makes one resource of the effect
     /// named, by call path.
     pub(super) makes: BTreeMap<CallPath, String>,
+    /// A generator that, when present, fires the due timeout steps of some ready human calls
+    /// before a person answers them, and lets other ready jobs go first on some visits.
+    pub(super) timeouts: Option<u64>,
 }
 
 impl Script {
@@ -150,9 +153,15 @@ pub(super) struct Drive<'p> {
     /// Whether [`Drive::run`] goes on ending ready jobs while the run is closing, until a plan
     /// closes it.
     pub(super) past_closing: bool,
+    /// The human calls' own jobs that the drive leaves waiting, as for a person who does not
+    /// answer.
+    pub(super) held: BTreeSet<JobId>,
+    /// The timeout steps the drive fired.
+    pub(super) fired: usize,
     minted: usize,
     drafts: BTreeSet<FrameId>,
     chaos: Option<Lcg>,
+    clock: Option<Lcg>,
 }
 
 fn frame_id(text: &str) -> FrameId {
@@ -224,6 +233,7 @@ impl<'p> Drive<'p> {
     /// that stand first, as the run's entry would.
     pub(super) fn start(program: &'p CompiledProgram, pipeline: &str, script: Script) -> Drive<'p> {
         let chaos = script.chaos.map(Lcg);
+        let clock = script.timeouts.map(Lcg);
         let mut drive = Drive {
             program,
             state: empty_state(pipeline),
@@ -237,9 +247,12 @@ impl<'p> Drive<'p> {
             ends: 0,
             read_back: false,
             past_closing: false,
+            held: BTreeSet::new(),
+            fired: 0,
             minted: 1,
             drafts: BTreeSet::new(),
             chaos,
+            clock,
         };
         if ["fix_checks", "resolve_conflict", "address_changes"].contains(&pipeline) {
             drive.opening = Some(opening_run());
@@ -421,13 +434,19 @@ impl<'p> Drive<'p> {
             .collect()
     }
 
-    /// The first live call job that is unleased, not kept and blocked by no live job.
+    /// The first live call job that is unleased, not kept, not held and blocked by no live job.
     pub(super) fn ready(&self) -> Option<JobId> {
+        self.ready_but(None)
+    }
+
+    /// As [`Drive::ready`], leaving out `but`.
+    fn ready_but(&self, but: Option<&JobId>) -> Option<JobId> {
         self.state
             .jobs
             .iter()
             .filter(|job| matches!(job.work, LiveWork::Call { .. }))
             .filter(|job| !job.leased && !self.kept.contains(&job.id))
+            .filter(|job| !self.held.contains(&job.id) && Some(&job.id) != but)
             .find(|job| {
                 !self
                     .state
@@ -454,12 +473,14 @@ impl<'p> Drive<'p> {
             let before = self.state.clone();
             let closed_before = self.closed.is_some();
             let job = match &finished {
-                Finished::Job(end) => end.job.clone(),
-                Finished::Answered { interaction } => interaction.clone(),
-                Finished::Spent { job } => job.clone(),
-                Finished::Escalation { escalation, .. } => escalation.clone(),
+                Finished::Job(end) => Some(end.job.clone()),
+                Finished::Answered { interaction } => Some(interaction.clone()),
+                Finished::Spent { job } => Some(job.clone()),
+                Finished::Escalation { escalation, .. } => Some(escalation.clone()),
+                // A timeout step ends no job.
+                Finished::Timeout { .. } => None,
             };
-            self.apply(plan, Some(&job));
+            self.apply(plan, job.as_ref());
             if self.read_back {
                 self.round_trip();
             }
@@ -510,6 +531,66 @@ impl<'p> Drive<'p> {
             answer,
         })
         .unwrap()
+    }
+
+    /// Fires the timeout step `step` of the human call whose own job is `job`, and steps.
+    pub(super) fn fire(&mut self, job: &JobId, step: usize) -> Result<Planned, StepError> {
+        let fired = self.step(Finished::Timeout {
+            job: job.clone(),
+            step,
+        });
+        if fired.is_ok() {
+            self.fired += 1;
+        }
+        fired
+    }
+
+    /// The timeout step of the human call whose own job is `job` that is due at `now`, its
+    /// interaction job unblocked at 0, asserting that the state, a clone and the state read back
+    /// from its JSON agree.
+    pub(super) fn due(&self, job: &JobId, now: PlaneTime) -> Option<usize> {
+        let unblocked = Some(PlaneTime(0));
+        let first = due(&self.state, job, unblocked, now).unwrap();
+        let cloned = self.state.clone();
+        let second = due(&cloned, job, unblocked, now).unwrap();
+        let text = serde_json::to_string(&self.state).unwrap();
+        let back: RunState = serde_json::from_str(&text).unwrap();
+        let third = due(&back, job, unblocked, now).unwrap();
+        assert_eq!(first, second, "the due rule on a clone");
+        assert_eq!(first, third, "the due rule on the state read back");
+        first
+    }
+
+    /// Before the ready job `job` ends, under the script's `timeouts`: when it is a human call
+    /// with timeout steps, the step due at a drawn time of up to a week fires on most visits, and
+    /// on some others another ready job goes first. Gives whether the drive did either.
+    fn timeouts_first(&mut self, job: &JobId) -> bool {
+        let Some(clock) = self.clock.as_mut() else {
+            return false;
+        };
+        let draw = clock.next(4);
+        let now = PlaneTime(u64::try_from(clock.next(8)).unwrap() * 24 * 60 * 60);
+        let human = self.state.jobs.iter().any(|live| {
+            live.id == *job
+                && matches!(&live.work, LiveWork::Call { timeouts, .. } if !timeouts.is_empty())
+        });
+        if !human {
+            return false;
+        }
+        if let Some(step) = self.due(job, now)
+            && draw != 0
+        {
+            self.fire(job, step)
+                .unwrap_or_else(|error| panic!("the step refuses to fire {job:?}: {error}"));
+            return true;
+        }
+        if draw == 1
+            && let Some(other) = self.ready_but(Some(job))
+        {
+            self.end(&other);
+            return true;
+        }
+        false
     }
 
     /// The end of `job` that the script gives.
@@ -675,7 +756,9 @@ impl<'p> Drive<'p> {
             let Some(job) = self.ready() else {
                 return Halt::Waiting;
             };
-            self.end(&job);
+            if !self.timeouts_first(&job) {
+                self.end(&job);
+            }
         }
     }
 
@@ -798,6 +881,7 @@ impl<'p> Drive<'p> {
                     place,
                     bindings,
                     assessment,
+                    timeouts,
                     ..
                 } => {
                     self.bindings.insert(jobs[index].clone(), bindings.clone());
@@ -806,6 +890,14 @@ impl<'p> Drive<'p> {
                         place: place.clone(),
                         late: false,
                         assessment: *assessment,
+                        timeouts: timeouts
+                            .iter()
+                            .map(|after| TimeoutClock {
+                                after: *after,
+                                fired: false,
+                            })
+                            .collect(),
+                        timed_out: false,
                     }
                 }
                 PlannedWork::Answer => LiveWork::Interaction(Some(InteractionKind::Answer)),
@@ -842,16 +934,27 @@ impl<'p> Drive<'p> {
             }
         }
         for update in &plan.payloads {
-            if update.change == PayloadChange::Late {
-                let live = self
-                    .state
-                    .jobs
-                    .iter_mut()
-                    .find(|job| job.id == update.job)
-                    .unwrap();
-                if let LiveWork::Call { late, .. } = &mut live.work {
-                    *late = true;
-                }
+            let Some(live) = self.state.jobs.iter_mut().find(|job| job.id == update.job) else {
+                assert!(
+                    matches!(update.change, PayloadChange::Verdict(_)),
+                    "{update:?} names no live job"
+                );
+                continue;
+            };
+            let LiveWork::Call {
+                late,
+                timeouts,
+                timed_out,
+                ..
+            } = &mut live.work
+            else {
+                continue;
+            };
+            match update.change {
+                PayloadChange::Late => *late = true,
+                PayloadChange::Fired(step) => timeouts[step].fired = true,
+                PayloadChange::TimedOut => *timed_out = true,
+                PayloadChange::Verdict(_) => {}
             }
         }
         for reopened in &plan.reopened {

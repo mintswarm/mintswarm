@@ -7,9 +7,9 @@
 //! many as it needs.
 
 use mintswarm_domain::engine::{
-    Bound, Cause, EdgeEnd, EdgeReason, EscalationAnswer, Fate, FrameRef, FrameStatus, JobRef,
-    JobResult, LiveWork, NewEdge, NewJob, Owner, Plan, Planned, PlannedWork, PreviousRun,
-    ResultEnd, RunEnding,
+    Bound, Cause, DeletionReason, EdgeEnd, EdgeReason, EscalationAnswer, Fate, Finished, FrameRef,
+    FrameStatus, JobRef, JobResult, LiveWork, NewEdge, NewJob, Owner, PayloadChange, Plan, Planned,
+    PlannedWork, PreviousRun, ResultEnd, RunEnding,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId};
 use mintswarm_domain::pipeline::builtins::Executor;
@@ -319,7 +319,7 @@ pipelines:
 /// A human call `{human}`, with its `assign` hook, as a `before` hook of `y`, in a frame that a
 /// failure of `last` or of `y` abandons. `hum` has no `release_assignments` hook, `hum_r` has
 /// one, and `hum_f` has a second `before` hook, `chk`.
-fn assigns(human: &str) -> String {
+pub(super) fn assigns(human: &str) -> String {
     format!(
         r#"
 actions:
@@ -363,6 +363,41 @@ pipelines:
     )
 }
 
+/// As [`assigns`], with a timeout step of a day on the `{human}` hook site whose chain is
+/// `chain`, and `body`'s call site handling `failed` with `handler`. `y` allows restarts from
+/// itself, and the chain may call `tc`; the handler may call `k`.
+fn assigns_timed(human: &str, chain: &str, handler: &str) -> String {
+    let plain = assigns(human);
+    let timed = plain
+        .replace(
+            &format!("before: [{human}]"),
+            &format!(
+                "before: [{{ call: {human}, timeouts: [{{ after: 1d, then: {chain} }}] }}]\n          \
+                 rounds: [{{ from: y, max: 3, exceeded: [stop] }}]"
+            ),
+        )
+        .replace(
+            "on_status: { failed: [{ restart: a }] }",
+            &format!("on_status: {{ failed: {handler} }}"),
+        )
+        .replace(
+            "  chk:\n",
+            "  tc:\n    impl: { kind: agent, agent: coder }\n  k:\n    impl: { kind: agent, agent: coder }\n  chk:\n",
+        );
+    assert_ne!(timed, plain);
+    timed
+}
+
+/// The chains and `body` handlers of the timed-out cases of the assignments' release: each chain
+/// that ends the wait under the first handler, and the chain whose call fails under both.
+const TIMED: [(&str, &str); 5] = [
+    ("[skip]", "[{ restart: a }]"),
+    ("[{ restart: y }]", "[{ restart: a }]"),
+    ("[stop]", "[{ restart: a }]"),
+    ("[tc]", "[{ restart: a }]"),
+    ("[tc]", "[k, { restart: a }]"),
+];
+
 /// Two resources the root frame owns, then a `rematch` after a hook that can run late.
 pub(super) const REMATCH: &str = r#"
 actions:
@@ -403,6 +438,14 @@ pub(super) fn programs() -> Vec<CompiledProgram> {
     ];
     for human in ["hum", "hum_r", "hum_f"] {
         programs.push(program_of("assigns.yaml", &assigns(human)));
+    }
+    for human in ["hum", "hum_r"] {
+        for (chain, handler) in TIMED {
+            programs.push(program_of(
+                "assigns-timed.yaml",
+                &assigns_timed(human, chain, handler),
+            ));
+        }
     }
     programs
 }
@@ -772,6 +815,8 @@ fn default_job(body: &FrameId, run: u32) -> NewJob {
             executor: Executor::Plane,
             worktree: false,
             assessment: false,
+            timeouts: Vec::new(),
+            timeout: None,
         },
         attempts: 0,
     }
@@ -1627,7 +1672,7 @@ fn rematch_in_a_rewind_chains_sequence_frame_ends_only_the_chain() {
 
 /// Checks that each `assign` resource of `drive` had one release job, with the default rewind
 /// job's fields, and was retired once.
-fn released_once(drive: &Drive<'_>, what: &str) {
+pub(super) fn released_once(drive: &Drive<'_>, what: &str) {
     let assigned: Vec<ResourceId> = drive
         .state
         .results
@@ -1659,6 +1704,8 @@ fn released_once(drive: &Drive<'_>, what: &str) {
                     executor: Executor::Plane,
                     worktree: false,
                     assessment: false,
+                    timeouts: Vec::new(),
+                    timeout: None,
                 },
                 "{what}"
             );
@@ -1706,6 +1753,111 @@ fn assignments_are_released_once() {
             released_once(&drive, &what);
         }
     }
+    // A timeout chain ends the wait of `hum` or `hum_r`, which `hum_f` never reaches.
+    for human in ["hum", "hum_r"] {
+        for (chain, handler) in TIMED {
+            let program = program_of("assigns-timed.yaml", &assigns_timed(human, chain, handler));
+            let what = format!("{human}, timed out by {chain} under {handler}");
+            let tc = format!("p/body/y/{human}/tc");
+            let script = Script::default().status(&tc, 1, StatusKey::Failed);
+            let mut drive = Drive::start(&program, "p", script);
+            drive.past_closing = true;
+            let assign = ready_at(&mut drive, &format!("p/body/y/{human}/assign"));
+            drive.end(&assign);
+            let call = drive.job_at(&format!("p/body/y/{human}")).unwrap();
+            drive.held.insert(call.clone());
+            let fired = drive.fire(&call, 0);
+            assert!(matches!(fired, Ok(Planned::Plan(_))), "{what}: {fired:?}");
+            drive.run_to_wait(DRIVE_LIMIT);
+            let deleted: Vec<(usize, DeletionReason)> = drive
+                .history
+                .iter()
+                .enumerate()
+                .flat_map(|(at, stepped)| {
+                    stepped
+                        .plan
+                        .deletions
+                        .iter()
+                        .filter(|deletion| deletion.job == call)
+                        .map(move |deletion| (at, deletion.reason))
+                })
+                .collect();
+            assert_eq!(deleted.len(), 1, "{what}: {deleted:?}");
+            assert_eq!(deleted[0].1, DeletionReason::Deadline, "{what}");
+            if handler.starts_with("[k") {
+                let marked = drive
+                    .history
+                    .iter()
+                    .position(|stepped| {
+                        stepped.plan.payloads.iter().any(|update| {
+                            update.job == call && update.change == PayloadChange::TimedOut
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("{what}"));
+                assert!(deleted[0].0 > marked, "{what}");
+            }
+            released_once(&drive, &what);
+        }
+    }
+}
+
+#[test]
+fn a_late_answer_to_a_timed_out_hook_ends_what_it_held_back() {
+    let program = program_of(
+        "assigns-timed.yaml",
+        &assigns_timed("hum", "[tc]", "[k, { restart: a }]"),
+    );
+    let script = Script::default().status("p/body/y/hum/tc", 1, StatusKey::Failed);
+    let mut drive = Drive::start(&program, "p", script);
+    drive.past_closing = true;
+    let assign = ready_at(&mut drive, "p/body/y/hum/assign");
+    drive.end(&assign);
+    let hum = drive.job_at("p/body/y/hum").unwrap();
+    let y = drive.job_at("p/body/y").unwrap();
+    drive.held.insert(hum.clone());
+    let fired = drive.fire(&hum, 0);
+    assert!(matches!(fired, Ok(Planned::Plan(_))), "{fired:?}");
+    // The chain's call fails: the status leaves the chain, `hum` is marked timed out and the
+    // handler's `k` waits.
+    let tc = drive.job_at("p/body/y/hum/tc").unwrap();
+    drive.end(&tc);
+    let marked = last_plan(&drive)
+        .payloads
+        .iter()
+        .any(|update| update.job == hum && update.change == PayloadChange::TimedOut);
+    assert!(marked, "{:#?}", last_plan(&drive));
+    let k = drive.job_at("p/body/k").expect("the handler's call waits");
+    assert!(drive.state.jobs.iter().any(|job| job.id == y));
+    // The person answers `hum` while `k` waits: the answer is late, and `y`, which `hum` held
+    // back in the frame the status left, is deleted as withdrawn and never becomes ready.
+    drive.held.remove(&hum);
+    drive.end(&hum);
+    let plan = last_plan(&drive);
+    assert!(
+        plan.results
+            .iter()
+            .any(|result| result.late && result.place.steps.len() == 1),
+        "{plan:#?}"
+    );
+    let deleted: Vec<DeletionReason> = plan
+        .deletions
+        .iter()
+        .filter(|deletion| deletion.job == y)
+        .map(|deletion| deletion.reason)
+        .collect();
+    assert_eq!(deleted, vec![DeletionReason::Withdrawn], "{plan:#?}");
+    assert!(!plan.deletions.iter().any(|deletion| deletion.job == hum));
+    assert!(!drive.state.jobs.iter().any(|job| job.id == y));
+    assert_ne!(drive.ready(), Some(y.clone()));
+    // The handler goes on, and the assignment is released once.
+    drive.end(&k);
+    drive.run_to_wait(DRIVE_LIMIT);
+    let ended_y = drive
+        .history
+        .iter()
+        .any(|stepped| matches!(&stepped.finished, Finished::Job(end) if end.job == y));
+    assert!(!ended_y, "`y` ran");
+    released_once(&drive, "hum answered late");
 }
 
 #[test]

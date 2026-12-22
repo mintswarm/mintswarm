@@ -13,15 +13,16 @@ use super::ending::{ASSIGN, EndingError};
 use super::guard::GuardError;
 use super::invocation::{InvocationError, JobEnd, JobResult};
 use super::plan::{
-    Attempts, EdgeEnd, EdgeReason, Fate, FrameRef, JobRef, NewEdge, NewJob, NewResource, Plan,
-    PlannedResult, PlannedWork, Reopening,
+    Attempts, DeletionReason, EdgeEnd, EdgeReason, Fate, FrameRef, JobRef, NewEdge, NewJob,
+    NewResource, PayloadChange, PayloadUpdate, Plan, PlannedResult, PlannedWork, Reopening,
 };
 use super::record::{Ended, RecordError, record_outputs};
 use super::rewind::{self, Chain, RewindJob, Unmade};
 use super::state::RunState;
 use super::state::{
-    InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, ReportedFact, ResultEnd,
+    FrameStatus, InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, ReportedFact, ResultEnd,
 };
+use super::timeout;
 use super::view::{ResourceRef, ViewError};
 use super::walk::{Failed, Item, Walk, hook_holder};
 use crate::ids::{FrameId, JobId, ResourceId};
@@ -55,6 +56,13 @@ pub enum Finished {
         escalation: JobId,
         /// The answer.
         answer: EscalationAnswer,
+    },
+    /// A timeout step of a waiting human call is due ([`super::due`]).
+    Timeout {
+        /// The human call's own job.
+        job: JobId,
+        /// The step, by its index in the call site's `timeouts`, counted from 0.
+        step: usize,
     },
 }
 
@@ -106,6 +114,14 @@ pub enum StepError {
     /// A resource is still to be undone, yet no recorded result names it as made, so nothing
     /// can undo it; `None` names one the plan records.
     Unmade(Option<ResourceId>),
+    /// The timeout step is not due by the state: it has fired, the call has no such step, or the
+    /// call does not wait for its answer alone, as [`super::due`] says but for the time.
+    NotDue {
+        /// The human call's own job.
+        job: JobId,
+        /// The step.
+        step: usize,
+    },
 }
 
 impl fmt::Display for StepError {
@@ -127,6 +143,9 @@ impl fmt::Display for StepError {
                 f,
                 "no recorded result made the resource {resource:?}, which is still to be undone"
             ),
+            StepError::NotDue { job, step } => {
+                write!(f, "the timeout step {step} of {job:?} is not due")
+            }
         }
     }
 }
@@ -228,6 +247,7 @@ pub fn step(
                 return Ok(Planned::Closing);
             }
         }
+        Finished::Timeout { job, step } => inputs.timeout(&mut plan, job, *step)?,
     }
     Ok(Planned::Plan(plan))
 }
@@ -279,6 +299,8 @@ impl<'a> Inputs<'a> {
             place,
             late,
             assessment,
+            timed_out,
+            ..
         } = &live.work
         else {
             return Err(StepError::UnknownJob(end.job.clone()));
@@ -286,11 +308,18 @@ impl<'a> Inputs<'a> {
         if *late {
             return self.late(plan, end, live, frame, place, *assessment);
         }
+        if *timed_out {
+            return self.timed_out(plan, end, live, frame, place);
+        }
         let mut end = end.clone();
         let walk = self.walk(Some(&live.id));
         let stored = FrameRef::Stored(frame.clone());
         if !assessment && rewind::is_default_place(&walk.view(plan), &stored, place)? {
             return self.default_rewind(plan, &walk, live, &end, frame, place);
+        }
+        let ended = matches!(end.result, JobResult::Outcome { .. } | JobResult::Status(_));
+        if ended && !assessment && walk.is_human(plan, &stored, place)? {
+            self.end_chains(plan, &walk, frame, place)?;
         }
         let mut unknown = None;
         if !assessment {
@@ -299,7 +328,6 @@ impl<'a> Inputs<'a> {
         }
         let first_result = plan.results.len();
         let advanced = walk.invocations().advance(plan, &end)?;
-        let ended = matches!(end.result, JobResult::Outcome { .. } | JobResult::Status(_));
         if ended && !assessment && walk.is_human(plan, &stored, place)? {
             walk.endings().end_interaction(plan, &end.job, frame)?;
         }
@@ -320,6 +348,88 @@ impl<'a> Inputs<'a> {
         let failed = walk.run(plan, Item::Advanced(advanced))?;
         self.link_successors(plan, live)?;
         self.end_phase(plan, &walk, Some(live), failed)
+    }
+
+    /// A person has answered the human call at `place` in `frame` while a timeout chain of it
+    /// runs: the answer ends the wait, and so the chain. Each active frame that a call of the
+    /// chain entered is abandoned, and each live job of the chain ends through `end_job`: an
+    /// unleased one is deleted and a leased one marked late, so that it ends without routing
+    /// anything. An escalation the chain raised stays.
+    fn end_chains(
+        &self,
+        plan: &mut Plan,
+        walk: &Walk<'_>,
+        frame: &FrameId,
+        place: &CallPlace,
+    ) -> Result<(), StepError> {
+        let stored = FrameRef::Stored(frame.clone());
+        let entered: Vec<FrameRef> = {
+            let view = walk.view(plan);
+            view.frames()
+                .filter(|of| {
+                    view.frame(of).is_some_and(|seen| {
+                        seen.state.status == FrameStatus::Active
+                            && seen.entered_by.is_some_and(|(parent, at)| {
+                                parent == stored && timeout::below_timeout(place, at)
+                            })
+                    })
+                })
+                .collect()
+        };
+        let endings = walk.endings();
+        for chain_frame in entered {
+            endings.abandon(plan, &chain_frame)?;
+        }
+        let jobs: Vec<JobId> = self
+            .state
+            .jobs
+            .iter()
+            .filter(|job| {
+                matches!(
+                    &job.work,
+                    LiveWork::Call { frame: of, place: at, .. }
+                        if of == frame && timeout::below_timeout(place, at)
+                )
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        for job in jobs {
+            endings.end_job(plan, &job, DeletionReason::Withdrawn)?;
+        }
+        Ok(())
+    }
+
+    /// A person has answered a human call after a status left its timeout chain, while an
+    /// enclosing handler acts for that status: the answer comes late. Its result is recorded,
+    /// marked late, and routes nothing; what the call owns goes to its frame, where its
+    /// assignment is released. The call jobs it held back, which would go on in the frame the
+    /// status left, end through `end_job`, as the frame's ending would end them. The end phase
+    /// follows.
+    fn timed_out(
+        &self,
+        plan: &mut Plan,
+        end: &JobEnd,
+        live: &LiveJob,
+        frame: &FrameId,
+        place: &CallPlace,
+    ) -> Result<(), StepError> {
+        let walk = self.walk(Some(&end.job));
+        self.late_result(plan, &walk, end, frame, place, false)?;
+        let held: Vec<&JobId> = live
+            .blocks
+            .iter()
+            .filter(|blocked| {
+                self.state
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == **blocked && matches!(job.work, LiveWork::Call { .. }))
+            })
+            .collect();
+        for job in held {
+            walk.endings()
+                .end_job(plan, job, DeletionReason::Withdrawn)?;
+        }
+        self.end_phase(plan, &walk, Some(live), None)
     }
 
     /// The job of a default rewind has ended. It records its result, and neither the routing of
@@ -716,6 +826,38 @@ impl<'a> Inputs<'a> {
             });
         }
         Ok(())
+    }
+
+    /// The timeout step `step` of the human call whose own job is `job` fires: it is marked fired,
+    /// the job stays as it is, and the step's chain runs from its start at the call's place, with
+    /// no finished job. A chain that runs out leaves the call waiting; a control expression in it
+    /// ends the call as `deadline` before it acts. The end phase follows. A step that the state
+    /// does not let fall due is refused ([`StepError::NotDue`]).
+    fn timeout(&self, plan: &mut Plan, job: &JobId, step: usize) -> Result<(), StepError> {
+        let not_due = || StepError::NotDue {
+            job: job.clone(),
+            step,
+        };
+        let clocks = timeout::waiting(self.state, job)?.ok_or_else(not_due)?;
+        if clocks.get(step).is_none_or(|clock| clock.fired) {
+            return Err(not_due());
+        }
+        let LiveWork::Call { frame, place, .. } = &self.live(job)?.work else {
+            return Err(StepError::UnknownJob(job.clone()));
+        };
+        plan.payloads.push(PayloadUpdate {
+            job: job.clone(),
+            change: PayloadChange::Fired(step),
+        });
+        let walk = self.walk(None);
+        let item = Item::Chain {
+            frame: FrameRef::Stored(frame.clone()),
+            holder: place.clone(),
+            chain: PlaceChain::Timeout(step),
+            from: 0,
+        };
+        let failed = walk.run(plan, item)?;
+        self.end_phase(plan, &walk, None, failed)
     }
 
     /// A person has answered the escalation `escalation`, and gives whether the answer is refused
@@ -1259,6 +1401,8 @@ fn insert_default(plan: &mut Plan, chain: &Chain, run: u32) -> usize {
             executor: Executor::Plane,
             worktree: false,
             assessment: false,
+            timeouts: Vec::new(),
+            timeout: None,
         },
         attempts: 0,
     });

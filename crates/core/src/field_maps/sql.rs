@@ -4,7 +4,7 @@
 //! - The only clock read is `statement_timestamp()`: a locked transaction reads it once with
 //!   [`CLOCK`] and binds it back as a parameter, and the lock-free [`CHECKED`] reads its own.
 //!   No statement reads `now()` or the transaction's clock.
-//! - Every write runs in a transaction whose lock wait [`LOCK_WAIT`] sets first.
+//! - Every write runs in a `LimitedTx`, whose `begin` sets the lock wait first.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -23,9 +23,6 @@ macro_rules! key {
         "f.project_id = $1::text AND f.tracker_key = $2::text AND f.role = $3::text"
     };
 }
-
-/// The transaction's local lock wait, as `$1`, such as `1000ms`.
-pub(super) const LOCK_WAIT: &str = "SELECT set_config('lock_timeout', $1, true)";
 
 /// The plane's clock: the time this statement began.
 pub(super) const CLOCK: &str = "SELECT statement_timestamp()";
@@ -105,7 +102,6 @@ pub(super) const CHECK_PASSED: &str = concat!(
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
-    LOCK_WAIT,
     CLOCK,
     GET,
     LOCK_ROW,

@@ -340,6 +340,8 @@ impl<'p> Run<'p> {
             place: place.clone(),
             late: false,
             assessment: false,
+            timeouts: Vec::new(),
+            timed_out: false,
         };
         self.live(id, false, work, blocks)
     }
@@ -774,6 +776,8 @@ fn a_hand_over_deletes_only_unleased_call_jobs() {
         place: at("l"),
         late: false,
         assessment: false,
+        timeouts: Vec::new(),
+        timed_out: false,
     };
     run.enter("f", "root", &at("body"))
         .call("agent", "f", &at("a"), &[])
@@ -1114,6 +1118,8 @@ fn close_closes_a_stored_closing_run_with_nothing_left() {
         place: at("w"),
         late: true,
         assessment: false,
+        timeouts: Vec::new(),
+        timed_out: false,
     };
     let mut waiting = run_of_nested(&program);
     waiting.state.closing = run.state.closing.clone();
@@ -1143,6 +1149,8 @@ fn close_waits_for_a_call_job_the_plan_inserts() {
         executor: Executor::Runner,
         worktree: true,
         assessment: false,
+        timeouts: Vec::new(),
+        timeout: None,
     }));
     let before = planned.plan.clone();
 

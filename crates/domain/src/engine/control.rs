@@ -8,12 +8,13 @@
 
 use super::ending::{RefusedTo, Restarted, set_state};
 use super::guard::{ExceededEnd, Transfer};
-use super::plan::{FrameRef, Plan};
+use super::plan::{DeletionReason, FrameRef, Plan};
 use super::record::set_validity;
 use super::revision::Validity;
 use super::rewind;
 use super::state::{CounterKey, ReportedFact, ResultEnd};
 use super::step::StepError;
+use super::timeout;
 use super::walk::{Item, Walk};
 use crate::ids::JobId;
 use crate::pipeline::StatusKey;
@@ -103,6 +104,7 @@ impl Walk<'_> {
                 None => {}
             }
         }
+        self.end_timed_calls(plan, &at, entry)?;
         let exceeded = at.in_exceeded();
         let frame = at.frame.clone();
         match entry {
@@ -164,6 +166,38 @@ impl Walk<'_> {
             }
             ChainEntry::Call(_) | ChainEntry::Reset(_) => Ok(None),
         }
+    }
+
+    /// A control expression in a timeout chain ends the wait of the human call whose chain holds
+    /// it, before it acts, however it then acts: the call's own job ends through `end_job` as
+    /// `deadline`, its assignment goes to its frame, and what blocks it is withdrawn. A `stop` or
+    /// a `rematch` in a frame that a call of a timeout chain entered, at any depth, ends that
+    /// human call's wait the same way, since it ends the run.
+    fn end_timed_calls(
+        &self,
+        plan: &mut Plan,
+        at: &At<'_>,
+        entry: &ChainEntry,
+    ) -> Result<(), StepError> {
+        let mut place = at.holder.clone();
+        place.steps.push(PlaceStep {
+            chain: at.chain.clone(),
+            index: at.index,
+        });
+        let mut calls: Vec<(FrameRef, CallPlace)> = timeout::timed_calls(&place)
+            .into_iter()
+            .map(|call| (at.frame.clone(), call))
+            .collect();
+        if matches!(entry, ChainEntry::Stop | ChainEntry::Rematch) {
+            calls.extend(timeout::entering_timed_calls(&self.view(plan), &at.frame));
+        }
+        for (frame, call) in calls {
+            if let Some(job) = timeout::own_job(self.state, &frame, &call) {
+                self.endings()
+                    .end_job(plan, &job.id, DeletionReason::Deadline)?;
+            }
+        }
+        Ok(())
     }
 
     /// A `restart` of `target` issued by the call that holds the chain: ahead, control moves to

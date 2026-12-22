@@ -40,10 +40,6 @@ pub(crate) enum Ending<T> {
     Commit(T),
     /// The body wrote nothing to keep, an ordinary refusal or a write that changed nothing: roll
     /// back.
-    #[expect(
-        dead_code,
-        reason = "no store of this crate rolls back through Ending yet"
-    )]
     Rollback(T),
 }
 
@@ -100,11 +96,27 @@ impl LimitedTx {
     /// Begins a transaction on `object`: `BEGIN` and the local lock wait of `limits`. A failure
     /// leaves the transaction open, so its drop closes the connection.
     pub(crate) async fn begin(object: Object, limits: &TxLimits) -> Result<Self, StatementError> {
+        Self::open(object, limits, sql::BEGIN).await
+    }
+
+    /// Begins a transaction as [`LimitedTx::begin`] does, with `begin` in place of the READ
+    /// COMMITTED `BEGIN`, for the tests of a store that refuses any other isolation level.
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) async fn begin_with(
+        object: Object,
+        limits: &TxLimits,
+        begin: &str,
+    ) -> Result<Self, StatementError> {
+        Self::open(object, limits, begin).await
+    }
+
+    /// Sends `begin` and the local lock wait of `limits` on `object`.
+    async fn open(object: Object, limits: &TxLimits, begin: &str) -> Result<Self, StatementError> {
         let tx = Self {
             client: LimitedClient::new(object, limits.answer.clone()),
             open: true,
         };
-        tx.client.batch_execute(sql::BEGIN).await?;
+        tx.client.batch_execute(begin).await?;
         let lock_wait = whole_millis(limits.lock_wait).to_string();
         let statement = tx.client.prepare_cached(sql::LOCK_TIMEOUT).await?;
         tx.client.execute(&statement, &[&lock_wait]).await?;

@@ -7,12 +7,13 @@ use super::bind::{Binding, bind};
 use super::ending::{Endings, in_rewind, set_state};
 use super::guard::{ExceededEnd, GuardError};
 use super::invocation::{Advanced, Invocations};
-use super::plan::{FrameRef, NewFrame, Plan, PlannedResult};
+use super::plan::{FrameRef, NewFrame, PayloadChange, PayloadUpdate, Plan, PlannedResult};
 use super::record::record_copies;
 use super::revision::RevisionRef;
 use super::rewind::{self, Chain};
 use super::state::{EnteredBy, FrameState, PreviousRun, ResultEnd, RunState};
 use super::step::{StepError, is_human_action};
+use super::timeout;
 use super::view::ResourceRef;
 use super::view::{RunView, ViewError};
 use crate::ids::JobId;
@@ -411,8 +412,29 @@ impl<'a> Walk<'a> {
                     rewind::root(&self.view(plan), &frame, &place)?.ok_or_else(unknown)?;
                 Item::Failed(Failed { chain, status })
             }
-            None => Item::Out { frame, status },
+            None => {
+                self.mark_timed_out(plan, &frame, &place);
+                Item::Out { frame, status }
+            }
         })
+    }
+
+    /// A status leaves the call list from the call at `place` in `frame`: when that call stands in
+    /// a timeout chain, the human call whose chain it is is marked timed out, once, so that
+    /// whatever deletes it, in this plan or a later one, deletes it as `deadline`.
+    fn mark_timed_out(&self, plan: &mut Plan, frame: &FrameRef, place: &CallPlace) {
+        for call in timeout::timed_calls(place) {
+            let Some(job) = timeout::own_job(self.state, frame, &call) else {
+                continue;
+            };
+            let gone = plan.deletions.iter().any(|gone| gone.job == job.id);
+            if !gone && !timeout::timed_out(job, plan) {
+                plan.payloads.push(PayloadUpdate {
+                    job: job.id.clone(),
+                    change: PayloadChange::TimedOut,
+                });
+            }
+        }
     }
 
     /// `status` leaves the call list of `frame`. The frame's hold ends, and the frame stays

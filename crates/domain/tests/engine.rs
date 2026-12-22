@@ -567,6 +567,8 @@ fn whole_state() -> RunState {
                     place: place("push", 2),
                     late: true,
                     assessment: false,
+                    timeouts: Vec::new(),
+                    timed_out: false,
                 },
                 cause: None,
                 blocks: vec![JobId("j-release".into())],

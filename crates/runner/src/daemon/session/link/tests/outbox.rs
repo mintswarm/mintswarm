@@ -39,6 +39,7 @@ fn stored_link(tmp: &TempDir) -> (Link, Arc<Mutex<Store>>) {
             call_timeout: Duration::from_secs(1),
             push_guard: Duration::from_secs(40),
             store: Some(Arc::clone(&store)),
+            tokens: None,
         },
         None,
         SharedLog::new(std::io::sink()),
@@ -357,6 +358,7 @@ async fn rows_in_the_store_before_the_link_are_sent_on_accept() {
             call_timeout: Duration::from_secs(1),
             push_guard: Duration::from_secs(40),
             store: Some(Arc::clone(&store)),
+            tokens: None,
         },
         None,
         SharedLog::new(std::io::sink()),
@@ -650,4 +652,51 @@ async fn a_heartbeat_goes_ahead_of_a_full_window() {
         panic!("then the frame");
     };
     assert_eq!(frame.seqs().first(), Some(&1));
+}
+
+/// Drops each of `tables` from `store` in one transaction.
+fn drop_tables(store: &Arc<Mutex<Store>>, tables: &[&str]) {
+    let statements: String = tables
+        .iter()
+        .map(|table| format!("DROP TABLE {table};"))
+        .collect();
+    store
+        .lock()
+        .unwrap()
+        .transaction(|tx| {
+            tx.connection()
+                .execute_batch(&statements)
+                .map_err(|source| StoreError::Sqlite {
+                    context: "drop".to_owned(),
+                    source,
+                })
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_sender_that_cannot_read_the_store_ends_its_generation() {
+    let ended_lost = |link: &Link| {
+        current(link)
+            == Generation {
+                number: 1,
+                phase: Phase::Ended(StreamEnd::Lost),
+            }
+            && link.shared.lock().stream.is_none()
+    };
+
+    // the read of the next frame fails
+    let tmp = TempDir::new().unwrap();
+    let (link, store) = stored_link(&tmp);
+    report_all(&link, numbered(1..=2)).await;
+    drop_tables(&store, &["link_outbox"]);
+    let _sent = accept(&link, 1, limits(100, 1024 * 1024), 0);
+    wait_until(&link, ended_lost).await;
+
+    // the read when it starts fails
+    let tmp = TempDir::new().unwrap();
+    let (link, store) = stored_link(&tmp);
+    drop_tables(&store, &["link_outbox", "link_outbox_position"]);
+    let _sent = accept(&link, 1, limits(100, 1024 * 1024), 0);
+    wait_until(&link, ended_lost).await;
 }

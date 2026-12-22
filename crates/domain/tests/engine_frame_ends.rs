@@ -321,6 +321,8 @@ impl<'p> Run<'p> {
             place: place.clone(),
             late: false,
             assessment: false,
+            timeouts: Vec::new(),
+            timed_out: false,
         };
         self.live(id, false, work, blocks)
     }
@@ -788,6 +790,8 @@ fn run_of_jobs(program: &CompiledProgram) -> Run<'_> {
         place: at("l"),
         late: false,
         assessment: false,
+        timeouts: Vec::new(),
+        timed_out: false,
     };
     run.enter("f", "root", &at("body"))
         .call("agent", "f", &at("a"), &[])
@@ -873,6 +877,8 @@ fn a_late_job_that_suspends_withdraws_what_blocks_it() {
         place: at("l"),
         late: true,
         assessment: false,
+        timeouts: Vec::new(),
+        timed_out: false,
     };
     run.enter("f", "root", &at("body"))
         .live("late", true, leased, &[])
@@ -1625,6 +1631,8 @@ fn a_refusing_rule_changes_nothing() {
             executor: Executor::Runner,
             worktree: true,
             assessment: false,
+            timeouts: Vec::new(),
+            timeout: None,
         },
         attempts: 0,
     });
