@@ -107,11 +107,6 @@ pub trait ConformanceTarget {
         error: &<Self::Link as PlaneLink>::Error,
     ) -> Option<wire::HelloRejected>;
 
-    /// Whether the link fires [`PlaneLink::directive_notify`] when the plane
-    /// issues a directive. `LocalPlane` does not, so the suite then checks
-    /// that the next heartbeat returns the directive instead.
-    fn fires_directive_notify(&self) -> bool;
-
     /// Queues an assignment of `attempt_id` of `job_id` under lease `epoch`
     /// for the runner's next claim, which then returns it.
     fn assign(&self, job_id: &str, attempt_id: &str, epoch: u64)
@@ -742,16 +737,13 @@ impl<'t, T: ConformanceTarget> Runner<'t, T> {
             }
             Expectation::DirectiveActedOnBeforeHeartbeat { attempt } => {
                 self.target.settle().await;
-                if self.target.fires_directive_notify() {
-                    let Some(mut notified) = self.notified.take() else {
-                        return unmet("no directive was issued");
-                    };
-                    if !poll_once(&mut notified) {
-                        return unmet("directive_notify did not fire for the issued directive");
-                    }
+                let Some(mut notified) = self.notified.take() else {
+                    return unmet("no directive was issued");
+                };
+                if !poll_once(&mut notified) {
+                    return unmet("directive_notify did not fire for the issued directive");
                 }
-                // The notify makes the runner heartbeat at once; without it,
-                // the next heartbeat must bring the directive.
+                // The notify makes the runner heartbeat at once, which brings the directive.
                 self.fetch_cancel(attempt).await
             }
             Expectation::OldStreamSuperseded
