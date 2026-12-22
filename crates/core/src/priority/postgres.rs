@@ -201,7 +201,7 @@ impl PgPriority {
             if let Err(error) = self.log.append(event).await {
                 tracing::warn!(target: "priority", project = %project.0, job = update.job,
                     %error, "{}", append_warning(&error));
-                if matches!(error, PgJobLogError::Unanswered(_)) {
+                if stops_the_pass(&error) {
                     break;
                 }
                 continue;
@@ -253,11 +253,21 @@ impl PgPriority {
 
 /// The warning of a `priority_changed` event whose append failed with `error`.
 fn append_warning(error: &PgJobLogError) -> &'static str {
-    if error.may_have_committed() {
-        "the priority_changed event may be stored in the job log; the pass appends no more events"
-    } else {
-        "the priority_changed event cannot be appended to the job log"
+    match (error.may_have_committed(), stops_the_pass(error)) {
+        (true, _) => {
+            "the priority_changed event may be stored in the job log; the pass appends no more events"
+        }
+        (false, true) => {
+            "the priority_changed event cannot be appended to the job log; the pass appends no more events"
+        }
+        (false, false) => "the priority_changed event cannot be appended to the job log",
     }
+}
+
+/// Whether an append that failed with `error` stops the pass: the database did not answer, so
+/// each further append would only wait as long again.
+fn stops_the_pass(error: &PgJobLogError) -> bool {
+    matches!(error, PgJobLogError::Unanswered(_))
 }
 
 /// The locked part of [`PgPriority::apply`]: each written update with the time of its write.
@@ -399,6 +409,8 @@ fn links(rows: &[Row]) -> Result<Links, PgPriorityError> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::append_warning;
     use crate::job_log::PgJobLogError;
     use crate::queue::Unanswered;
@@ -409,6 +421,11 @@ mod tests {
         assert_eq!(
             append_warning(&unanswered),
             "the priority_changed event may be stored in the job log; the pass appends no more events"
+        );
+        let silent = PgJobLogError::Unanswered(Unanswered::Statement(Duration::from_secs(25)));
+        assert_eq!(
+            append_warning(&silent),
+            "the priority_changed event cannot be appended to the job log; the pass appends no more events"
         );
         let refused = PgJobLogError::OutOfRange("issue");
         assert_eq!(
