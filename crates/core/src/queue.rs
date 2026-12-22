@@ -8,14 +8,17 @@
 //!   [`JOB_QUEUE_LOCK_KEY`], and commit or rollback releases it. `log_attempt` takes it too.
 //!   `renew` is the one exception: a single statement without the lock, fenced by attempt,
 //!   epoch and an unexpired lease, which a grant under the lock makes match nothing.
-//! - **One answer limit.** Inside a locked transaction and inside the snapshot of a lock-free
-//!   read, the store waits for each answer no longer than the lock wait and [`ANSWER_MARGIN`],
-//!   whatever the server does. The statements it sends outside both have no such limit yet
-//!   (#2125): the three renewals, `renew_unless_revoked`'s transaction included, the probes of
-//!   `expire` and `assign`, the read of when the next plane job is due, and the other single
-//!   statements. A missing answer is [`PgJobQueueError::Unanswered`], and the connection is closed. A
-//!   commit with no answer may have happened ([`Unanswered::may_have_committed`]): the caller
-//!   neither takes it for rolled back nor for done.
+//! - **One answer limit.** Every pooled call waits for each answer no longer than the lock wait
+//!   and [`ANSWER_MARGIN`], whatever the server does: inside a locked transaction, inside the
+//!   snapshot of a lock-free read, in the transaction of `renew_unless_revoked`, which also sets
+//!   the lock wait, and for each single statement, the renewals, the probes of `expire` and
+//!   `assign`, the read of when the next plane job is due and the presence calls included.
+//!   `prune_attempts`, whose work grows with the data, waits [`LONG_ANSWER_LIMIT`]. A missing
+//!   answer is [`PgJobQueueError::Unanswered`], and the connection is closed, as it is when a
+//!   call is dropped while it waits. A commit with no answer, or a single write with none, may
+//!   have happened ([`Unanswered::may_have_committed`]): the caller neither takes it for rolled
+//!   back nor for done. The plane's other stores, the watch log's own transactions and the
+//!   plane's start and dedicated connections have no such limit yet (#2201 to #2204).
 //! - **One clock.** The Postgres clock is the only clock for leases, retry backoff and the open
 //!   list. Every stamp of `lease_granted_at`, `lease_expires_at`, `not_before`, `open_since`,
 //!   `assigned_at` and `last_seen`, and every comparison with them, is computed in SQL; the store
