@@ -1,0 +1,9 @@
+{
+  "summary": "Drafts are kept in a table of their own.",
+  "changes": ["The `store` crate reads and writes drafts.", "The editor saves a draft every minute."],
+  "notes": [{ "title": "Deviations from the plan", "text": "| Step | Change |\n| --- | --- |\n| 2 | One more index |" }],
+  "verification": [
+    { "criterion": "A draft survives a restart.", "evidence": "The test `draft_survives` in `store`." },
+    { "criterion": "An old draft goes after thirty days.", "evidence": "The test `old_draft_goes`." }
+  ]
+}

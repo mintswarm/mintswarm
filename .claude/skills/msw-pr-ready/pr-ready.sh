@@ -13,7 +13,7 @@
 #   otherwise, when the PR goes to the maintainer; with the landing artefact of
 #   outputs/landing-artefact.binding as the details URL and landing.json as the text. This is the
 #   first landing pass's verdict, as the PR was a draft when landing-post.sh ran. It posts nothing
-#   after a floor hit (landing-post.sh posted failure) or without outputs/landing-record.binding,
+#   after a floor hit other than `steers` (landing-post.sh posted failure) or without outputs/landing-record.binding,
 #   printing why. A failed post is reported and the script goes on.
 #   The package is the template packages/pr.md under .mintswarm/pipelines/templates/ of this
 #   checkout, rendered over the data `package.py pr` gathers: DATA_FILE, the session's JSON file
@@ -30,7 +30,8 @@
 #   numbers: a fixed finding's thread, and a dispute a later passing review round accepted. Any
 #   other open thread refuses open-threads, and a failure exits 2, both with nothing posted; the
 #   settled threads stay resolved.
-# Refuses unsafe-verdict while a return of the landing is open, before every other step;
+# Refuses unsafe-verdict while a return of the landing is open, for an unsafe safety verdict or a
+#   steer verdict of `not_followed`, before every other step;
 #   digest-mismatch when the worktree's HEAD is not landing-head (run msw-landing-pre, the landing
 #   stage and msw-landing-post) or landing.json was made from another document or at another head
 #   (run msw-landing-post); unreadable-input without landing.json (run msw-landing-post);

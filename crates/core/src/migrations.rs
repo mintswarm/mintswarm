@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_domain::time::civil_from_days;
 
+pub(crate) use apply::commit_rolled_back;
 pub use apply::{
     Applied, ApplyError, ApplyWarning, MIGRATION_LOCK_KEY, Outcome, OutsideFailure, apply,
 };

@@ -517,10 +517,6 @@ impl<L: PlaneLink<Error = LinkError>> ConformanceTarget for InMemoryTarget<L> {
         }
     }
 
-    fn fires_directive_notify(&self) -> bool {
-        true
-    }
-
     async fn assign(&self, job_id: &str, attempt_id: &str, epoch: u64) {
         let mut plane = lock(&self.plane);
         let expires_at = plane.lease_end();

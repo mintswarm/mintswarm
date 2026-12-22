@@ -1,5 +1,6 @@
 //! The decomposition floor over a bound input bundle: the pure part of
-//! `.mintswarm/dogfood/decomposition-approval/floor.py`.
+//! `.mintswarm/dogfood/decomposition-approval/floor.py`, except `coverage`, which `floor.py`
+//! keeps in its earlier form, reading numbered criteria only.
 //!
 //! [`floor`] takes a [`Bundle`], the decomposition and the parent issue's document, each held to
 //! its sha256, the base and the raw config at the base, and gives the `floor.json` record with
@@ -21,7 +22,10 @@
 //! - `section-layout`: each child's section holds nothing before `#### Problem`, its `####`
 //!   subsections are exactly [`LAYOUT`] in that order, and `#### Acceptance criteria` holds a
 //!   numbered item;
-//! - `coverage`: each numbered criterion of the issue has a row in `## Coverage`;
+//! - `coverage`: the issue's `## Acceptance criteria` holds top-level list items, either all
+//!   numbered, read by their numbers, or all unnumbered, counted 1, 2, 3 in order, and not none
+//!   nor a mix of both; each criterion has a row in `## Coverage`, and no row's leading number
+//!   names no criterion of the issue;
 //! - `related-questions`: each `duplicate` or `contradicts` row of the frontmatter's `related`
 //!   list has a `must_decide` question of its header naming its item, by the relation stop rule
 //!   of [`crate::related`]; clean when the frontmatter does not read as a decomposition's, which
@@ -33,11 +37,10 @@
 //! belong to the caller.
 
 use mintswarm_config::parse_yaml;
-use mintswarm_domain::question::QuestionKind;
 use mintswarm_domain::records::{BaseRef, Json, RuleResult, Verdict as RuleVerdict};
-use mintswarm_domain::{
-    ChildKind, DecompositionChild, DecompositionData, Frontmatter, KindFrontmatter,
-};
+use mintswarm_domain::{ChildKind, DecompositionChild, DecompositionData};
+use mintswarm_proto::frontmatter::{Frontmatter, KindFrontmatter};
+use mintswarm_proto::runner::v1::QuestionKind;
 use serde_json::Value;
 
 use crate::binding::digest;
@@ -48,7 +51,7 @@ use crate::children::{
 use crate::exit::{Outcome, Unusable, Verdict};
 use crate::frontmatter;
 use crate::json::{self, Style};
-use crate::markdown::{document_lines, issue_body, py_strip, section};
+use crate::markdown::{document_lines, issue_body, list_item, py_strip, section};
 use crate::plan_floor::documents::{is_separator, table_cells};
 use crate::plan_floor::{Item, rule, verdict_name};
 use crate::py::repr_str;
@@ -345,7 +348,7 @@ fn related_reasons(read: Option<&Frontmatter<DecompositionData>>) -> Vec<String>
         .header
         .questions
         .iter()
-        .filter(|question| question.kind == QuestionKind::MustDecide)
+        .filter(|question| question.kind() == QuestionKind::MustDecide)
         .map(|question| question.question.as_str())
         .collect();
     related::unquestioned(&read.data.related, &must_decide)
@@ -467,15 +470,39 @@ fn list(items: &[&str]) -> String {
 
 // --- coverage ---------------------------------------------------------------
 
-/// The number of a criterion item at the start of `line`, by `floor.py`'s `CRITERION`:
-/// `([0-9]+)[.)](?:[ \t]|$)`.
+/// The number of a numbered list item at the start of `line`, read by [`list_item`].
 fn criterion(line: &str) -> Option<&str> {
-    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    if digits == 0 {
-        return None;
+    list_item(line)?.number
+}
+
+/// The leading number of a Coverage row's first cell, already stripped: its digits when `.` or
+/// `)` follows them.
+fn row_number(first: &str) -> Option<&str> {
+    let digits = first.len() - first.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    (digits > 0 && first[digits..].starts_with(['.', ')'])).then_some(&first[..digits])
+}
+
+/// The numbers of the issue's criteria: the top-level items' own numbers when all are numbered,
+/// `1` to `n` when none is, or the `coverage` reason when the section holds no item or mixes both.
+fn criteria_numbers(criteria: &[&str]) -> Result<Vec<String>, String> {
+    let items: Vec<Option<&str>> = criteria
+        .iter()
+        .filter_map(|line| list_item(line))
+        .map(|item| item.number)
+        .collect();
+    if items.is_empty() {
+        return Err("the issue document: '## Acceptance criteria' holds no list item".into());
     }
-    let rest = line[digits..].strip_prefix(['.', ')'])?;
-    (rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(&line[..digits])
+    if items.iter().all(Option::is_some) {
+        return Ok(items.into_iter().flatten().map(str::to_owned).collect());
+    }
+    if items.iter().all(Option::is_none) {
+        return Ok((1..=items.len()).map(|n| n.to_string()).collect());
+    }
+    Err(
+        "the issue document: '## Acceptance criteria' mixes numbered and unnumbered top-level items"
+            .into(),
+    )
 }
 
 fn coverage_reasons(issue: &str, decomposition: &str) -> Vec<String> {
@@ -484,12 +511,10 @@ fn coverage_reasons(issue: &str, decomposition: &str) -> Vec<String> {
         Ok(found) => found.body,
         Err(error) => return vec![error.message("the issue document", "Acceptance criteria")],
     };
-    let numbers: Vec<&str> = criteria.iter().filter_map(|line| criterion(line)).collect();
-    if numbers.is_empty() {
-        return vec![
-            "the issue document: '## Acceptance criteria' holds no numbered criterion".into(),
-        ];
-    }
+    let numbers = match criteria_numbers(criteria) {
+        Ok(numbers) => numbers,
+        Err(reason) => return vec![reason],
+    };
     let lines = document_lines(decomposition);
     let coverage = match section(&lines, "Coverage", &[1, 2]) {
         Ok(found) => found.body,
@@ -511,8 +536,8 @@ fn coverage_reasons(issue: &str, decomposition: &str) -> Vec<String> {
         ];
     }
     let rows: Vec<Vec<String>> = table[2..].iter().map(|line| table_cells(line)).collect();
-    numbers
-        .into_iter()
+    let mut reasons: Vec<String> = numbers
+        .iter()
         .filter(|n| {
             let dot = format!("{n}.");
             let paren = format!("{n})");
@@ -526,5 +551,18 @@ fn coverage_reasons(issue: &str, decomposition: &str) -> Vec<String> {
             })
         })
         .map(|n| format!("criterion {n} of the issue has no Coverage row"))
-        .collect()
+        .collect();
+    let mut unknown: Vec<&str> = Vec::new();
+    for cells in &rows {
+        let Some(n) = cells.first().and_then(|cell| row_number(py_strip(cell))) else {
+            continue;
+        };
+        if !numbers.iter().any(|number| number == n) && !unknown.contains(&n) {
+            unknown.push(n);
+            reasons.push(format!(
+                "the Coverage row numbered {n} names no criterion of the issue"
+            ));
+        }
+    }
+    reasons
 }

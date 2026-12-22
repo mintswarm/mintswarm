@@ -391,6 +391,14 @@ impl Assignments for Hooked {
     async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
         self.inner.release(issue).await
     }
+
+    async fn own_assignees(&self, issue: IssueNumber) -> Result<Vec<Login>, Self::Error> {
+        self.inner.own_assignees(issue).await
+    }
+
+    async fn release_named(&self, issue: IssueNumber, who: Vec<Login>) -> Result<(), Self::Error> {
+        self.inner.release_named(issue, who).await
+    }
 }
 
 impl Reactions for Hooked {

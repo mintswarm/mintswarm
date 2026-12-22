@@ -30,12 +30,11 @@ use std::path::{Path, PathBuf};
 use mintswarm_config::RunnerConfig;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::Credential;
 use mintswarm_domain::retry::RetryPolicy;
 use mintswarm_domain::vcs::{
     BranchName, ChangeSet, CommitInfo, DiffOpts, FetchReport, Identity, MergeOutcome, PushOutcome,
-    RebaseOutcome, RefOrId, Remote, RemoteHead, RepoPath, RevRange, TreeEntry, TreeMode, Vcs,
-    Workspace,
+    RebaseOutcome, RefOrId, Remote, RemoteHead, RepoPath, RevRange, Token, TreeEntry, TreeMode,
+    Vcs, Workspace,
 };
 use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 
@@ -49,6 +48,7 @@ pub(crate) use env::remove_dropped_env;
 pub use fresh_store::{FreshStore, FreshStoreError, STORE_PREFIX};
 pub use location::GitLocationReader;
 pub use push::{BranchPush, CommitIdentities};
+pub(crate) use retry::redact;
 pub use retry::{FetchFailure, UnrecognisedFailure};
 pub use snapshot::{Pinned, Snapshots, read_blobs, snapshots_path};
 pub use store::{Checkout, GIT_REQUIREMENT, job_head_ref, store_path};
@@ -261,7 +261,7 @@ impl Vcs for GitStore {
         &self,
         from: &Remote,
         wants: &[RefOrId],
-        cred: Option<&Credential>,
+        cred: Option<Token<'_>>,
     ) -> Result<FetchReport, GitError> {
         fetch::fetch(self, from, wants, cred)
     }
@@ -341,7 +341,7 @@ impl Vcs for GitStore {
         rev: &RevId,
         expect: RemoteHead,
         to: &Remote,
-        cred: &Credential,
+        cred: Token<'_>,
     ) -> Result<PushOutcome, GitError> {
         push::push(self, branch, rev, expect, to, cred)
     }

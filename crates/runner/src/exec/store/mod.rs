@@ -1,5 +1,6 @@
 //! The runner's local state, design §12: a locked runner directory, the SQLite database with the
-//! tables of §12, the content-addressed blob store, the outbox, leases and the probe results.
+//! tables of §12, the content-addressed blob store, the per-job outbox, the link outbox of the
+//! events the runner owes the plane, leases and the probe results.
 //!
 //! [`Store::open`] takes an exclusive lock on the runner directory and holds it for the store's
 //! lifetime, so one runner process at a time owns it. The lock is an advisory `flock`, which
@@ -10,6 +11,7 @@
 
 mod blobs;
 mod leases;
+mod link_outbox;
 mod outbox;
 mod probes;
 mod schema;
@@ -23,13 +25,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mintswarm_proto::runner::v1::ProbeResult;
+use mintswarm_proto::runner::v1::{ProbeResult, RunnerEvent};
 use rusqlite::{Connection, TransactionBehavior};
+use uuid::Uuid;
 
 use crate::file_lock::FileLock;
 
 pub use blobs::BlobId;
 pub use leases::{Lease, LeaseResource};
+pub use link_outbox::{LINK_EVENT_RETENTION, LinkEvent, LinkPosition};
 pub use outbox::{Effect, EffectKind, EffectState, NewEffect};
 pub use schema::SCHEMA_VERSION;
 pub use unrecognised::{NewUnrecognised, Unrecognised};
@@ -177,6 +181,14 @@ pub enum StoreError {
     /// A lease's time to live that is not a positive number of milliseconds.
     #[error("a lease cannot last {0} ms")]
     LeaseTtl(i64),
+    /// An acknowledgement of a link event seq the store has not given out.
+    #[error("cannot acknowledge link event {seq}: the last seq is {last_seq}")]
+    LinkAckBeyondLast {
+        /// The seq acknowledged.
+        seq: u64,
+        /// The last seq given out.
+        last_seq: u64,
+    },
     /// A stored value that the store does not know, such as an unknown outbox state.
     #[error("unknown value `{value}` in {column}")]
     Value {
@@ -256,7 +268,8 @@ impl std::fmt::Debug for Store {
 
 impl Store {
     /// Open the runner directory at `runner_dir`, creating it with mode 0700 when it does not
-    /// exist, lock it, and migrate its database.
+    /// exist, lock it, and migrate its database. A store without an outbox epoch gets a new
+    /// UUIDv7 one, kept from then on.
     ///
     /// An existing directory with another mode is refused, and so is one whose lock another
     /// open store holds.
@@ -278,6 +291,7 @@ impl Store {
         clear_tmp(&root.join(TMP_DIR))?;
         let mut conn = open_database(&root.join(DATABASE_FILE))?;
         schema::migrate(&mut conn)?;
+        link_outbox::ensure_epoch(&conn, &Uuid::now_v7().to_string())?;
         Ok(Store {
             conn,
             ctx: Context {
@@ -349,6 +363,44 @@ impl Store {
         outbox::due(&self.conn, now_ms, limit)
     }
 
+    /// Append `event` to the link outbox in its own transaction; see
+    /// [`StoreTx::append_link_event`].
+    pub fn append_link_event(&mut self, event: &RunnerEvent) -> Result<u64, StoreError> {
+        self.transaction(|tx| tx.append_link_event(event))
+    }
+
+    /// The outbox epoch and the link outbox's position: the first seq not acknowledged and
+    /// the last seq given out.
+    pub fn link_position(&self) -> Result<LinkPosition, StoreError> {
+        link_outbox::position(&self.conn)
+    }
+
+    /// The link events not acknowledged with a seq of at least `from_seq`, at most `limit`, in
+    /// seq order, for sending and replay.
+    pub fn unacked_link_events(
+        &self,
+        from_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<LinkEvent>, StoreError> {
+        link_outbox::unacked(&self.conn, from_seq, limit)
+    }
+
+    /// Acknowledge every link event up to and including `seq`, stamping each newly
+    /// acknowledged one with the store clock's time.
+    ///
+    /// A seq at or below the one already acknowledged changes nothing; one above the last seq
+    /// given out is refused with [`StoreError::LinkAckBeyondLast`].
+    pub fn ack_link_events(&mut self, seq: u64) -> Result<(), StoreError> {
+        self.transaction(|tx| link_outbox::ack(tx.connection(), tx.now_ms(), seq))
+    }
+
+    /// Delete the acknowledged link events whose acknowledgement is at least `retention` old
+    /// by the store's clock, and return how many were deleted. Unacknowledged events are
+    /// never deleted; the default window is [`LINK_EVENT_RETENTION`].
+    pub fn purge_link_events(&mut self, retention: Duration) -> Result<usize, StoreError> {
+        self.transaction(|tx| link_outbox::purge(tx.connection(), tx.now_ms(), retention))
+    }
+
     /// Take the lease on `resource` for `holder`, for `ttl_ms` from now.
     ///
     /// It succeeds only when no live lease on the resource exists, even one `holder` holds;
@@ -398,8 +450,8 @@ impl Store {
     }
 
     /// Replace the probe results with `results`, in one transaction: each with its id, its
-    /// source, its result in the domain `ProbeValue` JSON form and `observed_at` in unix
-    /// milliseconds. True exactly when an id was added or dropped or a source or result differs;
+    /// source, its result in the JSON form of the generated `ProbeResult`'s result
+    /// ([`crate::probe::value_json`]) and `observed_at` in unix milliseconds. True exactly when an id was added or dropped or a source or result differs;
     /// a new `observed_at` alone is no change.
     pub fn record_probes(&mut self, results: &[ProbeResult]) -> Result<bool, StoreError> {
         self.transaction(|tx| probes::record(tx.connection(), results))
@@ -444,6 +496,15 @@ impl StoreTx<'_> {
     /// not inserted again: the existing row's id is returned and nothing changes.
     pub fn insert_effect(&self, effect: &NewEffect) -> Result<i64, StoreError> {
         outbox::insert(&self.tx, &self.ctx.root, self.ctx.mode, effect)
+    }
+
+    /// Append `event` to the link outbox at the store clock's time, with the next seq under
+    /// the outbox epoch, and return the seq.
+    ///
+    /// The payload is the protobuf encoding of `event` with `seq` unset, whatever `seq` it
+    /// carries. An empty `job_id` is stored as none. The store's [`OutboxMode`] does not apply.
+    pub fn append_link_event(&self, event: &RunnerEvent) -> Result<u64, StoreError> {
+        link_outbox::append(&self.tx, self.ctx.clock.now_ms(), event)
     }
 
     /// Record a failure an adapter did not recognise, at the store clock's time: a new

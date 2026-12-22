@@ -82,12 +82,16 @@ pub(crate) fn error_with_detail(
     Status::with_details(code, message, status.encode_to_vec().into())
 }
 
-/// A store error: `UNAVAILABLE` when no connection could be had, the connection closed or the
-/// lock wait ran out, so the call may be retried as it is; `INTERNAL` for any other.
+/// A store error: `UNAVAILABLE` when no connection could be had, the connection closed, the lock
+/// wait ran out or the database did not answer, so the call may be retried as it is; `INTERNAL`
+/// for any other. With no answer to the commit the write may have been made, and the message says
+/// so: the same `request_id` then gets the stored answer.
 pub(crate) fn write_error(failure: PgJobQueueError) -> Status {
+    let uncertain =
+        matches!(&failure, PgJobQueueError::Unanswered(missing) if missing.may_have_committed());
     let retryable = failure.is_retryable()
         || match &failure {
-            PgJobQueueError::Pool(_) => true,
+            PgJobQueueError::Pool(_) | PgJobQueueError::Unanswered(_) => true,
             PgJobQueueError::Postgres(error) => error.is_closed(),
             _ => false,
         };
@@ -96,7 +100,12 @@ pub(crate) fn write_error(failure: PgJobQueueError) -> Status {
         error(
             Code::Unavailable,
             "DATABASE_UNAVAILABLE",
-            "the database is unreachable",
+            if uncertain {
+                "the database did not answer, and the write may have been made: send it again \
+                 with the same request_id"
+            } else {
+                "the database is unreachable"
+            },
             &[],
         )
     } else {
@@ -135,7 +144,8 @@ pub(crate) fn client_of(metadata: &MetadataMap) -> Option<String> {
 }
 
 /// Runs `body` in one locked transaction of `queue` and ends it as the body says: committed with
-/// the effect and its action record, or rolled back. A store error rolls back.
+/// the effect and its action record, or rolled back. A store error rolls back, except that a
+/// commit with no answer may have happened.
 pub(crate) async fn locked<T>(
     queue: &PgJobQueue,
     body: impl AsyncFnOnce(&LockedTx) -> Result<End<Result<T, Status>>, PgJobQueueError>,
@@ -163,21 +173,45 @@ pub(crate) async fn locked<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use mintswarm_proto::control::v1 as pb;
     use prost::Message;
     use tonic::Code;
     use tonic::metadata::MetadataMap;
     use tonic_types::StatusExt;
 
-    use super::{CLIENT_HEADER, client_of, error_with_detail, uuid_field};
+    use super::{CLIENT_HEADER, client_of, error_with_detail, uuid_field, write_error};
     use crate::intake::{DETAIL_MAX_BYTES, budgeted};
     use crate::observe::ERROR_DOMAIN;
+    use crate::queue::{PgJobQueueError, Unanswered};
 
     fn reason(status: &tonic::Status) -> String {
         status
             .get_details_error_info()
             .map(|info| info.reason)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_write_with_no_answer_is_unavailable_and_says_whether_it_may_have_been_made() {
+        for (missing, uncertain) in [
+            (Unanswered::Statement(Duration::from_secs(30)), false),
+            (Unanswered::Commit(None), true),
+        ] {
+            let failure = PgJobQueueError::Unanswered(missing);
+            assert!(!failure.is_retryable(), "only a lock wait is");
+            let status = write_error(failure);
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(reason(&status), "DATABASE_UNAVAILABLE");
+            let message = status.message();
+            assert_eq!(
+                message.contains("may have been made"),
+                uncertain,
+                "{message}"
+            );
+            assert_eq!(message.contains("same request_id"), uncertain, "{message}");
+        }
     }
 
     #[test]

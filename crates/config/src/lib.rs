@@ -19,20 +19,27 @@
 //! pipeline packs into the pipeline loader's input. [`LoadContextFromConfig`] and
 //! [`read_load_context`] build the loader's context from a project config or a settings
 //! directory, and [`read_ceiling`] reads the ceiling of a definitions directory for it.
+//! [`list_disk`] lists a path on disk with every entry's kind, links and nested repositories
+//! included.
 //!
-//! [`parse_stage_definition`] parses a stage definition, `stages/<stage>.md`, into its
+//! [`parse_stage_definition`] parses a stage definition, `pipelines/agents/<stage>.md`, into its
 //! [`StageFrontmatter`] and its body, and [`stage_capabilities`] gives the agent capabilities
 //! each stage declares.
+//!
+//! [`read_grants`] reads the permission tree of a settings location, and [`project_policy`] builds
+//! the permission policy from it, the stage files and the ceiling.
 //!
 //! YAML is read natively, with the same result as `yq -p=yaml -o=json .` (yq v4.45.1) gives for
 //! it, and the repository config is then checked as the dogfood floors check it.
 
 mod activity;
 mod cla;
+mod disk;
 mod documents;
 mod github;
 mod homes;
 mod mapping;
+mod permission_sources;
 mod pipelines;
 mod plane;
 mod probes;
@@ -51,6 +58,7 @@ use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
 pub use cla::{Cla, ClaVersion, document_holds_line};
+pub use disk::{DiskError, list_disk};
 pub use documents::{
     AgentBlock, ArtefactReviewSettings, DefinitionsDocument, DesignSettings, GatesSettings,
     LandingSettings, MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument,
@@ -61,11 +69,15 @@ pub use documents::{
 pub use github::{DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_WEB, GithubSettings};
 pub use homes::{
     CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError,
-    LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_FILES, STAGES_FILE, Scope,
-    SplitActions, SplitDocuments, TENETS_FILE, TREE_HOMES, TreeHome, UnmappedApp, check_homes,
-    has_home_under, home_of, leaf_paths, normalise, split,
+    LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_DIR, STAGE_FILES,
+    STAGES_FILE, Scope, SplitActions, SplitDocuments, TENETS_FILE, TREE_HOMES, TreeHome,
+    UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use mapping::TrackerMapping;
+pub use permission_sources::{
+    DiskGrantsError, GrantsError, PERMISSION_TREE, project_policy, read_disk_grants, read_grants,
+    refused_stage_files,
+};
 pub use pipelines::{
     LoadContextFromConfig, PipelinesReadError, read_ceiling, read_definitions, read_load_context,
     read_packs,
@@ -95,10 +107,10 @@ pub use schema::{
     check_report, check_review, load_repo_config, load_repo_config_with_roles,
 };
 pub use setup::load_project_setup;
-pub use shlex::{SplitError, shlex_split};
+pub use shlex::{SplitError, is_shell_punctuation, shell_words, shlex_split};
 pub use stage_definition::{
-    StageDefinitionError, StageFileError, StageFrontmatter, Tier, parse_stage_definition,
-    stage_capabilities, valid_fragment_name,
+    StageDefinitionError, StageFileError, StageFrontmatter, Tier, opens_with_frontmatter,
+    parse_stage_definition, stage_capabilities, valid_fragment_name,
 };
 pub use state::{
     AWAITING_APPROVAL, AWAITING_MERGE, BLOCKED, DONE, ESCALATED, IMPLEMENTING, IN_REVIEW, NONE,
@@ -106,8 +118,9 @@ pub use state::{
     StateSettings, StatusMode, TrackerField,
 };
 pub use trust::{
-    Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People, RoleActionTable,
-    RoleActionTrust, Trust, TrustPermission,
+    Acceptance, Action, ActionTable, ActionTrust, Eligibility, IntakeTrust, People,
+    RoleActionTable, RoleActionTrust, StartedAt, TextEdit, TextPart, TextStart, Trust,
+    TrustPermission,
 };
 pub use yaml::parse_yaml;
 

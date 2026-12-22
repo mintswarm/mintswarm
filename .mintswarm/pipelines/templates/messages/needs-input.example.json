@@ -1,0 +1,39 @@
+{
+  "kind": "plan",
+  "url": "https://example.invalid/issues/1/artifacts/4",
+  "reason": null,
+  "questions": [
+    {
+      "id": "q1",
+      "question": "Which store keeps the drafts?",
+      "why": "The migration waits for it.",
+      "taken": "Per user",
+      "reason": "Drafts belong to their author.",
+      "options": [
+        { "label": "Per user", "consequence": "A late sender keeps the draft.", "trade_off": "More rows.", "taken": true },
+        { "label": "Shared", "consequence": "The last writer wins.", "trade_off": null, "taken": false }
+      ],
+      "references": ["crates/core/src/drafts.rs, lines 40-72"]
+    },
+    {
+      "id": "q2",
+      "question": "How long are drafts kept?",
+      "why": "The clean-up needs a limit.",
+      "taken": "30 days",
+      "reason": "It is the limit of the other stores.",
+      "options": [],
+      "references": []
+    }
+  ],
+  "assumptions": [
+    {
+      "id": "q3",
+      "question": "Does the old reader stay?",
+      "why": "Older drafts need it.",
+      "taken": "Yes",
+      "reason": "Nothing else reads them.",
+      "options": [],
+      "references": []
+    }
+  ]
+}

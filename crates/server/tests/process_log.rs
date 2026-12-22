@@ -9,8 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
+use mintswarm_domain::process_log::ProcessLog;
 use mintswarm_domain::time::parse_utc_seconds;
-use mintswarm_server::process_log::ProcessLog;
 use mintswarm_server::tool::close_issue::REFUSED;
 use serde_json::{Value, json};
 use support::{Home, KEEPER_CLIENT, KEEPER_SLUG};

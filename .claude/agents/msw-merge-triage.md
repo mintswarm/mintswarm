@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/merge-triage.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/merge-triage.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-merge-triage
 description: "mintswarm merge triage stage. Judges a conflict-resolving merge on a light model and returns clean or investigate with points. Read-only."
 tools: Read, Grep, Glob, Bash

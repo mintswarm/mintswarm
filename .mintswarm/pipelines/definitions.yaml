@@ -1,33 +1,99 @@
 # mintswarm's own pipelines, in the spelling docs/architecture/pipelines.md fixes. Built-in
 # kinds, providers and actions are only named here, never defined. The pack is local until
-# pack-repo publishes it: references are paths relative to .mintswarm/, and the agents use the
-# stage files in .mintswarm/stages/ until pack-agents moves them.
+# pack-repo publishes it: references are paths relative to .mintswarm/. Each agent runs one stage
+# file of .mintswarm/pipelines/agents/, with the model its tier gives, its capabilities, and the
+# fragments of .mintswarm/pipelines/fragments/ it includes.
 version: 1
 
 # ── Agents ──────────────────────────────────────────────────────────────────────────────────
 agents:
   analyst:
     model: opus
-    fragments: ["stages/analyse.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/analyse.md"
+      - "pipelines/fragments/review-route.md"
+      - "pipelines/fragments/glossary.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   designer:
     model: opus
-    fragments: ["stages/design.md", "stages/fragments/glossary.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/design.md"
+      - "pipelines/fragments/address-artefact.md"
+      - "pipelines/fragments/review-route.md"
+      - "pipelines/fragments/glossary.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   planner:
     model: opus
-    fragments: ["stages/plan.md", "stages/fragments/glossary.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/plan.md"
+      - "pipelines/fragments/address-artefact.md"
+      - "pipelines/fragments/review-route.md"
+      - "pipelines/fragments/glossary.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   decomposer:
     model: opus
-    fragments: ["stages/decompose.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/decompose.md"
+      - "pipelines/fragments/address-artefact.md"
+      - "pipelines/fragments/review-route.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   coder:
     model: opus
-    fragments: ["stages/implement.md"]
+    capabilities: [read, search, shell, edit]
+    fragments:
+      - "pipelines/agents/implement.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
   reviewer:
     model: opus
-    fragments: ["stages/review.md", "stages/fragments/glossary-review.md"]
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/review.md"
+      - "pipelines/fragments/memories.md"
+      - "pipelines/fragments/outputs.md"
+      - "pipelines/fragments/glossary-review.md"
   assessor:
-    model: sonnet                      # differs from the producers' model
-    fragments: ["stages/assess.md"]
-  merge_triager: { model: haiku, fragments: ["stages/merge-triage.md"] }
+    model: sonnet
+    capabilities: [read, shell]
+    fragments:
+      - "pipelines/agents/assess.md"
+      - "pipelines/fragments/glossary.md"
+      - "pipelines/fragments/glossary-review.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/tracker-review.md"
+      - "pipelines/fragments/outputs.md"
+  decomposition_assessor:
+    model: opus
+    capabilities: [read, shell]
+    fragments:
+      - "pipelines/agents/assess-decomposition.md"
+      - "pipelines/fragments/tracker.md"
+      - "pipelines/fragments/tracker-review.md"
+      - "pipelines/fragments/outputs.md"
+  landing_assessor:
+    model: opus
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/landing.md"
+      - "pipelines/fragments/outputs.md"
+  merge_triager:
+    model: haiku
+    capabilities: [read, search, shell]
+    fragments:
+      - "pipelines/agents/merge-triage.md"
+      - "pipelines/fragments/outputs.md"
 
 # ── Artefact kinds ──────────────────────────────────────────────────────────────────────────
 artefacts:
@@ -104,6 +170,7 @@ actions:
       issue: issue
       analysis: analysis
       design: { kind: design, optional: true }
+      verdict: { kind: verdict, optional: true }   # the safety verdicts that returned the decomposition
       steer: { kind: steer, optional: true }
     outputs: { decomposition: decomposition }
 
@@ -113,6 +180,7 @@ actions:
       issue: issue
       analysis: analysis
       findings: { kind: review_result, optional: true }
+      verdict: { kind: verdict, optional: true }   # the safety verdicts that returned the plan
       steer: { kind: steer, optional: true }
     outputs: { plan: plan }
 
@@ -124,10 +192,13 @@ actions:
       gates: { kind: gate_report, optional: true }
       findings: { kind: review_result, optional: true }
       refusal: { kind: refusal, optional: true }
+      verdict: { kind: verdict, optional: true }   # the safety verdicts that returned the change
       steer: { kind: steer, optional: true }
     outputs:
       handoff: handoff                             # the PR body, refreshed every round
       address: { kind: address, required_when: findings }
+    # agents_component_missing: the work needs a path of `agents`, whose label the issue lacks
+    outcomes: [done, agents_component_missing]
     before: [index_corpus]
     after: [commit]                                # footprint check, formatters, commit as the bee
 
@@ -154,7 +225,7 @@ actions:
     outputs: { verdict: verdict }
 
   assess_decomposition:
-    impl: { kind: agent, agent: assessor, fragments: ["stages/assess-decomposition.md"] }
+    impl: { kind: agent, agent: decomposition_assessor }
     inputs:
       issue: issue
       analysis: analysis
@@ -164,7 +235,7 @@ actions:
     outputs: { verdict: verdict }
 
   assess_landing:
-    impl: { kind: agent, agent: assessor, fragments: ["stages/landing.md"] }
+    impl: { kind: agent, agent: landing_assessor }
     inputs: { issue: issue, plan: plan, candidate: candidate, rounds: kept_rounds, floor: floor_record }
     outputs: { verdict: verdict }
 
@@ -266,11 +337,15 @@ actions:
             issue: { provided: issue }
             analysis: $in.analysis
             findings: review_plan:findings
+            verdict: check_verdict:verdict
             steer: approve_plan:steer
           rounds:
             - from: review_plan
               max: 3
               exceeded: [skip]                    # go on with the open findings
+            - from: check_verdict
+              max: 3
+              exceeded: [skip]                    # to plan_package: a person decides
             - from: approve_plan
               max: 10
               exceeded: [stop]
@@ -295,6 +370,9 @@ actions:
             floor: plan_floor:record
           outcome:
             above_threshold: [{ skip_to: plan_glossary }]
+            unsafe:
+              - reset: { call: write_plan, rounds: review_plan }   # the revised plan gets fresh review rounds
+              - restart: write_plan
         - call: build_package
           as: plan_package
           with: { subject: write_plan:plan, floor: plan_floor:record, verdict: check_verdict:verdict }
@@ -329,6 +407,7 @@ actions:
             gates: run_gates:report
             findings: review_code:findings
             refusal: $in.refusal
+            verdict: $in.verdict
           timeout: 2h
           rounds:
             - from: run_gates
@@ -337,10 +416,17 @@ actions:
             - from: review_code
               max: 4
               exceeded: [{ call: review_cap, with: { findings: review_code:findings } }]
+            - from: write_code
+              max: 1
+              exceeded: [{ call: escalate, params: { reason: "The implement stage still misses the agents component after its label was added" } }, stop]
+          outcome:
+            agents_component_missing:             # the second run reads the issue afresh
+              - { call: add_label, params: { label: "component:agents" } }
+              - restart: write_code
           check:                                  # posted only on a restart from review_code
             name: mintswarm/address
             title: "pipelines/templates/checks/address-title.md"
-            conclusions: { done: success }
+            conclusions: { done: success, agents_component_missing: neutral }
             from: review_code
         - call: run_gates
           timeout: 30m
@@ -377,6 +463,7 @@ actions:
     inputs:
       plan: plan
       refusal: { kind: refusal, optional: true }
+      verdict: { kind: verdict, optional: true }
 
   land_stage:
     state: in review
@@ -404,10 +491,11 @@ actions:
             floor: landing_floor:record
           outcome:
             above_threshold: [{ skip_to: merge }]
+            unsafe: [{ exit: unsafe }]            # back to the maker, with the verdict
           check:
             name: mintswarm/landing
             title: "pipelines/templates/checks/landing-title.md"
-            conclusions: { above_threshold: success, default: action_required }
+            conclusions: { above_threshold: success, unsafe: failure, default: action_required }
         - call: approve_pr
           with: { candidate: landing_floor:candidate }
           outcome:
@@ -427,6 +515,7 @@ actions:
             some: [{ call: external_steps, with: { plan: $in.plan } }]
             none: [close_issue]
     inputs: { plan: plan }
+    outputs: { verdict: { kind: verdict, from: check_verdict:verdict, optional: true } }
 
   design_stage:
     state: planning
@@ -470,8 +559,12 @@ actions:
             issue: { provided: issue }
             analysis: $in.analysis
             design: $in.design
+            verdict: check_verdict:verdict
             steer: approve_decomposition:steer
           rounds:
+            - from: check_verdict
+              max: 3
+              exceeded: [skip]                    # to decomposition_package: a person decides
             - from: approve_decomposition
               max: 10
               exceeded: [stop]
@@ -490,6 +583,7 @@ actions:
             floor: decomposition_floor:record
           outcome:
             above_threshold: [{ skip_to: file_tickets }]
+            unsafe: [{ restart: decompose }]
         - call: build_package
           as: decomposition_package
           with: { subject: decompose:decomposition, floor: decomposition_floor:record, verdict: check_verdict:verdict }
@@ -535,7 +629,11 @@ pipelines:
           cannot_plan: [escalate, stop]
       - call: implement_stage
         as: implement
-        with: { plan: plan:plan }
+        with: { plan: plan:plan, verdict: land:verdict }
+        rounds:
+          - from: land                          # kept across a replan; each return gets fresh gate and review rounds
+            max: 3
+            exceeded: [{ call: escalate, params: { reason: "Unsafe safety verdict on the landing after the third return" } }, stop]
         outcome:
           gates_exhausted: [escalate, stop]
         on_status:
@@ -547,6 +645,7 @@ pipelines:
           checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
           conflict: [{ exit: conflict }]
           changes_requested: [{ exit: changes_requested }]
+          unsafe: [{ restart: implement }]   # the verdict goes back to the maker
 
   design:
     state: planning
@@ -616,6 +715,11 @@ pipelines:
         with:
           plan: { provided: origin_run, ref: plan:plan }
           refusal: { provided: refusal }
+          verdict: land_stage:verdict
+        rounds:
+          - from: land_stage
+            max: 3
+            exceeded: [{ call: escalate, params: { reason: "Unsafe safety verdict on the landing after the third return" } }, stop]
         outcome:
           gates_exhausted: [escalate, stop]
       - call: land_stage
@@ -624,6 +728,7 @@ pipelines:
           checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
           conflict: [{ exit: conflict }]
           changes_requested: [{ exit: changes_requested }]
+          unsafe: [{ restart: implement }]
 
   resolve_conflict:
     state: implementing
@@ -639,6 +744,11 @@ pipelines:
         with:
           plan: { provided: origin_run, ref: plan:plan }
           refusal: merge_work_branch:conflicts
+          verdict: land:verdict
+        rounds:
+          - from: land
+            max: 3
+            exceeded: [{ call: escalate, params: { reason: "Unsafe safety verdict on the landing after the third return" } }, stop]
         outcome:
           gates_exhausted: [escalate, stop]
       - call: land_stage
@@ -648,6 +758,7 @@ pipelines:
           checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
           conflict: [{ exit: conflict }]
           changes_requested: [{ exit: changes_requested }]
+          unsafe: [{ restart: implement_stage }]
 
   address_changes:
     state: implementing
@@ -660,6 +771,11 @@ pipelines:
         with:
           plan: { provided: origin_run, ref: plan:plan }
           refusal: { provided: refusal }
+          verdict: land_stage:verdict
+        rounds:
+          - from: land_stage
+            max: 3
+            exceeded: [{ call: escalate, params: { reason: "Unsafe safety verdict on the landing after the third return" } }, stop]
         outcome:
           gates_exhausted: [escalate, stop]
       - call: land_stage
@@ -668,3 +784,4 @@ pipelines:
           checks_failed: [{ exit: checks_failed }]    # the run ends; the PR stays open
           conflict: [{ exit: conflict }]
           changes_requested: [{ exit: changes_requested }]
+          unsafe: [{ restart: implement_stage }]

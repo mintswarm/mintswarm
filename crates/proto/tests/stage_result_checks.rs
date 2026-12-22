@@ -1,11 +1,14 @@
 //! The stage contract over the generated `StageResult`: each question check,
 //! field rule and the status rule of `.mintswarm/stages.md` gives its typed
-//! error, with the wording of `mintswarm_domain::question`, and a valid result
-//! is accepted.
+//! error, with the wording `QuestionViolation`'s `Display` gives, and a
+//! valid result is accepted. [`stage_header`] runs the field rules alone and
+//! [`stage_questions`] the question checks and the status rule.
 
 #![cfg(test)]
 
-use mintswarm_proto::check::{QuestionViolation, Receive, ReceiveError, Rule};
+use mintswarm_proto::check::{
+    QuestionViolation, Receive, ReceiveError, Rule, stage_header, stage_question, stage_questions,
+};
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
     ArtefactKind, Question, QuestionKind, QuestionOption, QuestionRecommendation,
@@ -302,16 +305,11 @@ fn assumption_open() {
 }
 
 #[test]
-fn assumption_no_alternative() {
+fn an_assumption_may_carry_only_the_option_it_chooses() {
     let mut q = assumption("q1");
-    q.shape = QuestionShape::Several.into();
-    q.recommendation = recommend(&["a", "b"]);
-    breaks(
-        complete(q),
-        "questions[0].options",
-        QuestionViolation::AssumptionNoAlternative { id: id() },
-        "q1: an assumption needs an option besides those it chooses",
-    );
+    q.options = vec![option("a")];
+    let valid = complete(q);
+    assert_eq!(valid.clone().receive(), Ok(valid));
 }
 
 #[test]
@@ -340,14 +338,18 @@ fn empty_why() {
 
 #[test]
 fn too_few_options() {
-    let mut q = must_decide("q1");
-    q.options = vec![option("a")];
-    breaks(
-        result(StageStatus::NeedsInput, vec![q]),
-        "questions[0].options",
-        QuestionViolation::TooFewOptions { id: id() },
-        "q1: shapes one and several need at least two options",
-    );
+    let mut recommended = must_decide("q1");
+    recommended.kind = QuestionKind::Recommended.into();
+    recommended.recommendation = recommend(&["a"]);
+    for mut q in [must_decide("q1"), recommended] {
+        q.options = vec![option("a")];
+        breaks(
+            result(StageStatus::NeedsInput, vec![q]),
+            "questions[0].options",
+            QuestionViolation::TooFewOptions { id: id() },
+            "q1: must_decide and recommended questions of shape one or several need at least two options; ask an open question when they cannot be named",
+        );
+    }
 }
 
 #[test]
@@ -548,4 +550,105 @@ fn every_violation_is_returned_in_the_domain_order() {
             .collect::<Vec<_>>()
     );
     assert!(errors.iter().all(|e| e.message == MESSAGE));
+}
+
+#[test]
+fn stage_header_ignores_round_outputs_and_question_violations() {
+    let mut first = must_decide("q1");
+    first.question = String::new();
+    let header = StageResult {
+        round: 0,
+        outputs: vec![StageOutput::default()],
+        ..result(StageStatus::Complete, vec![first, must_decide("q1")])
+    };
+    assert_eq!(stage_header(&header), Vec::new());
+}
+
+#[test]
+fn stage_header_lists_the_field_rules_in_order() {
+    let mut first = must_decide("");
+    first.options = vec![option(""), option("b")];
+    first.references = vec![QuestionReference {
+        kind: 0,
+        target: "x".to_owned(),
+        lines: None,
+    }];
+    let mut second = assumption("q2");
+    second.kind = 0;
+    let header = StageResult {
+        status: 0,
+        artefact: 99,
+        ..result(StageStatus::Complete, vec![first, second])
+    };
+    assert_eq!(
+        stage_header(&header),
+        vec![
+            error("status", Rule::Unspecified),
+            error("artefact", Rule::UnknownValue { raw: 99 }),
+            error("questions[0].id", Rule::EmptyId),
+            error("questions[0].options[0].id", Rule::EmptyId),
+            error("questions[0].references[0].kind", Rule::Unspecified),
+            error("questions[1].kind", Rule::Unspecified),
+        ]
+    );
+}
+
+#[test]
+fn stage_questions_lists_the_question_violations_in_order() {
+    let mut first = must_decide("q1");
+    first.question = String::new();
+    first.options = vec![option("a"), option("a")];
+    first.recommendation = recommend(&["a", "a"]);
+    let mut second = assumption("q2");
+    second.shape = QuestionShape::Open.into();
+    second.options = Vec::new();
+    second.recommendation = None;
+    let mut unknown = must_decide("q3");
+    unknown.kind = 0;
+    unknown.question = String::new();
+    let third = must_decide("q1");
+    let got: Vec<String> = stage_questions(StageStatus::Complete, &[first, second, unknown, third])
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "q1: question is empty",
+            "q1: option id \"a\" is not unique",
+            "q1: 2 choices do not fit shape one",
+            "q1: choice \"a\" is chosen more than once",
+            "q2: a recommended or assumption question needs a recommendation",
+            "q2: an assumption cannot have shape open",
+            "q1: the id is not unique",
+            "q1: a complete outcome may hold assumptions only",
+            "q1: a complete outcome may hold assumptions only",
+        ]
+    );
+    assert_eq!(
+        stage_questions(StageStatus::NeedsInput, &[assumption("q1")]),
+        [QuestionViolation::NeedsInputWithoutBlocking]
+    );
+    assert_eq!(
+        stage_questions(StageStatus::NeedsInput, &[must_decide("q1")]),
+        []
+    );
+}
+
+#[test]
+fn stage_question_lists_one_question_s_own_violations() {
+    let mut question = assumption("q1");
+    question.shape = QuestionShape::Open.into();
+    question.options = Vec::new();
+    question.recommendation = None;
+    assert_eq!(
+        stage_question(&question),
+        [
+            QuestionViolation::MissingRecommendation { id: id() },
+            QuestionViolation::AssumptionOpen { id: id() },
+        ]
+    );
+    assert_eq!(stage_question(&must_decide("q1")), []);
+    question.kind = 0;
+    assert_eq!(stage_question(&question), []);
 }

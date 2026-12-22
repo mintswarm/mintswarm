@@ -11,7 +11,7 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use crate::question::null_as_default;
+use crate::reading::null_as_default;
 use crate::related::RelatedItem;
 
 /// A decomposition's data keys.

@@ -2,9 +2,8 @@
 //!
 //! Each group is a struct of flat attributes; a kind holds it as a typed field, so every key is
 //! a field of exactly one type. Value sets already defined elsewhere in the domain are reused:
-//! [`Band`], [`GateVerdict`], [`SteerKind`] and [`SteerVia`] from [`crate::records`],
-//! [`OutcomeStatus`] from [`crate::work`] and [`IssueType`](crate::tracker::IssueType) from
-//! [`crate::tracker`].
+//! [`Band`], [`GateVerdict`], [`SteerKind`] and [`SteerVia`] from [`crate::records`] and
+//! [`IssueType`](crate::tracker::IssueType) from [`crate::tracker`].
 
 use std::borrow::Cow;
 
@@ -14,7 +13,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 pub use crate::records::{Band, GateVerdict, SteerKind, SteerVia};
-pub use crate::work::OutcomeStatus;
 
 /// Declares a closed value set: a unit enum with its serde spelling and an `ALL` list.
 macro_rules! value_enum {
@@ -37,6 +35,16 @@ macro_rules! value_enum {
         }
     };
 }
+
+value_enum!(
+    /// The status a stage reported in its result record's `status`: the known values of
+    /// `mintswarm.outcome.status`, with the serde names of the stage result's `StageStatus`.
+    OutcomeStatus, "snake_case" {
+        Complete,
+        NeedsInput,
+        Failed,
+    }
+);
 
 value_enum!(
     /// `mintswarm.provenance`: whether a fact was recorded as it happened.

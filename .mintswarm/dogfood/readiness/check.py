@@ -79,8 +79,8 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             docs/architecture/
   agent-instructions  agents-drift          the checker's own renderer, run
                                             over a temporary copy of the ref's
-                                            .mintswarm/stages/*.md,
-                                            .mintswarm/stages/fragments/*.md and
+                                            .mintswarm/pipelines/agents/*.md,
+                                            .mintswarm/pipelines/fragments/*.md and
                                             .claude/agents/msw-*.md, reports
                                             a source error or drift (its
                                             missing:, differs: and orphan:
@@ -114,10 +114,8 @@ Globs match as in the plan floor; tracked paths are every ls-tree entry.
                                             PATH (only the
                                             name is printed)
   gates               tests-gated *         a test file is not a word of any
-                                            gate command (shlex words, a
-                                            leading ./ dropped, each also
-                                            joined to the cd directories
-                                            before it)
+                                            gate command (read as the plan
+                                            floor's gate_words reads them)
   gate-reports        report-formats *      report-gates.py's resolve rejects
                                             pipeline.gates.report
   plan-approval       plan-approval-config * the plan floor's validate_config
@@ -177,16 +175,17 @@ grammar:
 - cd is readable only as `cd DIR` in a command whose simple commands are
   joined by `&&` alone, each `&&` a word of its own, with no newline, no
   reserved word and no redirection in the cd itself: a failed cd then
-  stops the command, and shlex (this check's gate words) splits the text
-  into the same words as the reader. DIR is `.` or starts with `./`, so
+  stops the command, and the plan floor's shell_words (this check's gate
+  words) splits the text into the same words as the reader. DIR is `.` or starts with `./`, so
   bash never looks it up in CDPATH, and has no empty or `..` segment.
   Taken from the directory the cds before it lead to, with `.` segments
   dropped, DIR must be the root or a directory that holds a tracked blob,
   so it is tracked and no symbolic link is on its path. Every later
   interpreter script and command word holding `/` (unless it starts with
   `/`) is resolved against that directory, and the reasons name the
-  resolved path. This check's gate words, which tests-gated reads, join
-  each word to the cd directories before it, giving the same path.
+  resolved path. This check's gate words, which tests-gated reads as the
+  plan floor's gate_words reads them, take each word from the directories
+  the cds before it lead to, giving the same path.
 - An interpreter the reader knows (bash, sh, zsh, dash, python, python3,
   node, perl, ruby, source, `.`) is readable only as `INTERPRETER SCRIPT
   [ARGUMENTS...]`: the word right after it is its script. An interpreter
@@ -246,7 +245,8 @@ A tracked symbolic link is never a tracked regular file, since it can point
 outside the repository. Any other command word is taken as a tool that runs
 its own code, so a tool that itself runs an inline program (sed's `e`
 command, a git alias, a compiler plugin) is not followed. The tests-gated
-signal reads the words of the gate commands with shlex.split.
+signal reads the words of the gate commands as the plan floor's gate_words
+reads them.
 
 With --run-gates, after the static signals, each gate of pipeline.gates.run that
 gates-run accepts (the first of each name), in order, runs as
@@ -306,7 +306,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import stat
@@ -330,8 +329,8 @@ TOOL = "mintswarm-readiness"
 VERSION = 1
 CONFIG = ".mintswarm/config.yaml"
 RENDERER = ".mintswarm/dogfood/render-agents.py"
-STAGE_SOURCES = ".mintswarm/stages/"
-STAGE_FRAGMENTS = ".mintswarm/stages/fragments/"
+STAGE_SOURCES = ".mintswarm/pipelines/agents/"
+STAGE_FRAGMENTS = ".mintswarm/pipelines/fragments/"
 RENDERED_AGENTS = ".claude/agents/"
 ARCHITECTURE = "docs/architecture/"
 REGULAR = ("100644", "100755")
@@ -704,23 +703,31 @@ def runnable_gates(config: dict) -> list:
 
 
 def gate_words(config: dict) -> list:
-    """The gate words: shlex words of every gate command, a leading ./ dropped, each also joined
-    to the directory of every earlier `cd ARG` in the same command (leading ./, `.` and empty segments dropped)."""
+    """The gate words: the paths every gate command may name, read as the plan floor's gate_words reads them, through
+    its shell_words and path_steps. Each word and its part after the first `=` count, taken from the root and from each
+    directory the command may be in: the word after a cd moves them, and after a closing parenthesis the command may
+    also be in any directory it was in at an opening one. A command that does not split gives none."""
     commands, _ = gate_commands(config)
     words = []
     for _, command in commands:
         try:
-            split = shlex.split(command)
+            split = P.shell_words(command)
         except ValueError:
             continue
-        directory = []
-        for index, word in enumerate(split):
-            stripped = strip_dot(word)
-            words.append(stripped)
-            if directory:
-                words.append("/".join([*directory, stripped]))
-            if index > 0 and split[index - 1] == CD:
-                directory += [segment for segment in stripped.split("/") if segment not in ("", ".")]
+        root = ()
+        directories, opened, previous = {root}, set(), None
+        for word in split:
+            for name in (word, word.partition("=")[2]):
+                words += ["/".join(P.path_steps(base, name)) for base in {root} | directories]
+            if set(word) <= set("();<>|&"):
+                for character in word:
+                    if character == "(":
+                        opened |= directories
+                    elif character == ")":
+                        directories |= opened
+            elif previous == CD:
+                directories = {P.path_steps(directory, word) for directory in directories}
+            previous = word
     return words
 
 
@@ -1152,7 +1159,7 @@ def architecture_docs(ref: Ref) -> tuple:
 
 
 def drift_scope(path: str) -> bool:
-    """A path the renderer reads or owns: .mintswarm/stages/*.md, .mintswarm/stages/fragments/*.md or
+    """A path the renderer reads or owns: .mintswarm/pipelines/agents/*.md, .mintswarm/pipelines/fragments/*.md or
     .claude/agents/msw-*.md."""
     if path.startswith(STAGE_FRAGMENTS):
         return fnmatchcase(path[len(STAGE_FRAGMENTS) :], "*.md") and "/" not in path[len(STAGE_FRAGMENTS) :]
@@ -1187,12 +1194,18 @@ def render_copy(ref: Ref, selected: list) -> list:
 
     try:
         (root / STAGE_SOURCES).mkdir(parents=True)
+        (root / STAGE_FRAGMENTS).mkdir(parents=True)
         (root / RENDERED_AGENTS).mkdir(parents=True)
         for path in selected:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_bytes(ref.blob(path))
-        saved = (R.ROOT, R.SOURCES, R.TARGET)
-        R.ROOT, R.SOURCES, R.TARGET = root, root / STAGE_SOURCES, root / RENDERED_AGENTS
+        saved = (R.ROOT, R.SOURCES, R.FRAGMENTS, R.TARGET)
+        R.ROOT, R.SOURCES, R.FRAGMENTS, R.TARGET = (
+            root,
+            root / STAGE_SOURCES,
+            root / STAGE_FRAGMENTS,
+            root / RENDERED_AGENTS,
+        )
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
@@ -1200,7 +1213,7 @@ def render_copy(ref: Ref, selected: list) -> list:
         except (R.SourceError, OSError, UnicodeDecodeError) as exc:
             return [f"{clean(str(exc))}, so the stage agents cannot be rendered"]
         finally:
-            R.ROOT, R.SOURCES, R.TARGET = saved
+            R.ROOT, R.SOURCES, R.FRAGMENTS, R.TARGET = saved
     finally:
         shutil.rmtree(tmp)
     lines = sorted(

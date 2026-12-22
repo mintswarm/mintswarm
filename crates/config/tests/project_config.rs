@@ -40,7 +40,7 @@ use mintswarm_domain::pipeline::load::{
     compile,
 };
 use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{Entry, EntryKind, Listing, RepoPath};
 use serde_json::{Map, Value, json};
 
 /// Today's `.mintswarm/config.yaml`, as the conformance snapshot holds it.
@@ -55,6 +55,10 @@ const PINNED_SETTINGS: &str = "3333333333333333333333333333333333333333";
 #[derive(Default)]
 struct FakeReader {
     files: BTreeMap<(String, String, String), Vec<u8>>,
+    /// The kinds of the entries that are no regular files, by the same keys.
+    entries: BTreeMap<(String, String, String), EntryKind>,
+    /// The error every listing answers with, when set.
+    list_error: Option<RepoReadError>,
     reads: Mutex<BTreeMap<String, usize>>,
 }
 
@@ -68,6 +72,19 @@ impl FakeReader {
         self.files.insert(
             (location.repository.clone(), commit.to_owned(), path),
             text.as_bytes().to_vec(),
+        );
+    }
+
+    /// Puts an entry of `kind` at `path`, from the repository's root; a file put there stays what a
+    /// read gives, as a host gives a link's target.
+    fn put_entry(&mut self, location: &Location, commit: &str, path: &str, kind: EntryKind) {
+        self.entries.insert(
+            (
+                location.repository.clone(),
+                commit.to_owned(),
+                path.to_owned(),
+            ),
+            kind,
         );
     }
 
@@ -102,15 +119,31 @@ impl LocationReader for FakeReader {
         &self,
         location: &Location,
         commit: &RevId,
-        dir: &RepoPath,
-    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
-        ready(Ok(self
-            .files
-            .keys()
-            .filter(|(repository, at, _)| *repository == location.repository && *at == commit.0)
-            .map(|(_, _, path)| RepoPath(path.as_bytes().to_vec()))
-            .filter(|path| path.is_inside(dir))
-            .collect()))
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
+        if let Some(error) = &self.list_error {
+            return ready(Err(error.clone()));
+        }
+        let served = |(repository, at, _): &&(String, String, String)| {
+            *repository == location.repository && *at == commit.0
+        };
+        let entry = |path: &str, kind| Entry {
+            path: RepoPath(path.as_bytes().to_vec()),
+            kind,
+        };
+        let files = self.files.keys().filter(served);
+        let files = files.filter(|key| !self.entries.contains_key(*key));
+        let kinds = self.entries.iter().filter(|(key, _)| served(key));
+        let entries: Vec<Entry> = files
+            .map(|(_, _, path)| entry(path, EntryKind::File))
+            .chain(kinds.map(|((_, _, path), kind)| entry(path, *kind)))
+            .collect();
+        // It cannot say what a repository or a commit it holds nothing of has.
+        ready(if entries.is_empty() {
+            Err(RepoReadError::Inaccessible)
+        } else {
+            Ok(Listing::of_entries(path, entries))
+        })
     }
 }
 
@@ -440,14 +473,14 @@ fn stage_files_are_read_at_the_definitions_commit() {
     reader.put(
         project.definitions(),
         DEFINITIONS_PIN,
-        "stages/plan.md",
+        "pipelines/agents/plan.md",
         "# Plan\n",
     );
     // The same file at the settings commit is never read.
     reader.put(
         project.definitions(),
         SETTINGS_PIN,
-        "stages/review.md",
+        "pipelines/agents/review.md",
         "# Review\n",
     );
     let config = load(&reader, &project).expect("the documents load");
@@ -458,17 +491,23 @@ fn stage_files_are_read_at_the_definitions_commit() {
         assert_eq!(reader.reads_of(&format!(".mintswarm/{name}")), 1, "{name}");
     }
     let plan = config
-        .file("stages/plan.md")
-        .expect("stages/plan.md is listed");
-    assert_eq!(plan.path, RepoPath(b".mintswarm/stages/plan.md".to_vec()));
-    let entry = plan.entry.as_ref().expect("stages/plan.md is present");
+        .file("pipelines/agents/plan.md")
+        .expect("pipelines/agents/plan.md is listed");
+    assert_eq!(
+        plan.path,
+        RepoPath(b".mintswarm/pipelines/agents/plan.md".to_vec())
+    );
+    let entry = plan
+        .entry
+        .as_ref()
+        .expect("pipelines/agents/plan.md is present");
     assert_eq!(entry.bytes, b"# Plan\n");
     assert_eq!(entry.source.kind, LocationKind::Definitions);
     assert_eq!(entry.source.commit.0, DEFINITIONS_PIN);
     assert_eq!(entry.source.sha256, sha256_hex(b"# Plan\n"));
     let review = config
-        .file("stages/review.md")
-        .expect("stages/review.md is listed");
+        .file("pipelines/agents/review.md")
+        .expect("pipelines/agents/review.md is listed");
     assert!(review.entry.is_none());
 }
 
@@ -479,7 +518,7 @@ fn stage_capabilities_names_the_file_of_an_unknown_capability() {
     reader.put(
         project.definitions(),
         DEFINITIONS_PIN,
-        "stages/plan.md",
+        "pipelines/agents/plan.md",
         "---\nname: plan\ndescription: d\ncapabilities: [read, fly]\ntier: strong\n---\n# Plan\n",
     );
     let config = load(&reader, &project).expect("the documents load");
@@ -498,7 +537,7 @@ fn stage_capabilities_names_the_file_of_an_unknown_capability() {
     );
     assert_eq!(
         error.to_string(),
-        "factory/stages/plan.md: unknown capabilities: fly"
+        "factory/pipelines/agents/plan.md: unknown capabilities: fly"
     );
 }
 
@@ -2471,24 +2510,36 @@ fn the_fake_lists_the_files_under_a_directory() {
     let project = one_repo();
     let mut reader = FakeReader::default();
     let location = project.definitions();
-    for name in ["ceiling.yaml", "stages/plan.md", "stages-old/plan.md"] {
+    for name in [
+        "ceiling.yaml",
+        "pipelines/agents/plan.md",
+        "pipelines/agents-old/plan.md",
+    ] {
         reader.put(location, DEFINITIONS_PIN, name, "x");
     }
-    reader.put(location, SETTINGS_PIN, "stages/review.md", "x");
-    let list = |dir: &str| {
+    reader.put(location, SETTINGS_PIN, "pipelines/agents/review.md", "x");
+    let list = |commit: &str, dir: &str| {
         block_on(reader.list(
             location,
-            &RevId(DEFINITIONS_PIN.to_owned()),
+            &RevId(commit.to_owned()),
             &RepoPath(dir.as_bytes().to_vec()),
         ))
-        .expect("the listing")
     };
+    let files = |dir: &str| list(DEFINITIONS_PIN, dir).expect("the listing").files;
     assert_eq!(
-        list(".mintswarm/stages"),
-        [RepoPath(b".mintswarm/stages/plan.md".to_vec())]
+        files(".mintswarm/pipelines/agents"),
+        [RepoPath(b".mintswarm/pipelines/agents/plan.md".to_vec())]
     );
-    assert_eq!(list("").len(), 3);
-    assert!(list(".mintswarm/absent").is_empty());
+    assert_eq!(files("").len(), 3);
+    assert_eq!(
+        list(DEFINITIONS_PIN, ".mintswarm/absent"),
+        Ok(Listing::default())
+    );
+    // A commit it holds nothing of.
+    assert_eq!(
+        list(PINNED_SETTINGS, ".mintswarm/absent"),
+        Err(RepoReadError::Inaccessible)
+    );
 }
 
 const CEILING: &str = "version: 1\ncapabilities: [read, shell]\ndeny:\n  shell: [\"rm\"]\n";
@@ -2539,7 +2590,92 @@ fn an_absent_ceiling_is_open_and_keeps_its_path() {
     assert_eq!(optional.name, "ceiling.yaml");
     assert_eq!(optional.path, RepoPath(b".mintswarm/ceiling.yaml".to_vec()));
     assert!(optional.document.is_none());
-    assert_eq!(reader.reads_of(".mintswarm/ceiling.yaml"), 1);
+    assert_eq!(reader.reads_of(".mintswarm/ceiling.yaml"), 0);
+}
+
+#[test]
+fn a_ceiling_that_is_no_plain_file_is_refused() {
+    const PATH: &str = ".mintswarm/ceiling.yaml";
+    let project = one_repo();
+    for kind in [EntryKind::Link, EntryKind::Submodule, EntryKind::Directory] {
+        // Reading the path gives an open ceiling, as a link's target may, or nothing.
+        for text in [Some("{}\n"), None] {
+            let mut reader = with_ceiling(&project, "{}\n");
+            if text.is_none() {
+                let key = (
+                    project.definitions().repository.clone(),
+                    DEFINITIONS_PIN.to_owned(),
+                    PATH.to_owned(),
+                );
+                reader.files.remove(&key);
+            }
+            reader.put_entry(project.definitions(), DEFINITIONS_PIN, PATH, kind);
+            let error = load(&reader, &project).expect_err("no plain file");
+            let ProjectConfigError::NotPlainFile { path, entry, .. } = &error else {
+                panic!("{kind}: {error:?}");
+            };
+            assert_eq!((path.as_str(), entry.kind), (PATH, kind));
+            assert_eq!(reader.reads_of(PATH), 0, "{kind}");
+        }
+    }
+}
+
+#[test]
+fn a_link_on_the_way_to_the_ceiling_is_refused() {
+    let project = one_repo();
+    let mut reader = with_ceiling(&project, CEILING);
+    reader.put_entry(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        ".mintswarm",
+        EntryKind::Link,
+    );
+    let error = load(&reader, &project).expect_err("a link on the way");
+    let ProjectConfigError::NotPlainFile { entry, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(entry.to_string(), ".mintswarm is a symbolic link");
+}
+
+#[test]
+fn a_ceiling_the_reader_cannot_list_is_never_open() {
+    let project = one_repo();
+    for error in [
+        RepoReadError::OutOfRepository,
+        RepoReadError::Inaccessible,
+        RepoReadError::TooLarge,
+    ] {
+        let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+        reader.list_error = Some(error.clone());
+        let failed = load(&reader, &project).expect_err("the listing fails");
+        assert!(
+            matches!(&failed, ProjectConfigError::Read { error: read, .. } if *read == error),
+            "{failed:?}"
+        );
+    }
+}
+
+#[test]
+fn a_listed_ceiling_that_reads_as_absent_is_never_open() {
+    let project = one_repo();
+    let mut reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    reader.put_entry(
+        project.definitions(),
+        DEFINITIONS_PIN,
+        ".mintswarm/ceiling.yaml",
+        EntryKind::File,
+    );
+    let error = load(&reader, &project).expect_err("the file is gone");
+    assert!(
+        matches!(
+            &error,
+            ProjectConfigError::Read {
+                error: RepoReadError::Unexpected,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]

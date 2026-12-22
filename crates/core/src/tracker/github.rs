@@ -704,6 +704,28 @@ impl<T: InstallationTokens> Assignments for GitHubTracker<T> {
             &token,
             issue,
             &self.own_logins,
+            None,
+        )
+        .await
+    }
+
+    /// The assignees the plane's own logins made, as [`own_assignees`] reads them.
+    async fn own_assignees(&self, issue: IssueNumber) -> Result<Vec<Login>, Self::Error> {
+        let token = self.token().await?;
+        own_assignees(&self.clients.reads, &token, issue, &self.own_logins).await
+    }
+
+    /// Removes those of the assignees the plane's own logins made that are in `who`, as
+    /// [`release_own`] does.
+    async fn release_named(&self, issue: IssueNumber, who: Vec<Login>) -> Result<(), Self::Error> {
+        let token = self.token().await?;
+        release_own(
+            &self.clients.reads,
+            &self.clients.writes,
+            &token,
+            issue,
+            &self.own_logins,
+            Some(&who),
         )
         .await
     }
@@ -767,19 +789,34 @@ pub(crate) async fn write_issue_type(
     })
 }
 
-/// Removes the assignees [`releasable`] names from `issue`'s assignees and `assigned` events
-/// with `own` as the plane's own logins, with `token`, and sends nothing when there are none. A
-/// login GitHub's answer still shows is [`GitHubTrackerError::AssigneesUnchanged`].
+/// The assignees [`releasable`] names from `issue`'s assignees and `assigned` events with `own`
+/// as the plane's own logins, read with `token`.
+pub(crate) async fn own_assignees(
+    reads: &GitHubReads,
+    token: &Token,
+    issue: IssueNumber,
+    own: &[Login],
+) -> Result<Vec<Login>, GitHubTrackerError> {
+    let current = reads.read_assignees(token, issue.clone()).await?;
+    let events = reads.read_assigned_events(token, issue).await?;
+    Ok(releasable(&current, &events, own))
+}
+
+/// Removes the assignees [`own_assignees`] names from `issue`, or, with `who`, only those of them
+/// that are in it, compared ASCII case-insensitively, with `token`, and sends nothing when there
+/// are none. A login GitHub's answer still shows is [`GitHubTrackerError::AssigneesUnchanged`].
 pub(crate) async fn release_own(
     reads: &GitHubReads,
     writes: &IssueWrites,
     token: &Token,
     issue: IssueNumber,
     own: &[Login],
+    who: Option<&[Login]>,
 ) -> Result<(), GitHubTrackerError> {
-    let current = reads.read_assignees(token, issue.clone()).await?;
-    let events = reads.read_assigned_events(token, issue.clone()).await?;
-    let mine = releasable(&current, &events, own);
+    let mut mine = own_assignees(reads, token, issue.clone(), own).await?;
+    if let Some(who) = who {
+        mine.retain(|login| contains(who, login));
+    }
     if mine.is_empty() {
         return Ok(());
     }
@@ -1279,6 +1316,7 @@ mod tests {
     use mintswarm_domain::retry::{Exhausted, Failure};
     use mintswarm_github::{CommentError, ReadError, StatusError, TokenError, WriteError};
     use mintswarm_rules::render::decision::refusal;
+    use mintswarm_rules::render::message::{Messages, Reason};
 
     use mintswarm_domain::tracker::{IssueType, Kinds};
 
@@ -1449,7 +1487,12 @@ mod tests {
             Some("<!-- mintswarm: answer 42 -->")
         );
         assert_eq!(
-            comment_key(&refusal(43, "no package")).as_deref(),
+            comment_key(
+                &refusal(&Messages::builtin(), 43, &Reason::new("NoPackage"))
+                    .expect("the default renders")
+                    .text
+            )
+            .as_deref(),
             Some("<!-- mintswarm: answer 43 -->")
         );
     }

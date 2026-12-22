@@ -121,6 +121,16 @@ impl Write for SharedLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .flush()
     }
+
+    /// Formats the whole text and passes it on in one `write_all`, so that no warning, which
+    /// the process's log writes to the same stderr, splits a line.
+    fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+        let text = args.to_string();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_all(text.as_bytes())
+    }
 }
 
 /// A running daemon: the job tools server, the session, the usage polls, the probe timer, and

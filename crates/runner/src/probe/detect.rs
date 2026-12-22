@@ -9,7 +9,7 @@
 //! - **`env`:** known, with no version, when the setup's environment sets the variable to
 //!   something.
 //! - **`script`:** `sh -c <script>` through [`usage::run`]. On exit 0, its standard output is
-//!   the domain [`ProbeValue`] in its JSON form: `"unknown"`, or `{"known": {"version": …,
+//!   a result in its JSON form ([`super::result_of`]): `"unknown"`, or `{"known": {"version": …,
 //!   "facts": {…}}}` with facts that are booleans, integers or strings. Any other output is
 //!   `unknown`.
 //!
@@ -23,10 +23,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use mintswarm_config::{DetectMethod, ProbeDefinition};
-use mintswarm_domain::probe::ProbeValue;
+use mintswarm_proto::runner::v1::probe_result;
 use mintswarm_rules::glob::Glob;
 use regex::Regex;
 
+use super::result_of;
 use crate::harness::usage::{self, Exit, Setup};
 
 /// The characters that make a `path` a glob.
@@ -49,7 +50,7 @@ pub(super) async fn detect(
     definition: &ProbeDefinition,
     deadline: Instant,
     setup: &Setup,
-) -> ProbeValue {
+) -> probe_result::Result {
     for method in definition.detect() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -70,35 +71,40 @@ pub(super) async fn detect(
                 let environment = setup.environment.clone();
                 tokio::task::spawn_blocking(move || find_path(&pattern, &environment, deadline))
                     .await
-                    .unwrap_or(ProbeValue::Unknown)
+                    .unwrap_or_else(|_| unknown())
             }
             DetectMethod::Env { env } => env_value(env, &setup.environment),
             DetectMethod::Script { script } => run_script(script, &setup).await,
         };
-        if matches!(value, ProbeValue::Known { .. }) {
+        if matches!(value, probe_result::Result::Known(_)) {
             return value;
         }
     }
-    ProbeValue::Unknown
+    unknown()
+}
+
+/// `unknown`.
+fn unknown() -> probe_result::Result {
+    probe_result::Result::Unknown(probe_result::Unknown {})
 }
 
 /// A known value with `version` and no facts.
-fn known(version: Option<String>) -> ProbeValue {
-    ProbeValue::Known {
+fn known(version: Option<String>) -> probe_result::Result {
+    probe_result::Result::Known(probe_result::Known {
         version,
         facts: BTreeMap::new(),
-    }
+    })
 }
 
 /// The `command` method.
-async fn run_command(command: &str, version_regex: &str, setup: &Setup) -> ProbeValue {
+async fn run_command(command: &str, version_regex: &str, setup: &Setup) -> probe_result::Result {
     // The definition was checked for shape only; a regex that does not compile finds nothing.
     let Ok(regex) = Regex::new(version_regex) else {
-        return ProbeValue::Unknown;
+        return unknown();
     };
     let run = usage::run("sh", &["-c", command], setup).await;
     if run.exit != Exit::Status(Some(0)) {
-        return ProbeValue::Unknown;
+        return unknown();
     }
     [&run.raw.stdout, &run.raw.stderr]
         .into_iter()
@@ -107,25 +113,25 @@ async fn run_command(command: &str, version_regex: &str, setup: &Setup) -> Probe
             let version = regex.captures(&text)?.get(1)?.as_str().to_owned();
             (!version.is_empty()).then(|| known(Some(version)))
         })
-        .unwrap_or(ProbeValue::Unknown)
+        .unwrap_or_else(unknown)
 }
 
 /// The `env` method.
-fn env_value(name: &str, environment: &BTreeMap<OsString, OsString>) -> ProbeValue {
+fn env_value(name: &str, environment: &BTreeMap<OsString, OsString>) -> probe_result::Result {
     match environment.get(&OsString::from(name)) {
         Some(value) if !value.is_empty() => known(None),
-        _ => ProbeValue::Unknown,
+        _ => unknown(),
     }
 }
 
 /// The `script` method.
-async fn run_script(script: &str, setup: &Setup) -> ProbeValue {
+async fn run_script(script: &str, setup: &Setup) -> probe_result::Result {
     let run = usage::run("sh", &["-c", script], setup).await;
     if run.exit != Exit::Status(Some(0)) {
-        return ProbeValue::Unknown;
+        return unknown();
     }
     let text = String::from_utf8_lossy(&run.raw.stdout);
-    serde_json::from_str(text.trim()).unwrap_or(ProbeValue::Unknown)
+    result_of(text.trim()).unwrap_or_else(|_| unknown())
 }
 
 /// The `path` method, walking no longer than `deadline`.
@@ -133,13 +139,13 @@ fn find_path(
     pattern: &str,
     environment: &BTreeMap<OsString, OsString>,
     deadline: Instant,
-) -> ProbeValue {
+) -> probe_result::Result {
     let Some(pattern) = expand_home(pattern, environment) else {
-        return ProbeValue::Unknown;
+        return unknown();
     };
     if !pattern.starts_with('/') {
         // Probes run in `/`, so a relative path names nothing a definition can mean.
-        return ProbeValue::Unknown;
+        return unknown();
     }
     let found = match pattern.find(GLOB_CHARS) {
         None => Path::new(&pattern).symlink_metadata().is_ok(),
@@ -154,11 +160,7 @@ fn find_path(
             walk(&PathBuf::from(root), &Glob::new(&pattern), depth, deadline)
         }
     };
-    if found {
-        known(None)
-    } else {
-        ProbeValue::Unknown
-    }
+    if found { known(None) } else { unknown() }
 }
 
 /// `pattern` with a leading `~/` replaced by the environment's `HOME`; `None` when it has none.

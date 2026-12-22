@@ -47,7 +47,7 @@ as they are:
    worktree, with the same --plan, --components, --base, --head and --facts
    as below;
 4. delete any earlier landing.md, then run the landing stage
-   (.mintswarm/stages/landing.md), which writes a fresh landing.md; except
+   (.mintswarm/pipelines/agents/landing.md), which writes a fresh landing.md; except
    under `dangerously-auto`, which runs no landing stage;
 5. run the landing decision as `bash <work-branch checkout>/.mintswarm/
    dogfood/runner-at-base.sh --head origin/<work branch> landing-decision
@@ -136,7 +136,11 @@ The decision
 layer is usable, else none; the judgement layer; min_confidence), under
 `shadow` and `judged`: `auto` only for a clean floor and a usable judgement
 with no hard trigger and a confidence of at least min_confidence; otherwise
-`human`. Under `dangerously-auto` the floor is the only layer: `would_be` is
+`human`. The runner's `tool landing-decision`, which the landing sequence runs,
+also applies the steer verdicts: a hit of the floor rule `steers` stops
+counting once each steer is followed, and a steer without a `followed` verdict
+gives `human` on a clean floor too ("Steer verdicts" in landing/README.md).
+This script reads no steer verdict. Under `dangerously-auto` the floor is the only layer: `would_be` is
 `auto` exactly when the floor layer is usable and clean, and the judgement
 layer is `not-run`, with an empty `path`, null `sha256`, `confidence` and
 `band` and empty lists.

@@ -30,10 +30,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hyper_util::rt::TokioIo;
-use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RevId};
-use mintswarm_domain::plane::{
-    CredentialBinding, CredentialFence, CredentialRequest, CredentialTarget, Fence,
-};
 use mintswarm_proto::fakes::plane::{
     CredentialFault, DEV_RUNNER_ID, FakePlane, RunningFakePlane, SeededLease,
 };
@@ -41,13 +37,15 @@ use mintswarm_proto::runner::local::v1::job_tools_service_client::JobToolsServic
 use mintswarm_proto::runner::local::v1::{
     PlaneConnectionState, ProjectFactsRequest, ProjectRepository as LocalRepository, StatusRequest,
 };
+use mintswarm_proto::runner::v1::credential_request::Binding;
 use mintswarm_proto::runner::v1::{
-    self as wire, MemoryStoreLocation, PlaneAttemptState, ProjectRepository, probe_result,
+    self as wire, MemoryStoreLocation, PlaneAttemptState, ProjectRepository, credential_target,
+    probe_result,
 };
 use mintswarm_runner::daemon::session::{
     Backoff, CredentialError, Session, SessionConfig, SessionState, Status,
 };
-use mintswarm_runner::daemon::{self, Daemon, DaemonError};
+use mintswarm_runner::daemon::{self, Daemon, DaemonError, SharedLog};
 use mintswarm_runner::probe::{self, Capabilities};
 use mintswarm_runner::runner_dir::{self, claim};
 use rustix::process::{Pid, Signal};
@@ -270,6 +268,107 @@ async fn the_binary_run_connects_to_the_plane_in_runner_yaml() {
     assert!(calls.authenticate >= 1, "{calls:?}");
 }
 
+/// A destination that records each write by itself.
+#[derive(Clone, Default)]
+struct Writes(Arc<Mutex<Vec<String>>>);
+
+impl Write for Writes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(String::from_utf8(buf.to_vec()).unwrap());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_line_of_the_shared_log_is_one_write() {
+    let writes = Writes::default();
+    let mut log = SharedLog::new(writes.clone());
+    writeln!(
+        log,
+        "mintswarm-runner: running in {}",
+        Path::new("/runner").display()
+    )
+    .unwrap();
+    assert_eq!(
+        *writes.0.lock().unwrap(),
+        ["mintswarm-runner: running in /runner\n"]
+    );
+}
+
+/// The real `git` on this process's `PATH`.
+fn real_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("a PATH");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git is on the PATH")
+}
+
+#[tokio::test]
+async fn the_binary_run_writes_a_warning_to_its_log_and_its_ready_line_whole() {
+    let plane = seeded().start().await.unwrap();
+    let (tmp, dir) = runner_dir(plane.url());
+    let bin = tmp.path().join("bin");
+    // A `git` that gives no version, so the probe leaves the version unknown.
+    std::fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    std::fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && exit 1\nexec '{}' \"$@\"\n",
+            real_git().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new(BIN)
+        .arg("run")
+        .current_dir(&dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let _running = Running(Some(child));
+    let ready = format!("mintswarm-runner: running in {}", dir.display());
+    let lines = tokio::task::spawn_blocking(move || {
+        let mut lines = Vec::new();
+        for line in BufReader::new(stderr).lines() {
+            let line = line.unwrap();
+            let last = line == ready;
+            lines.push(line);
+            if last {
+                return lines;
+            }
+        }
+        panic!("run did not write its ready line: {lines:?}");
+    });
+    let lines = tokio::time::timeout(BOUND, lines)
+        .await
+        .expect("run writes its ready line within the bound")
+        .unwrap();
+    let warnings: Vec<serde_json::Value> = lines
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert_eq!(warnings.len(), 1, "{lines:?}");
+    assert_eq!(warnings[0]["level"], "WARN", "{lines:?}");
+    assert_eq!(
+        warnings[0]["target"], "mintswarm_runner::memory::store",
+        "{lines:?}"
+    );
+    assert!(warnings[0]["at"].is_string(), "{lines:?}");
+}
+
 #[tokio::test]
 async fn the_daemon_reconnects_after_the_plane_restarts_on_the_same_address() {
     // A child another test is spawning may hold a copy of the stopped plane's listening socket.
@@ -302,54 +401,63 @@ async fn the_daemon_reconnects_after_the_plane_restarts_on_the_same_address() {
     assert_eq!(facts.memory_store, Some(memory_store()));
 }
 
-fn fence() -> CredentialFence {
-    CredentialFence {
-        job: JobId(JOB.to_owned()),
-        fence: Fence {
-            attempt: AttemptId(ATTEMPT.to_owned()),
-            lease_epoch: LeaseEpoch(EPOCH),
-        },
+fn fence() -> wire::CredentialFence {
+    wire::CredentialFence {
+        job_id: JOB.to_owned(),
+        attempt_id: ATTEMPT.to_owned(),
+        lease_epoch: EPOCH,
     }
 }
 
-fn push() -> CredentialRequest {
-    CredentialRequest {
-        target: CredentialTarget::MemoryStore,
-        fence: Some(fence()),
-        binding: CredentialBinding::Push {
+/// A request on the memory store for `binding`, under `fence` when given.
+fn memory_store_request(
+    fence: Option<wire::CredentialFence>,
+    binding: Binding,
+) -> wire::CredentialRequest {
+    wire::CredentialRequest {
+        request_id: String::new(),
+        target: Some(wire::CredentialTarget {
+            place: Some(credential_target::Place::MemoryStore(
+                wire::MemoryStoreTarget {},
+            )),
+        }),
+        fence,
+        binding: Some(binding),
+    }
+}
+
+fn push() -> wire::CredentialRequest {
+    memory_store_request(
+        Some(fence()),
+        Binding::Push(wire::PushBinding {
             branch: "mintswarm-memory/1".to_owned(),
-            commit: RevId("a".repeat(40)),
-            expected_remote_head: Some(RevId("b".repeat(40))),
+            commit: "a".repeat(40),
+            expected_remote_head: Some("b".repeat(40)),
             changes_bundle_sha256: "3".repeat(64),
-        },
-    }
+        }),
+    )
 }
 
-fn fetch() -> CredentialRequest {
-    CredentialRequest {
-        target: CredentialTarget::MemoryStore,
-        fence: None,
-        binding: CredentialBinding::Fetch,
-    }
+fn fetch() -> wire::CredentialRequest {
+    memory_store_request(None, Binding::Fetch(wire::FetchBinding {}))
 }
 
-fn open_pull_request() -> CredentialRequest {
-    CredentialRequest {
-        target: CredentialTarget::MemoryStore,
-        fence: None,
-        binding: CredentialBinding::OpenPullRequest {
+fn open_pull_request() -> wire::CredentialRequest {
+    memory_store_request(
+        None,
+        Binding::OpenPullRequest(wire::OpenPullRequestBinding {
             head_branch: "mintswarm-memory/1".to_owned(),
             base_branch: "memory".to_owned(),
-            head_commit: RevId("a".repeat(40)),
-        },
-    }
+            head_commit: "a".repeat(40),
+        }),
+    )
 }
 
 /// A push fenced by a lease the plane does not hold, which it denies.
-fn stale_push() -> CredentialRequest {
+fn stale_push() -> wire::CredentialRequest {
     let mut request = push();
     if let Some(fence) = &mut request.fence {
-        fence.fence.lease_epoch = LeaseEpoch(EPOCH + 1);
+        fence.lease_epoch = EPOCH + 1;
     }
     request
 }

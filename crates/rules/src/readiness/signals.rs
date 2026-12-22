@@ -408,8 +408,8 @@ fn architecture_docs(context: &Context<'_>) -> Vec<String> {
     )]
 }
 
-/// Whether the renderer reads or owns `path`: `.mintswarm/stages/*.md`,
-/// `.mintswarm/stages/fragments/*.md` or `.claude/agents/msw-*.md`.
+/// Whether the renderer reads or owns `path`: `.mintswarm/pipelines/agents/*.md`,
+/// `.mintswarm/pipelines/fragments/*.md` or `.claude/agents/msw-*.md`.
 pub fn drift_scope(path: &str) -> bool {
     if let Some(rest) = path.strip_prefix(STAGE_FRAGMENTS) {
         return !rest.contains('/') && star_match("*.md", rest);

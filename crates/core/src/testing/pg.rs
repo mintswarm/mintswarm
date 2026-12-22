@@ -39,6 +39,8 @@ mod command;
 mod container;
 mod discovery;
 mod error;
+#[cfg(test)]
+pub(crate) mod silent;
 mod watchdog;
 
 use std::future::Future;
@@ -308,32 +310,10 @@ async fn connect(config: &Config) -> Result<Client, PgHarnessError> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
-
+    use super::silent::{GREETING, silent_server};
     use super::*;
 
-    /// `AuthenticationOk` and `ReadyForQuery`: all a client needs to count as connected.
-    const GREETING: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
     const SHORT: Duration = Duration::from_millis(200);
-
-    /// The settings for a server that accepts every connection, sends `greeting` and then never
-    /// answers.
-    async fn silent_server(greeting: &'static [u8]) -> Config {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                socket.write_all(greeting).await.unwrap();
-                held.push(socket);
-            }
-        });
-        let mut config = Config::new();
-        config.host("127.0.0.1").port(port).user("postgres");
-        config
-    }
 
     #[track_caller]
     fn assert_gave_up_on(err: &PgHarnessError, expected: &str) {
@@ -346,7 +326,7 @@ mod tests {
     #[tokio::test]
     async fn a_silent_server_is_never_ready() {
         for greeting in [b"", GREETING] {
-            let config = silent_server(greeting).await;
+            let config = silent_server(greeting).await.config().clone();
             let err = wait_ready(&config, None, None, None, SHORT, SHORT * 2)
                 .await
                 .unwrap_err();
@@ -359,7 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_step_a_silent_server_holds_up_is_named() {
-        let config = silent_server(GREETING).await;
+        let config = silent_server(GREETING).await.config().clone();
         let client = connect(&config).await.unwrap();
         let err = create(&client, "never", SHORT).await.unwrap_err();
         assert_gave_up_on(&err, "CREATE DATABASE");

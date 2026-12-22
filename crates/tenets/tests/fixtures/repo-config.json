@@ -269,7 +269,8 @@
       "paths": [
         ".claude/agents/**",
         ".mintswarm/stages.md",
-        ".mintswarm/stages/**",
+        ".mintswarm/pipelines/agents/**",
+        ".mintswarm/pipelines/fragments/**",
         ".mintswarm/tenets.yaml",
         ".mintswarm/tenets/**",
         ".mintswarm/glossary.yaml",
@@ -399,7 +400,7 @@
           "packaging/launchd/mintswarm-runner.plist"
         ],
         "mintswarm-rules": [
-          ".mintswarm/stages/landing.md"
+          ".mintswarm/pipelines/agents/landing.md"
         ]
       },
       "run": [
@@ -412,7 +413,8 @@
           "command": "python3 .mintswarm/dogfood/render-agents.py --check",
           "paths": [
             ".mintswarm/dogfood/render-agents.py",
-            ".mintswarm/stages/**",
+            ".mintswarm/pipelines/agents/**",
+            ".mintswarm/pipelines/fragments/**",
             ".claude/agents/**"
           ]
         },
@@ -466,7 +468,8 @@
             ".mintswarm/dogfood/save-output.py",
             ".mintswarm/dogfood/errors.py",
             ".mintswarm/stages.md",
-            ".mintswarm/stages/**",
+            ".mintswarm/pipelines/agents/**",
+            ".mintswarm/pipelines/fragments/**",
             "crates/domain/tests/fixtures/result-blocks/**",
             "api/proto/mintswarm/runner/v1/artefact.proto"
           ]
@@ -482,7 +485,8 @@
             ".mintswarm/dogfood/save-output.py",
             ".mintswarm/dogfood/errors.py",
             ".mintswarm/stages.md",
-            ".mintswarm/stages/**",
+            ".mintswarm/pipelines/agents/**",
+            ".mintswarm/pipelines/fragments/**",
             "crates/domain/tests/fixtures/result-blocks/**",
             "api/proto/mintswarm/runner/v1/artefact.proto"
           ]
@@ -564,9 +568,9 @@
           "command": "python3 .mintswarm/dogfood/landing/judgement-selftest.py",
           "paths": [
             ".mintswarm/dogfood/**",
-            ".mintswarm/stages/landing.md",
-            ".mintswarm/stages/assess.md",
-            ".mintswarm/stages/assess-decomposition.md"
+            ".mintswarm/pipelines/agents/landing.md",
+            ".mintswarm/pipelines/agents/assess.md",
+            ".mintswarm/pipelines/agents/assess-decomposition.md"
           ]
         },
         {
@@ -594,7 +598,8 @@
           "command": "python3 .mintswarm/dogfood/github/ancestor-decisions-selftest.py",
           "paths": [
             ".mintswarm/dogfood/**",
-            ".mintswarm/stages/**"
+            ".mintswarm/pipelines/agents/**",
+            ".mintswarm/pipelines/fragments/**"
           ]
         },
         {
@@ -619,7 +624,8 @@
           "command": "python3 .mintswarm/dogfood/readiness/selftest.py",
           "paths": [
             ".mintswarm/dogfood/**",
-            ".mintswarm/stages/**",
+            ".mintswarm/pipelines/agents/**",
+            ".mintswarm/pipelines/fragments/**",
             ".claude/agents/**"
           ]
         },
@@ -706,8 +712,8 @@
             "api/proto/mintswarm/runner/v1/**",
             ".mintswarm/config.yaml",
             ".mintswarm/stages.md",
-            ".mintswarm/stages/README.md",
-            ".mintswarm/stages/assess.md",
+            ".mintswarm/pipelines/agents/README.md",
+            ".mintswarm/pipelines/agents/assess.md",
             ".mintswarm/dogfood/README.md",
             ".mintswarm/dogfood/github/README.md",
             ".mintswarm/dogfood/landing/README.md",
@@ -853,13 +859,14 @@
         },
         {
           "name": "sync-check",
-          "command": "cargo build --locked -p mintswarm-runner && printf '%s\\n' 'agents generator .mintswarm/dogfood/render-agents.py' 'dockerignore includes Cargo.toml' 'dockerignore includes Cargo.lock' 'dockerignore includes rust-toolchain.toml' 'dockerignore includes .cargo/config.toml' 'dockerignore includes crates' 'dockerignore includes xtask' 'dockerignore includes api/proto' > build/sync-check.expected && set -o pipefail && build/target/debug/mintswarm-runner tool check sync --stages .mintswarm/stages.md --stage-dir .mintswarm/stages --agents .claude/agents --runner-sources crates/runner --cargo-toml Cargo.toml --toolchain rust-toolchain.toml --dockerignore .dockerignore | diff -u build/sync-check.expected -",
+          "command": "cargo build --locked -p mintswarm-runner && printf '%s\\n' 'agents generator .mintswarm/dogfood/render-agents.py' 'dockerignore includes Cargo.toml' 'dockerignore includes Cargo.lock' 'dockerignore includes rust-toolchain.toml' 'dockerignore includes .cargo/config.toml' 'dockerignore includes crates' 'dockerignore includes xtask' 'dockerignore includes api/proto' > build/sync-check.expected && set -o pipefail && build/target/debug/mintswarm-runner tool check sync --stages .mintswarm/stages.md --stage-dir .mintswarm/pipelines/agents --fragment-dir .mintswarm/pipelines/fragments --agents .claude/agents --runner-sources crates/runner --cargo-toml Cargo.toml --toolchain rust-toolchain.toml --dockerignore .dockerignore | diff -u build/sync-check.expected -",
           "crates": [
             "mintswarm-runner"
           ],
           "paths": [
             ".mintswarm/stages.md",
-            ".mintswarm/stages/**",
+            ".mintswarm/pipelines/agents/**",
+            ".mintswarm/pipelines/fragments/**",
             ".claude/agents/**",
             "crates/runner/**",
             ".dockerignore"
@@ -968,7 +975,8 @@
         ".claude/settings.json",
         ".mintswarm/config.yaml",
         ".mintswarm/stages.md",
-        ".mintswarm/stages/**",
+        ".mintswarm/pipelines/agents/**",
+        ".mintswarm/pipelines/fragments/**",
         ".claude/agents/**",
         ".mintswarm/dogfood/render-agents.py",
         ".mintswarm/dogfood/landing/**",

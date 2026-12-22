@@ -2,7 +2,8 @@
 //! writes them with the jobs ([`RecordWriter`]), and the one deletion writes how each of them
 //! ended ([`delete_in`], [`write_outcome_in`]). Both run in the caller's locked transaction, and
 //! report to it each interaction they open, end or leave with no blocker, for the job-log rows
-//! [`LockedTx::finish`] appends.
+//! [`LockedTx::finish`] appends. Both also plan the assignment job of an interaction that assigns
+//! someone ([`plan_for_in`]).
 
 use mintswarm_domain::ids::{InteractionId, RunId};
 use mintswarm_domain::interaction::{EndingRule, Extent, InteractionEnding};
@@ -12,6 +13,7 @@ use mintswarm_proto::job::queue::{NewJobScope, NewWorkItem};
 use mintswarm_proto::job::v1::InteractionKind;
 use uuid::Uuid;
 
+use super::assignees::plan_for_in;
 use super::locked::LockedTx;
 use super::postgres::{ChargedJob, JobRefusal, PgJobQueueError, seconds};
 use super::rows::{self, get, job_id, job_key, json_text, to_bigint};
@@ -61,7 +63,8 @@ pub(super) struct RecordWriter {
 }
 
 impl RecordWriter {
-    /// Writes `record` for the job `key` of `kind` in `scope`, in the open transaction.
+    /// Writes `record` for the job `key` of `kind` in `scope`, in the open transaction, and plans
+    /// its issue's assignment job when it assigns someone.
     pub(super) async fn write(
         &mut self,
         tx: &LockedTx,
@@ -112,7 +115,7 @@ impl RecordWriter {
         .await?;
         self.newest = Some(id);
         tx.interaction_opened(key);
-        Ok(())
+        plan_for_in(tx, id).await
     }
 }
 
@@ -165,7 +168,8 @@ pub(super) fn check_reason(
 }
 
 /// Writes `outcome` as the ending of the interaction `id` of job `key`, in the open transaction.
-/// Every ending is written here, in the transaction that deletes the interaction's job.
+/// Every ending is written here, in the transaction that deletes the interaction's job, and plans
+/// its issue's assignment job when the interaction assigned someone.
 pub(super) async fn write_outcome_in(
     tx: &LockedTx,
     key: i64,
@@ -188,7 +192,7 @@ pub(super) async fn write_outcome_in(
     )
     .await?;
     tx.interaction_ended(key);
-    Ok(())
+    plan_for_in(tx, id).await
 }
 
 /// Gives a new `open_since` to those of the jobs `keys` that are left with no blocker, and returns

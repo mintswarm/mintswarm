@@ -1,24 +1,28 @@
 //! The data keys of an assessment's and a landing document's frontmatter: the envelope, which
 //! carries the judgement's confidence, band, hard triggers, decisive reason and doubts, and the
-//! safety verdicts beside it, one or more per protected path or waived hard trigger. The proto
-//! `AssessmentData` and `LandingData` are the source of the generated schemas; these types read
-//! the same keys, and `crates/proto/tests/frontmatter.rs` keeps the two in agreement.
+//! safety verdicts beside it, one or more per protected path, gate change of a plan or waived hard
+//! trigger. A landing document also carries a steer verdict per steer given after the plan's
+//! approval. The proto `AssessmentData` and `LandingData` are the source of the generated schemas;
+//! these types read the same keys, and `crates/proto/tests/frontmatter.rs` keeps the two in
+//! agreement.
 //!
 //! The envelope has a third holder: [`VerdictData`], the data of a `verdict`, the data-only kind
-//! an assessing action outputs, which binds the same envelope to the revision it judged. The proto
-//! `VerdictData` is the source of its generated schema, and `crates/proto/tests/approval_kinds.rs`
-//! keeps the two in agreement.
+//! an assessing action outputs, which binds the same envelope and the safety verdicts beside it to
+//! the revision it judged. The proto `VerdictData` is the source of its generated schema, and
+//! `crates/proto/tests/approval_kinds.rs` keeps the two in agreement.
 //!
 //! The domain refuses what the schemas cannot: a `complete` reply without an envelope
 //! (`read_kind` checks it against the header's status), a band that is none of the five
 //! [`Band`] identifiers and a safety verdict's result that is no [`SafetyResult`], which the
-//! schema reads as strings, and a safety verdict that [`SafetyVerdict::problem`] refuses. The
+//! schema reads as strings, and a safety verdict that [`SafetyVerdict::problem`] refuses. It
+//! refuses a steer verdict's result that is no [`SteerResult`], one that [`SteerVerdict::problem`]
+//! refuses, and two verdicts on one steer in the same way. The
 //! rules that tie the fields together, such as the confidence lying within its band's range or
 //! which subjects need a safe verdict, are the readers' own.
 
 use serde::{Deserialize, Serialize};
 
-use crate::question::null_as_default;
+use crate::reading::null_as_default;
 use crate::records::{Band, Doubt};
 
 /// The judgement an assessment, a landing document or a verdict carries under `envelope`.
@@ -48,11 +52,13 @@ pub enum SafetyResult {
     Unsafe,
 }
 
-/// A judge's verdict on a change to protected paths, or one that fires waived hard triggers.
+/// A judge's verdict on a change to protected paths, on gate changes of a plan, or on a change that
+/// fires waived hard triggers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SafetyVerdict {
-    /// The exact paths or hard trigger identifiers the verdict is about.
+    /// The exact paths, hard trigger identifiers or own texts of a plan's gate change entries the
+    /// verdict is about.
     pub subjects: Vec<String>,
     pub result: SafetyResult,
     /// Why; for an unsafe result, the flaw and its place, or what must be shown.
@@ -72,6 +78,54 @@ impl SafetyVerdict {
             Some("has a blank subject")
         } else if self.reason.trim().is_empty() {
             Some("has a blank reason")
+        } else {
+            None
+        }
+    }
+}
+
+/// What a steer verdict says of its steer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerResult {
+    /// The change does all the steer asks, or the steer asks nothing.
+    Followed,
+    /// A trusted person's steer asks for something the change does not do in full.
+    NotFollowed,
+    /// The steer is a person's to settle, or the judge cannot tell.
+    ForAPerson,
+}
+
+impl SteerResult {
+    /// The result as the documents and the records write it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Followed => "followed",
+            Self::NotFollowed => "not_followed",
+            Self::ForAPerson => "for_a_person",
+        }
+    }
+}
+
+/// The landing judge's verdict on one steer given after the plan's approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteerVerdict {
+    /// The steer's URL, as the landing facts give it.
+    pub steer: String,
+    pub result: SteerResult,
+    /// What shows the result; for a steer that is not followed, what it asks, what the change
+    /// lacks and where.
+    pub evidence: String,
+}
+
+impl SteerVerdict {
+    /// Why the verdict is unusable: a blank steer or blank evidence.
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.steer.trim().is_empty() {
+            Some("has a blank steer")
+        } else if self.evidence.trim().is_empty() {
+            Some("has blank evidence")
         } else {
             None
         }
@@ -100,12 +154,17 @@ pub struct LandingData {
     /// The safety verdicts; absent or `null` reads as none.
     #[serde(default, deserialize_with = "null_as_default")]
     pub safety_verdicts: Vec<SafetyVerdict>,
+    /// The steer verdicts; absent or `null` reads as none.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub steer_verdicts: Vec<SteerVerdict>,
 }
 
-/// The data of a `verdict`: the one envelope, unchanged, bound to the revision it judged.
+/// The data of a `verdict`: the one envelope, unchanged, and the safety verdicts beside it, bound
+/// to the revision it judged.
 ///
 /// The envelope is required and never `null`, as the rule table refuses; the verdict's reader,
-/// `check_verdict`, checks the rules that tie the envelope's fields together.
+/// `check_verdict`, checks the rules that tie the envelope's fields together, all but those that
+/// need the judge's list of triggers, and which subjects need a safe verdict.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerdictData {
@@ -113,4 +172,7 @@ pub struct VerdictData {
     pub envelope: AssessmentEnvelope,
     /// The digest of the revision judged, on one line and never empty.
     pub revision: String,
+    /// The safety verdicts; absent or `null` reads as none.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub safety_verdicts: Vec<SafetyVerdict>,
 }

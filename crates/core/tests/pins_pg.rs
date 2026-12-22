@@ -14,11 +14,11 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::STAGE_FILES;
 use mintswarm_core::blob::{BlobStore, PgBlobs};
-use mintswarm_core::executor::pin::{PIN_FAILED, PinHandler};
+use mintswarm_core::executor::pin::{GRANT_DROPPED, PIN_FAILED, PinHandler};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
-use mintswarm_core::job_log::PgJobLog;
+use mintswarm_core::job_log::{JobEvents, PgJobLog, PgJobLogError};
 use mintswarm_core::migrations;
-use mintswarm_core::pins::{ItemPins, PgPins, pin_item};
+use mintswarm_core::pins::{ItemPins, PgPins, PgPinsError, pin_item};
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::host::FakeHost;
@@ -61,7 +61,11 @@ const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n  
 const NEW_SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n  plan-review: { max_rounds: 3 }\n  design-review: { max_rounds: 3 }\n  decomposition-review: { max_rounds: 3 }\n  review: { max_rounds: 5 }\n  landing:\n    mode: human\n    footprint: { lines_factor: 2 }\n";
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 const MAPPING: &str = "kinds:\n  source: labels\n";
-const PLAN_STAGE: &str = "# Plan\n";
+const PLAN_STAGE: &str = "---\nname: plan\ndescription: Plans.\ncapabilities: [read, shell]\n\
+                          tier: strong\n---\n# Plan\n";
+
+const REVIEW_STAGE: &str = "---\nname: review\ndescription: Reviews.\ncapabilities: [read]\n\
+                            tier: strong\n---\n# Review\n";
 
 const UP: &str = include_str!("../migrations/mintswarm/migrations/20261203231555_pins.up.sql");
 const DOWN: &str = include_str!("../migrations/mintswarm/migrations/20261203231555_pins.down.sql");
@@ -69,6 +73,8 @@ const PROGRAM_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.up.sql");
 const PROGRAM_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.down.sql");
+const POLICY_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261220101921_pin_policy.up.sql");
 
 /// The path of the pipeline document the program tests put.
 const PIPELINE: &str = ".mintswarm/pipelines/p.yaml";
@@ -146,7 +152,12 @@ fn serve_on(host: &FakeHost, base: &str, settings_head: &str, settings: &str) {
     host.set_head("o/a", "mintswarm-settings", settings_head);
     host.put_file("o/a", base, ".mintswarm/definitions.yaml", "{}\n");
     host.put_file("o/a", base, ".mintswarm/repositories/o--a.yaml", REPOSITORY);
-    host.put_file("o/a", base, ".mintswarm/stages/plan.md", PLAN_STAGE);
+    host.put_file(
+        "o/a",
+        base,
+        ".mintswarm/pipelines/agents/plan.md",
+        PLAN_STAGE,
+    );
     host.put_file("o/a", settings_head, "settings.yaml", settings);
     host.put_file("o/a", settings_head, "mappings/default.yaml", MAPPING);
 }
@@ -424,6 +435,32 @@ impl Setup {
             .get(0)
     }
 
+    /// The stored `policy_sha256` of `item`.
+    async fn policy_column(&self, item: &WorkItemId) -> Option<String> {
+        self.admin
+            .query_one(
+                "SELECT policy_sha256 FROM mintswarm.work_item_pins WHERE work_item_id = $1",
+                &[&item_key(item)],
+            )
+            .await
+            .expect("the pins are there")
+            .get(0)
+    }
+
+    /// The bodies of the events of `kind`, of every job, in the log's order.
+    async fn bodies(&self, kind: &str) -> Vec<Value> {
+        self.admin
+            .query(
+                "SELECT body FROM mintswarm.job_log WHERE kind = $1 ORDER BY item_seq",
+                &[&kind],
+            )
+            .await
+            .expect("the job log reads")
+            .iter()
+            .map(|row| serde_json::from_slice(row.get(0)).expect("the body is JSON"))
+            .collect()
+    }
+
     /// The ready `pin` jobs a take finds, taken.
     async fn take_pins(&self) -> usize {
         self.queue
@@ -526,9 +563,9 @@ async fn an_absent_stage_file_is_stored_with_a_null_sha256() {
             .expect("the row is there")
             .get(0)
     };
-    assert_eq!(sha256_of("stages/review.md").await, None);
+    assert_eq!(sha256_of("pipelines/agents/review.md").await, None);
     assert_eq!(sha256_of("tenets.yaml").await, None);
-    let plan = sha256_of("stages/plan.md").await;
+    let plan = sha256_of("pipelines/agents/plan.md").await;
     assert_eq!(plan, Some(sha256_hex(PLAN_STAGE.as_bytes())));
     let blobs = PgBlobs::new(setup.pool.clone());
     assert_eq!(
@@ -688,7 +725,8 @@ async fn config_pushed_after_pinning_changes_no_pins_or_rows() {
     let blobs = PgBlobs::new(setup.pool.clone());
     let other = pin_item(&*host, &project_record(), &blobs)
         .await
-        .expect("the new config pins");
+        .expect("the new config pins")
+        .pins;
     assert_ne!(other, before);
     assert!(
         !setup
@@ -765,7 +803,8 @@ async fn a_repin_moves_every_pin_and_row_together() {
     let blobs = PgBlobs::new(setup.pool.clone());
     let first = pin_item(&*serve(), &project_record(), &blobs)
         .await
-        .expect("the item pins");
+        .expect("the item pins")
+        .pins;
     assert_eq!(first.program, None);
     assert!(
         setup
@@ -789,7 +828,8 @@ async fn a_repin_moves_every_pin_and_row_together() {
     );
     let judged = pin_item(&host, &project_record(), &blobs)
         .await
-        .expect("the item pins with a program");
+        .expect("the item pins with a program")
+        .pins;
     assert!(judged.program.is_some());
     assert!(
         setup
@@ -809,9 +849,12 @@ async fn a_repin_moves_every_pin_and_row_together() {
     serve_program_on(&host, BASE, NEW_SETTINGS_HEAD, SETTINGS, "human", &changed);
     let human = pin_item(&host, &project_record(), &blobs)
         .await
-        .expect("the item pins with a program");
+        .expect("the item pins with a program")
+        .pins;
     assert!(human.program.is_some());
     assert_ne!(human.program, judged.program);
+    // The policy has another source, so it is the same.
+    assert_eq!(human.policy, judged.policy);
     assert!(
         setup
             .pins
@@ -830,10 +873,16 @@ async fn a_repin_moves_every_pin_and_row_together() {
 
     let host = FakeHost::new();
     serve_on(&host, NEW_BASE, NEW_SETTINGS_HEAD, NEW_SETTINGS);
-    host.put_file("o/a", NEW_BASE, ".mintswarm/stages/review.md", "# Review\n");
+    host.put_file(
+        "o/a",
+        NEW_BASE,
+        ".mintswarm/pipelines/agents/review.md",
+        REVIEW_STAGE,
+    );
     let mut moved: ItemPins = pin_item(&host, &project_record(), &blobs)
         .await
-        .expect("the item pins again");
+        .expect("the item pins again")
+        .pins;
     assert!(
         setup
             .pins
@@ -848,6 +897,9 @@ async fn a_repin_moves_every_pin_and_row_together() {
         .expect("the pins read")
         .expect("the item is pinned");
     assert_eq!(stored, moved);
+    // The new stage file changes the policy, and the re-pin moves its sha256.
+    assert_ne!(moved.policy, human.policy);
+    assert_eq!(setup.policy_column(&item).await, moved.policy);
     // A re-pin with no pipeline definitions sets the program sha256 back to null.
     assert_eq!(stored.program, None);
     assert_eq!(setup.program_column(&item).await, None);
@@ -895,6 +947,77 @@ async fn a_repin_moves_every_pin_and_row_together() {
 }
 
 #[tokio::test]
+async fn events_are_appended_only_with_the_pins_they_are_about() {
+    let setup = Setup::new().await;
+    let blobs = PgBlobs::new(setup.pool.clone());
+    let pins = pin_item(&*serve(), &project_record(), &blobs)
+        .await
+        .expect("the item pins")
+        .pins;
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let events = JobEvents {
+        job_id: key(&jobs[0]),
+        project_id: Some(ProjectId(PROJECT.into())),
+        issue: Some(IssueNumber(1)),
+        attempt: None,
+        lease_epoch: None,
+        events: vec![
+            ("first".to_owned(), b"1".to_vec()),
+            ("second".to_owned(), b"2".to_vec()),
+        ],
+    };
+    let logged = async || -> i64 {
+        setup
+            .admin
+            .query_one("SELECT count(*) FROM mintswarm.job_log", &[])
+            .await
+            .expect("the log reads")
+            .get(0)
+    };
+    let before = logged().await;
+
+    // An append that fails takes the pins with it.
+    let mut refused = events.clone();
+    refused.issue = Some(IssueNumber(u64::MAX));
+    let error = setup.pins.insert_with(&item, &pins, Some(&refused)).await;
+    assert!(
+        matches!(
+            error,
+            Err(PgPinsError::JobLog(PgJobLogError::OutOfRange(_)))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(setup.stored(&item).await, (0, 0, 0));
+    assert_eq!(logged().await, before);
+
+    // So does a row that cannot be stored, which the events come after.
+    let mut twice = pins.clone();
+    twice.rows.push(twice.rows[0].clone());
+    let error = setup.pins.insert_with(&item, &twice, Some(&events)).await;
+    assert!(matches!(error, Err(PgPinsError::Postgres(_))), "{error:?}");
+    assert_eq!(setup.stored(&item).await, (0, 0, 0));
+    assert_eq!(logged().await, before);
+
+    // Of two writers at once, one writes, and its events are the only ones.
+    let (a, b) = tokio::join!(
+        setup.pins.insert_with(&item, &pins, Some(&events)),
+        setup.pins.insert_with(&item, &pins, Some(&events)),
+    );
+    let wrote = [a, b].map(|wrote| wrote.expect("the insert answers"));
+    assert!(wrote[0] != wrote[1], "{wrote:?}");
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
+    assert_eq!(logged().await, before + 2);
+    let again = setup.pins.insert_with(&item, &pins, Some(&events)).await;
+    assert!(!again.expect("the insert answers"));
+    // Nor does a gone item get any.
+    let gone = WorkItemId("999999".into());
+    let none = setup.pins.insert_with(&gone, &pins, Some(&events)).await;
+    assert!(!none.expect("the insert answers"));
+    assert_eq!(logged().await, before + 2);
+}
+
+#[tokio::test]
 async fn the_pin_handler_pins_again_after_a_clear() {
     let setup = Setup::new().await;
     let host = serve();
@@ -932,7 +1055,8 @@ async fn the_pin_handler_pins_again_after_a_clear() {
     let blobs = PgBlobs::new(setup.pool.clone());
     let fresh = pin_item(&*host, &project_record(), &blobs)
         .await
-        .expect("the new config pins");
+        .expect("the new config pins")
+        .pins;
     assert_eq!(fresh.pins.definitions, RevId(NEW_BASE.to_owned()));
     assert_eq!(fresh.pins.settings, RevId(NEW_SETTINGS_HEAD.to_owned()));
     assert_eq!(
@@ -949,7 +1073,8 @@ async fn pinned_at_is_the_plane_clock() {
     let blobs = PgBlobs::new(setup.pool.clone());
     let pins = pin_item(&*serve(), &project_record(), &blobs)
         .await
-        .expect("the item pins");
+        .expect("the item pins")
+        .pins;
     let clock = async || -> SystemTime {
         setup
             .admin
@@ -1068,7 +1193,7 @@ async fn the_pins_migration_reverts_and_applies_again() {
         setup
             .admin
             .batch_execute(&format!(
-                "SET search_path TO mintswarm; BEGIN; {UP} COMMIT;"
+                "SET search_path TO mintswarm; BEGIN; {UP} {PROGRAM_UP} {POLICY_UP} COMMIT;"
             ))
             .await
             .expect("the up migration applies");
@@ -1249,7 +1374,8 @@ async fn a_later_settings_commit_moves_the_program_only_through_repin() {
     let blobs = PgBlobs::new(setup.pool.clone());
     let moved = pin_item(&*host, &project_record(), &blobs)
         .await
-        .expect("the new settings pin");
+        .expect("the new settings pin")
+        .pins;
     assert_ne!(moved.program, before.program);
     assert!(
         setup
@@ -1296,4 +1422,110 @@ async fn the_pin_program_migration_reverts_and_applies_again() {
             .expect("the up migration applies");
         assert_eq!(column().await, 1, "round {round}");
     }
+}
+
+/// Puts two grants at the settings head of `host` that the policy leaves out, for an agent that
+/// does not exist, and gives their paths, in order.
+fn put_dropped(host: &FakeHost) -> [&'static str; 2] {
+    let paths = [
+        "permissions/nobody/shell/a.yaml",
+        "permissions/nobody/shell/b.yaml",
+    ];
+    for path in paths {
+        let text = "version: 1\neffect: deny\nmatch: rm\n";
+        host.put_file("o/a", SETTINGS_HEAD, path, text);
+    }
+    paths
+}
+
+#[tokio::test]
+async fn the_pin_handler_stores_the_policy_and_logs_each_dropped_grant_once() {
+    let setup = Setup::new().await;
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let host = serve();
+    let paths = put_dropped(&host);
+    let handler = setup.handler(Arc::clone(&host));
+    let (job, result) = setup.run_pin(&handler).await;
+    result.expect("the pin succeeds");
+
+    let pins = setup.pins.get(&item).await.expect("the pins read");
+    let sha256 = pins.and_then(|pins| pins.policy).expect("a policy");
+    assert_eq!(setup.policy_column(&item).await, Some(sha256.clone()));
+    let blobs = PgBlobs::new(setup.pool.clone());
+    let bytes = blobs.get(&sha256).await.expect("the blob store answers");
+    assert_eq!(sha256_hex(&bytes.expect("the policy is stored")), sha256);
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
+
+    let logged = setup.bodies(GRANT_DROPPED).await;
+    let of: Vec<&Value> = logged.iter().map(|body| &body["path"]).collect();
+    assert_eq!(of, paths);
+    assert_eq!(logged[0]["agent"], "nobody");
+    assert_eq!(logged[0]["effect"], "deny");
+    assert_eq!(logged[0]["errors"][0]["code"], "UnknownAgent");
+
+    // A second run of the job, as after a crash before its completion, appends nothing.
+    let done = handler.run(job).await.expect("a pinned item completes");
+    assert_eq!(done.usage, json!({ "written": false }));
+    assert_eq!(setup.bodies(GRANT_DROPPED).await.len(), 2);
+    // A clear takes the policy with the pins.
+    assert!(setup.pins.clear(&item).await.expect("the clear answers"));
+    assert_eq!(setup.pins.get(&item).await.expect("the pins read"), None);
+}
+
+#[tokio::test]
+async fn two_pins_at_once_log_the_dropped_grants_of_one() {
+    let setup = Setup::new().await;
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let host = serve();
+    put_dropped(&host);
+    let first = setup.handler(Arc::clone(&host));
+    let second = setup.handler(host);
+    let filter = TakeFilter {
+        executor: Executor::Plane,
+        runner: None,
+        kinds: Some(vec![Kind::Job(JobKind::Pin)]),
+        limit: 1,
+        retries: RetrySettings::default(),
+    };
+    let holder = Holder::Plane("test".into());
+    let taken = setup.queue.take(filter, holder, Duration::from_secs(30));
+    let job = taken.await.expect("the take answers").remove(0).job;
+    let (a, b) = tokio::join!(first.run(job.clone()), second.run(job));
+    a.expect("the run ends well");
+    b.expect("the run ends well");
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
+    assert_eq!(setup.bodies(GRANT_DROPPED).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_item_with_an_invalid_policy_waits_and_pins_itself_once_it_is_fixed() {
+    let setup = Setup::new().await;
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let host = serve();
+    put_dropped(&host);
+    let path = "permissions/plan/shell/x.yaml";
+    let text = "version: 1\neffect: deny\nmatch: \"git *\"\n";
+    host.put_file("o/a", SETTINGS_HEAD, path, text);
+    let handler = setup.handler(Arc::clone(&host));
+    let (_, result) = setup.run_pin(&handler).await;
+    let (failure, decision) = result.expect_err("the policy does not build");
+    assert_eq!(failure.retry_after, Some(PENDING_RETRY));
+    assert!(matches!(decision, RetryDecision::Retry { .. }));
+    assert_eq!(setup.stored(&item).await, (0, 0, 0));
+    assert_eq!(setup.state(&item).await, QUEUED);
+    let failed = setup.bodies(PIN_FAILED).await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["class"], "policy_invalid");
+    assert_eq!(failed[0]["errors"][0]["file"], path);
+    assert!(setup.bodies(GRANT_DROPPED).await.is_empty());
+
+    host.remove_file("o/a", SETTINGS_HEAD, path);
+    setup.due(&jobs[0]).await;
+    setup.run_pin(&handler).await.1.expect("the pin succeeds");
+    assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
+    assert!(setup.policy_column(&item).await.is_some());
+    assert_eq!(setup.bodies(GRANT_DROPPED).await.len(), 2);
 }

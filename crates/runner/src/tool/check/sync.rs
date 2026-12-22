@@ -1,11 +1,11 @@
-//! `mintswarm-runner tool check sync --stages FILE --stage-dir DIR --agents DIR --runner-sources
-//! DIR --cargo-toml FILE --toolchain FILE --dockerignore FILE`: checks that files which repeat
+//! `mintswarm-runner tool check sync --stages FILE --stage-dir DIR --fragment-dir DIR --agents DIR
+//! --runner-sources DIR --cargo-toml FILE --toolchain FILE --dockerignore FILE`: checks that files which repeat
 //! one another agree. It reads only the files and directories it is given and holds no project's
 //! own values: a gate compares its resolved lines with the values the repository expects.
 //!
 //! - The stage conventions given as `--stages` quote every output rule verbatim.
-//! - Each stage under `--stage-dir`, rendered with its fragments as a Claude agent, equals its
-//!   `msw-<stage>.md` under `--agents`.
+//! - Each stage under `--stage-dir`, rendered with its fragments from `--fragment-dir` as a Claude
+//!   agent, equals its `msw-<stage>.md` under `--agents`.
 //! - No file under `--runner-sources` implements the tracker traits the runner never implements.
 //! - The workspace manifest's `rust-version` equals the toolchain's `channel`, and the Docker
 //!   allowlist denies everything first and lets in every workspace member.
@@ -17,16 +17,16 @@
 //!
 //! - `rules:` the `--stages` file is not UTF-8, or one of [`RULES`] (named by its name),
 //!   [`CONTENT_RULE`] (`content`) or [`EXPECTED_RULE`] (`expected`) is not verbatim in it;
-//! - `stages:` the `--stage-dir` holds no stage (a `*.md` file directly in it, `README.md`
-//!   aside); a stage fails [`parse_stage_definition`], its `name` included; a fragment
-//!   it includes, read from `<stage-dir>/fragments/<name>.md`, cannot be read, fails
-//!   [`fragment_text`] or cannot be spliced in; or a fragment under `<stage-dir>/fragments` is
-//!   included by no stage;
+//! - `stages:` the `--stage-dir` holds no stage (a `*.md` file directly in it that opens with a
+//!   `---` line, `README.md` aside; a `.md` that does not, such as a pack agent fragment, is not
+//!   a stage); a stage fails [`parse_stage_definition`], its `name` included; a fragment it
+//!   includes, read from `<fragment-dir>/<name>.md`, cannot be read, fails [`fragment_text`] or
+//!   cannot be spliced in; or a fragment under `<fragment-dir>` is included by no stage;
 //! - `agents:` a stage has no `msw-<stage>.md` under `--agents`, or an `msw-*.md` there has no
 //!   stage; an agent's second line is not `# Generated from <sources> by <generator>; do not
 //!   edit.`, where `<sources>` is `<stage-dir>/<stage>.md` and then each
-//!   `<stage-dir>/fragments/<f>.md` joined with ` and `, and `<stage-dir>` is the argument as
-//!   given (the working directory stripped when it lies under it); an agent differs from the
+//!   `<fragment-dir>/<f>.md` joined with ` and `, and `<stage-dir>` and `<fragment-dir>` are the
+//!   arguments as given (the working directory stripped when it lies under it); an agent differs from the
 //!   rendering made with its generator, at the line the finding names; or the agents name
 //!   different generators. The per-job `msw-job-*.md` agents of `tool job-agent` are not
 //!   checked;
@@ -45,7 +45,8 @@
 //!
 //! - `agents generator <generator>`, once, when every agent names the same one;
 //! - `data fence <path> <info string>`, one per fenced block whose info string's first word is
-//!   `json` or `yaml`, in a stage (`README.md` aside), then a fragment, then an `msw-*.md` agent
+//!   `json` or `yaml`, in a stage (`README.md` and a `.md` that is not a stage aside), then a
+//!   fragment, then an `msw-*.md` agent
 //!   (`msw-job-*.md` aside),
 //!   each tree in name order and each file in document order. A block inside a fence whose first
 //!   word is `markdown` counts too; a block inside any other fence does not. `<path>` is the
@@ -69,26 +70,27 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{StageFrontmatter, parse_stage_definition};
+use mintswarm_config::{StageFrontmatter, opens_with_frontmatter, parse_stage_definition};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::markdown::{document_lines, scan_fences};
 use mintswarm_rules::output::{CONTENT_RULE, EXPECTED_RULE, RULES};
 
 use super::{file_flags, read};
 use crate::harness::claude::{
-    AGENT_PREFIX, FRAGMENTS, HEADER_BY, HEADER_END, HEADER_START, JOB_AGENT_PREFIX, STAGE_README,
+    AGENT_PREFIX, HEADER_BY, HEADER_END, HEADER_START, JOB_AGENT_PREFIX, STAGE_README,
     claude_agent, first_difference, markdown_files, sources, spliced,
 };
 
 /// The usage line, appended to the argument refusals.
 pub const USAGE: &str = "usage: mintswarm-runner tool check sync --stages FILE --stage-dir DIR \
-                         --agents DIR --runner-sources DIR --cargo-toml FILE --toolchain FILE \
+                         --fragment-dir DIR --agents DIR --runner-sources DIR --cargo-toml FILE --toolchain FILE \
                          --dockerignore FILE";
 
 /// The flags, in the order [`file_flags`] returns their values.
-const FLAGS: [&str; 7] = [
+const FLAGS: [&str; 8] = [
     "--stages",
     "--stage-dir",
+    "--fragment-dir",
     "--agents",
     "--runner-sources",
     "--cargo-toml",
@@ -173,6 +175,7 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     let [
         stages_path,
         stage_dir,
+        fragments_dir,
         agents_dir,
         sources_dir,
         cargo_path,
@@ -187,29 +190,27 @@ fn check(argv: &[OsString], cwd: &Path) -> Result<Report, Unusable> {
     let mut report = Report::default();
     quoted_rules(&stages, &stages_path, &mut report);
     let given = stage_dir.strip_prefix(cwd).unwrap_or(&stage_dir);
-    let stage_files: Vec<String> = markdown_files(&stage_dir, false)
-        .map_err(|error| cannot_read(&stage_dir, &error))?
-        .into_iter()
-        .filter(|file| file != STAGE_README)
-        .collect();
-    let fragments_dir = stage_dir.join(FRAGMENTS);
+    let fragments_given = fragments_dir.strip_prefix(cwd).unwrap_or(&fragments_dir);
+    let mut stage_files: Vec<String> = Vec::new();
+    for file in
+        markdown_files(&stage_dir, false).map_err(|error| cannot_read(&stage_dir, &error))?
+    {
+        if file != STAGE_README && opens_with_frontmatter(&read(&stage_dir.join(&file))?) {
+            stage_files.push(file);
+        }
+    }
     let fragments = markdown_files(&fragments_dir, true)
         .map_err(|error| cannot_read(&fragments_dir, &error))?;
     rendering(
-        &stage_dir,
-        given,
+        (&stage_dir, given),
+        (&fragments_dir, fragments_given),
         &stage_files,
         &fragments,
         &agents_dir,
         &mut report,
     )?;
     data_fences(&stage_dir, given, &stage_files, &mut report)?;
-    data_fences(
-        &fragments_dir,
-        &given.join(FRAGMENTS),
-        &fragments,
-        &mut report,
-    )?;
+    data_fences(&fragments_dir, fragments_given, &fragments, &mut report)?;
     let agents: Vec<String> = markdown_files(&agents_dir, false)
         .map_err(|error| cannot_read(&agents_dir, &error))?
         .into_iter()
@@ -261,12 +262,12 @@ fn cannot_read(path: &Path, error: &std::io::Error) -> Unusable {
     Unusable::new(format!("cannot read {}: {error}", path.display()))
 }
 
-/// The `stages:` and `agents:` findings of the `stage_files` in `stage_dir`, given as `given`,
-/// and the `fragments` in its fragments directory, against the agents in `agents_dir`, and the
-/// `agents generator` line.
+/// The `stages:` and `agents:` findings of the `stage_files` in the stage directory and the
+/// `fragments` in the fragments directory, each a path and the path as given, against the agents
+/// in `agents_dir`, and the `agents generator` line.
 fn rendering(
-    stage_dir: &Path,
-    given: &Path,
+    (stage_dir, given): (&Path, &Path),
+    (fragments_dir, fragments_given): (&Path, &Path),
     stage_files: &[String],
     fragments: &[String],
     agents_dir: &Path,
@@ -277,7 +278,6 @@ fn rendering(
             .stages
             .push(format!("stages: {} holds no stage", stage_dir.display()));
     }
-    let fragments_dir = stage_dir.join(FRAGMENTS);
     let mut included: BTreeSet<String> = BTreeSet::new();
     let mut rendered: Vec<(String, Option<(StageFrontmatter, String)>)> = Vec::new();
     for file in stage_files {
@@ -287,7 +287,7 @@ fn rendering(
         let body = match parse_stage_definition(&stage, &bytes) {
             Ok((frontmatter, body)) => {
                 included.extend(frontmatter.includes.iter().cloned());
-                spliced(Path::new(""), &fragments_dir, &bytes, frontmatter, &body)
+                spliced(Path::new(""), fragments_dir, &bytes, frontmatter, &body)
                     .map_err(|error| format!("stages: {}: {error}", path.display()))
             }
             Err(error) => Err(format!("stages: {}: {error}", path.display())),
@@ -331,7 +331,7 @@ fn rendering(
         };
         let path = agents_dir.join(format!("{AGENT_PREFIX}{stage}.md"));
         let committed = String::from_utf8_lossy(&read(&path)?).into_owned();
-        let sources = sources(given, frontmatter);
+        let sources = sources(given, fragments_given, frontmatter);
         let header = committed.split('\n').nth(1).unwrap_or("");
         let lead = format!("{HEADER_START}{sources}{HEADER_BY}");
         let Some(generator) = header

@@ -1271,12 +1271,13 @@ async fn only_service_kinds_may_lack_a_work_item() {
                 service(JobKind::Sweep, None),
                 service(JobKind::ReconcilePull, None),
                 service(JobKind::PriorityRead, None),
+                service(JobKind::Effect, Some(7)),
             ],
             vec![],
         )
         .await
         .unwrap();
-    assert_eq!(jobs.len(), 5);
+    assert_eq!(jobs.len(), 6);
     let taken = take(&queue, 10, LEASE).await;
     assert!(taken.iter().all(|taken| matches!(
         &taken.job.scope,
@@ -1297,6 +1298,17 @@ async fn only_service_kinds_may_lack_a_work_item() {
         taken
             .iter()
             .any(|taken| taken.job.kind == Kind::Job(JobKind::PriorityRead)),
+        "{taken:?}"
+    );
+    assert!(
+        taken
+            .iter()
+            .any(|taken| taken.job.kind == Kind::Job(JobKind::Effect)
+                && taken.job.scope
+                    == JobScope::Service(ServiceScope {
+                        project: ProjectId(PROJECT.into()),
+                        issue: Some(IssueNumber(7)),
+                    })),
         "{taken:?}"
     );
 
@@ -2556,6 +2568,19 @@ const INTERACTION_RECORDS_UP: &str =
 const INTERACTION_RECORDS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261219165617_interaction_records.down.sql");
 
+/// The migration that adds a pinned work item's policy sha256.
+const PIN_POLICY_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261220101921_pin_policy.up.sql");
+const PIN_POLICY_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261220101921_pin_policy.down.sql");
+
+/// The migration that admits an `effect` job without a work item among the service kinds of
+/// `jobs_service_kind`.
+const EFFECT_KIND_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261220143505_effect_service_kind.up.sql");
+const EFFECT_KIND_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261220143505_effect_service_kind.down.sql");
+
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
 const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
@@ -2679,6 +2704,13 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        EFFECT_KIND_DOWN,
+        "the effect service kind's down migration",
+    )
+    .await;
+    run_migration(&admin, PIN_POLICY_DOWN, "the pin policy's down migration").await;
     run_migration(
         &admin,
         INTERACTION_RECORDS_DOWN,
@@ -2907,6 +2939,13 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         INTERACTION_RECORDS_UP,
         "the interaction records' up migration",
+    )
+    .await;
+    run_migration(&admin, PIN_POLICY_UP, "the pin policy's up migration").await;
+    run_migration(
+        &admin,
+        EFFECT_KIND_UP,
+        "the effect service kind's up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);
@@ -3421,6 +3460,24 @@ async fn schema_ready_needs_the_interaction_records() {
 }
 
 #[tokio::test]
+async fn schema_ready_needs_the_pins_policy_column() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(&admin, PIN_POLICY_DOWN, "the pin policy's down migration").await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(&admin, PIN_POLICY_UP, "the pin policy's up migration").await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
+}
+
+#[tokio::test]
 async fn schema_ready_needs_the_ticket_drafts_table() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
@@ -3493,6 +3550,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
         "the priority reads' up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        EFFECT_KIND_UP,
+        "the effect service kind's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -3519,10 +3582,91 @@ async fn schema_ready_needs_the_priority_read_kind() {
         "the priority reads' up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        EFFECT_KIND_UP,
+        "the effect service kind's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
         .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_effect_service_kind() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        EFFECT_KIND_DOWN,
+        "the effect service kind's down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        EFFECT_KIND_UP,
+        "the effect service kind's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn the_effect_kinds_down_migration_deletes_only_the_effects_without_a_work_item() {
+    let (_db, queue, admin) = setup().await;
+    let service = |kind: JobKind| {
+        let mut job = plane_job(1, kind);
+        job.scope = NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: Some(IssueNumber(7)),
+        });
+        job
+    };
+    let jobs = queue
+        .insert(
+            vec![
+                service(JobKind::Effect),
+                plane_job(1, JobKind::Effect),
+                service(JobKind::Reconcile),
+            ],
+            vec![],
+        )
+        .await
+        .expect("the jobs are stored");
+    run_migration(
+        &admin,
+        EFFECT_KIND_DOWN,
+        "the effect service kind's down migration",
+    )
+    .await;
+    let left: Vec<i64> = admin
+        .query("SELECT id FROM mintswarm.jobs ORDER BY id", &[])
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(left, [key(&jobs[1]), key(&jobs[2])]);
+    assert_check_violation(
+        admin
+            .execute(
+                "INSERT INTO mintswarm.jobs (project_id, issue, kind, executor) \
+                 VALUES ($1, 7, 'JOB_KIND_EFFECT', 'EXECUTOR_PLANE')",
+                &[&PROJECT],
+            )
+            .await,
+        "jobs_service_kind",
+        "an effect without a work item",
+    );
 }
 
 /// Inserts a work-item job of issue `issue` with the priority columns given, as raw SQL that the
@@ -5121,8 +5265,14 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
     for round in 0..2 {
         // The later migrations are reverted first and applied again last, in version order: the
         // job kind names' re-adds the CHECKs the registry's adds, over the generated names, and
-        // the pull request reconcile kind's and the priority reads' re-add `jobs_service_kind`
-        // with their kinds.
+        // the pull request reconcile kind's, the priority reads' and the effect service kind's
+        // re-add `jobs_service_kind` with their kinds.
+        run_migration(
+            &admin,
+            EFFECT_KIND_DOWN,
+            "the effect service kind's down migration",
+        )
+        .await;
         run_migration(
             &admin,
             PRIORITY_READS_DOWN,
@@ -5189,6 +5339,12 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
             &admin,
             PRIORITY_READS_UP,
             "the priority reads' up migration",
+        )
+        .await;
+        run_migration(
+            &admin,
+            EFFECT_KIND_UP,
+            "the effect service kind's up migration",
         )
         .await;
         assert_eq!(catalog_by_name(&admin).await, before, "round {round}");

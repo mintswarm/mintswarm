@@ -1,7 +1,7 @@
 ---
 name: msw-package-request
-description: "Record a mintswarm design or decomposition approval package the session posted by hand as the item's decision request. Use right after posting such a package."
-allowed-tools: Bash(bash .claude/skills/msw-package-request/package-request.sh *)
+description: "Post the approval package of a mintswarm design, or of a decomposition that goes to the maintainer, rendered from its template, and record its request. Use once a design has left its review rounds and its related check, or once msw-judged-decomposition has refused a decomposition."
+allowed-tools: Bash(bash .claude/skills/msw-package-request/package-post.sh *)
 ---
 
 # msw-package-request
@@ -9,13 +9,51 @@ allowed-tools: Bash(bash .claude/skills/msw-package-request/package-request.sh *
 Run:
 
 ```
-bash .claude/skills/msw-package-request/package-request.sh ISSUE design|decomposition PACKAGE_URL
+bash .claude/skills/msw-package-request/package-post.sh ISSUE SLUG design DATA_FILE
+bash .claude/skills/msw-package-request/package-post.sh ISSUE SLUG decomposition NOTE_FILE
 ```
 
-PACKAGE_URL is the comment URL of the approval package the session just posted on the issue (Session procedure in `.mintswarm/dogfood/github/README.md`, step 19 for a design, step 11, item 4, for a decomposition). The script reads the comment through `bot-gh.sh` and, when the bee wrote it and its first line is `<!-- mintswarm: <kind> approval package -->`, records it as the item's `decision_requested` with `tool fact request --kind design_approval --stage design` or `--kind decomposition_approval --stage decompose`, the comment's URL and GitHub's `created_at`. It makes no tracker write.
+The script publishes the job's artefacts from their result records through the publish helper (`.mintswarm/dogfood/github/publish.sh`; identical bytes reuse their round): the design and the analysis, or the decomposition, its assessment and the analysis, recording the decomposition's verdict band as the keeper. Then it renders the package, has `package.py check` read it as the plane does, posts it as the bee, prints `package <URL>` and records the request with `package-request.sh`. It assigns nobody and sets no state: go on with the steps after the package in `.mintswarm/dogfood/design-approval/README.md`, or step 11, item 4, of the Session procedure in `.mintswarm/dogfood/github/README.md`.
 
-**Facts:** one `decision_requested` and the `wait_started` it opens. The judged decomposition path records its own request, so this skill follows only the packages the session posts by hand.
+**DATA_FILE**, for a design, is a JSON file with these keys and no other. Each text is one line of Markdown:
 
-**Refusals:** `not-a-package`, `fact-not-recorded` (the fact was not written; the package stands). Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+- `decisions`: the decisions the design takes, in short, at least one; they stand visible, right above the link to the design;
+- `summary`: the design's summary and goals, at least one text;
+- `decision`, optional: what the approval asks of the maintainer beyond approving, shown on the first line;
+- `revision`, optional, for a revised design: what changed and the change request it answers, at least one text.
 
-Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. Running it again for the same package writes the same fact ids.
+```json
+{"decisions": ["One store per author."], "summary": ["Drafts survive a restart."], "decision": "choose how long drafts are kept."}
+```
+
+**NOTE_FILE**, for a decomposition, is an optional remark in Markdown, shown folded: give `""` for none, or a file with the text of the `package:` line `reclassify split` printed (step 11, item 1).
+
+What a text or a remark may not hold is what `msw-plan-package` lists for its remark.
+
+**Run it for a decomposition** only after `msw-judged-decomposition`: that skill saves the assessment, runs the floor and binds both to the laid-out decomposition. The package shows that assessment's confidence and doubts, and the floor's result from `outputs/floor.json`, or says that the floor gave none.
+
+**Wording:** the packages' text and order are the templates `design.md` and `decomposition.md` under `.mintswarm/pipelines/templates/packages/` of this checkout, with the shared blocks in `parts.md`; edit them to change the next package. The script writes the lines the plane reads: those down to the end of the binding list, and the Commands section `mintswarm-server approvals commands` prints, whose wording is the template `commands.md` under `.mintswarm/pipelines/templates/messages/` of this checkout, or the default built into the binary without one.
+
+**When no package is posted:** a missing file fails before anything is published. A refused text, a template that does not render and a package the plane could not read exit 2, naming the file or the template. Fix it and run the skill again.
+
+**Refusals:**
+
+- `unsafe-verdict`: the decomposition's return for an unsafe verdict is still open (`.mintswarm/dogfood/github/README.md`, "Returned verdicts"); nothing was published.
+- `digest-mismatch`: no assessment that `msw-judged-decomposition` took past its verdict check belongs to the laid-out decomposition, as after a revision; nothing was published. Run the assessment on it, then that skill.
+- `not-a-package`: the posted comment is not the bee's, or does not open with the package's marker; or, with `record`, it is not on the issue.
+- `fact-not-recorded`: the package stands, and only its request is missing.
+- `no-job-dir`.
+
+Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+
+**When only recording failed**, do not run the command above again, since it would post a second package. Run the script's `record` form with the printed URL; it posts and publishes nothing, and running it again writes the same fact ids:
+
+```
+bash .claude/skills/msw-package-request/package-post.sh record ISSUE design|decomposition PACKAGE_URL
+```
+
+**Facts:** one `decision_requested` (`tool fact request --kind design_approval --stage design` or `--kind decomposition_approval --stage decompose`, with the comment's URL and GitHub's `created_at`) and the `wait_started` it opens. The judged decomposition path records its own request.
+
+Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location.
+
+This skill's directory owns `package-record.sh` (the decomposition's publishing and package, shared with msw-judged-decomposition) and `package-request.sh`.

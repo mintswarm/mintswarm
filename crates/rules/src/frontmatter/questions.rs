@@ -21,7 +21,8 @@
 //!
 //! 1. `Why:` and the question's `why`, always;
 //! 2. on a `Must decide` or `Recommended` with options, `Options:` and every option; on an
-//!    `Assumption`, `Alternatives:` and the options its answer does not choose;
+//!    `Assumption` that leaves an option unchosen, `Alternatives:` and the options its answer
+//!    does not choose;
 //! 3. on a `Must decide` with a recommendation, `Recommendation:` and its answer;
 //! 4. `Reason:` and the recommendation's `reason`, whenever there is a recommendation;
 //! 5. `Shape:` and the shape, only where the reading rules would not infer it: always for
@@ -46,8 +47,9 @@
 //! - `open`: the recommendation's free-text `answer`, without a letter.
 //!
 //! **Answers on an `Assumption`**: the chosen options written in full, separated by ` · `, and
-//! the other options under `Alternatives:` in the same form; a `yes_no` assumption answers `yes`
-//! or `no` and gives the other under `Alternatives:`. An assumption is never `open`.
+//! the other options under `Alternatives:` in the same form, a line that appears only when the
+//! assumption leaves an option unchosen; a `yes_no` assumption answers `yes` or `no` and gives
+//! the other under `Alternatives:`. An assumption is never `open`.
 //!
 //! ```text
 //! - **Assumption:** Which reader? → (a) Domain reader: one place
@@ -75,7 +77,7 @@
 //! [`RenderError::Question`](super::RenderError::Question) with its id and the
 //! [`QuestionRule`] it breaks, and nothing is rendered:
 //!
-//! - any of [`Question::violations`];
+//! - any violation [`check::stage_question`](mintswarm_proto::check::stage_question) lists;
 //! - its id is not `q<n>` for the n-th question;
 //! - its text holds ` → `;
 //! - an option id that is not one or more lower-case ASCII letters;
@@ -131,9 +133,10 @@
 
 use std::fmt;
 
-use mintswarm_domain::{
-    Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation, Recommendation,
-    Reference, ReferenceKind,
+use mintswarm_proto::check::{QuestionViolation, stage_question};
+use mintswarm_proto::runner::v1::{
+    Question, QuestionKind, QuestionOption, QuestionRecommendation, QuestionReference,
+    QuestionReferenceKind, QuestionShape,
 };
 
 use super::{Document, RenderError};
@@ -262,8 +265,9 @@ pub fn bullets(questions: &[Question]) -> Result<String, RenderError> {
 fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule> {
     check(index, question)?;
     let recommendation = question.recommendation.as_ref();
-    let (marker, assumption) = match question.kind {
-        QuestionKind::MustDecide => ("Must decide", false),
+    let (marker, assumption) = match question.kind() {
+        // Both readers refuse an unspecified kind, so it never reaches a bullet.
+        QuestionKind::MustDecide | QuestionKind::Unspecified => ("Must decide", false),
         QuestionKind::Recommended => ("Recommended", false),
         QuestionKind::Assumption => ("Assumption", true),
     };
@@ -278,7 +282,7 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
                 id: question.id.clone(),
             },
         ))?;
-        let (answer, alternatives) = if question.shape == QuestionShape::YesNo {
+        let (answer, alternatives) = if question.shape() == QuestionShape::YesNo {
             let answer = recommendation.choice.join("");
             let other = if answer == "yes" { "no" } else { "yes" };
             (answer, other.to_owned())
@@ -290,14 +294,16 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
         };
         head.push_str(ARROW);
         head.push_str(&answer);
-        lines.push(format!("  - Alternatives: {alternatives}"));
+        if !alternatives.is_empty() {
+            lines.push(format!("  - Alternatives: {alternatives}"));
+        }
     } else {
         if !question.options.is_empty() {
             lines.push(format!("  - Options: {}", options(&question.options)));
         }
         if let Some(recommendation) = recommendation {
             let answer = restated(question, recommendation);
-            if question.kind == QuestionKind::Recommended {
+            if question.kind() == QuestionKind::Recommended {
                 head.push_str(ARROW);
                 head.push_str(&answer);
             } else {
@@ -309,10 +315,10 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
         lines.push(format!("  - Reason: {}", recommendation.reason));
     }
     if matches!(
-        question.shape,
+        question.shape(),
         QuestionShape::Several | QuestionShape::YesNo
     ) {
-        lines.push(format!("  - Shape: {}", question.shape));
+        lines.push(format!("  - Shape: {}", shape_name(question.shape())));
     }
     if !question.references.is_empty() {
         let references: Vec<String> = question.references.iter().map(reference).collect();
@@ -324,8 +330,8 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
 
 /// The answer of a `Must decide` or `Recommended`: the letters and the chosen labels, `yes` or
 /// `no`, or the free text.
-fn restated(question: &Question, recommendation: &Recommendation) -> String {
-    match question.shape {
+fn restated(question: &Question, recommendation: &QuestionRecommendation) -> String {
+    match question.shape() {
         QuestionShape::One | QuestionShape::Several => {
             let letters: Vec<String> = recommendation
                 .choice
@@ -341,7 +347,20 @@ fn restated(question: &Question, recommendation: &Recommendation) -> String {
             format!("{} {}", letters.join(" "), labels.join(SEPARATOR))
         }
         QuestionShape::YesNo => recommendation.choice.join(""),
-        QuestionShape::Open => recommendation.answer.clone().unwrap_or_default(),
+        QuestionShape::Open | QuestionShape::Unspecified => {
+            recommendation.answer.clone().unwrap_or_default()
+        }
+    }
+}
+
+/// The name of `shape`, as a document writes it.
+fn shape_name(shape: QuestionShape) -> &'static str {
+    match shape {
+        QuestionShape::Unspecified => "unspecified",
+        QuestionShape::One => "one",
+        QuestionShape::Several => "several",
+        QuestionShape::YesNo => "yes_no",
+        QuestionShape::Open => "open",
     }
 }
 
@@ -361,8 +380,8 @@ fn options(options: &[QuestionOption]) -> String {
 }
 
 /// `reference` as `<kind> <target>` or `<kind> <target>:<lines>`.
-fn reference(reference: &Reference) -> String {
-    let kind = reference_kind(reference.kind);
+fn reference(reference: &QuestionReference) -> String {
+    let kind = reference_kind(reference.kind());
     match &reference.lines {
         Some(lines) => format!("{kind} {}:{lines}", reference.target),
         None => format!("{kind} {}", reference.target),
@@ -370,14 +389,15 @@ fn reference(reference: &Reference) -> String {
 }
 
 /// The word a reference of `kind` begins with.
-fn reference_kind(kind: ReferenceKind) -> &'static str {
+fn reference_kind(kind: QuestionReferenceKind) -> &'static str {
     match kind {
-        ReferenceKind::File => "file",
-        ReferenceKind::Artefact => "artefact",
-        ReferenceKind::Ticket => "ticket",
-        ReferenceKind::Design => "design",
-        ReferenceKind::Answer => "answer",
-        ReferenceKind::Url => "url",
+        QuestionReferenceKind::Unspecified => "unspecified",
+        QuestionReferenceKind::File => "file",
+        QuestionReferenceKind::Artefact => "artefact",
+        QuestionReferenceKind::Ticket => "ticket",
+        QuestionReferenceKind::Design => "design",
+        QuestionReferenceKind::Answer => "answer",
+        QuestionReferenceKind::Url => "url",
     }
 }
 
@@ -402,7 +422,7 @@ fn begins_with_letters(label: &str) -> bool {
 
 /// The first rule of the module doc's list that the `index`-th question, `question`, breaks.
 fn check(index: usize, question: &Question) -> Result<(), QuestionRule> {
-    if let Some(violation) = question.violations().into_iter().next() {
+    if let Some(violation) = stage_question(question).into_iter().next() {
         return Err(QuestionRule::Violation(violation));
     }
     let expected = format!("q{}", index + 1);
@@ -419,7 +439,7 @@ fn check(index: usize, question: &Question) -> Result<(), QuestionRule> {
         if recommendation.reason.trim().is_empty() {
             return Err(QuestionRule::EmptyReason);
         }
-        if question.shape == QuestionShape::Open
+        if question.shape() == QuestionShape::Open
             && recommendation
                 .answer
                 .as_deref()
@@ -431,7 +451,7 @@ fn check(index: usize, question: &Question) -> Result<(), QuestionRule> {
     for target in &question.references {
         check_reference(target)?;
     }
-    if question.kind == QuestionKind::Assumption
+    if question.kind() == QuestionKind::Assumption
         && let Some(recommendation) = &question.recommendation
     {
         let first = question
@@ -439,11 +459,11 @@ fn check(index: usize, question: &Question) -> Result<(), QuestionRule> {
             .iter()
             .take(recommendation.choice.len())
             .map(|option| &option.id);
-        if question.shape != QuestionShape::YesNo && !first.eq(recommendation.choice.iter()) {
+        if question.shape() != QuestionShape::YesNo && !first.eq(recommendation.choice.iter()) {
             return Err(QuestionRule::ChosenNotFirst);
         }
     }
-    if question.shape == QuestionShape::YesNo && !question.options.is_empty() {
+    if question.shape() == QuestionShape::YesNo && !question.options.is_empty() {
         return Err(QuestionRule::YesNoOptions);
     }
     Ok(())
@@ -483,14 +503,17 @@ fn check_option(option: &QuestionOption) -> Result<(), QuestionRule> {
 }
 
 /// The first reference rule `target` breaks.
-fn check_reference(target: &Reference) -> Result<(), QuestionRule> {
+fn check_reference(target: &QuestionReference) -> Result<(), QuestionRule> {
     if target.target.trim().is_empty() {
         return Err(QuestionRule::EmptyTarget);
     }
     if target.target.contains(SEPARATOR) {
         return Err(QuestionRule::TargetSeparator);
     }
-    let with_lines = matches!(target.kind, ReferenceKind::File | ReferenceKind::Artefact);
+    let with_lines = matches!(
+        target.kind(),
+        QuestionReferenceKind::File | QuestionReferenceKind::Artefact
+    );
     match &target.lines {
         Some(_) if !with_lines => Err(QuestionRule::LinesKind),
         Some(lines) if !is_lines(lines) => Err(QuestionRule::LinesForm),

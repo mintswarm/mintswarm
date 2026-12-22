@@ -532,6 +532,7 @@ fn item_pins() -> ItemPins {
             sha256: Some(SHA.to_owned()),
         }],
         program: None,
+        policy: None,
     }
 }
 

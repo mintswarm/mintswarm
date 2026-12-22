@@ -18,17 +18,17 @@ use mintswarm_proto::runner::v1::{
     ArtefactPut, AttemptOutcome, AttemptOutcomeKind, Claim, ClaimRefusalReason, ConnectRequest,
     Directive, DirectiveDisposition, DirectiveReceipt, EventBatch, GoAwayReason, Heartbeat,
     HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloRejectionStatus, HelloRepository,
-    LoadSummary, PlaneAttemptState, Progress, Reauthenticate, RecordPut, RunnerEvent, RunnerMode,
-    RunnerState, StatBlobsRequest, Warning, claim_result, connect_request, connect_response,
-    directive, hello_ack, lease_state, progress, runner_event,
+    LoadSummary, PlaneAttemptState, Progress, Reauthenticate, RecordPut, RegisterRequest,
+    RunnerEvent, RunnerMode, RunnerState, StatBlobsRequest, Warning, claim_result, connect_request,
+    connect_response, directive, hello_ack, lease_state, progress, runner_event,
 };
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tonic::codegen::tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Code, Status, Streaming};
 
 use super::{
-    Client, RunningFakePlane, authenticate, bearer, claims, memory_store, plane, put, register,
-    repository, sha256_hex, sign,
+    Client, PUBLIC_KEY, RunningFakePlane, TOKEN, authenticate, bearer, claims, hex, memory_store,
+    plane, put, register, register_request, repository, sha256_hex, sign,
 };
 
 use connect_response::Body as Down;
@@ -427,7 +427,26 @@ async fn rejected_hello_does_not_supersede() {
 
 #[tokio::test]
 async fn hello_below_the_minimum_minor_is_upgrade_required() {
-    let mut fake = fixture(plane().min_protocol_minor(2)).await;
+    // `Register` refuses a minor below the minimum too, so the runner
+    // registers at the minimum and speaks a lower minor only at `Hello`.
+    let (running, mut client) = super::start(plane().min_protocol_minor(2)).await;
+    let request = RegisterRequest {
+        protocol_minor: 2,
+        ..register_request(TOKEN, hex(PUBLIC_KEY))
+    };
+    let registered = client
+        .register(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .receive()
+        .unwrap();
+    let mut fake = Fixture {
+        running,
+        client,
+        runner_id: registered.runner_id,
+        audience: registered.audience,
+    };
     let mut stream = fake.open().await;
 
     let hello_ack::Result::Rejected(rejected) = stream.hello_ack(hello(EPOCH, 0, 0)).await else {

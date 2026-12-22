@@ -16,7 +16,7 @@ import {
 } from "@gen/mintswarm/control/v1/observe_pb";
 import { DirectiveSchema, DirectiveState } from "@gen/mintswarm/control/v1/resources_pb";
 import { JobKind } from "@gen/mintswarm/job/v1/job_pb";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Fence } from "../src/identity.js";
 import { systemScheduler } from "../src/leases.js";
 import { readLimits, type Limits } from "../src/limits.js";
@@ -66,6 +66,39 @@ async function until(condition: () => boolean): Promise<void> {
     await settle();
   }
   expect(condition()).toBe(true);
+}
+
+/** Counts the calls of `nextRenewal`, each a release that has its `UNAVAILABLE` and now waits. */
+function countWaits(on: Session): () => number {
+  const spy = vi.spyOn(on.console.leases, "nextRenewal");
+  return () => spy.mock.calls.length;
+}
+
+/**
+ * Runs `step` once for each wait `waits` counts from now on, until `pending` settles, and answers
+ * what it settles to.
+ */
+async function driveWaits<T>(
+  pending: Promise<T>,
+  waits: () => number,
+  step: () => Promise<void>,
+): Promise<T> {
+  let stepped = waits();
+  return drive(pending, async () => {
+    if (waits() > stepped) {
+      stepped += 1;
+      await step();
+    }
+  });
+}
+
+/** An answer held back until the test gives it. */
+function heldBack(): { answer: Promise<Answer>; give: (answer: Answer) => void } {
+  let give: (answer: Answer) => void = () => undefined;
+  const answer = new Promise<Answer>((resolve) => {
+    give = resolve;
+  });
+  return { answer, give };
 }
 
 /** The fences a renewal request carried, as `job/attempt/epoch` text. */
@@ -320,10 +353,15 @@ describe("the directive tools", () => {
     await acknowledge(on, held, JobKind.REVIEW, on.scheduler.time + 60_000);
     fake.answers.set("releaseDirective", UNAVAILABLE);
     fake.answers.set("renewDirectives", UNAVAILABLE);
-    const result = await drive(on.call("directive_release", { job: "42", abandoned: {} }), () => {
-      on.scheduler.time += 20_000;
-      return on.scheduler.fire("renewal");
-    });
+    const waits = countWaits(on);
+    const result = await driveWaits(
+      on.call("directive_release", { job: "42", abandoned: {} }),
+      waits,
+      () => {
+        on.scheduler.time += 20_000;
+        return on.scheduler.fire("renewal");
+      },
+    );
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.text)).toEqual({
       refusal: { code: "UNAVAILABLE", message: "the plane is down" },
@@ -335,7 +373,8 @@ describe("the directive tools", () => {
         .map((call) => (call.request as ReleaseDirectiveRequest).requestId),
     );
     expect(ids.size).toBe(1);
-    expect(fake.callsOf("releaseDirective").length).toBeGreaterThan(1);
+    // At 0, 20, 40 and 60 s: the lease has expired only after the fourth wait.
+    expect(fake.callsOf("releaseDirective")).toHaveLength(4);
   });
 
   it("a release whose fence the hold limit took reports the hold-limit release", async () => {
@@ -383,8 +422,9 @@ describe("the directive tools", () => {
         directive: create(DirectiveSchema, { job: { job: "1" } }),
       }),
     });
+    const waits = countWaits(on);
     const pending = on.call("directive_release", { job: "1", abandoned: {} });
-    await until(() => fake.callsOf("releaseDirective").length === 1);
+    await until(() => waits() === 1);
     on.scheduler.time += 30_000;
     await on.scheduler.fire("hold-limit");
     // The next renewal no longer lists the given-up fence, so it prunes it.
@@ -398,6 +438,127 @@ describe("the directive tools", () => {
     });
     expect(fake.callsOf("releaseDirective")).toHaveLength(2);
     expect(on.console.leases.fence("2")).toEqual(fenceOf(review));
+  });
+
+  describe("a release whose fence the hold limit takes during a call", () => {
+    const implement = fence("1", "a1", 1n);
+    const review = fence("2", "a2", 1n);
+    const STALE: Answer = {
+      error: planeError(Code.Aborted, "DIRECTIVE_FENCE_STALE", "the fence does not match"),
+    };
+    const RELEASED: Answer = {
+      value: create(ReleaseDirectiveResponseSchema, {
+        directive: create(DirectiveSchema, { job: { job: "1" } }),
+      }),
+    };
+    const HOLD_LIMIT_REPORT = {
+      hold_limit: { released: true, directive: { job: { job: "1" } } },
+      lease: "unknown",
+    };
+
+    /** The result cases of the releases the plane received, in order. */
+    function releaseCases(): (string | undefined)[] {
+      return fake
+        .callsOf("releaseDirective")
+        .map((call) => (call.request as ReleaseDirectiveRequest).result.case);
+    }
+
+    /**
+     * A session holding `implement`, which reaches its hold limit at 30 s, and `review`, which
+     * keeps renewals going. The plane answers every release with success, and every renewal with
+     * `review` alone, which prunes a given-up `implement`, unless the test queues another answer.
+     */
+    async function holdBoth(): Promise<Session> {
+      const on = await session();
+      await acknowledge(on, implement, JobKind.IMPLEMENT);
+      await acknowledge(on, review, JobKind.REVIEW);
+      fake.reset();
+      fake.answers.set("releaseDirective", RELEASED);
+      fake.answers.set("renewDirectives", {
+        value: renewal({ renewed: [review], held: [review] }),
+      });
+      return on;
+    }
+
+    /** Lets the hold limit take `implement`, and waits until the plane has its release. */
+    async function takeByHoldLimit(on: Session): Promise<void> {
+      on.scheduler.time += 30_000;
+      await on.scheduler.fire("hold-limit");
+      await until(() => releaseCases().includes("timedOut"));
+    }
+
+    it.each([
+      { name: "UNAVAILABLE after the renewal", given: UNAVAILABLE, renewed: true, retry: false },
+      { name: "UNAVAILABLE before the renewal", given: UNAVAILABLE, renewed: false, retry: false },
+      {
+        name: "a retry's UNAVAILABLE after the renewal",
+        given: UNAVAILABLE,
+        renewed: true,
+        retry: true,
+      },
+      { name: "a stale fence after the renewal", given: STALE, renewed: true, retry: false },
+      { name: "a stale fence before the renewal", given: STALE, renewed: false, retry: false },
+    ])("reports hold_limit for $name", async ({ given, renewed, retry }) => {
+      const on = await holdBoth();
+      const waits = countWaits(on);
+      const { answer, give } = heldBack();
+      fake.queue("releaseDirective", ...(retry ? [UNAVAILABLE] : []), answer);
+      const pending = on.call("directive_release", { job: "1", abandoned: {} });
+      if (retry) {
+        await until(() => waits() === 1);
+        fake.queue("renewDirectives", {
+          value: renewal({ renewed: [implement, review], held: [implement, review] }),
+        });
+        await on.scheduler.fire("renewal");
+      }
+      const attempts = retry ? ["abandoned", "abandoned"] : ["abandoned"];
+      await until(() => releaseCases().length === attempts.length);
+      await takeByHoldLimit(on);
+      if (renewed) {
+        await on.scheduler.fire("renewal");
+      }
+      give(given);
+      // A release that still waits here gets the renewal that prunes its fence.
+      const result = await driveWaits(pending, waits, () => on.scheduler.fire("renewal"));
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.text)).toEqual(HOLD_LIMIT_REPORT);
+      expect(releaseCases()).toEqual([...attempts, "timedOut"]);
+      // Once the hold limit has the fence, the release reports at once and waits for no renewal.
+      expect(waits()).toBe(retry ? 1 : 0);
+      expect(on.console.leases.fence("2")).toEqual(fenceOf(review));
+    });
+
+    it("reports hold_limit for a fence taken during a refusal's renewal", async () => {
+      const on = await holdBoth();
+      const { answer, give } = heldBack();
+      fake.queue("releaseDirective", STALE);
+      fake.queue("renewDirectives", answer);
+      const pending = on.call("directive_release", { job: "1", abandoned: {} });
+      await until(() => fake.callsOf("renewDirectives").length === 1);
+      await takeByHoldLimit(on);
+      give({ value: renewal({ renewed: [implement], held: [implement, review] }) });
+      const result = await pending;
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.text)).toEqual(HOLD_LIMIT_REPORT);
+      expect(releaseCases()).toEqual(["abandoned", "timedOut"]);
+      expect(on.console.leases.fence("2")).toEqual(fenceOf(review));
+    });
+
+    it("reports the release the plane answers the attempt with", async () => {
+      const on = await holdBoth();
+      const { answer, give } = heldBack();
+      fake.queue("releaseDirective", answer);
+      const pending = on.call("directive_release", { job: "1", abandoned: {} });
+      await until(() => releaseCases().length === 1);
+      await takeByHoldLimit(on);
+      await on.scheduler.fire("renewal");
+      give(RELEASED);
+      const result = await pending;
+      expect(result.isError).toBe(false);
+      expect(JSON.parse(result.text)).toEqual({ directive: { job: { job: "1" } }, granted: [] });
+      expect(releaseCases()).toEqual(["abandoned", "timedOut"]);
+      expect(on.console.leases.fence("2")).toEqual(fenceOf(review));
+    });
   });
 
   it("renewal runs every renew_after_seconds and drops a revoked fence", async () => {

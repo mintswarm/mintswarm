@@ -10,7 +10,8 @@ case is an argv with the exact stdout, stderr and exit code the contract in
 with. Commit and object ids are written as `{=name}` placeholders, filled in
 from the fixture once it is built. The cases are data, so the msw-vcs tool
 can replay them unchanged. One further check, which only the shim has,
-compares its diff options with the landing floor's DIFF_OPTIONS.
+compares its diff options with the landing floor's DIFF_OPTIONS, and another
+checks what the split of the Rust tool's warnings takes out of stderr.
 
 MSW_IMPL picks the implementation under test. Unset or empty, the cases run
 the shim; `rust`, they run `$MSW_RUST_BIN tool msw-vcs --worktree .`, the mintswarm-runner
@@ -18,6 +19,9 @@ binary, whose path is resolved against the starting directory. Any other
 value, or `rust` without an executable MSW_RUST_BIN, exits 2 before any case
 runs. Under Rust the diff options check is skipped, because it compares two
 Python lists, the shim's and the landing floor's; the skip names no Rust test.
+The Rust tool's warnings come on stderr before its own line, each one whole
+line of JSON that starts with `{"at":`. Under Rust a case that exits 5 must
+give one of them and any other case none; its stderr is exact apart from them.
 
 The fixture's history, with F the merge base:
 
@@ -35,6 +39,7 @@ repository. Standard library only.
 """
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -769,9 +774,56 @@ def check_diff_options() -> list:
     return [] if floor == shim else [f"the shim's DIFF_OPTIONS {shim} differ from the landing floor's {floor}"]
 
 
+def split_warnings(err: bytes) -> tuple:
+    """The warnings in err, parsed, and the rest of it byte for byte. Only a whole line is a warning: it starts
+    with `{"at":`, is one JSON object and ends in a line break."""
+    warnings = []
+    rest = b""
+    for line in re.findall(rb"[^\n]*\n|[^\n]+", err):
+        try:
+            warning = json.loads(line) if line.startswith(b'{"at":') and line.endswith(b"}\n") else None
+        except ValueError:
+            warning = None
+        if warning is None:
+            rest += line
+        else:
+            warnings.append(warning)
+    return warnings, rest
+
+
+def check_split_warnings() -> list:
+    warning = b'{"at":"2026-01-01T00:00:00.000Z","level":"WARN","target":"t","message":"m"}\n'
+    own = b"msw-vcs: vcs failure\n"
+    cases = [
+        (warning + own, 1, own),
+        (own + warning, 1, own),
+        (warning + warning + own, 2, own),
+        (own, 0, own),
+        (warning + b" " + own + b"\n", 1, b" " + own + b"\n"),
+        (warning + own[:-1], 1, own[:-1]),
+        (own[:-1] + warning, 0, own[:-1] + warning),
+        (b" " + warning + own, 0, b" " + warning + own),
+        (warning[:-1] + own, 0, warning[:-1] + own),
+        (warning[:-1], 0, warning[:-1]),
+        (warning[:-3] + b"\n" + own, 0, warning[:-3] + b"\n" + own),
+        (b'{"level":"WARN"}\n' + own, 0, b'{"level":"WARN"}\n' + own),
+    ]
+    problems = []
+    for err, count, rest in cases:
+        warnings, got = split_warnings(err)
+        if (len(warnings), got) != (count, rest):
+            problems.append(f"{err!r} gave {len(warnings)} warnings and {got!r}, want {count} and {rest!r}")
+    return problems
+
+
 def main() -> int:
     failed = 0
-    ran = 0
+    ran = 1
+    problems = check_split_warnings()
+    print(f"{'FAIL' if problems else 'ok  '} only whole warning lines are split off stderr")
+    for problem in problems:
+        print(f"    {problem}")
+    failed += bool(problems)
     name = "diff options equal the landing floor's"
     if RUST:
         print(f"skip {name}: under Rust it compares two Python lists")
@@ -798,6 +850,11 @@ def main() -> int:
             problems = []
             if code != want_code:
                 problems.append(f"exit code {code}, want {want_code}")
+            if RUST:
+                warnings, err = split_warnings(err)
+                want_warnings = 1 if want_code == 5 else 0
+                if len(warnings) != want_warnings:
+                    problems.append(f"{len(warnings)} warnings on stderr, want {want_warnings}: {warnings!r}")
             if err != want_err:
                 problems.append(f"stderr {err!r}, want {want_err!r}")
             if out != want_out:

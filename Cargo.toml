@@ -116,6 +116,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 protox = "0.9.1"
 regex = "1.13.2"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
+ring = "0.17.14"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustix = "1.1.6"
 schemars = "1.2.3"
@@ -147,6 +148,7 @@ tracing = "0.1.44"
 unicase = "2.10.0"
 unicode-normalization = "0.1.26"
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v7"] }
+webpki-roots = "1.0.12"
 yaml-rust2 = { version = "=0.13.2", default-features = false }
 
 [workspace.lints.rust]

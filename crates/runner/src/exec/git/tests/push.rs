@@ -5,18 +5,14 @@
 use std::process::Command;
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::Credential;
-use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, RemoteHead, Vcs};
+use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, RemoteHead, Token, Vcs};
 
 use super::{Fixture, fixture_git, script, text};
 use crate::exec::git::{BranchPush, GitError};
 
-fn credential() -> Credential {
-    Credential {
-        token: "unused-by-file-remotes".to_owned(),
-        expires_at: "2099-01-01T00:00:00Z".to_owned(),
-        permissions: vec!["contents:write".to_owned()],
-    }
+/// The token every push and remote read passes; `file://` remotes never use it.
+fn token() -> Token<'static> {
+    Token::new("unused-by-file-remotes")
 }
 
 /// Where `branch` is in the fixture's source repository, if it exists.
@@ -52,7 +48,7 @@ fn a_new_branch_is_pushed_and_a_retry_counts_as_done() {
             &fixture.side,
             RemoteHead::Absent,
             &to,
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(pushed, PushOutcome::Pushed(fixture.side.clone()));
@@ -67,7 +63,7 @@ fn a_new_branch_is_pushed_and_a_retry_counts_as_done() {
             &fixture.side,
             RemoteHead::Absent,
             &to,
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(again, PushOutcome::Pushed(fixture.side.clone()));
@@ -84,7 +80,7 @@ fn a_stale_expected_head_is_rejected_with_the_actual_one() {
             &fixture.side,
             RemoteHead::Absent,
             &to,
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(
@@ -97,7 +93,7 @@ fn a_stale_expected_head_is_rejected_with_the_actual_one() {
     );
     let wrong = RemoteHead::At(fixture.merged.clone());
     let rejected = store
-        .push(&branch("main"), &fixture.side, wrong, &to, &credential())
+        .push(&branch("main"), &fixture.side, wrong, &to, token())
         .unwrap();
     assert_eq!(
         rejected,
@@ -112,7 +108,7 @@ fn the_expected_head_allows_an_update() {
     let to = fixture.remote();
     let expect = RemoteHead::At(fixture.main.clone());
     let pushed = store
-        .push(&branch("main"), &fixture.merged, expect, &to, &credential())
+        .push(&branch("main"), &fixture.merged, expect, &to, token())
         .unwrap();
     assert_eq!(pushed, PushOutcome::Pushed(fixture.merged.clone()));
     assert_eq!(
@@ -131,17 +127,11 @@ fn bad_branches_and_ids_are_refused_before_git_runs() {
         &fixture.side,
         RemoteHead::Absent,
         &to,
-        &credential(),
+        token(),
     );
     assert!(matches!(bad, Err(GitError::RefName(_))), "{bad:?}");
     let short = RevId("abc".to_owned());
-    let bad = store.push(
-        &branch("ok"),
-        &short,
-        RemoteHead::Absent,
-        &to,
-        &credential(),
-    );
+    let bad = store.push(&branch("ok"), &short, RemoteHead::Absent, &to, token());
     assert!(bad.is_err());
 }
 
@@ -155,7 +145,7 @@ fn push_branch_without_a_lease_refuses_a_non_fast_forward() {
             &fixture.side,
             None,
             &fixture.remote(),
-            &credential(),
+            token(),
         )
         .unwrap();
     assert_eq!(
@@ -179,7 +169,7 @@ fn push_branch_without_a_lease_fast_forwards_and_a_retry_counts_as_done() {
                 &fixture.merged,
                 None,
                 &fixture.remote(),
-                &credential(),
+                token(),
             )
             .unwrap();
         assert_eq!(pushed, BranchPush::Pushed(fixture.merged.clone()));
@@ -201,7 +191,7 @@ fn push_branch_with_a_lease_replaces_only_the_expected_head() {
                 &fixture.side,
                 Some(lease),
                 &fixture.remote(),
-                &credential(),
+                token(),
             )
             .unwrap()
     };
@@ -232,7 +222,7 @@ fn push_branch_reports_a_remote_refusal() {
             &fixture.side,
             None,
             &fixture.remote(),
-            &credential(),
+            token(),
         )
         .unwrap();
     assert!(matches!(pushed, BranchPush::Refused(_)), "{pushed:?}");
@@ -261,7 +251,7 @@ fn a_planted_pushurl_redirect_fails_without_running_ssh() {
             &fixture.side,
             None,
             &to,
-            &credential(),
+            token(),
         );
         assert!(pushed.is_err(), "{redirect}: {pushed:?}");
         assert!(!marker.exists(), "{redirect}: ssh ran");

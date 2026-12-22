@@ -4,12 +4,14 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use mintswarm_domain::plane::{CredentialBinding, CredentialRequest, CredentialTarget};
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_github::{Permissions, TokenClient};
 use mintswarm_proto::common::v1::Secret;
+use mintswarm_proto::runner::v1::credential_request::Binding;
+use mintswarm_proto::runner::v1::credential_target::Place;
 use mintswarm_proto::runner::v1::{
-    Credential, CredentialDenialReason, CredentialResponse, Denied, credential_response,
+    Credential, CredentialDenialReason, CredentialRequest, CredentialResponse, Denied,
+    credential_response,
 };
 use tracing::Instrument as _;
 
@@ -34,10 +36,13 @@ impl From<Result<TokenClient, MintError>> for BeeTokens {
     }
 }
 
-/// The answer to the credential request `request`, numbered `request_id` on its stream, for the
-/// project `record`, minted with `tokens`. The rules apply in this order:
+/// The answer to the credential request `request`, under its own `request_id`, for the project
+/// `record`, minted with `tokens`. The stream's receive check has already refused a request
+/// without a target, a place or an intention, or with a malformed repo key. The rules apply in
+/// this order:
 ///
-/// 1. A `repo_key` the record does not name is refused with `UNKNOWN_TARGET`; one it names
+/// 1. A `repo_key` the record does not name, or a request with no place or no intention, is
+///    refused with `UNKNOWN_TARGET`; a `repo_key` the record names
 ///    resolves to that code repository's host, repository and installation, as the memory store
 ///    resolves to its own.
 /// 2. A target that names no installation, or one that is not among the record's
@@ -56,17 +61,20 @@ impl From<Result<TokenClient, MintError>> for BeeTokens {
 /// and nothing else; no token, request or reply is logged.
 pub async fn answer(
     record: &ProjectRecord,
-    request_id: &str,
     request: &CredentialRequest,
     tokens: &BeeTokens,
 ) -> CredentialResponse {
+    let place = request
+        .target
+        .as_ref()
+        .and_then(|target| target.place.as_ref());
     let span = tracing::info_span!(
         "credential",
-        target = %target_name(&request.target),
-        intention = intention_name(&request.binding),
+        target = %target_name(place),
+        intention = intention_name(request.binding.as_ref()),
         outcome = tracing::field::Empty,
     );
-    let result = resolve_and_mint(record, request, tokens)
+    let result = resolve_and_mint(record, place, request.binding.as_ref(), tokens)
         .instrument(span.clone())
         .await;
     let outcome = match &result {
@@ -75,7 +83,7 @@ pub async fn answer(
     };
     span.record("outcome", outcome);
     CredentialResponse {
-        request_id: request_id.to_owned(),
+        request_id: request.request_id.clone(),
         result: Some(match result {
             Ok(credential) => credential_response::Result::Credential(credential),
             Err((reason, detail)) => credential_response::Result::Denied(Denied {
@@ -89,19 +97,27 @@ pub async fn answer(
 /// A refusal's reason and its explanation.
 type Refusal = (CredentialDenialReason, String);
 
-/// The credential the rules of [`answer`] grant, or why they refuse it.
+/// The credential the rules of [`answer`] grant for `place` and `binding`, or why they refuse
+/// it.
 async fn resolve_and_mint(
     record: &ProjectRecord,
-    request: &CredentialRequest,
+    place: Option<&Place>,
+    binding: Option<&Binding>,
     tokens: &BeeTokens,
 ) -> Result<Credential, Refusal> {
     let refuse = |reason, detail: &str| Err((reason, detail.to_owned()));
-    let (host, repository, installation_id) = match &request.target {
-        CredentialTarget::Repo(key) => {
+    let (Some(place), Some(binding)) = (place, binding) else {
+        return refuse(
+            CredentialDenialReason::UnknownTarget,
+            "the request names no target place or no intention",
+        );
+    };
+    let (host, repository, installation_id) = match place {
+        Place::RepoKey(key) => {
             let Some(repo) = record
                 .repositories()
                 .iter()
-                .find(|repo| &repo.repo_key == key)
+                .find(|repo| repo.repo_key.as_str() == key)
             else {
                 return refuse(
                     CredentialDenialReason::UnknownTarget,
@@ -114,7 +130,7 @@ async fn resolve_and_mint(
                 repo.installation_id.as_ref(),
             )
         }
-        CredentialTarget::MemoryStore => {
+        Place::MemoryStore(_) => {
             let store = record.memories();
             (
                 store.host,
@@ -155,7 +171,7 @@ async fn resolve_and_mint(
         }
     };
     let (owner, name) = repository.split_once('/').unwrap_or((repository, ""));
-    let permissions = Permissions::for_binding(&request.binding);
+    let permissions = Permissions::for_binding(binding);
     let token = client
         .token_for_installation(&installation.id, owner, name, &permissions)
         .await
@@ -177,11 +193,13 @@ async fn resolve_and_mint(
     })
 }
 
-/// The target as the span names it: `memory_store`, or `repo_key:<key>`.
-fn target_name(target: &CredentialTarget) -> String {
-    match target {
-        CredentialTarget::Repo(key) => format!("repo_key:{}", key.as_str()),
-        CredentialTarget::MemoryStore => "memory_store".to_owned(),
+/// The target as the span names it: `memory_store`, `repo_key:<key>`, or `none` when the
+/// request names no place.
+fn target_name(place: Option<&Place>) -> String {
+    match place {
+        Some(Place::RepoKey(key)) => format!("repo_key:{key}"),
+        Some(Place::MemoryStore(_)) => "memory_store".to_owned(),
+        None => "none".to_owned(),
     }
 }
 
@@ -200,11 +218,12 @@ fn reason_name(reason: CredentialDenialReason) -> &'static str {
     }
 }
 
-/// The intention as the span names it.
-fn intention_name(binding: &CredentialBinding) -> &'static str {
+/// The intention as the span names it, or `none` when the request names none.
+fn intention_name(binding: Option<&Binding>) -> &'static str {
     match binding {
-        CredentialBinding::Fetch => "fetch",
-        CredentialBinding::Push { .. } => "push",
-        CredentialBinding::OpenPullRequest { .. } => "open_pull_request",
+        Some(Binding::Fetch(_)) => "fetch",
+        Some(Binding::Push(_)) => "push",
+        Some(Binding::OpenPullRequest(_)) => "open_pull_request",
+        None => "none",
     }
 }

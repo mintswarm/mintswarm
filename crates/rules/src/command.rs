@@ -146,15 +146,6 @@ pub enum Hint {
     DidYouMean(Command),
 }
 
-impl fmt::Display for Hint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Hint::NotACommand(token) => write!(f, "`{token}` is not a command"),
-            Hint::DidYouMean(command) => write!(f, "did you mean `{command}`?"),
-        }
-    }
-}
-
 /// What [`read`] finds in a comment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reading {

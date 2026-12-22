@@ -30,7 +30,10 @@
 //! `fetch_runs_no_dogfood_script` and `fetch_leaves_ancestors_md_alone` check the token rule,
 //! that no script under `.mintswarm/dogfood/` runs, and that fetch never touches
 //! `.mintswarm/job/inputs/ancestors.md`; `assemble_reads_what_fetch_saves` runs assemble on
-//! what fetch saved, as the self-test's assemble cases do, with a trailing empty comment page.
+//! what fetch saved, as the self-test's assemble cases do, with a trailing empty comment page. The
+//! parent's text is one query with its history, the only response that holds it;
+//! `a_parents_text_that_does_not_count_is_left_nowhere` runs assemble on one that does not count
+//! and searches the whole job directory for it.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -120,6 +123,59 @@ fn comment(id: u64, number: u64, author: &Value, body: &str, created: &str) -> V
 
 fn permission(level: &str) -> Value {
     json!({ "permission": level, "role_name": level, "user": { "login": "x" } })
+}
+
+const TITLE548: &str = "Approvals";
+const BODY548: &str = "How long an approval stands.";
+
+/// The reply to the text query for #548, the parent: `mintswarm` set by the bee and no edit, so
+/// its history accounts for its title, and nothing updated it later than its events.
+fn text548() -> Value {
+    let labelled = "2026-11-01T00:00:01Z";
+    json!({ "data": { "repository": { "issue": {
+        "title": TITLE548,
+        "body": BODY548,
+        "createdAt": "2026-11-01T00:00:00Z",
+        "updatedAt": labelled,
+        "lastEditedAt": null,
+        "includesCreatedEdit": false,
+        "author": { "__typename": "User", "login": "zmij" },
+        "labels": { "nodes": [{ "name": "mintswarm" }] },
+        "userContentEdits": {
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [],
+        },
+        "timelineItems": {
+            "pageInfo": { "hasPreviousPage": false, "startCursor": null },
+            "nodes": [{
+                "__typename": "LabeledEvent",
+                "createdAt": labelled,
+                "label": { "name": "mintswarm" },
+                "actor": { "__typename": "Bot", "login": "acme-bee" },
+            }],
+        },
+    } } } })
+}
+
+/// [`text548`] with its body edited by `ann`, whom no config trusts.
+fn held548() -> Value {
+    let mut text = text548();
+    let issue = text.pointer_mut("/data/repository/issue").unwrap();
+    let time = "2026-11-02T10:00:00Z";
+    issue["lastEditedAt"] = json!(time);
+    issue["userContentEdits"]["totalCount"] = json!(1);
+    issue["userContentEdits"]["nodes"] =
+        json!([{ "editedAt": time, "editor": { "__typename": "User", "login": "ann" } }]);
+    text
+}
+
+/// [`text548`] with an edit its history does not list.
+fn unlisted548() -> Value {
+    let mut text = text548();
+    text.pointer_mut("/data/repository/issue").unwrap()["lastEditedAt"] =
+        json!("2026-11-02T10:00:00Z");
+    text
 }
 
 fn edited(when: Value) -> Value {
@@ -219,12 +275,15 @@ fn world(filler548: u64, perm_dana: Step) -> Vec<Step> {
     let mut steps = vec![
         step(
             parent_path(568),
-            &issue(548, "Approvals", &user("zmij"), ""),
+            &issue(548, TITLE548, &user("zmij"), BODY548),
         ),
         step(parent_path(548), &issue(3, "Design", &user("dana"), "")),
         not_found(parent_path(3)),
-        step(issue_path(548), &issue(548, "Approvals", &user("zmij"), "")),
-        step("/graphql", &edited(Value::Null)),
+        step(
+            issue_path(548),
+            &issue(548, TITLE548, &user("zmij"), BODY548),
+        ),
+        step("/graphql", &text548()),
     ];
     steps.extend(pages(548, &c548));
     steps.push(step(
@@ -250,7 +309,7 @@ fn saved_names() -> Vec<&'static str> {
         "parent-of-548.json",
         "issue-548.json",
         "issue-3.json",
-        "edited-548.json",
+        "text-548.json",
         "edited-3.json",
         "comments-548.1.json",
         "comments-548.2.json",
@@ -423,10 +482,12 @@ async fn fetch_sends_only_gets_and_one_query_per_ancestor() {
         let query = body["query"].as_str().unwrap();
         assert!(query.starts_with("query("), "{query}");
         assert!(!query.contains("mutation"), "{query}");
-        assert_eq!(
-            body["variables"],
-            json!({ "owner": "acme", "repo": "widgets", "number": number })
-        );
+        let mut variables = json!({ "owner": "acme", "repo": "widgets", "number": number });
+        if number == 548 {
+            variables["after"] = Value::Null;
+            variables["before"] = Value::Null;
+        }
+        assert_eq!(body["variables"], variables);
     }
     for request in &requests {
         assert_eq!(
@@ -479,7 +540,7 @@ async fn saved_responses_hold_the_replies_json() {
     for (name, path) in [
         ("comments-548.2.json", page_path(548, 2)),
         ("issue-3.json", issue_path(3)),
-        ("parent-of-568.json", parent_path(568)),
+        ("parent-of-548.json", parent_path(548)),
         ("permission-dana.json", permission_path("dana")),
     ] {
         let text = fs::read_to_string(fixture.responses().join(name)).unwrap();
@@ -487,6 +548,23 @@ async fn saved_responses_hold_the_replies_json() {
         assert_eq!(text, format!("{expected}\n"), "{name}");
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);
     }
+    // the parent's two replies are saved without its text, which is a response of its own
+    for (name, path) in [
+        ("issue-548.json", issue_path(548)),
+        ("parent-of-568.json", parent_path(568)),
+    ] {
+        let mut expected = reply(&path);
+        let fields = expected.as_object_mut().unwrap();
+        assert!(fields.remove("title").is_some() && fields.remove("body").is_some());
+        let text = fs::read_to_string(fixture.responses().join(name)).unwrap();
+        assert_eq!(text, format!("{expected}\n"), "{name}");
+    }
+    let text = fs::read_to_string(fixture.responses().join("text-548.json")).unwrap();
+    let text: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        [&text["number"], &text["title"], &text["body"]],
+        [&json!(548), &json!(TITLE548), &json!(BODY548)]
+    );
     let edited3 = fs::read_to_string(fixture.responses().join("edited-3.json")).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&edited3).unwrap(),
@@ -584,16 +662,17 @@ async fn failed_reads_exit_2_and_leave_dir_unchanged() {
         let steps = failing_at(&base, &path, refused(path.clone()));
         fails_leaving_dir(&fixture, &steps, case).await;
     }
-    // the lastEditedAt query of #3, the second query, answered with errors
+    // the text query of #548 and the lastEditedAt query of #3, answered with errors
+    let errors = json!({ "data": null, "errors": [{ "type": "NOT_FOUND", "message": "x" }] });
+    let failed = || step("/graphql", &errors);
+    let steps = failing_at(&base, "/graphql", failed());
+    fails_leaving_dir(&fixture, &steps, "a failing text query").await;
     let at = base
         .iter()
         .rposition(|step| step.path == "/graphql")
         .unwrap();
     let mut steps = base[..at].to_vec();
-    steps.push(step(
-        "/graphql",
-        &json!({ "data": null, "errors": [{ "type": "NOT_FOUND", "message": "x" }] }),
-    ));
+    steps.push(failed());
     fails_leaving_dir(&fixture, &steps, "a failing lastEditedAt query").await;
 }
 
@@ -855,9 +934,9 @@ fn app_config(slug: &str) -> String {
     .to_string()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn assemble_reads_what_fetch_saves() {
-    let fixture = Fixture::new().await;
+/// Makes the fixture's directory a repository with the config committed, and writes both App
+/// configs; the base commit and the environment assemble runs in.
+fn committed(fixture: &Fixture) -> (String, [(&'static str, OsString); 3]) {
     let cwd = fixture.cwd();
     git(&cwd, &["-c", "init.defaultBranch=master", "init", "-q"]);
     write_setup(&cwd);
@@ -878,32 +957,43 @@ async fn assemble_reads_what_fetch_saves() {
     fs::create_dir_all(&apps).unwrap();
     fs::write(apps.join("keeper.json"), app_config("acme-keeper")).unwrap();
     fs::write(apps.join("bee.json"), app_config("acme-bee")).unwrap();
+    let env = [
+        ("MSW_KEEPER_CONFIG", apps.join("keeper.json").into()),
+        ("MSW_APP_CONFIG", apps.join("bee.json").into()),
+        ("HOME", fixture.dir.path().join("home").into()),
+    ];
+    (base, env)
+}
+
+impl Fixture {
+    /// `assemble` on the responses fetch saved.
+    async fn assemble(&self, base: &str, env: &[(&str, OsString)]) -> Ran {
+        let args = [
+            "assemble",
+            "--responses",
+            RESPONSES,
+            "--issue",
+            "568",
+            "--base",
+            base,
+        ];
+        self.run_with(&args, env).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn assemble_reads_what_fetch_saves() {
+    let fixture = Fixture::new().await;
+    let (base, env) = committed(&fixture);
     // #548 holds exactly 100 comments, so its listing ends with an empty second page
     let steps = world(94, step(permission_path("dana"), &permission("write")));
     assert!(expected_paths(&steps).contains(&page_path(548, 2).as_str()));
     fixture.fetched(&steps).await;
     let page2 = fs::read_to_string(fixture.responses().join("comments-548.2.json")).unwrap();
     assert_eq!(page2, "[]\n");
-    let ran = fixture
-        .run_with(
-            &[
-                "assemble",
-                "--responses",
-                RESPONSES,
-                "--issue",
-                "568",
-                "--base",
-                &base,
-            ],
-            &[
-                ("MSW_KEEPER_CONFIG", apps.join("keeper.json").into()),
-                ("MSW_APP_CONFIG", apps.join("bee.json").into()),
-                ("HOME", fixture.dir.path().join("home").into()),
-            ],
-        )
-        .await;
+    let ran = fixture.assemble(&base, &env).await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
-    let text = fs::read_to_string(cwd.join(OUTPUT)).unwrap();
+    let text = fs::read_to_string(fixture.cwd().join(OUTPUT)).unwrap();
     assert!(text.starts_with("# Ancestor decisions: #568\n"), "{text}");
     assert!(
         text.contains("The ancestors of #568, nearest first: #548, then #3."),
@@ -926,4 +1016,54 @@ async fn assemble_reads_what_fetch_saves() {
         "{text}"
     );
     assert!(text.contains("> An approval stands."), "{text}");
+}
+
+/// The files under the job directory that hold #548's title or body.
+fn holding_text(fixture: &Fixture) -> Vec<String> {
+    tree(&fixture.cwd().join(".mintswarm/job"))
+        .into_iter()
+        .filter(|(_, bytes)| {
+            let text = String::from_utf8_lossy(bytes);
+            text.contains(TITLE548) || text.contains(BODY548)
+        })
+        .map(|(path, _)| path.display().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parents_text_that_does_not_count_is_left_nowhere() {
+    // a history that does not account for the text is read once more before it is saved
+    for (case, reply, reads, code) in [
+        ("an untrusted edit", held548(), 1, 1),
+        ("an edit not listed", unlisted548(), 2, 2),
+    ] {
+        let fixture = Fixture::new().await;
+        let (base, env) = committed(&fixture);
+        let mut steps = good();
+        let at = steps
+            .iter()
+            .position(|step| step.path == "/graphql")
+            .unwrap();
+        steps.splice(at..=at, vec![step("/graphql", &reply); reads]);
+        fixture.fetched(&steps).await;
+        assert_eq!(
+            holding_text(&fixture),
+            ["ancestors/responses/text-548.json"],
+            "{case}"
+        );
+
+        let ran = fixture.assemble(&base, &env).await;
+        assert_eq!(ran.code, code, "{case}: {}", ran.stderr);
+        assert!(ran.stdout.is_empty(), "{case}: {}", ran.stdout);
+        assert_eq!(
+            ran.stderr.starts_with("refused: issue-text-not-accepted\n"),
+            code == 1,
+            "{case}: {}",
+            ran.stderr
+        );
+        assert!(ran.stderr.contains("#548, the parent of #568"), "{case}");
+        assert!(!ran.stderr.contains(BODY548), "{case}: {}", ran.stderr);
+        assert_eq!(holding_text(&fixture), Vec::<String>::new(), "{case}");
+        assert!(!fixture.cwd().join(OUTPUT).exists(), "{case}");
+    }
 }

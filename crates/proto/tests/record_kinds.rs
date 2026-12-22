@@ -8,7 +8,8 @@
 
 mod subset;
 
-use mintswarm_domain::{ArtefactKind, DataFrontmatter, FloorOutcome, read_data};
+use mintswarm_domain::{ArtefactKind, FloorOutcome};
+use mintswarm_proto::frontmatter::{DataFrontmatter, read_data};
 use mintswarm_proto::schema;
 use serde_json::{Value, json};
 use subset::problems;

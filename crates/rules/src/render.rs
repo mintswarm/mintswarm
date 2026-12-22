@@ -7,10 +7,12 @@
 //!   Confidence, Hard triggers, Doubt and Package rows;
 //! - [`glossary`]: the glossary changes a judged plan approval commits, as the auto-approval
 //!   comment lists them;
-//! - [`approval`]: the TL;DR check and comment of step 1 of `plan-approval/README.md`, and the
-//!   approval package the session posts and the readers of its links and `judged_decision`;
-//! - [`commands`]: the Commands section of a plan, design or decomposition approval, the only copy
-//!   of it, listing every [`Command`];
+//! - [`approval`]: the TL;DR check of step 1 of `plan-approval/README.md`, the shadow record,
+//!   and the readers of an approval package's links and `judged_decision`;
+//! - [`commands`]: the Commands section of a plan, design or decomposition approval, rendered by
+//!   its template, listing every command;
+//! - [`message`]: the default templates of the keeper's messages, the edited ones a project's
+//!   definitions hold, and the check that an edited one still writes what code reads back;
 //! - [`decision`]: the decision records, answers, set-backs and merge records of design #548 §7,
 //!   the readers of their markers, and the shadow record's maintainer decision row;
 //! - [`artefact`]: the name of an artefact on the tracker, from its kind, issue and round.
@@ -24,12 +26,15 @@ pub mod artefact;
 pub mod comment;
 pub mod decision;
 pub mod glossary;
+pub mod message;
 
 use mintswarm_domain::records::Json;
 
-use crate::command::{Command, PackageKind};
+use crate::command::PackageKind;
 use crate::markdown::is_py_space;
 use crate::py::repr;
+use crate::template::RenderFault;
+use message::{Messages, Rendered};
 
 /// The hard trigger identifiers an assessment may list, in `decision.py`'s order.
 pub const HARD_TRIGGERS: [&str; 7] = [
@@ -132,36 +137,14 @@ pub(crate) fn bounded(text: &str) -> String {
     }
 }
 
-/// What a command does, as its row in the Commands section of a `kind` approval says.
-fn command_text(command: Command, kind: PackageKind) -> String {
-    let noun = kind.noun();
-    match command {
-        Command::Approve => format!(
-            "approve the {noun} in the latest approval package; the comment's other lines are a note"
-        ),
-        Command::Reject => format!(
-            "reject the {noun} in the latest approval package; the comment's other lines are a note"
-        ),
-        Command::Help => "reply with the commands valid on this issue now".to_owned(),
-    }
-}
-
-/// The Commands section of a `kind` approval, each line ending in LF: a `<details>` block with
-/// one row per [`Command::ALL`], in order, and the rule on where a command counts.
-pub fn commands(kind: PackageKind) -> String {
-    let mut out = String::from("<details><summary>Commands</summary>\n\n");
-    for command in Command::ALL {
-        out.push_str(&format!(
-            "- `{}`: {}.\n",
-            command.word(),
-            command_text(command, kind)
-        ));
-    }
-    out.push_str(
-        "\nA command counts only when it stands alone on its own line, outside quotes and code; \
-         only the first one in a comment counts.\n\n</details>\n",
-    );
-    out
+/// The Commands section of a `kind` approval, rendered by `commands.md`: a `<details>` block
+/// with one row per [`Command::ALL`](crate::command::Command::ALL), in order, and the rule on
+/// where a command counts.
+pub fn commands(messages: &Messages, kind: PackageKind) -> Result<Rendered, RenderFault> {
+    let data = decision::commands_data(Some(kind));
+    messages.render("commands", |set| {
+        message::render_data(set, "commands", data.clone())
+    })
 }
 
 /// `str(value)` in Python for a value `json.loads` returns: a string as it is, anything else as

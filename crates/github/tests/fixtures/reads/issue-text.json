@@ -1,0 +1,126 @@
+{
+  "data": {
+    "repository": {
+      "issue": {
+        "number": 128,
+        "title": "docs(docs): describe the runner and its job loop as built",
+        "body": "Describe the runner and its job loop as built.\n",
+        "createdAt": "2026-11-23T12:13:56Z",
+        "updatedAt": "2026-11-23T19:32:18Z",
+        "lastEditedAt": "2026-11-23T19:32:18Z",
+        "includesCreatedEdit": true,
+        "author": {
+          "__typename": "Bot",
+          "login": "mintswarm-dev-bee"
+        },
+        "editor": {
+          "__typename": "Bot",
+          "login": "mintswarm-dev-bee"
+        },
+        "labels": {
+          "nodes": [
+            {
+              "name": "mintswarm"
+            },
+            {
+              "name": "component:runner"
+            },
+            {
+              "name": "component:docs"
+            }
+          ]
+        },
+        "userContentEdits": {
+          "totalCount": 3,
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": "Y3Vyc29yOjM="
+          },
+          "nodes": [
+            {
+              "createdAt": "2026-11-23T19:32:18Z",
+              "editedAt": "2026-11-23T19:32:18Z",
+              "deletedAt": null,
+              "deletedBy": null,
+              "editor": {
+                "__typename": "Bot",
+                "login": "mintswarm-dev-bee"
+              }
+            },
+            {
+              "createdAt": "2026-11-23T17:31:47Z",
+              "editedAt": "2026-11-23T17:31:47Z",
+              "deletedAt": null,
+              "deletedBy": null,
+              "editor": {
+                "__typename": "Bot",
+                "login": "mintswarm-dev-bee"
+              }
+            },
+            {
+              "createdAt": "2026-11-23T17:31:47Z",
+              "editedAt": "2026-11-23T12:13:56Z",
+              "deletedAt": null,
+              "deletedBy": null,
+              "editor": {
+                "__typename": "Bot",
+                "login": "mintswarm-dev-bee"
+              }
+            }
+          ]
+        },
+        "timelineItems": {
+          "pageInfo": {
+            "hasPreviousPage": false,
+            "startCursor": "Y3Vyc29yOjE="
+          },
+          "nodes": [
+            {
+              "__typename": "LabeledEvent",
+              "createdAt": "2026-11-23T12:13:57Z",
+              "actor": {
+                "__typename": "Bot",
+                "login": "mintswarm-dev-bee"
+              },
+              "label": {
+                "name": "mintswarm"
+              }
+            },
+            {
+              "__typename": "LabeledEvent",
+              "createdAt": "2026-11-23T12:13:57Z",
+              "actor": {
+                "__typename": "Bot",
+                "login": "mintswarm-dev-bee"
+              },
+              "label": {
+                "name": "component:runner"
+              }
+            },
+            {
+              "__typename": "LabeledEvent",
+              "createdAt": "2026-11-23T17:31:47Z",
+              "actor": {
+                "__typename": "Bot",
+                "login": "mintswarm-dev-bee"
+              },
+              "label": {
+                "name": "component:docs"
+              }
+            },
+            {
+              "__typename": "RenamedTitleEvent",
+              "createdAt": "2026-11-23T17:31:47Z",
+              "actor": {
+                "__typename": "Bot",
+                "login": "mintswarm-dev-bee"
+              },
+              "previousTitle": "Specify the runner's job loop from the dogfood session's scripts",
+              "currentTitle": "docs(docs): describe the runner and its job loop as built"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

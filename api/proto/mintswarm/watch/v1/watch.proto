@@ -146,8 +146,8 @@ message WatchEvent {
 
 // A reference to the plane action an event echoes.
 message ActionRef {
-  // The plane's action id, the same text the Control API's write responses
-  // return.
+  // The plane's action id, the same text that the Control API's responses to
+  // writes a person makes on GitHub return in `action_id`.
   string action_id = 1;
 }
 

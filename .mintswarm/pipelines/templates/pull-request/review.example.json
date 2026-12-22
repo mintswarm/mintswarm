@@ -1,0 +1,57 @@
+{
+  "issue": 7,
+  "round": 2,
+  "verdict": "changes_required",
+  "summary": "One test is missing, and one name is unclear.",
+  "criteria": [
+    {
+      "criterion": "A draft survives a restart.",
+      "verdict": "met",
+      "verdict_full": "met",
+      "evidence": "The test `draft_survives` passes.",
+      "met": "yes"
+    },
+    {
+      "criterion": "An old draft goes after thirty days.",
+      "verdict": "partly met",
+      "verdict_full": "partly met; the job runs, but no test covers it",
+      "evidence": "Nothing calls `old_draft_goes`.",
+      "met": "partly"
+    }
+  ],
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "major",
+      "location": "`crates/store/src/lib.rs:12`",
+      "claim": "The clean-up of `drafts` has no test.",
+      "evidence": "No test calls `old_draft_goes`.",
+      "suggested_fix": "Add a test with a draft of thirty-one days.",
+      "route": "plan"
+    },
+    {
+      "id": "F2",
+      "severity": "nit",
+      "location": "the design",
+      "claim": "The name `keep` says too little.",
+      "evidence": null,
+      "suggested_fix": null,
+      "route": null
+    }
+  ],
+  "located": [
+    {
+      "id": "F1",
+      "severity": "major",
+      "location": "`crates/store/src/lib.rs:12`",
+      "claim": "The clean-up of `drafts` has no test.",
+      "evidence": "No test calls `old_draft_goes`.",
+      "suggested_fix": "Add a test with a draft of thirty-one days.",
+      "route": "plan",
+      "path": "crates/store/src/lib.rs",
+      "line": 12,
+      "claim_text": "The clean-up of `drafts` has no test."
+    }
+  ],
+  "notes": "### F1\n\nThe job is in `clean_up.rs`:\n\n```rust\nstore.delete(old)?;\n```"
+}

@@ -32,18 +32,24 @@
 //!   every configured interval). No escalation can be raised for a plane-wide job, so when one's
 //!   retries run out the executor re-opens it for its next run instead, its own interval later,
 //!   whether the last attempt failed or lost its lease: when it fails the job for the last
-//!   time, when an expiry reports an exhausted job, and, at once, at start. A task of its own
-//!   makes the re-opening, trying again every [`Timings::poll`] until the queue answers.
+//!   time, when an expiry reports an exhausted job, and, at once, at start. It does so too when
+//!   it cannot tell whether the job was exhausted: after a failing that the queue did not answer
+//!   with a retry or a refusal, one aborted half-way included, and after an expiry whose commit got
+//!   no answer. A task of its own makes the re-opening, trying again every [`Timings::poll`] until
+//!   the queue answers.
 //! - **Re-opened kinds.** A handler whose [`PlaneJobHandler::reopen_exhausted`] gives `Some(after)`
-//!   runs project service jobs, such as `evaluate`, or the item kind `pin` ([`pin`]), for which no
+//!   runs project service jobs, such as `evaluate` or `effect` ([`effect`]), or the item kind `pin` ([`pin`]), for which no
 //!   escalation is raised either. The same task re-opens every exhausted job of each such kind
 //!   `after` from the plane's clock, with [`PgJobQueue::repeat_exhausted_kind`], at the same
-//!   moments: when the executor fails such a job for the last time, when an expiry reports an
-//!   exhausted job, and, at once, at start.
+//!   moments: when the executor fails such a job for the last time or cannot tell, when an expiry
+//!   reports an exhausted job or its commit got no answer, and, at once, at start.
 //!
 //! Dropping the [`PlaneExecutor`] aborts every task, handlers included; an aborted job's lease
 //! lapses and the expiry pass of any instance takes it back as `ATTEMPT_OUTCOME_KIND_LOST`.
 
+pub mod effect;
+#[cfg(all(test, feature = "pg-tests"))]
+mod effect_test;
 pub mod github_status;
 pub mod listen;
 pub mod pin;
@@ -51,6 +57,8 @@ pub mod priority_read;
 pub mod prune;
 pub mod reconcile;
 pub mod replan;
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -58,8 +66,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::JobId;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -614,6 +622,24 @@ impl Drop for Unregister {
     }
 }
 
+/// Asks the re-open task to look again when dropped, unless the failure it was made for is known
+/// to leave the job with nothing to re-open. A failure may exhaust the job with the executor none
+/// the wiser: its commit got no answer, or its task was aborted while it waited for one. The
+/// re-opening waits for the queue's lock, so for the end of that transaction, and leaves a job
+/// that is not exhausted alone, so asking once too often does no harm.
+struct ReopenUnlessSettled<'a> {
+    reopen: &'a Notify,
+    settled: bool,
+}
+
+impl Drop for ReopenUnlessSettled<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.reopen.notify_one();
+        }
+    }
+}
+
 /// Runs one job under `handler` and ends it: complete on [`Done`], fail on an error or a panic.
 async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Job, fence: Fence) {
     let _unregister = Unregister {
@@ -656,6 +682,19 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
         Err(failure) => {
             let retries: Retries = shared.retries.for_kind(kind);
             let outcome = failure.outcome;
+            // Only a repeating job or one of a re-opened kind is ever re-opened by the task.
+            let repeats = shared
+                .repeating
+                .iter()
+                .any(|entry| kind == Kind::Job(entry.kind))
+                || shared
+                    .reopened
+                    .iter()
+                    .any(|(reopened, _)| *reopened == kind);
+            let mut reopening = ReopenUnlessSettled {
+                reopen: &shared.reopen_repeating,
+                settled: !repeats,
+            };
             match shared
                 .queue
                 .fail(fence, failure, Value::Null, retries)
@@ -667,17 +706,8 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                         outcome,
                         decision,
                     });
-                    if decision == RetryDecision::Escalate
-                        && (shared
-                            .repeating
-                            .iter()
-                            .any(|entry| kind == Kind::Job(entry.kind))
-                            || shared
-                                .reopened
-                                .iter()
-                                .any(|(reopened, _)| *reopened == kind))
-                    {
-                        shared.reopen_repeating.notify_one();
+                    if decision != RetryDecision::Escalate {
+                        reopening.settled = true;
                     }
                 }
                 Ok(Fenced::Stale) => (shared.report)(&ExecutorReport::Stale(&id)),
@@ -783,7 +813,7 @@ fn abort_overdue(shared: &Shared) {
 }
 
 /// Takes back every expired lease each `timings.expiry_tick`, the first a tick after the start,
-/// reporting each exhausted job.
+/// reporting each exhausted job. A pass whose commit got no answer may have exhausted a job too.
 async fn expiry_loop(shared: Arc<Shared>) {
     let mut ticks = tokio::time::interval(shared.timings.expiry_tick);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -807,10 +837,18 @@ async fn expiry_loop(shared: Arc<Shared>) {
                     shared.reopen_repeating.notify_one();
                 }
             }
-            Err(error) => (shared.report)(&ExecutorReport::QueueFailed {
-                step: Step::Expire,
-                error: &error,
-            }),
+            Err(error) => {
+                (shared.report)(&ExecutorReport::QueueFailed {
+                    step: Step::Expire,
+                    error: &error,
+                });
+                // No later pass reports the jobs this one exhausted if it was committed.
+                if let PgJobQueueError::Unanswered(missing) = &error
+                    && missing.may_have_committed()
+                {
+                    shared.reopen_repeating.notify_one();
+                }
+            }
         }
     }
 }

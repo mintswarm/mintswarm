@@ -1,5 +1,5 @@
 //! The string and null rules of a data message are properties of the message, honoured by the
-//! schema generator and the domain reader alike: the fixture message `RulesData` of
+//! schema generator and the frontmatter reader alike: the fixture message `RulesData` of
 //! `mintswarm-domain`'s `tests/fixtures/string_rules.proto`, attached to the header through
 //! `schema::frontmatter_schema`, gets the string and never-null rules on its data fields and
 //! today's rules on the header fields; the schema and `test_fixtures::read_with_fixture_rules`
@@ -16,8 +16,9 @@ use std::collections::BTreeSet;
 
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::artefact::{FieldRules, NullRule, StringRule, message_rules};
-use mintswarm_domain::test_fixtures::{STRING_RULES_DESCRIPTORS, read_with_fixture_rules};
+use mintswarm_domain::test_fixtures::STRING_RULES_DESCRIPTORS;
 use mintswarm_proto::schema::{self, LINE, SINGLE_LINE};
+use mintswarm_proto::test_fixtures::read_with_fixture_rules;
 use prost_reflect::{DescriptorPool, FieldDescriptor, Kind, MessageDescriptor, Value as Reflected};
 use serde_json::{Value, json};
 use subset::problems;
@@ -183,7 +184,7 @@ fn samples() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// Whether the schema and the domain reader accept `value`, read with the rules of `message`.
+/// Whether the schema and the frontmatter reader accept `value`, read with the rules of `message`.
 fn answers(schema: &Value, value: &Value, message: &str) -> (bool, bool) {
     let by_schema = problems(value, schema).is_empty();
     let by_reader = read_with_fixture_rules(ArtefactKind::Plan, value.clone(), message).is_ok();

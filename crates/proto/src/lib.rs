@@ -13,7 +13,8 @@
 //!
 //! `build.rs` compiles every `.proto` there into `OUT_DIR`; nothing generated
 //! is committed. The messages carry prost's binary encoding; their proto3 JSON
-//! mapping goes through [`json`]. The well-known types, such as
+//! mapping goes through [`json`], and their serde naming, the form stored rows
+//! and the frontmatter hold, through [`serde_naming`]. The well-known types, such as
 //! `google.protobuf.Timestamp`, are at [`prost_types`].
 
 /// The well-known types, such as `Timestamp` and `Duration`, that the
@@ -64,6 +65,21 @@ mod mintswarm {
         /// `RunnerServiceClient::new(channel)`.
         pub mod v1 {
             tonic::include_proto!("mintswarm.runner.v1");
+
+            /// The `google.rpc.ErrorInfo` reason of a `FAILED_PRECONDITION` from
+            /// `Register` when a repository the runner holds is not one of the
+            /// project's (design §9.1).
+            pub const REPOSITORY_MISMATCH: &str = "repository_mismatch";
+
+            /// The `google.rpc.ErrorInfo` reason of a `FAILED_PRECONDITION` from
+            /// `Register` when the runner's protocol minor is below the lowest
+            /// the plane accepts (design §9.1, §10).
+            pub const UPGRADE_REQUIRED: &str = "upgrade_required";
+
+            /// The only `client_assertion_type` `Authenticate` accepts (RFC 7523; design
+            /// §9.2).
+            pub const ASSERTION_TYPE: &str =
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
         }
 
         /// The `mintswarm.runner.local.v1` package.
@@ -118,7 +134,8 @@ mod mintswarm {
     pub mod auth {
         /// Version 1 of the authentication contract (design #634, §13): the
         /// availability types, `ActionAvailability` with `ActionKind`,
-        /// `AvailabilityState` and `AvailabilityReason` (`availability.proto`);
+        /// `AvailabilityState` and `AvailabilityReason`, and `ActionRefusal`,
+        /// the detail of a refused write (`availability.proto`);
         /// and `AuthService`, its messages, `ClientKind` and `LinkState`
         /// (`auth.proto`), with the generated tonic client and server. Its
         /// secrets are `common::v1::Secret`.
@@ -145,8 +162,9 @@ mod mintswarm {
         /// and responses (`intake.proto`); each with the generated tonic
         /// client and server. Its titles, the text of a ticket draft and a
         /// review log's findings are `watch::v1::UntrustedText`, its job
-        /// enums those of `job::v1`, and a review log's verdicts, severities
-        /// and answers the artefact enums of `runner::v1`.
+        /// enums those of `job::v1`, a review log's verdicts, severities
+        /// and answers the artefact enums of `runner::v1`, and the
+        /// `availability` of `Item` and `Pull` is `auth::v1::ActionAvailability`.
         ///
         /// Like every client in this crate, the client has no `connect(dst)`
         /// constructor: build one with `ObserveServiceClient::new(channel)`,
@@ -291,7 +309,7 @@ pub mod json {
     }
 
     /// The descriptor of the generated message `M`.
-    fn descriptor<M: Name>() -> Result<MessageDescriptor, String> {
+    pub(crate) fn descriptor<M: Name>() -> Result<MessageDescriptor, String> {
         let pool = pool()?;
         let name = M::full_name();
         pool.get_message_by_name(&name)
@@ -331,7 +349,7 @@ pub mod json {
     }
 
     /// Replaces the value of every `Secret` in `message`, itself included.
-    fn redact(message: &mut DynamicMessage) -> Result<(), prost::DecodeError> {
+    pub(crate) fn redact(message: &mut DynamicMessage) -> Result<(), prost::DecodeError> {
         if is_secret(message) {
             message.clear();
             return message.transcode_from(&Secret {
@@ -355,7 +373,7 @@ pub mod json {
     }
 
     /// Whether `message`, or any message inside it, is a `Secret`.
-    fn holds_secret(message: &DynamicMessage) -> bool {
+    pub(crate) fn holds_secret(message: &DynamicMessage) -> bool {
         is_secret(message) || message.fields().any(|(_, value)| value_holds_secret(value))
     }
 
@@ -461,6 +479,8 @@ fn element_path(
     None
 }
 
+pub mod frontmatter;
+
 pub mod link;
 
 pub use link::PlaneLink;
@@ -468,6 +488,8 @@ pub use link::PlaneLink;
 pub mod otlp;
 
 pub mod schema;
+
+pub mod serde_naming;
 
 /// The protocol's conformance scenarios; the fake plane, an in-memory
 /// `RunnerService` on loopback that runner-side code is tested against; the
@@ -506,4 +528,25 @@ pub mod test_fixtures {
     /// frontmatter tests' answers that flip against it, resolve `$defs/Entry` and `$defs/Line`.
     pub const GLOSSARY_SCHEMA: &str =
         include_str!("../../../api/schemas/glossary/v1/glossary.schema.yaml");
+
+    use mintswarm_domain::artefact::ArtefactKind;
+    use mintswarm_domain::test_fixtures::{RulesData, fixture_rules};
+    use serde_json::Value;
+
+    use crate::frontmatter::{Frontmatter, FrontmatterError};
+
+    /// Reads `value` as a `kind` frontmatter whose data keys are the fixture message `message`
+    /// with its rules, as [`Frontmatter::from_value`] reads a kind's own data message; an unknown
+    /// `message` reads with no rules.
+    ///
+    /// # Errors
+    ///
+    /// What [`Frontmatter::from_value`] refuses.
+    pub fn read_with_fixture_rules(
+        kind: ArtefactKind,
+        value: Value,
+        message: &str,
+    ) -> Result<Frontmatter<RulesData>, FrontmatterError> {
+        crate::frontmatter::read_with_rules(kind, value, fixture_rules(message))
+    }
 }

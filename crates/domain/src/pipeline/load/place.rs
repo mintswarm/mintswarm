@@ -1,5 +1,6 @@
 //! The place of one call in a frame of a compiled program ([`CallPlace`]), and the lookup that
-//! follows one to its call ([`CompiledProgram::resolve_place`]).
+//! follows one to its call ([`CompiledProgram::resolve_place`]), and what the call's references
+//! read ([`CompiledProgram::read_scope`]).
 //!
 //! An occurrence of the program ([`ProgramCall`]) does not name a call. Calls that agree on path,
 //! site, reach and limit level share one, whatever chain holds them: in
@@ -17,6 +18,7 @@ use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use super::assignment::Direction;
 use super::program::{CompiledProgram, ProgramCall, ProgramFrame, ProgramFrameKey, ProgramPlace};
 use super::resolve::{child_path, site_name};
 use super::walk::{LimitLevel, Reach, Slot, action_slots, site_slots};
@@ -145,6 +147,16 @@ impl CallPlace {
                 .zip(&other.steps)
                 .all(|(a, b)| a.index == b.index && a.chain.same_chain(&b.chain))
     }
+
+    /// The place of the call that the first `steps` steps lead to: one that holds this call, or
+    /// this call itself when it has no more steps.
+    pub(crate) fn holder(&self, steps: usize) -> CallPlace {
+        CallPlace {
+            pass: self.pass,
+            site: self.site.clone(),
+            steps: self.steps.iter().take(steps).cloned().collect(),
+        }
+    }
 }
 
 /// Reads a place and refuses any JSON that the place read from it does not write: a list for a
@@ -236,6 +248,46 @@ pub struct PlacedCall<'p> {
     pub expands: Option<ProgramFrameKey>,
 }
 
+/// What the references of the call at a place read: the call list, whose inputs `$in.<name>`
+/// names, and where the reader sits in that list ([`CompiledProgram::read_scope`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadScope {
+    /// Whose call list and inputs it reads.
+    pub holder: Holder,
+    /// The reader's position in that list, the index of a site or the length of the list.
+    pub at: usize,
+    /// Whether the site at [`at`](ReadScope::at) has run before the reader.
+    pub after: bool,
+    /// Whether the reader stands in a `rewind` chain of the holder, which reads also what was
+    /// invalidated.
+    pub rewind: bool,
+}
+
+/// Whose call list and inputs a reader reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// Those of the frame it stands in.
+    Frame,
+    /// Those of an action whose own chain it stands in: the action of the call that the first
+    /// `steps` steps of the reader's place lead to. Only a sequence has a call list.
+    Call {
+        /// The number of steps.
+        steps: usize,
+    },
+}
+
+impl ReadScope {
+    /// Whether a reference to the site at the position `producer` of the list reads forward or
+    /// backward, as the loader's definite-assignment check decides it.
+    pub fn direction(&self, producer: usize) -> Direction {
+        if producer < self.at || (producer == self.at && self.after) {
+            Direction::Forward
+        } else {
+            Direction::Backward
+        }
+    }
+}
+
 /// Why a place leads to no call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -312,6 +364,74 @@ impl CompiledProgram {
             at = self.placed(key, &at.path, site, reach, &chain.0[step.index + 1..])?;
         }
         Ok(at)
+    }
+
+    /// What the references of the call at `place` in the frame `key` read. It refuses every place
+    /// that [`resolve_place`](CompiledProgram::resolve_place) refuses.
+    ///
+    /// The last step that changes the holder decides. A chain of a call-list site reads the
+    /// frame's list from that site, with the site's own output before it in an `after` hook and an
+    /// outcome chain, and an `exceeded` chain reads so whoever issued it. An action's own chain
+    /// reads that action's inputs and list: from the list's start in `before`, `on_status` and
+    /// `rewind`, from its end in `after` and the outcome chains. Every other chain reads as the
+    /// call that holds it.
+    pub fn read_scope(
+        &self,
+        key: &ProgramFrameKey,
+        place: &CallPlace,
+    ) -> Result<ReadScope, PlaceError> {
+        self.resolve_place(key, place)?;
+        let root = self
+            .frame(key)
+            .ok_or(PlaceError::UnknownFrame)?
+            .sites
+            .iter()
+            .position(|site| site_name(site) == &place.site)
+            .ok_or_else(|| PlaceError::UnknownSite(place.site.clone()))?;
+        let mut scope = ReadScope {
+            holder: Holder::Frame,
+            at: root,
+            after: false,
+            rewind: false,
+        };
+        for (steps, step) in place.steps.iter().enumerate() {
+            let own = |at, after, rewind| ReadScope {
+                holder: Holder::Call { steps },
+                at,
+                after,
+                rewind,
+            };
+            scope = match &step.chain {
+                PlaceChain::SiteOutcome(_) | PlaceChain::SiteAfter { .. } if steps == 0 => {
+                    ReadScope {
+                        after: true,
+                        ..scope
+                    }
+                }
+                PlaceChain::SiteOutcome(_)
+                | PlaceChain::SiteAfter { .. }
+                | PlaceChain::SiteStatus(_)
+                | PlaceChain::SiteBefore
+                | PlaceChain::Timeout(_) => scope,
+                PlaceChain::Exceeded { .. } => ReadScope {
+                    holder: Holder::Frame,
+                    at: root,
+                    after: true,
+                    rewind: false,
+                },
+                PlaceChain::ActionBefore | PlaceChain::ActionStatus(_) => own(0, false, false),
+                PlaceChain::Rewind { .. } => own(0, false, true),
+                PlaceChain::ActionOutcome(_) | PlaceChain::ActionAfter { .. } => {
+                    let holder = self.resolve_place(key, &place.holder(steps))?;
+                    let calls = match holder.occurrence.action.as_ref().map(|a| &a.impl_) {
+                        Some(ActionImpl::Sequence { calls }) => calls.len(),
+                        _ => 0,
+                    };
+                    own(calls, true, false)
+                }
+            };
+        }
+        Ok(scope)
     }
 
     /// The call of `site` below `holder` in the frame `key`.

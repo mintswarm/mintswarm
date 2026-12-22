@@ -10,9 +10,26 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
-use crate::assessment::SafetyVerdict;
+use crate::assessment::{SafetyVerdict, SteerVerdict};
 use crate::ids::{IssueNumber, PrNumber, RevId};
 use crate::review::Severity;
+
+/// The kinds of trusted record, as design §12 lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    Floor,
+    Decision,
+    Round,
+    Facts,
+    LandingFloor,
+    LandingDecision,
+    Bundle,
+    Packages,
+    Prefetch,
+    Ctrf,
+    MergeReady,
+}
 
 /// A JSON value that keeps its object keys in order and its integers apart from its floats.
 ///
@@ -559,7 +576,13 @@ pub enum SteerVia {
     Marker,
 }
 
-/// A steer given after the approval.
+/// Whether a flag is off, for leaving it out of a record.
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// A steer given after the approval. Facts captured before `body` and the keys after it were
+/// added hold none of them, and an absent one is left out again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Steer {
@@ -569,6 +592,25 @@ pub struct Steer {
     pub edited_at: Option<String>,
     pub url: String,
     pub via: SteerVia,
+    /// What was written, GitHub's `null` as the empty string; `None` in facts without bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Whether the steer is a trusted person's: the keeper's with the marker, a trusted author's
+    /// of the config, or that of someone who can write to the repository.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trusted: bool,
+    /// The file an inline comment is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The line an inline comment is on, the original one when the head no longer has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    /// The diff an inline comment was made on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_hunk: Option<String>,
+    /// A review's state, such as `CHANGES_REQUESTED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// A record file bound by its sha256, with the record as read.
@@ -626,6 +668,8 @@ pub struct FactsRecord {
 
 impl FactsRecord {
     pub const TOOL: &'static str = "mintswarm-landing-facts";
+    /// The version; the optional keys of a [`Steer`] need no new one, since facts without bodies
+    /// give a landing decision no steer to settle.
     pub const VERSION: u32 = 3;
 }
 
@@ -723,6 +767,10 @@ pub struct LandingJudgementLayer {
     /// there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safety_verdicts: Vec<SafetyVerdict>,
+    /// The document's steer verdicts, whenever its frontmatter reads, even when the layer is
+    /// unusable; left out of the record when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steer_verdicts: Vec<SteerVerdict>,
 }
 
 /// The two layers of a landing decision.
@@ -771,12 +819,33 @@ pub struct ApprovalInputs {
     pub kickoff_records: Vec<KickoffRecord>,
 }
 
-/// The inputs a landing decision records without deciding on them.
+/// A steer the landing judge was given, bound to its text by its sha256.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JudgedSteer {
+    pub url: String,
+    pub author: String,
+    pub time: String,
+    pub edited_at: Option<String>,
+    /// Whether the steer is a trusted person's, as the facts say.
+    pub trusted: bool,
+    /// A review's state, as the judge read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The sha256 of the steer's text.
+    pub sha256: String,
+}
+
+/// The inputs of a landing decision beside its layers. It decides on none but the steers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LandingInputs {
     pub facts: FactsInput,
     pub approval: ApprovalInputs,
+    /// The steers given after the plan's approval; left out of the record when there are none or
+    /// the facts do not hold the text of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steers: Vec<JudgedSteer>,
 }
 
 /// One stage's agent: the harness, model and effort the base config names, and the model that
@@ -826,8 +895,8 @@ pub struct LandingDecisionRecord {
 
 impl LandingDecisionRecord {
     pub const TOOL: &'static str = "mintswarm-landing-decision";
-    /// The version; the judgement layer's `safety_verdicts` needs no new one, since a record
-    /// without the key reads as giving no verdict and the keeper then refuses a change that
-    /// needs one.
+    /// The version; the judgement layer's `safety_verdicts` and `steer_verdicts` and the inputs'
+    /// `steers` need no new one, since a record without a key reads as giving none and the keeper
+    /// then refuses a change that needs one.
     pub const VERSION: u32 = 5;
 }

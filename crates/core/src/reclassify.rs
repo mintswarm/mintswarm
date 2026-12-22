@@ -19,7 +19,8 @@ use mintswarm_config::{ProjectConfigError, TrackerMapping, load_tracker_mapping}
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::{IssueType, KindSource, Kinds};
-use mintswarm_domain::{AnalysisSplit, ArtefactKind, KindFrontmatter};
+use mintswarm_domain::{AnalysisSplit, ArtefactKind};
+use mintswarm_proto::frontmatter::KindFrontmatter;
 use mintswarm_rules::frontmatter;
 
 use crate::keeper_client::{KeeperClient, KeeperError, KeeperLocations};
@@ -130,7 +131,7 @@ pub fn read_split(text: &str) -> Result<AnalysisSplit, SplitError> {
     let document = frontmatter::read(text)?;
     match document.frontmatter {
         KindFrontmatter::Analysis(analysis) => analysis.data.split.ok_or(SplitError::NoSplit),
-        other => Err(SplitError::NotAnalysis(other.header().artefact)),
+        other => Err(SplitError::NotAnalysis(other.kind())),
     }
 }
 

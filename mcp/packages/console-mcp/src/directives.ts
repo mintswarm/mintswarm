@@ -174,21 +174,39 @@ function holdLimitReport(release: HoldLimitRelease): CallToolResult {
   return refused({ hold_limit: holdLimit, lease: "unknown" });
 }
 
-/** The report of a refused release: the refusal, and the lease's state by a fresh renewal. */
+/**
+ * The report of a release whose `fence` the hold limit took, or undefined when the hold limit did
+ * not take it.
+ */
+function takenReport(leases: Leases, fence: Fence): Promise<CallToolResult> | undefined {
+  return leases.releasing(fence)?.then(holdLimitReport);
+}
+
+/**
+ * The report of a refused release: the refusal, and the lease's state by a fresh renewal. When the
+ * hold limit took the fence, before that renewal or during it, its own release is reported instead;
+ * a fence already given up is not renewed.
+ */
 async function refusalReport(
   context: DirectiveContext,
   fence: Fence,
   error: unknown,
 ): Promise<CallToolResult> {
-  const lease: LeaseState = await context.leases.freshState(fence);
-  return refused({ refusal: refusalJson(refusalOf(error)), lease });
+  const { leases } = context;
+  const taken = takenReport(leases, fence);
+  if (taken !== undefined) {
+    return taken;
+  }
+  const lease: LeaseState = await leases.freshState(fence);
+  return takenReport(leases, fence) ?? refused({ refusal: refusalJson(refusalOf(error)), lease });
 }
 
 /**
  * Releases `fence` with `request`, retrying with the same `request_id` after each renewal outcome
- * while the plane answers `UNAVAILABLE`. It stops when the hold limit takes the fence, retries one
- * last time once a renewal answers the fence revoked, and reports `UNAVAILABLE` once the lease's
- * last expiry has passed.
+ * while the plane answers `UNAVAILABLE`. It stops when the hold limit takes the fence, during an
+ * attempt or a wait, and reports the hold limit's release unless the plane answers the attempt with
+ * success. It retries one last time once a renewal answers the fence revoked, and reports
+ * `UNAVAILABLE` once the lease's last expiry has passed.
  */
 async function release(
   context: DirectiveContext,
@@ -208,10 +226,12 @@ async function release(
   let expiresAt = leases.expiresAt(fence);
   let outcome = await attempt();
   while (!outcome.ok && isUnavailable(outcome.error)) {
-    await leases.nextRenewal();
-    const taken = leases.releasing(fence);
+    if (leases.releasing(fence) === undefined) {
+      await leases.nextRenewal();
+    }
+    const taken = takenReport(leases, fence);
     if (taken !== undefined) {
-      return holdLimitReport(await taken);
+      return taken;
     }
     if (!leases.isHeld(fence)) {
       outcome = await attempt();
@@ -282,7 +302,7 @@ export const DIRECTIVE_TOOLS: Readonly<Record<string, DirectiveTool>> = {
   },
   directive_release: {
     description:
-      "Releases a directive this session holds, through ControlService.ReleaseDirective: abandoned, or published with its artefacts, its pushed head or its outcome. A refusal answers its code, reason and message with the lease's state: held, revoked or unknown.",
+      "Releases a directive this session holds, through ControlService.ReleaseDirective: abandoned, or published with its artefacts, its pushed head or its outcome. A refusal answers its code, reason and message with the lease's state: held, revoked or unknown. When the hold limit took the fence, a release that does not succeed answers hold_limit in place of the refusal: whether the hold limit's own release succeeded, with the directive after it, and lease unknown.",
     inputSchema: advertisedSchema(releaseArguments),
     async call(context, args) {
       const parsed = parseArguments(releaseArguments, args);

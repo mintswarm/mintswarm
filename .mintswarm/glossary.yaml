@@ -116,13 +116,16 @@ terms:
     see: ["steer", "question set"]
 
   - term: "floor"
-    aliases: ["plan floor", "landing floor"]
+    aliases: ["plan floor", "decomposition floor", "landing floor"]
     definition: >-
       The deterministic layer of an approval: rules checked by code alone, against a plan (the
-      plan floor) or a change (the landing floor). Any hit sends the item to a person.
+      plan floor), a decomposition (the decomposition floor) or a change (the landing floor). A
+      hit sends the item to a person, except that a decomposition floor hit first reruns
+      decompose once, and a hit of the landing floor's steers rule does not when every steer it
+      names has a followed steer verdict.
     kind: "project"
-    see: ["assessment", "footprint"]
-    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md"]
+    see: ["assessment", "footprint", "steer verdict"]
+    refs: [".mintswarm/dogfood/plan-approval/README.md", ".mintswarm/dogfood/landing/README.md", "crates/rules/src/decomposition_floor.rs"]
 
   - term: "footprint"
     definition: >-
@@ -148,7 +151,7 @@ terms:
       confidence from 0 to 100 in a named band, with hard triggers, a reason and doubts.
     kind: "project"
     see: ["band", "hard trigger", "floor"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "band"
     aliases: ["confidence band"]
@@ -157,7 +160,7 @@ terms:
       needs-review, likely-safe and safe.
     kind: "project"
     see: ["assessment"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "hard trigger"
     definition: >-
@@ -168,7 +171,7 @@ terms:
       needs a safety verdict instead.
     kind: "project"
     see: ["assessment", "safety verdict"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "shadow"
     aliases: ["shadow mode"]
@@ -184,11 +187,12 @@ terms:
   - term: "judged"
     aliases: ["judged mode"]
     definition: >-
-      An approval mode in which an artefact is approved without a person when the floor is
-      clean, the assessment names no unwaived hard trigger, its confidence reaches the threshold
-      and each protected path and waived hard trigger has a safe safety verdict.
+      An approval mode in which an artefact is approved without a person when the floor has no
+      hit but one of steers that all have a followed steer verdict, the assessment names no
+      unwaived hard trigger, its confidence reaches the threshold and each protected path, each
+      gate change of a plan and each waived hard trigger has a safe safety verdict.
     kind: "project"
-    see: ["approval mode", "safety verdict"]
+    see: ["approval mode", "safety verdict", "steer verdict"]
     not: ["shadow"]
     refs: [".mintswarm/dogfood/plan-approval/README.md"]
 
@@ -373,7 +377,7 @@ terms:
     kind: "project"
     see: ["stage", "pack", "glossary"]
     not: ["part"]
-    refs: [".mintswarm/stages/README.md", "docs/architecture/pipelines.md#references"]
+    refs: [".mintswarm/pipelines/agents/README.md", "docs/architecture/pipelines.md#references"]
 
   - term: "command"
     definition: >-
@@ -817,13 +821,14 @@ terms:
 
   - term: "runner directory"
     definition: >-
-      The directory a runner is joined and run in. It holds the runner's runner.yaml, its store,
-      its service file, its project's tracker corpus, its machine's probe definitions under
-      probes/ and its run/ directory, with the job tools service's socket and the job records,
-      and nothing else. A runner serves one project, so runners for several projects are
-      separate runner directories.
+      The directory a runner is joined and run in. It holds the runner's runner.yaml, its
+      Ed25519 key key.ed25519 and the plane's CA ca.pem once it has joined a plane (ca.pem only
+      when one was pinned), its store, its probe definitions, its service file, its project's
+      tracker corpus and its run/ directory, with the job tools service's socket and the job
+      records, and nothing else. A runner serves one project, so runners for several projects
+      are separate runner directories.
     kind: "project"
-    see: ["runner", "project", "tracker corpus", "job tools service", "job record", "probe definition"]
+    see: ["runner", "project", "tracker corpus", "job tools service", "job record"]
     refs: ["crates/runner/src/runner_dir.rs"]
 
   - term: "assessment envelope"
@@ -832,7 +837,7 @@ terms:
       frontmatter: its confidence, band, hard triggers, decisive reason and doubts.
     kind: "project"
     see: ["assessment", "band", "hard trigger", "doubt"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "doubt"
     definition: >-
@@ -841,7 +846,7 @@ terms:
       one and a safe envelope none.
     kind: "project"
     see: ["assessment envelope", "band"]
-    refs: [".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/assess.md"]
 
   - term: "short title"
     definition: >-
@@ -865,9 +870,9 @@ terms:
     definition: >-
       The YAML block that opens a stage artefact: the header, which is the stage result, and the
       data keys of the artefact's kind, checked against the kind's generated schema and the
-      domain reader.
+      frontmatter reader.
     kind: "project"
-    see: ["artefact kind"]
+    see: ["artefact kind", "stage result"]
     refs: ["docs/architecture/runner-protocol.md#frontmatter"]
 
   - term: "finding"
@@ -878,19 +883,20 @@ terms:
       findings still open.
     kind: "project"
     see: ["review round", "route back"]
-    refs: [".mintswarm/stages/review.md"]
+    refs: [".mintswarm/pipelines/agents/review.md"]
 
   - term: "address round"
     aliases: ["address mode"]
     definition: >-
-      An author stage's answer to a review round, a failed gate round, a human review or a
-      judge's unsafe safety verdict: the implement stage gives each open finding or unsafe entry
-      a response (fixed, disputed with its reasoning, or, for a finding, left with a reason) and
-      fixes the gate failures, and the plan, design and decompose stages return the full revised
-      artefact, with a section that gives each point of the round its response.
+      An author stage's answer to a review round, a failed gate round, a human review, a judge's
+      unsafe safety verdict or a steer verdict of not followed: the implement stage gives each
+      open finding or returned entry a response (fixed, disputed with its reasoning, or, for a
+      finding, left with a reason) and fixes the gate failures, and the plan, design and
+      decompose stages return the full revised artefact, with a section that gives each point of
+      the round its response.
     kind: "project"
-    see: ["review round", "finding", "gate round", "artefact review", "safety verdict"]
-    refs: [".mintswarm/stages/implement.md", ".mintswarm/stages/plan.md", ".mintswarm/stages/design.md", ".mintswarm/stages/decompose.md"]
+    see: ["review round", "finding", "gate round", "artefact review", "safety verdict", "steer verdict"]
+    refs: [".mintswarm/pipelines/agents/implement.md", ".mintswarm/pipelines/agents/plan.md", ".mintswarm/pipelines/agents/design.md", ".mintswarm/pipelines/agents/decompose.md"]
 
   - term: "handoff"
     definition: >-
@@ -899,7 +905,7 @@ terms:
       criterion to its evidence.
     kind: "project"
     see: ["stage"]
-    refs: [".mintswarm/stages/implement.md"]
+    refs: [".mintswarm/pipelines/agents/implement.md"]
 
   - term: "job log"
     definition: >-
@@ -1039,7 +1045,7 @@ terms:
     kind: "project"
     see: ["credential target", "fence"]
     refs: ["docs/architecture/runner-protocol.md"]
-    symbols: ["CredentialBinding"]
+    symbols: ["credential_request::Binding"]
 
   - term: "per-job agent"
     definition: >-
@@ -2109,7 +2115,7 @@ terms:
       the stage, and a set of assumptions alone does not.
     kind: "project"
     see: ["assumption", "interaction job", "auto-acceptance"]
-    refs: ["crates/domain/src/question.rs"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
 
   - term: "assumption"
     definition: >-
@@ -2118,7 +2124,7 @@ terms:
       overrules it, and it is never approved.
     kind: "project"
     see: ["question set", "intervention", "auto-acceptance"]
-    refs: ["crates/domain/src/question.rs"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
 
   - term: "auto-acceptance"
     definition: >-
@@ -2504,7 +2510,7 @@ terms:
       pipeline.clear and read at the base: blocker, major, minor or nit, and major when absent.
     kind: "project"
     see: ["finding", "review cap"]
-    refs: [".mintswarm/config.yaml", ".mintswarm/stages/review.md"]
+    refs: [".mintswarm/config.yaml", ".mintswarm/pipelines/agents/review.md"]
     symbols: ["ReviewClear"]
 
   - term: "guard fact"
@@ -2606,13 +2612,13 @@ terms:
 
   - term: "safety verdict"
     definition: >-
-      A judge's stated result, safe or unsafe, with its reason, on a change to a protected path
-      or one that fires a waived hard trigger. The judged approval paths approve nothing without
-      a safe one, and an unsafe one returns the work to the stage that made it, at most three
-      times before a person decides.
+      A judge's stated result, safe or unsafe, with its reason, on a change to a protected path,
+      a gate change of a plan, or a change that fires a waived hard trigger. The judged approval
+      paths approve nothing without a safe one, and an unsafe one returns the work to the stage
+      that made it, at most three times before a person decides.
     kind: "project"
-    see: ["protected path", "hard trigger", "assessment", "address round"]
-    refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]
+    see: ["protected path", "gate change", "hard trigger", "assessment", "address round"]
+    refs: [".mintswarm/pipelines/agents/landing.md", ".mintswarm/pipelines/agents/assess.md"]
 
   - term: "stable line"
     definition: >-
@@ -2635,10 +2641,12 @@ terms:
 
   - term: "intake trust"
     definition: >-
-      The rule that says which issues may enter work: an issue is eligible when it carries a
-      trusted label whose label setter is a trusted actor, whoever wrote the issue.
+      The rule that says which issues may enter work and which text a job works from: an issue
+      is eligible when it carries a trusted label whose label setter is a trusted actor, whoever
+      wrote the issue, and a job works from the title and body of its issue and of the parent
+      only while they are accepted text.
     kind: "project"
-    see: ["label setter", "trusted actor", "admission"]
+    see: ["label setter", "trusted actor", "admission", "accepted text"]
     refs: ["docs/architecture/project-trackers.md#intake-trust"]
 
   - term: "label setter"
@@ -2651,11 +2659,11 @@ terms:
 
   - term: "trusted actor"
     definition: >-
-      Someone whose setting of a trusted label takes an issue into work: an account the
-      project's intake trust lists, or one of the Apps mintswarm itself works as, which are
-      never listed.
+      Someone whose setting of a trusted label takes an issue into work, and whose later edits
+      of its title and body count: an account the project's intake trust lists, or one of the
+      Apps mintswarm itself works as, which are never listed.
     kind: "project"
-    see: ["intake trust", "label setter", "bee", "keeper"]
+    see: ["intake trust", "label setter", "accepted text", "bee", "keeper"]
 
   - term: "interaction ending"
     aliases: ["ending"]
@@ -2724,7 +2732,7 @@ terms:
       external_steps in its footprint; ordinary delivery is none.
     kind: "project"
     see: ["footprint", "ordinary delivery"]
-    refs: [".mintswarm/stages/plan.md"]
+    refs: [".mintswarm/pipelines/agents/plan.md"]
 
   - term: "ordinary delivery"
     definition: >-
@@ -2733,7 +2741,7 @@ terms:
       permission or a loss of data that comes with it is judged on its own.
     kind: "project"
     see: ["external step"]
-    refs: [".mintswarm/stages/landing.md", ".mintswarm/stages/assess.md"]
+    refs: [".mintswarm/pipelines/agents/landing.md", ".mintswarm/pipelines/agents/assess.md"]
 
   - term: "landing check"
     definition: >-
@@ -2770,3 +2778,462 @@ terms:
     kind: "project"
     see: ["agent capability", "fragment", "stage"]
     refs: ["docs/architecture/pipelines.md#documents-and-names"]
+
+  - term: "current revision"
+    definition: >-
+      A revision of a pipeline's run that no later pass of its frame has made stale. A pass
+      makes stale every output produced at or below the call site that its backward transfer
+      went back to.
+    kind: "project"
+    see: ["frame", "pass", "forward reference"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "forward reference"
+    definition: >-
+      A reference in a pipeline definition to the output of a call that runs before its reader
+      in the same pass. It reads only a valid, current revision.
+    kind: "project"
+    see: ["current revision", "pass"]
+    not: ["backward reference"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "backward reference"
+    definition: >-
+      A reference in a pipeline definition to the output of a call that does not run before its
+      reader in the same pass, as the feedback of an earlier pass. It reads the latest valid
+      revision, whatever its pass; one in a rewind chain also reads an invalidated one.
+    kind: "project"
+    see: ["pass", "frame"]
+    not: ["forward reference"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "inline finding"
+    definition: >-
+      A finding posted as a review comment at its line of the pull request, or on its file when
+      the line is outside the diff. Its first line, written by code, names the finding's id and
+      round, and the runner and the keeper read them from it to settle the thread.
+    kind: "project"
+    see: ["finding", "review round", "settled thread"]
+    refs: ["crates/domain/src/review_threads.rs"]
+
+  - term: "answer limit"
+    definition: >-
+      The longest the control plane waits for the database's answer to one statement, commit or
+      rollback of a locked transaction or a lock-free read; past it the call fails and the
+      connection is closed. The control plane keeps it itself, so it holds when the server has
+      gone silent.
+    kind: "project"
+    see: ["locked transaction", "lock-free read", "unanswered commit"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]
+
+  - term: "unanswered commit"
+    definition: >-
+      A commit the control plane sent and got no answer to, because the answer limit ran out or
+      the connection broke. It may have happened, so its caller neither reports it as rolled
+      back nor assumes that it succeeded.
+    kind: "project"
+    see: ["locked transaction", "answer limit"]
+    refs: ["docs/architecture/job-queue.md#the-postgres-store"]
+
+  - term: "gate change"
+    definition: >-
+      An edit that a plan declares under gate_changes in its footprint, or that it makes to the
+      project config or to a file that a gate's command names, whether or not the edit adds,
+      removes or alters a gate.
+    kind: "project"
+    see: ["gate", "footprint", "safety verdict"]
+    refs: [".mintswarm/pipelines/agents/assess.md", ".mintswarm/dogfood/plan-approval/README.md"]
+
+  - term: "connection string"
+    definition: >-
+      The string an operator gives mintswarm-runner join to join a plane: msw1_ followed by the
+      unpadded base64url of a JSON object holding the plane's url, a registration token and,
+      optionally, ca_fingerprint, the SHA-256 of the plane's CA certificate.
+    kind: "project"
+    see: ["registration token", "runner directory", "control plane"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "registration token"
+    definition: >-
+      A high-entropy secret that lets a new runner register with one project's plane. It can be
+      used up to its use limit until it expires. The plane stores only its sha256, and the
+      runner never stores it.
+    kind: "project"
+    see: ["connection string", "runner"]
+    refs: ["docs/architecture/runner-registry.md#tokens"]
+
+  - term: "attempt"
+    definition: >-
+      One try at running a job, held by one executor under a lease. A job can have several,
+      numbered from 1, and each has its own id.
+    kind: "project"
+    see: ["job", "executor", "lease", "fence", "attempt log"]
+    refs: ["docs/architecture/runner-protocol.md#work"]
+
+  - term: "assignment"
+    definition: >-
+      One job the control plane hands a runner in the answer to a claim: the work, a stage job
+      or a step job, with the lease the runner holds it under and the attempt's number.
+    kind: "project"
+    see: ["claim", "attempt", "lease"]
+    refs: ["docs/architecture/runner-protocol.md#work"]
+    symbols: ["Assignment"]
+
+  - term: "step kind"
+    definition: >-
+      The type of a step job, such as commit, gates or push. A runner declares the kinds it
+      executes when it connects, and the control plane dispatches no other.
+    kind: "project"
+    see: ["assignment", "runner"]
+    refs: ["docs/architecture/runner-protocol.md#versioning-and-features"]
+    symbols: ["StepKind"]
+
+  - term: "fake plane"
+    definition: >-
+      An in-process, in-memory stand-in for the control plane's runner service, against which
+      runner-side code is tested.
+    kind: "project"
+    see: ["control plane", "fake runner"]
+    refs: ["crates/proto/src/fakes/plane.rs"]
+    symbols: ["FakePlane"]
+
+  - term: "fake runner"
+    definition: >-
+      A scripted, in-memory client of the runner protocol, against which the control plane's
+      side of the stream is tested. It simulates its work and runs no harness and no git.
+    kind: "project"
+    see: ["runner", "fake plane"]
+    refs: ["crates/proto/src/fakes/runner.rs"]
+    symbols: ["FakeRunner"]
+
+  - term: "steer verdict"
+    definition: >-
+      The landing judge's stated result on one steer given after the plan's approval, with its
+      evidence: followed, not followed, or for a person. The judged landing approves nothing
+      while such a steer has no followed verdict, and one that is not followed returns the work
+      to the implement stage.
+    kind: "project"
+    see: ["steer", "safety verdict", "address round"]
+    refs: [".mintswarm/pipelines/agents/landing.md"]
+
+  - term: "client assertion"
+    definition: >-
+      A JWT a runner signs with its own Ed25519 key to prove its identity to the plane's
+      Authenticate call. It names the runner id as issuer and subject and the plane's audience,
+      lives at most 5 minutes and is accepted once.
+    kind: "domain"
+    see: ["access token", "runner directory"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "access token"
+    definition: >-
+      The opaque, short-lived bearer token the plane's Authenticate call gives a runner for a
+      client assertion, and which the runner sends with Connect and every blob call.
+    kind: "project"
+    see: ["client assertion", "registration token"]
+    not: ["installation token", "user token"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "runner note"
+    aliases: ["note comment"]
+    definition: >-
+      A comment on an issue that opens with the marker `<!-- mintswarm: note -->` and gives the
+      issue's jobs information or a question. It counts only when one of mintswarm's own Apps or
+      a person with write access wrote it, and it is never a maintainer's decision.
+    kind: "project"
+    see: ["steer", "bee", "keeper", "review cap"]
+    refs: [".claude/skills/msw-new-job/new-job.sh", ".claude/skills/msw-new-job/SKILL.md"]
+
+  - term: "hold limit"
+    definition: >-
+      The longest a console session may hold a directive: the wall-clock limit of the job's
+      stage, or the default limit for a job of no stage, counted from when the console MCP takes
+      the directive. Past it, the console MCP gives the fence up and releases the directive
+      timed_out.
+    kind: "project"
+    see: ["directive", "fence", "lease", "console MCP"]
+    refs: ["docs/architecture/console-mcp.md#hold-limit"]
+
+  - term: "accepted text"
+    definition: >-
+      The title and body of an issue that a trusted actor took in by setting the trusted label,
+      or wrote, with no later edit by anyone who is not a trusted actor.
+    kind: "project"
+    see: ["intake trust", "trusted actor", "label setter"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]
+
+  - term: "Coverage table"
+    definition: >-
+      The table under a decomposition's `## Coverage` heading that names each acceptance
+      criterion of the parent by its number, the top-level items of a checklist or bullet list
+      counted 1, 2, 3 in order, and the children that cover it; the decomposition floor's
+      coverage rule checks it against the parent's criteria.
+    kind: "project"
+    see: ["floor"]
+    not: ["coverage"]
+    refs: [".mintswarm/pipelines/agents/decompose.md"]
+
+  - term: "plane link"
+    definition: >-
+      The runner's interface to the control plane, over the generated runner/v1 messages: the
+      PlaneLink trait in crates/proto, implemented over the Connect stream.
+    kind: "project"
+    see: ["control plane", "runner"]
+    refs: ["crates/proto/src/link.rs"]
+    symbols: ["PlaneLink"]
+
+  - term: "abandoned frame"
+    definition: >-
+      A frame of a pipeline's run that ended with its resources still to be undone, and was
+      neither left nor handed over. Its valid revisions are invalidated, and the run resources
+      it owns stay with it until rewind chains have undone them.
+    kind: "project"
+    see: ["frame", "run resource", "rewind chain"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "run resource"
+    definition: >-
+      The record of one effect of a pipeline's run that can be undone, such as a draft pull
+      request, child tickets or a person assigned to a human call. A frame, an interaction job
+      or the work item owns it.
+    kind: "project"
+    see: ["pipeline run", "frame", "interaction job", "work item"]
+    not: ["assignment"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "rewind chain"
+    definition: >-
+      The calls that undo the run resources which one call of an action made, run after the
+      frame that owns them was abandoned. Chains run in the reverse of the order in which the
+      effects were made.
+    kind: "project"
+    see: ["run resource", "abandoned frame", "backward reference"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "serde naming"
+    definition: >-
+      The JSON and YAML form of a message that stored rows, the frontmatter and result records
+      use: keys are the proto field names, an enum value is its name after the enum's prefix in
+      lower case, and a timestamp is an RFC 3339 string; mintswarm_proto::serde_naming maps any
+      generated message to and from it, writing every key.
+    kind: "project"
+    see: ["frontmatter"]
+    refs: ["docs/architecture/runner-protocol.md#frontmatter"]
+    symbols: ["serde_naming"]
+
+  - term: "gate word"
+    definition: >-
+      A path that a gate's command may name: a word of the command split as the plan floor
+      splits it (Python's shlex with shell punctuation in words of its own), or the part of the
+      word after its first `=`, with `.` and `..` resolved from the root and from each directory
+      that a `cd` before it may have taken the command to.
+    kind: "project"
+    see: ["gate", "gate change"]
+    refs: [".mintswarm/dogfood/plan-approval/floor.py"]
+
+  - term: "stage result"
+    definition: >-
+      What a stage returns: its status, the kind of its artefact, its questions and assumptions,
+      a reason when it failed and, for implement and address, a proposed commit message and PR
+      title. The artefact's frontmatter header holds it, and the saver adds the stage round and
+      the saved outputs.
+    kind: "project"
+    see: ["frontmatter", "question set"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto"]
+
+  - term: "action availability"
+    aliases: ["availability"]
+    definition: >-
+      What the plane offers a person for one action on one item: act as them, confirm with a
+      fresh sign-in first, open the action on GitHub at a fallback URL, or hide it, with the
+      reason when it is not act.
+    kind: "project"
+    see: ["GitHub link", "Control API", "fallback URL"]
+    refs: ["docs/architecture/authentication.md#availability"]
+    symbols: ["ActionAvailability", "AvailabilityState", "AvailabilityReason"]
+
+  - term: "fallback URL"
+    definition: >-
+      The GitHub page where a person performs an action themselves when the plane cannot perform
+      it as them, named by the action's availability or by a refused write.
+    kind: "project"
+    see: ["action availability"]
+    refs: ["docs/architecture/authentication.md#availability"]
+    symbols: ["ActionRefusal"]
+
+  - term: "echo"
+    definition: >-
+      A watch event that reflects a write the plane made, and names that write's action id in
+      its action reference.
+    kind: "project"
+    see: ["action record", "Control API"]
+    refs: ["docs/architecture/control-api.md#the-watch-stream"]
+    symbols: ["ActionRef"]
+
+  - term: "call-path table"
+    definition: >-
+      The loader's expansion of a project's pipelines: one row per call site of a pipeline's
+      call list and of every sequence it calls, by absolute call path, each with the called
+      action's substituted definition and the calls its chains hold.
+    kind: "project"
+    see: ["call path", "call site", "compiled program"]
+    refs: ["docs/architecture/pipelines.md#load-time-parameters"]
+
+  - term: "expansion limit"
+    definition: >-
+      One of the loader's two fixed bounds on a project's pipeline definitions, on how many
+      calls they may expand to in one load and on how deep those calls may nest, past which it
+      refuses the definitions.
+    kind: "project"
+    see: ["call-path table", "call path", "load budget"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "load budget"
+    definition: >-
+      The fixed amount of work one load of a project's pipeline definitions may spend, counted
+      in units for each step it follows and each piece of data it copies, past which the loader
+      refuses the definitions.
+    kind: "project"
+    see: ["expansion limit", "call-path table"]
+    not: ["account budget"]
+    refs: ["docs/architecture/pipelines.md#the-check-tool"]
+
+  - term: "escalation"
+    definition: >-
+      An interaction job that asks a person how a pipeline run goes on, raised by an `escalate`
+      call or by the engine itself, such as for a status nothing catches, for a hand-over whose
+      escalation was already answered, or for a rewind chain that fails.
+    kind: "project"
+    see: ["interaction job", "pipeline run", "hand-over"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "hand-over"
+    definition: >-
+      The end of a pipeline run by a `stop` after an `escalate`, or by a status nothing catches,
+      in which its frames end without a rewind and the latest open escalation of the chain, or a
+      new one, receives every run resource of the run and of its work item, except an assignment
+      that is due for release.
+    kind: "project"
+    see: ["escalation", "run resource", "root exit"]
+    not: ["handoff"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "root exit"
+    definition: >-
+      The end of a pipeline run in which its root frame is left with an outcome, `done` when it
+      falls off its end; nothing is undone, and the work item receives the root frame's run
+      resources, except an assignment that is due for release.
+    kind: "project"
+    see: ["pipeline run", "frame", "hand-over"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
+
+  - term: "closing value"
+    definition: >-
+      The ending a pipeline run will end with, set by the step that settles it, together with
+      who receives what its late jobs still make; the run stays active with it until nothing is
+      left to undo or await.
+    kind: "project"
+    see: ["pipeline run", "root exit", "hand-over"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+    symbols: ["Closing", "RunEnding"]
+
+  - term: "rematch"
+    definition: >-
+      Ending a pipeline run with the outcome `rematched`, abandoning every frame, then pinning
+      again and evaluating the triggers again for its work item.
+    kind: "project"
+    see: ["pipeline run", "trigger", "pin", "abandoned frame"]
+    refs: ["docs/architecture/pipelines.md#63-control-expressions"]
+
+  - term: "action endpoint table"
+    aliases: ["endpoint table"]
+    definition: >-
+      The static table that gives, for each ActionKind value, the permissions() function its
+      GitHub endpoint needs, whether that endpoint accepts a user token, and whether the action
+      is ever offered to a person.
+    kind: "project"
+    see: ["action availability", "user token"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "invocation"
+    definition: >-
+      One call of an action at one call place in one frame: its hooks and its own work, which
+      for a check_verdict call in judged or shadow mode is its assessment's job and then its
+      own. Its own work ends with its recorded result; each hook records its own.
+    kind: "project"
+    see: ["call place", "recorded result", "hook batch"]
+    not: ["call occurrence"]
+    refs: ["docs/architecture/pipeline-engine.md"]
+
+  - term: "hook batch"
+    definition: >-
+      The hooks of one invocation that the engine plans together as jobs, each blocked by the
+      one before it through a pipeline edge: the before hooks with the call's own work, or the
+      after hooks once that work has ended.
+    kind: "project"
+    see: ["invocation", "blocking edge"]
+    refs: ["docs/architecture/pipelines.md#62-routing"]
+
+  - term: "message template"
+    definition: >-
+      A template at `.mintswarm/pipelines/templates/messages/<name>.md` of a project's
+      definitions that gives one of the keeper's messages its wording in place of its default
+      template.
+    kind: "project"
+    see: ["default template", "stable line", "keeper"]
+    refs: ["docs/architecture/approvals.md"]
+
+  - term: "default template"
+    definition: >-
+      The template built into the binary that renders one of the keeper's messages from its data
+      when no message template is given, or when the given one does not parse, does not render
+      or drops a line that code reads back.
+    kind: "project"
+    see: ["message template"]
+    refs: ["crates/rules/src/template.rs"]
+
+  - term: "Commands section"
+    definition: >-
+      The folded block that ends an approval package and the keeper's answers to help and to a
+      near miss, listing each command valid on the issue and where a command counts.
+    kind: "project"
+    see: ["approval package", "keeper"]
+    refs: ["crates/rules/src/render.rs"]
+    symbols: ["commands"]
+
+  - term: "set-back"
+    definition: >-
+      The keeper's reply when an approval value set by hand in `msw-state` is set back to
+      awaiting approval, naming the reason and how to approve.
+    kind: "project"
+    see: ["keeper", "approval package"]
+    refs: ["crates/rules/src/render/decision.rs"]
+    symbols: ["set_back"]
+
+  - term: "outbox"
+    definition: >-
+      A durable store of the messages or effects a system has committed to send, written in the
+      same transaction as the change that causes them and kept until the receiver acknowledges
+      each one, so a crash neither loses nor doubles one.
+    kind: "domain"
+    see: ["outbox epoch", "link event"]
+    refs: ["crates/runner/src/exec/store/outbox.rs"]
+
+  - term: "outbox epoch"
+    definition: >-
+      The id of one runner's outbox numbering. It is a UUIDv7 stored in the runner's store when
+      the store is first opened and kept afterwards. Under it the runner's seq counts from 1,
+      and the plane deduplicates and acknowledges the runner's events per epoch.
+    kind: "project"
+    see: ["outbox", "link event", "runner"]
+    refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "link event"
+    definition: >-
+      An event or record notice that a runner owes the control plane. It is stored in the
+      runner's outbox as the encoded RunnerEvent without its seq and is numbered with the
+      runner's single seq under its outbox epoch.
+    kind: "project"
+    see: ["outbox", "outbox epoch", "plane link"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto"]
+    symbols: ["RunnerEvent"]

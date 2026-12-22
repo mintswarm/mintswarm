@@ -187,23 +187,33 @@ pub const TENETS_FILE: &str = "tenets.yaml";
 pub const GLOSSARY_FILE: &str = "glossary.yaml";
 /// The single files the loader reads, each optional.
 pub const SINGLE_FILES: [&str; 3] = [STAGES_FILE, TENETS_FILE, GLOSSARY_FILE];
+/// The directory of the stage files, from the definitions location, as a literal so that
+/// [`STAGE_FILES`] can be built from it.
+macro_rules! stage_dir {
+    () => {
+        "pipelines/agents/"
+    };
+}
+/// The directory of the stage files, from the definitions location: the prefix of every entry
+/// of [`STAGE_FILES`].
+pub const STAGE_DIR: &str = stage_dir!();
 /// The per-stage definitions, single files at the definitions location, each optional: one
-/// `stages/<stage>.md` per stage file the factory's agents run.
+/// `pipelines/agents/<stage>.md` per stage file the factory's agents run.
 pub const STAGE_FILES: [&str; 14] = [
-    "stages/analyse.md",
-    "stages/assess.md",
-    "stages/assess-decomposition.md",
-    "stages/decompose.md",
-    "stages/decomposition-review.md",
-    "stages/design.md",
-    "stages/design-review.md",
-    "stages/gates.md",
-    "stages/implement.md",
-    "stages/landing.md",
-    "stages/merge-triage.md",
-    "stages/plan.md",
-    "stages/plan-review.md",
-    "stages/review.md",
+    concat!(stage_dir!(), "analyse.md"),
+    concat!(stage_dir!(), "assess.md"),
+    concat!(stage_dir!(), "assess-decomposition.md"),
+    concat!(stage_dir!(), "decompose.md"),
+    concat!(stage_dir!(), "decomposition-review.md"),
+    concat!(stage_dir!(), "design.md"),
+    concat!(stage_dir!(), "design-review.md"),
+    concat!(stage_dir!(), "gates.md"),
+    concat!(stage_dir!(), "implement.md"),
+    concat!(stage_dir!(), "landing.md"),
+    concat!(stage_dir!(), "merge-triage.md"),
+    concat!(stage_dir!(), "plan.md"),
+    concat!(stage_dir!(), "plan-review.md"),
+    concat!(stage_dir!(), "review.md"),
 ];
 /// Today's single repository config, which a location may hold instead of its documents until
 /// mintswarm's files move.

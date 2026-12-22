@@ -8,6 +8,7 @@ pub mod approval;
 pub mod approval_data;
 pub mod artefact;
 pub mod assessment;
+pub mod assignees;
 pub mod auth;
 pub mod cla;
 pub mod codeowners;
@@ -22,13 +23,13 @@ pub mod engine;
 pub mod facts;
 pub mod feedback_kinds;
 pub mod field;
-pub mod frontmatter;
 pub mod gate_report;
 pub mod glossary;
 pub mod handoff;
 pub mod hosting;
 pub mod ids;
 pub mod interaction;
+pub mod issue_text;
 pub mod item_dag;
 pub mod item_graph;
 pub mod landing_kinds;
@@ -38,13 +39,13 @@ pub mod ownership;
 pub mod permissions;
 pub mod pipeline;
 pub mod plan;
-pub mod plane;
 pub mod priority;
 pub mod probe;
+pub mod process_log;
 pub mod project;
 pub mod projection;
-pub mod question;
 pub mod queue;
+pub mod reading;
 pub mod record_kinds;
 pub mod records;
 pub mod related;
@@ -60,7 +61,6 @@ pub mod tenets;
 pub mod time;
 pub mod tracker;
 pub mod vcs;
-pub mod work;
 
 pub use access_request::AccessRequestData;
 pub use action_result::{ResultArtefact, ResultData, ResultStatus};
@@ -68,23 +68,16 @@ pub use analysis::{AnalysisData, AnalysisSplit, SplitReason};
 pub use approval_data::{ApprovalBinding, ApprovalPackageData, ApprovalRecordData};
 pub use artefact::ArtefactKind;
 pub use assessment::{
-    AssessmentData, AssessmentEnvelope, LandingData, SafetyResult, SafetyVerdict, VerdictData,
+    AssessmentData, AssessmentEnvelope, LandingData, SafetyResult, SafetyVerdict, SteerResult,
+    SteerVerdict, VerdictData,
 };
 pub use decomposition::{ChildKind, DecompositionChild, DecompositionData};
 pub use design::DesignData;
 pub use feedback_kinds::{ReviewResultData, SteerData, SteerSource};
-pub use frontmatter::{
-    DataFrontmatter, Frontmatter, FrontmatterError, Header, KindFrontmatter, NoData, read_data,
-    read_data_beside_header, read_kind,
-};
 pub use gate_report::{GateReportData, GateReportEntry, GateReportStatus, GateReportVerdict};
 pub use handoff::{HandoffData, VerificationRow};
 pub use landing_kinds::{CandidateData, PrRefData, RefusalData, RefusalKind};
 pub use plan::{Assumption, Dependency, Footprint, PlanData};
-pub use question::{
-    AssumptionsData, Question, QuestionKind, QuestionOption, QuestionShape, QuestionViolation,
-    QuestionsData, Recommendation, Reference, ReferenceKind,
-};
 pub use record_kinds::{FloorHit, FloorOutcome, FloorRecordData, TicketRef, TicketRefsData};
 pub use related::{RelatedItem, Relation};
 pub use review::{
@@ -99,10 +92,8 @@ pub use scale::SizeJudgement;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures {
     use serde::Deserialize;
-    use serde_json::Value;
 
-    use crate::artefact::{ArtefactKind, MessageRules};
-    use crate::frontmatter::{Frontmatter, FrontmatterError};
+    use crate::artefact::MessageRules;
 
     /// The fact id fixture `tests/facts.rs` checks: items with their trace, root and span ids,
     /// and one or more example facts per kind with their span and fact ids, computed
@@ -147,21 +138,6 @@ pub mod test_fixtures {
     #[serde(deny_unknown_fields)]
     pub struct RulesItem {
         pub text: String,
-    }
-
-    /// Reads `value` as a `kind` frontmatter whose data keys are the fixture message `message`
-    /// with its rules, as [`Frontmatter::from_value`] reads a kind's own data message; an unknown
-    /// `message` reads with no rules.
-    ///
-    /// # Errors
-    ///
-    /// What [`Frontmatter::from_value`] refuses.
-    pub fn read_with_fixture_rules(
-        kind: ArtefactKind,
-        value: Value,
-        message: &str,
-    ) -> Result<Frontmatter<RulesData>, FrontmatterError> {
-        crate::frontmatter::read_with_rules(kind, value, fixture_rules(message))
     }
 }
 

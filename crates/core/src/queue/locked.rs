@@ -16,9 +16,15 @@
 //! it takes, however many operations a caller composes, and a transaction without such a change
 //! never takes it.
 //!
+//! Both transactions send everything through a [`LimitedClient`], which waits for each answer no
+//! longer than the answer limit of their [`LockBounds`]: the lock wait and [`ANSWER_MARGIN`]. A
+//! missing answer is [`TxError::Unanswered`], after which nothing more is sent. A commit with no
+//! answer may have happened, and its error says so ([`Unanswered::Commit`]).
+//!
 //! An error that leaves the session healthy rolls back and returns the connection to the pool;
-//! a transport error, a failed `ROLLBACK` or a transaction dropped while open takes the
-//! connection out of the pool and closes it, so the server rolls back and releases the lock.
+//! a transport error, a missing answer, a failed `ROLLBACK` or a transaction dropped while open
+//! takes the connection out of the pool and closes it, so the server rolls back and releases the
+//! lock.
 //!
 //! A [`Snapshot`] is one `REPEATABLE READ READ ONLY` transaction on a pooled connection, taking
 //! no lock, so every statement of a lock-free read sees one committed state. It ends with
@@ -30,13 +36,14 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use deadpool_postgres::{Object, Pool, PoolError};
+use deadpool_postgres::{Pool, PoolError};
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
-use super::{JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, sql};
-use crate::job_log::{PgJobLogError, append_interactions_in};
+use super::limited::{AnswerLimit, LimitedClient, StatementError, Unanswered};
+use super::{ANSWER_MARGIN, JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, sql};
+use crate::job_log::append_interactions_in;
 
 /// The job-log row kind of an interaction that opened.
 pub(crate) const INTERACTION_OPENED: &str = "interaction_opened";
@@ -60,6 +67,9 @@ pub(crate) enum TxError {
     /// the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// The database did not answer; a commit may have happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// No `item_seq` can be made for the transaction's job-log rows.
     #[error("cannot append to the job log: {0}")]
     LogId(String),
@@ -71,7 +81,7 @@ impl TxError {
     pub(crate) fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
-            Self::Pool(_) => false,
+            Self::Pool(_) | Self::Unanswered(_) => false,
             Self::LogId(_) => true,
         }
     }
@@ -85,13 +95,25 @@ impl TxError {
     }
 }
 
-/// A Postgres error as a [`TxError`]: [`TxError::Lock`] for a lock wait that ran out.
-pub(crate) fn pg(error: tokio_postgres::Error) -> TxError {
-    if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-        TxError::Lock(error)
-    } else {
-        TxError::Postgres(error)
+impl From<StatementError> for TxError {
+    /// [`TxError::Lock`] for a lock wait that ran out.
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error)
+                if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) =>
+            {
+                Self::Lock(error)
+            }
+            StatementError::Postgres(error) => Self::Postgres(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
     }
+}
+
+/// A statement's error, or a Postgres error, as a [`TxError`]: [`TxError::Lock`] for a lock wait
+/// that ran out.
+pub(crate) fn pg(error: impl Into<StatementError>) -> TxError {
+    error.into().into()
 }
 
 /// The error of a store that runs its writes in a [`LockedTx`].
@@ -110,8 +132,21 @@ impl TxFailure for TxError {
 /// `duration` in whole milliseconds, rounded up, at least 1 (Postgres reads 0 as no limit) and
 /// at most `i32::MAX`, the settings' range, as the settings' text.
 fn millis(duration: Duration) -> String {
+    whole_millis(duration).to_string()
+}
+
+/// `duration` in whole milliseconds, as [`millis`] gives it.
+fn whole_millis(duration: Duration) -> u32 {
     let ms = duration.as_nanos().div_ceil(1_000_000);
-    i32::try_from(ms).unwrap_or(i32::MAX).max(1).to_string()
+    u32::try_from(ms)
+        .unwrap_or(u32::MAX)
+        .clamp(1, i32::MAX as u32)
+}
+
+/// How long a transaction whose lock wait is `lock_wait` waits for each answer: the lock wait as
+/// the server applies it and [`ANSWER_MARGIN`], so the server's own lock error always comes first.
+fn answer_limit(lock_wait: Duration) -> Duration {
+    Duration::from_millis(whole_millis(lock_wait).into()) + ANSWER_MARGIN
 }
 
 /// How long one locked transaction waited for [`JOB_QUEUE_LOCK_KEY`].
@@ -150,12 +185,13 @@ impl std::fmt::Debug for LockReport {
     }
 }
 
-/// A locked transaction's lock wait and idle limit, as the settings' text, and the report its
-/// lock wait goes to.
+/// A locked transaction's lock wait and idle limit, as the settings' text, the report its lock
+/// wait goes to, and how long it, or a snapshot, waits for each answer.
 #[derive(Clone, Debug)]
 pub(crate) struct LockBounds {
     lock_wait: String,
     idle: String,
+    answer: AnswerLimit,
     report: Option<LockReport>,
 }
 
@@ -167,21 +203,24 @@ impl Default for LockBounds {
 
 impl LockBounds {
     /// A lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to whole
-    /// milliseconds, at least 1 and at most `i32::MAX`, with no report.
+    /// milliseconds, at least 1 and at most `i32::MAX`, with no report. The answer limit is that
+    /// lock wait and [`ANSWER_MARGIN`].
     pub(crate) fn new(lock_wait: Duration, idle: Duration) -> Self {
         Self {
             lock_wait: millis(lock_wait),
             idle: millis(idle),
+            answer: AnswerLimit::new(answer_limit(lock_wait)),
             report: None,
         }
     }
 
     /// These bounds with a lock wait of `lock_wait` and an idle limit of `idle`, rounded as
-    /// [`LockBounds::new`] rounds them, keeping the report.
+    /// [`LockBounds::new`] rounds them, with the answer limit that follows, keeping the report.
     #[must_use]
     pub(crate) fn with_limits(self, lock_wait: Duration, idle: Duration) -> Self {
         Self {
             report: self.report,
+            answer: self.answer.at(answer_limit(lock_wait)),
             ..Self::new(lock_wait, idle)
         }
     }
@@ -191,6 +230,27 @@ impl LockBounds {
     pub(crate) fn with_report(self, report: LockReport) -> Self {
         Self {
             report: Some(report),
+            ..self
+        }
+    }
+
+    /// These bounds with `margin` in place of [`ANSWER_MARGIN`].
+    #[cfg(all(test, feature = "pg-tests"))]
+    #[must_use]
+    pub(crate) fn with_answer_margin(self, margin: Duration) -> Self {
+        let limit = self.answer.duration() - ANSWER_MARGIN + margin;
+        Self {
+            answer: self.answer.at(limit),
+            ..self
+        }
+    }
+
+    /// These bounds, where `silence` also ends the waits in flight when it is given.
+    #[cfg(all(test, feature = "pg-tests"))]
+    #[must_use]
+    pub(crate) fn with_silence(self, silence: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            answer: self.answer.with_silence(silence),
             ..self
         }
     }
@@ -229,8 +289,7 @@ struct InteractionChanges {
 
 /// A READ COMMITTED transaction holding [`JOB_QUEUE_LOCK_KEY`], owning its pooled connection.
 pub(crate) struct LockedTx {
-    /// Always `Some` until `Drop` takes it.
-    object: Option<Object>,
+    client: LimitedClient,
     /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
     open: bool,
     /// What [`LockedTx::finish`] appends to the job log; never locked across an `await`.
@@ -239,12 +298,8 @@ pub(crate) struct LockedTx {
 
 impl Drop for LockedTx {
     fn drop(&mut self) {
-        if self.open
-            && let Some(object) = self.object.take()
-        {
-            // Out of the pool for good: dropping the client closes its connection, the server
-            // rolls back and releases the lock, and the pool gets its permit back.
-            drop(Object::take(object));
+        if self.open {
+            self.client.close();
         }
     }
 }
@@ -262,7 +317,7 @@ impl LockedTx {
     pub(crate) async fn begin(pool: &Pool, bounds: &LockBounds) -> Result<Self, TxError> {
         let object = pool.get().await.map_err(TxError::Pool)?;
         let tx = Self {
-            object: Some(object),
+            client: LimitedClient::new(object, bounds.answer.clone()),
             open: true,
             changes: Mutex::default(),
         };
@@ -271,10 +326,10 @@ impl LockedTx {
             tx.execute(sql::SETTINGS, &[&bounds.lock_wait(), &bounds.idle()])
                 .await?;
             // Prepared before the timer starts, so the wait counts no prepare round trip.
-            let lock = tx.object().prepare_cached(sql::LOCK).await.map_err(pg)?;
+            let lock = tx.client.prepare_cached(sql::LOCK).await.map_err(pg)?;
             let asked = Instant::now();
             let locked = tx
-                .object()
+                .client
                 .execute(&lock, &[&JOB_QUEUE_LOCK_KEY])
                 .await
                 .map_err(pg);
@@ -301,20 +356,14 @@ impl LockedTx {
         }
     }
 
-    fn object(&self) -> &Object {
-        self.object
-            .as_ref()
-            .expect("the connection is taken only by Drop")
-    }
-
     /// The transaction's connection, for statements that map their own errors. A statement
     /// sent on it runs inside the transaction, under the lock.
-    pub(crate) fn client(&self) -> &Object {
-        self.object()
+    pub(crate) fn client(&self) -> &LimitedClient {
+        &self.client
     }
 
     pub(crate) async fn batch(&self, text: &str) -> Result<(), TxError> {
-        self.object().batch_execute(text).await.map_err(pg)
+        self.client.batch_execute(text).await.map_err(pg)
     }
 
     pub(crate) async fn execute(
@@ -322,9 +371,8 @@ impl LockedTx {
         text: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, TxError> {
-        let object = self.object();
-        let statement = object.prepare_cached(text).await.map_err(pg)?;
-        object.execute(&statement, params).await.map_err(pg)
+        let statement = self.client.prepare_cached(text).await.map_err(pg)?;
+        self.client.execute(&statement, params).await.map_err(pg)
     }
 
     pub(crate) async fn query(
@@ -332,9 +380,8 @@ impl LockedTx {
         text: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, TxError> {
-        let object = self.object();
-        let statement = object.prepare_cached(text).await.map_err(pg)?;
-        object.query(&statement, params).await.map_err(pg)
+        let statement = self.client.prepare_cached(text).await.map_err(pg)?;
+        self.client.query(&statement, params).await.map_err(pg)
     }
 
     pub(crate) async fn query_one(
@@ -342,9 +389,8 @@ impl LockedTx {
         text: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, TxError> {
-        let object = self.object();
-        let statement = object.prepare_cached(text).await.map_err(pg)?;
-        object.query_one(&statement, params).await.map_err(pg)
+        let statement = self.client.prepare_cached(text).await.map_err(pg)?;
+        self.client.query_one(&statement, params).await.map_err(pg)
     }
 
     pub(crate) async fn query_opt(
@@ -352,9 +398,8 @@ impl LockedTx {
         text: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, TxError> {
-        let object = self.object();
-        let statement = object.prepare_cached(text).await.map_err(pg)?;
-        object.query_opt(&statement, params).await.map_err(pg)
+        let statement = self.client.prepare_cached(text).await.map_err(pg)?;
+        self.client.query_opt(&statement, params).await.map_err(pg)
     }
 
     /// Runs `change` on the kept interaction changes.
@@ -396,12 +441,7 @@ impl LockedTx {
                 rows.push((key, INTERACTION_UNBLOCKED));
             }
         }
-        append_interactions_in(self.object(), &rows)
-            .await
-            .map_err(|error| match error {
-                PgJobLogError::Query(error) => pg(error),
-                error => TxError::LogId(error.to_string()),
-            })
+        append_interactions_in(&self.client, &rows).await
     }
 
     /// Appends the job-log rows of the transaction's interaction changes, wakes every listener
@@ -420,7 +460,14 @@ impl LockedTx {
             self.with_changes(|changes| changes.written.is_empty() && changes.freed.is_empty()),
             "a quiet commit loses the job-log rows of its interaction changes"
         );
-        self.batch(sql::COMMIT).await?;
+        self.send_commit().await
+    }
+
+    /// Sends `COMMIT`. A commit that fails or has no answer leaves the transaction open, so the
+    /// drop takes the connection out of the pool; with no answer the error is
+    /// [`Unanswered::Commit`], since it may have happened.
+    async fn send_commit(&mut self) -> Result<(), TxError> {
+        self.client.commit().await?;
         self.open = false;
         Ok(())
     }
@@ -443,7 +490,8 @@ impl LockedTx {
     /// interaction changes, with the job log's head row as the transaction's last lock, notifies
     /// and commits. On an error, or when the append or the notification fails, it rolls back if
     /// the session stays healthy. Any other error, or a failed commit or rollback, leaves it open,
-    /// so the drop takes the connection out of the pool.
+    /// so the drop takes the connection out of the pool. A commit with no answer is
+    /// [`TxError::Unanswered`], since it may have happened.
     ///
     /// The wait for the head row has the transaction's lock wait, and one that runs out is
     /// [`TxError::Lock`], as for the queue's lock.
@@ -451,8 +499,7 @@ impl LockedTx {
         let error = match result {
             Ok(value) => match self.log_and_notify().await {
                 Ok(()) => {
-                    self.batch(sql::COMMIT).await?;
-                    self.open = false;
+                    self.send_commit().await?;
                     return Ok(value);
                 }
                 Err(error) => E::from(error),
@@ -469,51 +516,44 @@ impl LockedTx {
 /// A read-only snapshot on a pooled connection, taking no lock: the transaction of every
 /// lock-free read of the job queue, the work-item DAG and the ticket drafts.
 pub(crate) struct Snapshot {
-    /// Always `Some` until `Drop` takes it.
-    object: Option<Object>,
+    client: LimitedClient,
     /// Set from before `BEGIN` is sent until `ROLLBACK` succeeds.
     open: bool,
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        if self.open
-            && let Some(object) = self.object.take()
-        {
-            // Out of the pool for good: dropping the client closes its connection and the
-            // server ends the snapshot.
-            drop(Object::take(object));
+        if self.open {
+            self.client.close();
         }
     }
 }
 
 impl Snapshot {
-    /// Begins a snapshot on a connection from `pool`. A failed `BEGIN` ends it as
-    /// [`Snapshot::end`] does.
-    pub(crate) async fn begin(pool: &Pool) -> Result<Self, TxError> {
+    /// Begins a snapshot on a connection from `pool`, under the answer limit of `bounds`. A failed
+    /// `BEGIN` ends it as [`Snapshot::end`] does.
+    pub(crate) async fn begin(pool: &Pool, bounds: &LockBounds) -> Result<Self, TxError> {
         let object = pool.get().await.map_err(TxError::Pool)?;
         let snapshot = Self {
-            object: Some(object),
+            client: LimitedClient::new(object, bounds.answer.clone()),
             open: true,
         };
-        match snapshot.client().batch_execute(sql::SNAPSHOT_BEGIN).await {
+        match snapshot.client.batch_execute(sql::SNAPSHOT_BEGIN).await {
             Ok(()) => Ok(snapshot),
             Err(error) => snapshot.end(Err(pg(error))).await,
         }
     }
 
     /// The snapshot's connection; a statement sent on it reads the snapshot.
-    pub(crate) fn client(&self) -> &Object {
-        self.object
-            .as_ref()
-            .expect("the connection is taken only by Drop")
+    pub(crate) fn client(&self) -> &LimitedClient {
+        &self.client
     }
 
     /// Ends the snapshot after `result`. A failed rollback, or an error that leaves the
     /// session unhealthy, leaves it open, so the drop takes the connection out of the pool.
     pub(crate) async fn end<T, E: TxFailure>(mut self, result: Result<T, E>) -> Result<T, E> {
         if result.as_ref().err().is_none_or(E::keeps_session) {
-            match self.client().batch_execute(sql::ROLLBACK).await {
+            match self.client.batch_execute(sql::ROLLBACK).await {
                 Ok(()) => self.open = false,
                 Err(error) => return Err(result.err().unwrap_or_else(|| E::from(pg(error)))),
             }
@@ -528,7 +568,10 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
-    use super::{LockBounds, LockReport, LockWait, millis};
+    use super::{
+        AnswerLimit, LOCK_WAIT_DEFAULT, LockBounds, LockReport, LockWait, TxError, Unanswered,
+        millis,
+    };
 
     #[test]
     fn bounds_round_up_and_clamp() {
@@ -543,6 +586,35 @@ mod tests {
         let bounds = LockBounds::new(Duration::from_millis(100), Duration::from_secs(5));
         assert_eq!(bounds.lock_wait(), "100");
         assert_eq!(bounds.idle(), "5000");
+    }
+
+    #[test]
+    fn the_answer_limit_is_the_lock_wait_and_a_margin() {
+        let limit = |bounds: &LockBounds| AnswerLimit::duration(&bounds.answer);
+        assert_eq!(limit(&LockBounds::default()), Duration::from_secs(30));
+        for wait in [
+            Duration::ZERO,
+            Duration::from_micros(1500),
+            LOCK_WAIT_DEFAULT,
+            Duration::from_secs(600),
+            Duration::MAX,
+        ] {
+            let bounds = LockBounds::default().with_limits(wait, Duration::from_secs(5));
+            let applied = Duration::from_millis(bounds.lock_wait().parse().unwrap());
+            assert_eq!(limit(&bounds), applied + Duration::from_secs(20));
+        }
+    }
+
+    #[test]
+    fn a_missing_answer_loses_the_session_and_only_a_commit_may_have_happened() {
+        let statement = Unanswered::Statement(Duration::from_secs(30));
+        assert!(!statement.may_have_committed());
+        assert!(!TxError::Unanswered(statement).keeps_session());
+        let commit = Unanswered::Commit(None);
+        assert!(commit.may_have_committed());
+        let error = TxError::Unanswered(commit);
+        assert!(!error.keeps_session());
+        assert!(error.to_string().contains("may have happened"), "{error}");
     }
 
     #[test]

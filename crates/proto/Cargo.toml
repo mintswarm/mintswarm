@@ -13,23 +13,26 @@ publish = false
 fakes = [
     "dep:jsonwebtoken",
     "dep:sha2",
+    "dep:tonic-types",
     "tokio/rt",
     "tokio/net",
     "tokio/time",
     "tokio/macros",
 ]
-# Exports test fixtures, such as the golden journal lines, to other crates' tests; see
-# `test_fixtures` in `src/lib.rs`.
-test-fixtures = []
+# Exports test fixtures, such as the golden journal lines and `read_with_fixture_rules`, to
+# other crates' tests; see `test_fixtures` in `src/lib.rs`. It turns on the domain's own, whose
+# string rules fixture `read_with_fixture_rules` reads with.
+test-fixtures = ["mintswarm-domain/test-fixtures"]
 
 [dependencies]
 # `otlp` encodes and decodes the facts of `domain::facts` and `tracker::IssueType`; the
 # receive checks use `vcs::BranchName` and `ids::RepoKey`; the job modules build on the
-# domain's ids, plane types and `work::StepKind`, the retry rule (`queue::{Retries,
+# domain's ids, the fence `ids::Fence` among them, the retry rule (`queue::{Retries,
 # RetryClass, RetryDecision, DEFAULT_ASSIGNMENT_TIMEOUT, ATTEMPT_CAP}`), `records::Mode`,
 # `names::named_enum` and the `msw-state` constants of `projection` (`NONE` to `DONE`,
 # and `VALUES` in `tests/job_loop.rs`); also serves `tests/artefact_kind.rs` and
-# `tests/frontmatter.rs` with `ArtefactKind` and `Frontmatter`.
+# `tests/frontmatter.rs` with `ArtefactKind`; the frontmatter reader in `frontmatter` reads
+# the domain's per-kind data types and rule tables.
 mintswarm-domain = { path = "../domain" }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde"] }
@@ -52,6 +55,9 @@ tokio = { workspace = true, features = ["sync"] }
 # `src/fakes/conformance.rs` sends.
 jsonwebtoken = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+# Behind `fakes`: the fake plane's `Register` refusals carry their reason as a
+# `google.rpc.ErrorInfo` detail.
+tonic-types = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Builds this crate with `fakes` for its own tests and lints, and with `test-fixtures` for
@@ -64,7 +70,7 @@ mintswarm-proto = { path = ".", features = ["fakes", "test-fixtures"] }
 # whose descriptors, rule table and `RulesData` type `tests/string_rules.rs` reads.
 mintswarm-domain = { path = "../domain", features = ["test-fixtures"] }
 # Reads the YAML samples of `tests/frontmatter.rs`, the contract tests of the frontmatter
-# schemas against the domain `Frontmatter`, and, in the shared `tests/subset` validator, the
+# schemas against the frontmatter reader, and, in the shared `tests/subset` validator, the
 # glossary schema whose `$defs/Entry` the glossary drift test `tests/glossary_changes.rs`
 # resolves.
 yaml-rust2 = { workspace = true }
@@ -74,6 +80,9 @@ yaml-rust2 = { workspace = true }
 # listener, of `examples/job_tools_stub.rs`, which binds its Unix socket, and of
 # `tests/watch_example.rs`, whose stream reads run under a timeout.
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+# Reads the `google.rpc.ErrorInfo` reason of the fake plane's `Register` refusals in
+# `tests/fake_plane.rs`.
+tonic-types = { workspace = true }
 
 [build-dependencies]
 protox = { workspace = true }

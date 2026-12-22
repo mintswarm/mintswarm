@@ -93,22 +93,22 @@ The directive tools take, hold and release directives as this session, through t
 - **`directive_list`** makes one `ListDirectives` call with this session's UUID as `session`, and answers the response's proto JSON.
 - **`directive_acknowledge`** makes one `AcknowledgeDirective` call with a fresh `request_id`. On `UNAVAILABLE` it tries again at once with the same `request_id`, at most twice more. A granted directive is held from then on: it is renewed, and its hold limit starts. A job that is gone or not offered, `DIRECTIVE_NOT_FOUND`, is a no-op, answered `{ "no_op": true, "reason", "message" }` and not as an error. Every other refusal, `DIRECTIVE_TAKEN` included, is the usual error line. Without hold limits it is refused before any call.
 - **`directive_release`** releases the directive this session holds for `job`, under its fence. `abandoned` is an empty object. `published` names where the result is, with exactly one of `artefacts` (a list of `{ number, sha256 }`), `head` (the full commit id pushed) or `outcome`. A job this session holds no directive of is refused before any call; `timed_out` is not offered, since only the hold limit releases with it. The call carries a fresh `request_id`. On `UNAVAILABLE` it waits for the next renewal and tries again with the same `request_id`, after every renewal outcome, until:
-  - the plane answers otherwise, which is reported;
+  - the plane answers otherwise, which is reported, except a refusal of a fence the hold limit took;
   - a renewal answers the fence `revoked`, after which it tries one last time and reports that answer;
   - the fence's last `expires_at` passes, when it reports the `UNAVAILABLE` refusal with lease `unknown`;
-  - the hold limit takes the fence, when it reports the hold limit's release.
+  - the hold limit takes the fence, during an attempt or a wait. An attempt under way is awaited first: if the plane answers it with success, that release is reported, and otherwise the hold limit's release is.
 
   A successful release gives the fence up, so it is no longer renewed.
 
 ### Refusal report
 
-A refused release answers one `isError` line of JSON, `{ "refusal": { "code", "reason", "message" }, "lease" }`, with no case of its own for any result or code. The refusal is the gRPC code's name, the `ErrorInfo` reason in domain `mintswarm.dev` (left out when the status carries none) and the message. The lease is taken from a fresh `RenewDirectives` call of that fence, never from the refusal:
+A refused release answers one `isError` line of JSON, `{ "refusal": { "code", "reason", "message" }, "lease" }`, with no case of its own for any result or code. The refusal is the gRPC code's name, the `ErrorInfo` reason in domain `mintswarm.dev` (left out when the status carries none) and the message. When the hold limit took the fence, the hold limit's report below takes the place of the refusal. Otherwise the lease is taken from a fresh `RenewDirectives` call of that fence, never from the refusal:
 
 - `held`: the renewal renewed it, so the session still holds the lease and may release again;
 - `revoked`: the renewal answered it revoked, and the fence is no longer renewed;
 - `unknown`: the renewal failed, and the fence is kept until a renewal answers it.
 
-A release whose fence the hold limit took while the release waited answers `{ "hold_limit": { "released": true, "directive" } | { "released": false }, "lease": "unknown" }` once the hold limit's own release has ended.
+A release that does not succeed, and whose fence the hold limit took at any time during the call (during an attempt, the wait, or the renewal after a refusal), answers `{ "hold_limit": { "released": true, "directive" } | { "released": false }, "lease": "unknown" }` once the hold limit's own release has ended.
 
 ## Ticket tools
 
@@ -123,7 +123,7 @@ The ticket tools draft, check, search for and file tickets as this session, thro
 
 - **Create or update.** `draft_ticket` with `parent`, the project as `projects/{project}`, and no `name` creates a draft. With `name` and the draft's current `etag` it replaces the draft's whole content, so a field the call leaves out is cleared. `parent_issue` is the number of the issue the ticket is filed under, not the project.
 - **The retry.** The two writes send this session's UUID as `session` and a `request_id`, a fresh UUID unless the call gives one. On `UNAVAILABLE` they send the same request again at once, at most twice more. The reads make one call and are not retried.
-- **Resending.** A failed write's line ends with ` [request_id <uuid>]`. The agent passes that `request_id` back, with the same `etag` and content, to resend a write whose answer was lost, or one that failed with `TRACKER_FAILED` or `DATABASE_FAILED` once the cause is fixed. A resend of a write whose answer was lost gets that first answer and changes nothing. A failed call stores no answer, so a resend after `TRACKER_FAILED` or `DATABASE_FAILED` is evaluated again, and for a submit that resumes the submit it began. Both hold only within this console MCP's session, since the plane keys a replay and a submit's claim by `session`; a `request_id` from another session is a new request.
+- **Resending.** A failed write's line ends with ` [request_id <uuid>]`. The agent passes that `request_id` back, with the same `etag` and content, to resend a write whose answer was lost, one that still fails `UNAVAILABLE` after the tool's own tries, or one that failed with `TRACKER_FAILED` or `DATABASE_FAILED` once the cause is fixed. A write that failed `UNAVAILABLE` may have been made, as one whose answer was lost: if it was, the resend gets the first answer and changes nothing, and if not, it is evaluated again, where a new `request_id` could write a second time. Any other failed call stores no answer, so a resend after `TRACKER_FAILED` or `DATABASE_FAILED` is evaluated again, and for a submit that resumes the submit it began. Both hold only within this console MCP's session, since the plane keys a replay and a submit's claim by `session`; a `request_id` from another session is a new request.
 - **`ETAG_STALE`.** The draft changed since the agent read it. The agent reads it with `validate_ticket`, looks at what changed, and sends the write again with the new `etag` and no `request_id`.
 - **`TICKET_INVALID`.** A submit of a draft with findings is the usual error line. `validate_ticket` answers the findings, all of them, so the description tells the agent to validate before it submits.
 - **`DRAFT_SUBMITTED` and `DRAFT_SUBMITTING`.** On `DRAFT_SUBMITTED`, or on `DRAFT_SUBMITTING` when this session has no claim of its own to resume, the agent reads the draft with `validate_ticket`, whose `draft.issue` is the filed number and `draft.state` its progress, and does not submit again under a new `request_id`. `TRACKER_FAILED` does not mean that nothing was filed either: `draft.state` says how far the submit came.
@@ -149,7 +149,7 @@ While the session holds any directive, the console MCP calls `RenewDirectives` e
 
 A failed renewal keeps the fences and is tried again an interval later. A freshly taken fence is renewed once at once, which gives its `expires_at`; when that fails, it expires three intervals after its grant.
 
-A fence is given up when a release of it succeeds or when its hold limit passes. A given-up fence is never renewed or adopted again, also after a restart; it leaves the given-up set once a renewal's `held` no longer lists it.
+A fence is given up when a release of it succeeds or when its hold limit passes. A given-up fence is never renewed or adopted again, also after a restart; it leaves the given-up set once a renewal's `held` no longer lists it. The hold limit's release of a fence stays known for the life of the process.
 
 The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`; a delay past 2^31 - 1 ms is capped, and the timer is armed again for what is left. It has no polling loop: every tool, `tail_events` and `get_event` included, answers from calls made for that call, and a caller that wants later events calls `tail_events` again with its cursor.
 

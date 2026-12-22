@@ -38,15 +38,17 @@ pub struct RunState {
     /// Its recorded results, in commit order.
     #[serde(deserialize_with = "read_results")]
     pub results: Vec<RecordedResult>,
-    /// The work item's live jobs: the run's call jobs and every open interaction, whatever its
-    /// kind and whoever opened it, and the item's other jobs.
+    /// The work item's live jobs: the run's call jobs, a human call among them, and every open
+    /// interaction, whatever its kind and whoever opened it, and the item's other jobs. It may
+    /// hold the job whose end the step handles.
     pub jobs: Vec<LiveJob>,
     /// The run that the rematch which started this run ended; `None` for a run that no rematch
     /// started.
     pub previous: Option<PreviousRun>,
 }
 
-/// What `previous_run` reads of the run a rematch ended.
+/// What `previous_run` reads of the run a rematch ended. The opening run, which `origin_run`
+/// reads, has the same form ([`super::RunView::opening`]).
 ///
 /// Its `results` stand in commit order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,9 +151,12 @@ impl FrameState {
 pub enum FrameStatus {
     /// It runs.
     Active,
-    /// It was left through an exit, or by falling off its end.
+    /// It was left through an exit or by falling off its end, or its resources were handed over,
+    /// so that what a late job of it makes goes where they went.
     Left,
-    /// It was abandoned, its resources still to be undone.
+    /// It ended with its resources still to be undone, and was neither left nor handed over. Its
+    /// valid revisions are invalidated, and the resources it owns stay with it until rewind
+    /// chains have undone them.
     Abandoned,
 }
 
@@ -306,8 +311,10 @@ pub enum Owner<F = FrameId, J = JobId> {
 pub struct Closing<J = JobId> {
     /// The ending.
     pub ending: RunEnding,
-    /// Who receives what a late job makes; `None` leaves it with its abandoned frame, to be
-    /// undone.
+    /// Who receives what a late job makes once its frame and every frame above it have left, the
+    /// root frame included; `None` when nothing has gone to an heir. What a late job of an
+    /// abandoned frame makes stays with that frame, to be undone, and an `assign` goes to its
+    /// call's frame.
     pub heir: Option<Owner<FrameId, J>>,
 }
 
@@ -338,7 +345,10 @@ pub struct RecordedResult<F = FrameId, R = ResourceId> {
     pub path: CallPath,
     /// How it ended.
     pub end: ResultEnd,
-    /// The revisions it read, each by its run and key.
+    /// The revisions it read, each by its run and key: all that the call was bound to
+    /// ([`super::Bound::read`]), whether it ended with an outcome or with a status. What a call
+    /// ran with is read from here once it has a result, so a revision left out looks like an
+    /// input the call ran without.
     pub read: Vec<RevisionRef>,
     /// The revisions it produced.
     pub produced: Vec<RevisionKey>,
@@ -370,7 +380,9 @@ pub enum ResultEnd {
     Suspended,
 }
 
-/// Why the engine gave a call a status, or raised an escalation for one.
+/// Why the engine gave a call a status, or raised an escalation for one. It also says why the
+/// engine raised an escalation at a run's end, which then holds the run's resources
+/// ([`Cause::Uncaught`], [`Cause::HandedOver`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Cause {
@@ -383,6 +395,24 @@ pub enum Cause {
         run: Option<RunId>,
         /// The reference.
         reference: CrossRunRef,
+    },
+    /// A `restart` that would cross a committed merge, refused on the call whose chain issued
+    /// it.
+    CrossesMerge {
+        /// The `restart` target.
+        restart: Name,
+    },
+    /// A status that nothing caught up to the root, which ends the run as `[escalate, stop]`
+    /// would. It stands only on the escalation the engine raises for it.
+    Uncaught {
+        /// The status.
+        status: StatusKey,
+    },
+    /// A `stop` after an `escalate` whose escalation a person had already answered. It stands
+    /// only on the escalation the engine raises in its place, which receives the run's resources.
+    HandedOver {
+        /// The answered escalation.
+        answered: JobId,
     },
 }
 
@@ -398,7 +428,8 @@ pub enum ReportedFact {
     Escalated(JobId),
 }
 
-/// A live job of the work item.
+/// A live job of the work item. A human call is a call job, which the queue holds as an
+/// interaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveJob {

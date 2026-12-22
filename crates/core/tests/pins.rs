@@ -2,7 +2,7 @@
 //! documents it reads and of the files the program references, absent optional documents and files,
 //! the blobs it stores, the compiled program of the pipeline definitions, refused beyond the ceiling
 //! at the definitions commit, a tracker mapping read
-//! back over the rows, what the hosted and the pinned reader list, and how its failures are classed,
+//! back over the rows, the permission policy, what it leaves out and what fails it, what the hosted and the pinned reader list, and how its failures are classed,
 //! retried or refused. Only error classes and codes are checked.
 
 #![cfg(test)]
@@ -14,19 +14,25 @@ use mintswarm_config::{
     load_tracker_mapping, parse_yaml,
 };
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
-use mintswarm_core::executor::pin::{failure, failure_body};
+use mintswarm_core::executor::pin::{dropped_body, failure, failure_body};
 use mintswarm_core::field_maps::PinnedLocations;
-use mintswarm_core::pins::{ConfigRow, HostedLocations, ItemPins, pin_item};
+use mintswarm_core::pins::{
+    ConfigRow, DroppedGrant, HostedLocations, ItemPins, PinError, pin_item,
+};
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
+use mintswarm_domain::permissions::{
+    AgentPolicy, BuildError, BuildProblem, Capability, Effect, Matcher, Network, Policy,
+    PolicyRule, RuleSource,
+};
 use mintswarm_domain::pipeline::load::{DocumentSet, LoadContext, LoadInput, compile};
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{Location, ProjectRecord};
 use mintswarm_domain::queue::RetryClass;
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use serde_json::{Value, json};
 
 const BASE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -38,7 +44,8 @@ const SETTINGS: &str = "pipeline:\n  plan:\n    approval:\n      mode: human\n  
 const REPOSITORY: &str = "components:\n  api:\n    paths: [\"api/**\"]\n";
 const REPOSITORY_B: &str = "components:\n  web:\n    paths: [\"web/**\"]\n";
 const MAPPING: &str = "kinds:\n  source: labels\n";
-const PLAN_STAGE: &str = "# Plan\n";
+const PLAN_STAGE: &str = "---\nname: plan\ndescription: Plans.\ncapabilities: [read, shell]\n\
+                          tier: strong\n---\n# Plan\n";
 const TRUST: &str = "ingest:\n  trusted:\n    labels: [mintswarm]\n";
 const REPOSITORY_SETTINGS: &str = "actions:\n  merge: { people: none, apps: [] }\n";
 
@@ -156,7 +163,7 @@ fn one_repo() -> ProjectRecord {
 }
 
 /// A host serving every document of `project` with its definitions at `definitions`: the work
-/// branch heads, the settings ref's head, the documents and `stages/plan.md`.
+/// branch heads, the settings ref's head, the documents and `pipelines/agents/plan.md`.
 fn serve(project: &ProjectRecord, definitions: &str) -> FakeHost {
     let host = FakeHost::new();
     host.set_head("o/a", "main", BASE_A);
@@ -178,7 +185,12 @@ fn serve(project: &ProjectRecord, definitions: &str) -> FakeHost {
             text,
         );
     }
-    host.put_file("o/a", definitions, &defs("stages/plan.md"), PLAN_STAGE);
+    host.put_file(
+        "o/a",
+        definitions,
+        &defs("pipelines/agents/plan.md"),
+        PLAN_STAGE,
+    );
     host.put_file("o/a", SETTINGS_HEAD, "settings.yaml", SETTINGS);
     host.put_file("o/a", SETTINGS_HEAD, "mappings/default.yaml", MAPPING);
     host
@@ -186,10 +198,10 @@ fn serve(project: &ProjectRecord, definitions: &str) -> FakeHost {
 
 async fn pinned(project: &ProjectRecord, host: &FakeHost) -> (ItemPins, MemoryBlobs) {
     let blobs = MemoryBlobs::new();
-    let pins = pin_item(host, project, &blobs)
+    let pinned = pin_item(host, project, &blobs)
         .await
         .expect("the item pins");
-    (pins, blobs)
+    (pinned.pins, blobs)
 }
 
 fn key(text: &str) -> RepoKey {
@@ -253,9 +265,9 @@ async fn every_document_read_gets_a_row_with_location_path_commit_and_sha256() {
             MAPPING,
         ),
         (
-            "stages/plan.md",
+            "pipelines/agents/plan.md",
             LocationKind::Definitions,
-            ".mintswarm/stages/plan.md",
+            ".mintswarm/pipelines/agents/plan.md",
             BASE_A,
             PLAN_STAGE,
         ),
@@ -282,7 +294,10 @@ async fn an_absent_stage_file_gets_a_row_with_a_null_sha256() {
     let project = one_repo();
     let host = serve(&project, BASE_A);
     let (pins, _) = pinned(&project, &host).await;
-    for name in STAGE_FILES.iter().filter(|name| **name != "stages/plan.md") {
+    for name in STAGE_FILES
+        .iter()
+        .filter(|name| **name != "pipelines/agents/plan.md")
+    {
         let row = pins
             .rows
             .iter()
@@ -398,6 +413,34 @@ async fn the_ceiling_has_a_definitions_row_present_or_absent() {
     check_file(&pins, &blobs, "ceiling.yaml", CEILING).await;
 }
 
+#[tokio::test]
+async fn a_ceiling_that_is_no_plain_file_fails_the_pin_before_the_compile() {
+    const CEILING: &str = ".mintswarm/ceiling.yaml";
+    let project = one_repo();
+    for (path, kind) in [
+        (CEILING, EntryKind::Link),
+        (CEILING, EntryKind::Submodule),
+        (CEILING, EntryKind::Directory),
+        (".mintswarm", EntryKind::Link),
+    ] {
+        // Definitions that do not compile, which the compile would refuse.
+        let host = serve_program(&project, "judged", "version: 1\nunknown_key: 1\n");
+        // What a link to an open ceiling reads as.
+        host.put_file("o/a", BASE_A, CEILING, "{}\n");
+        host.put_entry("o/a", BASE_A, path, kind);
+        // The store refuses every put, so a pin that stored a blob first would fail otherwise.
+        let error = pin_item(&host, &project, &MemoryBlobs::with_limit(0))
+            .await
+            .expect_err("no plain file");
+        assert_eq!(error.class(), "invalid_config", "{path} {kind}");
+        assert!(!error.is_transient() && !error.is_refused());
+        assert_eq!(error.location(), Some(LocationKind::Definitions));
+        assert_eq!(error.document(), Some("ceiling.yaml"));
+        assert_eq!(error.path(), Some(CEILING));
+        assert_eq!(failure(&error).retry_after, Some(PENDING_RETRY));
+    }
+}
+
 fn repo_path(text: &str) -> RepoPath {
     RepoPath(text.as_bytes().to_vec())
 }
@@ -415,18 +458,55 @@ async fn the_hosted_reader_lists_the_files_under_a_directory() {
     }
     let reads = HostedLocations::new(&host);
     let commit = RevId(SETTINGS_HEAD.to_owned());
+    let entry = |text: &str, kind| Entry {
+        path: repo_path(text),
+        kind,
+    };
+    for (path, kind) in [
+        ("permissions/link.yaml", EntryKind::Link),
+        ("permissions/vendored", EntryKind::Submodule),
+        ("linked", EntryKind::Link),
+    ] {
+        host.put_entry("o/a", SETTINGS_HEAD, path, kind);
+    }
     let list = async |dir: RepoPath| reads.list(project.settings(), &commit, &dir).await;
     assert_eq!(
         list(repo_path("permissions")).await,
-        Ok(vec![
-            repo_path("permissions/a.yaml"),
-            repo_path("permissions/implement/shell/b.yaml")
-        ])
+        Ok(Listing {
+            found: Some(entry("permissions", EntryKind::Directory)),
+            files: vec![
+                repo_path("permissions/a.yaml"),
+                repo_path("permissions/implement/shell/b.yaml")
+            ],
+            others: vec![
+                entry("permissions/link.yaml", EntryKind::Link),
+                entry("permissions/vendored", EntryKind::Submodule)
+            ],
+        })
     );
-    let root = list(repo_path("")).await.expect("the root lists");
+    let root = list(repo_path("")).await.expect("the root lists").files;
     assert!(root.contains(&repo_path("settings.yaml")), "{root:?}");
     assert!(root.contains(&repo_path("permissions/a.yaml")), "{root:?}");
-    assert_eq!(list(repo_path("absent")).await, Ok(Vec::new()));
+    assert_eq!(list(repo_path("absent")).await, Ok(Listing::default()));
+    for linked in ["linked", "linked/below"] {
+        let listing = list(repo_path(linked)).await.expect("the link lists");
+        assert_eq!(listing.refused(), [entry("linked", EntryKind::Link)]);
+    }
+    // A commit, and a repository, the host holds nothing of.
+    let unknown = RevId(FACTORY_HEAD.replace('f', "e"));
+    let absent = repo_path("absent");
+    assert_eq!(
+        reads.list(project.settings(), &unknown, &absent).await,
+        Err(RepoReadError::Inaccessible)
+    );
+    let elsewhere = Location {
+        repository: "o/unknown".to_owned(),
+        ..project.settings().clone()
+    };
+    assert_eq!(
+        reads.list(&elsewhere, &commit, &absent).await,
+        Err(RepoReadError::Inaccessible)
+    );
     assert_eq!(
         list(RepoPath(b"\xff".to_vec())).await,
         Err(RepoReadError::InvalidPath)
@@ -435,7 +515,7 @@ async fn the_hosted_reader_lists_the_files_under_a_directory() {
 }
 
 #[tokio::test]
-async fn the_pinned_reader_lists_the_settings_rows_under_a_directory() {
+async fn the_pinned_reader_lists_only_the_paths_of_settings_rows() {
     let row =
         |location, document: &str, path: &str, commit: &str, sha256: Option<&str>| ConfigRow {
             location,
@@ -495,18 +575,53 @@ async fn the_pinned_reader_lists_the_settings_rows_under_a_directory() {
     let reads = PinnedLocations::new(&rows, &blobs);
     let project = one_repo();
     let commit = RevId(SETTINGS_HEAD.to_owned());
-    let list = async |dir: &str| {
+    let list = async |path: &str| {
         reads
-            .list(project.settings(), &commit, &repo_path(dir))
+            .list(project.settings(), &commit, &repo_path(path))
             .await
-            .expect("the rows list")
     };
+    // A row with a sha256 is a file, and one without is known to be absent.
+    for path in ["f/config.yaml", "f/mappings/x.yaml", "f2/b.yaml"] {
+        let found = Entry {
+            path: repo_path(path),
+            kind: EntryKind::File,
+        };
+        let listing = Listing {
+            found: Some(found),
+            ..Listing::default()
+        };
+        assert_eq!(list(path).await, Ok(listing), "{path}");
+    }
     assert_eq!(
-        list("f").await,
-        [repo_path("f/config.yaml"), repo_path("f/mappings/x.yaml")]
+        list("f/repository-settings/a.yaml").await,
+        Ok(Listing::default())
     );
-    assert_eq!(list("").await.len(), 3);
-    assert!(list("absent").await.is_empty());
+    // The rows cannot say what a directory holds, nor what a path without a settings row is: the
+    // ceiling, whose present row is a definitions row, the permission tree, and a row at another
+    // commit.
+    for path in [
+        "",
+        "f",
+        "f/mappings",
+        "f/ceiling.yaml",
+        "f/permissions",
+        "absent",
+        "f/mappings/old.yaml",
+    ] {
+        assert_eq!(
+            list(path).await,
+            Err(RepoReadError::OutOfRepository),
+            "{path}"
+        );
+    }
+    // Nor does a reader without any settings row take the permission tree as empty.
+    let reads = PinnedLocations::new(&[], &blobs);
+    assert_eq!(
+        reads
+            .list(project.settings(), &commit, &repo_path("permissions"))
+            .await,
+        Err(RepoReadError::OutOfRepository)
+    );
 }
 
 #[tokio::test]
@@ -658,7 +773,7 @@ async fn valid_definitions_store_the_program_under_its_sha256() {
                 ("definitions.yaml", "{}\n"),
                 ("pipelines/p.yaml", text.as_str()),
                 ("repositories/o--a.yaml", REPOSITORY),
-                ("stages/plan.md", PLAN_STAGE),
+                ("pipelines/agents/plan.md", PLAN_STAGE),
             ]
             .into_iter()
             .map(|(path, bytes)| (path.to_owned(), sha256_hex(bytes.as_bytes())))
@@ -939,9 +1054,13 @@ async fn a_rate_limited_listing_is_transient_with_the_hosts_wait() {
 #[tokio::test]
 async fn a_referenced_stage_file_keeps_its_one_row() {
     let project = one_repo();
-    let host = serve_program(&project, "judged", &fragment_pipeline("stages/plan.md"));
+    let host = serve_program(
+        &project,
+        "judged",
+        &fragment_pipeline("pipelines/agents/plan.md"),
+    );
     let (pins, blobs) = pinned(&project, &host).await;
-    check_file(&pins, &blobs, "stages/plan.md", PLAN_STAGE).await;
+    check_file(&pins, &blobs, "pipelines/agents/plan.md", PLAN_STAGE).await;
     // Only the pipeline document adds a row.
     assert_eq!(pins.rows.len(), 4 + 3 + 3 + STAGE_FILES.len() + 1);
 }
@@ -1116,4 +1235,396 @@ async fn a_mapping_only_a_pipeline_references_is_not_read_as_a_settings_document
         "{error:?}"
     );
     assert!(reads.failure().is_none());
+}
+
+/// The path and the text of a grant of `agent` for `shell`, under the name its matcher asks for.
+fn grant(agent: &str, effect: &str, text: &str) -> (String, String) {
+    let name = shell(text).file_name();
+    let path = format!("permissions/{agent}/shell/{name}");
+    (path, rule(effect, text))
+}
+
+/// The text of a rule file.
+fn rule(effect: &str, text: &str) -> String {
+    format!("version: 1\neffect: {effect}\nmatch: \"{text}\"\n")
+}
+
+fn shell(text: &str) -> Matcher {
+    Matcher::parse(Capability::Shell, text, false).expect("a matcher")
+}
+
+/// The policy `pins` records, read back from `blobs` and checked against its sha256.
+async fn stored_policy(pins: &ItemPins, blobs: &MemoryBlobs) -> Policy {
+    let sha256 = pins.policy.as_deref().expect("a policy is recorded");
+    let bytes = blobs.get(sha256).await.expect("the store answers");
+    let bytes = bytes.expect("the policy is stored");
+    assert_eq!(sha256_hex(&bytes), sha256);
+    let policy: Policy = serde_json::from_slice(&bytes).expect("the policy reads");
+    assert_eq!(policy.canonical_bytes(), bytes);
+    policy
+}
+
+/// The error of pinning `project` on `host`, with a store that refuses every put: a pin that
+/// stored a blob before it failed would fail as `blob_refused`.
+async fn refused_pin(host: &FakeHost, project: &ProjectRecord) -> PinError {
+    let error = pin_item(host, project, &MemoryBlobs::with_limit(0)).await;
+    error.expect_err("the pin fails")
+}
+
+/// Checks that `error` is of `class`, permanent, and retried after [`PENDING_RETRY`] rather than
+/// refused. Returns its body.
+fn check_retried(error: &PinError, class: &str) -> Value {
+    assert_eq!(error.class(), class, "{error}");
+    assert!(!error.is_transient() && !error.is_refused(), "{error}");
+    let attempt = failure(error);
+    assert_eq!(attempt.retry_after, Some(PENDING_RETRY));
+    assert_eq!(attempt.class, RetryClass::Retryable);
+    failure_body(error)
+}
+
+#[tokio::test]
+async fn the_policy_holds_the_capabilities_the_ceiling_and_the_grants_with_their_sources() {
+    const CEILING: &str = "capabilities: [read, shell]\ndeny:\n  shell: [ssh]\n\
+                           credentials: [registry]\nnetwork: { hosts: [index.crates.io] }\n";
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    host.put_file("o/a", BASE_A, ".mintswarm/ceiling.yaml", CEILING);
+    // A stage file at the settings commit declares nothing.
+    let other = PLAN_STAGE.replace("read, shell", "edit");
+    for path in [
+        "pipelines/agents/plan.md",
+        ".mintswarm/pipelines/agents/plan.md",
+    ] {
+        host.put_file("o/a", SETTINGS_HEAD, path, &other);
+    }
+    let deny = grant("plan", "deny", "git push");
+    let allow = grant("plan", "allow", "cargo test");
+    for (path, text) in [&deny, &allow] {
+        host.put_file("o/a", SETTINGS_HEAD, path, text);
+    }
+    let pinned = pin_item(&host, &project, &MemoryBlobs::new()).await;
+    assert_eq!(pinned.expect("the item pins").dropped, []);
+    let (pins, blobs) = self::pinned(&project, &host).await;
+    let policy = stored_policy(&pins, &blobs).await;
+
+    // The ceiling's deny cites the ceiling's row.
+    let [row] = rows_at(&pins, ".mintswarm/ceiling.yaml")[..] else {
+        panic!("one row for the ceiling");
+    };
+    let policy_rule = |text: &str, source| PolicyRule {
+        capability: Capability::Shell,
+        matcher: shell(text),
+        source,
+    };
+    let source = |(path, text): &(String, String)| RuleSource::Grant {
+        path: path.clone(),
+        blob: sha256_hex(text.as_bytes()),
+    };
+    let ceiling = RuleSource::Ceiling {
+        path: String::from_utf8(row.path.0.clone()).expect("a text path"),
+        blob: row.sha256.clone().expect("the ceiling is present"),
+    };
+    let expected = AgentPolicy {
+        capabilities: [Capability::Read, Capability::Shell].into(),
+        deny: vec![
+            policy_rule("ssh", ceiling),
+            policy_rule("git push", source(&deny)),
+        ],
+        allow: vec![policy_rule("cargo test", source(&allow))],
+        credentials: vec!["registry".to_owned()],
+        network: Network {
+            hosts: vec!["index.crates.io".to_owned()],
+        },
+    };
+    let agents: Vec<_> = policy.agents().collect();
+    assert_eq!(agents, [("plan", &expected)]);
+
+    // A grant has no row and no blob of its own.
+    for (path, text) in [&deny, &allow] {
+        assert!(rows_at(&pins, path).is_empty());
+        let sha256 = sha256_hex(text.as_bytes());
+        assert!(!blobs.contains(&sha256).await.expect("the store answers"));
+    }
+
+    // The same inputs give the same sha256, and a changed grant another.
+    assert_eq!(self::pinned(&project, &host).await.0.policy, pins.policy);
+    let exact = format!("{}exact: true\n", allow.1);
+    let name = Matcher::parse(Capability::Shell, "cargo test", true)
+        .expect("a matcher")
+        .file_name();
+    host.remove_file("o/a", SETTINGS_HEAD, &allow.0);
+    let path = format!("permissions/plan/shell/{name}");
+    host.put_file("o/a", SETTINGS_HEAD, &path, &exact);
+    let (changed, _) = self::pinned(&project, &host).await;
+    assert_ne!(changed.policy, pins.policy);
+    assert_eq!(changed.rows, pins.rows);
+}
+
+#[tokio::test]
+async fn a_project_without_grants_or_a_ceiling_has_a_policy_of_its_capabilities() {
+    let project = one_repo();
+    let (pins, blobs) = pinned(&project, &serve(&project, BASE_A)).await;
+    let policy = stored_policy(&pins, &blobs).await;
+    let plan = policy.agent("plan").expect("the agent");
+    assert_eq!(plan.capabilities.len(), 2);
+    assert!(plan.deny.is_empty() && plan.allow.is_empty());
+}
+
+#[tokio::test]
+async fn the_grants_of_a_settings_directory_are_read_by_their_paths_under_it() {
+    let mut parts = parts("p", &[("o/a", "main")], "o/a");
+    let settings = parts.settings.as_mut().expect("a settings location");
+    settings.path = ".mintswarm".to_owned();
+    let project = ProjectRecord::new(parts).expect("a valid record");
+    let host = serve(&project, BASE_A);
+    let (path, text) = grant("plan", "deny", "git push");
+    for (name, text) in [
+        ("settings.yaml", SETTINGS),
+        ("mappings/default.yaml", MAPPING),
+        (path.as_str(), text.as_str()),
+    ] {
+        let file = format!(".mintswarm/{name}");
+        host.put_file("o/a", SETTINGS_HEAD, &file, text);
+    }
+    // One at the root of the repository is not in the settings location.
+    let (outside, text) = grant("plan", "deny", "rm");
+    host.put_file("o/a", SETTINGS_HEAD, &outside, &text);
+    let (pins, blobs) = pinned(&project, &host).await;
+    let policy = stored_policy(&pins, &blobs).await;
+    let denies = &policy.agent("plan").expect("the agent").deny;
+    let paths: Vec<_> = denies.iter().map(|rule| rule.source.path()).collect();
+    assert_eq!(paths, [path]);
+
+    // A link on the way to the permission tree.
+    host.put_entry("o/a", SETTINGS_HEAD, ".mintswarm", EntryKind::Link);
+    let body = check_retried(&refused_pin(&host, &project).await, "not_plain_file");
+    assert_eq!(body["errors"][0]["file"], ".mintswarm");
+}
+
+#[tokio::test]
+async fn an_agent_beyond_the_ceiling_and_a_deny_that_does_not_parse_fail_the_pin() {
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    host.put_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/ceiling.yaml",
+        "capabilities: [read]\n",
+    );
+    let body = check_retried(&refused_pin(&host, &project).await, "policy_invalid");
+    let errors = body["errors"].as_array().expect("an errors list");
+    assert_eq!(errors.len(), 1, "{body}");
+    assert_eq!(errors[0]["code"], "CapabilityBeyondCeiling");
+    assert_eq!(errors[0]["file"], ".mintswarm/pipelines/agents/plan.md");
+    assert_eq!(errors[0]["agent"], "plan");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("shell"))
+    );
+
+    let host = serve(&project, BASE_A);
+    let path = "permissions/plan/shell/x.yaml";
+    host.put_file("o/a", SETTINGS_HEAD, path, &rule("deny", "git *"));
+    // A tolerated error beside it is not among the pin's.
+    let stray = grant("nobody", "deny", "git push");
+    host.put_file("o/a", SETTINGS_HEAD, &stray.0, &stray.1);
+    let body = check_retried(&refused_pin(&host, &project).await, "policy_invalid");
+    let errors = body["errors"].as_array().expect("an errors list");
+    assert_eq!(errors.len(), 1, "{body}");
+    assert_eq!(errors[0]["code"], "BadMatcher");
+    assert_eq!(errors[0]["file"], path);
+    assert_eq!(errors[0]["agent"], "plan");
+
+    // So does a path the listing should not have given.
+    let outside = PinError::Policy(vec![BuildError {
+        file: "elsewhere/x.yaml".to_owned(),
+        agent: None,
+        effect: None,
+        problem: BuildProblem::UnreadableRule("no path of the tree".to_owned()),
+    }]);
+    let body = check_retried(&outside, "policy_invalid");
+    assert_eq!(body["errors"][0]["agent"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_tolerated_error_drops_its_grant_and_keeps_a_deny_that_still_guards() {
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    host.put_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/ceiling.yaml",
+        "deny:\n  shell: [ssh]\n",
+    );
+    let put = |path: &str, text: &str| host.put_file("o/a", SETTINGS_HEAD, path, text);
+    let mut expected = Vec::new();
+    let mut drops = |(path, text): (String, String), agent: Option<&str>, effect, code| {
+        put(&path, &text);
+        expected.push((path, agent.map(str::to_owned), effect, code));
+    };
+    let (allow, deny) = (Some(Effect::Allow), Some(Effect::Deny));
+    let file = |path: &str, text: String| (path.to_owned(), text);
+    let plan = Some("plan");
+    let unknown = grant("nobody", "deny", "git push");
+    drops(unknown, Some("nobody"), deny, "UnknownAgent");
+    let bash = file("permissions/plan/bash/x.yaml", rule("deny", "rm"));
+    drops(bash, plan, deny, "UnknownCapability");
+    let bad = file("permissions/plan/shell/bad.yaml", rule("allow", "git *"));
+    drops(bad, plan, allow, "BadMatcher");
+    let misnamed = file("permissions/plan/shell/name.yaml", rule("allow", "make"));
+    drops(misnamed, plan, allow, "MisnamedRule");
+    let shadowed = grant("plan", "allow", "ssh host");
+    drops(shadowed, plan, allow, "DenyShadowed");
+    let unreadable = file("permissions/plan/shell/no.yaml", "effect: allow\n".into());
+    drops(unreadable, plan, allow, "UnreadableRule");
+    let stray = file("permissions/README.md", "Grants.\n".into());
+    drops(stray, None, None, "UnreadableRule");
+    // Kept: a deny under another name, and one the ceiling covers.
+    put("permissions/plan/shell/kept.yaml", &rule("deny", "rm"));
+    let redundant = grant("plan", "deny", "ssh other");
+    put(&redundant.0, &redundant.1);
+
+    let blobs = MemoryBlobs::new();
+    let pinned = pin_item(&host, &project, &blobs).await;
+    let pinned = pinned.expect("the item pins");
+    let mut found: Vec<_> = pinned
+        .dropped
+        .iter()
+        .map(|grant| {
+            let code = grant.errors[0].code();
+            (grant.path.clone(), grant.agent.clone(), grant.effect, code)
+        })
+        .collect();
+    let sort = |list: &mut Vec<(String, _, _, _)>| list.sort_by(|a, b| a.0.cmp(&b.0));
+    sort(&mut found);
+    sort(&mut expected);
+    assert_eq!(found, expected);
+
+    let policy = stored_policy(&pinned.pins, &blobs).await;
+    let plan = policy.agent("plan").expect("the agent");
+    let denies: Vec<String> = plan.deny.iter().map(|r| r.matcher.to_string()).collect();
+    assert_eq!(denies.len(), 3, "{denies:?}");
+    for kept in ["ssh", "rm", "ssh other"] {
+        assert!(denies.iter().any(|deny| deny == kept), "{denies:?}");
+    }
+    assert!(plan.allow.is_empty());
+
+    let dropped: &DroppedGrant = pinned
+        .dropped
+        .iter()
+        .find(|grant| grant.agent.as_deref() == Some("nobody"))
+        .expect("the grant of no agent");
+    let body = dropped_body(dropped);
+    assert_eq!(body["path"], dropped.path.as_str());
+    assert_eq!(body["agent"], "nobody");
+    assert_eq!(body["effect"], "deny");
+    assert_eq!(body["errors"][0]["code"], "UnknownAgent");
+    assert!(body["errors"][0]["message"].is_string());
+}
+
+#[tokio::test]
+async fn no_entry_that_may_be_a_limit_is_skipped() {
+    const STAGE: &str = ".mintswarm/pipelines/agents/plan.md";
+    let project = one_repo();
+    let cases = [
+        (BASE_A, STAGE, "definitions"),
+        (BASE_A, ".mintswarm/pipelines/agents", "definitions"),
+        (SETTINGS_HEAD, "permissions", "settings"),
+        (SETTINGS_HEAD, "permissions/plan/shell/x.yaml", "settings"),
+        (SETTINGS_HEAD, "permissions/plan", "settings"),
+    ];
+    for (commit, path, location) in cases {
+        for kind in [EntryKind::Link, EntryKind::Submodule] {
+            let host = serve(&project, BASE_A);
+            host.put_entry("o/a", commit, path, kind);
+            let error = refused_pin(&host, &project).await;
+            let body = check_retried(&error, "not_plain_file");
+            assert_eq!(body["location"], location, "{path}");
+            let errors = body["errors"].as_array().expect("an errors list");
+            assert_eq!(errors.len(), 1, "{body}");
+            assert_eq!(errors[0]["code"], "not_plain_file");
+            assert_eq!(errors[0]["file"], path);
+        }
+    }
+
+    // A directory in a stage file's place, and a file in the tree's.
+    let host = serve(&project, BASE_A);
+    host.remove_file("o/a", BASE_A, STAGE);
+    host.put_file("o/a", BASE_A, &format!("{STAGE}/x"), "x");
+    let body = check_retried(&refused_pin(&host, &project).await, "not_plain_file");
+    assert_eq!(body["errors"][0]["file"], STAGE);
+    let host = serve(&project, BASE_A);
+    host.put_file("o/a", SETTINGS_HEAD, "permissions", "x");
+    check_retried(&refused_pin(&host, &project).await, "not_plain_file");
+}
+
+#[tokio::test]
+async fn a_listed_file_that_reads_as_absent_fails_the_pin() {
+    let project = one_repo();
+    for name in [
+        "pipelines/agents/plan.md",
+        "tenets.yaml",
+        "definitions.yaml",
+    ] {
+        let host = serve(&project, BASE_A);
+        // The documents to split, which the loader takes when `definitions.yaml` reads as absent.
+        host.put_file("o/a", BASE_A, ".mintswarm/config.yaml", REPOSITORY);
+        // A deny that is lost with its agent.
+        let (path, text) = grant("plan", "deny", "git push");
+        host.put_file("o/a", SETTINGS_HEAD, &path, &text);
+        let path = format!(".mintswarm/{name}");
+        host.remove_file("o/a", BASE_A, &path);
+        // Absent in the listing too, it is a file the project does not have.
+        pinned(&project, &host).await;
+
+        host.put_entry("o/a", BASE_A, &path, EntryKind::File);
+        let error = refused_pin(&host, &project).await;
+        let body = check_retried(&error, "read_unexpected");
+        assert_eq!(body["location"], "definitions", "{name}");
+        assert_eq!(body["path"], path.as_str());
+    }
+}
+
+#[tokio::test]
+async fn a_stage_file_that_does_not_parse_fails_the_pin() {
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    host.put_file(
+        "o/a",
+        BASE_A,
+        ".mintswarm/pipelines/agents/plan.md",
+        "# Plan\n",
+    );
+    let error = refused_pin(&host, &project).await;
+    let body = check_retried(&error, "stage_invalid");
+    assert_eq!(body["location"], "definitions");
+    assert_eq!(body["path"], ".mintswarm/pipelines/agents/plan.md");
+    assert_eq!(body["errors"][0]["code"], "stage_invalid");
+    assert_eq!(
+        body["errors"][0]["file"],
+        ".mintswarm/pipelines/agents/plan.md"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_that_cannot_be_read_fails_the_pin_and_keeps_the_hosts_wait() {
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    let (path, text) = grant("plan", "deny", "git push");
+    host.put_file("o/a", SETTINGS_HEAD, &path, &text);
+    let wait = Some(Duration::from_secs(42));
+    let limited = RepoReadError::RateLimited { retry_after: wait };
+    host.fail_file("o/a", SETTINGS_HEAD, &path, limited);
+    let error = refused_pin(&host, &project).await;
+    assert_eq!(error.class(), "read_rate_limited");
+    assert!(error.is_transient() && !error.is_refused());
+    assert_eq!(failure(&error).retry_after, wait);
+    assert_eq!(error.location(), Some(LocationKind::Settings));
+    assert_eq!(error.path(), Some(path.as_str()));
+
+    host.fail_file("o/a", SETTINGS_HEAD, &path, RepoReadError::TooLarge);
+    let error = refused_pin(&host, &project).await;
+    let body = check_retried(&error, "read_too_large");
+    assert_eq!(body["errors"], Value::Null);
 }

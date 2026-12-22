@@ -1,7 +1,9 @@
 //! `mintswarm-runner tool intake-trust` against a scripted local GitHub, in a temporary git
 //! repository whose config is committed at a base: `intake_trust::check` is called with an
 //! environment closure and the responder's address, so the caller's `MSW_TOKEN`, App configs and
-//! `HOME` play no part. Each exit class, who may set the label, and what stops the tool.
+//! `HOME` play no part. Each exit class, who may set the label, what a later edit does to the
+//! issue's text and its parent's, the files the judged text goes to, and what stops the tool. The
+//! full table of who may edit what and when is the rule's own, in `crates/config`.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -10,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use mintswarm_github::test_fixtures::reads::ISSUE_TEXT;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_rules::exit;
 use mintswarm_runner::tool::intake_trust;
@@ -19,6 +22,11 @@ use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 const TOKEN: &str = "ghs_1ntakeTrustT0ken";
 const REFUSED: &str = "refused: issue-not-eligible\n";
+const TEXT_REFUSED: &str = "refused: issue-text-not-accepted\n";
+
+/// The files the judged text goes to, under the fixture's checkout.
+const ISSUE_OUT: &str = "out/issue.json";
+const PARENT_OUT: &str = "out/parent.json";
 
 const SETUP_FILE: &str = ".mintswarm/dogfood/project-setup.yaml";
 
@@ -46,7 +54,6 @@ pipeline:
   plan:
     approval:
       mode: human
-      limits: { files: 10, lines: 500, new_files: 3 }
   plan-review: { max_rounds: 3 }
   design-review: { max_rounds: 3 }
   decomposition-review: { max_rounds: 3 }
@@ -107,17 +114,58 @@ impl Fixture {
         self.apps.path().join(format!("{role}.json"))
     }
 
-    /// The tool on issue 7 at the base, against `api`.
+    /// The tool on issue 7 at the base, against `api`, asked for the issue's text alone. Older
+    /// files stand at both paths, and a run that is not accepted must leave none it was given.
     async fn run(&self, api: &str, token: bool) -> Ran {
-        let args = [
+        self.put_old();
+        let ran = self.run_args(api, &self.args(), token).await;
+        assert_eq!(self.read(ISSUE_OUT).is_some(), ran.code == 0, "{ran:?}");
+        assert_eq!(self.read(PARENT_OUT).as_deref(), Some("old\n"));
+        ran
+    }
+
+    /// The same, asked for the parent's text too.
+    async fn run_with_parent(&self, api: &str) -> Ran {
+        self.put_old();
+        let mut args = self.args();
+        args.extend(["--parent-text", PARENT_OUT]);
+        let ran = self.run_args(api, &args, true).await;
+        for path in [ISSUE_OUT, PARENT_OUT] {
+            assert_eq!(self.read(path).is_some(), ran.code == 0, "{path}: {ran:?}");
+        }
+        ran
+    }
+
+    fn args(&self) -> Vec<&str> {
+        vec![
             "--issue",
             "7",
             "--base",
             &self.base,
             "--repo",
             "acme/widgets",
-        ];
-        self.run_args(api, &args, token).await
+            "--issue-text",
+            ISSUE_OUT,
+        ]
+    }
+
+    /// Puts an older file at both output paths.
+    fn put_old(&self) {
+        for path in [ISSUE_OUT, PARENT_OUT] {
+            let path = self.repo.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "old\n").unwrap();
+        }
+    }
+
+    /// The text at `path` under the checkout; `None` when there is no file.
+    fn read(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.repo.path().join(path)).ok()
+    }
+
+    /// The JSON the tool wrote to `path`.
+    fn written(&self, path: &str) -> Value {
+        serde_json::from_str(&self.read(path).unwrap()).unwrap()
     }
 
     async fn run_args(&self, api: &str, args: &[&str], token: bool) -> Ran {
@@ -163,23 +211,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-/// Issue 7, filed by a login no config names, with `labels`.
-fn issue(labels: &[&str]) -> String {
-    let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
-    json!({
-        "number": 7,
-        "title": "An issue",
-        "body": "",
-        "state": "open",
-        "created_at": "2026-12-18T08:00:00Z",
-        "updated_at": "2026-12-18T09:00:00Z",
-        "html_url": "https://github.com/acme/widgets/issues/7",
-        "user": { "login": "reporter", "type": "User" },
-        "labels": labels,
-    })
-    .to_string()
-}
-
 fn person(login: &str) -> Value {
     json!({ "__typename": "User", "login": login })
 }
@@ -188,46 +219,120 @@ fn app(slug: &str) -> Value {
     json!({ "__typename": "Bot", "login": slug })
 }
 
-/// A label history in which each of `setters` set its label, oldest first.
-fn history(setters: &[(&str, Value)]) -> String {
-    let nodes: Vec<Value> = setters
-        .iter()
-        .map(|(label, actor)| {
-            json!({ "__typename": "LabeledEvent", "label": { "name": label }, "actor": actor })
-        })
-        .collect();
-    json!({ "data": { "repository": { "issue": { "timelineItems": {
-        "pageInfo": { "hasPreviousPage": false, "startCursor": null },
-        "nodes": nodes,
-    } } } } })
-    .to_string()
+/// When the issue was written, labelled, and edited or labelled again after that.
+const CREATED: &str = "2026-12-18T07:00:00Z";
+const LABELLED: &str = "2026-12-18T08:00:00Z";
+const EDITED: &str = "2026-12-18T09:00:00Z";
+const AGAIN: &str = "2026-12-18T10:00:00Z";
+
+const TITLE: &str = "An issue's title";
+const BODY: &str = "An issue's body";
+
+/// `actor` set `label` at `time`.
+fn set(time: &str, label: &str, actor: &Value) -> Value {
+    json!({ "__typename": "LabeledEvent", "createdAt": time, "label": { "name": label },
+        "actor": actor })
 }
 
-/// A run on issue 7 carrying `labels`, with this label history; every request carries the token.
-async fn judged(labels: &[&str], setters: &[(&str, Value)]) -> Ran {
+/// An issue `author` wrote, carrying `labels`, with `events` oldest first; its history accounts
+/// for its text.
+fn issue(author: &Value, labels: &[&str], events: &[Value]) -> Value {
+    let labels: Vec<Value> = labels.iter().map(|name| json!({ "name": name })).collect();
+    json!({
+        "title": TITLE,
+        "body": BODY,
+        "createdAt": CREATED,
+        "updatedAt": CREATED,
+        "lastEditedAt": null,
+        "includesCreatedEdit": false,
+        "author": author,
+        "labels": { "nodes": labels },
+        "userContentEdits": {
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [],
+        },
+        "timelineItems": {
+            "pageInfo": { "hasPreviousPage": false, "startCursor": null },
+            "nodes": events,
+        },
+    })
+}
+
+/// `issue` with its body edited by `editor` at [`EDITED`].
+fn edited(mut issue: Value, editor: &Value) -> Value {
+    issue["lastEditedAt"] = json!(EDITED);
+    issue["userContentEdits"]["totalCount"] = json!(1);
+    issue["userContentEdits"]["nodes"] = json!([{ "editedAt": EDITED, "editor": editor }]);
+    issue
+}
+
+/// `issue` with an edit after the label that its history does not list.
+fn unlisted(mut issue: Value) -> Value {
+    issue["lastEditedAt"] = json!(EDITED);
+    issue
+}
+
+/// Issue 7, taken in by `zmij`.
+fn taken_in() -> Value {
+    let zmij = person("zmij");
+    issue(
+        &person("reporter"),
+        &["mintswarm"],
+        &[set(LABELLED, "mintswarm", &zmij)],
+    )
+}
+
+/// The reply to the text query that shows `issue`.
+fn reply(issue: &Value) -> String {
+    json!({ "data": { "repository": { "issue": issue } } }).to_string()
+}
+
+/// A run on `issue`; every request is the text query and carries the token. Its second request
+/// comes of a history that trails.
+async fn judged(issue: &Value) -> Ran {
     let responder = Responder::start().await;
-    responder.reply(200, issue(labels));
-    responder.reply(200, history(setters));
+    responder.reply(200, reply(issue));
+    responder.reply(200, reply(issue));
     let ran = Fixture::new().run(&responder.base, true).await;
-    let requests = responder.requests();
-    let paths: Vec<(&str, &str)> = requests
-        .iter()
-        .map(|request| (request.method.as_str(), request.path.as_str()))
-        .collect();
-    assert_eq!(
-        paths,
-        [
-            ("GET", "/repos/acme/widgets/issues/7"),
+    for request in responder.requests() {
+        assert_eq!(
+            (request.method.as_str(), request.path.as_str()),
             ("POST", "/graphql")
-        ]
-    );
-    for request in &requests {
+        );
         assert_eq!(
             request.header("authorization"),
             Some(format!("Bearer {TOKEN}").as_str())
         );
     }
+    assert_no_text(&ran);
     ran
+}
+
+/// A run on issue 7 carrying `labels`, which each of `setters` set, oldest first.
+async fn labelled(labels: &[&str], setters: &[(&str, Value)]) -> Ran {
+    let events: Vec<Value> = setters
+        .iter()
+        .map(|(label, actor)| set(LABELLED, label, actor))
+        .collect();
+    judged(&issue(&person("reporter"), labels, &events)).await
+}
+
+/// Asserts that nothing `ran` printed holds an issue's text.
+fn assert_no_text(ran: &Ran) {
+    for text in [TITLE, BODY] {
+        assert!(
+            !ran.stdout.contains(text) && !ran.stderr.contains(text),
+            "{ran:?}"
+        );
+    }
+}
+
+/// Asserts that `ran` is the refusal `code` for exactly `reason`.
+fn assert_refused(ran: &Ran, code: &str, reason: &str) {
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert_eq!(ran.stdout, "");
+    assert_eq!(ran.stderr, format!("{code}{reason}\n"));
 }
 
 #[tokio::test]
@@ -238,7 +343,11 @@ async fn a_label_a_trusted_actor_set_makes_the_issue_eligible() {
         (app("acme-bee"), "acme-bee[bot]"),
         (app("acme-keeper"), "acme-keeper[bot]"),
     ] {
-        let ran = judged(&["bug", "mintswarm"], &[("mintswarm", actor)]).await;
+        let ran = labelled(
+            &["bug", "mintswarm"],
+            &[("bug", person("ann")), ("mintswarm", actor)],
+        )
+        .await;
         assert_eq!(ran.code, 0, "{ran:?}");
         assert_eq!(
             ran.stdout,
@@ -247,7 +356,7 @@ async fn a_label_a_trusted_actor_set_makes_the_issue_eligible() {
         assert_eq!(ran.stderr, "");
     }
     // One good label is enough, and it is the one named.
-    let ran = judged(
+    let ran = labelled(
         &["mintswarm", "factory"],
         &[("mintswarm", person("ann")), ("factory", person("zmij"))],
     )
@@ -265,7 +374,7 @@ async fn a_label_no_trusted_actor_set_is_refused_with_the_reason() {
         (app("other"), "set by other[bot], who is not trusted"),
         (Value::Null, "is unknown"),
     ] {
-        let ran = judged(&["mintswarm"], &[("mintswarm", actor)]).await;
+        let ran = labelled(&["mintswarm"], &[("mintswarm", actor)]).await;
         assert_eq!(ran.code, 1, "{ran:?}");
         assert_eq!(ran.stdout, "");
         assert!(ran.stderr.starts_with(REFUSED), "{ran:?}");
@@ -278,14 +387,274 @@ async fn a_label_no_trusted_actor_set_is_refused_with_the_reason() {
 }
 
 #[tokio::test]
-async fn an_issue_with_no_trusted_label_is_refused_after_one_request() {
-    let responder = Responder::start().await;
-    responder.reply(200, issue(&["bug"]));
-    let ran = Fixture::new().run(&responder.base, true).await;
+async fn an_issue_with_no_trusted_label_is_refused() {
+    let bug = issue(
+        &person("zmij"),
+        &["bug"],
+        &[set(LABELLED, "bug", &person("zmij"))],
+    );
+    let ran = judged(&bug).await;
     assert_eq!(ran.code, 1, "{ran:?}");
     assert!(ran.stderr.starts_with(REFUSED), "{ran:?}");
     assert!(ran.stderr.contains("no trusted label"), "{ran:?}");
+}
+
+#[tokio::test]
+async fn an_edit_that_does_not_count_is_refused_until_the_label_is_set_again() {
+    let remedy = "a trusted actor reads the text as it stands, then removes the label \"mintswarm\" \
+                  and sets it again to take it in";
+    let held = edited(taken_in(), &person("ann"));
+    assert_refused(
+        &judged(&held).await,
+        TEXT_REFUSED,
+        &format!(
+            "#7: its body was edited by ann at {EDITED}, after the trusted label was set, and ann \
+             is not a trusted actor; {remedy}"
+        ),
+    );
+    let ghost = edited(taken_in(), &Value::Null);
+    assert_refused(
+        &judged(&ghost).await,
+        TEXT_REFUSED,
+        &format!(
+            "#7: its body was edited by an account GitHub does not name at {EDITED}, after the \
+             trusted label was set, and that account is not a trusted actor; {remedy}"
+        ),
+    );
+    let mut renamed = taken_in();
+    renamed["timelineItems"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(
+            json!({ "__typename": "RenamedTitleEvent", "createdAt": EDITED,
+            "currentTitle": TITLE, "actor": person("ann") }),
+        );
+    let ran = judged(&renamed).await;
+    assert!(ran.stderr.starts_with(TEXT_REFUSED), "{ran:?}");
+    assert!(
+        ran.stderr.contains("#7: its title was changed by ann at"),
+        "{ran:?}"
+    );
+
+    // The same history with a newer trusted label event takes the text in.
+    let mut again = held;
+    again["timelineItems"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(set(AGAIN, "mintswarm", &app("acme-bee")));
+    let ran = judged(&again).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(
+        ran.stdout,
+        "#7 is eligible: label \"mintswarm\" set by acme-bee[bot]\n"
+    );
+}
+
+#[tokio::test]
+async fn a_history_that_does_not_account_for_the_text_is_no_verdict() {
+    let ran = judged(&unlisted(taken_in())).await;
+    assert_failed(&ran);
+    assert!(
+        ran.stderr.contains("#7") && ran.stderr.contains("its body"),
+        "{ran:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_recorded_history_of_an_issue_the_apps_edited_is_accepted() {
+    let recorded = ISSUE_TEXT.replace("mintswarm-dev-bee", "acme-bee");
+    let responder = Responder::start().await;
+    responder.reply(200, recorded);
+    let ran = Fixture::new().run(&responder.base, true).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
     assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn the_text_judged_is_written_byte_for_byte() {
+    let body = "One \"quoted\" 'line'\r\n`ticks` $(touch ran) ${HOME} \\n\r\n\tnaïve — 猫\n\n";
+    let mut text = taken_in();
+    text["title"] = json!("A `title` with $(id) & \"quotes\"");
+    text["body"] = json!(body);
+    text["labels"] = json!({ "nodes": [{ "name": "mintswarm" }] });
+    let responder = Responder::start().await;
+    responder.reply(200, reply(&text));
+    let fixture = Fixture::new();
+    let ran = fixture.run(&responder.base, true).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(
+        fixture.written(ISSUE_OUT),
+        json!({ "number": 7, "title": text["title"], "body": body, "labels": ["mintswarm"] })
+    );
+    for part in ["quoted", "$(id)"] {
+        assert!(
+            !ran.stdout.contains(part) && !ran.stderr.contains(part),
+            "{ran:?}"
+        );
+    }
+}
+
+/// A run on issue 7 whose parent is `parent`, issue 5, judged with it: the run and its fixture.
+async fn with_parent(parent: &Value) -> (Ran, Fixture) {
+    let responder = Responder::start().await;
+    responder.reply(200, reply(&taken_in()));
+    responder.reply(200, json!({ "number": 5 }).to_string());
+    responder.reply(200, reply(parent));
+    responder.reply(200, reply(parent));
+    let fixture = Fixture::new();
+    let ran = fixture.run_with_parent(&responder.base).await;
+    let requests = responder.requests();
+    assert_eq!(
+        (requests[1].method.as_str(), requests[1].path.as_str()),
+        ("GET", "/repos/acme/widgets/issues/7/parent")
+    );
+    let asked: Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert_eq!(asked["variables"]["number"], 5);
+    assert_no_text(&ran);
+    (ran, fixture)
+}
+
+#[tokio::test]
+async fn the_parents_text_is_judged_by_the_same_rule_and_handed_over() {
+    let by_bee = || issue(&app("acme-bee"), &[], &[]);
+    let eligible = "#7 is eligible: label \"mintswarm\" set by zmij\n";
+    for (parent, accepted) in [
+        (taken_in(), "label \"mintswarm\" set by zmij"),
+        (by_bee(), "written by acme-bee[bot]"),
+        (
+            edited(by_bee(), &person("zmij")),
+            "written by acme-bee[bot]",
+        ),
+    ] {
+        let (ran, fixture) = with_parent(&parent).await;
+        assert_eq!(ran.code, 0, "{ran:?}");
+        assert_eq!(
+            ran.stdout,
+            format!("{eligible}#5, the parent of #7, is accepted: {accepted}\n")
+        );
+        let labels: Vec<&Value> = parent["labels"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| &label["name"])
+            .collect();
+        assert_eq!(
+            fixture.written(PARENT_OUT),
+            json!({ "number": 5, "title": TITLE, "body": BODY, "labels": labels })
+        );
+        assert_eq!(fixture.written(ISSUE_OUT)["number"], 7);
+    }
+
+    let again = "a trusted actor reads the text as it stands, then removes the label \
+                 \"mintswarm\" and sets it again to take it in";
+    let set_one = "a trusted actor reads the text as it stands, then sets a trusted label \
+                   (\"mintswarm\", \"factory\") to take it in";
+    let not_trusted = "and ann is not a trusted actor";
+    for (parent, reason) in [
+        (
+            edited(taken_in(), &person("ann")),
+            format!(
+                "its body was edited by ann at {EDITED}, after the trusted label was set, \
+                 {not_trusted}; {again}"
+            ),
+        ),
+        (
+            edited(by_bee(), &person("ann")),
+            format!(
+                "its body was edited by ann at {EDITED}, after it was created, {not_trusted}; \
+                 {set_one}"
+            ),
+        ),
+        (
+            issue(&person("ann"), &[], &[]),
+            format!("no trusted actor set a trusted label on it or wrote it; {set_one}"),
+        ),
+    ] {
+        let (ran, _) = with_parent(&parent).await;
+        assert_refused(
+            &ran,
+            TEXT_REFUSED,
+            &format!("#5, the parent of #7: {reason}"),
+        );
+    }
+
+    // An event GitHub does not show, newer than the label, may have renamed a parent that a trusted
+    // actor wrote and labelled; setting the label again is the remedy.
+    let zmij = person("zmij");
+    for (labels, events, remedy) in [
+        (
+            &["mintswarm"][..],
+            vec![set(LABELLED, "mintswarm", &zmij), Value::Null],
+            again,
+        ),
+        (&[][..], vec![Value::Null], set_one),
+    ] {
+        let (ran, _) = with_parent(&issue(&zmij, labels, &events)).await;
+        assert_refused(
+            &ran,
+            TEXT_REFUSED,
+            &format!(
+                "#5, the parent of #7: GitHub does not show an event made after it was created, \
+                 which may have changed its title; {remedy}"
+            ),
+        );
+    }
+
+    let (ran, _) = with_parent(&unlisted(taken_in())).await;
+    assert_failed(&ran);
+    assert!(ran.stderr.contains("#5, the parent of #7"), "{ran:?}");
+}
+
+#[tokio::test]
+async fn no_parent_is_null_and_any_other_failure_of_its_read_is_no_verdict() {
+    let fixture = Fixture::new();
+    let responder = Responder::start().await;
+    responder.reply(200, reply(&taken_in()));
+    responder.reply(404, r#"{"message": "No parent issue found"}"#);
+    let ran = fixture.run_with_parent(&responder.base).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(fixture.read(PARENT_OUT).as_deref(), Some("null\n"));
+
+    // A refusal, a server error for every attempt, a reply without a number, and a parent whose
+    // text cannot be read.
+    for replies in [
+        vec![(422, "{}")],
+        vec![(500, "{}"); 16],
+        vec![(200, "{}")],
+        vec![(200, r#"{"number": 5}"#), (404, "{}")],
+    ] {
+        let responder = Responder::start().await;
+        responder.reply(200, reply(&taken_in()));
+        for (status, body) in replies {
+            responder.reply(status, body);
+        }
+        assert_failed(&fixture.run_with_parent(&responder.base).await);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_issue_asks_for_no_parent() {
+    let responder = Responder::start().await;
+    responder.reply(200, reply(&edited(taken_in(), &person("ann"))));
+    let ran = Fixture::new().run_with_parent(&responder.base).await;
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_text_that_cannot_be_put_in_place_leaves_neither_file() {
+    let fixture = Fixture::new();
+    let responder = Responder::start().await;
+    responder.reply(200, reply(&taken_in()));
+    responder.reply(404, "{}");
+    // The parent's file cannot be made: a file stands where its directory belongs.
+    fs::write(fixture.repo.path().join("blocked"), "").unwrap();
+    fixture.put_old();
+    let mut args = fixture.args();
+    args.extend(["--parent-text", "blocked/parent.json"]);
+    let ran = fixture.run_args(&responder.base, &args, true).await;
+    assert_failed(&ran);
+    assert_eq!(fixture.read(ISSUE_OUT), None);
 }
 
 /// Asserts that `ran` failed without a verdict.
@@ -319,27 +688,67 @@ async fn a_missing_token_and_unusable_arguments_fail_before_any_request() {
     let responder = Responder::start().await;
     assert_failed(&fixture.run(&responder.base, false).await);
     let base = fixture.base.as_str();
+    let repo = "acme/widgets";
     for args in [
-        &["--issue", "7", "--base", base][..],
-        &["--issue", "x", "--base", base, "--repo", "acme/widgets"],
-        &["--issue", "7", "--base", "master", "--repo", "acme/widgets"],
-        &["--issue", "7", "--base", base, "--repo", "acme"],
+        &["--issue", "7", "--base", base, "--issue-text", ISSUE_OUT][..],
+        &[
+            "--issue",
+            "x",
+            "--base",
+            base,
+            "--repo",
+            repo,
+            "--issue-text",
+            ISSUE_OUT,
+        ],
+        // Without a file for its text an issue is not judged at all.
+        &["--issue", "7", "--base", base, "--repo", repo],
+        &[
+            "--issue",
+            "7",
+            "--base",
+            base,
+            "--repo",
+            repo,
+            "--issue-text",
+            ISSUE_OUT,
+            "--parent-text",
+            ISSUE_OUT,
+        ],
     ] {
         assert_failed(&fixture.run_args(&responder.base, args, true).await);
+    }
+    // Arguments that can be read name the files, which a failure then leaves removed.
+    for [at, repo] in [["master", repo], [base, "acme"]] {
+        fixture.put_old();
+        let args = [
+            "--issue",
+            "7",
+            "--base",
+            at,
+            "--repo",
+            repo,
+            "--issue-text",
+            ISSUE_OUT,
+        ];
+        assert_failed(&fixture.run_args(&responder.base, &args, true).await);
+        assert_eq!(fixture.read(ISSUE_OUT), None);
     }
     assert!(responder.requests().is_empty());
 }
 
 #[tokio::test]
 async fn a_failed_read_is_no_verdict() {
-    let responder = Responder::start().await;
-    responder.reply(404, r#"{"message": "Not Found"}"#);
-    assert_failed(&Fixture::new().run(&responder.base, true).await);
-
-    let responder = Responder::start().await;
-    responder.reply(200, issue(&["mintswarm"]));
-    responder.reply(404, r#"{"message": "Not Found"}"#);
-    assert_failed(&Fixture::new().run(&responder.base, true).await);
+    let errors = json!({ "data": null, "errors": [{ "type": "FORBIDDEN", "message": "no" }] });
+    for (status, body) in [
+        (404, r#"{"message": "Not Found"}"#.to_owned()),
+        (200, errors.to_string()),
+        (200, reply(&Value::Null)),
+    ] {
+        let responder = Responder::start().await;
+        responder.reply(status, body);
+        assert_failed(&Fixture::new().run(&responder.base, true).await);
+    }
 }
 
 #[test]

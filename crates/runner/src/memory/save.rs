@@ -44,14 +44,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mintswarm_config::RunnerConfig;
 use mintswarm_domain::hosting::{GitHost, Host, RemoteRepository};
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::{
-    CredentialBinding, CredentialRequest, CredentialTarget, MemoryStoreLocation,
-};
-use mintswarm_domain::vcs::{BranchName, Identity, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Identity, RepoPath, Token as VcsToken};
 use mintswarm_github::Token;
+use mintswarm_proto::runner::v1::credential_request::Binding;
+use mintswarm_proto::runner::v1::{MemoryStoreLocation, OpenPullRequestBinding, PushBinding};
 
 use super::check::{self, Refusal};
-use super::store::{StoreClone, StoreCloneError};
+use super::store::{StoreClone, StoreCloneError, memory_store_request};
 use super::{Created, Memory, Provenance, Scope, path_for, slug_from_title, write};
 use crate::corpus::stored::sha256_hex;
 use crate::daemon::session::{CredentialError, Session};
@@ -419,16 +418,12 @@ async fn push(
     bundle_sha256: String,
 ) -> Result<(), SaveError> {
     let credential = session
-        .credential(&CredentialRequest {
-            target: CredentialTarget::MemoryStore,
-            fence: None,
-            binding: CredentialBinding::Push {
-                branch: branch.0.clone(),
-                commit: commit.clone(),
-                expected_remote_head: None,
-                changes_bundle_sha256: bundle_sha256,
-            },
-        })
+        .credential(&memory_store_request(Binding::Push(PushBinding {
+            branch: branch.0.clone(),
+            commit: commit.0.clone(),
+            expected_remote_head: None,
+            changes_bundle_sha256: bundle_sha256,
+        })))
         .await
         .map_err(SaveError::PushCredential)?;
     let git = clone.git();
@@ -436,9 +431,19 @@ async fn push(
     let remote = StoreClone::remote(location);
     let pushed_branch = branch.clone();
     let pushed_commit = commit.clone();
+    let token = credential
+        .token
+        .map(|secret| secret.value)
+        .unwrap_or_default();
     let pushed = tokio::task::spawn_blocking(move || {
         let _held = held;
-        git.push_branch(&pushed_branch, &pushed_commit, None, &remote, &credential)
+        git.push_branch(
+            &pushed_branch,
+            &pushed_commit,
+            None,
+            &remote,
+            VcsToken::new(&token),
+        )
     })
     .await;
     let failed = |detail: String| SaveError::Push {
@@ -473,22 +478,26 @@ async fn open_pull_request(
     path: &str,
 ) -> Result<u64, String> {
     let credential = session
-        .credential(&CredentialRequest {
-            target: CredentialTarget::MemoryStore,
-            fence: None,
-            binding: CredentialBinding::OpenPullRequest {
+        .credential(&memory_store_request(Binding::OpenPullRequest(
+            OpenPullRequestBinding {
                 head_branch: branch.0.clone(),
-                base_branch: location.branch.0.clone(),
-                head_commit: commit.clone(),
+                base_branch: location.branch.clone(),
+                head_commit: commit.0.clone(),
             },
-        })
+        )))
         .await
         .map_err(|error| format!("no open_pull_request credential: {error}"))?;
-    let token = Token::new(credential.token, 0);
+    let token = Token::new(
+        credential
+            .token
+            .map(|secret| secret.value)
+            .unwrap_or_default(),
+        0,
+    );
     pr::open(
         repository,
         branch,
-        &location.branch,
+        &BranchName(location.branch.clone()),
         &memory.title,
         &pr_body(memory, path),
         &[],

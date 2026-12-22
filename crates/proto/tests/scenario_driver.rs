@@ -1,20 +1,15 @@
 #![cfg(test)]
-//! Runs the scenario list fake against fake: every scenario that needs no
-//! assignment message passes against the fake runner and the fake plane, and
-//! the rest are reported pending by name.
-
-use std::collections::BTreeSet;
+//! Runs the scenario list fake against fake: every scenario passes against
+//! the fake runner and the fake plane, and the driver's checks of a push
+//! credential request and of an outcome's head fail a scenario that does not
+//! meet them.
 
 use mintswarm_proto::fakes::driver::{self, Verdict};
-use mintswarm_proto::fakes::scenarios::{SCENARIOS, Scenario};
+use mintswarm_proto::fakes::scenarios::{
+    Action, Attempt, Expectation, Outcome, SCENARIOS, Scenario, Step, WorkStep,
+};
 
-/// The scenarios that need an assignment message (#217).
-const PENDING: [&str; 4] = [
-    "lease_lost_mid_step",
-    "duplicate_assignment",
-    "cancel_during_commit",
-    "push_credential_expired",
-];
+const A: Attempt = Attempt::A;
 
 fn scenario(name: &str) -> &'static Scenario {
     SCENARIOS
@@ -24,32 +19,18 @@ fn scenario(name: &str) -> &'static Scenario {
 }
 
 #[tokio::test]
-async fn every_scenario_without_an_assignment_message_passes() {
+async fn every_scenario_passes() {
     let report = driver::run_all(SCENARIOS).await;
 
-    for pending in &report.pending {
-        println!(
-            "pending: {} at step {} ({:?})",
-            pending.name, pending.step_index, pending.step
-        );
-    }
     let failures: Vec<String> = report.failed.iter().map(ToString::to_string).collect();
     assert!(
         failures.is_empty(),
         "failed scenarios:\n{}",
         failures.join("\n")
     );
-
-    let pending: BTreeSet<&str> = report.pending.iter().map(|pending| pending.name).collect();
-    assert_eq!(pending, BTreeSet::from(PENDING));
-    let passed: BTreeSet<&str> = report.passed.iter().copied().collect();
-    let others: BTreeSet<&str> = SCENARIOS
-        .iter()
-        .map(|scenario| scenario.name)
-        .filter(|name| !PENDING.contains(name))
-        .collect();
-    assert_eq!(passed, others);
-    assert_eq!(passed.len(), 11);
+    let names: Vec<&str> = SCENARIOS.iter().map(|scenario| scenario.name).collect();
+    assert_eq!(report.passed, names);
+    assert_eq!(report.passed.len(), 15);
 }
 
 #[tokio::test]
@@ -76,11 +57,73 @@ async fn directive_latency_passes_alone() {
     );
 }
 
-#[test]
-fn the_pending_step_is_the_first_that_needs_an_assignment_message() {
-    for name in PENDING {
-        let (index, _) = driver::pending_step(scenario(name)).unwrap();
-        assert_eq!(index, 3, "{name}");
+/// The step index and message of a failed verdict.
+fn failed_at(verdict: Verdict) -> (Option<usize>, String) {
+    match verdict {
+        Verdict::Failed(failure) => (failure.step_index, failure.message),
+        Verdict::Passed => panic!("the scenario passed"),
     }
-    assert_eq!(driver::pending_step(scenario("directive_latency")), None);
+}
+
+#[tokio::test]
+async fn a_credential_with_time_left_brings_no_second_request() {
+    static EARLY: Scenario = Scenario {
+        name: "early_push_renewal",
+        summary: "30 s after a 360 s grant, the runner has no reason to ask again",
+        steps: &[
+            Step::Action(Action::RunnerConnects),
+            Step::Action(Action::PlaneSendsAssignment {
+                attempt: A,
+                epoch: 1,
+            }),
+            Step::Expect(Expectation::AttemptStarted { attempt: A }),
+            Step::Action(Action::RunnerStartsStep {
+                attempt: A,
+                step: WorkStep::Push,
+            }),
+            Step::Action(Action::PlaneGrantsPushCredential {
+                attempt: A,
+                expires_in_seconds: 360,
+            }),
+            Step::Action(Action::TimePasses { seconds: 30 }),
+            Step::Expect(Expectation::RunnerRequestsPushCredential { attempt: A }),
+        ],
+    };
+
+    let (step_index, message) = failed_at(driver::run_scenario(&EARLY).await);
+
+    assert_eq!(step_index, Some(6), "{message}");
+    assert!(!message.contains("timed out"), "{message}");
+}
+
+#[tokio::test]
+async fn an_outcome_without_a_commit_carries_no_head_to_check() {
+    static GATES: Scenario = Scenario {
+        name: "cancel_during_gates",
+        summary: "a cancel during the gates ends the attempt before any commit",
+        steps: &[
+            Step::Action(Action::RunnerConnects),
+            Step::Action(Action::PlaneSendsAssignment {
+                attempt: A,
+                epoch: 1,
+            }),
+            Step::Expect(Expectation::AttemptStarted { attempt: A }),
+            Step::Action(Action::RunnerStartsStep {
+                attempt: A,
+                step: WorkStep::Gates,
+            }),
+            Step::Action(Action::PlaneIssuesCancel { attempt: A }),
+            Step::Expect(Expectation::Outcome {
+                attempt: A,
+                epoch: 1,
+                outcome: Outcome::Cancelled,
+            }),
+            Step::Expect(Expectation::OutcomeCarriesHead { attempt: A }),
+        ],
+    };
+
+    let (step_index, message) = failed_at(driver::run_scenario(&GATES).await);
+
+    assert_eq!(step_index, Some(6), "{message}");
+    assert!(!message.contains("timed out"), "{message}");
 }

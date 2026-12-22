@@ -1,20 +1,27 @@
 //! The landing decision's judgement layer: the landing document's envelope and the landing
 //! threshold, as `.mintswarm/dogfood/landing/judgement.py` reads and applies them.
 //!
-//! The landing document (`.mintswarm/stages/landing.md`, "## Output") carries the assess stage's
+//! The landing document (`.mintswarm/pipelines/agents/landing.md`, "## Output") carries the assess stage's
 //! envelope under `envelope` in its `landing` frontmatter, checked by the plan's own
 //! `envelope_problems` against [`RULES`]: the landing hard and authority triggers, with the
 //! problems naming the `landing document`.
 //!
 //! - [`judgement`]: the layer's fields for the document's bytes;
 //! - [`safety_verdicts`]: the document's safety verdicts, which the record carries beside them;
+//! - [`steer_verdicts`]: the document's steer verdicts, read even when the layer is unusable;
+//! - [`steer_check`]: the one rule on whether those verdicts settle the steers given after the
+//!   plan's approval, which the landing decision and the keeper's judged landing share;
 //! - [`judged_decision`]: `auto` only for a clean landing floor and a usable layer with no hard
 //!   trigger of either kind at or above the threshold.
 //!
 //! The landing decision, its record and its shadow comment are not here.
 
-use mintswarm_domain::records::{Band, Decision, Doubt, LayerStatus, Verdict as RuleVerdict};
-use mintswarm_domain::{ArtefactKind, SafetyVerdict};
+use mintswarm_domain::records::{
+    Band, Decision, Doubt, JudgedSteer, LandingFloorLayer, LandingJudgementLayer, LayerStatus,
+    Verdict as RuleVerdict,
+};
+use mintswarm_domain::{ArtefactKind, SafetyVerdict, SteerResult, SteerVerdict};
+use mintswarm_proto::frontmatter::KindFrontmatter;
 
 use crate::plan_decision::envelope::{EnvelopeRules, envelope_problems};
 
@@ -46,9 +53,9 @@ pub const RULES: EnvelopeRules = EnvelopeRules {
     authority: &AUTHORITY_TRIGGERS,
 };
 
-/// The landing stage, `.mintswarm/stages/landing.md`, whose "## Bands" names the triggers
+/// The landing stage, `.mintswarm/pipelines/agents/landing.md`, whose "## Bands" names the triggers
 /// [`HARD_TRIGGERS`] and [`AUTHORITY_TRIGGERS`] are checked against.
-pub const STAGE: &str = include_str!("../../../.mintswarm/stages/landing.md");
+pub const STAGE: &str = include_str!("../../../.mintswarm/pipelines/agents/landing.md");
 
 /// The judgement layer's fields that come from the landing document, in `judgement.py`'s order.
 /// For an unusable document every field but `status` and `problems` is `None` or empty.
@@ -108,15 +115,117 @@ pub fn judgement(bytes: &[u8]) -> LandingJudgement {
 /// The safety verdicts of a landing document's `bytes`, none when it does not read as one. They
 /// count only beside a usable [`judgement`] of the same bytes.
 pub fn safety_verdicts(bytes: &[u8]) -> Vec<SafetyVerdict> {
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|text| crate::frontmatter::read(text).ok())
-        .filter(|document| document.frontmatter.header().artefact == ArtefactKind::Landing)
-        .and_then(|document| document.frontmatter.safety_verdicts().map(<[_]>::to_vec))
+    landing_frontmatter(bytes)
+        .and_then(|frontmatter| frontmatter.safety_verdicts().map(<[_]>::to_vec))
         .unwrap_or_default()
 }
 
-/// `Auto` when the landing `floor` verdict is clean and the `layer` is usable with no hard
+/// The steer verdicts of a landing document's `bytes`, none when its frontmatter does not read as
+/// one. Beside an unusable [`judgement`] they settle nothing, but one that is not `followed`
+/// still stops the landing ([`steer_check`]).
+pub fn steer_verdicts(bytes: &[u8]) -> Vec<SteerVerdict> {
+    landing_frontmatter(bytes)
+        .and_then(|frontmatter| frontmatter.steer_verdicts().map(<[_]>::to_vec))
+        .unwrap_or_default()
+}
+
+/// The frontmatter of a landing document's `bytes`, when it reads as one.
+fn landing_frontmatter(bytes: &[u8]) -> Option<KindFrontmatter> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let document = crate::frontmatter::read(text).ok()?;
+    Some(document.frontmatter).filter(|frontmatter| frontmatter.kind() == ArtefactKind::Landing)
+}
+
+/// The landing floor rule that hits on every steer given after the plan's approval.
+pub const STEERS_RULE: &str = "steers";
+
+/// What [`steer_check`] finds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteerCheck<'a> {
+    /// The floor's hit rules that still count: every one but [`STEERS_RULE`], and that one too
+    /// while a steer is not settled.
+    pub open_hits: Vec<&'a str>,
+    /// Why the steers are not settled, one sentence each; empty when they are.
+    pub unsettled: Vec<String>,
+}
+
+/// Whether the steer verdicts of `judgement` settle the recorded `steers` and clear a
+/// [`STEERS_RULE`] hit of `floor`. They do only when none of these holds:
+///
+/// 1. a verdict is not `followed`, on any URL, beside an unusable judgement too;
+/// 2. a verdict, of any result, is on a URL that `steers` does not list;
+/// 3. a steer of `steers` has no `followed` verdict of a usable judgement;
+/// 4. the rule hit, and `steers` does not list as many steers as the hit names.
+///
+/// The first three count without a hit as well. Every other hit stays open whatever the steers.
+pub fn steer_check<'a>(
+    floor: &'a LandingFloorLayer,
+    judgement: &LandingJudgementLayer,
+    steers: &[JudgedSteer],
+) -> SteerCheck<'a> {
+    let mut unsettled = Vec::new();
+    let listed = |url: &str| steers.iter().any(|steer| steer.url == url);
+    for verdict in &judgement.steer_verdicts {
+        if verdict.result != SteerResult::Followed {
+            unsettled.push(format!(
+                "the verdict on the steer {} is {}",
+                verdict.steer,
+                verdict.result.name()
+            ));
+        }
+        if !listed(&verdict.steer) {
+            unsettled.push(format!(
+                "a verdict is on {}, which is none of the recorded steers",
+                verdict.steer
+            ));
+        }
+    }
+    let usable = judgement.status == LayerStatus::Usable;
+    for steer in steers {
+        let result = judgement
+            .steer_verdicts
+            .iter()
+            .find(|verdict| verdict.steer == steer.url)
+            .map(|verdict| verdict.result);
+        match result {
+            Some(SteerResult::Followed) if usable => {}
+            None | Some(SteerResult::Followed) => unsettled.push(format!(
+                "the steer {} has no followed verdict of a usable judgement",
+                steer.url
+            )),
+            // named above
+            Some(SteerResult::NotFollowed | SteerResult::ForAPerson) => {}
+        }
+    }
+    let hits = || {
+        floor
+            .rules
+            .iter()
+            .filter(|rule| rule.result == RuleVerdict::Hit)
+    };
+    let named = hits()
+        .find(|rule| rule.rule == STEERS_RULE)
+        .map(|rule| rule.reasons.len());
+    if let Some(named) = named
+        && (named == 0 || named != steers.len())
+    {
+        unsettled.push(format!(
+            "the floor names {named} steers and the record lists {}",
+            steers.len()
+        ));
+    }
+    let open_hits = hits()
+        .map(|rule| rule.rule.as_str())
+        .filter(|rule| *rule != STEERS_RULE || !unsettled.is_empty())
+        .collect();
+    SteerCheck {
+        open_hits,
+        unsettled,
+    }
+}
+
+/// `Auto` when the landing `floor` verdict, which the caller gives as clean when [`steer_check`]
+/// leaves no hit open, is clean and the `layer` is usable with no hard
 /// trigger of either kind and a confidence of at least `min_confidence`; otherwise `Human`:
 /// `judged_decision`.
 ///

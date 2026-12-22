@@ -612,3 +612,151 @@ fn concurrent_writers_keep_lines_whole() {
         assert!(span_ids.contains(id), "{id}");
     }
 }
+
+/// The record the base saver wrote for a `needs_input` analysis with four questions, one an
+/// assumption and two `must_decide`, byte for byte, as `crates/rules/tests/output.rs` pins it.
+const BASE_NEEDS_INPUT_RECORD: &str = r##"{
+  "status": "needs_input",
+  "artefact": "analysis",
+  "round": 2,
+  "outputs": [
+    {
+      "kind": "analysis",
+      "path": ".mintswarm/job/outputs/analysis.md",
+      "sha256": "1d07c981cb76f93c68fdc07bdd920972b331b2a047a64dbbbd718b8e24f750ce"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "kind": "recommended",
+      "question": "Which parser?",
+      "why": "It decides the component.",
+      "shape": "one",
+      "options": [
+        {
+          "id": "a",
+          "label": "domain",
+          "consequence": "Types and parser together.",
+          "trade_off": "A wider crate."
+        },
+        {
+          "id": "b",
+          "label": "runner",
+          "consequence": "Only the runner parses.",
+          "trade_off": null
+        }
+      ],
+      "recommendation": {
+        "choice": [
+          "a"
+        ],
+        "answer": null,
+        "reason": "The types live in domain."
+      },
+      "references": [
+        {
+          "kind": "file",
+          "target": "crates/domain/src/lib.rs",
+          "lines": "1-20"
+        },
+        {
+          "kind": "artefact",
+          "target": "analysis",
+          "lines": null
+        },
+        {
+          "kind": "ticket",
+          "target": "#2147",
+          "lines": null
+        },
+        {
+          "kind": "design",
+          "target": "§4.2",
+          "lines": null
+        },
+        {
+          "kind": "answer",
+          "target": "s1/q2",
+          "lines": null
+        },
+        {
+          "kind": "url",
+          "target": "https://example.com/a",
+          "lines": null
+        }
+      ]
+    },
+    {
+      "id": "q2",
+      "kind": "must_decide",
+      "question": "What should the reader be called?",
+      "why": "The docs name it.",
+      "shape": "open",
+      "options": [],
+      "recommendation": {
+        "choice": [],
+        "answer": "The frontmatter reader",
+        "reason": "It reads the frontmatter."
+      },
+      "references": []
+    },
+    {
+      "id": "q3",
+      "kind": "assumption",
+      "question": "Does the record keep its keys?",
+      "why": "Old rounds still read.",
+      "shape": "yes_no",
+      "options": [],
+      "recommendation": {
+        "choice": [
+          "yes"
+        ],
+        "answer": null,
+        "reason": "Nothing else changes."
+      },
+      "references": []
+    },
+    {
+      "id": "q4",
+      "kind": "must_decide",
+      "question": "Who owns the reader?",
+      "why": "Its crate follows.",
+      "shape": "open",
+      "options": [],
+      "recommendation": null,
+      "references": []
+    }
+  ],
+  "reason": "",
+  "commit": null,
+  "pr_title": null
+}
+"##;
+
+#[test]
+fn a_base_saver_record_reads() {
+    let setup = Setup::new();
+    setup.transcript("agent10", &transcript("ls"), Some("msw-analyse"));
+    let outcome = setup
+        .worktree
+        .join(".mintswarm/job/outputs/analysis.result.json");
+    fs::write(&outcome, BASE_NEEDS_INPUT_RECORD).unwrap();
+    setup.end_ok("agent10", &outcome);
+    let line = setup.raw_lines().remove(0);
+    let value: Value = serde_json::from_str(&line).unwrap();
+    let span = &value["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    let status = span["attributes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["key"] == "mintswarm.outcome.status")
+        .map(|a| a["value"]["stringValue"].clone());
+    assert_eq!(status, Some(json!("needs_input")), "{line}");
+    let facts = setup.facts();
+    let run = stage_run(&facts);
+    assert_eq!(run.attributes.run.round, 2);
+    assert_eq!(run.attributes.result.questions, Some(4));
+    assert_eq!(run.attributes.result.must_decide, Some(2));
+    assert_eq!(run.attributes.result.assumptions, Some(1));
+}

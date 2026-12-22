@@ -29,7 +29,7 @@ mintswarm/
 ├── .mintswarm/             # this repository's own mintswarm config
 │   ├── config.yaml         # repository mintswarm config
 │   ├── stages.md           # conventions every stage agent follows
-│   ├── stages/             # harness-neutral stage definitions
+│   ├── pipelines/          # the local pipeline pack
 │   ├── tenets.yaml         # exported tenet packs
 │   ├── tenets/             # local tenet packs
 │   ├── glossary.yaml       # the project's vocabulary
@@ -188,6 +188,8 @@ Not in this repository: the commercial crates, the Node BFF and the deployment c
   - `proto` ← `runner`
   - `proto` ← `transcode`
   - `proto` ← `cli`
+  - `proto` ← `rules`
+  - `proto` ← `github`
   - `github` ← `core`
   - `github` ← `runner`
   - `github` ← `server`

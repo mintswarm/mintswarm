@@ -21,15 +21,15 @@ Rules every mintswarm stage agent follows, whatever its harness. Each stage's ow
 - A stage never waits for other processes or other runs: no polling loop on `pgrep`, `ps` or a file another process writes, and no open-ended `sleep` loop. A `pgrep -f` pattern matches the waiting loop's own command line, so such a loop never ends. A stage runs its commands, the gate runner included, directly and reports what they give; overlapping runs are the runner's concern. A tool's own lock wait, such as the gate runner's bounded wait for a gate slot, is not such a wait: the stage still runs the tool once and reports what it gives. Any loop a stage writes for its own work is bounded by a count or a deadline, and a stage waits on processes it started itself only with `wait` on their PIDs.
 - History is read only through `msw-vcs`: its `log`, `diff` and `show` subcommands, which `.mintswarm/dogfood/msw-vcs.md` specifies, with revisions `base`, `head`, `merge-base` or a full commit id. Stages other than implement run no git command of their own; the gate runner's commands, the one `git rev-parse --path-format=absolute --git-common-dir` inside the gates stage's gate-runner command, and review's mechanical check are not the stage's own. Under the runner `msw-vcs` is on `PATH`. While mintswarm is dogfooded it is `.mintswarm/dogfood/msw-vcs`, which reads the job's base from `.mintswarm/job/inputs/vcs.json`, written by the dispatching session.
 - The tracker corpus is read only through `tool tracker`: its `search` and `view` subcommands, which `docs/architecture/tracker-corpus.md` specifies. Under the runner it is `msw-tracker` on `PATH`, with the same arguments. While mintswarm is dogfooded it is the command prefix the dispatch names, `<runner> --work-dir <work dir> tool tracker --worktree <job worktree>`, followed by `search` or `view`. Each call appends one line to the job's served-results log under `.mintswarm/job/records/`; that append is not a change to the repository.
-- Only the implement stage edits files and commits. It never changes `.mintswarm/config.yaml` or the `agents` component's paths (`.claude/agents/`, `.mintswarm/stages.md`, `.mintswarm/stages/`, `.mintswarm/dogfood/`, `defaults/prompts/`, `defaults/packs/`, `.claude/skills/`, `.claude/settings.json`) unless `agents` is among its issue's components.
+- Only the implement stage edits files and commits. It never changes `.mintswarm/config.yaml` or the `agents` component's paths (`.claude/agents/`, `.mintswarm/stages.md`, `.mintswarm/pipelines/`, `.mintswarm/dogfood/`, `defaults/prompts/`, `defaults/packs/`, `.claude/skills/`, `.claude/settings.json`) unless `agents` is among its issue's components.
 - Do not declare success you cannot show. Gates are run by the runner; a stage passes only when the runner accepts your result.
 
 ## Writing
 
 - British spelling. Plain, specific words: paths, names, numbers. No filler, no restating the inputs.
 - Every output document opens with its frontmatter ("Returning the output"); the line right after the frontmatter is its `#` title, and then a single line that summarises it; trackers use that line as the document's description.
-- Stages that write glossary changes under the frontmatter's `glossary` key (analyse, design and plan) include the `glossary` fragment, `.mintswarm/stages/fragments/glossary.md`; no other stage coins or refines terms. `plan-review` and `design-review` include it too, as judges, with the `glossary-review` fragment, `.mintswarm/stages/fragments/glossary-review.md`.
-- The stages that fill `related` (analyse, design, plan and decompose) include the `tracker` fragment, `.mintswarm/stages/fragments/tracker.md`, and the assessments (`assess` and `assess-decomposition`) include both the `tracker` fragment, as judges, and the `tracker-review` fragment, `.mintswarm/stages/fragments/tracker-review.md`. The reviews of their artefacts (`plan-review`, `design-review` and `decomposition-review`) include the `tracker-review` fragment alone.
+- Stages that write glossary changes under the frontmatter's `glossary` key (analyse, design and plan) include the `glossary` fragment, `.mintswarm/pipelines/fragments/glossary.md`; no other stage coins or refines terms. `plan-review` and `design-review` include it too, as judges, with the `glossary-review` fragment, `.mintswarm/pipelines/fragments/glossary-review.md`.
+- The stages that fill `related` (analyse, design, plan and decompose) include the `tracker` fragment, `.mintswarm/pipelines/fragments/tracker.md`, and the assessments (`assess` and `assess-decomposition`) include both the `tracker` fragment, as judges, and the `tracker-review` fragment, `.mintswarm/pipelines/fragments/tracker-review.md`. The reviews of their artefacts (`plan-review`, `design-review` and `decomposition-review`) include the `tracker-review` fragment alone.
 
 ## Fact markers
 
@@ -85,7 +85,7 @@ reason: ""
 <one line: the outcome>
 ```
 
-When the reply is saved, the saver also writes `<name>.result.json` beside the document (`analysis.md` → `analysis.result.json`): the header as a `StageOutcome` in serde JSON form, with every key present, `null` for an absent value and `[]` for an absent list. It adds `round`, the job's stage round from 1, which the header does not carry and the saver takes from its required `--round` option, and one entry in `outputs`: the document's `kind`, its `path`, the path the saver was given, and the `sha256` of exactly the saved bytes. The path stays the same in every stage round, so kind, stage round and sha256 identify an output.
+When the reply is saved, the saver also writes `<name>.result.json` beside the document (`analysis.md` → `analysis.result.json`): the header as a `StageResult` in serde naming, with every key present, `null` for an absent value and `[]` for an absent list. It adds `round`, the job's stage round from 1, which the header does not carry and the saver takes from its required `--round` option, and one entry in `outputs`: the document's `kind`, its `path`, the path the saver was given, and the `sha256` of exactly the saved bytes. The path stays the same in every stage round, so kind, stage round and sha256 identify an output.
 
 ### Questions
 
@@ -111,11 +111,13 @@ questions:
 - `options` (each with `id`, `label`, `consequence` and an optional `trade_off`), `recommendation` (`choice`, `answer`, and a required `reason`) and `references` (`kind`, `target` and an optional `lines`) are optional. A reference of kind `answer` names an earlier `<set>/<id>`.
 - Every value is one line. Write the question's background in the document's prose when it needs more, never its options or recommendation; surfaces render the questions from the frontmatter.
 
+Choose the kind by what you know. A single answer you are confident in is an `assumption`, which may carry only the option it chooses. A real choice, `must_decide` or `recommended`, has two or more real options. When you cannot name the options, ask an `open` question; never invent options to pass the checks.
+
 The checks:
 
 1. `recommended` and `assumption` need a `recommendation`. A question without one is `must_decide`, which may carry a weak recommendation.
-2. An `assumption` has shape `one`, `several` or `yes_no`, and at least one valid choice besides those it chooses.
-3. `question` and `why` are not empty. `one` and `several` have at least two options; `yes_no` has none, or exactly the ids `yes` and `no`; `open` has none. Question ids are unique in the frontmatter, and option ids in their question. `choice` holds exactly one id for `one` and `yes_no`, at least one for `several` and none for `open`; each is an option id, or `yes` or `no` for `yes_no` without options, and none is repeated. `answer` is set only for `open`.
+2. An `assumption` has shape `one`, `several` or `yes_no`, and needs no alternative: it may list only the options it chooses.
+3. `question` and `why` are not empty. `must_decide` and `recommended` questions of shape `one` or `several` have at least two options; `yes_no` has none, or exactly the ids `yes` and `no`; `open` has none. Question ids are unique in the frontmatter, and option ids in their question. `choice` holds exactly one id for `one` and `yes_no`, at least one for `several` and none for `open`; each is an option id, or `yes` or `no` for `yes_no` without options, and none is repeated. `answer` is set only for `open`.
 
 The status rule: `needs_input` holds at least one `must_decide` or `recommended` question; `complete` and `failed` hold assumptions only, or none.
 

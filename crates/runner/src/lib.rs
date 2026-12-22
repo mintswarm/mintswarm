@@ -11,7 +11,9 @@
 //! and [`tool::plan_decision`], the ports of `plan-approval/floor.py` and `decision.py`. It also
 //! embeds the default activity rules, [`activity`], and the typosquat reference list,
 //! [`popular_names`]. The runner directory, the directory the runner is started in, is joined,
-//! opened and given a service file by [`runner_dir`]. The gate
+//! opened and given a service file by [`runner_dir`]; `join` with a connection string registers
+//! it with a plane through [`join`], over the TLS or loopback channel of [`plane_channel`]. The
+//! access tokens a joined runner calls the plane with come from [`plane_auth`]. The gate
 //! result cache's store, which `tool gate-select` reads and `tool run-gates`, the gate runner,
 //! reads, records to and evicts, is [`gate_cache`]. The fact journal's one writer, which
 //! `tool fact append`, `end`, `request`, `decision` and `root`, `tool field state set` and `tool
@@ -25,7 +27,7 @@
 //! probe engine, which the daemon and `mintswarm-runner probe` run and whose results `Hello`
 //! carries, is [`probe`].
 
-/// What stays on the runner whoever owns the job loop.
+/// The runner's execution side: git, its local store, the gate slots and the stage tools.
 pub mod exec {
     pub mod gate_slots;
     pub mod git;
@@ -45,6 +47,8 @@ pub mod gate_cache;
 
 pub mod harness;
 
+pub mod join;
+
 pub mod journal;
 
 pub mod memory;
@@ -52,6 +56,10 @@ pub mod memory;
 pub mod popular_names;
 
 pub mod probe;
+
+pub mod plane_auth;
+
+pub mod plane_channel;
 
 pub mod runner_dir;
 

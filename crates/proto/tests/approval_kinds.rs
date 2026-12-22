@@ -1,11 +1,12 @@
 //! The frontmatter schemas of the data-only `verdict`, `approval_record` and `approval_package`
-//! kinds and the domain `read_data` agree. Each kind is evidence and data-only over its own
+//! kinds and the frontmatter reader's `read_data` agree. Each kind is evidence and data-only over its own
 //! message, and the approvable class stays with analysis, design, plan and decomposition. The
 //! repository holds one assessment envelope message, carrying exactly the fields #868 names, and
-//! the verdict wraps it. The approval record's outcome is an open single-line string and the
+//! the verdict wraps it, beside the safety verdicts. The approval record's outcome is an open single-line string and the
 //! record has no steer field. Both readers accept the same samples and refuse the same mutations;
-//! the two divergences are pinned: the schema accepts an unknown `band` and a `mode` of
-//! `dangerously_auto`, and the reader refuses both.
+//! the divergences are pinned: the schema accepts an unknown `band`, a `mode` of
+//! `dangerously_auto`, and a safety verdict with no subject, a blank reason or an unknown result,
+//! and the reader refuses each.
 
 #![cfg(test)]
 
@@ -13,7 +14,8 @@ mod subset;
 
 use std::collections::BTreeSet;
 
-use mintswarm_domain::{ArtefactKind, DataFrontmatter, read_data};
+use mintswarm_domain::{ArtefactKind, SafetyResult};
+use mintswarm_proto::frontmatter::{DataFrontmatter, FrontmatterError, read_data};
 use mintswarm_proto::schema;
 use prost_reflect::{Cardinality, Kind, MessageDescriptor};
 use serde_json::{Value, json};
@@ -172,6 +174,20 @@ fn verdict_sample() -> Value {
     })
 }
 
+/// The full verdict with a safe and an unsafe entry.
+fn safety_sample() -> Value {
+    let mut verdict = verdict_sample();
+    verdict["safety_verdicts"] = json!([
+        { "subjects": ["AGENTS.md"], "result": "safe", "reason": "A wording fix." },
+        {
+            "subjects": ["credentials", ".github/workflows/gates.yml"],
+            "result": "unsafe",
+            "reason": "The token reaches project code.",
+        },
+    ]);
+    verdict
+}
+
 /// A package with one binding.
 fn package_sample() -> Value {
     json!({
@@ -187,6 +203,8 @@ fn accepted() -> Vec<(ArtefactKind, &'static str, Value)> {
     threshold["min_confidence"] = json!(80);
     let mut null_threshold = record_sample("approve");
     null_threshold["min_confidence"] = Value::Null;
+    let mut null_safety = verdict_sample();
+    null_safety["safety_verdicts"] = Value::Null;
     vec![
         (ArtefactKind::Verdict, "a full verdict", verdict_sample()),
         (
@@ -197,6 +215,12 @@ fn accepted() -> Vec<(ArtefactKind, &'static str, Value)> {
                 "revision": "3f1c9a0e",
             }),
         ),
+        (
+            ArtefactKind::Verdict,
+            "a safe and an unsafe entry",
+            safety_sample(),
+        ),
+        (ArtefactKind::Verdict, "null safety verdicts", null_safety),
         (
             ArtefactKind::ApprovalRecord,
             "a record without a threshold",
@@ -234,7 +258,7 @@ fn accepted() -> Vec<(ArtefactKind, &'static str, Value)> {
 type Mutation = (ArtefactKind, &'static str, fn(&mut Value));
 
 /// The mutations both readers refuse.
-const MUTATIONS: [Mutation; 20] = [
+const MUTATIONS: [Mutation; 22] = [
     (ArtefactKind::Verdict, "an unknown top-level key", |value| {
         value["unknown"] = json!(true);
     }),
@@ -278,6 +302,22 @@ const MUTATIONS: [Mutation; 20] = [
     (ArtefactKind::Verdict, "a null envelope", |value| {
         value["envelope"] = Value::Null;
     }),
+    (
+        ArtefactKind::Verdict,
+        "an unknown key in a safety verdict",
+        |value| {
+            *value = safety_sample();
+            value["safety_verdicts"][0]["extra"] = json!("x");
+        },
+    ),
+    (
+        ArtefactKind::Verdict,
+        "a safety verdict's reason with a line break",
+        |value| {
+            *value = safety_sample();
+            value["safety_verdicts"][1]["reason"] = json!("two\nlines");
+        },
+    ),
     (
         ArtefactKind::ApprovalRecord,
         "an unknown top-level key",
@@ -374,6 +414,53 @@ fn both_readers_refuse_the_mutations() {
         assert!(
             read_data(kind, mutated).is_err(),
             "{kind:?}: {name}: the domain accepts it"
+        );
+    }
+}
+
+#[test]
+fn the_reader_gives_the_safety_verdicts_and_reads_none_as_empty() {
+    let safety = |sample: Value| match read_data(ArtefactKind::Verdict, sample) {
+        Ok(DataFrontmatter::Verdict(data)) => data.safety_verdicts,
+        other => panic!("read as {other:?}"),
+    };
+    let read = safety(safety_sample());
+    let results: Vec<_> = read.iter().map(|entry| entry.result).collect();
+    assert_eq!(results, [SafetyResult::Safe, SafetyResult::Unsafe]);
+    assert_eq!(
+        read[1].subjects,
+        ["credentials", ".github/workflows/gates.yml"]
+    );
+    assert_eq!(read[1].reason, "The token reaches project code.");
+    let mut null = verdict_sample();
+    null["safety_verdicts"] = Value::Null;
+    assert_eq!(safety(null), []);
+    assert_eq!(safety(verdict_sample()), []);
+}
+
+#[test]
+fn only_the_reader_refuses_an_unusable_safety_verdict() {
+    let cases: [(&str, &str, Value); 5] = [
+        ("no subject", "subjects", json!([])),
+        ("a blank subject", "subjects", json!(["AGENTS.md", " "])),
+        ("a blank reason", "reason", json!(" ")),
+        ("an empty reason", "reason", json!("")),
+        ("an unknown result", "result", json!("maybe")),
+    ];
+    for (name, key, value) in cases {
+        let mut sample = safety_sample();
+        sample["safety_verdicts"][1][key] = value;
+        assert_eq!(
+            problems(&sample, &schema_of(ArtefactKind::Verdict)),
+            Vec::<String>::new(),
+            "{name}: the schema refuses it"
+        );
+        assert!(
+            matches!(
+                read_data(ArtefactKind::Verdict, sample),
+                Err(FrontmatterError::Data(_))
+            ),
+            "{name}: the domain accepts it"
         );
     }
 }

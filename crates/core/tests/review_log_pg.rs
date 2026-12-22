@@ -24,10 +24,11 @@ use mintswarm_core::runs::{
 use mintswarm_core::testing::item_dag::project_view;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::ProjectAdmission;
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, ProjectId};
-use mintswarm_domain::{ArtefactKind, read_data};
 use mintswarm_proto::control::v1 as pb;
+use mintswarm_proto::frontmatter::read_data;
 use mintswarm_proto::job::queue::RetrySettings;
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1 as runner;

@@ -26,7 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::question::repeated;
+use crate::reading::repeated;
 
 /// A review round's data keys.
 ///

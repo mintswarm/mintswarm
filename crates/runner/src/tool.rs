@@ -1,4 +1,8 @@
-//! The tools behind `mintswarm-runner tool <name>`. The ported dogfood tools keep the command
+//! The tools behind `mintswarm-runner tool <name>`. A stderr line a tool's doc promises is the
+//! tool's own: the warnings raised while it runs may come before it, each one JSON line of
+//! [`mintswarm_domain::process_log`].
+//!
+//! The ported dogfood tools keep the command
 //! line of the Python script each replaces: [`save_output`], the port of `save-output.py`,
 //! [`msw_vcs`], the port of the `msw-vcs` shim, and [`plan_floor`] and [`plan_decision`], the
 //! ports of `plan-approval/floor.py` and `decision.py`. [`decomposition_floor`] is the port of
@@ -66,7 +70,8 @@
 //! [`artefact_name`] prints the name an artefact of a kind, issue and round carries, from the one
 //! renderer [`artefact`] names by. [`approval_record`] prints the keeper's approval or rejection
 //! record from a package and the approval's facts, through the plane's own record renderer, after
-//! checking each listed artefact's canonical sha256 on the issue for an approval.
+//! checking each listed artefact's canonical sha256 on the issue for an approval, or a judged-80
+//! record from its data, each with the edited message templates of a definitions directory.
 //! [`tracker`] holds the helpers [`artefact`], [`pr`], [`field`], [`intake_trust`] and [`glossary`] share: the token
 //! read, the repository split, the runtime and the reads client.
 //!
@@ -159,11 +164,13 @@
 //! `inputs/artefacts/` with the record beside it, all or none. It is checked by `rust-test` rather
 //! than a self-test.
 //!
-//! [`intake_trust`] has no Python counterpart: it says whether an issue is eligible for work, by
-//! the same [`Trust::eligible`](mintswarm_config::Trust::eligible) the plane applies, from the
-//! config at a base commit and the issue's label history, read with `MSW_TOKEN`, exiting 1 with
-//! `refused: issue-not-eligible` when it is not. It is checked by `rust-test` rather than a
-//! self-test.
+//! [`intake_trust`] has no Python counterpart: it says whether an issue is eligible for work and
+//! whether its title and body, and its parent's, may be handed to a job, by
+//! [`Trust::accepts`](mintswarm_config::Trust::accepts), which extends the
+//! [`Trust::eligible`](mintswarm_config::Trust::eligible) the plane applies, from the config at a
+//! base commit and the issue's history, read with `MSW_TOKEN`. It writes the text it judged, and
+//! exits 1 with `refused: issue-not-eligible` or `refused: issue-text-not-accepted`, writing
+//! nothing. It is checked by `rust-test` rather than a self-test.
 //!
 //! [`job_agent`] has no Python counterpart: run by the dogfood session, it binds a stage of a job
 //! on the runner daemon over the job tools socket and writes the git-ignored per-job agent

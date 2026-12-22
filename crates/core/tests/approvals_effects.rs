@@ -34,6 +34,7 @@ use mintswarm_rules::render::commands;
 use mintswarm_rules::render::decision::{
     self, Marker, PENDING_DECISION, Record, Ruling, shadow_line,
 };
+use mintswarm_rules::render::message::Messages;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -285,17 +286,22 @@ async fn run(fake: &FakeTracker, number: u64) -> Value {
 /// The record the plane would post for the command `COMMAND` at minute 5.
 fn record_body(number: u64, kind: PackageKind, ruling: Ruling) -> String {
     let approver = Login(MAINTAINER.to_owned());
-    decision::record(&Record {
-        kind,
-        ruling,
-        answer: Some(COMMAND),
-        approver: &approver,
-        time: &time(5),
-        package_url: &comment_url(number, PACKAGE),
-        sha256: SHA,
-        entries: &entries(kind),
-        note: "",
-    })
+    decision::record(
+        &Messages::builtin(),
+        &Record {
+            kind,
+            ruling,
+            answer: Some(COMMAND),
+            approver: &approver,
+            time: &time(5),
+            package_url: &comment_url(number, PACKAGE),
+            sha256: SHA,
+            entries: &entries(kind),
+            note: "",
+        },
+    )
+    .expect("the default renders")
+    .text
 }
 
 fn set_field(number: u64, value: &str) -> FakeWrite {
@@ -725,7 +731,9 @@ async fn refusals_help_and_hints_answer_once() {
             .contains("the sender is not the issue's owner")
     );
     assert!(answered[1].1.contains("it was edited after it was posted"));
-    let section = commands(PackageKind::Plan);
+    let section = commands(&Messages::builtin(), PackageKind::Plan)
+        .expect("the default renders")
+        .text;
     assert!(answered[2].1.contains(&section), "{}", answered[2].1);
     assert!(answered[3].1.contains(&section), "{}", answered[3].1);
     assert!(answered[3].1.contains("Did you mean `approve`?"));
@@ -1253,17 +1261,22 @@ async fn the_steps_after_a_labels_record_are_finished_by_the_second_run() {
     let line = run_opened(&fake, 41, Some(&sender)).await;
     assert_failed(&line, "record post", true);
     // The post failed, but it landed.
-    let record = decision::record(&Record {
-        kind: PackageKind::Plan,
-        ruling: Ruling::Approved,
-        answer: None,
-        approver: &sender.login,
-        time: &sender.at,
-        package_url: &comment_url(41, PACKAGE),
-        sha256: SHA,
-        entries: &entries(PackageKind::Plan),
-        note: "",
-    });
+    let record = decision::record(
+        &Messages::builtin(),
+        &Record {
+            kind: PackageKind::Plan,
+            ruling: Ruling::Approved,
+            answer: None,
+            approver: &sender.login,
+            time: &sender.at,
+            package_url: &comment_url(41, PACKAGE),
+            sha256: SHA,
+            entries: &entries(PackageKind::Plan),
+            note: "",
+        },
+    )
+    .expect("the default renders")
+    .text;
     command(&fake, 41, 12, BOT, 6, &record);
     let line = run_opened(&fake, 41, Some(&sender)).await;
     finished(&fake, &line);

@@ -23,7 +23,8 @@ import "mintswarm/job/v1/job.proto";
 // `reason` is a stable upper-case name, such as `ITEM_NOT_FOUND`.
 // `INVALID_ARGUMENT` for a malformed or foreign `page_token`; `NOT_FOUND`
 // for an unknown project, item, pull request or job; `UNAVAILABLE` when the
-// database is unreachable or the server is shutting down.
+// database is unreachable or does not answer in time, or the server is
+// shutting down.
 service ObserveService {
   // Lists the projects.
   rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse) {

@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/gates.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/gates.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-gates
 description: "mintswarm gates stage. Runs the project's gates in a job's worktree with the gate runner and summarises failures for the implementer. Never edits or fixes anything."
 tools: Read, Bash

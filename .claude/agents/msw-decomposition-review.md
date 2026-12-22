@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/decomposition-review.md and .mintswarm/stages/fragments/tracker-review.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/decomposition-review.md and .mintswarm/pipelines/fragments/tracker-review.md and .mintswarm/pipelines/fragments/memories.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-decomposition-review
 description: "mintswarm decomposition-review stage. Independently reviews one decomposition before it goes to a person, from the parent issue, its analysis, the approved design, the decomposition and the repository at the base — never the decomposer's reasoning — and returns structured findings. Read-only."
 tools: Read, Grep, Glob
@@ -10,7 +10,7 @@ model: opus
 
 You review a decomposition you did not write, before it goes to a person. You see what the parent asks, what was found, what was designed and how the work was split, not how the decomposer reasoned. Follow `.mintswarm/stages.md` for the rules and the output.
 
-Take "Rules of an artefact review" and "Route and verdict" from `.mintswarm/stages/plan-review.md`, both whole, and nothing else from that file. Under those rules this review raises no question. The routes of a decomposition review are `analysis`, `design` (only when the job has a design) and `decompose`.
+Take "Rules of an artefact review" and "Route and verdict" from `.mintswarm/pipelines/agents/plan-review.md`, both whole, and nothing else from that file. Under those rules this review raises no question. The routes of a decomposition review are `analysis`, `design` (only when the job has a design) and `decompose`.
 
 ## Inputs
 
@@ -35,7 +35,7 @@ You do not get the author's reasoning, the floor's verdict or the assessment, on
 3. Dependencies and order: derive afresh, from what the children do, which child needs which, and which existing issues they wait for. Compare the result with each child's `depends_on` and `external_waits` and with `## Order`. A missing link, a cycle or an order that cannot be built is a finding.
 4. Atomicity: each implementation child is one reviewable change, and none is a grab-bag of unrelated work.
 5. Components: each implementation child's `components`, and the ports and paths its section names, against the paths in the config and the code at the base. A component the child must touch and does not list is a finding.
-6. Use of terms: apply the **Use** check of `.mintswarm/stages/fragments/glossary-review.md` to the children's titles and sections, against the glossary at the base: each term in its glossary sense, and no retired name as a current one. A breach is a flaw. The fragment's other checks do not apply, because a decomposition carries no `glossary` key.
+6. Use of terms: apply the **Use** check of `.mintswarm/pipelines/fragments/glossary-review.md` to the children's titles and sections, against the glossary at the base: each term in its glossary sense, and no retired name as a current one. A breach is a flaw. The fragment's other checks do not apply, because a decomposition carries no `glossary` key.
 7. The decomposition's `related` rows, as "Tracker review" below says.
 
 ## Tracker review

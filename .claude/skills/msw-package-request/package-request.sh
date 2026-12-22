@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # package-request.sh ISSUE design|decomposition PACKAGE_URL : records a design or decomposition
-#   approval package the session posted by hand as the item's decision_requested (Session
-#   procedure, step 19 and step 11, item 4): reads the comment, then `tool fact request --kind
-#   design_approval|decomposition_approval --stage design|decompose` with its URL and created_at.
-#   It makes no tracker write.
+#   approval package posted on the issue as the item's decision_requested (Session procedure,
+#   step 19 and step 11, item 4); package-post.sh runs it right after it posts one. It reads the
+#   comment, then runs `tool fact request --kind design_approval|decomposition_approval --stage
+#   design|decompose` with its URL and created_at. It makes no tracker write.
 # Refuses not-a-package unless the comment is the bee's and its first line is
 #   `<!-- mintswarm: <kind> approval package -->`; fact-not-recorded when the fact was not written.
 set -euo pipefail

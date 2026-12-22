@@ -3,7 +3,7 @@
 //!
 //! [`read`] splits a canonical document at its `---` lines with [`split`], parses the block with
 //! [`mintswarm_config::parse_yaml`], resolves its `artefact` to an [`ArtefactKind`] and reads it
-//! through [`mintswarm_domain::read_kind`], which validates it by the kind's schema rules:
+//! through [`mintswarm_proto::frontmatter::read_kind`], which validates it by the kind's schema rules:
 //!
 //! - line 1 is exactly `---` followed by LF; otherwise, a BOM or a `---\r` line included, the
 //!   document has no frontmatter, [`ReadError::NoBlock`];
@@ -12,7 +12,7 @@
 //! - a block that is empty or holds only blank lines reads as null, and so is not a mapping;
 //! - a mapping without a string `artefact` is [`ReadError::NoArtefact`], and a name no kind has
 //!   is [`ReadError::UnknownArtefact`];
-//! - whatever else the domain reader refuses is [`ReadError::Schema`], `decision` included,
+//! - whatever else the frontmatter reader refuses is [`ReadError::Schema`], `decision` included,
 //!   which has no frontmatter, and a data-only kind such as `result`, whose document has no
 //!   header and which no stage returns.
 //!
@@ -22,7 +22,7 @@
 //!
 //! - [`DataForm::Bare`]: the whole text is one YAML document, a mapping of the data's keys alone;
 //! - [`DataForm::Frontmatter`]: the block [`split`] returns holds that mapping, and may hold the
-//!   header's keys beside it, which [`mintswarm_domain::read_data_beside_header`] drops; the body
+//!   header's keys beside it, which [`mintswarm_proto::frontmatter::read_data_beside_header`] drops; the body
 //!   is not read;
 //! - in both, the YAML holds no `---` line: a line of it that is `---`, alone or followed by white
 //!   space, is [`ReadError::Yaml`]. A line ends at LF or at CR, as a YAML line does. The two
@@ -40,7 +40,7 @@
 //! rendered by [`related`], `responses`, rendered by [`responses`], and `verification`, rendered
 //! by [`verification`].
 //!
-//! [`human_form`] renders a data-only kind's data, as [`mintswarm_domain::read_data`] reads it, in
+//! [`human_form`] renders a data-only kind's data, as [`mintswarm_proto::frontmatter::read_data`] reads it, in
 //! its canonical human form, with one arm per data-only kind and no wildcard.
 
 pub mod envelope;
@@ -54,9 +54,10 @@ pub mod verification;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use mintswarm_domain::{
-    ArtefactKind, DataFrontmatter, FrontmatterError, KindFrontmatter, read_data,
-    read_data_beside_header, read_kind,
+use mintswarm_domain::ArtefactKind;
+use mintswarm_proto::frontmatter::{
+    DataFrontmatter, FrontmatterError, KindFrontmatter, read_data, read_data_beside_header,
+    read_kind,
 };
 use serde_json::Value;
 
@@ -67,7 +68,7 @@ const FENCE: &str = "---";
 
 /// A document read through [`read`]: its frontmatter as written, the same frontmatter read as
 /// its kind's type, and the body after the closing line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     /// The frontmatter as the YAML gives it, every key kept as written.
     pub value: Value,

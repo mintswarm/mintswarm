@@ -24,9 +24,14 @@ mintswarm-glossary = { path = "../glossary" }
 # `tool fact append` encodes journal lines with `proto::otlp`.
 mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
+# `src/exec/store/link_outbox.rs` encodes each link event's `RunnerEvent` with `prost::Message`.
+prost = { workspace = true }
 # The version regexes of the capability probes in `src/probe`.
 regex = { workspace = true }
 reqwest = { workspace = true }
+# `join` generates the runner's Ed25519 key in `src/join.rs`, and `src/plane_auth.rs` signs client
+# assertions with it.
+ring = { workspace = true }
 rusqlite = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "system"] }
 serde = { workspace = true }
@@ -45,7 +50,11 @@ tokio = { workspace = true, features = ["rt", "time", "net", "sync", "macros", "
 # The `Connect` stream of the daemon's session client in `src/daemon`: tonic's channel, and
 # `tokio-stream` for the outbound request stream.
 tokio-stream = { workspace = true }
+# The TLS of the plane channel in `src/plane_channel.rs`, with its certificate verifiers.
+tokio-rustls = { workspace = true }
 tonic = { workspace = true }
+# `join` reads the `google.rpc.ErrorInfo` reason of a `Register` refusal in `src/join.rs`.
+tonic-types = { workspace = true }
 toml = { workspace = true }
 # The connector of `tool job-agent`'s job tools socket client, as `hyper-util` above.
 tower = { workspace = true }
@@ -53,6 +62,8 @@ tracing = { workspace = true }
 unicase = { workspace = true }
 unicode-normalization = { workspace = true }
 uuid = { workspace = true }
+# The web roots the plane channel in `src/plane_channel.rs` trusts when no CA is pinned.
+webpki-roots = { workspace = true }
 
 [dev-dependencies]
 # The repository config snapshot, for the harness tests and `tests/plan_approval.rs`; the lib's
@@ -69,9 +80,8 @@ mintswarm-github = { path = "../github", features = ["test-fixtures"] }
 mintswarm-rules = { path = "../rules", features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 # The local TLS git server of `src/exec/git/tests/tls.rs`: `git http-backend` behind axum, over a
-# `tokio-rustls` listener whose certificate a generated root signed.
+# `tokio-rustls` listener (a normal dependency) whose certificate a generated root signed.
 axum = { workspace = true }
-tokio-rustls = { workspace = true }
 
 # Records the usage reports that `tests/usage_record.rs` checks; only the maintainer runs it.
 [[example]]

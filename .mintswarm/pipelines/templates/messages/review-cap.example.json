@@ -1,0 +1,13 @@
+{
+  "kind": "plan",
+  "round": 4,
+  "cap": 3,
+  "url": "https://example.invalid/issues/1/artifacts/9",
+  "recommendation": { "choice": "continue", "reason": "The one finding left has a small fix." },
+  "reason": "The revision that answers it was not reviewed, since its round would pass the cap.",
+  "counts": [{ "severity": "major", "count": 1 }, { "severity": "nit", "count": 1 }],
+  "findings": [
+    { "id": "F1", "severity": "major", "location": "`plan.md:40`", "claim": "Step 3 names no test.", "evidence": "The step lists `a.rs` only.", "suggested_fix": "Name the test.", "route": null },
+    { "id": "F2", "severity": "nit", "location": "", "claim": "A word is doubled.", "evidence": null, "suggested_fix": null, "route": null }
+  ]
+}

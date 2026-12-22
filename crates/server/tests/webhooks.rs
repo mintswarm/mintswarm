@@ -10,11 +10,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
+use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_server::webhooks::{
     APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, Deliveries, DeliveryLog, Limits, PATH,
     Receiver, Secret, SecretError, SecretSource, ServeError, Stopped, Verdict, Writer, bind,
-    delivery_line, format_rfc3339_utc, load_secret, log_line, parse_signature, router, serve,
-    unexpected_line, verify,
+    delivery_line, load_secret, log_line, parse_signature, router, serve, unexpected_line, verify,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;

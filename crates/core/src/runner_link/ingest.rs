@@ -23,7 +23,7 @@ use std::time::SystemTime;
 
 use deadpool_postgres::PoolError;
 use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RunnerId};
-use mintswarm_domain::plane::RunnerMode;
+use mintswarm_proto::runner::v1::RunnerMode;
 use tokio_postgres::{IsolationLevel, Transaction};
 
 use super::{RunnerLink, RunnerLinkError};

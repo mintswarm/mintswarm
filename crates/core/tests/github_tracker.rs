@@ -53,6 +53,7 @@ use mintswarm_github::{
     plane_installation_permissions,
 };
 use mintswarm_rules::render::decision::refusal;
+use mintswarm_rules::render::message::{Messages, Reason};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -2042,7 +2043,12 @@ async fn an_answer_whose_post_was_lost_is_found_by_its_answer_line() {
     // The landed own comment carries the answer line the refusal is keyed by.
     responder.reply(200, SINCE_RECORD);
     let comment = probing_tracker(&responder)
-        .post_comment(ISSUE, refusal(ANSWERED, "no package awaits approval"))
+        .post_comment(
+            ISSUE,
+            refusal(&Messages::builtin(), ANSWERED, &Reason::new("NoPackage"))
+                .expect("the default renders")
+                .text,
+        )
         .await
         .unwrap();
     assert_eq!(comment.id, 9102);
@@ -2088,6 +2094,59 @@ async fn release_without_own_logins_removes_none() {
     tracker(&responder).release(ISSUE).await.unwrap();
     assert!(writes(&responder.requests()).is_empty());
     assert_eq!(responder.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn the_own_assignees_are_those_release_would_remove() {
+    let responder = Responder::start().await;
+    responder.reply(200, ASSIGNEES_ISSUE);
+    responder.reply(200, ASSIGNED_EVENTS);
+    let own = tracker(&responder)
+        .with_own_logins(logins(&OWN))
+        .own_assignees(ISSUE)
+        .await
+        .unwrap();
+    assert_eq!(own, logins(&["alice", "erin", "grace"]));
+    assert!(writes(&responder.requests()).is_empty());
+}
+
+#[tokio::test]
+async fn release_named_removes_only_the_own_assignments_it_is_given() {
+    let responder = Responder::start().await;
+    responder.reply(200, ASSIGNEES_ISSUE);
+    responder.reply(200, ASSIGNED_EVENTS);
+    responder.reply(200, RELEASED);
+    // A person assigned bob, and grace is not named.
+    tracker(&responder)
+        .with_own_logins(logins(&OWN))
+        .release_named(ISSUE, logins(&["Erin", "bob", "alice"]))
+        .await
+        .unwrap();
+    let requests = responder.requests();
+    assert_eq!(
+        summary(&requests),
+        [
+            "GET /repos/acme/widgets/issues/7".to_owned(),
+            "GET /repos/acme/widgets/issues/7/events?per_page=100&page=1".to_owned(),
+            format!("DELETE {ASSIGNEES_PATH}"),
+        ]
+    );
+    let body: Value = serde_json::from_str(&requests[2].body).unwrap();
+    assert_eq!(body, serde_json::json!({ "assignees": ["alice", "erin"] }));
+}
+
+#[tokio::test]
+async fn release_named_without_an_own_assignment_sends_no_write() {
+    let responder = Responder::start().await;
+    responder.reply(200, ASSIGNEES_ISSUE);
+    responder.reply(200, ASSIGNED_EVENTS);
+    tracker(&responder)
+        .with_own_logins(logins(&OWN))
+        .release_named(ISSUE, logins(&["bob", "heidi"]))
+        .await
+        .unwrap();
+    assert_eq!(responder.requests().len(), 2);
+    assert!(writes(&responder.requests()).is_empty());
 }
 
 #[tokio::test]

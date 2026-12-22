@@ -1,4 +1,7 @@
-//! Markdown headings, sections and fenced blocks, as the Python tools find them.
+//! Markdown headings, sections, list items and fenced blocks, as the Python tools find them.
+//!
+//! [`list_item`] reads a list item at the start of a line, as both the plan floor and the
+//! decomposition floor read their criteria.
 //!
 //! Two fence dialects live here, because the tools differ and their boundaries differ on indented
 //! and info-string fences:
@@ -149,6 +152,50 @@ pub fn section<'a>(
     Ok(Section {
         start: start + 1,
         body: &lines[start + 1..end],
+    })
+}
+
+/// A list item [`list_item`] found at the start of a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListItem<'a> {
+    /// The item's number, its digits, when its marker is `N.` or `N)`; `None` for `-`, `*` or `+`.
+    pub number: Option<&'a str>,
+    /// The item's text after its marker, without a leading `[ ]` or `[x]` box.
+    pub text: &'a str,
+}
+
+/// What follows a list marker when `rest` is all of the line after it: `None` unless it is empty
+/// or starts with a space or tab, which `(?:[ \t]+|$)(.*)` then drops.
+fn after_marker(rest: &str) -> Option<&str> {
+    if rest.is_empty() || rest.starts_with([' ', '\t']) {
+        Some(rest.trim_start_matches([' ', '\t']))
+    } else {
+        None
+    }
+}
+
+/// The list item on `line`, by `floor.py`'s `ITEM` and `CHECKBOX`: digits then `.` or `)`, or a
+/// `-`, `*` or `+`, at the start of the line, then a space, a tab or the line end. An indented
+/// line holds no item. A `[ ]` or `[x]` box followed by a space, a tab or the line end is
+/// stripped from the text.
+pub fn list_item(line: &str) -> Option<ListItem<'_>> {
+    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (number, rest) = if digits > 0 {
+        (
+            Some(&line[..digits]),
+            line[digits..].strip_prefix(['.', ')'])?,
+        )
+    } else {
+        (None, line.strip_prefix(['-', '*', '+'])?)
+    };
+    let rest = after_marker(rest)?;
+    let boxed = rest
+        .strip_prefix("[ ]")
+        .or_else(|| rest.strip_prefix("[x]"))
+        .and_then(after_marker);
+    Some(ListItem {
+        number,
+        text: boxed.unwrap_or(rest),
     })
 }
 

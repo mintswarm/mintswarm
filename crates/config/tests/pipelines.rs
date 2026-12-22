@@ -13,7 +13,14 @@
 //! four-call construction passes phases 6, 8 and 9. The counter simulation of
 //! `pipeline::testing` shows that the four-call construction exits after `max` restarts of B,
 //! and that the worked example's held resets apply on a person's `do_step` and are dropped on
-//! `accept` and `stop`.
+//! `accept` and `stop`. It shows too that an unsafe safety verdict returns a plan to `write_plan`,
+//! a decomposition to `decompose` and a change to each pipeline's implement call three times, and that the fourth reaches a
+//! person; the loaded program binds the verdict to each maker, and `land_stage` hands it over on
+//! its exit `unsafe` although it is not assigned on every path to it.
+//! And it shows that in each pipeline that implements, `write_code`'s `agents_component_missing`
+//! adds the label of the conformance config's `agents` component and runs `write_code` once more,
+//! that a second one escalates and stops, and that the implement calls route their statuses as
+//! before.
 //!
 //! Through `compile`, the worked example compiles, keeping the approving outcomes of `approve` and
 //! `approve_pr`; the four-call construction compiles, its view
@@ -50,6 +57,10 @@
 //! the worked example, the four-call construction and a call list whose inner `exceeded` chain
 //! restarts an outer loop, under generated and scripted outcomes, with the frame's state used as
 //! it is and written and read back after every rule.
+//!
+//! For every binding that the loader's definite-assignment check reads, in the worked example, the
+//! chain fixtures and a fixture that binds in every chain, the read scope of the reader's place
+//! gives the direction the loader recorded.
 
 #![cfg(test)]
 
@@ -65,9 +76,9 @@ use mintswarm_domain::digest::{canonical_json, sha256_hex};
 use mintswarm_domain::permissions::{Capability, Ceiling};
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, ContextCeiling, Direction, DocumentSet, Driver, EntryCategory,
-    EntryRef, ExpandedCall, FileOrigin, FrontmatterCheck, Ir, KindCheck, LimitLevel, LoadContext,
-    LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain, PlaceStep,
-    PlacedCall, ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach,
+    EntryRef, ExpandedCall, FileOrigin, FrontmatterCheck, Holder, Ir, KindCheck, LimitLevel,
+    LoadContext, LoadError, LoadErrorCode, LoadFailure, LoadInput, PackInput, Phase, PlaceChain,
+    PlaceStep, PlacedCall, ProgramCall, ProgramFile, ProgramFrameKey, ProgramReadError, Reach,
     RepositorySettings, ResolvedSettings, RouteSource, Safeguard, Sha256, Slot, SourceFile, Target,
     compile, load, walked_calls,
 };
@@ -75,8 +86,8 @@ use mintswarm_domain::pipeline::testing::{Ending, EventKind, FrameView, Run, Scr
 use mintswarm_domain::pipeline::{
     Action, ActionImpl, Actions, Agent, ArtefactRef, CallPath, CallSite, Chain, ChainEntry,
     CheckConclusion, CustomKind, Document, EvidenceDecl, EvidenceSubject, FrontmatterDecl, Import,
-    Name, Outcome, PackManifest, PackName, PackWord, ParamDecl, ParamValue, Pipeline, SemVer,
-    SettingRef, StatusKey,
+    InputBinding, Name, Outcome, PackManifest, PackName, PackWord, ParamDecl, ParamValue, Pipeline,
+    PlaceholderRef, Segment, SemVer, SettingRef, StatusKey,
 };
 use mintswarm_domain::records::Mode;
 use serde::de::DeserializeOwned;
@@ -317,7 +328,7 @@ impl SiteCheck {
 
 #[test]
 fn fixture_carries_the_pack_checks() {
-    use CheckConclusion::{ActionRequired, Failure, InProgress, Success};
+    use CheckConclusion::{ActionRequired, Failure, InProgress, Neutral, Success};
 
     let doc = document();
     let mut checks: Vec<SiteCheck> = all_calls(&doc)
@@ -349,7 +360,11 @@ fn fixture_carries_the_pack_checks() {
     };
     let address = SiteCheck {
         from: Some(name("review_code")),
-        ..SiteCheck::new("write_code", "mintswarm/address", &[("done", Success)])
+        ..SiteCheck::new(
+            "write_code",
+            "mintswarm/address",
+            &[("agents_component_missing", Neutral), ("done", Success)],
+        )
     };
     assert_eq!(
         checks,
@@ -362,7 +377,11 @@ fn fixture_carries_the_pack_checks() {
             SiteCheck::new(
                 "check_verdict",
                 "mintswarm/landing",
-                &[("above_threshold", Success), ("default", ActionRequired)],
+                &[
+                    ("above_threshold", Success),
+                    ("default", ActionRequired),
+                    ("unsafe", Failure),
+                ],
             ),
             SiteCheck::new(
                 "landing_floor",
@@ -888,6 +907,7 @@ fn the_worked_example_loads_and_reports() {
         [
             ("write_code".to_owned(), "review_code".to_owned(), 0),
             ("write_code".to_owned(), "run_gates".to_owned(), 1),
+            ("write_code".to_owned(), "write_code".to_owned(), 2),
         ]
     );
 
@@ -1274,6 +1294,470 @@ fn held_resets_apply_on_do_step_and_drop_on_accept_and_stop() {
     }
 }
 
+/// The pipelines that land, each with its implement and its land call.
+const LANDINGS: [(&str, &str, &str); 4] = [
+    ("implementation", "implement", "land"),
+    ("fix_checks", "implement", "land_stage"),
+    ("resolve_conflict", "implement_stage", "land"),
+    ("address_changes", "implement_stage", "land_stage"),
+];
+
+/// The reason each landing's escalation gives.
+const UNSAFE_LANDING: &str = "Unsafe safety verdict on the landing after the third return";
+
+/// The number of visits `run` made to `at`.
+fn visits(run: &Run, at: &CallPath) -> usize {
+    run.trace
+        .iter()
+        .filter(|e| matches!(&e.kind, EventKind::Visit { path, .. } if path == at))
+        .count()
+}
+
+/// The calls `run` visited once it had cancelled a transfer at the bound of `counter`, in order.
+fn visits_after_cancelled(run: &Run, counter: usize) -> Vec<&CallPath> {
+    run.trace
+        .iter()
+        .skip_while(|e| e.kind != EventKind::TransferCancelled(counter))
+        .filter_map(|e| match &e.kind {
+            EventKind::Visit { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs the worked example's `implementation/plan` with two review rounds per plan, a person who
+/// approves, and the `check_verdict` outcomes `verdicts`, then `above_threshold`.
+fn plan_stage_run(verdicts: &[&str]) -> (FrameView, Run) {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let view =
+        FrameView::from_ir(&ir, &path("implementation/plan")).unwrap_or_else(|e| panic!("{e}"));
+    let under = |name: &str| path(&format!("implementation/plan/{name}"));
+    let mut script = Script::new()
+        .with_default(under("write_plan"), outcome("done"))
+        .with_default(under("review_plan"), outcome("no_findings"))
+        .with_default(under("plan_floor"), outcome("clean"))
+        .with_default(under("check_verdict"), outcome("above_threshold"))
+        .with_default(under("plan_package"), outcome("done"))
+        .with_default(under("approve_plan"), outcome("approve"))
+        .with_default(under("plan_glossary"), outcome("done"))
+        .with_default(under("land_glossary"), outcome("done"));
+    for (index, verdict) in verdicts.iter().enumerate() {
+        let visit = u32::try_from(index).unwrap() + 1;
+        script = script
+            .with_override(
+                under("review_plan"),
+                2 * visit - 1,
+                outcome("change_request"),
+            )
+            .with_override(under("check_verdict"), visit, outcome(verdict));
+    }
+    let run = simulate(&view, &script, 1000).unwrap_or_else(|e| panic!("{e}"));
+    (view, run)
+}
+
+#[test]
+fn an_unsafe_plan_returns_to_its_maker_three_times_and_then_a_person_decides() {
+    let (view, run) = plan_stage_run(&["unsafe"; 4]);
+    let under = |name: &str| path(&format!("implementation/plan/{name}"));
+    let returns = counter(&view, "write_plan", "check_verdict");
+    let reviews = counter(&view, "write_plan", "review_plan");
+    let changes = counter(&view, "write_plan", "approve_plan");
+    assert!(
+        changes < returns && returns < reviews,
+        "{:?}",
+        view.counters
+    );
+    assert_eq!(view.counters[returns].max, 3);
+    assert_eq!(run.ending, Ending::Done, "{run:#?}");
+    assert_eq!(run.transfers[returns], 3, "{run:#?}");
+    assert_eq!(run.transfers[reviews], 4, "one review round per plan");
+    let ahead: Vec<_> = run
+        .trace
+        .iter()
+        .filter(|e| e.kind == EventKind::TransferAhead(returns))
+        .collect();
+    assert_eq!(ahead.len(), 3);
+    for event in ahead {
+        assert_eq!(event.counters[reviews], 0, "fresh review rounds: {run:#?}");
+    }
+    assert_eq!(
+        visits_after_cancelled(&run, returns)[..2],
+        [&under("plan_package"), &under("approve_plan")],
+        "{run:#?}"
+    );
+    assert_eq!(visits(&run, &under("approve_plan")), 1);
+}
+
+#[test]
+fn a_plan_judged_safe_after_one_return_skips_the_person() {
+    let (view, run) = plan_stage_run(&["unsafe"]);
+    let returns = counter(&view, "write_plan", "check_verdict");
+    assert_eq!(run.ending, Ending::Done, "{run:#?}");
+    assert_eq!(run.transfers[returns], 1);
+    assert_eq!(visits(&run, &path("implementation/plan/approve_plan")), 0);
+}
+
+/// The decompose stage of each pipeline that has one.
+const DECOMPOSE_STAGES: [&str; 2] = ["plan/decompose_stage", "design/decompose_stage"];
+
+/// Runs the worked example's decompose stage at `stage` with a person who approves and the first
+/// `returns` verdicts `unsafe`, then `above_threshold`.
+fn decompose_stage_run(stage: &str, returns: u32) -> (FrameView, Run) {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let view = FrameView::from_ir(&ir, &path(stage)).unwrap_or_else(|e| panic!("{e}"));
+    let under = |name: &str| path(&format!("{stage}/{name}"));
+    let mut script = Script::new()
+        .with_default(under("decompose"), outcome("done"))
+        .with_default(under("decomposition_floor"), outcome("clean"))
+        .with_default(under("check_verdict"), outcome("above_threshold"))
+        .with_default(under("decomposition_package"), outcome("done"))
+        .with_default(under("approve_decomposition"), outcome("approve"))
+        .with_default(under("file_tickets"), outcome("done"))
+        .with_default(under("await_children"), outcome("done"))
+        .with_default(under("close_issue"), outcome("done"));
+    for visit in 1..=returns {
+        script = script.with_override(under("check_verdict"), visit, outcome("unsafe"));
+    }
+    let run = simulate(&view, &script, 1000).unwrap_or_else(|e| panic!("{e}"));
+    (view, run)
+}
+
+#[test]
+fn an_unsafe_decomposition_returns_to_its_maker_three_times_and_then_a_person_decides() {
+    for stage in DECOMPOSE_STAGES {
+        let (view, run) = decompose_stage_run(stage, 4);
+        let under = |name: &str| path(&format!("{stage}/{name}"));
+        let returns = counter(&view, "decompose", "check_verdict");
+        let changes = counter(&view, "decompose", "approve_decomposition");
+        assert!(changes < returns, "{stage}: {:?}", view.counters);
+        assert_eq!(view.counters[returns].max, 3, "{stage}");
+        assert_eq!(run.ending, Ending::Done, "{stage}: {run:#?}");
+        assert_eq!(run.transfers[returns], 3, "{stage}");
+        assert_eq!(visits(&run, &under("decompose")), 4, "{stage}");
+        assert_eq!(
+            visits_after_cancelled(&run, returns)[..2],
+            [
+                &under("decomposition_package"),
+                &under("approve_decomposition")
+            ],
+            "{stage}: {run:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_decomposition_judged_safe_after_one_return_skips_the_person() {
+    for stage in DECOMPOSE_STAGES {
+        let (view, run) = decompose_stage_run(stage, 1);
+        let returns = counter(&view, "decompose", "check_verdict");
+        assert_eq!(run.ending, Ending::Done, "{stage}: {run:#?}");
+        assert_eq!(run.transfers[returns], 1, "{stage}");
+        let person = path(&format!("{stage}/approve_decomposition"));
+        assert_eq!(visits(&run, &person), 0, "{stage}");
+    }
+}
+
+/// Runs the worked example's `pipeline` from its first call with `land` returning `unsafe` on its
+/// first `returns` visits, then `done`.
+fn landing_run(pipeline: &str, implement: &str, land: &str, returns: u32) -> (FrameView, Run) {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let view = FrameView::from_ir(&ir, &path(pipeline)).unwrap_or_else(|e| panic!("{e}"));
+    let under = |name: &str| path(&format!("{pipeline}/{name}"));
+    let mut script = Script::new()
+        .with_default(under("analyse"), outcome("done"))
+        .with_default(under("plan"), outcome("done"))
+        .with_default(under("merge_work_branch"), outcome("conflicts"))
+        .with_default(under(implement), outcome("done"))
+        .with_default(under(land), outcome("done"))
+        .with_default(under(&format!("{implement}/escalate")), outcome("done"));
+    for visit in 1..=returns {
+        script = script.with_override(under(land), visit, outcome("unsafe"));
+    }
+    let run = simulate(&view, &script, 1000).unwrap_or_else(|e| panic!("{e}"));
+    (view, run)
+}
+
+#[test]
+fn an_unsafe_landing_returns_to_its_maker_three_times_and_then_escalates() {
+    for (pipeline, implement, land) in LANDINGS {
+        let (view, run) = landing_run(pipeline, implement, land, 4);
+        let returns = counter(&view, implement, land);
+        assert_eq!(view.counters[returns].max, 3, "{pipeline}");
+        assert_eq!(run.ending, Ending::Stop, "{pipeline}: {run:#?}");
+        assert_eq!(run.transfers[returns], 3, "{pipeline}");
+        let implement = path(&format!("{pipeline}/{implement}"));
+        assert_eq!(visits(&run, &implement), 4, "{pipeline}");
+        let last = run
+            .trace
+            .iter()
+            .rev()
+            .take(2)
+            .map(|e| e.kind.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            last,
+            [
+                EventKind::Visit {
+                    path: path(&format!("{implement}/escalate")),
+                    outcome: outcome("done"),
+                },
+                EventKind::TransferCancelled(returns),
+            ],
+            "{pipeline}"
+        );
+    }
+}
+
+#[test]
+fn a_landing_judged_safe_after_one_return_ends_as_before() {
+    for (pipeline, implement, land) in LANDINGS {
+        let (view, run) = landing_run(pipeline, implement, land, 1);
+        assert_eq!(run.ending, Ending::Done, "{pipeline}: {run:#?}");
+        assert_eq!(
+            run.transfers[counter(&view, implement, land)],
+            1,
+            "{pipeline}"
+        );
+        assert_eq!(
+            visits(&run, &path(&format!("{pipeline}/{implement}/escalate"))),
+            0,
+            "{pipeline}"
+        );
+    }
+}
+
+#[test]
+fn the_verdict_reaches_each_maker_of_the_worked_example() {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let program = compile_worked_example(DEFINITIONS);
+    let bound = |at: &str| -> Vec<Value> {
+        program.calls[&path(at)]
+            .occurrences
+            .iter()
+            .map(|o| serde_json::to_value(&o.site.with[&name("verdict")]).unwrap())
+            .collect()
+    };
+    let read = |frame: &str, reader: &str| {
+        ir.assignment.frames[&path(frame)]
+            .reads
+            .iter()
+            .find(|read| read.reader == path(reader) && read.input == name("verdict"))
+            .map(|read| (read.reference.to_string(), read.direction))
+            .unwrap_or_else(|| panic!("`{reader}` reads a verdict"))
+    };
+    let check = "check_verdict:verdict";
+    for (stage, maker, package) in [
+        ("implementation/plan", "write_plan", "plan_package"),
+        (DECOMPOSE_STAGES[0], "decompose", "decomposition_package"),
+        (DECOMPOSE_STAGES[1], "decompose", "decomposition_package"),
+    ] {
+        let maker = format!("{stage}/{maker}");
+        assert_eq!(bound(&maker), [check], "{stage}");
+        for (reader, direction) in [
+            (maker, Direction::Backward),
+            (format!("{stage}/{package}"), Direction::Forward),
+        ] {
+            assert_eq!(
+                read(stage, &reader),
+                (check.to_owned(), direction),
+                "{reader}"
+            );
+        }
+    }
+    for (pipeline, implement, land) in LANDINGS {
+        let maker = format!("{pipeline}/{implement}");
+        let verdict = format!("{land}:verdict");
+        assert_eq!(bound(&maker), [verdict.as_str()], "{pipeline}");
+        assert_eq!(
+            read(pipeline, &maker),
+            (verdict, Direction::Backward),
+            "{pipeline}"
+        );
+        assert_eq!(
+            bound(&format!("{maker}/write_code")),
+            ["$in.verdict"],
+            "{pipeline}"
+        );
+        let land = &ir.assignment.frames[&path(&format!("{pipeline}/{land}"))];
+        let exit = &land.exits[&outcome("unsafe")];
+        assert!(
+            !exit.declared.contains(&name("verdict")),
+            "{pipeline}: {exit:?}"
+        );
+    }
+}
+
+#[test]
+fn each_landing_escalates_its_fourth_unsafe_verdict_with_the_reason() {
+    let program = compile_worked_example(DEFINITIONS);
+    for (pipeline, implement, _) in LANDINGS {
+        let escalate = format!("{pipeline}/{implement}/escalate");
+        let reasons: Vec<_> = program.calls[&path(&escalate)]
+            .occurrences
+            .iter()
+            .filter_map(|o| o.site.params.get(&name("reason")))
+            .map(|reason| serde_json::to_value(reason).unwrap())
+            .collect();
+        assert_eq!(reasons, [UNSAFE_LANDING], "{pipeline}");
+    }
+}
+
+/// Runs the implement call at `at` with `write_code` returning `agents_component_missing` on
+/// `stops`, its other visits `done`, the first gate run failing and nothing to review.
+fn missing_component_run(at: &str, stops: &[u32]) -> (FrameView, Run) {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let view = FrameView::from_ir(&ir, &path(at)).unwrap_or_else(|e| panic!("{e}"));
+    let under = |name: &str| path(&format!("{at}/{name}"));
+    let mut script = Script::new()
+        .with_default(under("write_code"), outcome("done"))
+        .with_default(under("write_code/add_label"), outcome("done"))
+        .with_default(under("write_code/escalate"), outcome("done"))
+        .with_default(under("run_gates"), outcome("pass"))
+        .with_override(under("run_gates"), 1, outcome("fail"))
+        .with_default(under("push"), outcome("done"))
+        .with_default(under("check_review"), outcome("current"));
+    for visit in stops {
+        script = script.with_override(
+            under("write_code"),
+            *visit,
+            outcome("agents_component_missing"),
+        );
+    }
+    let run = simulate(&view, &script, 1000).unwrap_or_else(|e| panic!("{e}"));
+    (view, run)
+}
+
+/// The calls `run` visited, in order, by their paths below `at`.
+fn visited(run: &Run, at: &str) -> Vec<String> {
+    run.trace
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Visit { path, .. } => Some(path.to_string()),
+            _ => None,
+        })
+        .map(|visit| visit[at.len() + 1..].to_owned())
+        .collect()
+}
+
+#[test]
+fn a_missing_agents_component_gets_its_label_and_implement_runs_again() {
+    for (pipeline, implement, _) in LANDINGS {
+        let at = format!("{pipeline}/{implement}");
+        let (view, run) = missing_component_run(&at, &[2]);
+        let reruns = counter(&view, "write_code", "write_code");
+        let gates = counter(&view, "write_code", "run_gates");
+        assert_eq!(view.counters[reruns].max, 1, "{at}");
+        assert_eq!(run.ending, Ending::Exit(outcome("done")), "{at}: {run:#?}");
+        assert_eq!(run.transfers[reruns], 1, "{at}");
+        assert_eq!(run.counters[gates], 1, "{at}: the gate count is kept");
+        assert_eq!(
+            visited(&run, &at),
+            [
+                "write_code",
+                "run_gates",
+                "write_code",
+                "write_code/add_label",
+                "write_code",
+                "run_gates",
+                "push",
+                "check_review",
+            ],
+            "{at}"
+        );
+    }
+}
+
+#[test]
+fn a_second_stop_for_the_agents_component_escalates_and_stops() {
+    for (pipeline, implement, _) in LANDINGS {
+        let at = format!("{pipeline}/{implement}");
+        let (view, run) = missing_component_run(&at, &[1, 2]);
+        let reruns = counter(&view, "write_code", "write_code");
+        assert_eq!(run.ending, Ending::Stop, "{at}: {run:#?}");
+        assert_eq!(run.transfers[reruns], 1, "{at}");
+        assert_eq!(
+            visits_after_cancelled(&run, reruns),
+            [&path(&format!("{at}/write_code/escalate"))],
+            "{at}"
+        );
+        assert_eq!(
+            visited(&run, &at),
+            [
+                "write_code",
+                "write_code/add_label",
+                "write_code",
+                "write_code/add_label",
+                "write_code/escalate",
+            ],
+            "{at}: the gates never run"
+        );
+    }
+}
+
+#[test]
+fn the_label_added_is_the_agents_components_label() {
+    let config = parse_yaml(CONFIG_YAML).expect("the conformance config is YAML");
+    assert!(
+        config["components"].get("agents").is_some(),
+        "`agents` is a component"
+    );
+    let label = config["tracker"]["components"]["label"]
+        .as_str()
+        .expect("the config writes tracker.components.label")
+        .replace("{name}", "agents");
+    let program = compile_worked_example(DEFINITIONS);
+    for (pipeline, implement, _) in LANDINGS {
+        let at = format!("{pipeline}/{implement}/write_code/add_label");
+        let labels: Vec<Value> = program.calls[&path(&at)]
+            .occurrences
+            .iter()
+            .map(|o| serde_json::to_value(&o.site.params[&name("label")]).unwrap())
+            .collect();
+        assert_eq!(labels, [label.as_str()], "{at}");
+    }
+}
+
+#[test]
+fn the_implement_calls_route_their_statuses_as_before() {
+    let ir = load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}"));
+    let caught = |at: &str| -> Vec<(StatusKey, Chain)> {
+        ir.routing.calls[&path(at)]
+            .iter()
+            .flat_map(|call| &call.routing.statuses)
+            .filter(|(_, route)| route.source != RouteSource::Unrouted)
+            .map(|(status, route)| (*status, route.chain.clone()))
+            .collect()
+    };
+    for (pipeline, implement, _) in LANDINGS {
+        let at = format!("{pipeline}/{implement}");
+        assert_eq!(caught(&format!("{at}/write_code")), [], "{at}");
+        let expected = if pipeline == "implementation" {
+            vec![(
+                StatusKey::CannotProceed,
+                Chain(vec![ChainEntry::Restart(name("plan"))]),
+            )]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(caught(&at), expected, "{at}");
+    }
+}
+
+#[test]
+fn a_replan_keeps_the_count_of_landing_returns() {
+    let pipelines: BTreeMap<Name, Pipeline> = section("pipelines");
+    let implement = pipelines[&name("implementation")]
+        .calls
+        .iter()
+        .find(|site| site.as_ == Some(name("implement")))
+        .expect("the implementation pipeline implements");
+    assert_eq!(
+        implement.on_status[&StatusKey::CannotProceed],
+        Chain(vec![ChainEntry::Restart(name("plan"))]),
+        "no reset"
+    );
+}
+
 #[test]
 fn the_implementation_pipeline_is_the_origin_run_candidate_through_push_after_hook() {
     const FROM: &str = "plan: { provided: origin_run, ref: plan:plan }";
@@ -1328,8 +1812,8 @@ fn the_worked_example_compiles() {
     assert_eq!(
         (program.canonical_bytes().len(), program.sha256()),
         (
-            316_064,
-            "10fd71500eb74480f0d587997aa3e90374dfa875dd40dd391ed1928aa7c79d64".to_owned()
+            359_144,
+            "01ff3bfd0dc4830b60abb603d4bcf103b36027e7c6f57454d8001ba1dab00907".to_owned()
         ),
         "the worked example compiles to the same bytes"
     );
@@ -3259,6 +3743,228 @@ fn each_chain_of_the_chains_fixture_resolves_to_its_call_and_what_follows() {
                 .collect()
         )
     );
+}
+
+/// Every chain of a call site, of a sequence action and of the calls in them, each with a call that
+/// binds an output of the list it reads.
+const BOUND_CHAINS: &str = r#"
+version: 1
+agents: { w: {} }
+artefacts: { note: {} }
+actions:
+  a: { impl: { kind: agent, agent: w }, outputs: { note: note }, outcomes: [done, again] }
+  r:
+    impl: { kind: agent, agent: w }
+    inputs: { x: { kind: note, optional: true }, y: { kind: note, optional: true } }
+    outcomes: [done, again]
+  ask:
+    impl: { kind: human, who: { action: approve }, prompt: Well? }
+    outputs: { note: note }
+    outcomes: [done, again]
+  s:
+    impl:
+      kind: sequence
+      calls:
+        - { call: a, as: first, rounds: [{ from: last, max: 1, exceeded: [skip] }] }
+        - { call: r, as: last, with: { x: first:note }, outcome: { again: [{ restart: first }] } }
+    after:
+      - call: r
+        as: left
+        with: { x: first:note }
+        before: [{ call: r, as: deeper, with: { x: first:note } }]
+    outcome: { done: [{ call: r, as: routed, with: { x: first:note } }] }
+    on_status: { failed: [{ call: r, as: handled, with: { x: first:note } }, stop] }
+    rewind: [{ call: r, as: undo, with: { x: first:note } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - { call: r, as: top, with: { x: mid:note, y: end:note }, rounds: [{ from: end, max: 1, exceeded: [skip] }] }
+      - call: ask
+        as: mid
+        rounds:
+          - { from: mid, max: 1, exceeded: [{ call: r, as: cap, with: { x: mid:note, y: end:note } }, skip] }
+        before:
+          - call: r
+            as: early
+            with: { x: mid:note }
+            after: [{ call: r, as: deeper, with: { x: mid:note } }]
+        after:
+          - call: r
+            as: late
+            with: { x: mid:note, y: end:note }
+            before: [{ call: r, as: deeper, with: { x: mid:note } }]
+        on_status: { failed: [{ call: r, as: caught, with: { x: mid:note } }, stop] }
+        timeouts: [{ after: 1d, then: [{ call: r, as: waited, with: { x: mid:note } }] }]
+        outcome: { again: [{ call: r, as: routed, with: { x: mid:note } }, { restart: mid }] }
+      - { call: s }
+      - { call: a, as: end, outcome: { again: [{ restart: top }] } }
+"#;
+
+/// A read as the loader records it: the frame's path, the reader, its input, the reference, and
+/// whether it is forward.
+type Read = (CallPath, CallPath, Name, ArtefactRef, bool);
+
+/// Every artefact reference that a call of a run of `program` binds, directly or in a template,
+/// with the direction its place's read scope gives.
+fn scoped_reads(program: &CompiledProgram, ir: &Ir) -> BTreeSet<Read> {
+    let mut expanded = Vec::new();
+    ir.table
+        .rows
+        .values()
+        .for_each(|row| expanded_calls(row, &mut expanded));
+    let mut frames: Vec<ProgramFrameKey> = ir
+        .namespace
+        .pipelines
+        .keys()
+        .map(|name| program.root_frame(name).unwrap())
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut reads = BTreeSet::new();
+    while let Some(key) = frames.pop() {
+        if !seen.insert(frame_id(&key.path, key.call.as_ref())) {
+            continue;
+        }
+        let sites = &program.frame(&key).unwrap().sites;
+        let lister = Lister {
+            expanded: &expanded,
+            frame: &key.path,
+            sites,
+            found: HashMap::new(),
+        };
+        for place in lister.list().into_values().flat_map(|call| call.places) {
+            let call = program.resolve_place(&key, &place).unwrap();
+            let scope = program.read_scope(&key, &place).unwrap();
+            let list: &[CallSite] = match scope.holder {
+                Holder::Frame => sites,
+                Holder::Call { steps } => {
+                    let mut holder = place.clone();
+                    holder.steps.truncate(steps);
+                    let holder = program.resolve_place(&key, &holder).unwrap();
+                    match holder
+                        .occurrence
+                        .action
+                        .as_ref()
+                        .map(|action| &action.impl_)
+                    {
+                        Some(ActionImpl::Sequence { calls }) => calls,
+                        _ => &[],
+                    }
+                }
+            };
+            for (input, binding) in &call.site.with {
+                let references: Vec<&ArtefactRef> = match binding {
+                    InputBinding::Artefact(reference) => vec![reference],
+                    InputBinding::Template(template) => template
+                        .0
+                        .iter()
+                        .filter_map(|segment| match segment {
+                            Segment::Placeholder(PlaceholderRef::Artefact(reference)) => {
+                                Some(reference)
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for reference in references {
+                    let producer = list
+                        .iter()
+                        .position(|site| *name_of(site) == reference.call)
+                        .unwrap_or_else(|| panic!("{place:?} reads `{reference}` in no list"));
+                    let forward = scope.direction(producer) == Direction::Forward;
+                    let reader = call.path.clone();
+                    let read = (
+                        key.path.clone(),
+                        reader,
+                        input.clone(),
+                        reference.clone(),
+                        forward,
+                    );
+                    reads.insert(read);
+                }
+            }
+            frames.extend(call.expands);
+        }
+    }
+    reads
+}
+
+#[test]
+fn the_read_scope_agrees_with_the_loader() {
+    let worked = (
+        compile_worked_example(DEFINITIONS),
+        load_worked_example(DEFINITIONS).unwrap_or_else(|failure| panic!("{failure}")),
+    );
+    let context = LoadContext::default().with_tracker_actions(["approve"]);
+    let fixtures = [
+        FOUR_CALL,
+        COLLIDING_SEQUENCES,
+        SHARED_GUARDED_SITE,
+        CHAINS,
+        ONE_OCCURRENCE,
+        NESTED_CALL,
+        CHAIN_CALLED_SEQUENCE,
+        BOUND_CHAINS,
+    ]
+    .map(|text| {
+        let input = || fixture_input("calls.yaml", text);
+        (
+            compile(input(), &context).unwrap_or_else(|errors| panic!("{errors:#?}")),
+            load(input(), &context).unwrap_or_else(|failure| panic!("{failure}")),
+        )
+    });
+    let mut compared = Vec::new();
+    for (program, ir) in [worked].into_iter().chain(fixtures) {
+        let recorded: BTreeSet<Read> = ir
+            .assignment
+            .frames
+            .iter()
+            .flat_map(|(frame, assignment)| {
+                assignment.reads.iter().map(|read| {
+                    (
+                        frame.clone(),
+                        read.reader.clone(),
+                        read.input.clone(),
+                        read.reference.clone(),
+                        read.direction == Direction::Forward,
+                    )
+                })
+            })
+            .collect();
+        let scoped = scoped_reads(&program, &ir);
+        assert_eq!(
+            recorded.difference(&scoped).next(),
+            None,
+            "a read of the loader that no place gives"
+        );
+        let opposite = |read: &Read| {
+            (
+                read.0.clone(),
+                read.1.clone(),
+                read.2.clone(),
+                read.3.clone(),
+                !read.4,
+            )
+        };
+        // The loader walks no chain of an action that its call site overrides, so it may have no
+        // read for a place, but never only the opposite one.
+        for read in scoped {
+            assert!(
+                recorded.contains(&read) || !recorded.contains(&opposite(&read)),
+                "the loader reads the other way: {read:?}"
+            );
+        }
+        compared.push(recorded);
+    }
+    let count =
+        |reads: &BTreeSet<Read>, forward: bool| reads.iter().filter(|r| r.4 == forward).count();
+    for at in [0, compared.len() - 1] {
+        for forward in [true, false] {
+            assert!(count(&compared[at], forward) > 3, "{at} {forward}");
+        }
+    }
 }
 
 /// `fix` in two outcome chains of one call site, each going on differently, and in two `exceeded`

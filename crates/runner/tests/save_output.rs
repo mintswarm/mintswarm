@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use mintswarm_rules::binding::digest;
-use mintswarm_rules::output::{STAGES, capture};
+use mintswarm_rules::output::{CONTENT_RULE, STAGES, capture};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-runner");
 
@@ -211,6 +211,70 @@ fn a_rejected_reply_prints_the_fault_and_the_broken_rule() {
             left: vec!["input".to_string()],
         }
     );
+}
+
+/// A reply holding one question of `kind` and shape `one` with the single option `a`, at
+/// `status`.
+fn single_option_reply(status: &str, kind: &str) -> String {
+    format!(
+        "````markdown\n---\nstatus: {status}\nartefact: review\nquestions:\n  - id: q1\n    \
+         kind: {kind}\n    question: Which reader?\n    why: It decides the layout.\n    \
+         shape: one\n    options:\n      - {{id: a, label: Domain, consequence: one place}}\n    \
+         recommendation: {{choice: [a], reason: Only one.}}\nreason: \"\"\nfindings: []\n---\n\
+         # Review\n\nAll good.\n````\n"
+    )
+}
+
+#[test]
+fn a_single_option_assumption_is_saved() {
+    let text = single_option_reply("complete", "assumption");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    fs::write(dir.path().join("input"), &text).expect("the input is written");
+    let run = save_output(
+        dir.path(),
+        &["--text", "--round", "1", "input", "out/review.md"],
+    );
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(dir.path().join("out/review.result.json")).expect("the record"),
+    )
+    .expect("the record is JSON");
+    let options = record["questions"][0]["options"]
+        .as_array()
+        .expect("the question has options");
+    assert_eq!(options.len(), 1, "{record}");
+    assert_eq!(options[0]["id"], "a", "{record}");
+}
+
+#[test]
+fn a_real_choice_with_one_option_is_refused_naming_its_rule() {
+    for kind in ["must_decide", "recommended"] {
+        let text = single_option_reply("needs_input", kind);
+        let rejected = |dir: &Path| {
+            fs::write(dir.join("input"), &text).expect("the input is written");
+            true
+        };
+        let ran = run_in(
+            rejected,
+            &["--text", "--round", "1", "input", "out/review.md"],
+        )
+        .expect("no skip");
+        assert_eq!(
+            ran,
+            Ran {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: format!(
+                    "save-output: the frontmatter has 1 violation:\n\
+                     - q1: must_decide and recommended questions of shape one or several need at \
+                     least two options; ask an open question when they cannot be named\n\
+                     breaks Questions of {STAGES}: {CONTENT_RULE}\n"
+                ),
+                left: vec!["input".to_string()],
+            },
+            "{kind}"
+        );
+    }
 }
 
 #[test]

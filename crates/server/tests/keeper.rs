@@ -24,7 +24,7 @@ use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::Location;
 use mintswarm_domain::time::format_utc_seconds;
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::{RetryPolicy, STEER_MARKER};
 use mintswarm_server::comment::{self, FAILED, Marker, REFUSED};
@@ -846,6 +846,7 @@ async fn the_keeper_lists_the_files_under_a_directory_at_a_commit() {
             ("implement/shell/b.yaml", "100644", "blob", BLOB),
             ("a.yaml", "100644", "blob", BLOB),
             ("link.yaml", "120000", "blob", BLOB),
+            ("vendored", "160000", "commit", BLOB),
         ]),
     );
     // A missing directory, then a commit GitHub does not show.
@@ -892,14 +893,25 @@ async fn the_keeper_lists_the_files_under_a_directory_at_a_commit() {
     );
     assert!(server.requests().is_empty());
 
+    let entry = |text: &str, kind| Entry {
+        path: path(text),
+        kind,
+    };
     assert_eq!(
         list("Octo/Widgets", COMMIT, "permissions").await,
-        Ok(vec![
-            path("permissions/a.yaml"),
-            path("permissions/implement/shell/b.yaml")
-        ])
+        Ok(Listing {
+            found: Some(entry("permissions", EntryKind::Directory)),
+            files: vec![
+                path("permissions/a.yaml"),
+                path("permissions/implement/shell/b.yaml")
+            ],
+            others: vec![
+                entry("permissions/link.yaml", EntryKind::Link),
+                entry("permissions/vendored", EntryKind::Submodule)
+            ],
+        })
     );
-    assert_eq!(list(REPO, COMMIT, "absent").await, Ok(Vec::new()));
+    assert_eq!(list(REPO, COMMIT, "absent").await, Ok(Listing::default()));
     assert_eq!(
         list(REPO, UNKNOWN, "permissions").await,
         Err(RepoReadError::Unexpected)

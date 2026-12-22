@@ -1,6 +1,9 @@
 //! [`PgPriority`]: a project's priority columns in Postgres, read without a lock for a pass's
 //! due set, and recomputed and written in one locked transaction of the job queue.
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
+
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
@@ -14,7 +17,7 @@ use tokio_postgres::Row;
 
 use super::{Links, Pass, PriorityChanged, StoredJob, Update, recompute, sql};
 use crate::job_log::PgJobLog;
-use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
+use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure, Unanswered};
 
 /// Why a [`PgPriority`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +31,10 @@ pub enum PgPriorityError {
     /// The job queue's lock wait ran out; the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// The database did not answer the locked transaction in time, or did not answer its commit,
+    /// which may have happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// The locked transaction could not begin.
     #[error("the job queue failed")]
     Queue(#[source] PgJobQueueError),
@@ -42,6 +49,7 @@ impl From<TxError> for PgPriorityError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            TxError::Unanswered(error) => Self::Unanswered(error),
             error @ TxError::LogId(_) => Self::OutOfRange(error.to_string()),
         }
     }
@@ -51,7 +59,7 @@ impl TxFailure for PgPriorityError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
-            Self::Pool(_) | Self::Queue(_) => false,
+            Self::Pool(_) | Self::Queue(_) | Self::Unanswered(_) => false,
             Self::OutOfRange(_) => true,
         }
     }
@@ -149,7 +157,9 @@ impl PgPriority {
     /// Recomputes the priority columns of `project`'s open work-item jobs under `pass`, in one
     /// locked transaction of the job queue: re-reads the jobs and the edges in `repository`,
     /// runs [`recompute`], and writes the jobs whose columns change. Their `priority_changed`
-    /// events are appended once the transaction commits, each timed by its write.
+    /// events are appended once the transaction commits, each timed by its write. When the commit
+    /// gets no answer the columns may be written with none of the events: the next pass, which
+    /// then finds nothing to change, appends none either.
     ///
     /// Only the priority columns and `jobs.priority` of work-item jobs are written: no status,
     /// lease or attempt, and no service job.
@@ -166,7 +176,14 @@ impl PgPriority {
             .await
             .map_err(PgPriorityError::Queue)?;
         let result = write_in(&tx, project, &repository, pass).await;
-        let written = tx.finish(result).await?;
+        let written = tx.finish(result).await.inspect_err(|error| {
+            if let PgPriorityError::Unanswered(unanswered) = error
+                && unanswered.may_have_committed()
+            {
+                tracing::warn!(target: "priority", project = %project.0, %error,
+                    "the priority levels may be written without their priority_changed events");
+            }
+        })?;
         let mut applied = Applied {
             written: written.len(),
             events: Vec::new(),

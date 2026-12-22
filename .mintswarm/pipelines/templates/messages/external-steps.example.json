@@ -1,0 +1,8 @@
+{
+  "steps": [
+    { "text": "Create the ruleset `drafts` in the repository's settings.", "details": null },
+    { "text": "Give the App the permission *Checks: write*.", "details": "Open the App's settings page, then run:\n\n```sh\nscripts/check-permission.sh\n```\n\nIf this fails, the installation has not accepted the permission yet." }
+  ],
+  "pr": "https://example.invalid/pull/17",
+  "plan": "https://example.invalid/issues/1/artifacts/4"
+}

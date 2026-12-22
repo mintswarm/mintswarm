@@ -4,7 +4,7 @@
 //! keeps the two in agreement.
 //!
 //! The document is this data alone, with no stage-result header, and
-//! [`read_data`](crate::frontmatter::read_data) reads it. Code consumes it; it is not the
+//! `mintswarm_proto::frontmatter::read_data` reads it. Code consumes it; it is not the
 //! runner's credential fetch, `CredentialRequest` in `connect.proto`. Routing it is the engine's.
 
 use serde::{Deserialize, Serialize};

@@ -1788,47 +1788,6 @@ fn step_job_parameters_has_one_message_per_kind_that_takes_parameters() {
     assert_eq!(cases, expected);
 }
 
-/// `StageJob` has a field for every field of `domain::work::StageJob` on
-/// `95083e6` (design §7.2, B14); the domain's `component` is `components`,
-/// after the multiple-components rule.
-#[test]
-fn stage_job_covers_the_domain_stage_job() {
-    let stage_job = message("StageJob");
-    for name in [
-        "job_id",
-        "attempt_id",
-        "issue",
-        "components",
-        "stage",
-        "harness",
-        "model",
-        "effort",
-        "base",
-        "instructions",
-        "artefact",
-        "inputs",
-    ] {
-        assert!(
-            stage_job.get_field_by_name(name).is_some(),
-            "StageJob has no field {name}"
-        );
-    }
-    let inputs = stage_job
-        .get_field_by_name("inputs")
-        .expect("StageJob has inputs");
-    assert_eq!(message_type(&inputs), "mintswarm.runner.v1.InputRef");
-    let input: Vec<String> = message("InputRef")
-        .fields()
-        .map(|field| field.name().to_owned())
-        .collect();
-    assert_eq!(input, ["path", "sha256", "size"]);
-    assert!(
-        pool()
-            .get_message_by_name("mintswarm.runner.v1.InputFile")
-            .is_none()
-    );
-}
-
 #[test]
 fn credential_and_parameter_enums() {
     let reasons = [

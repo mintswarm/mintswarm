@@ -13,14 +13,72 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
-use mintswarm_domain::plane::{Fence, HarnessInfo, ProbeSummary, RunnerMode, RunnerState, Work};
-use mintswarm_domain::work::StepKind;
-use serde::{Deserialize, Serialize};
+use mintswarm_domain::ids::{Fence, IssueNumber, JobId, ProjectId, RunnerId};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::job::kind::Kind;
 use crate::job::queue::{AssignedJob, Holder, Job, MoveReason};
+use crate::runner::v1::{
+    Harness, RunnerMode, RunnerState, StageJob, StepJob, StepKind, assignment::Work,
+};
+use crate::serde_naming::{self, Read};
+
+/// The full name of the generated step kind enum.
+const STEP_KIND: &str = "mintswarm.runner.v1.StepKind";
+
+/// The full name of the generated runner state enum.
+const RUNNER_STATE: &str = "mintswarm.runner.v1.RunnerState";
+
+/// The serde name of the value numbered `number` of the enum `enum_full_name`, such as
+/// `keep_round`; the number itself for one the enum cannot write.
+fn enum_name(enum_full_name: &str, number: i32) -> String {
+    match serde_naming::enum_to_value(enum_full_name, number) {
+        Ok(Value::String(name)) => name,
+        _ => number.to_string(),
+    }
+}
+
+/// Writes a generated enum's value by its serde name, as the domain enums' serde did.
+fn serialize_enum<S: Serializer>(
+    enum_full_name: &str,
+    number: i32,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde_naming::enum_to_value(enum_full_name, number)
+        .map_err(serde::ser::Error::custom)?
+        .serialize(serializer)
+}
+
+/// Writes a step kind by its serde name, such as `keep_round`.
+fn serialize_step_kind<S: Serializer>(step: &StepKind, serializer: S) -> Result<S::Ok, S::Error> {
+    serialize_enum(STEP_KIND, i32::from(*step), serializer)
+}
+
+/// Reads a step kind from its serde name; `unspecified` and an unknown name are refused.
+fn deserialize_step_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<StepKind, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    let number =
+        serde_naming::enum_from_value(STEP_KIND, &value).map_err(serde::de::Error::custom)?;
+    StepKind::try_from(number).map_err(serde::de::Error::custom)
+}
+
+/// Writes a runner state by its serde name, such as `draining`.
+fn serialize_runner_state<S: Serializer>(
+    state: &RunnerState,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serialize_enum(RUNNER_STATE, i32::from(*state), serializer)
+}
+
+/// A capability probe's result as the plane keeps it: whether the probe passed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeSummary {
+    /// The probe's id.
+    pub id: String,
+    /// Whether it passed.
+    pub passed: bool,
+}
 
 /// The work a runner job asks for, by kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +92,10 @@ pub enum WorkRequirement {
     /// A step of this kind, which the runner must list among its step kinds.
     Step {
         /// The step kind.
+        #[serde(
+            serialize_with = "serialize_step_kind",
+            deserialize_with = "deserialize_step_kind"
+        )]
         step: StepKind,
     },
 }
@@ -89,7 +151,7 @@ pub struct RunnerPresence {
     /// The jobs whose kept worker it still holds.
     pub suspended_kept: Vec<JobId>,
     /// The harnesses it can drive, with their models; a harness with no models fits any model.
-    pub harnesses: Vec<HarnessInfo>,
+    pub harnesses: Vec<Harness>,
     /// Its capability probes' results.
     pub probes: Vec<ProbeSummary>,
     /// The step kinds it can execute.
@@ -115,6 +177,7 @@ pub enum Misfit {
     /// The runner is draining or paused.
     NotOnline {
         /// Its state.
+        #[serde(serialize_with = "serialize_runner_state")]
         state: RunnerState,
     },
     /// The runner belongs to another project, or to none yet.
@@ -128,6 +191,7 @@ pub enum Misfit {
     /// The runner cannot execute the step kind.
     MissingStep {
         /// The step kind.
+        #[serde(serialize_with = "serialize_step_kind")]
         step: StepKind,
     },
     /// The runner lacks the harness, or any harness for a stage.
@@ -151,7 +215,13 @@ impl fmt::Display for Misfit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Observer => f.write_str("the runner only watches"),
-            Self::NotOnline { state } => write!(f, "the runner is {}", state.as_str()),
+            Self::NotOnline { state } => {
+                write!(
+                    f,
+                    "the runner is {}",
+                    enum_name(RUNNER_STATE, i32::from(*state))
+                )
+            }
             Self::OtherProject => f.write_str("the runner belongs to another project"),
             Self::Throttled => f.write_str("the runner is throttled"),
             Self::BudgetExhausted => f.write_str("the runner's budget is used up"),
@@ -205,10 +275,9 @@ pub fn misfit(
         }
         _ => {}
     }
-    let harnesses: Vec<&HarnessInfo> = match &requirements.harness {
+    let harnesses: Vec<&Harness> = match &requirements.harness {
         Some(id) => {
-            let named: Vec<&HarnessInfo> =
-                runner.harnesses.iter().filter(|h| &h.id == id).collect();
+            let named: Vec<&Harness> = runner.harnesses.iter().filter(|h| &h.id == id).collect();
             if named.is_empty() {
                 return Some(Misfit::MissingHarness {
                     harness: Some(id.clone()),
@@ -534,19 +603,92 @@ impl fmt::Display for WorkPayloadError {
 
 impl std::error::Error for WorkPayloadError {}
 
+/// The keys a stored stage job must hold, present and not `null`, as the hand-written stage job
+/// its payloads were written from required them.
+const STAGE_KEYS: [&str; 10] = [
+    "issue",
+    "components",
+    "stage",
+    "harness",
+    "model",
+    "base",
+    "instructions",
+    "artefact",
+    "round",
+    "inputs",
+];
+
+/// The keys a stored step job must hold, present and not `null`.
+const STEP_KEYS: [&str; 3] = ["step", "base", "inputs"];
+
+/// The keys each stored input must hold, present and not `null`; a missing `size` reads as 0.
+const INPUT_KEYS: [&str; 2] = ["path", "sha256"];
+
+/// The first of `keys` that `object` lacks or holds as `null`, with `at` before it.
+fn missing_key(object: &Map<String, Value>, keys: &[&str], at: &str) -> Option<String> {
+    keys.iter()
+        .find(|key| object.get(**key).is_none_or(Value::is_null))
+        .map(|key| format!("{at}{key} is missing"))
+}
+
+/// Checks that the stored job `body` holds every key of `keys` and that each of its inputs
+/// holds its own.
+fn check_keys(body: &Map<String, Value>, keys: &[&str]) -> Result<(), WorkPayloadError> {
+    if let Some(missing) = missing_key(body, keys, "") {
+        return Err(WorkPayloadError::Unreadable(missing));
+    }
+    if let Some(inputs) = body.get("inputs").and_then(Value::as_array) {
+        for (index, input) in inputs.iter().enumerate() {
+            if let Some(input) = input.as_object()
+                && let Some(missing) = missing_key(input, &INPUT_KEYS, &format!("inputs[{index}]."))
+            {
+                return Err(WorkPayloadError::Unreadable(missing));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The work a claimed runner job asks for: its payload's `work`, `{"kind": "stage" | "step",
-/// "job": {…}}`, with the job's id and the fence's attempt filled into `job`.
+/// "job": {…}}`, read leniently in serde naming, with the job's id and the fence's attempt as
+/// its `job_id` and `attempt_id`. The stored `job` and `attempt` keys are ignored. A key the
+/// stored job must hold ([`STAGE_KEYS`], [`STEP_KEYS`] and each input's `path` and `sha256`)
+/// that is missing or `null` makes the work unreadable, as it was for the hand-written jobs the
+/// payloads were written from.
 pub fn work_from_payload(job: &Job, fence: &Fence) -> Result<Work, WorkPayloadError> {
-    let mut work = job
-        .payload
-        .get("work")
-        .cloned()
-        .ok_or(WorkPayloadError::Missing)?;
+    let work = job.payload.get("work").ok_or(WorkPayloadError::Missing)?;
     let body = work
-        .get_mut("job")
-        .and_then(Value::as_object_mut)
+        .get("job")
+        .and_then(Value::as_object)
         .ok_or(WorkPayloadError::Missing)?;
-    body.insert("job".to_owned(), Value::String(job.id.0.clone()));
-    body.insert("attempt".to_owned(), Value::String(fence.attempt.0.clone()));
-    serde_json::from_value(work).map_err(|error| WorkPayloadError::Unreadable(error.to_string()))
+    let unreadable = |error: serde_naming::Error| WorkPayloadError::Unreadable(error.to_string());
+    let value = Value::Object(body.clone());
+    match work.get("kind").and_then(Value::as_str) {
+        Some("stage") => {
+            check_keys(body, &STAGE_KEYS)?;
+            let stage: StageJob =
+                serde_naming::from_value(&value, Read::Lenient).map_err(unreadable)?;
+            Ok(Work::Stage(StageJob {
+                job_id: job.id.0.clone(),
+                attempt_id: fence.attempt.0.clone(),
+                ..stage
+            }))
+        }
+        Some("step") => {
+            check_keys(body, &STEP_KEYS)?;
+            let step: StepJob =
+                serde_naming::from_value(&value, Read::Lenient).map_err(unreadable)?;
+            Ok(Work::Step(StepJob {
+                job_id: job.id.0.clone(),
+                attempt_id: fence.attempt.0.clone(),
+                ..step
+            }))
+        }
+        Some(kind) => Err(WorkPayloadError::Unreadable(format!(
+            "the work's kind {kind} is neither stage nor step"
+        ))),
+        None => Err(WorkPayloadError::Unreadable(
+            "the work names no kind".to_owned(),
+        )),
+    }
 }

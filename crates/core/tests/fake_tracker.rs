@@ -31,6 +31,7 @@ use mintswarm_github::{
     AssignedEvent, IssueList, IssueQuery, IssueState, Kinds, NOTE_MARKER, Token,
 };
 use mintswarm_rules::render::decision::refusal;
+use mintswarm_rules::render::message::{Messages, Reason};
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
 const ISSUE: IssueNumber = IssueNumber(7);
@@ -1134,7 +1135,9 @@ async fn a_keyed_body_without_the_note_marker_posts() {
 #[tokio::test]
 async fn an_answer_is_posted_keyed_by_its_answer_line() {
     let fake = fake();
-    let body = refusal(8800, "no package awaits approval");
+    let body = refusal(&Messages::builtin(), 8800, &Reason::new("NoPackage"))
+        .expect("the default renders")
+        .text;
     assert!(
         body.starts_with("<!-- mintswarm: answer 8800 -->\n"),
         "{body}"
@@ -1204,6 +1207,46 @@ async fn release_without_own_logins_removes_none() {
     assert_eq!(
         fake.assignees(&ISSUE),
         logins(&["alice", "bob", "erin", "carol"])
+    );
+    assert!(fake.writes().is_empty());
+}
+
+#[tokio::test]
+async fn release_named_removes_only_the_own_assignments_it_is_given() {
+    let fake = assigned_fake(&OWN);
+    assert_eq!(
+        fake.own_assignees(ISSUE).await.unwrap(),
+        logins(&["alice", "erin"])
+    );
+    // A person assigned bob, carol has no event, and erin is not named.
+    fake.release_named(ISSUE, logins(&["ALICE", "bob", "carol", "heidi"]))
+        .await
+        .unwrap();
+    assert_eq!(fake.assignees(&ISSUE), logins(&["bob", "erin", "carol"]));
+    let released = [FakeWrite::Release {
+        issue: ISSUE,
+        logins: logins(&["alice"]),
+    }];
+    assert_eq!(fake.writes(), released);
+
+    fake.release_named(ISSUE, logins(&["alice", "bob"]))
+        .await
+        .unwrap();
+    assert_eq!(fake.writes(), released, "nobody is left to remove");
+}
+
+#[tokio::test]
+async fn the_named_release_and_its_read_can_fail() {
+    let fake = assigned_fake(&OWN);
+    fake.fail_next_call(FakeCall::OwnAssignees);
+    fake.fail_next_call(FakeCall::ReleaseNamed);
+    assert_eq!(
+        fake.own_assignees(ISSUE).await,
+        Err(FakeTrackerError::CallFailed(FakeCall::OwnAssignees))
+    );
+    assert_eq!(
+        fake.release_named(ISSUE, logins(&["alice"])).await,
+        Err(FakeTrackerError::CallFailed(FakeCall::ReleaseNamed))
     );
     assert!(fake.writes().is_empty());
 }

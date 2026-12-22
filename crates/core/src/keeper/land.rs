@@ -53,10 +53,12 @@
 //!    Any other failed read is [`HeadBranch::Unknown`]. The merge stands whatever is found.
 //!
 //! [`check`] runs steps 1 to 5 as a dry run does, writing nothing, with the judged steer guard in
-//! place of the approval steer guard: no steer but the keeper's approval steer of the head may be
-//! on the PR. The keeper's judged approval ([`judged`](super::judged)) runs it before its first
-//! write, since the approval steer is the one it then posts, and any other steer, a person's
-//! comment or review whenever it was made, takes the PR to the maintainer.
+//! place of the approval steer guard: every steer on the PR, and every one on the issue since the
+//! plan's approval, must be one the landing judge read as it stands, and none may withdraw the
+//! work ([`steers`]). The keeper's judged approval ([`judged`](super::judged)) runs it before its
+//! first write, since the approval steer is the one it then posts. It then lands through
+//! `land_judged`, which makes both steer guards in steps 5 and 6, so a steer that arrives or is
+//! edited between the first check and the merge still stops it.
 //!
 //! [`keeper_tracker`] builds the GitHub tracker the operation runs on as the keeper, checking the
 //! keeper's App config before anything is minted. [`keeper_issue_tracker`] builds the same
@@ -82,7 +84,7 @@ use mintswarm_github::{
 };
 
 use super::checks::glossary::{self, GLOSSARY_BRANCH_PREFIX, SourceKind};
-use super::checks::steers::{self, SteerFacts};
+use super::checks::steers::{self, JudgedSteers, SteerFacts};
 use super::checks::{
     BRANCH_PREFIX, Reason, Reasons, Refusal, check_pull, check_runs, check_statuses, check_threads,
 };
@@ -355,24 +357,41 @@ fn check_head(request: &Request<'_>, pull: &PullDetail, reasons: &mut Reasons) {
 }
 
 /// Which steer guard runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Steer {
+#[derive(Clone, Copy, Debug)]
+enum Steer<'a> {
     /// The approval steer guard, as every landing needs.
     Check,
-    /// For [`check`] alone, before the keeper approves in the maintainer's place: no steer but
-    /// the keeper's approval steer of the head may be on the PR.
-    Judged,
+    /// For [`check`] alone, before the keeper approves in the maintainer's place: the live steers
+    /// are those the landing judge read.
+    Judged(&'a JudgedSteers<'a>),
+    /// Once the keeper approved in the maintainer's place: both guards.
+    Approved(&'a JudgedSteers<'a>),
 }
 
-/// Guard 5 onwards: the checks, statuses and threads at the approved head, and the approval
-/// steer, unless `steer` skips it, or the glossary conditions. `resolved` names threads a dry run
+impl<'a> Steer<'a> {
+    /// Whether the approval steer guard runs.
+    fn needs_approval(self) -> bool {
+        matches!(self, Steer::Check | Steer::Approved(_))
+    }
+
+    /// The steers the landing judge read, when the landing is a judged one.
+    fn judged(self) -> Option<&'a JudgedSteers<'a>> {
+        match self {
+            Steer::Check => None,
+            Steer::Judged(judged) | Steer::Approved(judged) => Some(judged),
+        }
+    }
+}
+
+/// Guard 5 onwards: the checks, statuses and threads at the approved head, and the steer guards
+/// `steer` names, or the glossary conditions. `resolved` names threads a dry run
 /// counts as resolved. The check runs it read are returned.
 async fn check_rest<T: LandTracker>(
     tracker: &T,
     request: &Request<'_>,
     pull: &PullDetail,
     resolved: &[Answered],
-    steer: Steer,
+    steer: Steer<'_>,
     reasons: &mut Reasons,
 ) -> Result<Vec<CheckRun>, T::Error> {
     let glossary = matches!(request.mode, Mode::Glossary);
@@ -409,10 +428,21 @@ async fn check_rest<T: LandTracker>(
         let files: Vec<ChangedFile> = tracker.read_changed_files(request.pr.clone()).await?;
         check_glossary(tracker, request, pull, &files, reasons).await?;
         steers::check_no_steer(&facts, request.keeper, reasons);
-    } else if steer == Steer::Check {
+        return Ok(runs);
+    }
+    if steer.needs_approval() {
         steers::check_approval(&facts, request.sha, request.keeper, reasons);
-    } else {
-        steers::check_judged(&facts, request.sha, request.keeper, reasons);
+    }
+    if let (Some(judged), Mode::Issue { issue, .. }) = (steer.judged(), &request.mode) {
+        let on_issue = tracker.read_issue(issue.clone(), None).await?.comments;
+        steers::check_judged(
+            &facts,
+            &on_issue,
+            judged,
+            request.sha,
+            request.keeper,
+            reasons,
+        );
     }
     Ok(runs)
 }
@@ -462,14 +492,44 @@ where
     T: LandTracker + CheckRunPosts,
     M: MergeTokens<T>,
 {
-    let (mut report, pull) = guard(tracker, request, Steer::Check).await?;
+    land_with(tracker, tokens, request, Steer::Check).await
+}
+
+/// [`land`] for a pull request the keeper approved in the maintainer's place: every time it makes
+/// the approval steer guard it also holds the live steers against `judged`, right before the merge
+/// included.
+pub(crate) async fn land_judged<T, M>(
+    tracker: &T,
+    tokens: &M,
+    request: &Request<'_>,
+    judged: &JudgedSteers<'_>,
+) -> Result<Report, LandError<T::Error>>
+where
+    T: LandTracker + CheckRunPosts,
+    M: MergeTokens<T>,
+{
+    land_with(tracker, tokens, request, Steer::Approved(judged)).await
+}
+
+/// [`land`] with the steer guards `steer` names.
+async fn land_with<T, M>(
+    tracker: &T,
+    tokens: &M,
+    request: &Request<'_>,
+    steer: Steer<'_>,
+) -> Result<Report, LandError<T::Error>>
+where
+    T: LandTracker + CheckRunPosts,
+    M: MergeTokens<T>,
+{
+    let (mut report, pull) = guard(tracker, request, steer).await?;
     let Some(pull) = pull else {
         return Ok(report);
     };
     if request.dry_run {
         return Ok(report);
     }
-    let (reasons, runs) = recheck(tracker, request, &pull)
+    let (reasons, runs) = recheck(tracker, request, &pull, steer)
         .await
         .map_err(LandError::Tracker)?;
     if !reasons.is_empty() {
@@ -486,8 +546,8 @@ where
 }
 
 /// Steps 1 to 5 of [`land`] as a dry run makes them, writing nothing, with the judged steer guard
-/// in place of the approval steer guard: no steer but the keeper's approval steer of the head may
-/// be on the PR, a person's comment or review included, whenever it was made.
+/// in place of the approval steer guard: the live steers on the PR and on the issue are those of
+/// `judged`, unedited, and none withdraws the work.
 /// [`Outcome::Passed`] when every guard holds, else [`Outcome::Refused`]. The
 /// answered threads it counts as resolved are in [`Report::resolved`].
 ///
@@ -497,20 +557,21 @@ where
 pub async fn check<T: LandTracker>(
     tracker: &T,
     request: &Request<'_>,
+    judged: &JudgedSteers<'_>,
 ) -> Result<Report, LandError<T::Error>> {
     let request = Request {
         dry_run: true,
         ..request.clone()
     };
-    Ok(guard(tracker, &request, Steer::Judged).await?.0)
+    Ok(guard(tracker, &request, Steer::Judged(judged)).await?.0)
 }
 
-/// Steps 1 to 5 of [`land`], with the approval steer guard as `steer` says: the report, and the
+/// Steps 1 to 5 of [`land`], with the steer guards `steer` names: the report, and the
 /// pull request as last read when nothing refused.
 async fn guard<T: LandTracker>(
     tracker: &T,
     request: &Request<'_>,
-    steer: Steer,
+    steer: Steer<'_>,
 ) -> Result<(Report, Option<PullDetail>), LandError<T::Error>> {
     let mut report = Report {
         outcome: Outcome::Passed,
@@ -593,6 +654,7 @@ async fn recheck<T: LandTracker>(
     tracker: &T,
     request: &Request<'_>,
     before: &PullDetail,
+    steer: Steer<'_>,
 ) -> Result<(Reasons, Vec<CheckRun>), T::Error> {
     let after = tracker.read_pull(request.pr.clone()).await?;
     let mut reasons = Reasons::default();
@@ -605,7 +667,7 @@ async fn recheck<T: LandTracker>(
             );
         }
     }
-    let runs = check_rest(tracker, request, &after, &[], Steer::Check, &mut reasons).await?;
+    let runs = check_rest(tracker, request, &after, &[], steer, &mut reasons).await?;
     Ok((reasons, runs))
 }
 

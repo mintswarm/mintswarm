@@ -1,9 +1,12 @@
-//! The frontmatter schemas `schema::frontmatter_schemas` generates and the domain `Frontmatter`
-//! agree: for every kind with frontmatter, both accept the same YAML samples and refuse the same
-//! mutations, unknown keys inside a question and its options included, and a decomposition
-//! child's `existing` that is 0, negative, a string or a fraction among them, the schema holds the
-//! header keys with their serde names and the kind's data keys, and the domain `Header` has the
-//! fields of `StageResult` but the saver-filled ones. The related list of an analysis, a design,
+//! The frontmatter schemas `schema::frontmatter_schemas` generates and the frontmatter reader,
+//! `mintswarm_proto::frontmatter`, agree: for every kind with frontmatter, both accept the same
+//! YAML samples and refuse the same mutations, unknown keys inside a question and its options
+//! included, a header key or a question's, an option's, a recommendation's or a reference's
+//! required key absent or `null` among them, and a decomposition child's `existing` that is 0,
+//! negative, a string or a fraction among them, the schema holds the header keys with their serde
+//! names and the kind's data keys, and the reader's header is the generated `StageResult`, its keys
+//! the fields of `StageResult` but the saver-filled ones. Only the reader refuses an empty
+//! question id or option id in the header, which the schema takes as any single-line string. The related list of an analysis, a design,
 //! a plan and a decomposition reads the same way in both, every relation included, and both
 //! refuse it on any other kind. Both readers refuse a decomposition without `children`, or with
 //! them `null`, since the field is `present`. The divergences the domain alone refuses
@@ -58,12 +61,14 @@ mod subset;
 use std::collections::BTreeSet;
 
 use mintswarm_domain::artefact::{NullRule, StringRule, message_rules};
-use mintswarm_domain::{
-    ArtefactKind, FindingRoute, FrontmatterError, Header, KindFrontmatter, SafetyResult, read_data,
-    read_kind,
+use mintswarm_domain::{ArtefactKind, FindingRoute, SafetyResult, SteerResult};
+use mintswarm_proto::check::Rule;
+use mintswarm_proto::frontmatter::{
+    FrontmatterError, KindFrontmatter, header_keys, read_data, read_kind,
 };
 use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
 use mintswarm_proto::prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
+use mintswarm_proto::runner::v1::StageResult;
 use mintswarm_proto::schema::{self, Error, SAVER_FIELDS, SINGLE_LINE, SchemaFile};
 use prost_reflect::DescriptorPool;
 use serde_json::{Map, Number, Value};
@@ -285,7 +290,8 @@ fn related_kinds() -> Vec<(ArtefactKind, Value)> {
     related
 }
 
-/// Whether the domain reads `value` as a `kind` frontmatter, with the kind's data type.
+/// Whether the frontmatter reader reads `value` as a `kind` frontmatter, with the kind's data
+/// type.
 fn domain(kind: ArtefactKind, value: &Value) -> Result<KindFrontmatter, FrontmatterError> {
     read_kind(kind, value.clone())
 }
@@ -425,12 +431,44 @@ type Mutation = (&'static str, fn(&mut Map<String, Value>, ArtefactKind));
 
 #[test]
 fn both_readers_refuse_the_mutations() {
-    let mutations: [Mutation; 8] = [
+    let mutations: [Mutation; 14] = [
         ("an unknown key", |object, _| {
             object.insert("unknown".to_owned(), Value::Bool(true));
         }),
         ("a missing artefact", |object, _| {
             object.remove("artefact");
+        }),
+        ("a null status", |object, _| {
+            object.insert("status".to_owned(), Value::Null);
+        }),
+        ("a missing reason", |object, _| {
+            object.remove("reason");
+        }),
+        ("a question without why", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]
+                .as_object_mut()
+                .expect("a question")
+                .remove("why");
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
+        ("an option with a null label", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["options"][1]["label"] = Value::Null;
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
+        ("a recommendation without reason", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["recommendation"]
+                .as_object_mut()
+                .expect("a recommendation")
+                .remove("reason");
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
+        ("a reference with a null target", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["references"][0]["target"] = Value::Null;
+            object.insert("questions".to_owned(), sample["questions"].clone());
         }),
         ("another kind's artefact", |object, kind| {
             let other = ArtefactKind::ALL
@@ -476,7 +514,14 @@ fn both_readers_refuse_the_mutations() {
                 | "an unknown key inside an option" => {
                     matches!(error, FrontmatterError::UnknownKey { .. })
                 }
-                "a missing artefact" | "an upper-case enum value" => {
+                "a missing artefact"
+                | "an upper-case enum value"
+                | "a null status"
+                | "a missing reason"
+                | "a question without why"
+                | "an option with a null label"
+                | "a recommendation without reason"
+                | "a reference with a null target" => {
                     matches!(error, FrontmatterError::Header(_))
                 }
                 "another kind's artefact" => matches!(error, FrontmatterError::WrongKind { .. }),
@@ -488,7 +533,7 @@ fn both_readers_refuse_the_mutations() {
 }
 
 #[test]
-fn the_domain_header_is_stage_result_without_the_saver_fields() {
+fn the_header_is_stage_result_without_the_saver_fields() {
     let stage_result = pool()
         .get_message_by_name("mintswarm.runner.v1.StageResult")
         .expect("StageResult is defined");
@@ -497,11 +542,68 @@ fn the_domain_header_is_stage_result_without_the_saver_fields() {
         .map(|field| field.name().to_owned())
         .filter(|name| !SAVER_FIELDS.contains(&name.as_str()))
         .collect();
-    let domain: BTreeSet<String> = Header::field_names()
-        .iter()
-        .map(|&name| name.to_owned())
-        .collect();
-    assert_eq!(domain, expected);
+    let read: BTreeSet<String> = header_keys().iter().cloned().collect();
+    assert_eq!(read, expected);
+    assert_eq!(
+        read,
+        HEADER
+            .iter()
+            .map(|&key| key.to_owned())
+            .collect::<BTreeSet<_>>()
+    );
+    let frontmatter = read_kind(ArtefactKind::Review, yaml(&minimal(ArtefactKind::Review)))
+        .expect("the minimal review reads");
+    let header: &StageResult = frontmatter.header();
+    assert_eq!(header.round, 0);
+    assert!(header.outputs.is_empty());
+}
+
+/// A divergence between the two readers: the schema takes a header question's `id` as any
+/// single-line string, and only the reader refuses an empty one, under the stage result's field
+/// rules.
+#[test]
+fn only_the_reader_refuses_an_empty_question_id() {
+    for (kind, schema) in kinds() {
+        let mut value = yaml(&with_questions(kind));
+        value["questions"][0]["id"] = Value::from("");
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{kind:?}");
+        match domain(kind, &value) {
+            Err(FrontmatterError::HeaderRules(errors)) => {
+                let fields: Vec<(&str, &Rule)> = errors
+                    .iter()
+                    .map(|error| (error.field.as_str(), &error.rule))
+                    .collect();
+                assert_eq!(fields, [("questions[0].id", &Rule::EmptyId)], "{kind:?}");
+            }
+            other => panic!("{kind:?}: {other:?}"),
+        }
+    }
+}
+
+/// A divergence between the two readers: the schema takes a header option's `id` as any
+/// single-line string, and only the reader refuses an empty one, under the stage result's field
+/// rules.
+#[test]
+fn only_the_reader_refuses_an_empty_option_id() {
+    for (kind, schema) in kinds() {
+        let mut value = yaml(&with_questions(kind));
+        value["questions"][0]["options"][1]["id"] = Value::from("");
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{kind:?}");
+        match domain(kind, &value) {
+            Err(FrontmatterError::HeaderRules(errors)) => {
+                let fields: Vec<(&str, &Rule)> = errors
+                    .iter()
+                    .map(|error| (error.field.as_str(), &error.rule))
+                    .collect();
+                assert_eq!(
+                    fields,
+                    [("questions[0].options[1].id", &Rule::EmptyId)],
+                    "{kind:?}"
+                );
+            }
+            other => panic!("{kind:?}: {other:?}"),
+        }
+    }
 }
 
 /// A string field named `name`.
@@ -869,6 +971,127 @@ fn only_the_domain_refuses_the_safety_verdict_divergences() {
                 "{kind:?}: {name}"
             );
         }
+    }
+}
+
+/// The schema of `kind`.
+fn schema_of(kind: ArtefactKind) -> Value {
+    kinds()
+        .into_iter()
+        .find_map(|(of, schema)| (of == kind).then_some(schema))
+        .expect("a schema of the kind")
+}
+
+/// The minimal landing sample with one steer verdict of each result.
+fn with_steer_verdicts() -> Value {
+    yaml(
+        &(minimal(ArtefactKind::Landing)
+            + "steer_verdicts:\n\
+               \x20 - { steer: 'https://x/1', result: followed, evidence: Nothing is asked. }\n\
+               \x20 - { steer: 'https://x/2', result: not_followed, evidence: No test of it. }\n\
+               \x20 - { steer: 'https://x/3', result: for_a_person, evidence: It says to wait. }\n"),
+    )
+}
+
+#[test]
+fn both_readers_accept_the_steer_verdicts() {
+    let kind = ArtefactKind::Landing;
+    let schema = schema_of(kind);
+    let value = with_steer_verdicts();
+    assert_eq!(problems(&value, &schema), Vec::<String>::new());
+    let read = domain(kind, &value).expect("the steer verdicts read");
+    assert_eq!(
+        read.steer_verdicts()
+            .expect("a landing document")
+            .iter()
+            .map(|verdict| (verdict.steer.as_str(), verdict.result))
+            .collect::<Vec<_>>(),
+        [
+            ("https://x/1", SteerResult::Followed),
+            ("https://x/2", SteerResult::NotFollowed),
+            ("https://x/3", SteerResult::ForAPerson),
+        ]
+    );
+    let mut null = value;
+    null["steer_verdicts"] = Value::Null;
+    for value in [null, yaml(&minimal(kind))] {
+        assert_eq!(problems(&value, &schema), Vec::<String>::new());
+        let read = domain(kind, &value).expect("an absent or null list reads");
+        assert_eq!(read.steer_verdicts(), Some(&[][..]));
+    }
+}
+
+#[test]
+fn both_readers_refuse_the_steer_verdict_mutations() {
+    let mutations: [EnvelopeMutation; 5] = [
+        ("an unknown key", |verdict| {
+            verdict["extra"] = Value::Bool(true);
+        }),
+        ("no steer", |verdict| {
+            verdict.as_object_mut().expect("a verdict").remove("steer");
+        }),
+        ("no result", |verdict| {
+            verdict.as_object_mut().expect("a verdict").remove("result");
+        }),
+        ("no evidence", |verdict| {
+            verdict
+                .as_object_mut()
+                .expect("a verdict")
+                .remove("evidence");
+        }),
+        ("a line break in the evidence", |verdict| {
+            verdict["evidence"] = Value::from("one\ntwo");
+        }),
+    ];
+    let kind = ArtefactKind::Landing;
+    let schema = schema_of(kind);
+    for (name, mutate) in mutations {
+        let mut value = with_steer_verdicts();
+        mutate(&mut value["steer_verdicts"][0]);
+        assert!(
+            !problems(&value, &schema).is_empty(),
+            "the schema accepts {name}"
+        );
+        domain(kind, &value).expect_err(name);
+    }
+    // an assessment carries none
+    let mut value = yaml(&minimal(ArtefactKind::Assessment));
+    value["steer_verdicts"] = with_steer_verdicts()["steer_verdicts"].clone();
+    assert!(!problems(&value, &schema_of(ArtefactKind::Assessment)).is_empty());
+    domain(ArtefactKind::Assessment, &value).expect_err("an assessment with steer verdicts");
+}
+
+/// A divergence between the two readers: the schema reads a steer verdict's result as any
+/// single-line string and cannot refuse a blank value or a repeated steer.
+#[test]
+fn only_the_domain_refuses_the_steer_verdict_divergences() {
+    let mutations: [EnvelopeMutation; 5] = [
+        ("an unknown result", |verdict| {
+            verdict["result"] = Value::from("unknown");
+        }),
+        ("a hyphenated result", |verdict| {
+            verdict["result"] = Value::from("not-followed");
+        }),
+        ("a blank steer", |verdict| {
+            verdict["steer"] = Value::from(" ");
+        }),
+        ("blank evidence", |verdict| {
+            verdict["evidence"] = Value::from(" ");
+        }),
+        ("a repeated steer", |verdict| {
+            verdict["steer"] = Value::from("https://x/2");
+        }),
+    ];
+    let kind = ArtefactKind::Landing;
+    let schema = schema_of(kind);
+    for (name, mutate) in mutations {
+        let mut value = with_steer_verdicts();
+        mutate(&mut value["steer_verdicts"][0]);
+        assert_eq!(problems(&value, &schema), Vec::<String>::new(), "{name}");
+        assert!(
+            matches!(domain(kind, &value), Err(FrontmatterError::Data(_))),
+            "{name}"
+        );
     }
 }
 

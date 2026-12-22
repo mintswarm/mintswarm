@@ -7,13 +7,29 @@
 //! every message as it arrives, so a directive is acted on at once, never at
 //! the next heartbeat (#156, Q1): it applies `Ack`s, replays on `Resend`,
 //! uploads blobs again on `NeedBlobs`, receipts each directive and aborts the
-//! attempt a `Cancel` names, and aborts as lost an attempt a `HeartbeatAck`
-//! revokes.
+//! attempt a `Cancel` names, aborts as lost an attempt a `HeartbeatAck`
+//! revokes, and takes the assignments of a `ClaimResult`.
 //!
-//! Its timers, the heartbeat and the token refresh at [`REFRESH_MARGIN`]
-//! left, run on a [`ScenarioClock`] that moves only through
-//! [`FakeRunner::advance`], and the client assertions stay on wall time, as
-//! the fake plane checks them.
+//! The runner has one worker unless [`FakeRunner::set_workers`] says
+//! otherwise, and declares the step kinds it takes
+//! ([`FakeRunner::set_step_kinds`]). It claims when [`FakeRunner::claim`] is
+//! called or, with [`FakeRunner::set_auto_claim`] on, keeps one claim open
+//! while a worker is free. It starts each assigned attempt once, refuses a
+//! second attempt of a running job as a duplicate and a step kind it does
+//! not take as unsupported, and stays silent on a `StageJob` it started.
+//!
+//! Its work is simulated: a commit, gates or push step, begun by a
+//! `StepJob` or by [`FakeRunner::start_step`], runs until
+//! [`FakeRunner::release_step`] or the attempt's end, so a cancel or a
+//! revoked lease can land during one. A commit reaches a fake head, gates
+//! report progress, and a push requests a push credential for what its
+//! assignment names and keeps it valid; [`FakeRunner::reject_push`] injects an
+//! authentication rejection.
+//!
+//! Its timers, the heartbeat, the token refresh at [`REFRESH_MARGIN`] left
+//! and the push credential renewal below [`PUSH_RENEWAL_MARGIN`], run on a
+//! [`ScenarioClock`] that moves only through [`FakeRunner::advance`], and the
+//! client assertions stay on wall time, as the fake plane checks them.
 //!
 //! Every message the runner receives passes its receive check first
 //! ([`Receive::receive`]). A refused unary response fails the call with
@@ -23,9 +39,9 @@
 //!
 //! [`FakeRunner::stop`] crashes the runner, keeping its in-memory state or
 //! discarding it; discarding starts a new outbox epoch and forgets the held
-//! attempts, the uploaded blobs and the receipted directives, but keeps the
-//! runner id, the key and the access token. [`FakeRunner::resume`] lets it
-//! connect again.
+//! attempts with their steps, the uploaded blobs and the receipted
+//! directives, but keeps the settings, the runner id, the key and the access
+//! token. [`FakeRunner::resume`] lets it connect again.
 //!
 //! Two gates let a driver order the runner's work against the plane's:
 //! [`FakeRunner::hold_replay`] holds the replay after an accepted `Hello`
@@ -52,21 +68,25 @@ use tonic::{Request, Status, Streaming};
 
 use crate::check::{Receive, ReceiveError, Rule};
 use crate::common::v1::Secret;
-use crate::fakes::plane::{ASSERTION_TYPE, CHUNK_BYTES};
+use crate::fakes::plane::CHUNK_BYTES;
+use crate::fakes::scenarios::WorkStep;
 use crate::runner::v1::runner_service_client::RunnerServiceClient;
 use crate::runner::v1::{
-    AttemptOutcome, AttemptOutcomeKind, AttemptStarted, AuthenticateRequest, BlobPurpose, Claim,
-    ClaimResult, ConnectRequest, ConnectResponse, Directive, DirectiveDisposition,
-    DirectiveReceipt, EventBatch, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted,
-    HelloRejected, HelloRejectionStatus, LoadSummary, PlaneHeldAttempt, Progress, PutBlobHeader,
-    PutBlobRequest, Reauthenticate, RecordPut, RegisterRequest, RunnerEvent, RunnerMode,
-    RunnerState, SessionLimits, StatBlobsRequest, Warning, connect_request, connect_response,
-    directive, hello_ack, lease_state, progress, put_blob_request, runner_event,
+    ASSERTION_TYPE, AttemptOutcome, AttemptOutcomeKind, AttemptStartFailedReason,
+    AuthenticateRequest, BlobPurpose, ClaimResult, ConnectRequest, ConnectResponse, Directive,
+    DirectiveDisposition, DirectiveReceipt, EventBatch, Heartbeat, HeartbeatAck, HeldAttempt,
+    Hello, HelloAccepted, HelloRejected, HelloRejectionStatus, LoadSummary, PlaneHeldAttempt,
+    Progress, PutBlobHeader, PutBlobRequest, Reauthenticate, RecordPut, RegisterRequest,
+    RunnerEvent, RunnerMode, RunnerState, SessionLimits, StatBlobsRequest, Warning,
+    connect_request, connect_response, directive, hello_ack, lease_state, progress,
+    put_blob_request, runner_event,
 };
 
 mod outbox;
+mod work;
 
 pub use outbox::{MAX_BATCH_EVENTS, Outbox};
+pub use work::PUSH_RENEWAL_MARGIN;
 
 /// How long before its access token expires the runner refreshes it: 20
 /// minutes (#156, Q4).
@@ -188,6 +208,10 @@ pub enum AttemptStatus {
     Running,
     /// The runner stopped its work and reported this outcome.
     Aborted(AttemptOutcomeKind),
+    /// The runner finished its work and reported `succeeded`.
+    Succeeded,
+    /// The runner did not start the attempt, for this reason.
+    Refused(AttemptStartFailedReason),
 }
 
 /// An attempt the runner holds.
@@ -199,6 +223,13 @@ pub struct RunnerAttempt {
     pub lease_epoch: u64,
     /// How far it has got.
     pub status: AttemptStatus,
+    /// The head its `StepJob` named or its simulated commits reached, a full
+    /// commit id; `None` without either.
+    pub head: Option<String>,
+    /// The simulated step it is in, if any.
+    pub step: Option<WorkStep>,
+    /// Whether a `StepJob` assigned it.
+    pub step_job: bool,
 }
 
 /// The runner's state at one instant, recorded when a directive arrives and
@@ -287,8 +318,11 @@ pub enum RunnerError {
     NotConnected,
     /// The stream ended before the awaited answer.
     StreamEnded,
-    /// The runner holds no attempt with this id.
+    /// The runner holds no attempt with this id, or the call needs a running
+    /// one.
     UnknownAttempt(String),
+    /// The current step of the attempt with this id does not allow the call.
+    WrongStep(String),
     /// The plane did not answer within [`ANSWER_TIMEOUT`].
     Timeout(&'static str),
     /// The plane answered something the protocol does not allow there.
@@ -312,6 +346,9 @@ impl fmt::Display for RunnerError {
             Self::NotConnected => f.write_str("the runner has no open stream"),
             Self::StreamEnded => f.write_str("the stream ended before the answer"),
             Self::UnknownAttempt(id) => write!(f, "the runner holds no attempt {id}"),
+            Self::WrongStep(id) => {
+                write!(f, "the step of attempt {id} does not allow the call")
+            }
             Self::Timeout(what) => write!(f, "no {what} within {ANSWER_TIMEOUT:?}"),
             Self::Protocol(detail) => write!(f, "protocol violation: {detail}"),
         }
@@ -460,6 +497,17 @@ struct Inner {
     uploads_paused: usize,
     ignored: u64,
     claims: u64,
+    workers: u32,
+    /// The step kinds the runner takes and declares.
+    step_kinds: Vec<i32>,
+    auto_claim: bool,
+    /// The `request_id` of the open automatic claim.
+    open_claim: Option<String>,
+    /// How many credential requests were sent; it numbers the next one and
+    /// is never reset, so no request id is used twice.
+    credential_requests: u64,
+    /// The push of each attempt whose step is one, by attempt id.
+    pushes: BTreeMap<String, work::Push>,
     log: Vec<LogEntry>,
 }
 
@@ -601,28 +649,34 @@ impl Inner {
         }
     }
 
-    /// Stops the attempt's work and appends its outcome.
-    fn abort(&mut self, attempt_id: &str, kind: AttemptOutcomeKind, at: SystemTime) {
+    /// Ends the running attempt's work and appends its outcome, with the head
+    /// it reached, then claims again if due.
+    fn end(&mut self, attempt_id: &str, kind: AttemptOutcomeKind, at: SystemTime) {
         let Some(attempt) = self.attempts.get_mut(attempt_id) else {
             return;
         };
         if attempt.status != AttemptStatus::Running {
             return;
         }
-        attempt.status = AttemptStatus::Aborted(kind);
-        let (job_id, lease_epoch) = (attempt.job_id.clone(), attempt.lease_epoch);
+        attempt.status = match kind {
+            AttemptOutcomeKind::Succeeded => AttemptStatus::Succeeded,
+            kind => AttemptStatus::Aborted(kind),
+        };
+        attempt.step = None;
+        self.pushes.remove(attempt_id);
         let event = fenced_event(
-            &job_id,
+            &attempt.job_id,
             attempt_id,
-            lease_epoch,
+            attempt.lease_epoch,
             at,
             runner_event::Body::Outcome(AttemptOutcome {
                 kind: kind.into(),
                 reason: String::new(),
-                head: None,
+                head: attempt.head.clone(),
             }),
         );
         self.append(event);
+        self.keep_claim();
     }
 
     /// Aborts as lost every running attempt the plane does not hold for the
@@ -640,7 +694,7 @@ impl Inner {
             .map(|(id, _)| id.clone())
             .collect();
         for id in stale {
-            self.abort(&id, AttemptOutcomeKind::Lost, at);
+            self.end(&id, AttemptOutcomeKind::Lost, at);
         }
     }
 
@@ -676,7 +730,7 @@ impl Inner {
             }),
         ));
         if let Some(attempt_id) = cancelled {
-            self.abort(&attempt_id, AttemptOutcomeKind::Cancelled, at);
+            self.end(&attempt_id, AttemptOutcomeKind::Cancelled, at);
         }
         self.log.push(LogEntry::ReceiptSent(self.moment(&id, at)));
     }
@@ -799,16 +853,16 @@ impl Shared {
                             .get(&lease.attempt_id)
                             .is_some_and(|attempt| attempt.lease_epoch == lease.lease_epoch)
                     {
-                        inner.abort(&lease.attempt_id, AttemptOutcomeKind::Lost, now);
+                        inner.end(&lease.attempt_id, AttemptOutcomeKind::Lost, now);
                     }
                 }
                 inner.heartbeat_acks += 1;
                 inner.last_heartbeat_ack = Some(ack);
             }
             Body::Reauthenticated(_) => inner.reauthenticated += 1,
+            Body::ClaimResult(result) => inner.on_claim_result(&result, now),
+            Body::CredentialResponse(response) => inner.on_credential(&response),
             Body::HelloAck(_)
-            | Body::ClaimResult(_)
-            | Body::CredentialResponse(_)
             | Body::HeadRecorded(_)
             | Body::PermissionAcknowledgement(_)
             | Body::PermissionAnswered(_)
@@ -1001,6 +1055,8 @@ impl FakeRunner {
             acked: watch::Sender::new(0),
             inner: Mutex::new(Inner {
                 protocol_minor,
+                workers: 1,
+                step_kinds: work::DEFAULT_STEP_KINDS.map(i32::from).to_vec(),
                 ..Inner::default()
             }),
         })))
@@ -1021,14 +1077,18 @@ impl FakeRunner {
     ///
     /// Returns the call's status or the response's receive-check refusal.
     pub async fn register(&self) -> Result<String, RunnerError> {
+        let (protocol_minor, workers_total) = {
+            let inner = self.lock();
+            (inner.protocol_minor, inner.workers)
+        };
         let request = RegisterRequest {
             registration_token: Some(Secret {
                 value: self.0.registration_token.clone(),
             }),
             public_key: self.0.key.public_key.to_vec(),
             runner_version: RUNNER_VERSION.to_owned(),
-            protocol_minor: self.lock().protocol_minor,
-            workers_total: 1,
+            protocol_minor,
+            workers_total,
             ..RegisterRequest::default()
         };
         let response = self.0.client.clone().register(request).await?.into_inner();
@@ -1132,7 +1192,8 @@ impl FakeRunner {
     /// On acceptance the runner takes `acked_seq` as acknowledged, aborts as
     /// lost each attempt the plane does not hold at its epoch, receipts the
     /// pending directives, starts its reader task, and replays from
-    /// `acked_seq + 1` unless the replay is held.
+    /// `acked_seq + 1` unless the replay is held. It then requests again the
+    /// push credentials that are due, and makes the automatic claim.
     ///
     /// # Errors
     ///
@@ -1174,7 +1235,8 @@ impl FakeRunner {
                 outbox_epoch: inner.outbox.epoch().to_owned(),
                 first_unacked_seq: inner.outbox.first_unacked_seq(),
                 last_seq: inner.outbox.last_seq(),
-                workers_total: 1,
+                workers_total: inner.workers,
+                step_kinds: inner.step_kinds.clone(),
                 mode: RunnerMode::Worker.into(),
                 held_attempts: inner.held(),
                 ..Hello::default()
@@ -1268,11 +1330,17 @@ impl FakeRunner {
             reader: Some(Reader { task, abandon }),
         });
         inner.next_heartbeat = Some(now + heartbeat_every);
+        // The plane dropped the open claims and the held push requests with
+        // the old stream.
+        inner.open_claim = None;
+        inner.forget_push_requests();
         inner.reconcile(&accepted.held_attempts, now);
         for directive in &accepted.pending_directives {
             inner.on_directive(directive, now);
         }
         inner.pump();
+        inner.renew_pushes(now);
+        inner.keep_claim();
         Ok(accepted)
     }
 
@@ -1291,28 +1359,6 @@ impl FakeRunner {
         }
         inner.pump();
         inner.outbox.last_seq()
-    }
-
-    /// Holds `attempt_id` of `job_id` under `lease_epoch` and appends its
-    /// `attempt_started`; returns that event's `seq`.
-    pub fn hold_attempt(&self, job_id: &str, attempt_id: &str, lease_epoch: u64) -> u64 {
-        let now = self.0.clock.now();
-        let mut inner = self.lock();
-        inner.attempts.insert(
-            attempt_id.to_owned(),
-            RunnerAttempt {
-                job_id: job_id.to_owned(),
-                lease_epoch,
-                status: AttemptStatus::Running,
-            },
-        );
-        inner.append(fenced_event(
-            job_id,
-            attempt_id,
-            lease_epoch,
-            now,
-            runner_event::Body::Started(AttemptStarted {}),
-        ))
     }
 
     /// Appends a `Progress` event of the held `attempt_id`, fenced with
@@ -1377,20 +1423,15 @@ impl FakeRunner {
         self.lock().outbox.skip_next();
     }
 
-    /// Sends a `Claim` for one slot and returns its `request_id`.
+    /// Sends a `Claim` for one slot and returns its `request_id`. Unlike an
+    /// automatic claim it asks for no free worker, and the runner starts the
+    /// assignment it brings even without one.
     ///
     /// # Errors
     ///
     /// Returns [`RunnerError::NotConnected`] without an open stream.
     pub fn claim(&self) -> Result<String, RunnerError> {
-        let mut inner = self.lock();
-        inner.claims += 1;
-        let request_id = format!("claim-{}", inner.claims);
-        inner.send(connect_request::Body::Claim(Claim {
-            request_id: request_id.clone(),
-            slots: 1,
-        }))?;
-        Ok(request_id)
+        self.lock().send_claim()
     }
 
     /// Waits for the `ClaimResult` of `request_id`.
@@ -1429,11 +1470,12 @@ impl FakeRunner {
             let mut inner = self.lock();
             let before = inner.heartbeat_acks;
             let held = inner.held();
+            let (workers_free, workers_total) = (inner.workers_free(), inner.workers);
             let last_seq = inner.outbox.last_seq();
             inner.send(connect_request::Body::Heartbeat(Heartbeat {
                 state: RunnerState::Online.into(),
-                workers_free: 1,
-                workers_total: 1,
+                workers_free,
+                workers_total,
                 load: Some(LoadSummary::default()),
                 held,
                 last_seq,
@@ -1477,8 +1519,10 @@ impl FakeRunner {
 
     /// Moves the runner's clock forward by `by` and runs the timers that fall
     /// due, awaiting each answer: an in-stream token refresh when
-    /// [`REFRESH_MARGIN`] or less is left, then a heartbeat. Without an open
-    /// stream no timer runs; the token is refreshed at the next connect.
+    /// [`REFRESH_MARGIN`] or less is left, then a heartbeat. Then it sends the
+    /// push credential requests that are due, without awaiting their answers,
+    /// as a plane may hold them. Without an open stream no timer runs; the
+    /// token is refreshed at the next connect.
     ///
     /// # Errors
     ///
@@ -1500,6 +1544,8 @@ impl FakeRunner {
         if due {
             self.heartbeat().await?;
         }
+        let now = self.0.clock.now();
+        self.lock().renew_pushes(now);
         Ok(())
     }
 
@@ -1579,6 +1625,7 @@ impl FakeRunner {
             inner.attempts.clear();
             inner.blobs.clear();
             inner.receipted.clear();
+            inner.pushes.clear();
         }
         inner.log.push(LogEntry::Stopped(mode));
         self.0.publish_acked(&inner);

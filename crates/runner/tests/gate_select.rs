@@ -1146,3 +1146,85 @@ fn a_merge_base_without_the_setup_file_is_unusable() {
     assert!(fixture.dir().join(SETUP).is_file());
     assert_unusable(&fixture.run(&["--base", &root, "--head", &head]), "no ");
 }
+
+// --- the git status warning ----------------------------------------------------------------------
+
+/// A made-up credential of letters alone, with letters outside `a`–`f`, so that no id or number
+/// rule could catch it.
+const MADE_UP: &str = "ponyxmadeupwordsecret";
+
+/// The real git's absolute path, from the test's own `PATH`.
+fn real_git() -> std::path::PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git is on PATH")
+}
+
+#[test]
+fn a_failed_git_status_is_logged_without_a_quoted_value() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let (base, head) = fixture.change(&["a/x"]);
+    let (_cache, cache) = cache_dir();
+    // A `git` first on PATH: `status` prints our own message, with an apostrophe before the
+    // quoted made-up credential, and exits 128; any other command runs the real git.
+    let wrapper = TempDir::new().expect("a wrapper directory");
+    let message = wrapper.path().join("message");
+    fs::write(
+        &message,
+        format!("fatal: our test config's value '{MADE_UP}' is bad\n"),
+    )
+    .expect("the message is written");
+    let git = wrapper.path().join("git");
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+             if [ \"$a\" = status ]; then cat '{message}' >&2; exit 128; fi\n\
+             done\n\
+             exec '{real}' \"$@\"\n",
+            message = message.display(),
+            real = real_git().display(),
+        ),
+    )
+    .expect("the wrapper is written");
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).expect("the wrapper runs");
+    let path = std::env::join_paths(std::iter::once(wrapper.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").expect("PATH")),
+    ))
+    .expect("a PATH");
+
+    let output = Command::new(BIN)
+        .args(["tool", "gate-select", "--worktree", "."])
+        .args(["--base", &base, "--head", &head, "--cache", &cache])
+        .current_dir(fixture.dir())
+        .env_remove("GIT_DIR")
+        .env("PATH", path)
+        .output()
+        .expect("mintswarm-runner runs");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "stdout is empty");
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    assert!(!stderr.contains(MADE_UP), "{stderr}");
+    let (first, rest) = stderr.split_once('\n').expect("a first line");
+    let warning: Value = serde_json::from_str(first).unwrap_or_else(|_| panic!("{stderr}"));
+    assert_eq!(warning["level"], "WARN", "{stderr}");
+    assert_eq!(
+        warning["target"], "mintswarm_runner::tool::gate_select::checkout",
+        "{stderr}"
+    );
+    assert_eq!(warning["message"], "git status failed", "{stderr}");
+    assert!(
+        warning["stderr"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{stderr}"
+    );
+    assert_eq!(rest.lines().count(), 1, "{stderr}");
+    assert!(rest.starts_with("gate-select: the VCS failed"), "{stderr}");
+}

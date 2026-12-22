@@ -4317,7 +4317,7 @@ sed 's/^9\. \*\*Plan approval:\*\* /&`assign-approvers.py assign <issue> plan --
   "$here/README.md" >"$sandbox/README-keeper.md"
 check "the keeper check fails on a bee plan assign" \
   fails_saying "a bee wait or release" readme_keeper_waits "$sandbox/README-keeper.md"
-sed "s|and assign the PR as the keeper with \`$keeper_config |and assign the PR as the keeper with \`|" \
+sed "/^10\. \*\*/,/^11\. \*\*/s|assign the PR as the keeper with \`$keeper_config |assign the PR as the keeper with \`|" \
   "$here/README.md" >"$sandbox/README-keeper.md"
 check "the keeper check fails on step 10's PR assign without the keeper's config" \
   fails_saying "not run as the keeper" readme_keeper_waits "$sandbox/README-keeper.md"

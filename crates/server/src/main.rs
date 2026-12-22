@@ -12,12 +12,14 @@ use mintswarm_config::{PlaneConfig, load_plane_config};
 use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
+use mintswarm_domain::process_log;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
     CheckRunState, Clock, GITHUB_API, GITHUB_WEB, KeyStore, KeyStoreEnv, RetryPolicy, Tools,
 };
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render;
+use mintswarm_rules::render::message::Messages;
 use mintswarm_server::assign::{self, ReasonArg};
 use mintswarm_server::check;
 use mintswarm_server::check_run;
@@ -26,7 +28,6 @@ use mintswarm_server::comment;
 use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::pr;
-use mintswarm_server::process_log;
 use mintswarm_server::reclassify;
 use mintswarm_server::request_review;
 use mintswarm_server::review;
@@ -177,8 +178,13 @@ struct ApprovalsArgs {
 /// The `approvals` subcommands.
 #[derive(Debug, Subcommand)]
 enum ApprovalsAction {
-    /// Print the Commands section of an approval package of CONTEXT, as the plane renders it,
-    /// reading nothing: exit 0, or 2 for any other context
+    /// Print the Commands section of an approval package of CONTEXT, rendered by the template
+    /// `commands.md`: the default built in, or the edited one under
+    /// `pipelines/templates/messages/` of --definitions, read now. An edited template that is
+    /// missing gives the default; one that cannot be read, does not parse, does not render or
+    /// drops or moves a line code reads back gives the default with one
+    /// `mintswarm-server approvals: ` line on stderr. Reads nothing else: exit 0, or 2 for any
+    /// other context or a default that does not render
     Commands(ApprovalsCommandsArgs),
 }
 
@@ -188,6 +194,9 @@ struct ApprovalsCommandsArgs {
     /// The package's context
     #[arg(value_enum)]
     context: PackageContext,
+    /// A project's definitions directory, whose edited message templates are used
+    #[arg(long, value_name = "DIR")]
+    definitions: Option<PathBuf>,
 }
 
 /// An approval package's context.
@@ -1459,9 +1468,27 @@ fn run_approvals(args: ApprovalsArgs) -> ExitCode {
             PackageContext::Design => PackageKind::Design,
             PackageContext::Decomposition => PackageKind::Decomposition,
         };
+        let messages = match &commands.definitions {
+            Some(definitions) => Messages::read(definitions),
+            None => Messages::builtin(),
+        };
+        let mut faults: Vec<String> = messages.faults().iter().map(ToString::to_string).collect();
+        let section = match render::commands(&messages, kind) {
+            Ok(section) => section,
+            Err(fault) => {
+                eprintln!(
+                    "mintswarm-server approvals: the Commands section does not render: {fault}"
+                );
+                return ExitCode::from(state_sync::REFUSED);
+            }
+        };
+        faults.extend(section.fault.iter().map(ToString::to_string));
+        for fault in faults {
+            eprintln!("mintswarm-server approvals: {fault}");
+        }
         let mut stdout = std::io::stdout().lock();
         if stdout
-            .write_all(render::commands(kind).as_bytes())
+            .write_all(section.text.as_bytes())
             .and_then(|()| stdout.flush())
             .is_err()
         {

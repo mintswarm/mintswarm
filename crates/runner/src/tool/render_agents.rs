@@ -1,8 +1,8 @@
 //! `mintswarm-runner tool render-agents --worktree DIR [--check]`, the port of
 //! `.mintswarm/dogfood/render-agents.py`.
 //!
-//! It renders every stage under `.mintswarm/stages/` of the job's worktree (`README.md`
-//! aside), with the fragments it includes from `.mintswarm/stages/fragments/`, as the Claude
+//! It renders every stage under `.mintswarm/pipelines/agents/` of the job's worktree (`README.md`
+//! and a `.md` that does not open with a `---` line, such as a pack agent fragment, aside), with the fragments it includes from `.mintswarm/pipelines/fragments/`, as the Claude
 //! agent of [`crate::harness::claude`] whose header names [`GENERATOR`], so the agents it writes
 //! are the ones `tool check sync` checks.
 //!
@@ -31,16 +31,16 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{StageFrontmatter, parse_stage_definition};
+use mintswarm_config::{StageFrontmatter, opens_with_frontmatter, parse_stage_definition};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::io_phrase::{read_phrase, write_phrase};
 
 use super::atomic_write;
 use crate::harness::claude::{
-    AGENT_PREFIX, FRAGMENTS, GENERATOR, JOB_AGENT_PREFIX, STAGE_README, claude_agent,
-    first_difference, markdown_files, sources, spliced,
+    AGENT_PREFIX, GENERATOR, JOB_AGENT_PREFIX, STAGE_README, claude_agent, first_difference,
+    markdown_files, sources, spliced,
 };
-use crate::harness::render::STAGES_DIR;
+use crate::harness::render::{FRAGMENTS_DIR, STAGES_DIR};
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool render-agents --worktree DIR [--check]";
@@ -117,17 +117,25 @@ pub(crate) fn render(cwd: &Path) -> Result<Vec<(PathBuf, String)>, Unusable> {
         .collect())
 }
 
-/// Every stage of the job's worktree in name order, `README.md` aside, parsed and with its
-/// fragments spliced in. A stage named `job-*`, a stage that cannot be used and a fragment no
+/// Every stage of the job's worktree in name order, `README.md` and a file that does not open
+/// with a `---` line aside, parsed and with its fragments spliced in. A stage named `job-*`, a stage that cannot be used and a fragment no
 /// stage includes are refused.
 pub(crate) fn stages(cwd: &Path) -> Result<Vec<Stage>, Unusable> {
     let stage_dir = Path::new(STAGES_DIR);
-    let fragments_dir = stage_dir.join(FRAGMENTS);
-    let stage_files: Vec<String> = markdown_files(&cwd.join(stage_dir), true)
+    let fragments_dir = Path::new(FRAGMENTS_DIR);
+    let mut stage_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for file in markdown_files(&cwd.join(stage_dir), true)
         .map_err(|error| cannot_read(stage_dir, &error))?
-        .into_iter()
-        .filter(|file| file != STAGE_README)
-        .collect();
+    {
+        if file == STAGE_README {
+            continue;
+        }
+        let path = stage_dir.join(&file);
+        let bytes = std::fs::read(cwd.join(&path)).map_err(|error| cannot_read(&path, &error))?;
+        if opens_with_frontmatter(&bytes) {
+            stage_files.push((file, bytes));
+        }
+    }
     if stage_files.is_empty() {
         return Err(Unusable::new(format!(
             "no stage definitions in {STAGES_DIR}"
@@ -135,7 +143,7 @@ pub(crate) fn stages(cwd: &Path) -> Result<Vec<Stage>, Unusable> {
     }
     let mut included: BTreeSet<String> = BTreeSet::new();
     let mut stages = Vec::new();
-    for file in &stage_files {
+    for (file, bytes) in &stage_files {
         let stage = file.strip_suffix(".md").unwrap_or(file);
         let path = stage_dir.join(file);
         if stage.starts_with(JOB_STAGE_PREFIX) {
@@ -145,21 +153,20 @@ pub(crate) fn stages(cwd: &Path) -> Result<Vec<Stage>, Unusable> {
                 path.display()
             )));
         }
-        let bytes = std::fs::read(cwd.join(&path)).map_err(|error| cannot_read(&path, &error))?;
-        let (frontmatter, body) = parse_stage_definition(stage, &bytes)
+        let (frontmatter, body) = parse_stage_definition(stage, bytes)
             .map_err(|error| Unusable::new(format!("{}: {error}", path.display())))?;
         included.extend(frontmatter.includes.iter().cloned());
-        let (frontmatter, body) = spliced(cwd, &fragments_dir, &bytes, frontmatter, &body)
+        let (frontmatter, body) = spliced(cwd, fragments_dir, bytes, frontmatter, &body)
             .map_err(|error| Unusable::new(format!("{}: {error}", path.display())))?;
-        let sources = sources(stage_dir, &frontmatter);
+        let sources = sources(stage_dir, fragments_dir, &frontmatter);
         stages.push(Stage {
             frontmatter,
             body,
             sources,
         });
     }
-    let fragments = markdown_files(&cwd.join(&fragments_dir), true)
-        .map_err(|error| cannot_read(&fragments_dir, &error))?;
+    let fragments = markdown_files(&cwd.join(fragments_dir), true)
+        .map_err(|error| cannot_read(fragments_dir, &error))?;
     for file in fragments {
         let name = file.strip_suffix(".md").unwrap_or(&file);
         if !included.contains(name) {

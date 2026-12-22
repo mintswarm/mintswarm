@@ -21,10 +21,10 @@ use mintswarm_domain::gate_report::{GateReportData, GateReportStatus, GateReport
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::records::ReviewVerdict;
 use mintswarm_domain::{
-    AddressData, DataFrontmatter, Finding, FindingResponse, ReviewResultData, Severity,
-    review::Response,
+    AddressData, Finding, FindingResponse, ReviewResultData, Severity, review::Response,
 };
 use mintswarm_proto::control::v1 as pb;
+use mintswarm_proto::frontmatter::DataFrontmatter;
 use mintswarm_proto::runner::v1 as runner;
 use mintswarm_rules::frontmatter::read_data_document;
 use prost::Message;
@@ -63,11 +63,11 @@ pub(crate) struct ReviewLogFilter {
     pub(crate) recorded_after: Option<std::time::SystemTime>,
 }
 
-/// A runs store error: `UNAVAILABLE` when no connection could be had or it closed, `INTERNAL`
-/// for any other, a stored value that does not read included.
+/// A runs store error: `UNAVAILABLE` when no connection could be had, it closed or the database
+/// did not answer in time, `INTERNAL` for any other, a stored value that does not read included.
 fn runs_error(failure: PgRunsError) -> Status {
     let unreachable = match &failure {
-        PgRunsError::Pool(_) => true,
+        PgRunsError::Pool(_) | PgRunsError::Unanswered(_) => true,
         PgRunsError::Postgres(error) => error.is_closed(),
         _ => false,
     };
@@ -455,5 +455,27 @@ impl<D, Q: ReviewLogReads> ObserveService<D, Q> {
             entries: entries.into_iter().map(|(_, entry)| entry).collect(),
             next_page_token,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tonic::Code;
+    use tonic_types::StatusExt;
+
+    use super::runs_error;
+    use crate::queue::Unanswered;
+    use crate::runs::PgRunsError;
+
+    #[test]
+    fn a_read_with_no_answer_is_unavailable() {
+        let status = runs_error(PgRunsError::Unanswered(Unanswered::Statement(
+            Duration::from_secs(30),
+        )));
+        assert_eq!(status.code(), Code::Unavailable);
+        let reason = status.get_details_error_info().map(|info| info.reason);
+        assert_eq!(reason.as_deref(), Some("DATABASE_UNAVAILABLE"));
     }
 }

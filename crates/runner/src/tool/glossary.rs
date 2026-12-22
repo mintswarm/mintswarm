@@ -26,7 +26,7 @@
 //!
 //! `--changes-from` takes the changes from an approved stage artefact instead (an analysis, a
 //! design document or a plan): its frontmatter's `glossary` key, as
-//! `.mintswarm/stages/fragments/glossary.md` defines it, holds the changes in the changes file's
+//! `.mintswarm/pipelines/fragments/glossary.md` defines it, holds the changes in the changes file's
 //! format. The frontmatter is read through `mintswarm_rules::frontmatter::read`, which `tool
 //! plan-decision` shares to list a plan's changes, before anything else, token included. Empty
 //! `terms` and `remove` print that there is nothing to propose and exit 0, committing and pushing
@@ -41,11 +41,13 @@ use std::sync::Arc;
 
 use mintswarm_domain::glossary::{self, Changes, FILE};
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::Credential;
-use mintswarm_domain::vcs::{BranchName, Identity, PushOutcome, Remote, RemoteHead, RepoPath, Vcs};
+use mintswarm_domain::vcs::{
+    self, BranchName, Identity, PushOutcome, Remote, RemoteHead, RepoPath, Vcs,
+};
 use mintswarm_github::{Clock, ContentLimiter, GITHUB_API, PullWrites};
 use mintswarm_glossary::changes::parse_changes;
 use mintswarm_glossary::{apply, body, decode, title};
+use mintswarm_proto::frontmatter::KindFrontmatter;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::frontmatter;
 
@@ -245,18 +247,19 @@ fn propose(
             &who,
         )
         .map_err(|e| e.to_string())?;
-    let credential = Credential {
-        token: token.expose().to_owned(),
-        expires_at: String::new(),
-        permissions: Vec::new(),
-    };
     let remote = Remote {
         name: "origin".to_owned(),
         url: format!("https://github.com/{owner}/{name}.git"),
     };
     let branch = BranchName(request.branch.clone());
     match store
-        .push(&branch, &commit, RemoteHead::Absent, &remote, &credential)
+        .push(
+            &branch,
+            &commit,
+            RemoteHead::Absent,
+            &remote,
+            vcs::Token::new(token.expose()),
+        )
         .map_err(|e| e.to_string())?
     {
         PushOutcome::Pushed(_) => {}
@@ -295,12 +298,10 @@ fn propose(
 fn artefact_changes(path: &str) -> Result<Changes, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let document = frontmatter::read(&text).map_err(|e| format!("{path}: {e}"))?;
-    let kind = document.frontmatter.header().artefact;
+    let kind = document.frontmatter.kind();
     let carries = matches!(
         document.frontmatter,
-        mintswarm_domain::KindFrontmatter::Analysis(_)
-            | mintswarm_domain::KindFrontmatter::Design(_)
-            | mintswarm_domain::KindFrontmatter::Plan(_)
+        KindFrontmatter::Analysis(_) | KindFrontmatter::Design(_) | KindFrontmatter::Plan(_)
     );
     if !carries {
         return Err(format!(

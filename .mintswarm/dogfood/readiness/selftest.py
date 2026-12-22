@@ -93,6 +93,10 @@ Checks:
   gate exits 2 with no verdict and leaves no process, worktree or
   directory; after every run `git worktree list --porcelain` is what it was
   before and the check's TMPDIR is empty;
+- gate words: the 22 form cases of the plan floor's gate_words (20 forms
+  that name a file and 2 that must not) run against check.py's gate_words
+  on a one-gate config, check.py loaded as a module for them, beside the
+  subprocess runs, with no bytecode written;
 - standard library: every import of check.py and selftest.py is in a fixed
   allowlist of standard-library modules, and both parse as Python 3.9 with
   no `X | Y` annotations.
@@ -103,6 +107,7 @@ when all passed.
 
 import ast
 import copy
+import importlib.util
 import json
 import os
 import shutil
@@ -182,7 +187,7 @@ AGENT_SOURCE = (
 )
 AGENT_RENDERED = (
     b"---\n"
-    b"# Generated from .mintswarm/stages/probe.md by .mintswarm/dogfood/render-agents.py; do not edit.\n"
+    b"# Generated from .mintswarm/pipelines/agents/probe.md by .mintswarm/dogfood/render-agents.py; do not edit.\n"
     b"name: msw-probe\n"
     b'description: "mintswarm probe stage. Reads the repository."\n'
     b"tools: Read, Bash\n"
@@ -202,7 +207,7 @@ FRAGMENT_SOURCE = (
 )
 FRAGMENT_RENDERED = (
     b"---\n"
-    b"# Generated from .mintswarm/stages/probe.md and .mintswarm/stages/fragments/shared.md"
+    b"# Generated from .mintswarm/pipelines/agents/probe.md and .mintswarm/pipelines/fragments/shared.md"
     b" by .mintswarm/dogfood/render-agents.py; do not edit.\n"
     b"name: msw-probe\n"
     b'description: "mintswarm probe stage. Reads the repository."\n'
@@ -251,7 +256,13 @@ def ready_config() -> dict:
         },
         "components": {
             "agents": {
-                "paths": [".claude/agents/**", ".mintswarm/stages.md", ".mintswarm/stages/**", ".mintswarm/dogfood/**"]
+                "paths": [
+                    ".claude/agents/**",
+                    ".mintswarm/stages.md",
+                    ".mintswarm/pipelines/agents/**",
+                    ".mintswarm/pipelines/fragments/**",
+                    ".mintswarm/dogfood/**",
+                ]
             },
             "code": {"paths": ["src/**", "tests/**"], "reviewers": ["@coder"]},
             "docs": {"paths": ["docs/**", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "README.md"]},
@@ -300,7 +311,7 @@ def ready_files() -> dict:
         "src/main.py": b"print('main')\n",
         "tests/test_ok.py": b"print('ok')\n",
         ".mintswarm/stages.md": b"# Stage conventions\n",
-        ".mintswarm/stages/probe.md": AGENT_SOURCE,
+        ".mintswarm/pipelines/agents/probe.md": AGENT_SOURCE,
         ".claude/agents/msw-probe.md": AGENT_RENDERED,
         RENDERER_PATH: RENDERER.read_bytes(),
     }
@@ -833,15 +844,15 @@ GAP_CASES = [
     ),
     (
         "a broken stage source",
-        m_file(".mintswarm/stages/probe.md", b"no frontmatter\n"),
+        m_file(".mintswarm/pipelines/agents/probe.md", b"---\nno frontmatter\n"),
         {"agents-drift"},
-        {"agents-drift": ".mintswarm/stages/probe.md: must start with a '---' line"},
+        {"agents-drift": ".mintswarm/pipelines/agents/probe.md:2: expected 'key: value'"},
     ),
     (
         "a stage including a fragment the ref lacks",
-        m_file(".mintswarm/stages/probe.md", FRAGMENT_SOURCE),
+        m_file(".mintswarm/pipelines/agents/probe.md", FRAGMENT_SOURCE),
         {"agents-drift"},
-        {"agents-drift": "includes fragment `shared`, but .mintswarm/stages/fragments/shared.md does not exist"},
+        {"agents-drift": "includes fragment `shared`, but .mintswarm/pipelines/fragments/shared.md does not exist"},
     ),
     (
         "no gates",
@@ -1831,10 +1842,15 @@ READY_CASES = [
     (
         "a stage including a fragment",
         m_all(
-            m_file(".mintswarm/stages/probe.md", FRAGMENT_SOURCE),
-            m_file(".mintswarm/stages/fragments/shared.md", b"Shared instructions.\n"),
+            m_file(".mintswarm/pipelines/agents/probe.md", FRAGMENT_SOURCE),
+            m_file(".mintswarm/pipelines/fragments/shared.md", b"Shared instructions.\n"),
             m_file(".claude/agents/msw-probe.md", FRAGMENT_RENDERED),
         ),
+        {},
+    ),
+    (
+        "a markdown file without frontmatter beside the stages",
+        m_file(".mintswarm/pipelines/agents/triage.md", b"Pack agent instructions, not a stage.\n"),
         {},
     ),
     ("a ref without render-agents.py", m_no_renderer, {"agents-drift": "not applicable: the ref has no"}),
@@ -2323,6 +2339,54 @@ def check_sigterm(sb: Sandbox, before: str) -> None:
     )
 
 
+# --- gate words ------------------------------------------------------------------
+
+# The cases of the plan floor's gate_words: the form, the command and the file it names.
+GATE_WORD_FORMS = (
+    ("after a `cd` and a `..`", "cd web && node ../mcp/x.mjs", "mcp/x.mjs"),
+    ("after a `cd` back", "cd web/apps && cd .. && node run.mjs", "web/run.mjs"),
+    ("through a `..` at the root", "node web/../mcp/x.mjs", "mcp/x.mjs"),
+    ("with a `.` and an empty segment", "bash tools/.//x.sh", "tools/x.sh"),
+    ("after a `cd` that a semicolon ends", "cd web; node run.mjs", "web/run.mjs"),
+    ("before a semicolon", "bash tools/x.sh; true", "tools/x.sh"),
+    ("before an ampersand without a space", "bash tools/x.sh&& true", "tools/x.sh"),
+    ("after a pipe without a space", "true |tools/x.sh", "tools/x.sh"),
+    ("in a subshell", "(cd web && node run.mjs)", "web/run.mjs"),
+    ("in a second subshell", "(cd web && node a.mjs) && (cd mcp && node run.mjs)", "mcp/run.mjs"),
+    ("in the directory of a closed subshell", "(cd web && true) && node run.mjs", "web/run.mjs"),
+    ("after a quoted closing parenthesis", "(cd web && echo ')' && node run.mjs)", "web/run.mjs"),
+    ("after an escaped closing parenthesis", "(cd web && find . \\) && node run.mjs)", "web/run.mjs"),
+    ("in a case branch", "(cd web && case $X in a) node run.mjs;; esac)", "web/run.mjs"),
+    ("after a quoted opening parenthesis", "(cd web && echo '(') && (cd mcp && node run.mjs)", "mcp/run.mjs"),
+    ("whose name is shell punctuation", "cat '(&)'", "(&)"),
+    ("that a redirection reads", "cat <tools/x.txt", "tools/x.txt"),
+    ("that a redirection writes", "true >>tools/x.txt", "tools/x.txt"),
+    ("as an option's value", "tool --config=tools/x.yaml", "tools/x.yaml"),
+    ("as an option's value after a `cd`", "cd web && tool --config=../tools/x.yaml", "tools/x.yaml"),
+)
+
+# The forms that name no file: the form, the command and the file it must not name.
+GATE_WORD_NON_FORMS = (
+    ("outside the repository", "cd web && node ../../mcp/x.mjs", "mcp/x.mjs"),
+    ("whose quoted name holds a semicolon", "bash 'tools/x.sh;y'", "tools/x.sh"),
+)
+
+
+def check_gate_words() -> None:
+    """check.py's gate_words, loaded in-process with the checkout's plan floor, on every form case."""
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to check.py
+    spec = importlib.util.spec_from_file_location("msw_readiness_check", CHECK)
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    check.load_helpers(False)
+    cases = [(form, command, named, True) for form, command, named in GATE_WORD_FORMS]
+    cases += [(form, command, named, False) for form, command, named in GATE_WORD_NON_FORMS]
+    for form, command, named, wanted in cases:
+        words = check.gate_words({"pipeline": {"gates": {"run": [{"name": "x", "command": command}]}}})
+        verb = "names" if wanted else "does not name"
+        T.check(f"gate words: a file {form} {verb} {named}", (named in words) == wanted, f"{command!r}: {words}")
+
+
 # --- standard library -------------------------------------------------------------
 
 
@@ -2391,6 +2455,7 @@ def main() -> int:
         check_run_gates(sb, ready)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    check_gate_words()
     check_sources()
     print(f"{T.passed} passed, {T.failed} failed")
     return 0 if T.failed == 0 else 1

@@ -6,10 +6,10 @@
 #   on each waived one the judge lists).
 #   Then the decomposition artefact and its assessment artefact, published from their result
 #   records through the publish helper, the analysis published again from its result record (which
-#   reuses its round), the verdict, the package with the decomposition's sha256 from its binding
-#   line, the binding list of the decomposition's and the analysis's binding lines and the related
-#   list rendered by `tool frontmatter render --key related` and the Commands section
-#   `mintswarm-server approvals commands decomposition` prints, the keeper's
+#   reuses its round), the verdict, the package, which is the template packages/decomposition.md
+#   rendered over the data package.py gathers, as a decomposition for the maintainer has it
+#   (package-record.sh), and which opens with the decomposition's sha256 from its binding line and the
+#   binding list of the decomposition's and the analysis's binding lines, the keeper's
 #   `decomposition approved` record, the release, the children and `implementing` (Session
 #   procedure, step 11). The children are filed by `mintswarm-server tool file-tickets`, the plane's
 #   file_tickets built-in, as the keeper; each `fact` line it prints is recorded with `tool fact
@@ -17,17 +17,27 @@
 #   non-zero exit, or a third partial, leaves the issue escalated. Last, the package's
 #   decision_requested, the record's decision_taken by a delegated actor and the root of the
 #   decomposed issue, ending at the record's created_at.
+# The sha256 of the decomposition goes to outputs/assessment.decomposition.sha256 once the floor has run:
+#   it binds the saved assessment to it, for package-post.sh. An assessment refused before that, as
+#   unsafe-verdict or missing-verdict, is bound to nothing.
+# An assessment belongs to the decomposition it was first given for: outputs/assessment.decompositions
+#   keeps a line for each, the sha256 of the assessment without its white space and the decomposition's.
+#   Given again for another decomposition, it is refused, with the saved assessment and its binding kept.
+# A package that does not render exits 2 naming the template, before the keeper's record and before any
+#   child is filed.
 # Before the floor, msw_decomposition_verdicts returns an unsafe decomposition to the decompose stage
 #   (unsafe-verdict), at most three times, and asks for one rerun of assess-decomposition for a missing
 #   verdict (missing-verdict); past either limit the check below refuses and it goes to a person.
 # Refuses factory-branch first; no-job-dir; unsafe-verdict while a return of the decomposition is open;
-#   document-invalid; on a failed check passes its refusal
-#   code through, having published nothing; fact-not-recorded at the end when a fact was not
-#   recorded.
+#   document-invalid; digest-mismatch for the assessment of another decomposition; on a failed check
+#   passes its refusal code through, having published nothing; fact-not-recorded at the end when a
+#   fact was not recorded.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
 msw_refuse_factory_branch
+# shellcheck source=../msw-package-request/package-record.sh
+source "$(msw_helper package-record.sh)"
 
 [ "$#" -eq 3 ] || msw_fail "usage: judged-decomposition.sh ISSUE SLUG ASSESSMENT"
 issue="$1" slug="$2" assessment="$(msw_abs "$3")"
@@ -38,63 +48,50 @@ decomposition="$job/inputs/artefacts/decomposition.md"
 [ -f "$decomposition" ] || msw_fail "no inputs/artefacts/decomposition.md in the job"
 [ -f "$job/inputs/artefacts/analysis.result.json" ] || msw_fail "no inputs/artefacts/analysis.result.json in the job"
 msw_refuse_open_return "$issue" "$slug" decomposition
+bound="$job/outputs/assessment.decomposition.sha256"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+msw_save_document "$assessment" "$tmp/assessment.md"
+LC_ALL=C tr -d '[:space:]' <"$tmp/assessment.md" >"$tmp/assessment.text"
+given="$(msw_sha256 "$tmp/assessment.text")" laid_out="$(msw_sha256 "$decomposition")"
+judged="$job/outputs/assessment.decompositions"
+owner="$(awk -v given="$given" '$1 == given { print $2; exit }' "$judged" 2>/dev/null)" || owner=""
+[ -z "$owner" ] || [ "$owner" = "$laid_out" ] ||
+    msw_refuse digest-mismatch "$assessment was given before for another decomposition (sha256 $owner): run assess-decomposition on the laid-out one and give its new document"
+rm -f "$bound"
 msw_save_document "$assessment" "$job/outputs/assessment.md"
+[ -n "$owner" ] || printf '%s %s\n' "$given" "$laid_out" >>"$judged"
 msw_fetch
 msw_decomposition_verdicts "$issue" "$slug"
 floor_exit=0
 (cd "$worktree" && msw_tool --head "origin/$(msw_work_branch)" decomposition-floor --worktree . --decomposition .mintswarm/job/inputs/artefacts/decomposition.md \
     --issue-document .mintswarm/job/inputs/issue.md --base "$base") || floor_exit=$?
+msw_sha256 "$decomposition" >"$bound"
 MSW_REFUSE_HINT="not approved: send the decomposition to the maintainer with its approval package (Session procedure, step 11)" \
     msw_check python3 -I "$(msw_helper preconditions.py)" decomposition --decomposition "$decomposition" \
     --assessment "$job/outputs/assessment.md" --floor-exit "$floor_exit"
 
 cd "$MSW_ROOT"
-related="$(msw_tool frontmatter render "$decomposition" --key related)"
 work="$(git rev-parse "origin/$MSW_WORK_BRANCH")"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-decomposition_binding="$(msw_publish "$issue" "$job/inputs/artefacts/decomposition.result.json")" ||
-    msw_fail "the decomposition artefact was not published"
-link="$(msw_binding_url "$decomposition_binding")" || msw_fail "the publish helper printed no binding: $decomposition_binding"
-binding="$(msw_publish "$issue" "$job/outputs/assessment.result.json")" ||
-    msw_fail "the assessment artefact was not published"
-assessed="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
-analysis="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" ||
-    msw_fail "the analysis artefact was not published"
-# The helper path is read first: an older bash passes IFS='|' into the process substitution.
-package_py="$(msw_helper package.py)"
-IFS='|' read -r confidence band _ < <(python3 -I "$package_py" band "$job/outputs/assessment.md")
-msw_as_keeper python3 -I "$MSW_GITHUB/msw-state.py" verdict set "$issue" decomp "$band" --base "$work" | tail -1
-sha="$(printf '%s\n' "$decomposition_binding" | awk '{ print $2 }')"
-{
-    printf '<!-- mintswarm: decomposition approval package -->\nDecomposition sha256: %s\n' "$sha"
-    msw_binding_list "$decomposition_binding" "$analysis" || msw_fail "a binding line has no four fields"
-    printf '\n'
-    printf '## Approval package: decomposition\n\n- **[Decomposition](%s)**. **[Assessment](%s): %s**, no unwaived hard trigger; floor clean.\n' \
-        "$link" "$assessed" "$confidence"
-    printf "%s\n\n" "- **Judged-80:** approved by the session under the maintainer's standing policy at confidence of at least 80."
-    printf '%s\n\n' "$related"
-    msw_server approvals commands decomposition
-} >"$tmp/package.md"
+decomposition_publish "$issue" "$job"
 # A rerun reuses the package and the record an earlier run posted, kept beside the children map.
 posted="$job/outputs/decomposition-approval.txt"
 if [[ -s "$posted" ]] && read -r package package_at < <(sed -n 1p "$posted") && [[ -n "$package_at" ]]; then
     echo "package $package (posted before)"
 else
+    decomposition_package "$job" true "" "$tmp/package.md"
     read -r package package_at < <(msw_comment_at "$issue" "$tmp/package.md")
     printf '%s %s\n' "$package" "$package_at" >"$posted"
     echo "package $package"
 fi
 ids="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities)"
 keeper="$(sed -n 2p <<<"$ids")" decided_at="$(date -u +%FT%TZ)"
-{
-    printf '<!-- mintswarm: decomposition approved -->\n<!-- mintswarm: steer -->\n'
-    msw_decided_line approved "$keeper" "$decided_at" judged-80
-    printf "**Decomposition approved** by \`%s\` at \`%s\` under the maintainer's standing judged-80 policy.\n\n" \
-        "$keeper" "$decided_at"
-    printf -- '- Package: %s\n- Decomposition sha256: %s\n\n> Judged: %s, floor clean ([assessment](%s)).\n' \
-        "$package" "$sha" "$confidence" "$assessed"
-} >"$tmp/record.md"
+jq -n --arg keeper "$keeper" --arg time "$decided_at" --arg package_url "$package" \
+    --arg sha256 "$(awk '{ print $2 }' <<<"$DECOMPOSITION_BINDING")" --arg confidence "$CONFIDENCE" \
+    --arg assessment_url "$ASSESSMENT_URL" \
+    '{kind: "decomposition", $keeper, $time, $package_url, $sha256, $confidence, $assessment_url, exemption: false}' \
+    >"$tmp/record.json" || msw_fail "cannot write the record's data"
+msw_judged_record "$tmp/record.json" >"$tmp/record.md" || msw_fail "the judged-80 record did not render"
 if read -r record record_at < <(sed -n 2p "$posted") && [[ -n "$record_at" ]]; then
     echo "record $record (posted before)"
 else
@@ -103,7 +100,7 @@ else
     echo "record $record"
 fi
 msw_release "$issue" decomposition
-artefact="$(printf '%s\n' "$decomposition_binding" | awk '{ print $3 }')"
+artefact="$(msw_binding_number "$DECOMPOSITION_BINDING")" || msw_fail "the publish helper printed no binding: $DECOMPOSITION_BINDING"
 round=1
 while :; do
     filed=0

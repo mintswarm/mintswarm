@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_domain::engine::DeletionReason;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, IdentityId, InteractionId, IssueNumber, JobId, LeaseEpoch,
     ProjectId,
@@ -16,7 +17,6 @@ use mintswarm_domain::interaction::{
     AnswerRefusal, Answerer, AskKind, EndingRule, Extent, InteractionEnding,
 };
 use mintswarm_domain::ownership::Client as PersonClient;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries, RetryDecision};
 use mintswarm_proto::job::interaction::{
     Answer, Answered, EndedInteraction, NewAsk, NewInteraction, RecordedJob,
@@ -911,7 +911,7 @@ async fn rolled_back_grants_leave_nothing() {
             .expect("a granted job");
         let holder = row.listed.job.lease.map(|lease| lease.holder.to_string());
         assert_eq!(holder, Some(format!("session:{SESSION}")));
-        assert_ne!(table(tx.client(), "priority_share").await, share);
+        assert_ne!(table(tx.client().raw(), "priority_share").await, share);
         Err::<(), _>(PgJobQueueError::OutOfRange("the caller's own".to_owned()))
     })
     .await;
@@ -935,7 +935,11 @@ async fn another_sessions_lease_is_stale() {
         let ended =
             PgJobQueue::end_leased_in(tx, &fence, SUCCEEDED, &Value::Null, successors, session)
                 .await;
-        assert_eq!(world(tx.client()).await, before, "refused before any write");
+        assert_eq!(
+            world(tx.client().raw()).await,
+            before,
+            "refused before any write"
+        );
         ended
     })
     .await;
@@ -995,7 +999,11 @@ async fn a_leased_job_is_not_deleted() {
         let deleted =
             PgJobQueue::delete_unleased_in(tx, &[unleased, leased.clone()], &withdraw(Extent::Run))
                 .await;
-        assert_eq!(world(tx.client()).await, before, "refused before any write");
+        assert_eq!(
+            world(tx.client().raw()).await,
+            before,
+            "refused before any write"
+        );
         deleted
     })
     .await;
@@ -1384,7 +1392,7 @@ async fn a_job_and_its_record_commit_together() {
     let before = world(&admin).await;
     let given_up = run(&queue, async |tx| {
         PgJobQueue::insert_in(tx, vec![answer_job().into()], Vec::new()).await?;
-        assert_eq!(table(tx.client(), "interactions").await.len(), 1);
+        assert_eq!(table(tx.client().raw(), "interactions").await.len(), 1);
         Err::<(), _>(PgJobQueueError::OutOfRange("the caller's own".to_owned()))
     })
     .await;
@@ -2538,4 +2546,232 @@ async fn only_interaction_changes_wait_for_the_head_row() {
         .expect("the head row is free");
     let job = insert(&queue, answer_job()).await;
     assert_eq!(new_rows(&admin).await, [opened(&job)]);
+}
+
+/// The kinds whose interactions assign the people they list.
+const ASSIGNING: [InteractionKind; 4] = [
+    InteractionKind::Answer,
+    InteractionKind::Permission,
+    InteractionKind::Escalation,
+    InteractionKind::Cancelled,
+];
+
+/// [`interaction`] listing `logins`, when its kind has a record.
+fn listing(kind: InteractionKind, logins: &[&str]) -> RecordedJob {
+    let mut job = interaction(kind);
+    if let Some(record) = &mut job.record {
+        record.assigned_logins = logins.iter().map(|login| (*login).to_owned()).collect();
+    }
+    job
+}
+
+/// Every assignment job of the queue, read from its row: its project, issue, coalesce key and
+/// payload. None has a work item or an edge.
+async fn assignment_jobs(admin: &Client) -> Vec<(String, i64, String, Value)> {
+    let rows = admin
+        .query(
+            "SELECT j.project_id, j.issue, j.coalesce_key, j.payload::text, \
+             j.work_item_id IS NULL AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
+             WHERE j.id IN (b.blocked_id, b.blocker_id)) \
+             FROM mintswarm.jobs j WHERE j.payload ->> 'action' = 'sync_assignment' ORDER BY j.id",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    rows.iter()
+        .map(|row| {
+            assert!(row.get::<_, bool>(4), "it has no work item and no edge");
+            let payload = serde_json::from_str(row.get(3)).expect("a payload is JSON");
+            (row.get(0), row.get(1), row.get(2), payload)
+        })
+        .collect()
+}
+
+/// The value the one assignment job of issue 1 holds for the one interaction `id` it acts for.
+async fn planned(admin: &Client, id: &InteractionId) -> Value {
+    let jobs = assignment_jobs(admin).await;
+    let [(project, 1, key, payload)] = jobs.as_slice() else {
+        panic!("not the one job of issue 1: {jobs:?}");
+    };
+    assert_eq!(project, PROJECT);
+    assert_eq!(key, "effect:sync_assignment:p:1");
+    let value = payload[format!("interaction:{}", id.0)].clone();
+    assert!(value.is_string(), "{payload}");
+    assert_eq!(payload.as_object().map(serde_json::Map::len), Some(2));
+    value
+}
+
+#[tokio::test]
+async fn an_opening_and_every_ending_plan_the_assignment_job() {
+    for kind in ASSIGNING {
+        for path in ["answered", "observed", "deadline", "withdrawn", "job ends"] {
+            if path == "job ends"
+                && matches!(
+                    kind,
+                    InteractionKind::Escalation | InteractionKind::Cancelled
+                )
+            {
+                continue; // These two outlive the job they block.
+            }
+            let (_db, queue, admin) = setup().await;
+            let waiting = insert(&queue, runner_job(JobKind::Plan)).await;
+            let (_, fence) = held(&queue, &admin, JobKind::Plan, SESSION).await;
+            let leased = JobId(fence.attempt.0.trim_start_matches("attempt-").to_owned());
+            assert_eq!(assignment_jobs(&admin).await, []);
+
+            let job = insert(&queue, listing(kind, &["ann", "bob"])).await;
+            let id = interaction_of(&admin, &job).await;
+            let opened = planned(&admin, &id).await;
+
+            match path {
+                "answered" | "observed" => {
+                    let ending = InteractionEnding::parse(path).expect("an ending");
+                    end_interaction(&queue, &job, &InteractionOutcome::of(ending))
+                        .await
+                        .expect("the interaction ends");
+                }
+                "deadline" => {
+                    let rule = EndingRule {
+                        ending: DeletionReason::Deadline,
+                        ..withdraw(Extent::Item)
+                    };
+                    assert_eq!(delete(&queue, false, vec![job], rule).await.len(), 1);
+                }
+                "withdrawn" => {
+                    link(&queue, &waiting, &job).await;
+                    let rule = withdraw(Extent::Item);
+                    let ended = delete(&queue, true, vec![waiting], rule).await;
+                    assert_eq!(ended, [job]);
+                }
+                _ => {
+                    link(&queue, &leased, &job).await;
+                    let ended = run(&queue, async |tx| {
+                        let none = Successors::default();
+                        PgJobQueue::end_leased_in(tx, &fence, SUCCEEDED, &Value::Null, none, None)
+                            .await
+                    })
+                    .await
+                    .expect("the job ends");
+                    assert_eq!(ended.withdrawn().len(), 1);
+                }
+            }
+            assert_eq!(outcomes(&admin).await.len(), 1, "{kind} {path}");
+            assert_ne!(planned(&admin, &id).await, opened, "{kind} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_plans_of_an_issue_coalesce_and_those_of_another_do_not() {
+    let (_db, queue, admin) = setup().await;
+    let mut other = listing(InteractionKind::Answer, &["ann"]);
+    other.job.scope = NewJobScope::Item(NewWorkItem {
+        project: ProjectId(PROJECT.to_owned()),
+        issue: IssueNumber(2),
+        kind: WorkItemKind::Implementation,
+        parent: None,
+    });
+    for kind in ASSIGNING {
+        insert(&queue, listing(kind, &["ann"])).await;
+    }
+    insert(&queue, other).await;
+    let keys: Vec<(i64, usize)> = assignment_jobs(&admin)
+        .await
+        .iter()
+        .map(|(_, issue, _, payload)| (*issue, payload.as_object().map_or(0, |keys| keys.len())))
+        .collect();
+    assert_eq!(keys, [(1, 1 + ASSIGNING.len()), (2, 2)]);
+}
+
+#[tokio::test]
+async fn a_rolled_back_opening_or_ending_plans_nothing() {
+    let (_db, queue, admin) = setup().await;
+    let refused = run(&queue, async |tx| {
+        let job = listing(InteractionKind::Answer, &["ann"]);
+        PgJobQueue::insert_in(tx, vec![job.into()], Vec::new()).await?;
+        Err::<(), _>(PgJobQueueError::Refused(JobRefusal::Stale))
+    })
+    .await;
+    assert_eq!(refusal(refused), JobRefusal::Stale);
+    assert_eq!(assignment_jobs(&admin).await, []);
+
+    let job = insert(&queue, listing(InteractionKind::Answer, &["ann"])).await;
+    admin
+        .execute(
+            "DELETE FROM mintswarm.jobs WHERE kind = 'JOB_KIND_EFFECT'",
+            &[],
+        )
+        .await
+        .expect("the opening's plan is dropped");
+    let refused = run(&queue, async |tx| {
+        PgJobQueue::end_interaction_in(tx, &job, &answered(), Vec::new(), Vec::new()).await?;
+        Err::<(), _>(PgJobQueueError::Refused(JobRefusal::Stale))
+    })
+    .await;
+    assert_eq!(refusal(refused), JobRefusal::Stale);
+    assert_eq!(assignment_jobs(&admin).await, []);
+}
+
+#[tokio::test]
+async fn an_interaction_that_assigns_nobody_plans_nothing() {
+    let others = specified::<InteractionKind>()
+        .filter(|kind| !ASSIGNING.contains(kind))
+        .map(|kind| listing(kind, &["ann"]));
+    let empty = ASSIGNING.into_iter().map(|kind| listing(kind, &[]));
+    let (_db, queue, admin) = setup().await;
+    for job in others.chain(empty) {
+        let kind = job.job.kind;
+        let id = insert(&queue, job).await;
+        assert_eq!(assignment_jobs(&admin).await, [], "{kind} opened");
+        queue
+            .delete(vec![id], withdraw(Extent::Item))
+            .await
+            .expect("the job is deleted");
+        assert_eq!(assignment_jobs(&admin).await, [], "{kind} ended");
+    }
+}
+
+#[tokio::test]
+async fn the_assignment_job_outlives_its_work_item() {
+    for every_job_at_once in [false, true] {
+        let (_db, queue, admin) = setup().await;
+        insert(&queue, interaction(InteractionKind::Assumption)).await;
+        let job = insert(&queue, listing(InteractionKind::Answer, &["ann"])).await;
+        let last = insert(&queue, plane_job()).await;
+        link(&queue, &last, &job).await;
+        let id = interaction_of(&admin, &job).await;
+
+        run(&queue, async |tx| {
+            let project = ProjectId(PROJECT.to_owned());
+            let read = PgJobQueue::item_jobs_in(tx, &project, &IssueNumber(1)).await?;
+            let jobs: Vec<JobId> = read.jobs.iter().map(|job| job.id.clone()).collect();
+            assert_eq!(jobs.len(), 3, "the assignment job is none of the item's");
+            let rule = withdraw(Extent::Item);
+            if every_job_at_once {
+                PgJobQueue::delete_unleased_in(tx, &jobs, &rule).await?;
+            } else {
+                for job in &jobs[..2] {
+                    PgJobQueue::delete_unleased_in(tx, std::slice::from_ref(job), &rule).await?;
+                }
+                PgJobQueue::delete_unleased_in(tx, &jobs[2..], &rule).await?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("the jobs are deleted");
+
+        planned(&admin, &id).await;
+        assert_eq!(table(&admin, "jobs").await.len(), 1);
+        assert_eq!(table(&admin, "work_items").await, Vec::<String>::new());
+        let closed: bool = admin
+            .query_one(
+                "SELECT closed_at IS NOT NULL FROM mintswarm.interactions \
+                 WHERE kind = 'INTERACTION_KIND_ASSUMPTION'",
+                &[],
+            )
+            .await
+            .expect("the test database answers")
+            .get(0);
+        assert!(closed, "the assumption is closed");
+    }
 }

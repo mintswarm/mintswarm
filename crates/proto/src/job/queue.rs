@@ -23,12 +23,12 @@ use crate::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use crate::job::kind::Kind;
 use crate::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use crate::runner::v1::AttemptOutcomeKind;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, ConsoleSessionId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId,
     RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::EndingRule;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use serde_json::Value;
 
@@ -72,8 +72,9 @@ pub struct ServiceScope {
 pub enum JobScope {
     /// The work item the job belongs to.
     Item(WorkItemId),
-    /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `reconcile_pull` or
-    /// `priority_read` service job's project and number ([`Kind::may_lack_work_item`]).
+    /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `reconcile_pull`,
+    /// `priority_read` or `effect` service job's project and number
+    /// ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
     /// A plane-wide service job, such as `prune_attempts`, with neither a work item nor a
     /// project ([`Kind::plane_wide`]).
@@ -475,8 +476,9 @@ pub struct NewWorkItem {
 pub enum NewJobScope {
     /// The work item, inserted when its project and number have none yet.
     Item(NewWorkItem),
-    /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `reconcile_pull` or
-    /// `priority_read` service job's project and number ([`Kind::may_lack_work_item`]).
+    /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `reconcile_pull`,
+    /// `priority_read` or `effect` service job's project and number
+    /// ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
     /// A plane-wide service job, with neither a work item nor a project ([`Kind::plane_wide`]).
     Plane,
@@ -885,7 +887,7 @@ impl Assigned {
 }
 
 /// A store of the job queue: the storage primitives, the assigner pass, `suspend` and `answer`,
-/// which both the plane's Postgres store and the standalone runner's store implement.
+/// which the plane's Postgres store implements.
 ///
 /// **The lock rule.** Every primitive that inserts, updates or deletes work items, jobs or edges
 /// runs in one transaction under the queue's one transaction-scoped lock, taken first. `renew` and

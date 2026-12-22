@@ -2,6 +2,8 @@
 //! `PATH` of their own, the three sources and their merge, the digest, a timer cycle over a real
 //! store, and the harness enrichment with the plane's `misfit` over it.
 
+mod json;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -12,11 +14,9 @@ use std::time::{Duration, Instant};
 use mintswarm_config::{ProbeOrigin, load_probe_definition};
 use mintswarm_domain::facts::catalogue::Harness;
 use mintswarm_domain::ids::{ProjectId, RevId, RunnerId};
-use mintswarm_domain::plane::{HarnessInfo, RunnerMode, RunnerState};
-use mintswarm_domain::probe::{Fact, ProbeValue};
 use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit};
 use mintswarm_proto::prost_types::Timestamp;
-use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
+use mintswarm_proto::runner::v1::{ProbeResult, RunnerMode, RunnerState, probe_result};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
@@ -113,11 +113,38 @@ fn find<'r>(results: &'r [ProbeResult], id: &str) -> &'r ProbeResult {
         .unwrap_or_else(|| panic!("{id} in {results:?}"))
 }
 
-fn version(value: &ProbeValue) -> Option<&str> {
-    match value {
-        ProbeValue::Known { version, .. } => version.as_deref(),
-        ProbeValue::Unknown => None,
+/// The version of `result`, when it is known and has one.
+fn version(result: &ProbeResult) -> Option<&str> {
+    match &result.result {
+        Some(probe_result::Result::Known(known)) => known.version.as_deref(),
+        _ => None,
     }
+}
+
+/// The result `unknown`, as a probe result holds it.
+fn unknown() -> Option<probe_result::Result> {
+    Some(probe_result::Result::Unknown(probe_result::Unknown {}))
+}
+
+/// A known result with `version` and `facts`, as a probe result holds it.
+fn known(
+    version: Option<&str>,
+    facts: &[(&str, probe_result::fact::Value)],
+) -> Option<probe_result::Result> {
+    Some(probe_result::Result::Known(probe_result::Known {
+        version: version.map(str::to_owned),
+        facts: facts
+            .iter()
+            .map(|(name, value)| {
+                (
+                    (*name).to_owned(),
+                    probe_result::Fact {
+                        value: Some(value.clone()),
+                    },
+                )
+            })
+            .collect(),
+    }))
 }
 
 #[test]
@@ -215,10 +242,7 @@ async fn a_command_exiting_non_zero_reports_unknown() {
         &tool("failing", "echo v1.2; exit 3", 5.0),
     )]);
     let results = run(&merged, &world.setup(), &mut Vec::new()).await;
-    assert_eq!(
-        value_of(find(&results, "tool.failing")),
-        ProbeValue::Unknown
-    );
+    assert_eq!(find(&results, "tool.failing").result, unknown());
 }
 
 #[tokio::test]
@@ -229,7 +253,7 @@ async fn a_command_with_no_match_reports_unknown() {
         &tool("quiet", "echo no version here", 5.0),
     )]);
     let results = run(&merged, &world.setup(), &mut Vec::new()).await;
-    assert_eq!(value_of(find(&results, "tool.quiet")), ProbeValue::Unknown);
+    assert_eq!(find(&results, "tool.quiet").result, unknown());
 }
 
 #[tokio::test]
@@ -237,10 +261,7 @@ async fn a_command_reads_its_version_from_stderr_too() {
     let world = World::new();
     let merged = merged(&[(ProbeOrigin::Builtin, &tool("noisy", "echo v4.5.6 >&2", 5.0))]);
     let results = run(&merged, &world.setup(), &mut Vec::new()).await;
-    assert_eq!(
-        version(&value_of(find(&results, "tool.noisy"))),
-        Some("4.5.6")
-    );
+    assert_eq!(version(find(&results, "tool.noisy")), Some("4.5.6"));
 }
 
 #[tokio::test]
@@ -257,9 +278,9 @@ async fn a_command_past_its_timeout_reports_unknown_while_the_others_report() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(value_of(find(&results, "tool.hang")), ProbeValue::Unknown);
+    assert_eq!(find(&results, "tool.hang").result, unknown());
     let quick = find(&results, "tool.quick");
-    assert_eq!(version(&value_of(quick)), Some("1.2.3"));
+    assert_eq!(version(quick), Some("1.2.3"));
     assert_eq!(quick.source, "machine");
     assert!(quick.observed_at.is_some());
 }
@@ -277,14 +298,8 @@ async fn a_timeout_too_long_for_a_deadline_still_reports() {
         (ProbeOrigin::Builtin, &found),
     ]);
     let results = run(&merged, &world.setup(), &mut Vec::new()).await;
-    assert_eq!(
-        value_of(find(&results, "tool.failing")),
-        ProbeValue::Unknown
-    );
-    assert_eq!(
-        version(&value_of(find(&results, "tool.found"))),
-        Some("2.0")
-    );
+    assert_eq!(find(&results, "tool.failing").result, unknown());
+    assert_eq!(version(find(&results, "tool.found")), Some("2.0"));
 }
 
 /// A probe task that panics with `message` instead of giving a result.
@@ -303,7 +318,7 @@ async fn a_probe_task_that_panics_reports_unknown() {
     assert_eq!(result.id, "tool.broken");
     assert_eq!(result.source, "machine");
     assert!(result.observed_at.is_some());
-    assert_eq!(value_of(&result), ProbeValue::Unknown);
+    assert_eq!(result.result, unknown());
     let log = String::from_utf8(log).unwrap();
     assert!(log.contains("tool.broken panicked"), "{log}");
 
@@ -334,15 +349,15 @@ detect:
     let engine = find(&results, "engine.engine");
     assert_eq!(engine.source, "repository");
     assert_eq!(
-        value_of(engine),
-        ProbeValue::Known {
-            version: Some("5.4".to_owned()),
-            facts: BTreeMap::from([
-                ("api".to_owned(), Fact::Text("vulkan".to_owned())),
-                ("cores".to_owned(), Fact::Integer(8)),
-                ("gpu".to_owned(), Fact::Bool(true)),
-            ]),
-        }
+        engine.result,
+        known(
+            Some("5.4"),
+            &[
+                ("api", probe_result::fact::Value::Text("vulkan".to_owned())),
+                ("cores", probe_result::fact::Value::Integer(8)),
+                ("gpu", probe_result::fact::Value::Flag(true)),
+            ],
+        )
     );
 }
 
@@ -361,10 +376,7 @@ detect:
         &mut Vec::new(),
     )
     .await;
-    assert_eq!(
-        value_of(find(&results, "engine.engine")),
-        ProbeValue::Unknown
-    );
+    assert_eq!(find(&results, "engine.engine").result, unknown());
 }
 
 #[tokio::test]
@@ -403,15 +415,12 @@ async fn the_path_and_env_methods_report_known_without_a_version() {
         ),
     ]);
     let results = run(&merged, &setup, &mut Vec::new()).await;
-    let found = ProbeValue::Known {
-        version: None,
-        facts: BTreeMap::new(),
-    };
+    let found = known(None, &[]);
     for id in ["tool.literal", "tool.glob", "tool.deep", "service.variable"] {
-        assert_eq!(value_of(find(&results, id)), found, "{id}");
+        assert_eq!(find(&results, id).result, found, "{id}");
     }
     for id in ["tool.missing", "service.unset"] {
-        assert_eq!(value_of(find(&results, id)), ProbeValue::Unknown, "{id}");
+        assert_eq!(find(&results, id).result, unknown(), "{id}");
     }
 }
 
@@ -451,7 +460,7 @@ async fn a_machine_probe_replaces_a_builtin() {
     let results = run(&only(merged, "git"), &world.setup(), &mut Vec::new()).await;
     let git = find(&results, "tool.git");
     assert_eq!(git.source, "machine");
-    assert_eq!(version(&value_of(git)), Some("9.8.7"));
+    assert_eq!(version(git), Some("9.8.7"));
 }
 
 #[test]
@@ -519,7 +528,7 @@ async fn a_repository_probe_replaces_the_machine_one() {
     let results = run(&only(merged, "git"), &world.setup(), &mut Vec::new()).await;
     let git = find(&results, "tool.git");
     assert_eq!(git.source, "repository");
-    assert_eq!(version(&value_of(git)), Some("3.0.0"));
+    assert_eq!(version(git), Some("3.0.0"));
 }
 
 #[tokio::test]
@@ -557,7 +566,7 @@ async fn a_probe_only_in_the_worktree_has_no_effect() {
     let results = run(&only(merged, "git"), &world.setup(), &mut Vec::new()).await;
     let git = find(&results, "tool.git");
     assert_eq!(git.source, "repository");
-    assert_eq!(version(&value_of(git)), Some("3.0.0"));
+    assert_eq!(version(git), Some("3.0.0"));
 }
 
 /// A known result `id` of `version` from `source`, observed at `seconds`.
@@ -641,20 +650,20 @@ async fn claude_model_probe_reports_unknown_and_an_empty_model_list() {
     .await;
     let claude = find(&capabilities.results, "harness.claude");
     assert_eq!(
-        value_of(claude),
-        ProbeValue::Known {
-            version: Some("2.1.330".to_owned()),
-            facts: BTreeMap::from([
+        claude.result,
+        known(
+            Some("2.1.330"),
+            &[
                 (
-                    harness::CREDENTIAL_MODE.to_owned(),
-                    Fact::Text("subscription".to_owned())
+                    harness::CREDENTIAL_MODE,
+                    probe_result::fact::Value::Text("subscription".to_owned())
                 ),
-                (harness::LOGGED_IN.to_owned(), Fact::Bool(true)),
-            ]),
-        }
+                (harness::LOGGED_IN, probe_result::fact::Value::Flag(true)),
+            ],
+        )
     );
     let models = find(&capabilities.results, "harness.claude.models");
-    assert_eq!(value_of(models), ProbeValue::Unknown);
+    assert_eq!(models.result, unknown());
     assert_eq!(models.source, "builtin");
     assert_eq!(
         capabilities.harnesses,
@@ -696,13 +705,7 @@ async fn a_hanging_login_ends_with_the_harness_probe_timeout() {
         started.elapsed()
     );
     let claude = find(&capabilities.results, "harness.claude");
-    assert_eq!(
-        value_of(claude),
-        ProbeValue::Known {
-            version: Some("2.1.330".to_owned()),
-            facts: BTreeMap::new(),
-        }
-    );
+    assert_eq!(claude.result, known(Some("2.1.330"), &[]));
     assert!(!capabilities.harnesses[0].logged_in);
 }
 
@@ -728,15 +731,7 @@ async fn an_unknown_model_list_fits_a_model_requirement() {
         workers_total: 1,
         load: 0.0,
         suspended_kept: Vec::new(),
-        harnesses: capabilities
-            .harnesses
-            .iter()
-            .map(|harness| HarnessInfo {
-                id: harness.id.clone(),
-                version: harness.version.clone(),
-                models: harness.models.clone(),
-            })
-            .collect(),
+        harnesses: capabilities.harnesses.clone(),
         probes: Vec::new(),
         step_kinds: Vec::new(),
         throttled: false,

@@ -39,10 +39,10 @@ use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::ArtifactSummary;
-use mintswarm_domain::work::StageOutcome;
 use mintswarm_github::{Clock, ContentLimiter, GitHubReads, IssueWrites, Token};
+use mintswarm_proto::frontmatter::artefact_kind;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
-use mintswarm_rules::output::canonical;
+use mintswarm_rules::output::{canonical, read_record};
 use mintswarm_rules::py::repr_str;
 use mintswarm_rules::render::artefact::name;
 
@@ -249,8 +249,7 @@ fn prepare_record(record: &Path) -> Result<Prepared, String> {
         .map(|stem| PathBuf::from(format!("{stem}.md")))
         .ok_or_else(|| format!("{shown} is not a result record: it must end in {RECORD_SUFFIX}"))?;
     let text = std::fs::read_to_string(record).map_err(|e| format!("cannot read {shown}: {e}"))?;
-    let outcome: StageOutcome =
-        serde_json::from_str(&text).map_err(|e| format!("{shown} is not a result record: {e}"))?;
+    let outcome = read_record(&text).map_err(|e| format!("{shown} is not a result record: {e}"))?;
     let [output] = outcome.outputs.as_slice() else {
         return Err(format!(
             "{shown} lists {} outputs; a published record lists exactly one",
@@ -267,11 +266,9 @@ fn prepare_record(record: &Path) -> Result<Prepared, String> {
         ));
     }
     let body = String::from_utf8(bytes).map_err(|_| format!("{saved} is not UTF-8"))?;
-    Ok(Prepared {
-        kind: output.kind,
-        body,
-        sha256,
-    })
+    let kind = artefact_kind(output.kind)
+        .ok_or_else(|| format!("{shown} is not a result record: its output has no kind"))?;
+    Ok(Prepared { kind, body, sha256 })
 }
 
 /// Whether `body`'s canonical form has the sha256 `sha256`.

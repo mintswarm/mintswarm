@@ -76,7 +76,8 @@ Checks:
   and a `fixed` response with and without a commit, saved; an external
   triage reply with `verdict: clean` and `points: []`, saved, and one with
   `verdict: maybe`, refused by rule 5 with nothing written;
-- every stage definition in .mintswarm/stages/ (README.md excepted) lists
+- every stage definition in .mintswarm/pipelines/agents/ (README.md and a .md
+  without frontmatter excepted) lists
   the `outputs` fragment in its includes and ends with a worked example,
   its last `markdown` fence; the saver accepts every top-level `markdown`
   fence of a stage, implement.md's address example included; no stage definition
@@ -128,7 +129,8 @@ ROOT = HERE.parents[1]
 SCRIPT = HERE / "save-output.py"
 ERRORS = HERE / "errors.py"
 STAGES_MD = ROOT / ".mintswarm" / "stages.md"
-STAGE_DIR = ROOT / ".mintswarm" / "stages"
+STAGE_DIR = ROOT / ".mintswarm" / "pipelines" / "agents"
+FRAGMENT_DIR = ROOT / ".mintswarm" / "pipelines" / "fragments"
 AGENT_DIR = ROOT / ".claude" / "agents"
 BREAKS = re.compile(r"^breaks (rule [1-9]|Questions) of \.mintswarm/stages\.md: ", re.MULTILINE)
 OPENER = re.compile(r"(`{4,})markdown[ \t]*")
@@ -568,8 +570,13 @@ class SaveOutput(Harness):
 
 
 def stage_files():
-    """The stage definitions, as `check sync` takes them: *.md directly in .mintswarm/stages/ but README.md."""
-    return sorted(p for p in STAGE_DIR.glob("*.md") if p.name != "README.md")
+    """The stage definitions, as `check sync` takes them: *.md directly in .mintswarm/pipelines/agents/ but README.md
+    and a file that does not open with a `---` line, such as a pack agent fragment."""
+    return sorted(
+        p
+        for p in STAGE_DIR.glob("*.md")
+        if p.name != "README.md" and p.read_bytes().split(b"\n", 1)[0].removesuffix(b"\r") == b"---"
+    )
 
 
 def includes(text):
@@ -628,7 +635,7 @@ class WorkedExamples(Harness):
         self.assertGreaterEqual(len(stage_files()), 10)
 
     def test_each_stage_includes_the_outputs_fragment(self):
-        self.assertTrue((STAGE_DIR / "fragments" / "outputs.md").is_file())
+        self.assertTrue((FRAGMENT_DIR / "outputs.md").is_file())
         for path in stage_files():
             with self.subTest(stage=path.stem):
                 self.assertIn("outputs", includes(path.read_text(encoding="utf-8")))
@@ -655,7 +662,7 @@ class WorkedExamples(Harness):
         self.assertIn("responses:", out.read_text(encoding="utf-8"))
 
     def test_the_artefact_address_examples_are_saved(self):
-        fragment = (STAGE_DIR / "fragments" / "address-artefact.md").read_text(encoding="utf-8")
+        fragment = (FRAGMENT_DIR / "address-artefact.md").read_text(encoding="utf-8")
         self.assertIn("an address round adds no question", fragment)
         self.assertIn("`left` is allowed only for findings below `pipeline.clear`", fragment)
         for stage, kind in (("plan", "plan"), ("design", "design"), ("decompose", "decomposition")):

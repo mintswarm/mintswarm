@@ -30,10 +30,11 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, Login,
-    PullDetail, ReviewThread,
+    PullDetail, Review, ReviewComment, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{CheckRunState, Token};
+use mintswarm_rules::binding::digest;
 use serde_json::{Value, json};
 
 const REPO: &str = "mintswarm/mintswarm";
@@ -41,10 +42,14 @@ const KEEPER: &str = "mintswarm-dev-keeper[bot]";
 const BEE: &str = "mintswarm-dev-bee[bot]";
 const MERGE_TOKEN: &str = "ghs_MergeT0kenForTheKeeper";
 const PR: u64 = 90;
+/// The issue the pull request is for.
+const ISSUE: u64 = 47;
 /// The landing decision record's artefact number on the issue.
 const RECORD: u64 = 7;
 /// The address artefact that answers finding F1 fixed.
 const ADDRESS: u64 = 11;
+/// When the plan was approved.
+const APPROVED_AT: &str = "2026-11-20T09:00:00Z";
 const STEER: &str = "<!-- mintswarm: steer -->";
 const APPROVAL: &str = "<!-- mintswarm: steer approval -->";
 const ADDRESS_1: &str = "---\nstatus: complete\nartefact: address\nquestions: []\nreason: ''\n\
@@ -54,7 +59,7 @@ const ADDRESS_1: &str = "---\nstatus: complete\nartefact: address\nquestions: []
 
 /// Each check name of the retired `test_landing` and `test_rename`, as the base selftest printed
 /// it, with the test here that holds the case now.
-const RETIRED_CASES: [(&str, &str); 63] = [
+const RETIRED_CASES: [(&str, &str); 64] = [
     (
         "landing clean record passes",
         "a_passing_pr_is_resolved_approved_steered_and_merged_in_order",
@@ -136,7 +141,11 @@ const RETIRED_CASES: [(&str, &str); 63] = [
         "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
-        "landing a change to .mintswarm/stages/x.txt refuses",
+        "landing a change to .mintswarm/pipelines/agents/x.txt refuses",
+        "a_protected_change_lands_only_with_a_safe_verdict",
+    ),
+    (
+        "landing a change to .mintswarm/pipelines/fragments/x.txt refuses",
         "a_protected_change_lands_only_with_a_safe_verdict",
     ),
     (
@@ -306,7 +315,7 @@ fn login(name: &str) -> Login {
 }
 
 fn record_url() -> String {
-    format!("https://github.com/{REPO}/issues/{PR}/artifacts/{RECORD}")
+    format!("https://github.com/{REPO}/issues/{ISSUE}/artifacts/{RECORD}")
 }
 
 /// The judged landing policy of the config crate's conformance fixture, a snapshot of
@@ -325,6 +334,49 @@ fn comment(id: u64, author: &str, bot: bool, body: &str, at: &str) -> Comment {
         created_at: at.to_owned(),
         updated_at: at.to_owned(),
         url: format!("https://github.com/{REPO}/pull/{PR}#issuecomment-{id}"),
+    }
+}
+
+/// A comment on the issue.
+fn on_issue(id: u64, author: &str, bot: bool, body: &str, at: &str) -> Comment {
+    Comment {
+        url: format!("https://github.com/{REPO}/issues/{ISSUE}#issuecomment-{id}"),
+        ..comment(id, author, bot, body, at)
+    }
+}
+
+/// The keeper's record of the plan's approval, made at `at`.
+fn plan_approved(at: &str) -> Comment {
+    let body =
+        format!("<!-- mintswarm: plan approved -->\n{STEER}\n\n**Plan approved** by `zmij`.");
+    on_issue(300, KEEPER, true, &body, at)
+}
+
+/// An inline review comment by `author`.
+fn inline(id: u64, author: &str, body: &str, at: &str) -> ReviewComment {
+    ReviewComment {
+        id,
+        review: None,
+        author: login(author),
+        author_is_bot: false,
+        body: body.to_owned(),
+        created_at: at.to_owned(),
+        updated_at: at.to_owned(),
+        url: format!("https://github.com/{REPO}/pull/{PR}#discussion_r{id}"),
+    }
+}
+
+/// A review by `author` in `state`.
+fn review(id: u64, author: &str, state: &str, body: &str, at: &str) -> Review {
+    Review {
+        id,
+        author: login(author),
+        state: state.to_owned(),
+        submitted_at: Some(at.to_owned()),
+        commit: Some(sha()),
+        url: format!("https://github.com/{REPO}/pull/{PR}#pullrequestreview-{id}"),
+        author_is_bot: false,
+        body: body.to_owned(),
     }
 }
 
@@ -383,7 +435,7 @@ fn record() -> Value {
         "approval": "landing",
         "subject": {
             "pr": PR,
-            "issue": PR,
+            "issue": ISSUE,
             "components": ["core"],
             "plan": {"path": "plan.md", "sha256": "c".repeat(64)},
             "base": {"ref": base, "commit": base},
@@ -411,7 +463,7 @@ fn record() -> Value {
         "inputs": {
             "facts": {"path": "facts.json", "sha256": "f".repeat(64)},
             "approval": {
-                "approver": "maintainer", "approved_at": "2026-01-01T00:00:00Z",
+                "approver": "maintainer", "approved_at": APPROVED_AT,
                 "approval_ref": null, "kickoff_records": [],
             },
         },
@@ -464,6 +516,14 @@ struct Spec {
     statuses: CombinedStatus,
     /// The pull request's conversation comments.
     comments: Vec<Comment>,
+    /// Its inline review comments.
+    inline: Vec<ReviewComment>,
+    /// Its reviews.
+    reviews: Vec<Review>,
+    /// The issue's comments.
+    on_issue: Vec<Comment>,
+    /// Whether a person's thread on the pull request is open, beside the bee's answered one.
+    open_thread: bool,
     dry_run: bool,
     policy: Policy,
     /// The repository's required CI check names.
@@ -485,6 +545,10 @@ fn passing() -> Spec {
         }],
         statuses: statuses("success"),
         comments: Vec::new(),
+        inline: Vec::new(),
+        reviews: Vec::new(),
+        on_issue: vec![plan_approved(APPROVED_AT)],
+        open_thread: false,
         dry_run: false,
         policy: policy(),
         required_ci: ProjectSetup::new(BranchName("master".to_owned()))
@@ -506,26 +570,28 @@ fn with_record(edit: impl FnOnce(&mut Value)) -> Spec {
 fn seed(spec: &Spec) -> FakeTracker {
     let fake = FakeTracker::new(login(KEEPER));
     let pr = PrNumber(PR);
-    fake.add_issue(Issue {
-        number: IssueNumber(PR),
-        title: String::new(),
-        body: String::new(),
-        state: "open".to_owned(),
-        labels: Vec::new(),
-        issue_type: None,
-        type_name: None,
-        author: login("zmij"),
-        author_is_bot: false,
-        url: String::new(),
-        state_reason: None,
-        sub_issues: 0,
-        blocked_by: 0,
-        assignees: Vec::new(),
-        updated_at: None,
-        closed_at: None,
-    });
+    for number in [PR, ISSUE] {
+        fake.add_issue(Issue {
+            number: IssueNumber(number),
+            title: String::new(),
+            body: String::new(),
+            state: "open".to_owned(),
+            labels: Vec::new(),
+            issue_type: None,
+            type_name: None,
+            author: login("zmij"),
+            author_is_bot: false,
+            url: String::new(),
+            state_reason: None,
+            sub_issues: 0,
+            blocked_by: 0,
+            assignees: Vec::new(),
+            updated_at: None,
+            closed_at: None,
+        });
+    }
     fake.add_artifact(
-        &IssueNumber(PR),
+        &IssueNumber(ISSUE),
         RECORD,
         Artifact {
             name: "Decision 90 r1".to_owned(),
@@ -533,7 +599,7 @@ fn seed(spec: &Spec) -> FakeTracker {
         },
     );
     fake.add_artifact(
-        &IssueNumber(PR),
+        &IssueNumber(ISSUE),
         ADDRESS,
         Artifact {
             name: "Address 90 r1".to_owned(),
@@ -547,7 +613,7 @@ fn seed(spec: &Spec) -> FakeTracker {
         state: "open".to_owned(),
         draft: false,
         base: BranchName("master".to_owned()),
-        branch: BranchName(format!("mintswarm/{PR}-judged-land")),
+        branch: BranchName(format!("mintswarm/{ISSUE}-judged-land")),
         head: sha(),
         head_repo: Some(REPO.to_owned()),
         labels: vec!["mintswarm".to_owned()],
@@ -557,24 +623,33 @@ fn seed(spec: &Spec) -> FakeTracker {
         merge_commit: None,
         changed_files: 1,
         author: Some(login(BEE)),
-        body: format!("Implements it.\n\nCloses #{PR}\n"),
+        body: format!("Implements it.\n\nCloses #{ISSUE}\n"),
         created_at: "2026-11-23T10:00:00Z".to_owned(),
         merged_at: None,
         merged_by: None,
         updated_at: None,
         closed_at: None,
     });
-    fake.set_reviews(&pr, Vec::new());
-    fake.set_review_comments(&pr, Vec::new());
+    fake.set_reviews(&pr, spec.reviews.clone());
+    fake.set_review_comments(&pr, spec.inline.clone());
+    let thread = |id: &str, resolved: bool, author: &str, body: &str| ReviewThread {
+        id: id.to_owned(),
+        resolved,
+        first_author: Some(login(author)),
+        first_body: Some(body.to_owned()),
+        later_authors: Vec::new(),
+    };
     fake.set_review_threads(
         &pr,
-        vec![ReviewThread {
-            id: "T1".to_owned(),
-            resolved: false,
-            first_author: Some(login("mintswarm-dev-bee")),
-            first_body: Some("🟠 **F1 · major** (round 1): It breaks.".to_owned()),
-            later_authors: Vec::new(),
-        }],
+        vec![
+            thread(
+                "T1",
+                false,
+                "mintswarm-dev-bee",
+                "🟠 **F1 · major** (round 1): It breaks.",
+            ),
+            thread("T2", !spec.open_thread, "zmij", "Not here."),
+        ],
     );
     fake.set_changed_files(&pr, spec.files.clone());
     fake.set_check_runs(&sha(), spec.runs.clone());
@@ -582,6 +657,9 @@ fn seed(spec: &Spec) -> FakeTracker {
     fake.set_statuses(&sha(), spec.statuses.clone());
     for comment in &spec.comments {
         fake.add_comment(&IssueNumber(PR), comment.clone());
+    }
+    for comment in &spec.on_issue {
+        fake.add_comment(&IssueNumber(ISSUE), comment.clone());
     }
     fake.set_now("2026-11-23T12:00:00Z");
     fake
@@ -597,7 +675,14 @@ fn merge_row() -> ActionTrust {
 }
 
 async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, FakeTracker) {
-    let fake = seed(spec);
+    run_on(seed(spec), spec).await
+}
+
+/// Runs the judged landing `spec` asks for on `fake`.
+async fn run_on(
+    fake: FakeTracker,
+    spec: &Spec,
+) -> (Result<Report, LandError<FakeTrackerError>>, FakeTracker) {
     let base = BranchName("master".to_owned());
     let keeper = login(KEEPER);
     let bee = login(BEE);
@@ -610,7 +695,7 @@ async fn run_spec(spec: &Spec) -> (Result<Report, LandError<FakeTrackerError>>, 
         required_ci: &spec.required_ci,
         pr: PrNumber(PR),
         sha: &head,
-        issue: IssueNumber(PR),
+        issue: IssueNumber(ISSUE),
         address: &address,
         review: &[],
         record: RECORD,
@@ -772,12 +857,12 @@ async fn each_refusal_writes_nothing() {
             record: "{not json".to_owned(),
             ..passing()
         },
-        &[Reason::RecordTool],
+        &[Reason::RecordTool, Reason::SteerOnJudgedPr],
     );
     add(
         "confidence true",
         with_record(|record| record["layers"]["judgement"]["confidence"] = json!(true)),
-        &[Reason::RecordTool],
+        &[Reason::RecordTool, Reason::SteerOnJudgedPr],
     );
     // head-mismatch
     add(
@@ -807,20 +892,18 @@ async fn each_refusal_writes_nothing() {
         &[Reason::FloorFailed],
     );
     // floor-hit
-    for hit in [
-        "footprint",
-        "size",
-        "checks",
-        "review",
-        "steers",
-        "review-requests",
-    ] {
+    for hit in ["footprint", "size", "checks", "review", "review-requests"] {
         add(
             &format!("a {hit} hit"),
             with_record(|record| record["layers"]["floor"]["rules"] = rules(&[hit])),
             &[Reason::FloorHit],
         );
     }
+    add(
+        "a steers hit and no recorded steer",
+        with_record(|record| record["layers"]["floor"]["rules"] = rules(&["steers"])),
+        &[Reason::FloorHit, Reason::SteerOnJudgedPr],
+    );
     // a record of an older floor, whose hits on rules the floor no longer has still count
     for hit in [
         "require-human-paths",
@@ -962,11 +1045,12 @@ async fn every_refusal_is_listed_at_once() {
     spec.runs = Vec::new();
     spec.suites = Vec::new();
     refuses(
-        "four refusals",
+        "five refusals",
         &spec,
         &[
             Reason::LowConfidence,
             Reason::FloorHit,
+            Reason::SteerOnJudgedPr,
             Reason::SafetyVerdict,
             Reason::NoRequiredCiCheck,
         ],
@@ -1020,7 +1104,7 @@ async fn needs_a_safe_verdict(path: &str, file: &ChangedFile) {
 #[tokio::test]
 async fn a_protected_change_lands_only_with_a_safe_verdict() {
     let globs = policy().protected_paths;
-    assert_eq!(globs.len(), 43, "{globs:?}");
+    assert_eq!(globs.len(), 44, "{globs:?}");
     for glob in globs {
         let path = glob.replace("**", "x.txt");
         needs_a_safe_verdict(&path, &changed(&path, None)).await;
@@ -1099,7 +1183,11 @@ async fn a_waived_trigger_lands_only_with_a_safe_verdict() {
     refuses(
         "an unreadable record",
         &unreadable,
-        &[Reason::RecordTool, Reason::SafetyVerdict],
+        &[
+            Reason::RecordTool,
+            Reason::SafetyVerdict,
+            Reason::SteerOnJudgedPr,
+        ],
     )
     .await;
 }
@@ -1239,7 +1327,11 @@ async fn a_pr_that_is_not_wholly_experimental_gets_no_exemption() {
 async fn an_experimental_pr_still_answers_to_everything_else() {
     for rule in ["checks", "review", "steers", "review-requests"] {
         let hit = experimental(|record| record["layers"]["floor"]["rules"] = rules(&[rule]));
-        refuses(&format!("a {rule} hit"), &hit, &[Reason::FloorHit]).await;
+        let mut want = vec![Reason::FloorHit];
+        if rule == "steers" {
+            want.push(Reason::SteerOnJudgedPr);
+        }
+        refuses(&format!("a {rule} hit"), &hit, &want).await;
         let skipped =
             experimental(|record| record["layers"]["floor"]["not_evaluated"] = json!([rule]));
         refuses(
@@ -1275,6 +1367,451 @@ async fn an_experimental_pr_still_answers_to_everything_else() {
         ..experimental(low)
     };
     refuses("a person's comment", &held, &[Reason::SteerOnJudgedPr]).await;
+}
+
+// --- the steers given after the plan's approval ---------------------------------------------
+
+/// The steer at `url` with `body`, and `state` for a review, as the record lists it.
+fn judged_steer(url: &str, body: &str, state: Option<&str>) -> Value {
+    let mut steer = json!({
+        "url": url, "author": "zmij", "time": "2026-11-23T11:00:00Z", "edited_at": null,
+        "trusted": true, "sha256": digest(body.as_bytes()),
+    });
+    if let Some(state) = state {
+        steer["state"] = json!(state);
+    }
+    steer
+}
+
+/// The URL, the text and the review state of every steer of `spec` a landing judge would be given.
+fn live(spec: &Spec) -> Vec<(String, String, Option<String>)> {
+    let comments = spec.comments.iter().chain(&spec.on_issue);
+    let mut found: Vec<_> = comments
+        .filter(|item| item.id != 300)
+        .map(|item| (item.url.clone(), item.body.clone(), None))
+        .collect();
+    let inline = spec.inline.iter();
+    found.extend(inline.map(|item| (item.url.clone(), item.body.clone(), None)));
+    let reviews = spec.reviews.iter();
+    found.extend(reviews.map(|item| {
+        (
+            item.url.clone(),
+            item.body.clone(),
+            Some(item.state.clone()),
+        )
+    }));
+    found
+}
+
+/// `spec` with its record listing every live steer, hit by the `steers` rule when `hit`, and one
+/// verdict of `result` on each.
+fn answered(mut spec: Spec, hit: bool, result: &str) -> Spec {
+    let found = live(&spec);
+    let mut record: Value = serde_json::from_str(&spec.record).unwrap();
+    record["inputs"]["steers"] = found
+        .iter()
+        .map(|(url, body, state)| judged_steer(url, body, state.as_deref()))
+        .collect();
+    record["layers"]["judgement"]["steer_verdicts"] = found
+        .iter()
+        .map(|(url, ..)| json!({"steer": url, "result": result, "evidence": "a.rs:3"}))
+        .collect();
+    if hit {
+        for rule in record["layers"]["floor"]["rules"].as_array_mut().unwrap() {
+            if rule["rule"] == json!("steers") {
+                rule["result"] = json!("hit");
+                rule["reasons"] = found.iter().map(|(url, ..)| json!(url)).collect();
+            }
+        }
+    }
+    spec.record = record.to_string();
+    spec
+}
+
+/// `spec` with its record changed by `edit`.
+fn edited(mut spec: Spec, edit: impl FnOnce(&mut Value)) -> Spec {
+    let mut record: Value = serde_json::from_str(&spec.record).unwrap();
+    edit(&mut record);
+    spec.record = record.to_string();
+    spec
+}
+
+const LATER: &str = "2026-11-23T11:00:00Z";
+const ASK: &str = "Rename the flag, please.";
+
+/// One steer of each kind: a comment, an inline comment and a review on the pull request, and a
+/// comment on the issue, each added to `base`.
+fn steer_kinds(base: &Spec) -> Vec<(&'static str, Spec)> {
+    let with = |edit: &dyn Fn(&mut Spec)| {
+        let mut spec = base.clone();
+        edit(&mut spec);
+        spec
+    };
+    vec![
+        (
+            "a comment",
+            with(&|spec| spec.comments.push(comment(501, "zmij", false, ASK, LATER))),
+        ),
+        (
+            "a steer the keeper relayed",
+            with(&|spec| {
+                let body = format!("{STEER}\n{ASK}");
+                spec.comments.push(comment(502, KEEPER, true, &body, LATER));
+            }),
+        ),
+        (
+            "an inline comment",
+            with(&|spec| spec.inline.push(inline(601, "zmij", ASK, LATER))),
+        ),
+        (
+            "a review",
+            with(&|spec| {
+                spec.reviews
+                    .push(review(701, "zmij", "COMMENTED", ASK, LATER));
+            }),
+        ),
+        (
+            "an issue comment",
+            with(&|spec| spec.on_issue.push(on_issue(801, "zmij", false, ASK, LATER))),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn followed_steers_land_wherever_they_were_given() {
+    for (base, exempt) in [(passing(), false), (experimental(low), true)] {
+        for (name, spec) in steer_kinds(&base) {
+            let (result, fake) = run_spec(&answered(spec, true, "followed")).await;
+            let outcome = result.expect("the judged landing runs").outcome;
+            assert!(
+                matches!(outcome, Outcome::Merged(_)),
+                "{name}, exempt {exempt}: {outcome:?}"
+            );
+            assert!(
+                fake.writes()
+                    .iter()
+                    .any(|w| matches!(w, FakeWrite::Merge { .. }))
+            );
+        }
+    }
+    // a steer whose thread a person has not resolved still stops the landing
+    let mut open = passing();
+    open.inline.push(inline(601, "zmij", ASK, LATER));
+    open.open_thread = true;
+    refuses(
+        "a followed inline comment in an open thread",
+        &answered(open, true, "followed"),
+        &[Reason::UnresolvedThreads],
+    )
+    .await;
+    // a plan rejected once, and steered, before it was approved
+    let mut earlier = passing();
+    earlier.on_issue.extend([
+        on_issue(290, "zmij", false, "reject", "2026-11-19T09:00:00Z"),
+        on_issue(
+            291,
+            KEEPER,
+            true,
+            &format!("<!-- mintswarm: plan rejected -->\n{STEER}\n\nNo."),
+            "2026-11-19T09:00:05Z",
+        ),
+    ]);
+    let (result, _) = run_spec(&earlier).await;
+    let outcome = result.expect("the judged landing runs").outcome;
+    assert!(matches!(outcome, Outcome::Merged(_)), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_steer_that_is_not_settled_never_lands() {
+    const ELSEWHERE: &str = "https://github.com/mintswarm/mintswarm/pull/90#issuecomment-999";
+    for (base, exempt) in [(passing(), false), (experimental(low), true)] {
+        let mut asked = base.clone();
+        asked.comments.push(comment(501, "zmij", false, ASK, LATER));
+        for hit in [true, false] {
+            let mut want = vec![Reason::SteerOnJudgedPr];
+            if hit {
+                want.push(Reason::FloorHit);
+            }
+            let label = |name: &str| format!("{name}, hit {hit}, exempt {exempt}");
+            for result in ["not_followed", "for_a_person"] {
+                refuses(&label(result), &answered(asked.clone(), hit, result), &want).await;
+            }
+            let silent = edited(answered(asked.clone(), hit, "followed"), |record| {
+                record["layers"]["judgement"]["steer_verdicts"] = json!([]);
+            });
+            refuses(&label("no verdict"), &silent, &want).await;
+            for result in ["followed", "not_followed", "for_a_person"] {
+                let unlisted = edited(answered(asked.clone(), hit, "followed"), |record| {
+                    record["layers"]["judgement"]["steer_verdicts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"steer": ELSEWHERE, "result": result, "evidence": "x"}));
+                });
+                refuses(
+                    &label(&format!("{result} on another URL")),
+                    &unlisted,
+                    &want,
+                )
+                .await;
+            }
+            let unusable = edited(answered(asked.clone(), hit, "followed"), |record| {
+                record["layers"]["judgement"]["status"] = json!("unusable");
+            });
+            let mut with_confidence = want.clone();
+            if !exempt {
+                with_confidence.push(Reason::LowConfidence);
+            }
+            refuses(&label("an unusable judgement"), &unusable, &with_confidence).await;
+            // a record that names no steer: its verdict is on none, and the live one is unread
+            let unrecorded = edited(answered(asked.clone(), hit, "followed"), |record| {
+                record["inputs"].as_object_mut().unwrap().remove("steers");
+            });
+            refuses(&label("a record without steers"), &unrecorded, &want).await;
+        }
+        // a verdict without any steer, and without a hit
+        for result in ["followed", "not_followed", "for_a_person"] {
+            let alone = edited(base.clone(), |record| {
+                record["layers"]["judgement"]["steer_verdicts"] =
+                    json!([{"steer": ELSEWHERE, "result": result, "evidence": "x"}]);
+            });
+            let name = format!("{result} without a steer, exempt {exempt}");
+            refuses(&name, &alone, &[Reason::SteerOnJudgedPr]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_steer_the_judge_did_not_read_as_it_stands_never_lands() {
+    for (name, spec) in steer_kinds(&passing()) {
+        // it arrived after the record
+        refuses(&format!("{name}, new"), &spec, &[Reason::SteerOnJudgedPr]).await;
+        // it was edited after the record
+        let mut later = answered(spec, true, "followed");
+        for item in later.comments.iter_mut().chain(&mut later.on_issue) {
+            if item.id != 300 {
+                item.body.push_str(" And the test.");
+            }
+        }
+        for item in &mut later.inline {
+            item.body.push_str(" And the test.");
+        }
+        for item in &mut later.reviews {
+            item.body.push_str(" And the test.");
+        }
+        refuses(
+            &format!("{name}, edited"),
+            &later,
+            &[Reason::SteerOnJudgedPr],
+        )
+        .await;
+    }
+    // on the issue: an older comment edited since, a comment in the approval's own second, a new
+    // plan approval, and an edited record of the approval
+    let mut old = on_issue(310, "zmij", false, ASK, "2026-11-19T09:00:00Z");
+    let mut unread = passing();
+    unread.on_issue.push(old.clone());
+    let (result, _) = run_spec(&unread).await;
+    assert!(
+        matches!(result.unwrap().outcome, Outcome::Merged(_)),
+        "an old comment"
+    );
+    old.updated_at = LATER.to_owned();
+    let second = on_issue(311, "zmij", false, ASK, APPROVED_AT);
+    let again = plan_approved(LATER);
+    let mut record = plan_approved(APPROVED_AT);
+    record.updated_at = LATER.to_owned();
+    for (name, comments) in [
+        (
+            "an old comment edited later",
+            vec![plan_approved(APPROVED_AT), old],
+        ),
+        (
+            "a comment in the same second",
+            vec![plan_approved(APPROVED_AT), second],
+        ),
+        ("a later plan approval", vec![again]),
+        ("an edited approval record", vec![record]),
+    ] {
+        let spec = Spec {
+            on_issue: comments,
+            ..passing()
+        };
+        refuses(name, &spec, &[Reason::SteerOnJudgedPr]).await;
+    }
+    for approved_at in [Value::Null, json!("yesterday")] {
+        let spec = with_record(|record| {
+            record["inputs"]["approval"]["approved_at"] = approved_at;
+        });
+        refuses(
+            "no readable approval time",
+            &spec,
+            &[Reason::SteerOnJudgedPr],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawal_never_lands_whatever_its_verdict() {
+    let rejection = format!("<!-- mintswarm: plan rejected -->\n{STEER}\n\nNo.");
+    for body in [
+        "reject",
+        "reject the plan\nIt drops the guard.",
+        rejection.as_str(),
+    ] {
+        let bot = body.starts_with('<');
+        let author = if bot { KEEPER } else { "zmij" };
+        let mut on_pr = passing();
+        on_pr.comments.push(comment(501, author, bot, body, LATER));
+        let mut issue = passing();
+        issue.on_issue.push(on_issue(801, author, bot, body, LATER));
+        for (place, spec) in [("PR", on_pr), ("issue", issue)] {
+            refuses(
+                &format!("{body:?} on the {place}"),
+                &answered(spec, true, "followed"),
+                &[Reason::SteerOnJudgedPr],
+            )
+            .await;
+        }
+    }
+    let requested = review(701, "zmij", "CHANGES_REQUESTED", "", "2026-11-23T10:30:00Z");
+    let mut open = passing();
+    open.reviews = vec![
+        requested.clone(),
+        review(702, "zmij", "COMMENTED", "Hm.", LATER),
+    ];
+    refuses(
+        "an open request for changes",
+        &answered(open, true, "followed"),
+        &[Reason::SteerOnJudgedPr],
+    )
+    .await;
+    let mut approved = passing();
+    approved.reviews = vec![requested, review(702, "zmij", "APPROVED", "", LATER)];
+    let (result, _) = run_spec(&answered(approved, true, "followed")).await;
+    let outcome = result.expect("the judged landing runs").outcome;
+    assert!(matches!(outcome, Outcome::Merged(_)), "{outcome:?}");
+}
+
+/// Runs the judged landing of `first`, which turns into `late` after the read pass `pass`: after 1
+/// the guards after the approval see it, after 2 the last check right before the merge does. It
+/// must refuse with [`Reason::SteerOnJudgedPr`] once the approval is posted, and merge nothing.
+async fn stops_after_pass(name: &str, first: &Spec, late: &Spec, pass: u8) {
+    // each read pass reads every listing once
+    let listings = |spec: &Spec| {
+        vec![
+            FakeChange::Comments(spec.comments.clone()),
+            FakeChange::ReviewComments(spec.inline.clone()),
+            FakeChange::Reviews(spec.reviews.clone()),
+        ]
+    };
+    let on_issue = |spec: &Spec| vec![FakeChange::Comments(spec.on_issue.clone())];
+    let fake = seed(first);
+    let (pr, issue) = (PrNumber(PR), PrNumber(ISSUE));
+    // the approval steer is posted between the passes and stays on the PR
+    let mut with_approval = late.clone();
+    with_approval.comments.push(own_approval());
+    if pass == 1 {
+        fake.script_reads(&pr, listings(late));
+    } else {
+        fake.script_reads(&pr, listings(first));
+        fake.script_reads(&issue, on_issue(first));
+        fake.script_reads(&pr, listings(&with_approval));
+    }
+    fake.script_reads(&issue, on_issue(late));
+    let (result, fake) = run_on(fake, first).await;
+    let report = result.expect("the judged landing runs");
+    let Outcome::Refused(refusals) = &report.outcome else {
+        panic!("{name}, pass {pass}: {:?}", report.outcome);
+    };
+    assert!(
+        refusals.iter().any(|r| r.reason == Reason::SteerOnJudgedPr),
+        "{name}, pass {pass}: {refusals:?}"
+    );
+    assert!(report.approval.is_some(), "{name}, pass {pass}");
+    assert!(
+        !fake
+            .writes()
+            .iter()
+            .any(|w| matches!(w, FakeWrite::Merge { .. })),
+        "{name}, pass {pass}"
+    );
+}
+
+/// The approval steer of the head that a judged run posts.
+fn own_approval() -> Comment {
+    let body = steer_body(&sha(), &policy(), false, &record_url());
+    comment(900, KEEPER, true, &body, "2026-11-23T12:00:00Z")
+}
+
+#[tokio::test]
+async fn a_steer_between_the_approval_and_the_merge_stops_the_merge() {
+    for (name, late) in steer_kinds(&passing()) {
+        for pass in [1, 2] {
+            stops_after_pass(name, &passing(), &late, pass).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_steer_taken_back_after_the_judge_read_it_never_lands() {
+    let mut taken_back: Vec<(String, Spec, Spec)> = steer_kinds(&passing())
+        .into_iter()
+        .map(|(name, spec)| {
+            let first = answered(spec, true, "followed");
+            let late = Spec {
+                record: first.record.clone(),
+                ..passing()
+            };
+            (format!("{name}, deleted"), first, late)
+        })
+        .collect();
+    for (state, body) in [
+        ("APPROVED", ""),
+        ("APPROVED", ASK),
+        ("CHANGES_REQUESTED", ASK),
+    ] {
+        let mut spec = passing();
+        spec.reviews.push(review(701, "zmij", state, body, LATER));
+        let first = answered(spec, true, "followed");
+        let mut late = first.clone();
+        "DISMISSED".clone_into(&mut late.reviews[0].state);
+        taken_back.push((format!("a review {state} {body:?}, dismissed"), first, late));
+    }
+    // deleted on the pull request and written again on the issue
+    let mut spec = passing();
+    spec.comments.push(comment(501, "zmij", false, ASK, LATER));
+    let first = answered(spec, true, "followed");
+    let mut late = first.clone();
+    late.comments.clear();
+    late.on_issue.push(on_issue(501, "zmij", false, ASK, LATER));
+    taken_back.push(("a comment moved to the issue".to_owned(), first, late));
+    for (name, first, late) in taken_back {
+        refuses(&name, &late, &[Reason::SteerOnJudgedPr]).await;
+        // a request for changes refuses the landing before the first write
+        if !name.contains("CHANGES_REQUESTED") {
+            for pass in [1, 2] {
+                stops_after_pass(&name, &first, &late, pass).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_keepers_own_steers_in_the_record_are_not_gone() {
+    // facts read after an earlier judged run list its approval steer
+    let mut again = passing();
+    again.comments.push(own_approval());
+    let again = answered(again, true, "followed");
+    let (result, _) = run_spec(&again).await;
+    let outcome = result.expect("the judged landing runs").outcome;
+    assert!(matches!(outcome, Outcome::Merged(_)), "{outcome:?}");
+    // once it is deleted the record lists a steer that is there no more
+    let deleted = Spec {
+        comments: Vec::new(),
+        ..again
+    };
+    refuses("a deleted approval", &deleted, &[Reason::SteerOnJudgedPr]).await;
 }
 
 /// An exempt change of the protected file `lab/key/a`, whose record, changed by [`low`], lists the
@@ -1333,19 +1870,19 @@ async fn a_dry_run_checks_everything_and_writes_nothing() {
         (
             "confidence 79",
             with_record(|record| record["layers"]["judgement"]["confidence"] = json!(79)),
-            Reason::LowConfidence,
+            vec![Reason::LowConfidence],
         ),
         (
             "a steers hit",
             with_record(|record| record["layers"]["floor"]["rules"] = rules(&["steers"])),
-            Reason::FloorHit,
+            vec![Reason::FloorHit, Reason::SteerOnJudgedPr],
         ),
         (
             "a weakens-safeguard trigger",
             with_record(|record| {
                 record["layers"]["judgement"]["hard_triggers"] = json!(["weakens-safeguard"]);
             }),
-            Reason::HardTrigger,
+            vec![Reason::HardTrigger],
         ),
         (
             "a failed run",
@@ -1354,17 +1891,17 @@ async fn a_dry_run_checks_everything_and_writes_nothing() {
                 spec.runs[0].conclusion = Some("failure".to_owned());
                 spec
             },
-            Reason::RunNotSucceeded,
+            vec![Reason::RunNotSucceeded],
         ),
     ];
-    for (name, spec, reason) in failing {
+    for (name, spec, reasons) in failing {
         refuses(
             &format!("dry run, {name}"),
             &Spec {
                 dry_run: true,
                 ..spec
             },
-            &[reason],
+            &reasons,
         )
         .await;
     }
@@ -1424,7 +1961,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
         required_ci: &spec.required_ci,
         pr: PrNumber(PR),
         sha: &head,
-        issue: IssueNumber(PR),
+        issue: IssueNumber(ISSUE),
         address: &address,
         review: &[],
         record: RECORD,
@@ -1460,7 +1997,7 @@ async fn a_head_that_moves_after_the_writes_leaves_the_approval_reported() {
 fn every_retired_case_has_its_test() {
     let source = include_str!("keeper_judged.rs");
     let names: BTreeSet<&str> = RETIRED_CASES.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names.len(), 63, "the retired cases are 63 distinct names");
+    assert_eq!(names.len(), 64, "the retired cases are 64 distinct names");
     for (case, test) in RETIRED_CASES {
         assert!(
             source.contains(&format!("fn {test}(")),

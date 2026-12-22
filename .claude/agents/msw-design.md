@@ -1,5 +1,5 @@
 ---
-# Generated from .mintswarm/stages/design.md and .mintswarm/stages/fragments/address-artefact.md and .mintswarm/stages/fragments/review-route.md and .mintswarm/stages/fragments/glossary.md and .mintswarm/stages/fragments/tracker.md and .mintswarm/stages/fragments/memories.md and .mintswarm/stages/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
+# Generated from .mintswarm/pipelines/agents/design.md and .mintswarm/pipelines/fragments/address-artefact.md and .mintswarm/pipelines/fragments/review-route.md and .mintswarm/pipelines/fragments/glossary.md and .mintswarm/pipelines/fragments/tracker.md and .mintswarm/pipelines/fragments/memories.md and .mintswarm/pipelines/fragments/outputs.md by .mintswarm/dogfood/render-agents.py; do not edit.
 name: msw-design
 description: "mintswarm design stage. Writes the design document for one design issue from the issue and its analysis, revises it when the maintainer asks for changes, and answers artefact review findings in address rounds. Read-only."
 tools: Read, Grep, Glob, Bash

@@ -71,10 +71,21 @@ fn is_text(text: &str) -> bool {
     !inert(text).is_empty()
 }
 
-/// Problems with the envelope's content, as `envelope_fields` gives the first of them. The
-/// frontmatter reader has already refused every shape problem.
-fn envelope_fields(envelope: &AssessmentEnvelope, rules: &EnvelopeRules) -> Result<(), String> {
-    let noun = rules.noun;
+/// Whether the envelope keeps every rule that needs no trigger list: a confidence of at most 100
+/// within its band's range, no repeated trigger, a reason, at most ten doubts, each with its three
+/// texts, at least one under `likely-safe` and none under `safe`.
+pub(crate) fn envelope_usable(envelope: &AssessmentEnvelope) -> bool {
+    envelope_fields(envelope, "verdict", None).is_ok()
+}
+
+/// Problems with the envelope's content, as `envelope_fields` gives the first of them, the
+/// envelope named by `noun`. The frontmatter reader has already refused every shape problem.
+/// Without `rules` the two checks against the trigger lists are left out.
+fn envelope_fields(
+    envelope: &AssessmentEnvelope,
+    noun: &str,
+    rules: Option<&EnvelopeRules>,
+) -> Result<(), String> {
     if envelope.confidence > 100 {
         return Err(format!(
             "the {noun}'s confidence is not an integer from 0 to 100"
@@ -91,7 +102,7 @@ fn envelope_fields(envelope: &AssessmentEnvelope, rules: &EnvelopeRules) -> Resu
         ));
     }
     let hard = &envelope.hard_triggers;
-    if !hard.iter().all(|t| rules.hard.contains(&t.as_str())) {
+    if rules.is_some_and(|rules| !hard.iter().all(|t| rules.hard.contains(&t.as_str()))) {
         return Err(format!(
             "the {noun}'s hard_triggers lists an unknown hard trigger identifier"
         ));
@@ -103,8 +114,10 @@ fn envelope_fields(envelope: &AssessmentEnvelope, rules: &EnvelopeRules) -> Resu
     {
         return Err(format!("the {noun}'s hard_triggers repeats a trigger"));
     }
-    let unusable = hard.iter().any(|t| !rules.authority.contains(&t.as_str()));
-    if unusable != (band_id == "blocked") {
+    if rules.is_some_and(|rules| {
+        let unusable = hard.iter().any(|t| !rules.authority.contains(&t.as_str()));
+        unusable != (band_id == "blocked")
+    }) {
         return Err(format!(
             "the {noun}'s band must be blocked exactly when hard_triggers lists an unusable trigger"
         ));
@@ -141,7 +154,7 @@ pub(crate) fn envelope_problems(
     let Ok(document) = crate::frontmatter::read(text) else {
         return Err(format!("the {noun}'s frontmatter is not usable"));
     };
-    if document.frontmatter.header().artefact != rules.kind {
+    if document.frontmatter.kind() != rules.kind {
         return Err(format!(
             "the {noun}'s artefact is not {}",
             rules.kind.as_str()
@@ -162,7 +175,7 @@ pub(crate) fn envelope_problems(
     let Some(envelope) = document.frontmatter.envelope() else {
         return Err(format!("the {noun} has no envelope"));
     };
-    envelope_fields(envelope, rules)?;
+    envelope_fields(envelope, noun, Some(rules))?;
     Ok(envelope.clone())
 }
 

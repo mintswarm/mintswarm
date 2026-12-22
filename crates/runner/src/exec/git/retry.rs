@@ -242,12 +242,25 @@ fn give_up(attempts: u32, last: FetchFailure, output: &Output, token: Option<&st
     }
 }
 
-/// The redacted record of an unrecognised failure; see [`UnrecognisedFailure`].
-///
-/// The whole of standard error is cleaned before it is cut, so a cut never leaves part of a
-/// credential or URL behind.
+/// The redacted record of an unrecognised failure; see [`UnrecognisedFailure`]. Its excerpt is
+/// [`redact`] of the whole of standard error.
 pub(super) fn unrecognised(output: &Output, token: Option<&str>) -> UnrecognisedFailure {
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let excerpt = redact(&String::from_utf8_lossy(&output.stderr), token);
+    UnrecognisedFailure {
+        signature: hex_sha256(excerpt.as_bytes()),
+        excerpt,
+        status: status_text(output),
+    }
+}
+
+/// `stderr`, trimmed, with a non-empty `token` replaced by `[redacted]`, then URLs by `[url]`,
+/// runs of [`ID_MIN`] or more hexadecimal digits by `[id]` and runs of digits by `[n]`, and only
+/// then cut to [`EXCERPT_LIMIT`] characters.
+///
+/// The whole text is cleaned before it is cut, so a cut never leaves part of a credential or URL
+/// behind. It is the excerpt of an [`UnrecognisedFailure`], and serves any other caller that logs
+/// git's standard error.
+pub(crate) fn redact(stderr: &str, token: Option<&str>) -> String {
     let mut text = stderr.trim().to_owned();
     if let Some(token) = token.filter(|token| !token.is_empty()) {
         text = text.replace(token, "[redacted]");
@@ -255,12 +268,7 @@ pub(super) fn unrecognised(output: &Output, token: Option<&str>) -> Unrecognised
     let text = replace_urls(&text);
     let text = replace_runs(&text, |c| c.is_ascii_hexdigit(), ID_MIN, "[id]");
     let text = replace_runs(&text, |c| c.is_ascii_digit(), 1, "[n]");
-    let excerpt: String = text.chars().take(EXCERPT_LIMIT).collect();
-    UnrecognisedFailure {
-        signature: hex_sha256(excerpt.as_bytes()),
-        excerpt,
-        status: status_text(output),
-    }
+    text.chars().take(EXCERPT_LIMIT).collect()
 }
 
 /// `text` with every `scheme://…` run, up to whitespace or a quote, replaced by `[url]`.

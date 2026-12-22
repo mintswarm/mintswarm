@@ -1,6 +1,6 @@
 # Triage a design review
 
-This fragment comes on top of `.mintswarm/stages/design.md`: the designer triages an external
+This fragment comes on top of `.mintswarm/pipelines/agents/design.md`: the designer triages an external
 review instead of writing the design.
 
 The review comment holds findings on the design. Triage each finding as one of:

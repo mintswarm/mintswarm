@@ -30,17 +30,19 @@
 //! no notification and store no answer: a refused call sent again with the same `request_id`
 //! runs again. A session or `request_id` that is not a UUID, read in its canonical text, a job
 //! that is not a job id and a release with no `result` are `INVALID_ARGUMENT` with
-//! `REQUEST_INVALID`, the field in its metadata. A store that cannot be reached, or a lock wait
-//! that ran out, is `UNAVAILABLE` with `DATABASE_UNAVAILABLE`, and the client retries with the
-//! same `request_id`; any other store error is `INTERNAL` with `DATABASE_FAILED`. The locked
+//! `REQUEST_INVALID`, the field in its metadata. A store that cannot be reached or does
+//! not answer in time, or a lock wait that ran out, is `UNAVAILABLE` with `DATABASE_UNAVAILABLE`,
+//! and the client retries with the same `request_id`. When the commit got no answer the
+//! acknowledgement or release may have been made, and that retry settles it: it gets the stored
+//! answer, or runs again. Any other store error is `INTERNAL` with `DATABASE_FAILED`. The locked
 //! transaction, the replay's decoding, the identity and client fields and the error mapping are
 //! the rules every Control API write shares, in `api_write.rs`.
 
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{AttemptId, ConsoleSessionId, JobId, LeaseEpoch};
-use mintswarm_domain::plane::Fence;
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::assignment::Requirements;
 use mintswarm_proto::job::queue::{

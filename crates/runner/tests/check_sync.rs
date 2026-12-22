@@ -45,12 +45,14 @@ const FIXTURES: [(&str, &str); 7] = [
 ];
 
 /// The arguments of the check on the tree, relative to its directory.
-const ARGS: [&str; 15] = [
+const ARGS: [&str; 17] = [
     "sync",
     "--stages",
     "conventions.md",
     "--stage-dir",
     "stages",
+    "--fragment-dir",
+    "stages/fragments",
     "--agents",
     "agents",
     "--runner-sources",
@@ -469,6 +471,27 @@ fn argument_refusals_are_unusable() {
         "check sync: unknown argument \"--all\"; ",
     );
     let mut absent = ARGS.to_vec();
-    absent[6] = "absent";
+    absent[8] = "absent";
     assert_unusable(&run_in(dir, &absent), "check sync: cannot read ");
+    let without_fragments: Vec<&str> = ARGS
+        .iter()
+        .copied()
+        .filter(|arg| !matches!(*arg, "--fragment-dir" | "stages/fragments"))
+        .collect();
+    assert_unusable(
+        &run_in(dir, &without_fragments),
+        "check sync: missing --fragment-dir; usage: mintswarm-runner tool check sync ",
+    );
+}
+
+#[test]
+fn a_markdown_file_without_frontmatter_in_the_stage_dir_is_not_a_stage() {
+    let tree = Tree::new();
+    tree.write(
+        "stages/triage.md",
+        "Pack agent instructions, not a stage.\n",
+    );
+    let output = tree.check();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(stdout(&output), RESOLVED);
 }

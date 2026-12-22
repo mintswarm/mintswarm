@@ -26,8 +26,8 @@
 //! it is a Postgres reading the plane served on the previous page and sets only where the page
 //! starts. The tests at the end of this file check that rule over
 //! `ALL`, check which statements read which clock, check that only [`PLANE_TIME`], a statement
-//! on its own, reads `now()`, and check that `postgres.rs`, `interactions.rs`, `locked.rs` and the
-//! work-item DAG's `item_dag/postgres.rs` hold no SQL text of their own.
+//! on its own, reads `now()`, and check that `postgres.rs`, `interactions.rs`, `assignees.rs`, `locked.rs` and
+//! the work-item DAG's `item_dag/postgres.rs` hold no SQL text of their own.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -1117,21 +1117,22 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261204153634_field_maps`, `20261205014607_job_v1_names`,
 /// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
 /// `20261205134030_assign_reason_names` migrations create it, and as
-/// `20261212105750_reconcile_pull_kind` and `20261213020659_priority_reads` widen it and
+/// `20261212105750_reconcile_pull_kind`, `20261213020659_priority_reads` and
+/// `20261220143505_effect_service_kind` widen it and
 /// `20261214195034_actions` and `20261216104722_job_log_follower` add the Control API's action
 /// records and the job-log follower's checkpoint beside it and
 /// `20261216115108_runner_account_nickname` the runners' account nickname, and
 /// `20261216201304_ticket_drafts` the ticket drafts, and as `20261216152253_run_revision_facts`
 /// adds the facts of a revision the review log reads and `20261219165617_interaction_records` the
-/// interactions' records, is in place: the
+/// interactions' records and `20261220101921_pin_policy` the pins' policy, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
-/// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL` and `JOB_KIND_PRIORITY_READ`
-/// beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
+/// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ` and
+/// `JOB_KIND_EFFECT` beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
 /// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
-/// `interaction_outcomes` tables, the
+/// `interaction_outcomes` tables, the `policy_sha256` column of `work_item_pins`, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1152,6 +1153,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%JOB_KIND_PRIORITY_READ%') \
+     AND EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
+         AND pg_get_constraintdef(oid) LIKE '%JOB_KIND_EFFECT%') \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'mode' \
          AND NOT attisdropped) \
@@ -1176,6 +1180,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.interaction_outcomes') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.run_revisions') AND attname = 'revision_id' \
+         AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.work_item_pins') AND attname = 'policy_sha256' \
          AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
@@ -1280,6 +1287,22 @@ pub(super) const INTERACTION_ONE: &str = concat!(
      LEFT JOIN mintswarm.interaction_outcomes o ON o.interaction_id = i.interaction_id \
      WHERE i.interaction_id = $1"
 );
+
+/// What the interaction `$1` says about its issue's assignees: its project, its issue, its kind
+/// and whether it lists someone.
+pub(super) const INTERACTION_ASSIGNS: &str = "SELECT i.project_id, i.issue, i.kind, \
+     cardinality(i.assigned_logins) > 0 FROM mintswarm.interactions i WHERE i.interaction_id = $1";
+
+/// The id, the logins and the openness of each interaction of issue `$2` of project `$1` whose
+/// kind is one of `$3` and that lists someone, in the order they opened: every one with no outcome,
+/// whatever its job's status, and of the others those of the ids `$4`.
+pub(super) const ASSIGNING_INTERACTIONS: &str = "SELECT i.interaction_id, i.assigned_logins, \
+     o.interaction_id IS NULL FROM mintswarm.interactions i \
+     LEFT JOIN mintswarm.interaction_outcomes o ON o.interaction_id = i.interaction_id \
+     WHERE i.project_id = $1 AND i.issue = $2 AND i.kind = ANY($3::text[]) \
+     AND cardinality(i.assigned_logins) > 0 \
+     AND (o.interaction_id IS NULL OR i.interaction_id = ANY($4::uuid[])) \
+     ORDER BY i.interaction_id";
 
 /// The job `$1`, of any project or plane-wide, with the listed columns, its project's tracker
 /// repository and the statement's own clock.
@@ -1523,6 +1546,8 @@ pub(super) const ALL: &[&str] = &[
     JOBS_OF_PROJECT,
     INTERACTIONS_OF_PROJECT,
     INTERACTION_ONE,
+    INTERACTION_ASSIGNS,
+    ASSIGNING_INTERACTIONS,
     JOB_ONE,
     BUDGET_OF_PROJECT,
     STAGE_RUNS,
@@ -2027,6 +2052,7 @@ mod tests {
         let found: Vec<(String, Vec<&str>)> = [
             include_str!("postgres.rs"),
             include_str!("interactions.rs"),
+            include_str!("assignees.rs"),
             include_str!("locked.rs"),
             include_str!("presence.rs"),
             include_str!("transaction.rs"),
@@ -2148,6 +2174,7 @@ mod tests {
             "'%JOB_KIND_SWEEP_COMMIT%'",
             "'%JOB_KIND_RECONCILE_PULL%'",
             "'%JOB_KIND_PRIORITY_READ%'",
+            "'%JOB_KIND_EFFECT%'",
             "'mode'",
             "'refused_at'",
             "'mintswarm.registration_tokens'",
@@ -2164,6 +2191,8 @@ mod tests {
             "'mintswarm.interaction_outcomes'",
             "'mintswarm.run_revisions'",
             "'revision_id'",
+            "'mintswarm.work_item_pins'",
+            "'policy_sha256'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",

@@ -6,11 +6,13 @@
 //! `StageResult` declares the frontmatter header's fields.
 //!
 //! The extension options are read from the descriptor set `build.rs` embeds, through
-//! `mintswarm_proto::descriptor_pool`.
+//! `mintswarm_proto::descriptor_pool`. `mintswarm_proto::frontmatter::artefact_kind` maps every
+//! proto value to the domain kind of the same serde name, and 0 and an unknown number to none.
 
 #![cfg(test)]
 
 use mintswarm_domain::ArtefactKind;
+use mintswarm_proto::frontmatter::artefact_kind;
 use mintswarm_proto::runner::v1::{ArtefactClass, ArtefactKind as ProtoKind};
 use prost_reflect::{DescriptorPool, Value};
 
@@ -268,4 +270,32 @@ fn only_stage_result_declares_the_header_fields() {
         .map(|message| message.full_name().to_owned())
         .collect();
     assert_eq!(declaring, ["mintswarm.runner.v1.StageResult"]);
+}
+
+#[test]
+fn artefact_kind_maps_each_proto_value_to_its_domain_kind() {
+    let kinds = pool()
+        .get_enum_by_name("mintswarm.runner.v1.ArtefactKind")
+        .expect("ArtefactKind is defined");
+    let mut mapped = 0;
+    for value in kinds.values().filter(|value| value.number() != 0) {
+        let serde = value
+            .name()
+            .strip_prefix(PREFIX)
+            .expect("each value carries the prefix")
+            .to_ascii_lowercase();
+        let kind = artefact_kind(value.number()).expect("each proto value maps");
+        assert_eq!(kind.as_str(), serde, "{}", value.name());
+        mapped += 1;
+    }
+    assert_eq!(mapped, ArtefactKind::ALL.len());
+    assert_eq!(artefact_kind(0), None);
+    let unknown = kinds
+        .values()
+        .map(|value| value.number())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    assert_eq!(artefact_kind(unknown), None);
+    assert_eq!(artefact_kind(-1), None);
 }

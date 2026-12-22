@@ -307,7 +307,8 @@ impl Env {
         let item = self.item_of(&id).await;
         let pins = pin_item(&self.host, &self.record, &self.blobs)
             .await
-            .expect("the item pins");
+            .expect("the item pins")
+            .pins;
         assert!(
             self.pins
                 .insert(&item, &pins)

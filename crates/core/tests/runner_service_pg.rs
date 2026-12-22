@@ -25,10 +25,10 @@ use mintswarm_core::runner_link::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::digest::sha256_hex;
-use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId, Seq};
-use mintswarm_domain::plane::{HarnessInfo, Record, RecordKind, RunnerInfo, RunnerMode};
-use mintswarm_domain::work::StepKind;
+use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId};
+use mintswarm_domain::records::RecordKind;
 use mintswarm_proto::job::queue::RetrySettings;
+use mintswarm_proto::runner::v1::{Harness, Hello, RunnerMode, StepKind};
 use tokio_postgres::{Client, NoTls};
 
 const PROJECT: &str = "p";
@@ -93,7 +93,7 @@ async fn setup() -> (TestDatabase, RunnerLink, Pool, Client) {
     (db, link, pool, admin)
 }
 
-/// A runner of the local plane in observe mode, with its outbox and the blobs its items name.
+/// An observer runner, with its outbox and the blobs its items name.
 struct FakeObserver {
     runner: RunnerId,
     epoch: String,
@@ -192,25 +192,20 @@ impl FakeObserver {
         self.outbox[usize::try_from(seq - 1).expect("a seq fits")].clone()
     }
 
-    fn info(&self, mode: RunnerMode) -> RunnerInfo {
-        RunnerInfo {
-            runner: self.runner.clone(),
-            version: "0.1.0".into(),
+    fn hello_message(mode: RunnerMode) -> Hello {
+        Hello {
+            runner_version: "0.1.0".into(),
             host: "host".into(),
-            harnesses: vec![HarnessInfo {
+            harnesses: vec![Harness {
                 id: "claude".into(),
                 version: "1".into(),
                 models: vec!["opus".into()],
+                ..Harness::default()
             }],
-            probes: vec![],
-            account: None,
-            workers: 1,
-            repository: "Owner/Repo".into(),
-            mode,
-            features: vec![],
-            step_kinds: vec![StepKind::Gates],
-            protocol_minor: 0,
-            held_attempts: vec![],
+            workers_total: 1,
+            mode: mode.into(),
+            step_kinds: vec![StepKind::Gates.into()],
+            ..Hello::default()
         }
     }
 
@@ -222,9 +217,14 @@ impl FakeObserver {
 
     /// Says hello in observe mode from its outbox epoch.
     async fn hello(&self, link: &RunnerLink) -> HelloOutcome {
-        link.hello(&self.info(RunnerMode::Observer), &[], &self.epoch)
-            .await
-            .expect("the hello is answered")
+        link.hello(
+            &self.runner,
+            &Self::hello_message(RunnerMode::Observer),
+            &[],
+            &self.epoch,
+        )
+        .await
+        .expect("the hello is answered")
     }
 
     /// The acknowledged seq its hello answers.
@@ -283,18 +283,28 @@ impl FakeObserver {
     }
 }
 
+/// A record a fake runner puts: its job and fence, its kind and version, and its bytes with
+/// their sha256.
+struct Record {
+    job: JobId,
+    attempt: AttemptId,
+    lease_epoch: LeaseEpoch,
+    kind: RecordKind,
+    version: u32,
+    sha256: String,
+    bytes: Vec<u8>,
+}
+
 /// A record of `kind` for runner job `job` with `bytes`.
 fn record(job: &str, kind: RecordKind, version: u32, bytes: &[u8]) -> Record {
     Record {
         job: JobId(job.to_owned()),
-        seq: Seq(0),
         attempt: AttemptId("a-1".to_owned()),
         lease_epoch: LeaseEpoch(3),
         kind,
         version,
         sha256: sha256_hex(bytes),
         bytes: bytes.to_vec(),
-        bound: vec![],
     }
 }
 
@@ -763,7 +773,12 @@ async fn ingest_from_a_worker_runner_is_refused() {
     );
 
     let accepted = link
-        .hello(&fake.info(RunnerMode::Worker), &[], &fake.epoch)
+        .hello(
+            &fake.runner,
+            &FakeObserver::hello_message(RunnerMode::Worker),
+            &[],
+            &fake.epoch,
+        )
         .await
         .unwrap();
     assert!(

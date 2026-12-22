@@ -19,21 +19,22 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use mintswarm_proto::check::Receive;
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::fakes::plane::{
-    ASSERTION_TYPE, CHUNK_BYTES, CLOCK_SKEW, DEV_RUNNER_ID, DevCalls, FakePlane, RunningFakePlane,
+    CHUNK_BYTES, CLOCK_SKEW, DEV_RUNNER_ID, DevCalls, FakePlane, RunningFakePlane,
 };
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest, ConnectResponse,
-    GetBlobRequest, Hello, HelloAccepted, MemoryStoreLocation, ProjectRepository, PutBlobHeader,
-    PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse, RunnerMode,
-    StatBlobsRequest, connect_request, connect_response, get_blob_response, hello_ack,
-    put_blob_request,
+    ASSERTION_TYPE, AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest,
+    ConnectResponse, GetBlobRequest, Hello, HelloAccepted, MemoryStoreLocation, ProjectRepository,
+    PutBlobHeader, PutBlobRequest, PutBlobResponse, REPOSITORY_MISMATCH, RegisterRequest,
+    RegisterResponse, Repository, RunnerMode, StatBlobsRequest, UPGRADE_REQUIRED, connect_request,
+    connect_response, get_blob_response, hello_ack, put_blob_request,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tonic::codegen::tokio_stream;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
+use tonic_types::StatusExt as _;
 
 // A crate root's modules resolve next to it, so the path names the
 // subdirectory, which Cargo does not build as a test target of its own.
@@ -289,6 +290,59 @@ async fn register_with_an_expired_token_is_unauthenticated() {
         .unwrap_err();
 
     assert_eq!(status.code(), Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn register_with_a_foreign_remote_is_repository_mismatch() {
+    let (_running, mut client) = start(plane()).await;
+    let request = RegisterRequest {
+        repositories: vec![Repository {
+            repo_key: "app".to_owned(),
+            remote: "git@github.com:o/other.git".to_owned(),
+        }],
+        ..register_request(TOKEN, hex(PUBLIC_KEY))
+    };
+
+    let status = client.register(request).await.unwrap_err();
+
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let info = status
+        .get_details_error_info()
+        .expect("an ErrorInfo detail");
+    assert_eq!(info.reason, REPOSITORY_MISMATCH);
+}
+
+#[tokio::test]
+async fn register_with_a_project_remote_is_accepted() {
+    let (_running, mut client) = start(plane()).await;
+    let request = RegisterRequest {
+        repositories: vec![Repository {
+            repo_key: "app".to_owned(),
+            remote: repository().remote,
+        }],
+        ..register_request(TOKEN, hex(PUBLIC_KEY))
+    };
+
+    let response = client.register(request).await.unwrap().into_inner();
+
+    assert_eq!(response.runner_id, "runner-1");
+}
+
+#[tokio::test]
+async fn register_below_the_minimum_minor_is_upgrade_required() {
+    let (_running, mut client) = start(plane().min_protocol_minor(2)).await;
+    let request = RegisterRequest {
+        protocol_minor: 1,
+        ..register_request(TOKEN, hex(PUBLIC_KEY))
+    };
+
+    let status = client.register(request).await.unwrap_err();
+
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let info = status
+        .get_details_error_info()
+        .expect("an ErrorInfo detail");
+    assert_eq!(info.reason, UPGRADE_REQUIRED);
 }
 
 #[tokio::test]

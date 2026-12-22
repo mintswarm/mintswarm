@@ -24,8 +24,9 @@ use mintswarm_core::runs::{
     Validity,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::{ArtefactKind, read_data};
+use mintswarm_proto::frontmatter::read_data;
 use serde_json::{Value, json};
 use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::{Client, NoTls};

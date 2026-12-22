@@ -277,7 +277,10 @@ const REASON: ParamSig = param("reason", ParamType::String, false);
 
 /// The built-in actions' signatures, one per name in
 /// [`BUILTIN_ACTIONS`](super::reserved::BUILTIN_ACTIONS), in its order.
-pub const BUILTIN_SIGNATURES: [BuiltinSignature; 29] = [
+pub const BUILTIN_SIGNATURES: [BuiltinSignature; 30] = [
+    sig("add_label")
+        .with_params(&[param("label", ParamType::String, false)])
+        .with_lifetime(Persistent),
     sig("assign")
         .with_params(&[REASON])
         .with_lifetime(Resource(Interaction)),
@@ -316,7 +319,7 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 29] = [
             param("mode", ParamType::Mode, true),
             param("threshold", ParamType::Threshold, true),
         ])
-        .with_outcomes(&["above_threshold", "below_threshold"])
+        .with_outcomes(&["above_threshold", "below_threshold", "unsafe"])
         .with_lifetime(Revision),
     sig("close_issue").with_lifetime(Persistent),
     sig("commit"),

@@ -71,7 +71,7 @@ use crate::observe::{
     after, error, invalid_filter, invalid_token, item_kind, item_state, jobs_error, node_kind,
     page_size, project_not_found, timestamp,
 };
-use crate::queue::{ActionKey, PgJobQueue, PgJobQueueError, Snapshot};
+use crate::queue::{ActionKey, PgJobQueue, PgJobQueueError};
 use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
 use drafts::DraftKey;
 use search::{Components, TicketRow};
@@ -393,7 +393,9 @@ impl<F: TicketFilers> IntakeService<F> {
         request: Request<pb::ValidateTicketRequest>,
     ) -> Result<Response<pb::ValidateTicketResponse>, Status> {
         let key = draft_field(&request.into_inner().name)?;
-        let snapshot = Snapshot::begin(self.queue.pool())
+        let snapshot = self
+            .queue
+            .begin_snapshot()
             .await
             .map_err(|failure| jobs_error(failure.into()))?;
         let read = async {
@@ -445,7 +447,9 @@ impl<F: TicketFilers> IntakeService<F> {
         };
         let lookup = self.admission.get(&project);
         let components = Components::resolve(&filter.components, &lookup);
-        let snapshot = Snapshot::begin(self.queue.pool())
+        let snapshot = self
+            .queue
+            .begin_snapshot()
             .await
             .map_err(|failure| jobs_error(failure.into()))?;
         let read = async {

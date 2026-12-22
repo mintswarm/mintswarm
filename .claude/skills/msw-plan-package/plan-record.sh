@@ -9,13 +9,18 @@
 #                                      idempotent; a widened plan is the next plan round) and runs
 #                                      the plan decision once, into outputs/decision.json and
 #                                      outputs/decision.out
-#   plan_publish ISSUE SLUG            publishes exactly that decision.json as the plan's
+#   plan_artefacts ISSUE JOB           publishes the plan artefact and, again, the analysis
+#   plan_tldr JOB DIR                  renders the TL;DR comment, the template packages/tldr.md over the
+#                                      data of `package.py tldr`, into DIR/tldr.md; exits 2 naming the
+#                                      template when that fails
+#   plan_publish ISSUE SLUG            renders the TL;DR comment first, so that a failed render posts
+#                                      nothing, then publishes exactly that decision.json as the plan's
 #                                      `decision` artefact, with its kind given, posts the shadow
 #                                      record and the TL;DR comment as the bee, and records the
 #                                      plan verdict band
 #
 # The assess harness and model are what the session ran assess on: MSW_ASSESS_HARNESS and
-# MSW_ASSESS_MODEL, or the configured ones at the job base. Both functions set the URLs they
+# MSW_ASSESS_MODEL, or the configured ones at the job base. The functions set the URLs they
 # learn: PLAN_URL, ASSESSMENT_URL, DECISION_URL, SHADOW_URL and TLDR_URL, each from the binding
 # line the publish helper prints, and keep the plan's, the analysis's and the decision's binding
 # lines whole as PLAN_BINDING, ANALYSIS_BINDING and DECISION_BINDING, for the package's binding
@@ -34,15 +39,11 @@ plan_decide() {
     [ -n "$components" ] || msw_fail "inputs/issue.md names no components"
     msw_save_document "$assessment" "$job/outputs/assessment.md"
     msw_fetch
-    PLAN_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/plan.result.json")" || msw_fail "the plan artefact was not published"
-    PLAN_URL="$(msw_binding_url "$PLAN_BINDING")" || msw_fail "the publish helper printed no binding: $PLAN_BINDING"
+    plan_artefacts "$issue" "$job"
     binding="$(msw_publish "$issue" "$job/outputs/assessment.result.json")" ||
         msw_fail "the assessment artefact was not published"
     ASSESSMENT_URL="$(msw_binding_url "$binding")" || msw_fail "the publish helper printed no binding: $binding"
     number="$(msw_binding_number "$binding")" || msw_fail "the publish helper printed no binding: $binding"
-    # shellcheck disable=SC2034 # read by the sourcing script
-    ANALYSIS_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" ||
-        msw_fail "the analysis artefact was not published"
     config="$(git -C "$worktree" show "$base:.mintswarm/config.yaml")" || msw_fail "no config at the job base"
     harness="${MSW_ASSESS_HARNESS:-$(yq '.pipeline.assess.agent.harness // .pipeline.agent.harness // ""' <<<"$config")}"
     model="${MSW_ASSESS_MODEL:-$(yq '.pipeline.assess.agent.model // .pipeline.agent.model // ""' <<<"$config")}"
@@ -57,11 +58,29 @@ plan_decide() {
     [ -f "$job/outputs/decision.json" ] || msw_fail "the plan decision wrote no decision.json"
 }
 
+plan_artefacts() {
+    local issue="$1" job="$2"
+    PLAN_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/plan.result.json")" || msw_fail "the plan artefact was not published"
+    PLAN_URL="$(msw_binding_url "$PLAN_BINDING")" || msw_fail "the publish helper printed no binding: $PLAN_BINDING"
+    # shellcheck disable=SC2034 # read by the sourcing script
+    ANALYSIS_BINDING="$(msw_publish "$issue" "$job/inputs/artefacts/analysis.result.json")" ||
+        msw_fail "the analysis artefact was not published"
+}
+
+plan_tldr() {
+    local template="pipelines/templates/packages/tldr.md"
+    python3 -I "$(msw_helper package.py)" tldr "$1/inputs/artefacts/plan.md" "$PLAN_URL" >"$2/tldr.json" ||
+        msw_fail "the TL;DR comment is not posted: its data could not be gathered"
+    msw_template_render packages/tldr.md --with "package=$2/tldr.json" >"$2/tldr.md" ||
+        msw_fail "the TL;DR comment is not posted: $template did not render"
+}
+
 plan_publish() {
     local issue="$1" slug="$2" job base band tmp
     job="$(msw_job_dir "$issue" "$slug")"
     base="$(msw_job_base "$job")"
     tmp="$(mktemp -d)"
+    plan_tldr "$job" "$tmp"
     DECISION_BINDING="$(msw_publish_kind "$issue" decision "$job/outputs/decision.json")" ||
         msw_fail "the decision artefact was not published"
     DECISION_URL="$(msw_binding_url "$DECISION_BINDING")" || msw_fail "the publish helper printed no binding: $DECISION_BINDING"
@@ -72,7 +91,6 @@ plan_publish() {
     } >"$tmp/shadow.md"
     # shellcheck disable=SC2034 # read by the sourcing script
     SHADOW_URL="$(msw_comment "$issue" "$tmp/shadow.md")"
-    python3 -I "$(msw_helper package.py)" tldr "$job/inputs/artefacts/plan.md" "$PLAN_URL" >"$tmp/tldr.md"
     # shellcheck disable=SC2034 # read by the sourcing script
     TLDR_URL="$(msw_comment "$issue" "$tmp/tldr.md")"
     band="$(python3 -I "$(msw_helper package.py)" band "$job/outputs/assessment.md" | cut -d'|' -f2)"

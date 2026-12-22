@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use mintswarm_config::{
-    STAGE_FILES, StageDefinitionError, StageFrontmatter, Tier, parse_stage_definition,
-    stage_capabilities,
+    STAGE_FILES, StageDefinitionError, StageFrontmatter, Tier, opens_with_frontmatter,
+    parse_stage_definition, stage_capabilities,
 };
 use mintswarm_domain::permissions::Capability;
 
@@ -334,7 +334,7 @@ fn stage_file(stage: &str, capabilities: &str) -> (String, String) {
     let text = definition(&format!(
         "name: {stage}\ndescription: d\ncapabilities: {capabilities}\ntier: light\n"
     ));
-    (format!("stages/{stage}.md"), text)
+    (format!("pipelines/agents/{stage}.md"), text)
 }
 
 #[test]
@@ -389,4 +389,15 @@ fn stage_capabilities_leaves_out_an_absent_stage() {
         BTreeMap::from([("plan".to_owned(), vec![Capability::Read])])
     );
     assert_eq!(declared(&BTreeMap::new()), BTreeMap::new());
+}
+
+#[test]
+fn opens_with_frontmatter_tells_a_stage_file_from_other_markdown() {
+    assert!(opens_with_frontmatter(definition(VALID).as_bytes()));
+    assert!(opens_with_frontmatter(b"---\r\nname: plan\r\n---\r\n"));
+    // A README-like text and a frontmatter-less fragment are not stage files.
+    assert!(!opens_with_frontmatter(b"# Stage definitions\n\n---\n"));
+    assert!(!opens_with_frontmatter(b"Triage instructions.\n"));
+    assert!(!opens_with_frontmatter(b"--- \nname: plan\n---\n"));
+    assert!(!opens_with_frontmatter(b""));
 }

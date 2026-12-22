@@ -65,13 +65,17 @@ use std::time::SystemTime;
 
 use deadpool_postgres::PoolError;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId};
-use mintswarm_domain::{ArtefactKind, DataFrontmatter, Finding, Severity};
+use mintswarm_domain::{ArtefactKind, Finding, Severity};
+use mintswarm_proto::frontmatter::DataFrontmatter;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
-use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, Snapshot, TxError, TxFailure};
+use crate::queue::{
+    LockedTx, PgJobQueue, PgJobQueueError, Snapshot, StatementError, TxError, TxFailure,
+    Unanswered, tx_error,
+};
 use crate::watch;
 
 pub use log::{LogBody, LogEntry, LogKind, LogPage, LogQuery, ReviewLogReads, StoredDocument};
@@ -213,9 +217,12 @@ pub struct RunRow {
 pub enum FrameStatus {
     /// Running.
     Active,
-    /// Left through its end.
+    /// It was left through an exit or by falling off its end, or its resources were handed over,
+    /// so that what a late job of it makes goes where they went.
     Left,
-    /// Abandoned by a transfer or a rematch.
+    /// It ended with its resources still to be undone, and was neither left nor handed over. Its
+    /// valid revisions are invalidated, and the resources it owns stay with it until rewind
+    /// chains have undone them.
     Abandoned,
 }
 
@@ -554,6 +561,10 @@ pub enum PgRunsError {
     /// The job queue's lock wait ran out; the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// The database did not answer a transaction in time, or did not answer its commit, which may
+    /// have happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// The locked transaction could not begin.
     #[error("the job queue failed")]
     Queue(#[source] PgJobQueueError),
@@ -585,6 +596,7 @@ impl From<TxError> for PgRunsError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            TxError::Unanswered(error) => Self::Unanswered(error),
             error @ TxError::LogId(_) => Self::Id(error.to_string()),
         }
     }
@@ -594,7 +606,7 @@ impl TxFailure for PgRunsError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
-            Self::Pool(_) | Self::Queue(_) => false,
+            Self::Pool(_) | Self::Queue(_) | Self::Unanswered(_) => false,
             Self::OutOfRange(_)
             | Self::Fenced
             | Self::NotFound
@@ -602,6 +614,11 @@ impl TxFailure for PgRunsError {
             | Self::Id(_) => true,
         }
     }
+}
+
+/// A statement's error as a [`PgRunsError`].
+fn pg(error: StatementError) -> PgRunsError {
+    tx_error(error).into()
 }
 
 /// A value out of its column's range.
@@ -1243,7 +1260,7 @@ impl PgRuns {
         &self,
         body: impl AsyncFnOnce(&Snapshot) -> Result<T, PgRunsError>,
     ) -> Result<T, PgRunsError> {
-        let snapshot = Snapshot::begin(self.queue.pool()).await?;
+        let snapshot = self.queue.begin_snapshot().await?;
         let result = body(&snapshot).await;
         snapshot.end(result).await
     }
@@ -1349,7 +1366,7 @@ impl PgRuns {
                 .client()
                 .query_opt(sql::OWNER, &key.params())
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .as_ref()
                 .map(owner_row)
                 .transpose()
@@ -1451,7 +1468,7 @@ impl PgRuns {
                 .client()
                 .query_opt(sql::RUN, &[&run.0])
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .as_ref()
                 .map(run_row)
                 .transpose()
@@ -1541,7 +1558,7 @@ impl PgRuns {
                 .client()
                 .query(sql::FRAMES, &[&run.0])
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .iter()
                 .map(frame_row)
                 .collect()
@@ -1591,7 +1608,7 @@ impl PgRuns {
                 .client()
                 .query(sql::COUNTERS, &[&frame.0])
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .iter()
                 .map(counter_row)
                 .collect()
@@ -1728,7 +1745,7 @@ impl PgRuns {
                 .client()
                 .query(sql::REVISIONS, &[&run.0])
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .iter()
                 .map(revision_row)
                 .collect()
@@ -1806,7 +1823,7 @@ impl PgRuns {
                 .client()
                 .query(sql::RESULTS, &[&run.0])
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .iter()
                 .map(result_row)
                 .collect()
@@ -1828,7 +1845,7 @@ impl PgRuns {
                 .client()
                 .query_opt(sql::LATEST_READER, &[&project.0, &number, &sha256])
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .as_ref()
                 .map(result_row)
                 .transpose()
@@ -1935,7 +1952,7 @@ impl PgRuns {
                 .client()
                 .query(sql::RESOURCES, &[&project.0, &number])
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .iter()
                 .map(|row| resource_row(row, project, &issue))
                 .collect()
@@ -1951,7 +1968,7 @@ impl PgRuns {
                 .client()
                 .query_opt(sql::ADMITTED, &key.params())
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
             {
                 Some(row) => natural(get(&row, 0)?, "admitted"),
                 None => Ok(0),
@@ -2012,7 +2029,7 @@ impl PgRuns {
                 .client()
                 .query(sql::PENDING, &columns.params())
                 .await
-                .map_err(PgRunsError::Postgres)?
+                .map_err(pg)?
                 .iter()
                 .map(|row| {
                     let body: String = get(row, 3)?;

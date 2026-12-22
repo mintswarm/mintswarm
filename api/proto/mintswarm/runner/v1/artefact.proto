@@ -209,8 +209,8 @@ enum ArtefactKind {
     (artefact_data) = "mintswarm.runner.v1.GateReportData",
     (artefact_data_only) = true
   ];
-  // An assessing action's judgement: an assessment envelope bound to the
-  // digest of the revision it judged.
+  // An assessing action's judgement: an assessment envelope and its safety
+  // verdicts, bound to the digest of the revision it judged.
   ARTEFACT_KIND_VERDICT = 19 [
     (artefact_class) = ARTEFACT_CLASS_EVIDENCE,
     (artefact_data) = "mintswarm.runner.v1.VerdictData",
@@ -543,15 +543,15 @@ message AssessmentEnvelope {
   repeated AssessmentDoubt doubts = 5;
 }
 
-// A judge's verdict on whether a change to protected paths, or one that fires
-// waived hard triggers, is safe. It stands beside the envelope, in the
-// `safety_verdicts` of an assessment or a landing document. The schema reads
-// `result` as a string and cannot refuse an empty list; the domain reader
-// alone refuses empty `subjects`, a blank subject, a blank `reason` and any
-// `result` but `safe` and `unsafe`.
+// A judge's verdict on whether a change to protected paths, a gate change of a
+// plan, or a change that fires waived hard triggers, is safe. It stands beside
+// the envelope, in the `safety_verdicts` of an assessment, a landing document
+// or a `verdict`. The schema reads `result` as a string and cannot refuse an
+// empty list; the domain reader alone refuses empty `subjects`, a blank
+// subject, a blank `reason` and any `result` but `safe` and `unsafe`.
 message SafetyVerdict {
-  // What the verdict is about, never empty: each subject an exact path or a
-  // hard trigger identifier.
+  // What the verdict is about, never empty: each subject an exact path, a
+  // hard trigger identifier or the own text of a plan's gate change entry.
   repeated string subjects = 1;
   // `safe` or `unsafe`; `unsafe` too when the judge cannot tell.
   string result = 2;
@@ -571,6 +571,23 @@ message AssessmentData {
   repeated SafetyVerdict safety_verdicts = 2;
 }
 
+// The landing judge's verdict on one steer given after the plan's approval:
+// whether the change follows it. It stands beside the envelope, in the
+// `steer_verdicts` of a landing document. The schema reads `result` as a
+// string; the frontmatter reader alone refuses a blank `steer` or `evidence`,
+// two entries for one steer, and any `result` but `followed`, `not_followed`
+// and `for_a_person`.
+message SteerVerdict {
+  // The steer's URL, exactly as the landing facts give it.
+  string steer = 1;
+  // `followed`, `not_followed` or `for_a_person`; `for_a_person` too when the
+  // judge cannot tell.
+  string result = 2;
+  // The evidence, on one line: the file and line that do what the steer asks,
+  // that nothing is asked, or what is asked, what is lacking and where.
+  string evidence = 3;
+}
+
 // The data keys of a landing document's frontmatter.
 message LandingData {
   // The envelope. The schema cannot require it; the domain reader refuses a
@@ -579,6 +596,8 @@ message LandingData {
   AssessmentEnvelope envelope = 1;
   // The safety verdicts; an absent or `null` list reads as none.
   repeated SafetyVerdict safety_verdicts = 2;
+  // The steer verdicts; an absent or `null` list reads as none.
+  repeated SteerVerdict steer_verdicts = 3;
 }
 
 // A package a plan adds, named with the manifest that declares it.
@@ -925,13 +944,16 @@ message GateReportData {
 }
 
 // The data of a `verdict`, the data-only kind an assessing action outputs: the
-// one assessment envelope, unchanged, bound to the revision it judged.
+// one assessment envelope, unchanged, and the safety verdicts beside it, bound
+// to the revision it judged.
 message VerdictData {
   // The judgement. Required and never `null`.
   AssessmentEnvelope envelope = 1 [(present) = true];
   // The digest of the revision judged, such as a commit or an artefact's
   // sha256.
   string revision = 2 [(string_rule) = STRING_RULE_LINE];
+  // The safety verdicts; an absent or `null` list reads as none.
+  repeated SafetyVerdict safety_verdicts = 3;
 }
 
 // The data of an `approval_record`, the keeper's record of the answer to a

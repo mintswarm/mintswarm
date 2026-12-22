@@ -1,5 +1,5 @@
 //! The built-in actions' signatures and the provider table: their keys against the reserved
-//! words, the kinds they name, and every row against design §11.
+//! words, the kinds they name, and every row against design §11, or the decision that departs from it.
 
 #![cfg(test)]
 
@@ -212,14 +212,16 @@ fn render(entry: &BuiltinSignature) -> String {
 
 /// Design §11's table, one row per built-in in `BUILTIN_ACTIONS` order: name, inputs, outputs,
 /// params, outcomes, fixed state and lifetime. `check_verdict`'s `mode` and `threshold` follow the
-/// #1242 decision that makes them call-site arguments.
-const DESIGN_11: [&str; 29] = [
+/// #1242 decision that makes them call-site arguments, and its outcome `unsafe` is #2055's.
+/// `add_label` is not in that table: its signature is the one `pipelines.md` plans with #1418.
+const DESIGN_11: [&str; 30] = [
+    "add_label | - | - | label | done | - | persistent",
     "assign | - | - | reason | done | - | resource, its interaction",
     "await_children | - | - | - | done | implementing | none",
     "build_package | subject: any, floor: floor_record?, verdict: verdict? | package: approval_package | - | done | - | revision",
     "check_external_steps | plan: any<plan_data> | - | - | some, none | - | none",
     "check_review | subject: any|pr_diff | - | - | current, stale | - | none",
-    "check_verdict | assessment's inputs | verdict: verdict? | assessment (action: verdict), mode? (mode), threshold? (threshold) | above_threshold, below_threshold | - | revision",
+    "check_verdict | assessment's inputs | verdict: verdict? | assessment (action: verdict), mode? (mode), threshold? (threshold) | above_threshold, below_threshold, unsafe | - | revision",
     "close_issue | - | - | - | done | - | persistent",
     "commit | - | - | - | done | - | none",
     "decomposition_floor | decomposition: any<decomposition_data> | record: floor_record | - | clean, hit | - | none",

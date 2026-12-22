@@ -3,7 +3,8 @@
 //! approving review on a ready factory pull request gets `mintswarm/landing` set to `success`
 //! and is squash-merged, a refusal on one that is not ready is appended to the watch log the
 //! loader opened as a `plane.merge_refused` plane event, a refused pull request is merged once the
-//! bee resolves its last open review thread, a command posted while `serve` was down is judged by
+//! bee resolves its last open review thread, a person the approval's release took off an issue is
+//! assigned again while an open interaction lists them, a command posted while `serve` was down is judged by
 //! the start sweep, and the built binary's `approvals` subcommand plans an issue's pair and a pull
 //! request's evaluation.
 //!
@@ -36,7 +37,7 @@ use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
-use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
+use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::watch::{
     AdmissionSettings, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, ProjectAdmission,
     ProjectSenders, Retention, Senders, WatchLog,
@@ -44,16 +45,24 @@ use mintswarm_core::watch::{
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+use mintswarm_domain::queue::Retries;
+use mintswarm_domain::records::Json;
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CombinedStatus, Comment, Issue, IssueType, Kinds,
     Login, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
 };
 use mintswarm_domain::vcs::BranchName;
+use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::queue::{Job, RetrySettings, Successors};
-use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::job::queue::{
+    Job, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings, Successors,
+};
+use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, WorkItemKind};
 use mintswarm_proto::watch::v1::{WatchFilter, watch_event};
+use mintswarm_rules::binding::digest;
 use mintswarm_rules::command::{BindingEntry, PackageKind, binding_list};
+use mintswarm_rules::json::{self, Style};
+use mintswarm_rules::output::canonical;
 use mintswarm_rules::render::decision::{Marker, Ruling, answer_of, read};
 use mintswarm_server::serve::{ApiListener, Report, host};
 use mintswarm_server::state_sync::{
@@ -82,6 +91,8 @@ const PLAN_BODY: &str = "# Main\n";
 const SHA: &str = "3f81d490fecff0e6614b0e887b18b80cca52a9c51b6ddbb8557d4d416fabc909";
 /// The plan's artefact number.
 const PLAN_ARTIFACT: u64 = 2;
+/// The decision artefact's number.
+const DECISION_ARTIFACT: u64 = 3;
 
 /// Short timings: a 1 s lease renewed every 200 ms, a 200 ms expiry tick and a 100 ms poll.
 const TIMINGS: Timings = Timings {
@@ -205,14 +216,48 @@ fn comment(id: u64, number: u64, author: &str, time: &str, body: &str) -> Commen
 /// Seeds issue `number` waiting on the approval of a plan: `awaiting approval`, the bee's plan
 /// package binding the plan artefact, and the artefact.
 fn seed_awaiting_plan(fake: &FakeTracker, number: u64) {
+    seed_plan_package(fake, number, &[], "Please approve.");
+}
+
+/// [`seed_awaiting_plan`] with a judged decision: the package's Mode line links the `decision`
+/// artefact, which the evaluation writes the approval into after its release.
+fn seed_awaiting_judged_plan(fake: &FakeTracker, number: u64) {
+    let tree = Json::Object(vec![(
+        "decision".to_owned(),
+        Json::String("human".to_owned()),
+    )]);
+    let body = json::to_file_text(&tree, Style::DISK);
+    let entry = BindingEntry {
+        kind: ArtefactKind::Decision,
+        sha256: digest(canonical(&body).as_bytes()),
+        number: DECISION_ARTIFACT,
+    };
+    let url = format!("https://github.com/{REPO}/issues/{number}");
+    let mode = format!(
+        "- **Mode `shadow`:** decision **human**, `judged_decision` **auto** \
+         ([decision]({url}/artifacts/{DECISION_ARTIFACT}), [shadow record]({url}#issuecomment-9)).\n"
+    );
+    seed_plan_package(fake, number, &[entry], &mode);
+    let name = "Plan approval decision".to_owned();
+    fake.add_artifact(
+        &IssueNumber(number),
+        DECISION_ARTIFACT,
+        Artifact { name, body },
+    );
+}
+
+/// Seeds issue `number` waiting on the approval of a plan whose package binds the plan and
+/// `more`, with `tail` after its binding list.
+fn seed_plan_package(fake: &FakeTracker, number: u64, more: &[BindingEntry], tail: &str) {
     seed_issue(fake, number, AWAITING_APPROVAL);
-    let entries = [BindingEntry {
+    let mut entries = vec![BindingEntry {
         kind: ArtefactKind::Plan,
         sha256: SHA.to_owned(),
         number: PLAN_ARTIFACT,
     }];
+    entries.extend_from_slice(more);
     let package = format!(
-        "{}\n{}\n{}Please approve.",
+        "{}\n{}\n{}{tail}",
         PackageKind::Plan.marker(),
         PackageKind::Plan.digest_line(SHA),
         binding_list(&entries)
@@ -504,6 +549,15 @@ impl World {
     /// delivery blocks on its number's `reconcile` runs. Without `sweep`, the start sweep is
     /// left on the queue.
     async fn executor(&self, sweep: bool) -> PlaneExecutor {
+        let mut kinds = vec![JobKind::Evaluate];
+        if sweep {
+            kinds.extend([JobKind::Sweep, JobKind::SweepCommit]);
+        }
+        self.executor_of(&kinds, RetrySettings::default()).await
+    }
+
+    /// [`World::executor`] with the handlers of `kinds` beside `reconcile`'s, under `retries`.
+    async fn executor_of(&self, kinds: &[JobKind], retries: RetrySettings) -> PlaneExecutor {
         let mut all = Handlers::new();
         self.tables.register(
             &mut all,
@@ -515,12 +569,8 @@ impl World {
             Arc::new(|_: &str| {}),
         );
         let mut handlers = Handlers::new();
-        let mut kinds = vec![JobKind::Evaluate];
-        if sweep {
-            kinds.extend([JobKind::Sweep, JobKind::SweepCommit]);
-        }
         for kind in kinds {
-            handlers.insert(Kind::Job(kind), Arc::clone(&all[&Kind::Job(kind)]));
+            handlers.insert(Kind::Job(*kind), Arc::clone(&all[&Kind::Job(*kind)]));
         }
         handlers.insert(Kind::Job(JobKind::Reconcile), Arc::new(Reconciled));
         PlaneExecutor::start(
@@ -528,7 +578,7 @@ impl World {
             self.db.config().clone(),
             handlers,
             Vec::new(),
-            RetrySettings::default(),
+            retries,
             TIMINGS,
             |_: &ExecutorReport<'_>| {},
         )
@@ -552,6 +602,29 @@ impl World {
             body.starts_with("<!-- mintswarm: plan approved -->")
                 && answer_of(body) == Some(answered)
         })
+    }
+
+    /// How many jobs of `kind` are on the queue.
+    async fn jobs(&self, kind: &str) -> i64 {
+        self.count("SELECT count(*) FROM mintswarm.jobs WHERE kind = $1", kind)
+            .await
+    }
+
+    /// How many attempts of jobs of `kind` have ended.
+    async fn attempts(&self, kind: &str) -> i64 {
+        self.count(
+            "SELECT count(*) FROM mintswarm.job_attempts WHERE kind = $1",
+            kind,
+        )
+        .await
+    }
+
+    async fn count(&self, sql: &str, kind: &str) -> i64 {
+        self.admin
+            .query_one(sql, &[&kind])
+            .await
+            .expect("the test database answers")
+            .get(0)
     }
 
     fn field(&self, number: u64) -> Option<String> {
@@ -710,6 +783,128 @@ async fn an_issue_comment_approve_is_recorded_by_the_plane() {
         })
         .count();
     assert_eq!(records, 1, "{:?}", world.posted_on(4));
+}
+
+/// The maintainer's `Approve` of issue 4, seeded and delivered to `host`.
+async fn approve(world: &World, host: &Hosted) {
+    world.fake.add_comment(
+        &IssueNumber(4),
+        comment(11, 4, MAINTAINER, "2026-12-12T09:10:00Z", "Approve"),
+    );
+    let body = json!({
+        "action": "created",
+        "issue": { "number": 4, "user": user(MAINTAINER) },
+        "comment": { "id": 11, "body": "Approve", "user": user(MAINTAINER) },
+        "repository": { "full_name": REPO },
+        "sender": user(MAINTAINER),
+    });
+    assert_eq!(
+        post(&host.receiver, "issue_comment", "d-approve", &body).await,
+        StatusCode::ACCEPTED
+    );
+}
+
+/// Retries that come at once.
+fn quick_retries() -> RetrySettings {
+    RetrySettings {
+        default: Retries {
+            max_attempts: 5,
+            backoff_seconds: 0,
+        },
+        ..RetrySettings::default()
+    }
+}
+
+#[tokio::test]
+async fn a_person_an_open_interaction_lists_is_assigned_again_after_the_release() {
+    for decision_write_fails in [false, true] {
+        let mut world = world().await;
+        seed_awaiting_judged_plan(&world.fake, 4);
+        world.load().await;
+        let kinds = [JobKind::Evaluate, JobKind::Effect];
+        let _executor = world.executor_of(&kinds, quick_retries()).await;
+        let host = hosted(&world).await;
+        let question = RecordedJob {
+            job: NewJob {
+                scope: NewJobScope::Item(NewWorkItem {
+                    project: project(),
+                    issue: IssueNumber(4),
+                    kind: WorkItemKind::Implementation,
+                    parent: None,
+                }),
+                kind: Kind::Interaction(InteractionKind::Answer),
+                executor: Executor::Interactive,
+                requirements: json!({}),
+                payload: json!({}),
+                priority: 0,
+                delay: Duration::ZERO,
+                coalesce_key: None,
+            },
+            record: Some(NewInteraction {
+                assigned_logins: vec!["ann".to_owned()],
+                ..NewInteraction::default()
+            }),
+        };
+        world
+            .queue
+            .insert(vec![question], Vec::new())
+            .await
+            .expect("the question is stored");
+        until("the opening's assignment", async || {
+            world.jobs("JOB_KIND_EFFECT").await == 0
+        })
+        .await;
+        assert_eq!(world.fake.assignees(&IssueNumber(4)), [login("ann")]);
+
+        if decision_write_fails {
+            world.fake.fail_next_call(FakeCall::UpdateArtifact);
+        }
+        approve(&world, &host).await;
+        until("the approval to be written down", async || {
+            world
+                .fake
+                .writes()
+                .iter()
+                .any(|write| matches!(write, FakeWrite::UpdateArtifact { .. }))
+        })
+        .await;
+        until("the assignment after the release", async || {
+            world.fake.assignees(&IssueNumber(4)) == [login("ann")]
+                && world.jobs("JOB_KIND_EFFECT").await == 0
+        })
+        .await;
+        let writes = world.fake.writes();
+        let released = writes
+            .iter()
+            .position(|write| matches!(write, FakeWrite::Release { logins, .. } if *logins == [login("ann")]))
+            .expect("the decision released ann");
+        assert!(
+            writes[released..].iter().any(
+                |write| matches!(write, FakeWrite::Assign { logins, .. } if *logins == [login("ann")])
+            ),
+            "{writes:?}"
+        );
+        let runs = world.attempts("JOB_KIND_EVALUATE").await;
+        assert_eq!(runs > 1, decision_write_fails, "{runs} evaluations");
+    }
+}
+
+#[tokio::test]
+async fn an_evaluation_without_an_open_interaction_plans_no_assignment() {
+    let mut world = world().await;
+    seed_awaiting_plan(&world.fake, 4);
+    world.load().await;
+    // The `effect` jobs stay on the queue, so one that was planned is still there.
+    let _executor = world
+        .executor_of(&[JobKind::Evaluate], quick_retries())
+        .await;
+    let host = hosted(&world).await;
+    approve(&world, &host).await;
+    until("the approval's evaluation", async || {
+        world.plan_record(4, 11).is_some() && world.attempts("JOB_KIND_EVALUATE").await == 1
+    })
+    .await;
+    assert_eq!(world.jobs("JOB_KIND_EFFECT").await, 0);
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! The frontmatter schema of the data-only `result` kind and the domain `read_data` agree. The
+//! The frontmatter schema of the data-only `result` kind and the frontmatter reader's `read_data` agree. The
 //! schema holds exactly the fields of `ResultData` in serde naming and none of the `StageResult`
 //! header's other keys, `artefact` among them, and both accept the same samples, every status
 //! included, and refuse the same mutations: an unknown status, an unknown key at the top level
@@ -11,7 +11,8 @@ mod subset;
 
 use std::collections::BTreeSet;
 
-use mintswarm_domain::{ArtefactKind, read_data};
+use mintswarm_domain::ArtefactKind;
+use mintswarm_proto::frontmatter::read_data;
 use mintswarm_proto::schema;
 use serde_json::{Value, json};
 use subset::problems;

@@ -25,7 +25,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -34,7 +34,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use mintswarm_domain::time::civil_from_days;
+use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_github::{KeyStore, KeyStoreEnv, KeyStoreError, Tools, read_key};
 use serde::Serialize;
 use serde_json::Value;
@@ -226,22 +226,6 @@ pub async fn load_secret(
             })
         }
     }
-}
-
-/// Formats `time` as RFC 3339 in UTC with milliseconds, such as `2024-02-29T12:34:56.789Z`.
-/// A time before the Unix epoch is given as the epoch.
-pub fn format_rfc3339_utc(time: SystemTime) -> String {
-    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = since.as_secs();
-    let (year, month, day) = civil_from_days(secs / 86_400);
-    let of_day = secs % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        of_day / 3600,
-        of_day % 3600 / 60,
-        of_day % 60,
-        since.subsec_millis()
-    )
 }
 
 /// One line of the delivery log, in this key order.

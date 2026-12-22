@@ -6,11 +6,11 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::EndingRule;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_proto::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::{Kind, Step};
@@ -837,6 +837,7 @@ fn only_the_service_jobs_may_lack_a_work_item() {
         lacking,
         [
             Kind::Job(JobKind::Evaluate),
+            Kind::Job(JobKind::Effect),
             Kind::Job(JobKind::Sweep),
             Kind::Job(JobKind::SweepCommit),
             Kind::Job(JobKind::Reconcile),

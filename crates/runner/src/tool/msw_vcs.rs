@@ -5,7 +5,7 @@
 //! [`crate::exec::tools`]: [`args::parse`], then the job's set-up ([`JobScope`]), then
 //! [`execute`], so the order of the checks and every message have one source. The contract is
 //! `.mintswarm/dogfood/msw-vcs.md`, and the tool's stdout, stderr and exit code equal the dogfood
-//! shim's on every case of its self-test.
+//! shim's on every case of its self-test, its stderr apart from warnings.
 //!
 //! The output is written from the domain's records through [`format`], so it does not depend on
 //! the VCS. A VCS failure is logged through `tracing` and reported as `vcs failure` alone.

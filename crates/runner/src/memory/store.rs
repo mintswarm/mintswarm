@@ -21,11 +21,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::plane::{
-    CredentialBinding, CredentialRequest, CredentialTarget, MemoryStoreLocation,
+use mintswarm_domain::vcs::{RefOrId, Remote, Token, Vcs};
+use mintswarm_proto::runner::v1::credential_request::Binding;
+use mintswarm_proto::runner::v1::credential_target::Place;
+use mintswarm_proto::runner::v1::{
+    CredentialRequest, CredentialTarget, FetchBinding, MemoryStoreLocation, MemoryStoreTarget,
+    ProbeResult,
 };
-use mintswarm_domain::vcs::{RefOrId, Remote, Vcs};
-use mintswarm_proto::runner::v1::ProbeResult;
 
 #[cfg(test)]
 use super::save::SaveHook;
@@ -109,6 +111,7 @@ impl std::fmt::Debug for StoreClone {
 impl StoreClone {
     /// The clone at `<runner_dir>/memory/store.git`, created empty when it is absent, fetching
     /// from and pushing to the git host `host` names with its trusted root, logging to `log`.
+    /// Each of the store's [`GitStore::warnings`] is raised as a `tracing` warning.
     ///
     /// # Errors
     ///
@@ -126,6 +129,9 @@ impl StoreClone {
             GitStore::create(&path, git)
         }
         .map_err(StoreCloneError::Git)?;
+        for warning in store.warnings() {
+            tracing::warn!(store = %path.display(), "{warning}");
+        }
         store.set_git_host(host.clone());
         Ok(StoreClone {
             git: Arc::new(store),
@@ -176,12 +182,10 @@ impl StoreClone {
         session: &Session,
     ) -> Result<MemoryStoreLocation, StoreCloneError> {
         let facts = session.facts().ok_or(StoreCloneError::NotConnected)?;
-        Ok(MemoryStoreLocation::from(
-            facts
-                .memory_store
-                .as_ref()
-                .ok_or(StoreCloneError::NoMemoryStore)?,
-        ))
+        facts
+            .memory_store
+            .clone()
+            .ok_or(StoreCloneError::NoMemoryStore)
     }
 
     /// The remote the clone fetches from and the save pushes to, at `location`.
@@ -214,19 +218,19 @@ impl StoreClone {
         let guard = Arc::clone(&self.fetching).lock_owned().await;
         let location = self.location(session)?;
         let credential = session
-            .credential(&CredentialRequest {
-                target: CredentialTarget::MemoryStore,
-                fence: None,
-                binding: CredentialBinding::Fetch,
-            })
+            .credential(&memory_store_request(Binding::Fetch(FetchBinding {})))
             .await
             .map_err(StoreCloneError::Credential)?;
         let git = Arc::clone(&self.git);
         let remote = Self::remote(&location);
         let wants = [RefOrId::Ref(format!("refs/heads/{}", location.branch))];
-        let branch = location.branch.0;
+        let branch = location.branch;
+        let token = credential
+            .token
+            .map(|secret| secret.value)
+            .unwrap_or_default();
         let fetched = tokio::task::spawn_blocking(move || {
-            let report = git.fetch(&remote, &wants, Some(&credential));
+            let report = git.fetch(&remote, &wants, Some(Token::new(&token)));
             // Released only once git has returned, whether or not the caller still waits.
             drop(guard);
             report
@@ -378,5 +382,18 @@ fn parse_class(error: &MemoryParseError) -> String {
         MemoryParseError::UnknownKey(_) => "front matter has an unknown key".to_owned(),
         MemoryParseError::Missing(key) => format!("front matter has no `{key}`"),
         MemoryParseError::Invalid { key, .. } => format!("`{key}` has the wrong shape"),
+    }
+}
+
+/// A credential request for the memory store with the intention `binding`, under no fence; the
+/// session numbers it.
+pub(crate) fn memory_store_request(binding: Binding) -> CredentialRequest {
+    CredentialRequest {
+        request_id: String::new(),
+        target: Some(CredentialTarget {
+            place: Some(Place::MemoryStore(MemoryStoreTarget {})),
+        }),
+        fence: None,
+        binding: Some(binding),
     }
 }

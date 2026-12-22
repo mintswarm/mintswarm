@@ -16,9 +16,8 @@ mod subset;
 use std::collections::BTreeSet;
 
 use mintswarm_domain::records::{ReviewVerdict, SteerVia};
-use mintswarm_domain::{
-    ArtefactKind, DataFrontmatter, FindingRoute, SteerSource, read_data, read_kind,
-};
+use mintswarm_domain::{ArtefactKind, FindingRoute, SteerSource};
+use mintswarm_proto::frontmatter::{DataFrontmatter, read_data, read_kind};
 use mintswarm_proto::schema;
 use prost_reflect::{Cardinality, Kind, MessageDescriptor};
 use serde_json::{Value, json};

@@ -51,7 +51,7 @@ fn policy() -> Policy {
     let capabilities = BTreeMap::from([(
         "merge-triage".to_owned(),
         DeclaredCapabilities {
-            file: "stages/merge-triage.md".into(),
+            file: "pipelines/agents/merge-triage.md".into(),
             capabilities: Capability::ALL.iter().copied().collect(),
         },
     )]);

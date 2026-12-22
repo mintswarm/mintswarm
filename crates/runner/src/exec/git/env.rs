@@ -264,7 +264,7 @@ pub(super) fn status_text(output: &Output) -> String {
 
 /// The start of what a command wrote to standard error: trimmed, and cut to 500 characters
 /// with `…` after the cut.
-pub(super) fn stderr_start(output: &Output) -> String {
+pub(crate) fn stderr_start(output: &Output) -> String {
     const LIMIT: usize = 500;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();

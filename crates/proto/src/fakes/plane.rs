@@ -30,6 +30,17 @@
 //! A token, registration or access, is valid only while the current time is
 //! before its expiry, so an expiry equal to now has already passed.
 //!
+//! Outside development mode, `Register` checks, in this order: the
+//! `public_key`'s length; the registration token, which must be seeded and
+//! unexpired, or the call fails with `UNAUTHENTICATED`; the request's
+//! `protocol_minor`, which must be at least the minimum protocol minor; and
+//! each remote the request lists, which must be one of the project's. Either
+//! of the last two fails with `FAILED_PRECONDITION` and a
+//! `google.rpc.ErrorInfo` detail whose reason is
+//! [`UPGRADE_REQUIRED`](crate::runner::v1::UPGRADE_REQUIRED) or
+//! [`REPOSITORY_MISMATCH`](crate::runner::v1::REPOSITORY_MISMATCH) (design
+//! §9.1).
+//!
 //! `Authenticate` checks the client assertion as design §9.2 states: an EdDSA
 //! JWT signed by the key registered for its `sub`, with `iss` equal to `sub`,
 //! `aud` equal to the plane's audience, an `exp` no more than [`CLOCK_SKEW`] in
@@ -182,16 +193,17 @@ use tonic::codegen::tokio_stream;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
+use tonic_types::{ErrorDetails, StatusExt as _};
 
 use crate::check::{Receive, ReceiveError};
 use crate::common::v1::Secret;
 use crate::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use crate::runner::v1::{
-    AuthenticateRequest, AuthenticateResponse, CapabilitiesUpdate, ConnectRequest, Directive,
-    GetBlobHeader, GetBlobRequest, GetBlobResponse, Heartbeat, Hello, MemoryStoreLocation,
-    PlaneAttemptState, ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest,
-    RegisterResponse, StatBlobsRequest, StatBlobsResponse, StepJob, assignment, directive,
-    get_blob_response, put_blob_request,
+    ASSERTION_TYPE, AuthenticateRequest, AuthenticateResponse, CapabilitiesUpdate, ConnectRequest,
+    Directive, GetBlobHeader, GetBlobRequest, GetBlobResponse, Heartbeat, Hello,
+    MemoryStoreLocation, PlaneAttemptState, ProjectRepository, PutBlobRequest, PutBlobResponse,
+    REPOSITORY_MISMATCH, RegisterRequest, RegisterResponse, StatBlobsRequest, StatBlobsResponse,
+    StepJob, UPGRADE_REQUIRED, assignment, directive, get_blob_response, put_blob_request,
 };
 
 mod assign;
@@ -210,9 +222,6 @@ pub const DEFAULT_MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The largest chunk `GetBlob` sends: 1 MiB (design §8.2).
 pub const CHUNK_BYTES: usize = 1024 * 1024;
-
-/// The only `client_assertion_type` `Authenticate` accepts (RFC 7523).
-pub const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
 /// The longest a client assertion may live, from its `iat` to its `exp`.
 pub const MAX_ASSERTION_LIFETIME: Duration = Duration::from_secs(300);
@@ -406,8 +415,8 @@ impl FakePlane {
         self
     }
 
-    /// Sets the lowest protocol minor version the fake accepts; a `Hello`
-    /// below it is rejected with `upgrade_required`.
+    /// Sets the lowest protocol minor version the fake accepts; a `Register`
+    /// or a `Hello` below it is rejected with `upgrade_required`.
     #[must_use]
     pub fn min_protocol_minor(mut self, minor: u32) -> Self {
         self.min_protocol_minor = minor;
@@ -1054,6 +1063,26 @@ impl RunnerService for Service {
                 "unknown or expired registration token",
             ));
         }
+        if request.protocol_minor < self.min_protocol_minor {
+            return Err(precondition(
+                UPGRADE_REQUIRED,
+                format!(
+                    "protocol minor {} is below the lowest accepted, {}",
+                    request.protocol_minor, self.min_protocol_minor
+                ),
+            ));
+        }
+        if let Some(unknown) = request.repositories.iter().find(|held| {
+            !self
+                .repositories
+                .iter()
+                .any(|repository| repository.remote == held.remote)
+        }) {
+            return Err(precondition(
+                REPOSITORY_MISMATCH,
+                format!("{} is not among the project's repositories", unknown.remote),
+            ));
+        }
         state.runner_count += 1;
         let runner_id = format!("runner-{}", state.runner_count);
         state.runners.insert(runner_id.clone(), key);
@@ -1242,6 +1271,20 @@ fn received<M: Receive<Error = ReceiveError>>(message: M) -> Result<M, Status> {
     message
         .receive()
         .map_err(|error| Status::failed_precondition(error.to_string()))
+}
+
+/// The `ErrorInfo` domain of the fake's refusals: the same literal as core's
+/// `observe::ERROR_DOMAIN`, which this crate does not depend on.
+const ERROR_DOMAIN: &str = "mintswarm.dev";
+
+/// A `FAILED_PRECONDITION` carrying `message` and a `google.rpc.ErrorInfo`
+/// detail with `reason`.
+fn precondition(reason: &str, message: String) -> Status {
+    Status::with_error_details(
+        tonic::Code::FailedPrecondition,
+        message,
+        ErrorDetails::with_error_info(reason, ERROR_DOMAIN, HashMap::new()),
+    )
 }
 
 /// The value of a received `Secret`, which the receive checks have found

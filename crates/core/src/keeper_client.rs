@@ -67,7 +67,7 @@ use mintswarm_domain::tracker::{
     Comment, Cursor, Dependency, Direction, Issue, IssueRead, IssueState, IssueType, Issues, Link,
     Links, Login, ParentIssue, RepoRole, ReviewRequests, SubIssue, SubItem, TrackerBase,
 };
-use mintswarm_domain::vcs::RepoPath;
+use mintswarm_domain::vcs::{self, RepoPath};
 use mintswarm_github::{
     CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, CreatedIssue,
     GitHubReads, GitHubRepoReads, IssueList, IssueQuery, IssueWrites, KeyStoreEnv, KeyStoreError,
@@ -77,10 +77,9 @@ use mintswarm_github::{
 };
 
 use crate::mint::{MintError, MintSource, keeper_token_client};
-use crate::pins::under_dir;
 use crate::tracker::Listing;
 use crate::tracker::github::{
-    GitHubTrackerError, assign_missing, comment_key, issue_type_name, release_own,
+    GitHubTrackerError, assign_missing, comment_key, issue_type_name, own_assignees, release_own,
     request_and_check, write_issue_type,
 };
 use crate::watch::bee_configs;
@@ -444,10 +443,10 @@ impl KeeperClient {
         }
     }
 
-    /// The regular files under the directory `dir` in commit `rev`, sorted, as paths from the
-    /// repository's root: every file of the commit for an empty `dir`. It is listed by
-    /// [`GitHubRepoReads::list_files`], which says what a listing leaves out, as the keeper
-    /// through the tracker, with a token for [`GitHubRepoReads::permissions`] only.
+    /// What is at `dir` in commit `rev`, and every file and other entry below it, as
+    /// [`vcs::Listing`] describes it: the whole commit for an empty `dir`. It is listed by
+    /// [`GitHubRepoReads::list_files`], as the keeper through the tracker, with a token for
+    /// [`GitHubRepoReads::permissions`] only.
     ///
     /// A listing GitHub answers as inaccessible is followed by a check of the commit with
     /// [`GitHubRepoReads::has_commit`], and a commit GitHub does not show is
@@ -457,7 +456,7 @@ impl KeeperClient {
         &self,
         rev: &RevId,
         dir: &RepoPath,
-    ) -> Result<Vec<RepoPath>, KeeperError> {
+    ) -> Result<vcs::Listing, KeeperError> {
         if !is_commit_id(&rev.0) {
             return Err(RepoReadError::InvalidRev.into());
         }
@@ -468,7 +467,7 @@ impl KeeperClient {
         let token = self.token(&GitHubRepoReads::permissions()).await?;
         let reads = self.reads.repo_reads(&token);
         match reads.list_files(rev, dir).await {
-            Ok(files) => Ok(under_dir(dir, files)),
+            Ok(listing) => Ok(listing),
             Err(RepoReadError::Inaccessible) if !reads.has_commit(rev).await? => {
                 Err(KeeperError::UnknownCommit { rev: rev.clone() })
             }
@@ -608,13 +607,13 @@ impl LocationReader for KeeperLocations<'_> {
         &self,
         location: &Location,
         commit: &RevId,
-        dir: &RepoPath,
-    ) -> Result<Vec<RepoPath>, RepoReadError> {
+        path: &RepoPath,
+    ) -> Result<vcs::Listing, RepoReadError> {
         if !in_repository(location, &self.keeper.owner, &self.keeper.repo) {
             return Err(RepoReadError::OutOfRepository);
         }
-        match self.keeper.list_tree_at(commit, dir).await {
-            Ok(files) => Ok(files),
+        match self.keeper.list_tree_at(commit, path).await {
+            Ok(listing) => Ok(listing),
             Err(KeeperError::Read(error)) => Err(error),
             Err(error) => Err(self.error.keep(error)),
         }
@@ -713,7 +712,22 @@ impl Assignments for KeeperClient {
     /// person made, as the plane's tracker does.
     async fn release(&self, issue: IssueNumber) -> Result<(), Self::Error> {
         let token = self.write_token().await?;
-        Ok(release_own(&self.reads, &self.writes, &token, issue, &self.own_logins).await?)
+        let own = &self.own_logins;
+        Ok(release_own(&self.reads, &self.writes, &token, issue, own, None).await?)
+    }
+
+    /// The people whose assignment the keeper or a bee made, as the plane's tracker reads them.
+    async fn own_assignees(&self, issue: IssueNumber) -> Result<Vec<Login>, Self::Error> {
+        let token = self.write_token().await?;
+        Ok(own_assignees(&self.reads, &token, issue, &self.own_logins).await?)
+    }
+
+    /// Removes those of the assignments the keeper or a bee made whose person is in `who`, as the
+    /// plane's tracker does.
+    async fn release_named(&self, issue: IssueNumber, who: Vec<Login>) -> Result<(), Self::Error> {
+        let token = self.write_token().await?;
+        let own = &self.own_logins;
+        Ok(release_own(&self.reads, &self.writes, &token, issue, own, Some(&who)).await?)
     }
 }
 

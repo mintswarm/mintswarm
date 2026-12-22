@@ -15,7 +15,6 @@
 
 # The stage sources and pipelines.
 .mintswarm/stages.md
-.mintswarm/stages/
 .mintswarm/pipelines/
 
 # The session scripts, without mintswarm's own project setup.

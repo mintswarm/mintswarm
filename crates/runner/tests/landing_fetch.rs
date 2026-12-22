@@ -29,7 +29,8 @@
 //!
 //! Beyond the self-test, `without_token_exits_2_and_sends_nothing` checks the token rule,
 //! `fetch_works_without_dogfood_outside_git` and `fetch_module_spawns_no_process` that no process
-//! or checkout is needed, and `fetch_leaves_facts_json_alone` that fetch never touches the facts
+//! or checkout is needed, `each_person_is_asked_for_once` and
+//! `a_permission_that_cannot_be_read_is_left_out` the authors' permissions, and `fetch_leaves_facts_json_alone` that fetch never touches the facts
 //! file.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
@@ -145,6 +146,7 @@ fn good() -> Vec<Step> {
 
 fn saved_names(steps: &[Step]) -> Vec<String> {
     let mut names: Vec<String> = steps.iter().filter_map(|step| step.saved.clone()).collect();
+    names.push("permissions.json".to_owned());
     names.push("request.json".to_owned());
     names.sort_unstable();
     names
@@ -362,6 +364,87 @@ async fn saved_pages_are_byte_identical_to_the_replies() {
         .mode();
     assert_eq!(mode & 0o777, 0o755);
     nothing_beside(&fixture.responses(), "a fetch");
+}
+
+/// The answer on `login`'s permission, saved under no name of its own.
+fn permission(login: &str, status: u16, body: &str) -> Step {
+    Step {
+        path: format!("{REPO}/collaborators/{login}/permission"),
+        status,
+        body: body.to_owned(),
+        saved: None,
+    }
+}
+
+/// [`good`] with items by people and bots in each comment and review listing.
+fn by_people() -> Vec<Step> {
+    let mut steps = good();
+    let item =
+        |login: &str, kind: &str| format!(r#"{{"user":{{"login":"{login}","type":"{kind}"}}}}"#);
+    let items = [
+        vec![item("Zoe", "User"), item("acme-bee[bot]", "Bot")],
+        vec![item("bob", "User"), item("zoe", "User")],
+        vec![r#"{"user":null}"#.to_owned(), item("machine[bot]", "User")],
+        vec![
+            item("alice", "User"),
+            item("BOB", "User"),
+            item("helper", "Bot"),
+        ],
+    ];
+    steps.truncate(7);
+    for (step, items) in steps[3..].iter_mut().zip(items) {
+        step.body = format!("[{}]", items.join(","));
+    }
+    steps
+}
+
+/// The saved roles, parsed.
+fn saved_roles(fixture: &Fixture) -> Value {
+    let bytes = fs::read(fixture.responses().join("permissions.json")).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_person_is_asked_for_once() {
+    let fixture = Fixture::new().await;
+    let mut steps = by_people();
+    steps.extend([
+        permission(
+            "alice",
+            200,
+            r#"{"role_name":"triage","permission":"read"}"#,
+        ),
+        permission("bob", 404, "{}"),
+        permission("Zoe", 200, r#"{"role_name":"custom","permission":"write"}"#),
+    ]);
+    let ran = fixture.fetched(&steps).await;
+    assert_eq!(ran.stderr, "");
+    assert_eq!(paths(&fixture.responder.requests()), expected_paths(&steps));
+    assert_eq!(
+        saved_roles(&fixture),
+        serde_json::json!({"alice": "triage", "bob": "no_access", "zoe": "write"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_that_cannot_be_read_is_left_out() {
+    let fixture = Fixture::new().await;
+    let mut steps = by_people();
+    steps.extend([
+        permission("alice", 422, "{}"),
+        permission("bob", 200, r#"{"permission":"odd"}"#),
+        permission("Zoe", 200, r#"{"role_name":"admin"}"#),
+    ]);
+    let ran = fixture.fetched(&steps).await;
+    assert_eq!(saved_roles(&fixture), serde_json::json!({"zoe": "admin"}));
+    let warned: Vec<&str> = ran.stderr.lines().collect();
+    assert_eq!(warned.len(), 2, "{}", ran.stderr);
+    for (line, login) in warned.iter().zip(["alice", "bob"]) {
+        assert!(
+            line.starts_with("landing-facts: ") && line.contains(login),
+            "{line}"
+        );
+    }
 }
 
 fn now() -> String {

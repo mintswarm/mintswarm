@@ -16,18 +16,20 @@ use mintswarm_domain::ids::{
 use mintswarm_domain::interaction::InteractionEnding;
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::ownership::Client;
-use mintswarm_domain::plane::{HarnessInfo, ProbeSummary, RunnerInfo, RunnerMode, RunnerState};
 use mintswarm_domain::priority::{ClassState, Priority, ShareState};
 use mintswarm_domain::scale::Scale;
-use mintswarm_domain::work::StepKind;
-use mintswarm_proto::job::assignment::{RunnerPresence, RunnerStats};
+use mintswarm_proto::job::assignment::{ProbeSummary, RunnerPresence, RunnerStats};
 use mintswarm_proto::job::claim_order::{ClaimCandidate, classify, level_of};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{Holder, Job, JobScope, Lease, ServiceScope};
 use mintswarm_proto::job::v1::{
     BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
 };
-use mintswarm_proto::runner::v1::AttemptOutcomeKind;
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::runner::v1::{
+    AttemptOutcomeKind, Harness, Hello, RunnerMode, RunnerState, StepKind, probe_result,
+};
+use mintswarm_proto::serde_naming::{self, Read};
 use serde_json::Value;
 use tokio_postgres::Row;
 use tokio_postgres::types::FromSql;
@@ -500,36 +502,137 @@ pub(super) fn run_row(row: &Row) -> Result<RunRow, PgJobQueueError> {
     })
 }
 
-/// A runner's capabilities as the presence row's `capabilities` holds them: its harnesses with
-/// their models, its probes' results and its step kinds.
-pub(crate) fn capabilities_json(info: &RunnerInfo) -> Value {
+/// The full name of the generated step kind enum.
+const STEP_KIND: &str = "mintswarm.runner.v1.StepKind";
+
+/// The full name of the generated runner mode enum.
+const RUNNER_MODE: &str = "mintswarm.runner.v1.RunnerMode";
+
+/// The full name of the generated runner state enum.
+const RUNNER_STATE: &str = "mintswarm.runner.v1.RunnerState";
+
+/// The first second RFC 3339 can write, 0001-01-01T00:00:00Z.
+const FIRST_WRITABLE: i64 = -62_135_596_800;
+
+/// The last second RFC 3339 can write, 9999-12-31T23:59:59Z.
+const LAST_WRITABLE: i64 = 253_402_300_799;
+
+/// `time` as RFC 3339 text when its seconds lie within 0001-01-01T00:00:00Z to
+/// 9999-12-31T23:59:59Z, tested before the text is formatted; `None` outside that range.
+pub(crate) fn rfc3339_within_range(time: &Timestamp) -> Option<String> {
+    (FIRST_WRITABLE..=LAST_WRITABLE)
+        .contains(&time.seconds)
+        .then(|| time.to_string())
+}
+
+/// A runner's capabilities as the presence row's `capabilities` holds them, from its `hello`:
+/// its harnesses in serde naming, each probe's id with whether its result is known, and its
+/// step kinds by their serde names, an unspecified one left out.
+pub(crate) fn capabilities_json(hello: &Hello) -> Value {
+    let harnesses: Vec<Value> = hello
+        .harnesses
+        .iter()
+        .filter_map(|harness| serde_naming::to_value(harness).ok())
+        .collect();
+    let probes: Vec<ProbeSummary> = hello
+        .capabilities
+        .iter()
+        .map(|probe| ProbeSummary {
+            id: probe.id.clone(),
+            passed: matches!(probe.result, Some(probe_result::Result::Known(_))),
+        })
+        .collect();
+    let step_kinds: Vec<Value> = hello
+        .step_kinds
+        .iter()
+        .filter_map(|step| serde_naming::enum_to_value(STEP_KIND, *step).ok())
+        .collect();
     serde_json::json!({
-        "harnesses": info.harnesses,
-        "probes": info.probes,
-        "step_kinds": info.step_kinds,
+        "harnesses": harnesses,
+        "probes": probes,
+        "step_kinds": step_kinds,
     })
 }
 
-/// The capabilities a presence row's `capabilities` text holds; a missing or unreadable part
-/// reads as none.
-pub(super) fn capabilities(text: &str) -> (Vec<HarnessInfo>, Vec<ProbeSummary>, Vec<StepKind>) {
+/// A stored harness: an object holding its `id` and `version`, as the hand-written harness it
+/// was written from required, read leniently in serde naming.
+fn harness(value: &Value) -> Option<Harness> {
+    let object = value.as_object()?;
+    if ["id", "version"]
+        .iter()
+        .any(|key| object.get(*key).is_none_or(Value::is_null))
+    {
+        return None;
+    }
+    serde_naming::from_value(value, Read::Lenient).ok()
+}
+
+/// A stored step kind, by its serde name.
+fn step_kind(value: &Value) -> Option<StepKind> {
+    let number = serde_naming::enum_from_value(STEP_KIND, value).ok()?;
+    StepKind::try_from(number).ok()
+}
+
+/// Each of `part`'s items read by `read`, or none at all when `part` is not a list or one of
+/// its items does not read.
+fn all_or_none<T>(part: Option<&Value>, read: impl Fn(&Value) -> Option<T>) -> Vec<T> {
+    part.and_then(Value::as_array)
+        .and_then(|items| items.iter().map(read).collect::<Option<Vec<T>>>())
+        .unwrap_or_default()
+}
+
+/// The capabilities a presence row's `capabilities` text holds; a missing or unreadable part,
+/// one with an item that does not read, reads as none.
+pub(super) fn capabilities(text: &str) -> (Vec<Harness>, Vec<ProbeSummary>, Vec<StepKind>) {
     let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-    let part = |key: &str| value.get(key).cloned().unwrap_or(Value::Null);
+    let probes = value
+        .get("probes")
+        .cloned()
+        .and_then(|part| serde_json::from_value(part).ok())
+        .unwrap_or_default();
     (
-        serde_json::from_value(part("harnesses")).unwrap_or_default(),
-        serde_json::from_value(part("probes")).unwrap_or_default(),
-        serde_json::from_value(part("step_kinds")).unwrap_or_default(),
+        all_or_none(value.get("harnesses"), harness),
+        probes,
+        all_or_none(value.get("step_kinds"), step_kind),
     )
+}
+
+/// The serde name of the value numbered `number` of `enum_full_name`, or `default` for one
+/// that has none, such as the unspecified value.
+fn enum_name(enum_full_name: &str, number: i32, default: &str) -> String {
+    match serde_naming::enum_to_value(enum_full_name, number) {
+        Ok(Value::String(name)) => name,
+        _ => default.to_owned(),
+    }
+}
+
+/// A runner mode's stored name, such as `observer`; an unspecified mode is stored as `worker`.
+pub(crate) fn mode_name(mode: RunnerMode) -> String {
+    enum_name(RUNNER_MODE, i32::from(mode), "worker")
+}
+
+/// A runner state's stored name, such as `draining`; an unspecified state is stored as
+/// `online`.
+pub(crate) fn state_name(state: RunnerState) -> String {
+    enum_name(RUNNER_STATE, i32::from(state), "online")
+}
+
+/// The number of `enum_full_name`'s value stored as `name`.
+fn stored_enum(enum_full_name: &str, name: &str, what: &str) -> Result<i32, PgJobQueueError> {
+    serde_naming::enum_from_value(enum_full_name, &Value::String(name.to_owned()))
+        .map_err(|_| out_of_range(format!("{what} {name:?}")))
 }
 
 /// A runner's mode from its stored name.
 pub(super) fn mode(name: &str) -> Result<RunnerMode, PgJobQueueError> {
-    RunnerMode::from_name(name).ok_or_else(|| out_of_range(format!("runner mode {name:?}")))
+    RunnerMode::try_from(stored_enum(RUNNER_MODE, name, "runner mode")?)
+        .map_err(|_| out_of_range(format!("runner mode {name:?}")))
 }
 
 /// A runner's state from its stored name.
 pub(super) fn state(name: &str) -> Result<RunnerState, PgJobQueueError> {
-    RunnerState::from_name(name).ok_or_else(|| out_of_range(format!("runner state {name:?}")))
+    RunnerState::try_from(stored_enum(RUNNER_STATE, name, "runner state")?)
+        .map_err(|_| out_of_range(format!("runner state {name:?}")))
 }
 
 /// A load from its stored JSON text; anything but a number reads as 0.

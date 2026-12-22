@@ -67,6 +67,40 @@
     "revision": {
       "pattern": "^[^\\n]+$",
       "type": "string"
+    },
+    "safety_verdicts": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "result": {
+            "pattern": "^[^\r\n]*$",
+            "type": "string"
+          },
+          "subjects": {
+            "items": {
+              "pattern": "^[^\r\n]*$",
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason",
+          "result"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     }
   },
   "required": [

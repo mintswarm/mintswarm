@@ -3,8 +3,8 @@
 //! Every locking primitive runs in a [`LockedTx`] (`locked.rs`), which owns its pooled
 //! connection and sends `BEGIN`, `COMMIT` and `ROLLBACK` itself. An error that leaves the
 //! session healthy rolls back and returns the connection to the pool; a transport error, a
-//! failed `ROLLBACK` or a future dropped while the transaction is open takes the connection out
-//! of the pool and closes it, so the server rolls back and releases the lock.
+//! missing answer, a failed `ROLLBACK` or a future dropped while the transaction is open takes the
+//! connection out of the pool and closes it, so the server rolls back and releases the lock.
 //!
 //! The [`JobReads`] calls run in one [`Snapshot`] each and take no lock. Each runs the project
 //! query first, except the read of one job and the budget read, which are one statement each.
@@ -16,12 +16,12 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_config::PrioritySettings;
 use mintswarm_domain::engine::DeletionReason;
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::ItemKey;
-use mintswarm_domain::plane::Fence;
 use mintswarm_domain::priority::ShareState;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{self, Candidate, RunnerPresence, StatsTable, capacity_key};
@@ -49,6 +49,7 @@ use crate::item_dag::PgItemDag;
 use super::interactions::{
     Deleted, Named, RecordWriter, check_record, check_records, delete_in, refresh_open_since_in,
 };
+use super::limited::{LimitedClient, StatementError, Unanswered};
 use super::locked::{LockBounds, LockReport, LockedTx, Snapshot, TxError, TxFailure};
 use super::rows::{self, from_bigint, get, job_id, job_key, json_text, to_bigint};
 use super::{
@@ -104,6 +105,10 @@ pub enum PgJobQueueError {
     /// the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// The database did not answer a locked transaction or a lock-free read in time, or did not
+    /// answer its commit, which may have happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
     /// The edge would close a cycle; nothing changed.
     #[error("job {} blocked by job {} would close a cycle", blocked.0, blocker.0)]
     Cycle {
@@ -174,6 +179,7 @@ impl From<TxError> for PgJobQueueError {
             TxError::Pool(error) => Self::Pool(error),
             TxError::Postgres(error) => Self::Postgres(error),
             TxError::Lock(error) => Self::Lock(error),
+            TxError::Unanswered(error) => Self::Unanswered(error),
             error @ TxError::LogId(_) => Self::OutOfRange(error.to_string()),
         }
     }
@@ -183,20 +189,16 @@ impl TxFailure for PgJobQueueError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
-            Self::Pool(_) => false,
+            Self::Pool(_) | Self::Unanswered(_) => false,
             _ => true,
         }
     }
 }
 
-/// A Postgres error as a [`PgJobQueueError`]: [`PgJobQueueError::Lock`] for a lock wait that
-/// ran out.
-pub(super) fn pg(error: tokio_postgres::Error) -> PgJobQueueError {
-    if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-        PgJobQueueError::Lock(error)
-    } else {
-        PgJobQueueError::Postgres(error)
-    }
+/// A statement's error, or a Postgres error, as a [`PgJobQueueError`]: [`PgJobQueueError::Lock`]
+/// for a lock wait that ran out.
+pub(super) fn pg(error: impl Into<StatementError>) -> PgJobQueueError {
+    TxError::from(error.into()).into()
 }
 
 /// `duration` in seconds for `make_interval`, at most [`DELAY_MAX`].
@@ -368,7 +370,8 @@ impl PgJobQueue {
     }
 
     /// The queue with a lock wait of `lock_wait` and an idle limit of `idle`, each rounded up to
-    /// whole milliseconds, at least 1 and at most `i32::MAX`, keeping any lock report.
+    /// whole milliseconds, at least 1 and at most `i32::MAX`, keeping any lock report. The answer
+    /// limit is that lock wait and [`ANSWER_MARGIN`](super::ANSWER_MARGIN).
     #[must_use]
     pub fn with_lock_bounds(self, lock_wait: Duration, idle: Duration) -> Self {
         Self {
@@ -383,6 +386,15 @@ impl PgJobQueue {
     pub fn with_lock_report(self, report: LockReport) -> Self {
         Self {
             bounds: self.bounds.with_report(report),
+            ..self
+        }
+    }
+
+    /// The queue, where `silence` also ends the waits in flight for an answer when it is given.
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) fn with_silence(self, silence: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            bounds: self.bounds.with_silence(silence),
             ..self
         }
     }
@@ -410,7 +422,7 @@ impl PgJobQueue {
         let kind = kind
             .map(|kind| rows::kind_name(Kind::Interaction(kind)))
             .transpose()?;
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_interactions(snapshot.client(), project, kind, login).await;
         snapshot.end(result).await
     }
@@ -447,7 +459,8 @@ impl PgJobQueue {
     /// `20261205134030_assign_reason_names` migrations create it: the plane-wide jobs' `jobs_scope`
     /// constraint, the GitHub status and job log tables, the `evaluate` and `sweep_commit` service
     /// kinds, stored by their generated `job/v1` names (`JOB_KIND_EVALUATE` and
-    /// `JOB_KIND_SWEEP_COMMIT`), the runners' `mode` column, `jobs.refused_at`, the registration
+    /// `JOB_KIND_SWEEP_COMMIT`), the `effect` service kind of
+    /// `20261220143505_effect_service_kind`, the runners' `mode` column, `jobs.refused_at`, the registration
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
     /// `field_maps` table, the `actions` table of `20261214195034_actions`, the
     /// `job_log_follower` table of `20261216104722_job_log_follower`, the
@@ -455,7 +468,7 @@ impl PgJobQueue {
     /// `ticket_drafts` table of `20261216201304_ticket_drafts`, the `run_revisions.revision_id`
     /// column of `20261216152253_run_revision_facts`, which the review log reads, the `asks`,
     /// `interactions` and `interaction_outcomes` tables of `20261219165617_interaction_records`,
-    /// the jobs'
+    /// the `work_item_pins.policy_sha256` column of `20261220101921_pin_policy`, the jobs'
     /// statuses stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
@@ -542,6 +555,12 @@ impl PgJobQueue {
     /// [`LockedTx::finish`].
     pub(crate) async fn begin_locked(&self) -> Result<LockedTx, PgJobQueueError> {
         Ok(LockedTx::begin(&self.pool, &self.bounds).await?)
+    }
+
+    /// Begins a [`Snapshot`] on the queue's pool under its answer limit, for a lock-free read the
+    /// caller ends with [`Snapshot::end`].
+    pub(crate) async fn begin_snapshot(&self) -> Result<Snapshot, TxError> {
+        Snapshot::begin(&self.pool, &self.bounds).await
     }
 
     /// The kept clock of the caller's locked transaction `tx`.
@@ -943,36 +962,15 @@ impl PgJobQueue {
             return Err(PgJobQueueError::NoCoalesceKey(job.kind));
         };
         check_record(job.kind, record.as_ref())?;
-        let payload = json_text(&job.payload);
-        let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
-            let ids = insert_in(tx, vec![RecordedJob { job, record }.into()], Vec::new()).await?;
-            let id = ids
-                .into_iter()
-                .next()
-                .ok_or_else(|| PgJobQueueError::OutOfRange("an insert gave no id".to_owned()))?;
-            return Ok(Coalesced::Inserted(id));
-        };
-        let held_key: i64 = get(&row, 0)?;
-        let held = rows::kind(&get::<String>(&row, 1)?)?;
-        if held != job.kind {
-            return Err(PgJobQueueError::CoalesceKind { key, held });
+        if let Some(merged) = merge_held_in(tx, &key, &job).await? {
+            return Ok(merged);
         }
-        let id = job_id(held_key);
-        let status = rows::status(&get::<String>(&row, 2)?)?;
-        let refused: bool = get(&row, 3)?;
-        if status == JobStatus::Cancelled || refused {
-            return Ok(Coalesced::Unchanged(id));
-        }
-        tx.execute(
-            sql::COALESCE_MERGE,
-            &[&held_key, &payload, &seconds(job.delay)],
-        )
-        .await?;
-        Ok(if status == JobStatus::Leased {
-            Coalesced::Rerun(id)
-        } else {
-            Coalesced::Merged(id)
-        })
+        let ids = insert_in(tx, vec![RecordedJob { job, record }.into()], Vec::new()).await?;
+        let id = ids
+            .into_iter()
+            .next()
+            .ok_or_else(|| PgJobQueueError::OutOfRange("an insert gave no id".to_owned()))?;
+        Ok(Coalesced::Inserted(id))
     }
 
     /// [`JobQueue::coalesce`], except that a held job it merges into, waiting or leased, also
@@ -1483,6 +1481,79 @@ pub(super) fn uncharged(jobs: Vec<impl Into<RecordedJob>>) -> Vec<ChargedJob> {
     jobs.into_iter().map(|job| job.into().into()).collect()
 }
 
+/// Merges `job` into the job that holds its coalesce key `key`, as [`JobQueue::coalesce`] does, in
+/// the open transaction; `None`, with nothing written, when no job holds it.
+pub(super) async fn merge_held_in(
+    tx: &LockedTx,
+    key: &str,
+    job: &NewJob,
+) -> Result<Option<Coalesced>, PgJobQueueError> {
+    let Some(row) = tx.query_opt(sql::COALESCE_FIND, &[&key]).await? else {
+        return Ok(None);
+    };
+    let held_key: i64 = get(&row, 0)?;
+    let held = rows::kind(&get::<String>(&row, 1)?)?;
+    if held != job.kind {
+        let key = key.to_owned();
+        return Err(PgJobQueueError::CoalesceKind { key, held });
+    }
+    let id = job_id(held_key);
+    let status = rows::status(&get::<String>(&row, 2)?)?;
+    let refused: bool = get(&row, 3)?;
+    if status == JobStatus::Cancelled || refused {
+        return Ok(Some(Coalesced::Unchanged(id)));
+    }
+    tx.execute(
+        sql::COALESCE_MERGE,
+        &[&held_key, &json_text(&job.payload), &seconds(job.delay)],
+    )
+    .await?;
+    Ok(Some(if status == JobStatus::Leased {
+        Coalesced::Rerun(id)
+    } else {
+        Coalesced::Merged(id)
+    }))
+}
+
+/// Inserts the row of `job` alone, with its starting `attempts`, in the open transaction and gives
+/// its key. An interaction's record is its caller's to write.
+pub(super) async fn insert_job_in(
+    tx: &LockedTx,
+    job: &NewJob,
+    attempts: u32,
+) -> Result<i64, PgJobQueueError> {
+    let attempts = i32::try_from(attempts)
+        .map_err(|_| PgJobQueueError::OutOfRange(format!("attempts {attempts}")))?;
+    let (work_item, project, issue) = scope_columns(tx, job).await?;
+    let requirements = json_text(&job.requirements);
+    let payload = json_text(&job.payload);
+    let row = tx
+        .query_one(
+            sql::INSERT_JOB,
+            &[
+                &work_item,
+                &project,
+                &issue,
+                &rows::kind_name(job.kind)?,
+                &rows::executor_name(job.executor)?,
+                &requirements,
+                &payload,
+                &job.priority,
+                &seconds(job.delay),
+                &job.coalesce_key,
+                &attempts,
+            ],
+        )
+        .await
+        .map_err(|error| match (error.refusal(), &job.coalesce_key) {
+            (Some((&SqlState::UNIQUE_VIOLATION, _)), Some(key)) => {
+                PgJobQueueError::DuplicateCoalesceKey(key.clone())
+            }
+            _ => error.into(),
+        })?;
+    get(&row, 0)
+}
+
 /// Inserts `jobs`, each with its starting attempts and an interaction's record, and `edges` in
 /// the open transaction and gives the new jobs' ids. A missing or an unexpected record is refused
 /// before the first write.
@@ -1505,36 +1576,7 @@ pub(super) async fn insert_in(
     let mut keys = Vec::with_capacity(jobs.len());
     for ChargedJob { job, attempts } in &jobs {
         let RecordedJob { job, record } = job;
-        let attempts = i32::try_from(*attempts)
-            .map_err(|_| PgJobQueueError::OutOfRange(format!("attempts {attempts}")))?;
-        let (work_item, project, issue) = scope_columns(tx, job).await?;
-        let requirements = json_text(&job.requirements);
-        let payload = json_text(&job.payload);
-        let row = tx
-            .query_one(
-                sql::INSERT_JOB,
-                &[
-                    &work_item,
-                    &project,
-                    &issue,
-                    &rows::kind_name(job.kind)?,
-                    &rows::executor_name(job.executor)?,
-                    &requirements,
-                    &payload,
-                    &job.priority,
-                    &seconds(job.delay),
-                    &job.coalesce_key,
-                    &attempts,
-                ],
-            )
-            .await
-            .map_err(|error| match (error.refusal(), &job.coalesce_key) {
-                (Some((&SqlState::UNIQUE_VIOLATION, _)), Some(key)) => {
-                    PgJobQueueError::DuplicateCoalesceKey(key.clone())
-                }
-                _ => error.into(),
-            })?;
-        let key: i64 = get(&row, 0)?;
+        let key = insert_job_in(tx, job, *attempts).await?;
         if let Some(record) = record {
             records.write(tx, key, job.kind, &job.scope, record).await?;
         }
@@ -2393,7 +2435,7 @@ impl JobQueue for PgJobQueue {
 
 /// The reads of `select` on the snapshot's connection `client`.
 async fn read_jobs(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     select: &JobSelect,
 ) -> Result<ListedJobs, PgJobQueueError> {
     match select {
@@ -2452,7 +2494,7 @@ async fn read_jobs(
 /// The open interaction jobs of `project`, of the stored kind name `kind` or of every kind, that
 /// assign `login` or whomever they assign, on the snapshot's connection `client`.
 async fn read_interactions(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     project: &ProjectId,
     kind: Option<&str>,
     login: Option<&str>,
@@ -2496,7 +2538,7 @@ async fn read_interactions(
 /// What the runners of `project` last reported of their accounts, on the snapshot's connection
 /// `client`, each runner live within `liveness`.
 async fn read_budget(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     project: &ProjectId,
     liveness: Duration,
 ) -> Result<ListedBudget, PgJobQueueError> {
@@ -2549,7 +2591,7 @@ async fn read_budget(
 
 /// The stage runs `query` names on the snapshot's connection `client`.
 async fn read_stage_runs(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     query: &RunQuery,
 ) -> Result<ListedRuns, PgJobQueueError> {
     let head = client
@@ -2612,7 +2654,7 @@ async fn read_stage_runs(
 /// The directive read of `query` on the snapshot's connection `client`, the stride schedule
 /// laid over the base of `settings`.
 async fn read_directives(
-    client: &deadpool_postgres::Object,
+    client: &LimitedClient,
     query: &DirectiveQuery,
     settings: &PrioritySettings,
 ) -> Result<ListedDirectives, PgJobQueueError> {
@@ -2670,7 +2712,7 @@ async fn read_directives(
 
 impl JobReads for PgJobQueue {
     async fn jobs(&self, select: &JobSelect) -> Result<ListedJobs, PgJobQueueError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_jobs(snapshot.client(), select).await;
         snapshot.end(result).await
     }
@@ -2680,13 +2722,13 @@ impl JobReads for PgJobQueue {
         project: &ProjectId,
         liveness: Duration,
     ) -> Result<ListedBudget, PgJobQueueError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_budget(snapshot.client(), project, liveness).await;
         snapshot.end(result).await
     }
 
     async fn stage_runs(&self, query: &RunQuery) -> Result<ListedRuns, PgJobQueueError> {
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_stage_runs(snapshot.client(), query).await;
         snapshot.end(result).await
     }
@@ -2696,7 +2738,7 @@ impl JobReads for PgJobQueue {
         query: &DirectiveQuery,
     ) -> Result<ListedDirectives, PgJobQueueError> {
         let settings = self.settings_of(&query.project);
-        let snapshot = Snapshot::begin(&self.pool).await?;
+        let snapshot = self.begin_snapshot().await?;
         let result = read_directives(snapshot.client(), query, &settings).await;
         snapshot.end(result).await
     }

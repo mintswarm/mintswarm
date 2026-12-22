@@ -30,7 +30,11 @@
 # build/ort the same way before its runner build, without saving. Each gate job installs
 # cargo-sweep at the cargo-sweep action's pin, and one whose command runs a Makefile cargo target
 # runs `make -f Makefile cargo-sweep-stamp` before it and `make -f Makefile cargo-sweep-run` after
-# it, as a local gate round sweeps; the gate's own exit code stands. The gates job succeeds only when
+# it, as a local gate round sweeps; the gate's own exit code stands. The gate jobs build with line
+# tables in place of full debug information, so that the workspace's test binaries fit on the
+# runner's disk. A gate that is one cargo-nextest command is built with --no-run first, under the
+# gate's own timeout, so that its log shows the free disk space after the build; every gate's log
+# shows it after the gate. The gates job succeeds only when
 # the matrix job, the embed-assets job and every gate job succeeded: it is the one check that
 # stands for the whole run. It still runs after a failed gate, but not in a cancelled run, which it
 # would otherwise hold open until a runner took it, and then report as failed.
@@ -277,7 +281,7 @@ jobs:
                 if [ "$status" -eq 0 ]; then
                   selected=true
                 else
-                  cause="tool gate-select exited $status: $(head -n 1 "$RUNNER_TEMP/gate-select.err")"
+                  cause="tool gate-select exited $status: $(sed -n '/^{"at":/!{p;q;}' "$RUNNER_TEMP/gate-select.err")"
                 fi
               fi
               ;;
@@ -360,6 +364,10 @@ jobs:
     needs: [matrix, embed-assets]
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.minutes }}
+    env:
+      # Full debug information in every test binary fills the runner's disk; line tables keep the
+      # file and line of each backtrace frame.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     strategy:
       fail-fast: false
       matrix:
@@ -448,8 +456,20 @@ jobs:
             echo "::warning::the cargo-sweep stamp failed; the gate runs unswept"
             sweep=false
           fi
+          # A single cargo-nextest command is built first, so that the free space can be read between
+          # its build and its tests. A chained command is not, since its earlier parts must run first.
+          # The gate command runs last, so its exit code is the result.
+          prebuild=""
+          case "$GATE_COMMAND" in
+            *[\;\&\|$'\n']*) ;;
+            "make -f Makefile cargo-nextest -- "*)
+              prebuild="$GATE_COMMAND --no-run || echo '::warning::the pre-build failed; the gate runs without it'; echo 'disk space after the build:'; df -h . || true; "
+              ;;
+          esac
           status=0
-          timeout --kill-after=30 "$GATE_TIMEOUT" bash -c "$GATE_COMMAND" || status=$?
+          timeout --kill-after=30 "$GATE_TIMEOUT" bash -c "$prebuild$GATE_COMMAND" || status=$?
+          echo "disk space after the gate:"
+          df -h . || true
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
             echo "::error::the gate exceeded its timeout of ${GATE_TIMEOUT} s"
           fi

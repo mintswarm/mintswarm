@@ -28,7 +28,8 @@
 use std::fmt;
 
 use mintswarm_domain::tracker::IssueType;
-use mintswarm_domain::{ChildKind, DecompositionChild, KindFrontmatter};
+use mintswarm_domain::{ChildKind, DecompositionChild};
+use mintswarm_proto::frontmatter::KindFrontmatter;
 
 use crate::command::PackageKind;
 use crate::decomposition_floor::{NO_CHILDREN, NOT_A_DECOMPOSITION};

@@ -961,16 +961,103 @@ fn criteria_in_paren_form() {
     );
 }
 
+const CHECKLIST: &str = "- [ ] The floor writes a verdict.\n- [x] The decision reads it,\n  wrapped onto a second line.\n- [ ] It rolls out.\n";
+
+fn criteria(text: &str) -> String {
+    issue_with(text, "## Acceptance criteria")
+}
+
 #[test]
-fn bullet_criteria() {
+fn checklist_criteria_counted_in_order() {
+    coverage_case(&base(), &criteria(CHECKLIST), false);
+}
+
+#[test]
+fn bullet_criteria_counted_in_order() {
+    coverage_case(&base(), &criteria("- one\n* two\n+ three\n"), false);
+}
+
+#[test]
+fn counted_criterion_without_row() {
     let run = coverage_case(
-        &base(),
-        &issue_with("- one\n- two\n", "## Acceptance criteria"),
+        &document(CHILDREN, &bodies(&KEYS), &COVERAGE[..2]),
+        &criteria(CHECKLIST),
         true,
     );
     assert_eq!(
         run.reasons("coverage"),
-        ["the issue document: '## Acceptance criteria' holds no numbered criterion"]
+        ["criterion 3 of the issue has no Coverage row"]
+    );
+}
+
+#[test]
+fn row_past_counted_criteria() {
+    let run = coverage_case(&base(), &criteria("- [ ] one\n- [ ] two\n"), true);
+    assert_eq!(
+        run.reasons("coverage"),
+        ["the Coverage row numbered 3 names no criterion of the issue"]
+    );
+}
+
+#[test]
+fn row_past_numbered_criteria() {
+    let rows = [
+        COVERAGE[0],
+        COVERAGE[1],
+        COVERAGE[2],
+        "| 4. Extra | `floor` |",
+    ];
+    let run = coverage_case(&document(CHILDREN, &bodies(&KEYS), &rows), &issue(), true);
+    assert_eq!(
+        run.reasons("coverage"),
+        ["the Coverage row numbered 4 names no criterion of the issue"]
+    );
+}
+
+#[test]
+fn no_list_item() {
+    let run = coverage_case(
+        &base(),
+        &criteria("The floor writes a verdict, and the decision reads it.\n"),
+        true,
+    );
+    assert_eq!(
+        run.reasons("coverage"),
+        ["the issue document: '## Acceptance criteria' holds no list item"]
+    );
+}
+
+#[test]
+fn mixed_numbered_and_unnumbered_items() {
+    let run = coverage_case(&base(), &criteria("1. a\n- b\n3. c\n"), true);
+    assert_eq!(
+        run.reasons("coverage"),
+        [
+            "the issue document: '## Acceptance criteria' mixes numbered and unnumbered top-level items"
+        ]
+    );
+}
+
+#[test]
+fn nested_bullets_not_counted() {
+    coverage_case(
+        &base(),
+        &criteria("- a\n  - nested\n    - deeper\n- b\n- c\n"),
+        false,
+    );
+}
+
+#[test]
+fn nested_bullet_under_numbered_item() {
+    coverage_case(&base(), &criteria("1. a\n   - n\n2. b\n3. c\n"), false);
+}
+
+#[test]
+fn nested_numbered_under_bullet() {
+    coverage_case(
+        &base(),
+        &criteria("- a\n   1. sub\n   2. sub\n- b\n- c\n"),
+        false,
     );
 }
 
@@ -986,7 +1073,14 @@ fn no_criteria_section() {
 #[test]
 fn row_10_does_not_cover_1() {
     let rows = ["| 10. x | a |", COVERAGE[1], COVERAGE[2]];
-    coverage_case(&document(CHILDREN, &bodies(&KEYS), &rows), &issue(), true);
+    let run = coverage_case(&document(CHILDREN, &bodies(&KEYS), &rows), &issue(), true);
+    assert_eq!(
+        run.reasons("coverage"),
+        [
+            "criterion 1 of the issue has no Coverage row",
+            "the Coverage row numbered 10 names no criterion of the issue",
+        ]
+    );
 }
 
 #[test]

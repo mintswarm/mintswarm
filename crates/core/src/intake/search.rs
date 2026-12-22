@@ -7,14 +7,13 @@
 
 use std::time::SystemTime;
 
-use deadpool_postgres::Object;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::item_dag::{ItemState, NodeKind};
 
 use super::drafts::{get, rows};
 use super::sql;
 use crate::item_dag::{ItemCursor, micros};
-use crate::queue::PgJobQueueError;
+use crate::queue::{LimitedClient, PgJobQueueError};
 use crate::watch::AdmissionLookup;
 
 /// A `SearchTickets` request's filters, checked: AND across fields, OR within one; an empty
@@ -110,7 +109,7 @@ fn bigint(issue: &IssueNumber) -> Result<i64, PgJobQueueError> {
 /// The tracker repository of `project`, in ASCII lower case and empty when it has none, read on
 /// `client`; `None` when there is no such project.
 pub(super) async fn project(
-    client: &Object,
+    client: &LimitedClient,
     project: &str,
 ) -> Result<Option<String>, PgJobQueueError> {
     rows(client, sql::SEARCH_PROJECT, &[&project])
@@ -123,7 +122,7 @@ pub(super) async fn project(
 /// The page of `project`'s full rows in `repository` that `filter` and `components` pass, after
 /// `after` (from the first row when `None`), at most `limit` rows, read on `client`.
 pub(super) async fn page(
-    client: &Object,
+    client: &LimitedClient,
     project: &str,
     repository: &str,
     filter: &TicketFilter,

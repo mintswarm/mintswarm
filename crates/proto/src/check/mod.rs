@@ -37,7 +37,7 @@ use crate::runner::v1::{AttemptOutcome, AttemptOutcomeKind};
 mod stage;
 mod wire;
 
-pub use stage::QuestionViolation;
+pub use stage::{QuestionViolation, stage_header, stage_question, stage_questions};
 
 /// A message that is checked when it is received.
 pub trait Receive: Sized {

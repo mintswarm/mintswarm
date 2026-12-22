@@ -346,6 +346,15 @@ fn join_accepts_a_directory_of_corpus_entries() {
 }
 
 #[test]
+fn join_accepts_a_directory_holding_a_key_and_a_ca() {
+    let (_tmp, dir) = runner_dir_with_mode(0o700);
+    std::fs::write(dir.join(runner_dir::KEY_FILE), "key").unwrap();
+    std::fs::write(dir.join(runner_dir::CA_FILE), "ca").unwrap();
+    claim(&dir).unwrap();
+    assert!(dir.join(runner_dir::RUNNER_YAML).is_file());
+}
+
+#[test]
 fn join_refuses_foreign_files_beside_corpus_entries() {
     let (_tmp, dir) = runner_dir_with_mode(0o700);
     make_corpus_entries(&dir);

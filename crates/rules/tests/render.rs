@@ -1,21 +1,19 @@
 //! The plan-approval bodies: the confinement of model text by `span` (`check_span`), the TL;DR
-//! check, and the TL;DR comment, shadow record and approval package of session jobs, against the
-//! bodies the session posted (`tests/fixtures/plan_session.jsonl`), and the readers of a package's
-//! links and `judged_decision`, also on a package of the session's template. The session plans are held in the frontmatter form, so a
-//! package's `Plan sha256:` line names their digest, not the one the session posted.
+//! check, the shadow record of session jobs, against the bodies the session posted
+//! (`tests/fixtures/plan_session.jsonl`), and the readers of a package's links and
+//! `judged_decision`, on the packages the session posted and on packages of the session's
+//! templates (`tests/fixtures/packages/`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use mintswarm_domain::artefact::ArtefactKind;
-use mintswarm_domain::digest::sha256_hex;
-use mintswarm_domain::records::{Decision, DecisionRecord, FloorRecord, LayerStatus, Mode};
+use mintswarm_domain::records::{Decision, DecisionRecord, LayerStatus, Mode};
 use mintswarm_rules::command::bindings;
 use mintswarm_rules::json::{self, Style};
 use mintswarm_rules::plan_floor::footprint;
 use mintswarm_rules::render::approval::{
-    Artifacts, Assessed, HUMAN_MODE_LINE, Package, TldrError, approval_package, decision_link,
-    judged_decision, shadow_record, shadow_record_link, tldr, tldr_comment,
+    Artifacts, TldrError, decision_link, judged_decision, shadow_record, shadow_record_link, tldr,
 };
 use mintswarm_rules::render::comment::{comment, package_rows, shadow_comment};
 use mintswarm_rules::render::{SPAN_LIMIT, SPAN_MARK, is_removed, span};
@@ -67,131 +65,42 @@ fn check_span() {
     assert_eq!(span(" \n "), "`(empty)`");
 }
 
-/// The shadow record and approval package of a session job.
-fn session_bodies(job: &Value) -> (String, String) {
+/// The shadow record of a session job.
+fn session_shadow(job: &Value) -> String {
     let urls = &job["urls"];
     let url = |key: &str| urls[key].as_str().expect("a URL");
     let record: DecisionRecord =
         serde_json::from_str(text(job, "decision")).expect("a decision record");
-    let floor: FloorRecord = serde_json::from_str(text(job, "floor")).expect("a floor record");
     let plan = text(job, "plan");
     let footprint = footprint::read(plan).ok();
     let packages = package_rows(None, footprint.as_ref());
     let comment = shadow_comment(&record, REPO, footprint.as_ref(), &packages);
-    let shadow = shadow_record(
+    shadow_record(
         &comment,
         &Artifacts {
             plan: url("plan"),
             assessment: url("assessment"),
             decision: url("decision"),
         },
-    );
-    let package = approval_package(&Package {
-        plan: plan.as_bytes(),
-        tldr_url: url("tldr"),
-        plan_url: url("plan"),
-        note: text(job, "note"),
-        size: &[],
-        packages: &[],
-        assessed: Some(Assessed {
-            floor: &floor,
-            decision: &record,
-            assessment_url: Some(url("assessment")),
-            decision_url: url("decision"),
-            shadow_url: Some(url("shadow")),
-        }),
-        commands: None,
-        bindings: &[],
-    });
-    (shadow, package)
+    )
 }
 
 #[test]
-fn session_bodies_match_the_posted_ones() {
+fn session_shadow_records_match_the_posted_ones() {
     let jobs = fixture("plan_session.jsonl");
     assert_eq!(jobs.len(), 3);
     for job in &jobs {
         let issue = &job["issue"];
-        let plan = text(job, "plan");
-        let tldr_body = tldr_comment(plan, job["urls"]["plan"].as_str().expect("a URL"));
-        assert_eq!(
-            tldr_body,
-            text(job, "tldr_comment"),
-            "#{issue} TL;DR comment"
-        );
-        let (shadow, package) = session_bodies(job);
+        let shadow = session_shadow(job);
         assert_eq!(shadow, text(job, "shadow_record"), "#{issue} shadow record");
-        let (marker, rest) = package.split_once('\n').expect("a marker line");
-        let (digest, rest) = rest.split_once('\n').expect("a digest line");
-        assert_eq!(
-            digest,
-            format!("Plan sha256: {}", sha256_hex(plan.as_bytes())),
-            "#{issue} digest line"
-        );
-        let posted = text(job, "approval_package");
-        let (posted_marker, posted_rest) = posted.split_once('\n').expect("a marker line");
-        let (_, posted_rest) = posted_rest.split_once('\n').expect("a digest line");
-        assert_eq!(
-            (marker, rest),
-            (posted_marker, posted_rest),
-            "#{issue} approval package"
-        );
     }
-}
-
-#[test]
-fn the_package_lists_the_authority_triggers() {
-    let job = &fixture("plan_session.jsonl")[0];
-    let urls = &job["urls"];
-    let url = |key: &str| urls[key].as_str().expect("a URL");
-    let mut record: DecisionRecord =
-        serde_json::from_str(text(job, "decision")).expect("a decision record");
-    let floor: FloorRecord = serde_json::from_str(text(job, "floor")).expect("a floor record");
-    let confidence_row = |record: &DecisionRecord| -> String {
-        let package = approval_package(&Package {
-            plan: text(job, "plan").as_bytes(),
-            tldr_url: url("tldr"),
-            plan_url: url("plan"),
-            note: text(job, "note"),
-            size: &[],
-            packages: &[],
-            assessed: Some(Assessed {
-                floor: &floor,
-                decision: record,
-                assessment_url: Some(url("assessment")),
-                decision_url: url("decision"),
-                shadow_url: Some(url("shadow")),
-            }),
-            commands: None,
-            bindings: &[],
-        });
-        package
-            .lines()
-            .find(|line| line.starts_with("- **Confidence: "))
-            .expect("a Confidence row")
-            .to_owned()
-    };
-    assert!(record.layers.judgement.hard_triggers.is_empty());
-    let plain = confidence_row(&record);
-    assert!(!plain.contains("requires the maintainer"), "{plain}");
-    record.layers.judgement.hard_triggers = vec![
-        "criterion-not-met".to_owned(),
-        "weakens-safeguard".to_owned(),
-        "credentials".to_owned(),
-    ];
-    let listed = confidence_row(&record);
-    let (band, rest) = plain.split_once("** (").expect("the band closes the bold");
-    assert_eq!(
-        listed,
-        format!("{band}** · requires the maintainer: `weakens-safeguard`, `credentials` ({rest}")
-    );
 }
 
 #[test]
 fn shadow_records_match_without_their_url_line() {
     for job in fixture("plan_session.jsonl") {
         let posted = text(&job, "shadow_record");
-        let (shadow, _) = session_bodies(&job);
+        let shadow = session_shadow(&job);
         let comment = shadow
             .strip_suffix('\n')
             .and_then(|s| s.rsplit_once('\n'))
@@ -338,12 +247,6 @@ fn every_tldr_condition_rejects() {
     ];
     for (plan, expected) in cases {
         assert_eq!(tldr(&plan), Err(expected), "{plan:?}");
-        let comment = tldr_comment(&plan, "https://example.invalid/plan");
-        assert_eq!(
-            comment,
-            "### Plan TL;DR\n\nThe plan has no usable TL;DR.\n\nFull plan: \
-             https://example.invalid/plan\n"
-        );
     }
 }
 
@@ -370,38 +273,32 @@ fn shadow_packages_read_back_their_links_and_judged_decision() {
     }
 }
 
-/// The first session job's package, rendered in `mode` with `decision` and `judged`, with no
-/// shadow record.
-fn package_in(mode: Mode, decision: Decision, judged: Decision) -> String {
-    let job = &fixture("plan_session.jsonl")[0];
-    let mut record: DecisionRecord =
-        serde_json::from_str(text(job, "decision")).expect("a decision record");
-    record.mode = mode;
-    record.decision = decision;
-    record.judged_decision = judged;
-    let floor: FloorRecord = serde_json::from_str(text(job, "floor")).expect("a floor record");
-    approval_package(&Package {
-        plan: text(job, "plan").as_bytes(),
-        tldr_url: "https://example.test/tldr",
-        plan_url: "https://example.test/plan",
-        note: text(job, "note"),
-        size: &[],
-        packages: &[],
-        assessed: Some(Assessed {
-            floor: &floor,
-            decision: &record,
-            assessment_url: Some("https://example.test/assessment"),
-            decision_url: "https://example.test/issues/7/artifacts/5",
-            shadow_url: None,
-        }),
-        commands: None,
-        bindings: &[],
-    })
+/// The plan package of `tests/fixtures/packages/plan.md`, which the session's scripts render
+/// from the templates, with its Mode line replaced by `mode_line`.
+fn package_in(mode_line: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packages/plan.md");
+    let package = fs::read_to_string(path).expect("the fixture");
+    let lines: Vec<&str> = package
+        .split('\n')
+        .map(|line| {
+            if line.starts_with("- **Mode `") {
+                mode_line
+            } else {
+                line
+            }
+        })
+        .collect();
+    let body = lines.join("\n");
+    assert!(body.contains(mode_line), "the fixture has a Mode line");
+    body
 }
 
 #[test]
 fn a_judged_package_has_no_shadow_record_link() {
-    let body = package_in(Mode::Judged, Decision::Auto, Decision::Auto);
+    let body = package_in(
+        "- **Mode `judged`:** decision **auto** \
+         ([decision](https://example.test/issues/7/artifacts/5)).",
+    );
     assert_eq!(shadow_record_link(&body), None);
     assert_eq!(
         decision_link(&body),
@@ -412,8 +309,10 @@ fn a_judged_package_has_no_shadow_record_link() {
 
 #[test]
 fn a_shadow_package_reads_its_differing_judged_decision() {
-    let body = package_in(Mode::Shadow, Decision::Human, Decision::Auto);
-    assert!(body.contains("`judged_decision` **auto**"), "{body}");
+    let body = package_in(
+        "- **Mode `shadow`:** decision **human**, `judged_decision` **auto** \
+         ([decision](https://example.test/issues/7/artifacts/5)).",
+    );
     assert_eq!(judged_decision(&body), Some(Decision::Auto));
     assert_eq!(
         decision_link(&body),
@@ -461,67 +360,17 @@ fn dangerously_auto_record() -> DecisionRecord {
 }
 
 #[test]
-fn a_human_package_has_no_floor_confidence_or_decision() {
-    let job = &fixture("plan_session.jsonl")[0];
-    let rows = ["- **Package:** `left-pad` in `web/package.json`: no screen record".to_owned()];
-    let body = approval_package(&Package {
-        plan: text(job, "plan").as_bytes(),
-        tldr_url: "https://example.test/tldr",
-        plan_url: "https://example.test/plan",
-        note: text(job, "note"),
-        size: &["- **Size:** S"],
-        packages: &rows,
-        assessed: None,
-        commands: None,
-        bindings: &[],
-    });
-    let lines: Vec<&str> = body.lines().collect();
-    assert!(lines.contains(&HUMAN_MODE_LINE), "{body}");
-    assert!(lines.contains(&rows[0].as_str()), "{body}");
-    assert!(lines.contains(&"- **Size:** S"), "{body}");
-    assert!(!body.contains("- **Floor:"), "{body}");
-    assert!(!body.contains("- **Confidence"), "{body}");
-    assert_eq!(decision_link(&body), None);
-    assert_eq!(judged_decision(&body), None);
-    assert_eq!(shadow_record_link(&body), None);
-}
-
-#[test]
-fn a_dangerously_auto_package_states_the_mode_and_the_judgement_not_run() {
-    let job = &fixture("plan_session.jsonl")[0];
-    let record = dangerously_auto_record();
-    let floor: FloorRecord = serde_json::from_str(text(job, "floor")).expect("a floor record");
-    let body = approval_package(&Package {
-        plan: text(job, "plan").as_bytes(),
-        tldr_url: "https://example.test/tldr",
-        plan_url: "https://example.test/plan",
-        note: text(job, "note"),
-        size: &[],
-        packages: &[],
-        assessed: Some(Assessed {
-            floor: &floor,
-            decision: &record,
-            assessment_url: None,
-            decision_url: "https://example.test/issues/7/artifacts/5",
-            shadow_url: None,
-        }),
-        commands: None,
-        bindings: &[],
-    });
-    let lines: Vec<&str> = body.lines().collect();
-    assert!(
-        lines.contains(&"- **Confidence: not run** (mode `dangerously-auto`)"),
-        "{body}"
+fn a_dangerously_auto_package_reads_its_decision() {
+    let body = package_in(
+        "- **Mode `dangerously-auto`:** decision **auto** \
+         ([decision](https://example.test/issues/7/artifacts/5)).",
     );
-    assert!(
-        lines.contains(
-            &"- **Mode `dangerously-auto`:** decision **auto** \
-              ([decision](https://example.test/issues/7/artifacts/5))."
-        ),
-        "{body}"
-    );
-    assert!(!body.contains("Plan assessment"), "{body}");
     assert_eq!(judged_decision(&body), Some(Decision::Auto));
+    assert_eq!(
+        decision_link(&body),
+        Some("https://example.test/issues/7/artifacts/5")
+    );
+    assert_eq!(shadow_record_link(&body), None);
 }
 
 #[test]
@@ -629,4 +478,38 @@ fn the_readers_take_the_templated_package() {
         shadow_record_link(&package),
         Some("https://github.com/o/r/issues/7#issuecomment-69")
     );
+}
+
+/// The packages of which no decision ran, rendered as the one above: of a design, of a decomposition,
+/// and of a plan under the approval mode `human`. Their binding lists read, and they hold no Mode line.
+#[test]
+fn the_readers_take_the_packages_without_a_decision() {
+    for (name, kind, label) in [
+        ("design", ArtefactKind::Design, "Design"),
+        (
+            "decomposition",
+            ArtefactKind::Decomposition,
+            "Decomposition",
+        ),
+        ("plan-human", ArtefactKind::Plan, "Plan"),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/packages")
+            .join(format!("{name}.md"));
+        let package = fs::read_to_string(path).expect("the fixture");
+        let digest = package
+            .lines()
+            .nth(1)
+            .and_then(|line| line.strip_prefix(&format!("{label} sha256: ")))
+            .expect("a digest line");
+        let entries = bindings(&package).expect("a binding list");
+        let read: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.kind, entry.number))
+            .collect();
+        assert_eq!(read, [(kind, 2), (ArtefactKind::Analysis, 1)], "{name}");
+        assert_eq!(entries[0].sha256, digest, "{name}");
+        assert_eq!(judged_decision(&package), None, "{name}");
+        assert_eq!(shadow_record_link(&package), None, "{name}");
+    }
 }

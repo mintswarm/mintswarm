@@ -34,7 +34,7 @@
 //! State-sync runs from the same process ([`crate::state_sync`]): each project's trust loop
 //! sends the project's id once its settings load, and the executor's task, once the queue
 //! opens, builds the project's evaluators, plans its start sweep and runs its `evaluate`,
-//! `sweep` and `sweep_commit` jobs. The host hands every delivery it stores for a project to
+//! `effect`, `sweep` and `sweep_commit` jobs. The host hands every delivery it stores for a project to
 //! the [`DeliveryRelay`], off the ingest path, and a delivery reported lost marks every loaded
 //! project for a sweep. Approvals and the keeper run there too: the evaluators judge approval
 //! commands, and evaluate and merge each factory pull request against its project's work
@@ -116,6 +116,7 @@ use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::setup::ProjectSetup;
+use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
@@ -144,7 +145,6 @@ use crate::state_sync::{
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
-    format_rfc3339_utc,
 };
 
 /// How often the host reads the store's head, to see what other instances ingested.
@@ -1573,7 +1573,7 @@ pub struct HandlerSetup<R, H> {
 /// queue's database, and the `priority_read` handler, reading through the same host, whose
 /// projects the loader fills; with it, `reconcile` marks each number it reconciles on its
 /// project's `priority_read`. It runs the relay's drain, and, with the keeper, registers the `evaluate`,
-/// `sweep` and `sweep_commit` handlers over `handlers.state_sync`'s tables and runs the loader
+/// `effect`, `sweep` and `sweep_commit` handlers over `handlers.state_sync`'s tables and runs the loader
 /// that builds each project's state-sync with a [`GitHubBuilder`] as its trust loads, each
 /// evaluation line going to stderr. It plans the four repeating jobs, and uses the default retry
 /// settings and the default timings, listening on `database`. Its registry reads remotes on the

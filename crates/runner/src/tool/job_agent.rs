@@ -3,12 +3,12 @@
 //! the per-job agent bound to it, or ends the job and deletes its agents.
 //!
 //! The dogfood session runs it from the main checkout before each stage. `DIR` is where
-//! `.mintswarm/stages/` names the stage and where `.claude/agents/` is written; it may be any
+//! `.mintswarm/pipelines/agents/` names the stage and where `.claude/agents/` is written; it may be any
 //! directory. The job tools socket is `RUNNER_DIR/run/tools.sock` ([`TOOLS_SOCKET`]).
 //!
 //! `JOB` and `STAGE` must each match `[a-z0-9]+(-[a-z0-9]+)*` in full, so the agent's name
 //! `msw-job-JOB--STAGE` splits one way and stays a valid subagent name. `STAGE` must be a stage
-//! of `DIR/.mintswarm/stages/`, and the step bound is `STAGE`.
+//! of `DIR/.mintswarm/pipelines/agents/`, and the step bound is `STAGE`.
 //!
 //! - Binding renders the stage as [`render_agents`](super::render_agents) does and formats it with
 //!   [`claude_job_agent`]: the stage's tools followed by the two [`JOB_TOOLS`](crate::harness::claude::JOB_TOOLS), and an

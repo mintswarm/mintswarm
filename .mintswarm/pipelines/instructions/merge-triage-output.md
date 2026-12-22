@@ -4,4 +4,4 @@ The merge triage's frontmatter is checked against `pipelines/kinds/merge_triage.
 its `verdict` field carries the outcome, `clean` or `investigate`.
 
 The full rules for the merge triage are in the Output section of
-`.mintswarm/stages/merge-triage.md`. Follow them; this file does not repeat them.
+`.mintswarm/pipelines/agents/merge-triage.md`. Follow them; this file does not repeat them.

@@ -16,7 +16,7 @@ use mintswarm_config::{
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::project::{Location, ProjectRecord};
-use mintswarm_domain::vcs::{RefOrId, Remote, RepoPath, Vcs};
+use mintswarm_domain::vcs::{Entry, EntryKind, Listing, RefOrId, Remote, RepoPath, Vcs};
 use mintswarm_rules::binding::digest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -61,7 +61,8 @@ fn block_on<F: Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-/// Files by path, the same at every location and commit.
+/// Files by path, the same at every location and commit, so a path it lists nothing at is absent
+/// everywhere.
 struct MemoryReader(Vec<(String, Vec<u8>)>);
 
 impl LocationReader for MemoryReader {
@@ -82,16 +83,13 @@ impl LocationReader for MemoryReader {
         &self,
         _: &Location,
         _: &RevId,
-        dir: &RepoPath,
-    ) -> impl Future<Output = Result<Vec<RepoPath>, RepoReadError>> + Send {
-        let mut paths: Vec<RepoPath> = self
-            .0
-            .iter()
-            .map(|(name, _)| RepoPath(name.as_bytes().to_vec()))
-            .filter(|path| path.is_inside(dir))
-            .collect();
-        paths.sort();
-        ready(Ok(paths))
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
+        let entries = self.0.iter().map(|(name, _)| Entry {
+            path: RepoPath(name.as_bytes().to_vec()),
+            kind: EntryKind::File,
+        });
+        ready(Ok(Listing::of_entries(path, entries)))
     }
 }
 
@@ -101,10 +99,10 @@ fn the_memory_reader_lists_the_files_under_a_directory() {
     let reader = MemoryReader(files.map(|name| (name.to_owned(), Vec::new())).to_vec());
     let path = |text: &str| RepoPath(text.as_bytes().to_vec());
     let commit = RevId("1111111111111111111111111111111111111111".to_owned());
-    assert_eq!(
-        block_on(reader.list(record().definitions(), &commit, &path("f"))),
-        Ok(vec![path("f/a/c.yaml"), path("f/b.yaml")])
-    );
+    let list = |at: &str| block_on(reader.list(record().definitions(), &commit, &path(at)));
+    let listing = list("f").unwrap();
+    assert_eq!(listing.files, [path("f/a/c.yaml"), path("f/b.yaml")]);
+    assert_eq!(list("absent"), Ok(Listing::default()));
 }
 
 /// This repository's config snapshot, as the view of a project whose locations hold it alone.
@@ -302,7 +300,7 @@ impl Repo {
     }
 }
 
-const STAGE_FILE: &str = ".mintswarm/stages/plan.md";
+const STAGE_FILE: &str = ".mintswarm/pipelines/agents/plan.md";
 
 #[test]
 fn a_worktree_change_has_no_effect() {
@@ -519,7 +517,7 @@ fn render_rejects_a_missing_fragment() {
     let error = render(&repo.store, &commit, "plan", &repository_view()).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "includes fragment `absent`, but .mintswarm/stages/fragments/absent.md does not exist"
+        "includes fragment `absent`, but .mintswarm/pipelines/fragments/absent.md does not exist"
     );
 }
 
@@ -528,17 +526,17 @@ fn check_fragments_rejects_an_orphan_and_a_bad_file_name() {
     let repo = Repo::new();
     let commit = repo.commit(&[
         (STAGE_FILE, definition(VALID).as_bytes()),
-        (".mintswarm/stages/fragments/unused.md", b"Unused.\n"),
+        (".mintswarm/pipelines/fragments/unused.md", b"Unused.\n"),
     ]);
     let error = check_fragments(&repo.store, &commit).unwrap_err();
     assert_eq!(
         error.to_string(),
-        ".mintswarm/stages/fragments/unused.md: fragment `unused` is included by no stage"
+        ".mintswarm/pipelines/fragments/unused.md: fragment `unused` is included by no stage"
     );
     let repo = Repo::new();
     let commit = repo.commit(&[
         (STAGE_FILE, definition(VALID).as_bytes()),
-        (".mintswarm/stages/fragments/Bad.md", b"Bad.\n"),
+        (".mintswarm/pipelines/fragments/Bad.md", b"Bad.\n"),
     ]);
     assert!(matches!(
         check_fragments(&repo.store, &commit),

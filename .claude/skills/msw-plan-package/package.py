@@ -1,47 +1,60 @@
 #!/usr/bin/env python3
-"""The data and checks of the plan and PR approval packages; the msw-plan-package skill owns it.
+"""The data and checks of the approval packages and the TL;DR comment; the msw-plan-package skill owns it.
 
     package.py band ASSESSMENT           `<Band name> · <confidence>|<band>|<reason>`, or `unusable|unusable|`
-    package.py tldr PLAN URL             the TL;DR comment for the plan artefact at URL
+    package.py tldr PLAN URL             the data of the TL;DR comment for the plan artefact at URL, as JSON
     package.py plan JOB BASE VALUES      the plan package's data, as JSON
+    package.py design JOB BASE VALUES DATA_FILE   the design package's data, as JSON
+    package.py decomposition JOB VALUES  the decomposition package's data, as JSON
     package.py pr JOB VALUES DATA_FILE   the PR package's data, as JSON
-    package.py check PACKAGE MODE_LINE   exit 1 unless the plane can read the finished plan package
+    package.py check PACKAGE MODE_LINE   exit 1 unless the plane can read the finished package
 
 `band` reads the `envelope` of the assessment's frontmatter through `mintswarm-runner tool frontmatter
 show` ($MSW_RUST_BIN when set, else runner-at-base.sh of this checkout), an absent or null
 `hard_triggers` or `doubts` read as empty; when the tool cannot run, refuses the frontmatter or shows
-no envelope, it prints `unusable|unusable|`. `tldr` takes the section right after the plan's
-summary line when it is `## TL;DR` with three to six one-line `- ` bullets, none holding a URL, a
-backtick that is unpaired, doubled or after a backslash, or, outside code spans, `@`, `<`, `>`, `$`,
-`](`, `][`, `]:`, a bare `#N`, `owner/repo#N`, `GH-N`, a 40-hex SHA, an escaped punctuation
-character or an HTML entity; otherwise it says the plan has no usable TL;DR.
+no envelope, it prints `unusable|unusable|`. `tldr` prints `bullets`, null when the plan has no usable
+TL;DR, and `plan`, the URL. It takes the section right after the plan's summary line when it is
+`## TL;DR` with three to six one-line `- ` bullets, none holding a URL, a backtick that is unpaired,
+doubled or after a backslash, or, outside code spans, `@`, `<`, `>`, `$`, `](`, `][`, `]:`, a bare `#N`,
+`owner/repo#N`, `GH-N`, a 40-hex SHA, an escaped punctuation character or an HTML entity.
 
-`plan` and `pr` gather facts and hold no wording: the templates under
+These commands gather facts and hold no wording: the templates under
 .mintswarm/pipelines/templates/packages/ do. Every key is always there, an absent fact as null or [],
 since a strict render faults on a missing one. VALUES is a JSON file of what the script knows:
 
 - for `plan`: `urls` (plan, tldr, assessment, decision and shadow), `mode_line`, `commands`, `size` (the
-  lines of `tool size plan`, or null when it failed) and `remark` (`text` and its `file`);
+  lines of `tool size plan`, or null when it failed) and `remark` (`text` and its `file`). A null
+  `mode_line` means the approval mode `human`, where no floor, assessment or decision ran: `assessment`
+  and `floor_hits` are then null, and neither of their records is read;
+- for `design`: `urls` (design and analysis) and `commands`;
+- for `decomposition`: `urls` (decomposition and assessment), `commands`, `judged` (whether the session
+  approves it under the judged-80 policy) and `remark`;
 - for `pr`: `plan_mode` and `landing_mode`.
 
 `plan` reads the plan's frontmatter as `band` reads an assessment's, outputs/decision.json,
 outputs/floor-run1.json and outputs/screen.json of JOB, and the glossary at commit BASE with the
-readers of .mintswarm/dogfood/plan-approval/decision.py. `pr` reads outputs/landing.json of JOB when it
-is there, and the session's DATA_FILE: `change`, a list of texts, and `links`, with `review` and the
-optional `others`, a list of `label` and `url`; and, both optional, `decision`, a text, and
-`external_steps`, a list of texts.
+readers of .mintswarm/dogfood/plan-approval/decision.py. `design` reads the design's frontmatter and that
+glossary, and the session's DATA_FILE: `decisions` and `summary`, lists of texts; and, both optional,
+`revision`, such a list, and `decision`, a text; no list of it may be empty. `decomposition` reads the
+decomposition's frontmatter, the envelope of outputs/assessment.md and outputs/floor.json, whose result
+is null when the file is missing or was made for another decomposition. `pr` reads outputs/landing.json
+of JOB when it is there, and the session's DATA_FILE: `change`, a list of texts, and `links`, with
+`review` and the optional `others`, a list of `label` and `url`; and, both optional, `decision`, a text,
+and `external_steps`, a list of texts.
 
 Text a model wrote goes through `plain`, which breaks every form GitHub links; the engine escapes HTML.
 Footprint paths, which the template shows in a code fence, keep their text (`literal`). The TL;DR
 bullets and the session's own Markdown, the remark and the texts of DATA_FILE, are printed raw, so
 `safe_bullet` makes a TL;DR with a doubtful bullet unusable, and `raw_problem` refuses session text
-that could end a fold early or hide the text after it. A refusal, like any unusable input, is exit 2
-with the file named.
+that could end a fold early, hide the text after it or hold words Markdown does not show, naming the
+line. A refusal, like any unusable input, is exit 2 with the file named.
 
-`check` wants one Mode line, MODE_LINE itself, and one binding list opener, on the third line, as the
-plane's readers in crates/rules find them; it exits 1 with the problem otherwise.
+`check` wants one Mode line, MODE_LINE itself, or none when MODE_LINE is empty, and one binding list
+opener, on the third line, as the plane's readers in crates/rules find them; it exits 1 with the problem
+otherwise.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -149,10 +162,9 @@ def safe_bullet(line: str) -> bool:
     return not re.search(r"\\[!-/:-@\[-`{-~]|&#?\w+;", bare)
 
 
-def tldr(path: str, url: str) -> str:
+def tldr_data(path: str, url: str) -> dict:
     bullets = tldr_bullets(path)
-    body = "The plan has no usable TL;DR." if bullets is None else "\n".join(bullets)
-    return f"### Plan TL;DR\n\n{body}\n\nFull plan: {url}"
+    return {"bullets": None if bullets is None else [line[2:].strip() for line in bullets], "plan": url}
 
 
 # --- text ----------------------------------------------------------------
@@ -190,27 +202,45 @@ HTML = re.compile(r"<(?![a-z][a-z0-9+.-]{1,31}:[^\s<>]*>)[a-z/!?][a-z0-9]*", re.
 
 
 def scan_fences(lines: list) -> tuple:
-    """The first code fence that is not closed or not at the start of its line, or None, and the
-    lines outside every fence."""
-    fence, outside = None, []
-    for line in lines:
+    """The first code fence that is not closed, not at the start of its line or with words after its
+    first on its opening line, or None, and the lines with every fenced one, its opening and closing
+    lines included, made blank, so that an index into them is a line number less one."""
+    fence, masked = None, []
+    for number, line in enumerate(lines, 1):
         if fence is not None:
+            masked.append("")
             closes = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*", line)
             if closes and closes.group(1)[0] == fence[0] and len(closes.group(1)) >= len(fence):
                 fence = None
             continue
         opens = re.match(r"`{3,}(?=[^`]*$)|~{3,}", line)
         if opens:
+            if len(line[opens.end() :].split()) > 1:
+                words = "a code fence with words after its first on its opening line, which GitHub does not show"
+                return f"{words}, on line {number}", masked
             fence = opens.group(0)
+            masked.append("")
         elif FENCE_LIKE.match(line):
-            return "a code fence that is not at the start of its line", outside
+            return "a code fence that is not at the start of its line", masked
         else:
-            outside.append(line)
-    return None if fence is None else "a code fence that is not closed", outside
+            masked.append(line)
+    return None if fence is None else "a code fence that is not closed", masked
+
+
+# What may open a line before a definition or a table's header: spaces, quote and list markers and a
+# task checkbox.
+PREFIX = re.compile(r"^(?:[ \t>]|[-*+][ \t]|[0-9]{1,9}[.)][ \t]|\[[ \txX]\][ \t])*")
+# A link or footnote definition, whose label may span lines but not a blank one.
+DEFINITION = re.compile(PREFIX.pattern + r"\[(?:\\.|[^\[\]\\\n]|\n(?![ \t>]*\n))*\]:", re.M)
+# A link or an image without text.
+EMPTY_LINK = re.compile(r"\[[ \t]*\]\(")
+# A table's delimiter row.
+DELIMITER = re.compile(r"\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*")
 
 
 def raw_problem(text: str):
-    """What in the session's own Markdown could end a fold early or hide the text after it, or None.
+    """What in the session's own Markdown could end a fold early, hide the text after it or hold words
+    Markdown does not show, or None.
 
     It refuses a fence that is not closed or not at the start of its line, a `details` tag, a comment
     that does not close on the line it opens on and, outside fences, any HTML at all, closed comments
@@ -219,11 +249,20 @@ def raw_problem(text: str):
     one line may name any of these, but only in a text whose every backtick belongs to such a span
     and which holds no other `<`, since a stray backtick can pair with a span's and leave what it
     holds live. A link's address and title, a reference's label and `$` maths are read before code
-    spans and can take in one backtick, so beside one no span may hold the character that ends it."""
+    spans and can take in one backtick, so beside one no span may hold the character that ends it.
+
+    Outside fences it also refuses what Markdown keeps from the page: a link or footnote definition,
+    after any quote or list markers or task checkbox, so a reference link is written inline; a link
+    or image without text; and a table row with more cells than its header. A fence's opening line
+    with more than one word after its run is refused too. Each of these refusals names the line,
+    counted from 1 in TEXT."""
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    problem, outside = scan_fences(lines)
-    if problem:
-        return problem
+    problem, masked = scan_fences(lines)
+    return problem or fold_problem(lines, masked) or hidden_problem(masked)
+
+
+def fold_problem(lines: list, masked: list):
+    """The HTML, `details` tag or open comment in LINES that could end a fold early, or None."""
     text = "\n".join(lines)
     rest = CODE_SPAN.sub(r"\1", text)
     spans = "".join(span.group(0) for span in CODE_SPAN.finditer(text))
@@ -237,7 +276,7 @@ def raw_problem(text: str):
         for opener in re.finditer("<!--", line):
             if "-->" not in line[opener.end() :]:
                 return "a comment <!-- that does not close on its own line"
-    for line in outside:
+    for line in masked:
         found = HTML.search(line)
         if found:
             hint = "; check the backticks: each must belong to a `span` after a space" if "`" in rest else ""
@@ -246,7 +285,81 @@ def raw_problem(text: str):
     return None
 
 
-# --- the plan package ------------------------------------------------------
+def cell_count(row: str) -> int:
+    """The cells of a table row, split at every pipe not after a backslash, as GFM does."""
+    row = row.strip()
+    row = row[1:] if row.startswith("|") else row
+    row = row[:-1] if row.endswith("|") and not row.endswith("\\|") else row
+    return len(re.split(r"(?<!\\)\|", row))
+
+
+# What surely opens paragraph text: a letter, a backtick, a bracket that opens no footnote, or a digit
+# that starts no list item.
+TEXT_START = r"(?:[^\W\d_]|`|\[(?!\^)|[0-9](?![0-9]*[.)](?:[ \t]|$)))"
+# A line inside a code span that surely goes on with its paragraph: after any spaces, it opens as text.
+CONTINUES = re.compile(r"[ \t]*" + TEXT_START)
+# A line that surely holds paragraph text: fewer than 4 spaces, any quote or list markers, each list
+# marker followed by one space, and a task checkbox, then text, so that it is no heading or code.
+PARAGRAPH = re.compile(r" {0,3}(?:> ?|[-*+] |[0-9]{1,9}[.)] )*(?:\[[ xX]\] )?" + TEXT_START)
+
+
+def blank_spans(text: str) -> str:
+    """TEXT with each code span made spaces, its line breaks kept, so that what it holds is read as no
+    Markdown and the line numbers stay. A span runs over lines only when its opening line and every
+    line in it are surely paragraph text; any doubt leaves its backticks unpaired, so that what
+    stands between them is checked."""
+    runs = [run for run in re.finditer(r"`+", text) if not text[: run.start()].endswith("\\")]
+    out, k = list(text), 0
+    while k < len(runs):
+        opening = runs[k]
+        first = text[text.rfind("\n", 0, opening.start()) + 1 :].split("\n", 1)[0]
+        for j in range(k + 1, len(runs)):
+            inside = text[opening.end() : runs[j].start()]
+            later = inside.split("\n")[1:]
+            if later and not (PARAGRAPH.match(first) and all(CONTINUES.match(line) for line in later)):
+                break
+            if len(runs[j].group(0)) == len(opening.group(0)):
+                for i in range(opening.start(), runs[j].end()):
+                    out[i] = "\n" if text[i] == "\n" else " "
+                k = j
+                break
+        k += 1
+    return "".join(out)
+
+
+def hidden_problem(masked: list):
+    """The first line outside fences and code spans that holds words Markdown does not show, or None."""
+    text = blank_spans("\n".join(masked))
+    found = DEFINITION.search(text)
+    if found:
+        number = text.count("\n", 0, found.start()) + 1
+        line = masked[number - 1][:60]
+        return (
+            f"a link or footnote definition, which Markdown does not show, on line {number}: {line}; "
+            "write a link inline, as [text](address)"
+        )
+    found = EMPTY_LINK.search(text)
+    if found:
+        number = text.count("\n", 0, found.start()) + 1
+        return f"a link without text, which Markdown does not show, on line {number}"
+    rows = [re.sub(r"^[ \t>]*", "", line) for line in masked]
+    for k in range(1, len(masked)):
+        header = masked[k - 1][PREFIX.match(masked[k - 1]).end() :]
+        if not header.strip() or not DELIMITER.fullmatch(rows[k]) or "|" not in header + rows[k]:
+            continue
+        width = cell_count(header)
+        if cell_count(rows[k]) != width:
+            continue
+        for number in range(k + 2, len(masked) + 1):
+            if not rows[number - 1].strip():
+                break
+            if cell_count(rows[number - 1]) > width:
+                words = "a table row with more cells than its header, which GitHub does not show"
+                return f"{words}, on line {number}"
+    return None
+
+
+# --- the data the packages share --------------------------------------------
 
 
 def load_json(path: Path):
@@ -311,6 +424,37 @@ def question_data(question: dict) -> dict:
     }
 
 
+def questions_data(questions) -> tuple:
+    """The open questions and the assumptions, each as `question_data` gives it."""
+    open_, taken = [], []
+    for question in questions or []:
+        (taken if question["kind"] == "assumption" else open_).append(question_data(question))
+    return open_, taken
+
+
+def related_data(rows) -> list:
+    return [
+        {"item": related_item(row["item"]), "relation": plain(row["relation"]), "evidence": plain(row["evidence"])}
+        for row in rows or []
+    ]
+
+
+def remark_text(remark: dict):
+    """The session's remark, or None for an empty one; one that could break a fold is refused."""
+    problem = raw_problem(remark["text"])
+    if problem:
+        raise DataError(f"the remark {remark['file']} holds {problem}")
+    text = remark["text"].strip("\r\n")
+    return text if text.strip() else None
+
+
+def artefact_frontmatter(path: Path) -> dict:
+    frontmatter = shown_frontmatter(str(path))
+    if frontmatter is None:
+        raise DataError(f"the frontmatter of {path} does not read")
+    return frontmatter
+
+
 def judgement_data(layer: dict) -> dict:
     """The judgement layer of a decision or landing record; one without a confidence is unusable."""
     status = layer.get("status")
@@ -334,6 +478,9 @@ def floor_hits(rules) -> list:
         for rule in rules or []
         if rule["result"] == "hit"
     ]
+
+
+# --- the plan package --------------------------------------------------------
 
 
 def footprint_data(footprint: dict) -> dict:
@@ -464,45 +611,37 @@ def screen_data(declared, path: Path) -> list:
 
 
 def plan_data(job: Path, base: str, values: dict) -> dict:
-    remark = values["remark"]["text"].strip("\r\n")
-    problem = raw_problem(remark)
-    if problem:
-        raise DataError(f"the remark {values['remark']['file']} holds {problem}")
+    remark = remark_text(values["remark"])
     plan = job / "inputs/artefacts/plan.md"
-    frontmatter = shown_frontmatter(str(plan))
-    if frontmatter is None:
-        raise DataError(f"the frontmatter of {plan} does not read")
+    frontmatter = artefact_frontmatter(plan)
     bullets = tldr_bullets(str(plan))
     asked, others = (None, None) if bullets is None else decision_bullet(bullets)
     footprint = frontmatter.get("footprint") or {}
-    questions = frontmatter.get("questions") or []
+    questions, assumptions = questions_data(frontmatter.get("questions"))
+    assessment = hits = None
+    if values["mode_line"] is not None:
+        assessment = judgement_data(load_json(job / "outputs/decision.json")["layers"]["judgement"])
+        hits = floor_hits(load_json(job / "outputs/floor-run1.json")["rules"])
     return {
         "decision": asked,
         "tldr": others,
-        "questions": [question_data(q) for q in questions if q["kind"] != "assumption"],
-        "assumptions": [question_data(q) for q in questions if q["kind"] == "assumption"],
-        "assessment": judgement_data(load_json(job / "outputs/decision.json")["layers"]["judgement"]),
+        "questions": questions,
+        "assumptions": assumptions,
+        "assessment": assessment,
         "urls": values["urls"],
         "footprint": footprint_data(footprint),
         "size": size_data(frontmatter.get("size") or {}, values["size"]),
         "glossary": glossary_data(frontmatter.get("glossary") or {}, base),
-        "floor_hits": floor_hits(load_json(job / "outputs/floor-run1.json")["rules"]),
+        "floor_hits": hits,
         "packages": screen_data(footprint.get("new_dependencies"), job / "outputs/screen.json"),
-        "related": [
-            {
-                "item": related_item(row["item"]),
-                "relation": plain(row["relation"]),
-                "evidence": plain(row["evidence"]),
-            }
-            for row in frontmatter.get("related") or []
-        ],
-        "remark": remark if remark.strip() else None,
+        "related": related_data(frontmatter.get("related")),
+        "remark": remark,
         "mode_line": values["mode_line"],
         "commands": values["commands"],
     }
 
 
-# --- the PR package --------------------------------------------------------
+# --- the session's data files ------------------------------------------------
 
 
 def session_text(value, key: str) -> str:
@@ -523,6 +662,13 @@ def session_texts(value, key: str) -> list:
     return [session_text(item, f"{key}[{k}]") for k, item in enumerate(value)]
 
 
+def session_list(value, key: str) -> list:
+    texts = session_texts(value, key)
+    if not texts:
+        raise DataError(f"{key} is empty")
+    return texts
+
+
 def session_object(value, what: str, required: tuple, optional: tuple = ()) -> dict:
     if not isinstance(value, dict):
         raise DataError(f"{what} is not an object")
@@ -541,6 +687,94 @@ def session_url(value, key: str) -> str:
     return value
 
 
+# --- the design package -------------------------------------------------------
+
+
+def design_session(path: Path) -> dict:
+    """The session's data file of a design package, checked; DataError names the file and the key."""
+    try:
+        data = session_object(load_json(path), "the file", ("decisions", "summary"), ("decision", "revision"))
+        return {
+            "decision": session_text(data["decision"], "decision") if "decision" in data else None,
+            "decisions": session_list(data["decisions"], "decisions"),
+            "summary": session_list(data["summary"], "summary"),
+            "revision": session_list(data["revision"], "revision") if "revision" in data else [],
+        }
+    except DataError as exc:
+        raise DataError(f"the design data file {path}: {exc}") from exc
+
+
+def design_data(job: Path, base: str, values: dict, data_file: Path) -> dict:
+    """Every question of a design is left to the maintainer, whatever its kind."""
+    data = design_session(data_file)
+    frontmatter = artefact_frontmatter(job / "inputs/artefacts/design.md")
+    return dict(
+        data,
+        questions=[question_data(q) for q in frontmatter.get("questions") or []],
+        urls=values["urls"],
+        glossary=glossary_data(frontmatter.get("glossary") or {}, base),
+        related=related_data(frontmatter.get("related")),
+        commands=values["commands"],
+    )
+
+
+# --- the decomposition package --------------------------------------------------
+
+
+def child_data(child: dict) -> dict:
+    return {
+        "key": plain(child["key"]),
+        "kind": plain(child["kind"]),
+        "title": plain(child["title"]),
+        "components": plains(child.get("components")),
+        "existing": f"#{int(child['existing'])}" if child.get("existing") else None,
+        "after": plains(child.get("depends_on")),
+        "waits_for": [f"#{int(number)}" for number in child.get("external_waits") or []],
+    }
+
+
+def floor_data(path: Path, decomposition: Path):
+    """The floor's verdict and hits, or None when the record is missing or of another decomposition."""
+    if not path.is_file():
+        return None
+    record = load_json(path)
+    try:
+        if record["decomposition"]["sha256"] != hashlib.sha256(decomposition.read_bytes()).hexdigest():
+            return None
+        return {"verdict": plain(record["verdict"]), "hits": floor_hits(record["rules"])}
+    except (KeyError, TypeError) as exc:
+        raise DataError(f"{path} is no decomposition floor record: {exc!r}") from exc
+
+
+def envelope_data(path: Path) -> dict:
+    envelope = shown_envelope(str(path))
+    if envelope is None:
+        return judgement_data({"status": "unusable"})
+    return judgement_data(dict(envelope, status="usable", reasons=[envelope.get("reason") or ""]))
+
+
+def decomposition_data(job: Path, values: dict) -> dict:
+    remark = remark_text(values["remark"])
+    path = job / "inputs/artefacts/decomposition.md"
+    frontmatter = artefact_frontmatter(path)
+    questions, assumptions = questions_data(frontmatter.get("questions"))
+    return {
+        "judged": values["judged"],
+        "questions": questions,
+        "assessment": envelope_data(job / "outputs/assessment.md"),
+        "children": [child_data(child) for child in frontmatter.get("children") or []],
+        "assumptions": assumptions,
+        "urls": values["urls"],
+        "floor": floor_data(job / "outputs/floor.json", path),
+        "related": related_data(frontmatter.get("related")),
+        "remark": remark,
+        "commands": values["commands"],
+    }
+
+
+# --- the PR package --------------------------------------------------------
+
+
 def session_data(path: Path) -> dict:
     """The session's data file, checked; DataError names the file and the key."""
     try:
@@ -550,9 +784,7 @@ def session_data(path: Path) -> dict:
         if not isinstance(others, list):
             raise DataError("links.others is not a list")
         others = [session_object(o, f"links.others[{k}]", ("label", "url")) for k, o in enumerate(others)]
-        change = session_texts(data["change"], "change")
-        if not change:
-            raise DataError("change is empty")
+        change = session_list(data["change"], "change")
         return {
             "decision": session_text(data["decision"], "decision") if "decision" in data else None,
             "change": change,
@@ -587,8 +819,9 @@ def pr_data(job: Path, values: dict, data_file: Path) -> dict:
 
 
 def package_problem(text: str, mode_line: str):
-    """Why the plane could not read the finished plan package, or None: lines split at LF, an opener
-    read once its line is stripped and a Mode line as it stands, as crates/rules reads them."""
+    """Why the plane could not read the finished package, or None: lines split at LF, an opener read
+    once its line is stripped and a Mode line as it stands, as crates/rules reads them. An empty
+    mode_line is a package of which no decision ran, which must hold none."""
     lines = text.split("\n")
     openers = [k + 1 for k, line in enumerate(lines) if line.strip().startswith(BINDINGS_OPEN)]
     if 3 not in openers:
@@ -596,6 +829,8 @@ def package_problem(text: str, mode_line: str):
     if openers != [3]:
         return f"a binding list opener on line {next(k for k in openers if k != 3)}, beside the one on the third"
     modes = [line for line in lines if line.startswith(MODE_OPEN)]
+    if not mode_line:
+        return "a Mode line, though no decision ran" if modes else None
     if not modes:
         return "no Mode line"
     if len(modes) > 1:
@@ -616,9 +851,13 @@ def main(argv: list) -> int:
         if command == "band" and len(args) == 1:
             print(band(args[0]))
         elif command == "tldr" and len(args) == 2:
-            print(tldr(args[0], args[1]))
+            return emit(tldr_data(args[0], args[1]))
         elif command == "plan" and len(args) == 3:
             return emit(plan_data(Path(args[0]), args[1], load_json(Path(args[2]))))
+        elif command == "design" and len(args) == 4:
+            return emit(design_data(Path(args[0]), args[1], load_json(Path(args[2])), Path(args[3])))
+        elif command == "decomposition" and len(args) == 2:
+            return emit(decomposition_data(Path(args[0]), load_json(Path(args[1]))))
         elif command == "pr" and len(args) == 3:
             return emit(pr_data(Path(args[0]), load_json(Path(args[1])), Path(args[2])))
         elif command == "check" and len(args) == 2:

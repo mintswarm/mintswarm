@@ -1,8 +1,8 @@
 //! A scripted [`PinHost`] for tests: branch heads and files set by the test, and answers that
 //! fail every read with a rate limit, or as inaccessible, until the test clears them, or fail
 //! the reads of one file. A missing
-//! document is a file the test never put, or removed, and a directory lists the files the test
-//! put under it.
+//! document is a file the test never put, or removed, and a listing gives the files and the
+//! entries of other kinds the test put.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::vcs::{BranchName, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 
 use crate::pins::{HostedRepo, PinHost};
 
@@ -21,6 +21,8 @@ struct State {
     heads: HashMap<(String, String), RevId>,
     /// Files by repository, folded, commit and path.
     files: HashMap<(String, String, Vec<u8>), Vec<u8>>,
+    /// The kinds of the entries that are no regular files, by repository, folded, commit and path.
+    entries: HashMap<(String, String, Vec<u8>), EntryKind>,
     /// The error every read answers with, when set.
     failure: Option<RepoReadError>,
     /// The error reads of one file answer with, by repository, folded, commit and path.
@@ -31,7 +33,8 @@ struct State {
 
 /// A [`PinHost`] whose heads, files and failures the test sets. A head that is not set reads
 /// as [`RepoReadError::Inaccessible`], as a missing branch does on a real host; a file that is
-/// not set reads as absent. Repositories compare in ASCII lower case.
+/// not set reads as absent. A listing of a commit that is no head and holds no entry is
+/// [`RepoReadError::Inaccessible`] too. Repositories compare in ASCII lower case.
 #[derive(Debug, Default)]
 pub struct FakeHost {
     state: Mutex<State>,
@@ -74,6 +77,20 @@ impl FakeHost {
             commit.to_owned(),
             path.as_bytes().to_vec(),
         ));
+    }
+
+    /// Puts an entry of `kind`, such as a symbolic link or a submodule, at `path` in `commit` of
+    /// `repository`, as a listing gives it. A read of the path still gives the file put there, as
+    /// a host gives the target's bytes for a link it resolves, or nothing.
+    pub fn put_entry(&self, repository: &str, commit: &str, path: &str, kind: EntryKind) {
+        self.state().entries.insert(
+            (
+                repository.to_ascii_lowercase(),
+                commit.to_owned(),
+                path.as_bytes().to_vec(),
+            ),
+            kind,
+        );
     }
 
     /// Fails every read with a rate limit that asks for `retry_after`, until cleared.
@@ -160,27 +177,30 @@ impl PinHost for FakeHost {
         repo: &HostedRepo,
         rev: &RevId,
         dir: &str,
-    ) -> Result<Vec<String>, RepoReadError> {
+    ) -> Result<Listing, RepoReadError> {
         let mut state = self.state();
         state.calls += 1;
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }
         let repository = repo.repository.to_ascii_lowercase();
-        let prefix = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{dir}/")
-        };
-        let mut paths: Vec<String> = state
-            .files
-            .keys()
-            .filter(|(held, commit, _)| *held == repository && *commit == rev.0)
-            .filter_map(|(_, _, path)| std::str::from_utf8(path).ok())
-            .filter_map(|path| path.strip_prefix(prefix.as_str()))
-            .map(str::to_owned)
+        let served = |held: &str, commit: &str| *held == *repository && *commit == *rev.0;
+        let files = state.files.keys();
+        let files = files.filter(|key| !state.entries.contains_key(*key));
+        let entries: Vec<Entry> = files
+            .map(|key| (key, EntryKind::File))
+            .chain(state.entries.iter().map(|(key, kind)| (key, *kind)))
+            .filter(|((held, commit, _), _)| served(held, commit))
+            .map(|((_, _, path), kind)| Entry {
+                path: RepoPath(path.clone()),
+                kind,
+            })
             .collect();
-        paths.sort();
-        Ok(paths)
+        let mut heads = state.heads.iter();
+        if entries.is_empty() && !heads.any(|((held, _), head)| served(held, &head.0)) {
+            return Err(RepoReadError::Inaccessible);
+        }
+        let dir = RepoPath(dir.as_bytes().to_vec());
+        Ok(Listing::of_entries(&dir, entries))
     }
 }
