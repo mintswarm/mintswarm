@@ -83,7 +83,7 @@ pub fn credentials_under_command(providers: &'static [ProviderEntry]) -> Check {
                     let o = &found[o];
                     security
                         .budget
-                        .refusal(Work::CheckingCredentials, &o.file, Some(&o.entry), &o.path)
+                        .refusal(Work::CheckingCredentials, o.file, Some(&o.entry), &o.path)
                         .into_iter()
                         .collect()
                 }

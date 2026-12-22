@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::driver::{Ir, Namespace, Target};
-use super::limits::{Budget, Findings, STEP, Tally, Work, size};
+use super::limits::{Budget, Findings, Refusal, STEP, Tally, Work, refusal_errors, size};
 use super::params::{self, ParamUse, Position};
 use super::resolve::{Holder, action_chains, child_path, site_chains, site_name, visit_sites};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile, graph};
@@ -78,7 +78,7 @@ pub(super) fn expand(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
             }
             errors
         }
-        Err(limit) => limit.into_iter().collect(),
+        Err(limit) => refusal_errors(limit),
     }
 }
 
@@ -88,7 +88,7 @@ fn expand_within(
     namespace: &Namespace,
     budget: &mut Budget,
     findings: &mut Findings,
-) -> Result<(Option<CallTable>, Vec<LoadError>), Option<LoadError>> {
+) -> Result<(Option<CallTable>, Vec<LoadError>), Refusal> {
     let mut errors = Vec::new();
     let uses = action_uses(namespace, budget)?;
     refuse_duplicate_sites(namespace, findings, &mut errors);
@@ -133,7 +133,7 @@ fn expand_within(
     } = expansion;
     *budget = spent;
     if let Some(error) = tally.into_error().or(limit) {
-        return Err(Some(error));
+        return Err(Some(Box::new(error)));
     }
     if budget.is_spent() {
         return Err(None);
@@ -147,14 +147,14 @@ fn expand_within(
 fn action_uses<'a>(
     namespace: &'a Namespace,
     budget: &mut Budget,
-) -> Result<BTreeMap<&'a Name, Vec<ParamUse>>, Option<LoadError>> {
+) -> Result<BTreeMap<&'a Name, Vec<ParamUse>>, Refusal> {
     let mut uses = BTreeMap::new();
     for (name, defined) in &namespace.actions {
         let found = params::action_refs(&defined.value, &mut || budget.spend(STEP));
         if budget.is_spent() {
             let entry = EntryRef::new(EntryCategory::Action, name.as_str());
             let at = CallPath(Vec::new());
-            return Err(budget.refusal(Work::Expanding, &defined.file, Some(&entry), &at));
+            return Err(budget.refused(Work::Expanding, &defined.file, Some(&entry), &at));
         }
         uses.insert(name, found);
     }
@@ -241,13 +241,13 @@ fn check_references(
     budget: &mut Budget,
     findings: &mut Findings,
     errors: &mut Vec<LoadError>,
-) -> Result<(), Option<LoadError>> {
+) -> Result<(), Refusal> {
     for (name, defined) in &namespace.pipelines {
         let entry = EntryRef::new(EntryCategory::Pipeline, name.as_str());
         let found = params::pipeline_refs(&defined.value, &mut || budget.spend(STEP));
         if budget.is_spent() {
             let at = CallPath(Vec::new());
-            return Err(budget.refusal(Work::Expanding, &defined.file, Some(&entry), &at));
+            return Err(budget.refused(Work::Expanding, &defined.file, Some(&entry), &at));
         }
         for found in found {
             findings.push(

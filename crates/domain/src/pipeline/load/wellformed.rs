@@ -33,7 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::Ir;
-use super::limits::{Budget, Findings};
+use super::limits::{Budget, Findings, Refusal, refusal_errors};
 use super::report;
 use super::resolve::site_name;
 use super::routing::RouteSource;
@@ -65,7 +65,7 @@ pub(super) fn well_formed(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
                 errors.extend(pr_triggers(ir, &found));
                 errors
             }
-            Err(refusal) => refusal.into_iter().collect(),
+            Err(refusal) => refusal_errors(refusal),
         }
     };
     ir.budget = budget;
@@ -112,7 +112,7 @@ fn unreachable(
     ir: &Ir,
     found: &[Occurrence<'_>],
     budget: &mut Budget,
-) -> Result<Vec<LoadError>, Option<LoadError>> {
+) -> Result<Vec<LoadError>, Refusal> {
     let mut skipped = vec![false; found.len()];
     for (index, o) in found.iter().enumerate() {
         skipped[index] = o.holder.is_some_and(|h| skipped[h]) || shadowed(ir, found, o);

@@ -635,10 +635,14 @@ mod tests {
         text
     }
 
+    /// A shape of nesting: its name, the text of a document that nests it some levels deep, and
+    /// the deepest such document that parses.
+    type Shape = (&'static str, fn(usize) -> String, usize);
+
     #[test]
     fn nesting_is_bounded() {
         // The mapping of the document is one level, so a chain under a key stands one deeper.
-        let shapes: [(&str, fn(usize) -> String, usize); 4] = [
+        let shapes: [Shape; 4] = [
             ("block sequences", block_sequences, MAX_NESTING),
             ("block mappings", block_mappings, MAX_NESTING),
             ("flow lists", flow_lists, MAX_NESTING),

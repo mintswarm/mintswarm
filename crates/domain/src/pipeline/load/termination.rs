@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use super::driver::{Ir, Namespace};
 use super::graph;
-use super::limits::{Budget, Findings, STEP, Work, size};
+use super::limits::{Budget, Findings, Refusal, STEP, Work, refusal_errors, size};
 use super::resolve::{site_name, visit_sites};
 use super::typecheck::{Finding, fold};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile};
@@ -148,7 +148,7 @@ pub(super) fn termination(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
         }
     }
     let cycles = if pass.budget.is_spent() {
-        Err(pass.limit.take())
+        Err(pass.limit.take().map(Box::new))
     } else {
         invocation_cycles(namespace, &mut pass.budget, &mut pass.cap)
     };
@@ -163,7 +163,7 @@ pub(super) fn termination(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
     ir.findings = cap;
     let cycles = match cycles {
         Ok(cycles) => cycles,
-        Err(limit) => return limit.into_iter().collect(),
+        Err(limit) => return refusal_errors(limit),
     };
     ir.loops = table;
     let mut errors = fold(findings);
@@ -514,7 +514,7 @@ enum Source {
 fn literal_reach(
     namespace: &Namespace,
     budget: &mut Budget,
-) -> Result<BTreeMap<(Name, Name), BTreeSet<String>>, Option<LoadError>> {
+) -> Result<BTreeMap<(Name, Name), BTreeSet<String>>, Refusal> {
     let mut gives: Vec<((Name, Name), Source)> = Vec::new();
     let mut give = |holder: Option<&Name>, site: &CallSite| {
         if !namespace.actions.contains_key(&site.call) {
@@ -559,7 +559,7 @@ fn literal_reach(
                 let file = &namespace.actions[action].file;
                 let entry = EntryRef::new(EntryCategory::Action, action.as_str());
                 let at = CallPath(Vec::new());
-                return Err(budget.refusal(Work::FollowingNames, file, Some(&entry), &at));
+                return Err(budget.refused(Work::FollowingNames, file, Some(&entry), &at));
             }
             let values: Vec<String> = match source {
                 Source::Literal(text) => vec![text.clone()],
@@ -590,7 +590,7 @@ fn none<'a>() -> std::iter::Empty<(&'a Name, &'a Pipeline, &'a SourceFile)> {
 fn invocation_edges(
     namespace: &Namespace,
     budget: &mut Budget,
-) -> Result<BTreeMap<Name, Vec<(Hop, Name)>>, Option<LoadError>> {
+) -> Result<BTreeMap<Name, Vec<(Hop, Name)>>, Refusal> {
     let reach = literal_reach(namespace, budget)?;
     let mut edges: BTreeMap<Name, Vec<(Hop, Name)>> = BTreeMap::new();
     for (name, defined) in &namespace.actions {
@@ -642,7 +642,7 @@ fn invocation_edges(
         if budget.is_spent() {
             let entry = EntryRef::new(EntryCategory::Action, name.as_str());
             let at = CallPath(Vec::new());
-            return Err(budget.refusal(Work::FollowingNames, &defined.file, Some(&entry), &at));
+            return Err(budget.refused(Work::FollowingNames, &defined.file, Some(&entry), &at));
         }
         edges.insert(name.clone(), out);
     }
@@ -655,7 +655,7 @@ fn invocation_cycles(
     namespace: &Namespace,
     budget: &mut Budget,
     cap: &mut Findings,
-) -> Result<Vec<LoadError>, Option<LoadError>> {
+) -> Result<Vec<LoadError>, Refusal> {
     let edges = invocation_edges(namespace, budget)?;
     let out = |name: &Name| edges.get(name).cloned().unwrap_or_default();
     let mut errors = Vec::new();

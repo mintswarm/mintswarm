@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use super::driver::{Ir, Namespace};
-use super::limits::{Budget, Findings, PATTERN_PART, SCHEMA_BYTE, Work};
+use super::limits::{Budget, Findings, PATTERN_PART, Refusal, SCHEMA_BYTE, Work};
 use super::program::{FileOrigin, ProgramFile};
 use super::{EntryCategory, EntryRef, LoadError, LoadErrorCode, Origin, SourceFile};
 use crate::digest::sha256_hex;
@@ -129,7 +129,7 @@ pub(super) fn check(
     imported: &BTreeSet<usize>,
     budget: &mut Budget,
     findings: &mut Findings,
-) -> Result<(BTreeMap<Name, KindSchema>, Vec<LoadError>), Option<LoadError>> {
+) -> Result<(BTreeMap<Name, KindSchema>, Vec<LoadError>), Refusal> {
     let mut schemas = BTreeMap::new();
     let mut errors = Vec::new();
     for (name, defined) in &namespace.kinds {
@@ -161,7 +161,7 @@ pub(super) fn check(
         };
         let no_path = CallPath(Vec::new());
         if !budget.spend(SCHEMA_BYTE.saturating_mul(bytes.len() as u64)) {
-            return Err(budget.refusal(Work::Resolving, &defined.file, Some(&entry), &no_path));
+            return Err(budget.refused(Work::Resolving, &defined.file, Some(&entry), &no_path));
         }
         if sha256_hex(bytes) != served.sha256 {
             errors.push(error(
@@ -182,7 +182,7 @@ pub(super) fn check(
             }
         };
         if !budget.spend(pattern_units(&schema)) {
-            return Err(budget.refusal(Work::Resolving, &defined.file, Some(&entry), &no_path));
+            return Err(budget.refused(Work::Resolving, &defined.file, Some(&entry), &no_path));
         }
         match PinnedSchema::from_value(&schema) {
             Ok(_) => {

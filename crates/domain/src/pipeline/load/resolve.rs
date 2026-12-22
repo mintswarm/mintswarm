@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Defined, Ir, Namespace, ParsedDocument, ResolvedCall, Target};
 use super::kind_schemas;
-use super::limits::{Budget, Findings, STEP, Work, size};
+use super::limits::{Budget, Findings, Refusal, STEP, Work, refusal_errors, size};
 use super::program::{FileOrigin, ProgramFile};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, Origin, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl, ParamDecl};
@@ -44,7 +44,7 @@ pub(super) fn resolve(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
             ir.schemas = schemas;
             errors
         }
-        Err(refused) => refused.into_iter().collect(),
+        Err(refused) => refusal_errors(refused),
     }
 }
 
@@ -63,7 +63,7 @@ fn resolve_within(
     ir: &Ir,
     budget: &mut Budget,
     findings: &mut Findings,
-) -> Result<Resolved, Option<LoadError>> {
+) -> Result<Resolved, Refusal> {
     let mut errors = Vec::new();
     let imported = match_imports(ir, &mut errors);
     check_manifests(ir, &imported, &mut errors);
@@ -412,7 +412,7 @@ fn merge_category<'a, T: Clone + 'a>(
     budget: &mut Budget,
     findings: &mut Findings,
     errors: &mut Vec<LoadError>,
-) -> Result<BTreeMap<Name, Defined<T>>, Option<LoadError>> {
+) -> Result<BTreeMap<Name, Defined<T>>, Refusal> {
     let mut project: Definitions<'a, T> = BTreeMap::new();
     let mut packs: Definitions<'a, T> = BTreeMap::new();
     for document in scope {
@@ -464,7 +464,7 @@ fn merge_category<'a, T: Clone + 'a>(
         if !budget.spend(STEP + file.path.len() as u64) {
             let entry = EntryRef::new(category, name.as_str());
             let at = CallPath(Vec::new());
-            return Err(budget.refusal(Work::Resolving, file, Some(&entry), &at));
+            return Err(budget.refused(Work::Resolving, file, Some(&entry), &at));
         }
         merged.insert(
             name.clone(),
@@ -482,7 +482,7 @@ fn merge(
     budget: &mut Budget,
     findings: &mut Findings,
     errors: &mut Vec<LoadError>,
-) -> Result<Namespace, Option<LoadError>> {
+) -> Result<Namespace, Refusal> {
     Ok(Namespace {
         agents: merge_category(
             scope,
@@ -746,7 +746,7 @@ fn resolve_calls(
     budget: &mut Budget,
     calls: &mut Vec<ResolvedCall>,
     errors: &mut Vec<LoadError>,
-) -> Result<(), Option<LoadError>> {
+) -> Result<(), Refusal> {
     let file = &document.file;
     let (pipelines, actions) = holders(document);
     let mut refused = None;
@@ -774,7 +774,7 @@ fn resolve_calls(
                     };
                     let price = STEP + size(path) + (file.path.len() + held) as u64;
                     if !budget.spend(price) {
-                        refused = budget.refusal(Work::Resolving, file, Some(entry), path);
+                        refused = budget.refused(Work::Resolving, file, Some(entry), path);
                         return;
                     }
                     calls.push(ResolvedCall {

@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use super::driver::{Ir, Namespace};
-use super::limits::{Budget, Findings, ROUTE_BYTES, Work, size};
+use super::limits::{Budget, Findings, ROUTE_BYTES, Refusal, Work, refusal_errors, size};
 use super::resolve::site_name;
 use super::typecheck::{Finding, fold, known_outcomes};
 use super::walk::{self, Called, LimitLevel, Occurrence, Reach};
@@ -190,16 +190,13 @@ pub(super) fn routing(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
             ir.routing = table;
             fold(findings)
         }
-        Err(limit) => limit.into_iter().collect(),
+        Err(limit) => refusal_errors(limit),
     }
 }
 
 /// The routing table of `found`, each occurrence paying before its routes are copied; `Err` with
 /// the one `expansion_too_large` once the budget is spent.
-fn resolve(
-    found: &[Occurrence<'_>],
-    budget: &mut Budget,
-) -> Result<RoutingTable, Option<LoadError>> {
+fn resolve(found: &[Occurrence<'_>], budget: &mut Budget) -> Result<RoutingTable, Refusal> {
     let mut table = RoutingTable::default();
     let mut chains: HashMap<*const Chain, u64> = HashMap::new();
     let mut holders: HashMap<usize, u64> = HashMap::new();
@@ -230,7 +227,7 @@ fn resolve(
         }
         if !budget.spend(units) {
             let at = &o.path;
-            return Err(budget.refusal(Work::ResolvingRoutes, o.file, Some(&o.entry), at));
+            return Err(budget.refused(Work::ResolvingRoutes, o.file, Some(&o.entry), at));
         }
         let call = RoutedCall {
             site: o.site.clone(),

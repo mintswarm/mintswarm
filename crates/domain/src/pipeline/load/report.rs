@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use super::driver::Ir;
-use super::limits::{Budget, STEP, Work};
+use super::limits::{Budget, Refusal, STEP, Work, refusal_errors};
 use super::resolve::site_name;
 use super::routing::RouteSource;
 use super::walk::{self, Called, LimitLevel, Occurrence, Reach, Slot};
@@ -162,7 +162,7 @@ pub(super) fn report(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
                     }
                     Err(refusal) => {
                         reports.clear();
-                        errors = refusal.into_iter().collect();
+                        errors = refusal_errors(refusal);
                         break;
                     }
                 }
@@ -253,7 +253,7 @@ fn pipeline_report(
     found: &[Occurrence<'_>],
     resolved: &[Resolution],
     budget: &mut Budget,
-) -> Result<LoadReport, Option<LoadError>> {
+) -> Result<LoadReport, Refusal> {
     let mine: Vec<usize> = (0..found.len())
         .filter(|&o| found[o].pipeline == name)
         .collect();
@@ -351,7 +351,7 @@ pub(super) fn reached(
     ir: &Ir,
     found: &[Occurrence<'_>],
     budget: &mut Budget,
-) -> Result<BTreeSet<usize>, Option<LoadError>> {
+) -> Result<BTreeSet<usize>, Refusal> {
     let mut reached = BTreeSet::new();
     for name in ir.namespace.pipelines.keys() {
         let mine: Vec<usize> = (0..found.len())
@@ -472,14 +472,14 @@ impl<'r, 'a> Flow<'r, 'a> {
         found: &'r [Occurrence<'a>],
         mine: &[usize],
         budget: &mut Budget,
-    ) -> Result<Flow<'r, 'a>, Option<LoadError>> {
+    ) -> Result<Flow<'r, 'a>, Refusal> {
         let mut flow = Flow::wired(ir, name, found, mine, std::mem::take(budget));
         *budget = std::mem::take(&mut flow.budget);
         match flow.refused {
             None => Ok(flow),
             Some(o) => {
                 let occurrence = &found[o];
-                Err(budget.refusal(
+                Err(budget.refused(
                     Work::BuildingTheFlow,
                     occurrence.file,
                     Some(&occurrence.entry),

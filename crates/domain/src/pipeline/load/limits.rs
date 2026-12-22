@@ -200,6 +200,16 @@ impl Tally {
     }
 }
 
+/// What a check that passed the budget or a limit returns in place of its result: the error the
+/// first time it is given, `None` once it was. Boxed, so that the `Result` carrying it stays
+/// small.
+pub(super) type Refusal = Option<Box<LoadError>>;
+
+/// The errors of `refusal`: its one error, or none.
+pub(super) fn refusal_errors(refusal: Refusal) -> Vec<LoadError> {
+    refusal.into_iter().map(|error| *error).collect()
+}
+
 /// The units one load has spent from [`MAX_WORK`]. Once a payment does not fit, it and every
 /// later one are refused, and the refusal is given once.
 #[derive(Debug, Clone, Default)]
@@ -236,6 +246,17 @@ impl Budget {
     #[cfg(test)]
     pub(super) fn spent(&self) -> u64 {
         self.spent
+    }
+
+    /// [`Budget::refusal`], boxed as a check returns it.
+    pub(super) fn refused(
+        &mut self,
+        work: Work,
+        file: &SourceFile,
+        entry: Option<&EntryRef>,
+        path: &CallPath,
+    ) -> Refusal {
+        self.refusal(work, file, entry, path).map(Box::new)
     }
 
     /// The `expansion_too_large` error at `file`, `entry` and `path`, the first time it is asked

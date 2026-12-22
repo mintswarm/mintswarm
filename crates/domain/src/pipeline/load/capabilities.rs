@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::{Ir, Namespace};
-use super::limits::{Budget, Findings, STEP, Work, path_len};
+use super::limits::{Budget, Findings, Refusal, STEP, Work, path_len, refusal_errors};
 use super::params;
 use super::resolve::visit_sites;
 use super::security::assessment;
@@ -72,7 +72,7 @@ pub(super) fn within_the_ceiling(ir: &mut Ir, context: &LoadContext) -> Vec<Load
                 error(name, file, &beyond, uses.remove(name).unwrap_or_default())
             })
             .collect(),
-        Err(refusal) => refusal.into_iter().collect(),
+        Err(refusal) => refusal_errors(refusal),
     };
     ir.budget = budget;
     ir.findings = cap;
@@ -112,18 +112,14 @@ fn error(
 
 /// The calls that use each agent of `ir`, each place paid for from `budget` and kept while `cap`
 /// has room; `Err` once the budget refuses, with the refusal the first time it is given.
-fn uses<'a>(
-    ir: &'a Ir,
-    budget: &mut Budget,
-    cap: &mut Findings,
-) -> Result<Uses<'a>, Option<LoadError>> {
+fn uses<'a>(ir: &'a Ir, budget: &mut Budget, cap: &mut Findings) -> Result<Uses<'a>, Refusal> {
     let namespace = &ir.namespace;
     let graph = runs_of(namespace);
     let mut reached: BTreeMap<&str, BTreeSet<&Name>> = BTreeMap::new();
     let mut uses = Uses::new();
     for o in walk::occurrences(ir) {
         let refusal = |budget: &mut Budget| {
-            budget.refusal(Work::CheckingCredentials, o.file, Some(&o.entry), &o.path)
+            budget.refused(Work::CheckingCredentials, o.file, Some(&o.entry), &o.path)
         };
         let agents = match (o.called.action(), assessment(o.site)) {
             (Some(action), _) => runs(action).into_iter().collect(),
