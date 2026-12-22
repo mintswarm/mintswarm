@@ -68,12 +68,14 @@ use mintswarm_domain::pipeline::load::{
 };
 use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
 use mintswarm_domain::vcs::{BranchName, Entry, Listing, RepoPath};
+use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{IsolationLevel, Row};
 
 use crate::blob::{BlobStore, PutError};
 use crate::job_log::{JobEvents, PgJobLog, PgJobLogError};
-use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure, Unanswered};
+use crate::queue::{
+    LimitedClient, LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure, Unanswered, tx_error,
+};
 
 /// A hosted repository: its host and its locator there, such as `owner/name`. It names no
 /// installation: the host's token client resolves it from the repository.
@@ -1169,8 +1171,8 @@ pub enum PgPinsError {
     /// The job queue's lock wait ran out; the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
-    /// The database did not answer the locked transaction in time, or did not answer its commit,
-    /// which may have happened.
+    /// The database did not answer a read or the locked transaction in time, and the connection
+    /// is closed; a commit with no answer may have happened.
     #[error(transparent)]
     Unanswered(Unanswered),
     /// The locked transaction could not begin.
@@ -1323,11 +1325,16 @@ impl PgPins {
         item: &WorkItemId,
     ) -> Result<Option<(ProjectId, IssueNumber)>, PgPinsError> {
         let key = item_key(item)?;
-        let client = self.queue.pool().get().await.map_err(PgPinsError::Pool)?;
-        let Some(row) = client
-            .query_opt(sql::ITEM_PROJECT, &[&key])
+        let object = self.queue.pool().get().await.map_err(PgPinsError::Pool)?;
+        let client = LimitedClient::new(object, self.queue.bounds().statement_limit());
+        let statement = client
+            .prepare_cached(sql::ITEM_PROJECT)
             .await
-            .map_err(PgPinsError::Postgres)?
+            .map_err(tx_error)?;
+        let Some(row) = client
+            .query_opt(&statement, &[&key])
+            .await
+            .map_err(tx_error)?
         else {
             return Ok(None);
         };
@@ -1447,22 +1454,27 @@ impl PgPins {
         Ok(tx.query_opt(sql::CLEAR_PINS, &[&key]).await?.is_some())
     }
 
-    /// The pins of work item `item`, read in one read-only snapshot without the lock, or
-    /// `None` when it has none.
+    /// The pins of work item `item`, read in one [`Snapshot`](crate::queue::Snapshot) of the
+    /// queue without the lock, or `None` when it has none. A read with no answer within the
+    /// statement limit is [`PgPinsError::Unanswered`], and its connection is closed.
     pub async fn get(&self, item: &WorkItemId) -> Result<Option<ItemPins>, PgPinsError> {
         let key = item_key(item)?;
-        let mut client = self.queue.pool().get().await.map_err(PgPinsError::Pool)?;
-        let tx = client
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
+        let snapshot = self.queue.begin_snapshot().await?;
+        let result = Self::read(snapshot.client(), key).await;
+        snapshot.end(result).await
+    }
+
+    /// The statements of [`PgPins::get`] on `client`, a snapshot's.
+    async fn read(client: &LimitedClient, key: i64) -> Result<Option<ItemPins>, PgPinsError> {
+        let query = async |text: &str| {
+            let statement = client.prepare_cached(text).await.map_err(tx_error)?;
+            client.query(&statement, &[&key]).await.map_err(tx_error)
+        };
+        let statement = client.prepare_cached(sql::PINS).await.map_err(tx_error)?;
+        let Some(row) = client
+            .query_opt(&statement, &[&key])
             .await
-            .map_err(PgPinsError::Postgres)?;
-        let Some(row) = tx
-            .query_opt(sql::PINS, &[&key])
-            .await
-            .map_err(PgPinsError::Postgres)?
+            .map_err(tx_error)?
         else {
             return Ok(None);
         };
@@ -1473,22 +1485,14 @@ impl PgPins {
         let program: Option<String> = get(&row, 2)?;
         let policy: Option<String> = get(&row, 3)?;
         let mut bases = BTreeMap::new();
-        for row in tx
-            .query(sql::BASES, &[&key])
-            .await
-            .map_err(PgPinsError::Postgres)?
-        {
+        for row in query(sql::BASES).await? {
             let repo_key: String = get(&row, 0)?;
             let repo_key = RepoKey::new(repo_key)
                 .map_err(|error| PgPinsError::OutOfRange(format!("repo key {:?}", error.key)))?;
             bases.insert(repo_key, RevId(get(&row, 1)?));
         }
         let mut rows = Vec::new();
-        for row in tx
-            .query(sql::ROWS, &[&key])
-            .await
-            .map_err(PgPinsError::Postgres)?
-        {
+        for row in query(sql::ROWS).await? {
             rows.push(ConfigRow {
                 location: location_kind(get(&row, 0)?)?,
                 document: get(&row, 1)?,
@@ -1497,7 +1501,6 @@ impl PgPins {
                 sha256: get(&row, 4)?,
             });
         }
-        tx.commit().await.map_err(PgPinsError::Postgres)?;
         Ok(Some(ItemPins {
             bases,
             pins,
