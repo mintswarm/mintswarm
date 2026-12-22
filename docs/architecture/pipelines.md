@@ -1252,8 +1252,8 @@ external_pr:                           # planned (#1418)
 ### 6.9 Timeouts and interpolation
 
 - **Timeouts on a human call site** are an ordered list of steps, each `{ after: <duration>, then: [<chain>] }`.
-  - Durations ([Durations](#durations)) count in plane time from the start of the human call's interaction job.
-  - Each step fires once, when its duration has passed and the call is still waiting.
+  - Durations ([Durations](#durations)) count in plane time from when the human call's interaction job is unblocked, once its `before` hooks have ended.
+  - Each step fires once, when its duration has passed and the call is still waiting. A step whose duration passes while an earlier step's chain runs fires when that chain has ended.
   - A step runs its chain, for example `escalate`, or `post_comment` to another person.
   - The wait goes on unless the chain ends in a control expression. If it does, the expression acts at the human call site as any routing chain would, and the human call's outputs are then absent ([6.5](#65-binding-and-definite-assignment)).
   - A `restart` in the chain, written there or issued by a call in it, ends the wait as soon as it acts, also when the guard cancels it or the barrier refuses it ([6.3](#63-control-expressions); planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). No answer can then reach the call.
