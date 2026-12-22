@@ -3174,3 +3174,39 @@ terms:
     kind: "project"
     see: ["invocation", "blocking edge"]
     refs: ["docs/architecture/pipelines.md#62-routing"]
+
+  - term: "message template"
+    definition: >-
+      A template at `.mintswarm/pipelines/templates/messages/<name>.md` of a project's
+      definitions that gives one of the keeper's messages its wording in place of its default
+      template.
+    kind: "project"
+    see: ["default template", "stable line", "keeper"]
+    refs: ["docs/architecture/approvals.md"]
+
+  - term: "default template"
+    definition: >-
+      The template built into the binary that renders one of the keeper's messages from its data
+      when no message template is given, or when the given one does not parse, does not render
+      or drops a line that code reads back.
+    kind: "project"
+    see: ["message template"]
+    refs: ["crates/rules/src/template.rs"]
+
+  - term: "Commands section"
+    definition: >-
+      The folded block that ends an approval package and the keeper's answers to help and to a
+      near miss, listing each command valid on the issue and where a command counts.
+    kind: "project"
+    see: ["approval package", "keeper"]
+    refs: ["crates/rules/src/render.rs"]
+    symbols: ["commands"]
+
+  - term: "set-back"
+    definition: >-
+      The keeper's reply when an approval value set by hand in `msw-state` is set back to
+      awaiting approval, naming the reason and how to approve.
+    kind: "project"
+    see: ["keeper", "approval package"]
+    refs: ["crates/rules/src/render/decision.rs"]
+    symbols: ["set_back"]
