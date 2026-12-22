@@ -181,9 +181,10 @@ enum ApprovalsAction {
     /// Print the Commands section of an approval package of CONTEXT, rendered by the template
     /// `commands.md`: the default built in, or the edited one under
     /// `pipelines/templates/messages/` of --definitions, read now. An edited template that is
-    /// missing gives the default; one that cannot be read, does not parse or does not render
-    /// gives the default with one `mintswarm-server approvals: ` line on stderr. Reads nothing
-    /// else: exit 0, or 2 for any other context or a default that does not render
+    /// missing gives the default; one that cannot be read, does not parse, does not render or
+    /// drops or moves a line code reads back gives the default with one
+    /// `mintswarm-server approvals: ` line on stderr. Reads nothing else: exit 0, or 2 for any
+    /// other context or a default that does not render
     Commands(ApprovalsCommandsArgs),
 }
 

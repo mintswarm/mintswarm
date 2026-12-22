@@ -290,7 +290,7 @@ It finds the project that names the repository and plans, on the plane's job que
 mintswarm-server approvals commands plan --definitions .mintswarm
 ```
 
-`approvals commands plan|design|decomposition` prints the Commands section of an approval package of that context, rendered by the message template `commands.md` (`render::commands` in `crates/rules`): the default built into the binary, the one the plane renders, or, with `--definitions DIR`, the edited one at `pipelines/templates/messages/commands.md` under DIR, read at each call. The session passes its own checkout's `.mintswarm` and ends its packages with the section. A missing edited template gives the default; one that cannot be read, does not parse or does not render, and a DIR that is no directory, give the default with one `mintswarm-server approvals: ` line on stderr naming it, and still exit 0. It reads nothing else. Any other context exits 2.
+`approvals commands plan|design|decomposition` prints the Commands section of an approval package of that context, rendered by the message template `commands.md` (`render::commands` in `crates/rules`): the default built into the binary, the one the plane renders, or, with `--definitions DIR`, the edited one at `pipelines/templates/messages/commands.md` under DIR, read at each call. The session passes its own checkout's `.mintswarm` and ends its packages with the section. A missing edited template gives the default; one that cannot be read, does not parse, does not render or drops or moves a line code reads back, and a DIR that is no directory, give the default with one `mintswarm-server approvals: ` line on stderr naming it, and still exit 0. It reads nothing else. Any other context exits 2.
 
 ## Checking the plane's live files
 
