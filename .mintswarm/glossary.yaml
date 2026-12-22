@@ -1700,9 +1700,9 @@ terms:
 
   - term: "lock-free read"
     definition: >-
-      A read of the work-item DAG or the job queue outside a locked transaction: it takes no
-      lock and sees the last committed state, in Postgres in one REPEATABLE READ READ ONLY
-      snapshot per call.
+      A read of the work-item DAG, the job queue or another store on the job queue's pool that
+      runs outside a locked transaction. It takes no lock and sees the last committed state, in
+      Postgres in one REPEATABLE READ READ ONLY snapshot per call.
     kind: "project"
     see: ["work-item DAG", "job queue"]
     refs: ["docs/architecture/item-dag.md#the-reads", "docs/architecture/job-queue.md"]
@@ -3403,3 +3403,12 @@ terms:
       bound, and the bound doubles from its base up to its cap.
     kind: "domain"
     refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "head shape"
+    definition: >-
+      The control plane's record of one push of a job branch: the new head, the head the branch
+      was at before it, and whether the new head kept that head's shape, compared by a literal
+      range-diff.
+    kind: "project"
+    refs: ["docs/architecture/approvals.md#the-approved-shape"]
+    symbols: ["HeadShape", "PgHeadShapes"]
