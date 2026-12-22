@@ -18,7 +18,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use deadpool_postgres::{Manager, Object, Pool, Runtime};
+use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::DatabaseSettings;
 use mintswarm_domain::project::ProjectRecord;
 use tokio::sync::watch;
@@ -29,7 +29,7 @@ use tokio_postgres::NoTls;
 pub use tokio_postgres::Config;
 
 use crate::limited::{AnswerLimit, LimitedClient};
-use crate::migrations::{self, ApplyError, Outcome, plan_database, validate};
+use crate::migrations::{self, ApplyError, Outcome, plan_on, validate};
 use crate::projects::{self, ReconcileError};
 use crate::queue::{LockBounds, PgJobQueue, PgJobQueueError};
 use crate::watch::{PgWatchLog, PgWatchLogError, WatchLog};
@@ -324,24 +324,21 @@ pub struct Probe {
     pub migrations: bool,
 }
 
-/// Checks that the database answers and that every migration of `tree` is applied, each step
-/// bounded by 2 seconds. A tree that fails its check, or no longer matches the ledger, counts
-/// as migrations not current. A connection whose check timed out is not returned to the pool.
+/// Checks that the database answers and that every migration of `tree` is applied, the wait for
+/// a connection and each answer bounded by 2 seconds. A tree that fails its check, or no longer
+/// matches the ledger, counts as migrations not current. A connection that got no answer is not
+/// returned to the pool.
 pub async fn probe(pool: &Pool, tree: &[(&str, &[u8])]) -> Probe {
     let down = Probe {
         database: false,
         migrations: false,
     };
-    let Ok(Ok(mut client)) = tokio::time::timeout(PROBE_TIMEOUT, pool.get()).await else {
+    let Ok(Ok(object)) = tokio::time::timeout(PROBE_TIMEOUT, pool.get()).await else {
         return down;
     };
-    match tokio::time::timeout(PROBE_TIMEOUT, client.simple_query("SELECT 1")).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(_)) => return down,
-        Err(_) => {
-            detach(client);
-            return down;
-        }
+    let client = LimitedClient::new(object, AnswerLimit::new(PROBE_TIMEOUT));
+    if client.batch_execute("SELECT 1").await.is_err() {
+        return down;
     }
     let Ok(report) = validate(tree) else {
         return Probe {
@@ -349,29 +346,13 @@ pub async fn probe(pool: &Pool, tree: &[(&str, &[u8])]) -> Probe {
             migrations: false,
         };
     };
-    let migrations = match tokio::time::timeout(
-        PROBE_TIMEOUT,
-        plan_database(&mut client, &report, tree),
-    )
-    .await
-    {
-        Ok(Ok(plan)) => plan.pending.is_empty(),
-        Ok(Err(_)) => false,
-        Err(_) => {
-            detach(client);
-            false
-        }
-    };
+    let migrations = plan_on(&client, &report, tree)
+        .await
+        .is_ok_and(|plan| plan.pending.is_empty());
     Probe {
         database: true,
         migrations,
     }
-}
-
-/// Takes a connection out of its pool for good, so a statement left running on it never
-/// reaches the next caller.
-fn detach(client: Object) {
-    drop(Object::take(client));
 }
 
 /// Runs [`probe`] every `interval` and publishes its result to `readiness`.

@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use deadpool_postgres::{Manager, Object, Pool, Runtime};
 use mintswarm_core::migrations::{
     ApplyError, ApplyWarning, Drift, LEDGER_SCHEMA, LEDGER_TABLE, MIGRATION_LOCK_KEY,
     OutsideFailure, apply, plan, plan_database, recorded, validate,
@@ -40,6 +41,21 @@ async fn connect(config: &Config) -> Client {
         let _ = connection.await;
     });
     client
+}
+
+/// The answer limit of the database plans.
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// A pooled connection to the database of `config`.
+async fn pooled(config: &Config) -> Object {
+    Pool::builder(Manager::new(config.clone(), NoTls))
+        .max_size(1)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+        .get()
+        .await
+        .expect("the test database accepts connections")
 }
 
 async fn ledger(client: &Client) -> Vec<Row> {
@@ -584,11 +600,13 @@ async fn the_database_plan_lists_the_pending_files_and_writes_nothing() {
     ];
     apply(db.config(), &tree(&files[..1])).await.unwrap();
 
-    let mut client = connect(db.config()).await;
+    let client = connect(db.config()).await;
     let before = ledger(&client).await;
     let head = tree(&files);
     let report = validate(&head).unwrap();
-    let plan = plan_database(&mut client, &report, &head).await.unwrap();
+    let plan = plan_database(pooled(db.config()).await, LIMIT, &report, &head)
+        .await
+        .unwrap();
     assert_eq!(
         pending_files(&plan),
         [files[1].0.clone(), files[2].0.clone()]
@@ -604,10 +622,12 @@ async fn the_plan_of_a_never_migrated_database_creates_nothing() {
         (up(V1, "a"), "CREATE TABLE a (id int);"),
         (up(V2, "b"), "CREATE TABLE b (id int);"),
     ];
-    let mut client = connect(db.config()).await;
+    let client = connect(db.config()).await;
     let head = tree(&files);
     let report = validate(&head).unwrap();
-    let plan = plan_database(&mut client, &report, &head).await.unwrap();
+    let plan = plan_database(pooled(db.config()).await, LIMIT, &report, &head)
+        .await
+        .unwrap();
     assert_eq!(
         pending_files(&plan),
         [files[0].0.clone(), files[1].0.clone()]
@@ -625,9 +645,10 @@ async fn the_plan_of_a_migrated_database_is_empty() {
     let head = tree(&files);
     apply(db.config(), &head).await.unwrap();
 
-    let mut client = connect(db.config()).await;
     let report = validate(&head).unwrap();
-    let plan = plan_database(&mut client, &report, &head).await.unwrap();
+    let plan = plan_database(pooled(db.config()).await, LIMIT, &report, &head)
+        .await
+        .unwrap();
     assert!(plan.pending.is_empty());
     assert!(plan.orphans.is_empty());
 }

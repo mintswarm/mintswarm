@@ -28,6 +28,7 @@ pub(crate) use apply::commit_rolled_back;
 pub use apply::{
     Applied, ApplyError, ApplyWarning, MIGRATION_LOCK_KEY, Outcome, OutsideFailure, apply,
 };
+pub(crate) use ledger::plan_on;
 pub use ledger::{
     Drift, LEDGER_SCHEMA, LEDGER_TABLE, LedgerRow, Plan, PlanError, plan, plan_database, recorded,
 };
