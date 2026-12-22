@@ -1,7 +1,10 @@
-//! `mintswarm-runner tool approval-record`: the keeper's approval or rejection record for the
-//! session to post, rendered by [`mintswarm_rules::render::decision::record`], the function the
-//! plane posts its records with, so the same package and approval facts give the same bytes. Its
-//! contract is in `.mintswarm/dogfood/README.md`.
+//! `mintswarm-runner tool approval-record`: the keeper's record of an approval or rejection for
+//! the session to post, rendered by [`mintswarm_rules::render::decision::record`] and
+//! [`mintswarm_rules::render::decision::judged_record`], the functions the plane renders its
+//! records with, so the same facts and template give the same bytes. Its contract is in
+//! `.mintswarm/dogfood/README.md`.
+//!
+//! A person's record:
 //!
 //! - `--package PATH` holds the approval package's body, `--package-url URL` its comment's URL;
 //!   the package must have a well-formed digest line. Its binding list, as
@@ -11,8 +14,8 @@
 //!   command, as one for an approval given in the session.
 //! - `--command PATH` holds the command comment's body: the note is the one
 //!   [`mintswarm_rules::command::read`] gives, blank for a bare `approve`, and the command must
-//!   be the ruling's (`approve` for `approved`, a `reject` naming no target for `rejected`). `--note TEXT` gives the
-//!   note as is instead. With neither, the note is blank.
+//!   be the ruling's (`approve` for `approved`, a `reject` naming no target for `rejected`).
+//!   `--note TEXT` gives the note as is instead. With neither, the note is blank.
 //!
 //! For `approved`, the package must have a binding list that reads (check 11), and each entry is
 //! read by its number from the issue with `MSW_TOKEN` and its canonical sha256 compared with the
@@ -20,13 +23,29 @@
 //! number with no artefact on the issue, exits 1 with one `approval-record: ` line on stderr and
 //! nothing on stdout. A `rejected` ruling reads nothing and needs no token.
 //!
+//! A judged-80 record, `--policy judged-80 --data PATH`: the JSON object at PATH gives `kind`
+//! (`plan` or `decomposition`), `keeper`, the keeper's login, `time`, `package_url`, `sha256`,
+//! `confidence`, `assessment_url`, `shadow_url` for a plan, and `exemption`, whether the plan's
+//! experimental exemption applies. The record names the policy in its `decided` line and binds
+//! only its digest. The tool reads nothing on GitHub: the judged skills check the digests before.
+//! A value that is empty or not one line, a sha256 that is not 64 lowercase hexadecimal
+//! characters and a URL with white space exit 2.
+//!
+//! Either form takes `--definitions DIR`, a project's definitions directory, whose edited
+//! message templates (`record.md`, `judged-record.md`) it reads at each call. A missing edited
+//! template gives the default; one that cannot be read, does not parse, does not render or drops
+//! or moves a line code reads back gives the default with one `approval-record: ` line on stderr
+//! naming it, and so does a DIR that is no directory; the record is printed and the exit is 0.
+//!
 //! On success the record goes to stdout exactly as rendered, and the tool exits 0. Exit 2, with
 //! one `approval-record: ` line, is a usage error, an unreadable file, a package that is no
 //! current approval package or has no usable list for an approval, a command that is not the
-//! ruling's, a missing token, or any other GitHub or transport failure. It runs no subprocess.
+//! ruling's, judged data that does not read, a missing token, any other GitHub or transport
+//! failure, or a default template that does not render. It runs no subprocess.
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::Path;
 
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::IssueNumber;
@@ -37,16 +56,19 @@ use mintswarm_rules::command::{
 };
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::output::canonical;
-use mintswarm_rules::render::decision::{self, Record, Ruling};
+use mintswarm_rules::render::decision::{self, JUDGED_POLICY, JudgedRecord, Record, Ruling};
+use mintswarm_rules::render::message::{Messages, Rendered};
+use mintswarm_rules::template::RenderFault;
+use serde::Deserialize;
 
 use super::plan_args::{self, Spec};
 use super::run_gates::Env;
 use super::tracker::{read_token, reads, runtime, split_repo};
 
-/// The usage line.
-pub const USAGE: &str = "usage: mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT]";
+/// The usage lines: a person's record, then a judged-80 record.
+pub const USAGE: &str = "usage: mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT] [--definitions DIR]\n       mintswarm-runner tool approval-record --policy judged-80 --data PATH [--definitions DIR]";
 
-/// The flags the tool takes.
+/// The flags a person's record takes.
 const SPEC: Spec = Spec {
     required: &[
         "--repo",
@@ -57,9 +79,17 @@ const SPEC: Spec = Spec {
         "--approver",
         "--time",
     ],
-    optional: &["--answer", "--command", "--note"],
+    optional: &["--answer", "--command", "--note", "--definitions"],
     usage: USAGE,
     issue: true,
+};
+
+/// The flags a judged-80 record takes.
+const JUDGED_SPEC: Spec = Spec {
+    required: &["--policy", "--data"],
+    optional: &["--definitions"],
+    usage: USAGE,
+    issue: false,
 };
 
 /// Why no record was printed.
@@ -80,8 +110,17 @@ pub fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Outcome {
-    match command(argv, env, api_base) {
-        Ok(record) => {
+    let judged = argv.iter().any(|arg| arg == "--policy");
+    let printed = if judged {
+        judged_command(argv)
+    } else {
+        command(argv, env, api_base)
+    };
+    match printed {
+        Ok((record, faults)) => {
+            for fault in faults {
+                let _ = writeln!(stderr, "approval-record: {fault}");
+            }
             let _ = write!(stdout, "{record}");
             Ok(Verdict::Clean)
         }
@@ -97,7 +136,28 @@ pub fn run(
     }
 }
 
-fn command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<String, Failure> {
+/// The record and the faults of the edited templates its defaults stood in for.
+type Printed = (String, Vec<String>);
+
+/// The message templates of `--definitions`, or the defaults alone without it.
+fn messages(definitions: Option<&str>) -> Messages {
+    definitions.map_or_else(Messages::builtin, |dir| Messages::read(Path::new(dir)))
+}
+
+/// The record rendered by `render` with `messages`, with every fault of an edited template.
+fn printed(
+    messages: &Messages,
+    render: impl FnOnce(&Messages) -> Result<Rendered, RenderFault>,
+) -> Result<Printed, Failure> {
+    let rendered = render(messages).map_err(|fault| {
+        Failure::Unusable(format!("the default template does not render: {fault}"))
+    })?;
+    let mut faults: Vec<String> = messages.faults().iter().map(ToString::to_string).collect();
+    faults.extend(rendered.fault.iter().map(ToString::to_string));
+    Ok((rendered.text, faults))
+}
+
+fn command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<Printed, Failure> {
     let unusable = |message: String| Failure::Unusable(message);
     let args =
         plan_args::parse(argv, &SPEC).map_err(|refused| unusable(refused.message().to_owned()))?;
@@ -165,7 +225,7 @@ fn command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<String, Fa
             .map_err(unusable)?
             .block_on(check(repo, issue, &entries, &token, api_base))?;
     }
-    Ok(render(&Facts {
+    let facts = Facts {
         kind,
         ruling,
         answer,
@@ -175,7 +235,122 @@ fn command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<String, Fa
         sha256: &sha256,
         entries: &entries,
         note: &note,
-    }))
+    };
+    printed(&messages(args.get("--definitions")), |messages| {
+        render(messages, &facts)
+    })
+}
+
+/// The judged-80 record of the data `--data` names.
+fn judged_command(argv: &[OsString]) -> Result<Printed, Failure> {
+    let unusable = |message: String| Failure::Unusable(message);
+    let args = plan_args::parse(argv, &JUDGED_SPEC)
+        .map_err(|refused| unusable(refused.message().to_owned()))?;
+    if args.required("--policy") != JUDGED_POLICY {
+        return Err(unusable(format!(
+            "--policy must be {JUDGED_POLICY}; {USAGE}"
+        )));
+    }
+    let path = args.required("--data");
+    let text =
+        std::fs::read_to_string(path).map_err(|e| unusable(format!("cannot read {path}: {e}")))?;
+    let data: JudgedData =
+        serde_json::from_str(&text).map_err(|e| unusable(format!("{path} does not read: {e}")))?;
+    let record = data.record().map_err(unusable)?;
+    printed(&messages(args.get("--definitions")), |messages| {
+        decision::judged_record(messages, &record)
+    })
+}
+
+/// The data of a judged-80 record, as the judged skills write it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JudgedData {
+    kind: String,
+    keeper: String,
+    time: String,
+    package_url: String,
+    sha256: String,
+    confidence: String,
+    assessment_url: String,
+    #[serde(default)]
+    shadow_url: Option<String>,
+    exemption: bool,
+}
+
+impl JudgedData {
+    /// The record the data gives, or why it is refused.
+    fn record(&self) -> Result<JudgedRecord<'_>, String> {
+        let kind = match self.kind.as_str() {
+            "plan" => PackageKind::Plan,
+            "decomposition" => PackageKind::Decomposition,
+            _ => return Err("kind must be plan or decomposition".to_owned()),
+        };
+        for (key, value) in [
+            ("keeper", &self.keeper),
+            ("time", &self.time),
+            ("confidence", &self.confidence),
+        ] {
+            one_line(key, value)?;
+        }
+        for (key, value) in [
+            ("package_url", &self.package_url),
+            ("assessment_url", &self.assessment_url),
+        ] {
+            url(key, value)?;
+        }
+        let digest = self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+        if !digest {
+            return Err("sha256 must be 64 lowercase hexadecimal characters".to_owned());
+        }
+        let shadow_url = match (kind, &self.shadow_url) {
+            (PackageKind::Plan, Some(shadow)) => {
+                url("shadow_url", shadow)?;
+                Some(shadow.as_str())
+            }
+            (PackageKind::Plan, None) => {
+                return Err("a plan's record needs shadow_url".to_owned());
+            }
+            (_, Some(_)) => return Err("only a plan's record has a shadow_url".to_owned()),
+            (_, None) => None,
+        };
+        if self.exemption && kind != PackageKind::Plan {
+            return Err("only a plan's record has an experimental exemption".to_owned());
+        }
+        Ok(JudgedRecord {
+            kind,
+            keeper: &self.keeper,
+            time: &self.time,
+            package_url: &self.package_url,
+            sha256: &self.sha256,
+            confidence: &self.confidence,
+            assessment_url: &self.assessment_url,
+            shadow_url,
+            exemption: self.exemption,
+        })
+    }
+}
+
+/// `value` of `key`, refused when it is empty or not one line.
+fn one_line(key: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.contains(['\n', '\r']) {
+        Err(format!("{key} must be one line of text"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The URL `value` of `key`, refused when it is empty or holds white space.
+fn url(key: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.chars().any(char::is_whitespace) {
+        Err(format!("{key} must be a URL without white space"))
+    } else {
+        Ok(())
+    }
 }
 
 /// What a record is rendered from.
@@ -191,18 +366,21 @@ struct Facts<'a> {
     note: &'a str,
 }
 
-fn render(facts: &Facts<'_>) -> String {
-    decision::record(&Record {
-        kind: facts.kind,
-        ruling: facts.ruling,
-        answer: facts.answer,
-        approver: &facts.approver,
-        time: facts.time,
-        package_url: facts.package_url,
-        sha256: facts.sha256,
-        entries: facts.entries,
-        note: facts.note,
-    })
+fn render(messages: &Messages, facts: &Facts<'_>) -> Result<Rendered, RenderFault> {
+    decision::record(
+        messages,
+        &Record {
+            kind: facts.kind,
+            ruling: facts.ruling,
+            answer: facts.answer,
+            approver: &facts.approver,
+            time: facts.time,
+            package_url: facts.package_url,
+            sha256: facts.sha256,
+            entries: facts.entries,
+            note: facts.note,
+        },
+    )
 }
 
 /// The note of the command comment `body`, which must give the command of `ruling`.
