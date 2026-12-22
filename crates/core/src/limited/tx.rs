@@ -12,7 +12,9 @@
 //!   server rolls back and releases its row locks.
 //! - **Rollback.** [`LimitedTx::rollback`] ends the transaction and returns the connection to the
 //!   pool. A caller that ends early with nothing to commit rolls back this way, and so does one
-//!   whose error leaves the session healthy.
+//!   whose error leaves the session healthy. [`LimitedTx::end`] follows this rule in one place:
+//!   a store's transaction body gives an [`Ending`] or an error, and `end` commits, rolls back,
+//!   or leaves a broken session to the drop.
 //! - **Commit.** A commit with no answer is [`Unanswered::Commit`](super::Unanswered::Commit),
 //!   since it may have happened.
 
@@ -23,6 +25,23 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
 use super::{AnswerLimit, LimitedClient, StatementError, sql, whole_millis};
+
+/// An error of a store on a [`LimitedTx`], which says whether its session can still roll back.
+pub(crate) trait SessionFailure {
+    /// Whether the connection still answers, so the transaction can roll back and return it to
+    /// the pool: false for a missing answer, a failed connection and a pool error.
+    fn keeps_session(&self) -> bool;
+}
+
+/// How a [`LimitedTx`] whose body succeeded ends, with the body's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending<T> {
+    /// The body wrote what it means to keep: commit.
+    Commit(T),
+    /// The body wrote nothing to keep, an ordinary refusal or a write that changed nothing: roll
+    /// back.
+    Rollback(T),
+}
 
 /// The lock wait and the answer limit of a [`LimitedTx`], the answer limit above the lock wait.
 #[derive(Clone, Debug)]
@@ -77,11 +96,27 @@ impl LimitedTx {
     /// Begins a transaction on `object`: `BEGIN` and the local lock wait of `limits`. A failure
     /// leaves the transaction open, so its drop closes the connection.
     pub(crate) async fn begin(object: Object, limits: &TxLimits) -> Result<Self, StatementError> {
+        Self::open(object, limits, sql::BEGIN).await
+    }
+
+    /// Begins a transaction as [`LimitedTx::begin`] does, with `begin` in place of the READ
+    /// COMMITTED `BEGIN`, for the tests of a store that refuses any other isolation level.
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) async fn begin_with(
+        object: Object,
+        limits: &TxLimits,
+        begin: &str,
+    ) -> Result<Self, StatementError> {
+        Self::open(object, limits, begin).await
+    }
+
+    /// Sends `begin` and the local lock wait of `limits` on `object`.
+    async fn open(object: Object, limits: &TxLimits, begin: &str) -> Result<Self, StatementError> {
         let tx = Self {
             client: LimitedClient::new(object, limits.answer.clone()),
             open: true,
         };
-        tx.client.batch_execute(sql::BEGIN).await?;
+        tx.client.batch_execute(begin).await?;
         let lock_wait = whole_millis(limits.lock_wait).to_string();
         let statement = tx.client.prepare_cached(sql::LOCK_TIMEOUT).await?;
         tx.client.execute(&statement, &[&lock_wait]).await?;
@@ -106,6 +141,24 @@ impl LimitedTx {
         self.client.query_opt(&statement, params).await
     }
 
+    pub(crate) async fn query_one(
+        &self,
+        text: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, StatementError> {
+        let statement = self.client.prepare_cached(text).await?;
+        self.client.query_one(&statement, params).await
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        text: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64, StatementError> {
+        let statement = self.client.prepare_cached(text).await?;
+        self.client.execute(&statement, params).await
+    }
+
     /// Commits. A commit that fails or has no answer leaves the transaction open, so the drop
     /// closes the connection; with no answer the error is
     /// [`Unanswered::Commit`](super::Unanswered::Commit), since it may have happened.
@@ -121,6 +174,33 @@ impl LimitedTx {
         self.client.batch_execute(sql::ROLLBACK).await?;
         self.open = false;
         Ok(())
+    }
+
+    /// Ends the transaction as its body's `outcome` says: commits on [`Ending::Commit`], rolls
+    /// back on [`Ending::Rollback`], and gives the value. After an error it rolls back while the
+    /// error keeps the session, ignoring how the rollback ends, and gives the error back; an
+    /// error that does not keep it leaves the transaction open, so the drop closes the
+    /// connection. A commit or rollback that fails gives its own error.
+    pub(crate) async fn end<T, E>(self, outcome: Result<Ending<T>, E>) -> Result<T, E>
+    where
+        E: SessionFailure + From<StatementError>,
+    {
+        match outcome {
+            Ok(Ending::Commit(value)) => {
+                self.commit().await?;
+                Ok(value)
+            }
+            Ok(Ending::Rollback(value)) => {
+                self.rollback().await?;
+                Ok(value)
+            }
+            Err(error) => {
+                if error.keeps_session() {
+                    let _ = self.rollback().await;
+                }
+                Err(error)
+            }
+        }
     }
 }
 

@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 
 use super::{Done, HandlerFuture, PlaneJobHandler};
 use crate::blob::BlobStore;
-use crate::job_log::{JobEvents, NewEvent, PgJobLog, Source};
+use crate::job_log::{JobEvents, NewEvent, PgJobLog, PgJobLogError, Source};
 use crate::pins::{DroppedGrant, PgPins, PinError, PinHost, Pinned, pin_item};
 use crate::state_sync::queue::PENDING_RETRY;
 
@@ -160,7 +160,8 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
 
     /// Appends the `pin_failed` event of `error`. A failed append loses the event but not the
     /// failure: it is reported as a `tracing` warning naming the job, the pin failure's class and
-    /// the append's error, and the attempt fails all the same.
+    /// the append's error, and the attempt fails all the same. An append whose commit got no
+    /// answer may have stored the event, and its warning says so.
     async fn log_failure(
         &self,
         job: &Job,
@@ -185,8 +186,17 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
         };
         if let Err(append) = self.log.append(event).await {
             tracing::warn!(target: "pin", job = %job.id.0, class = error.class(), error = %append,
-                "the pin_failed event cannot be appended to the job log");
+                "{}", append_warning(&append));
         }
+    }
+}
+
+/// The warning of a `pin_failed` event whose append failed with `error`.
+fn append_warning(error: &PgJobLogError) -> &'static str {
+    if error.may_have_committed() {
+        "the pin_failed event may be stored in the job log"
+    } else {
+        "the pin_failed event cannot be appended to the job log"
     }
 }
 
@@ -364,5 +374,26 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PlaneJobHandler for PinHandle
 
     fn reopen_exhausted(&self) -> Option<Duration> {
         Some(PENDING_RETRY)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_warning;
+    use crate::job_log::PgJobLogError;
+    use crate::queue::Unanswered;
+
+    #[test]
+    fn an_unanswered_commit_warns_that_the_event_may_be_stored() {
+        let unanswered = PgJobLogError::Unanswered(Unanswered::Commit(None));
+        assert_eq!(
+            append_warning(&unanswered),
+            "the pin_failed event may be stored in the job log"
+        );
+        let refused = PgJobLogError::OutOfRange("issue");
+        assert_eq!(
+            append_warning(&refused),
+            "the pin_failed event cannot be appended to the job log"
+        );
     }
 }

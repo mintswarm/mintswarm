@@ -1,18 +1,26 @@
 //! [`PgFieldMaps`]: the `field_maps` rows in Postgres. Every SQL text it sends is in `sql.rs`.
+//!
+//! Every write runs in a READ COMMITTED `LimitedTx` under the store's lock wait, and every
+//! answer, a read's included, is waited for no longer than that lock wait and the queue's answer
+//! margin. A missing answer is [`PgFieldMapsError::Unanswered`] and closes the connection; a
+//! commit that got none may have happened ([`PgFieldMapsError::may_have_committed`]). A
+//! transaction that writes nothing to keep rolls back and returns its connection to the pool.
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use deadpool_postgres::Transaction;
 use deadpool_postgres::{Pool, PoolError};
 use mintswarm_domain::field::FieldMap;
 use mintswarm_domain::ids::{IssueNumber, RevId, WorkItemId};
 use mintswarm_domain::scale::Scale;
 use mintswarm_rules::field::FallbackScope;
 use serde_json::{Value, json};
+use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{IsolationLevel, Row};
 
 use super::{
     DecodeError, FIELD_MAP_DRIFT, FieldMapKey, FieldMapRow, FieldReading, MapState, Observation,
@@ -20,6 +28,8 @@ use super::{
     options_from_json, options_to_json, pass_check, sql,
 };
 use crate::job_log::{NewEvent, PgJobLog, PgJobLogError, Source};
+use crate::limited::{Ending, LimitedClient, LimitedTx, SessionFailure};
+use crate::queue::{LOCK_IDLE_DEFAULT, LockBounds, StatementError, Unanswered};
 
 /// How long every `field_maps` write waits for its locks by default: one second.
 pub const FIELD_MAPS_LOCK_WAIT: Duration = Duration::from_secs(1);
@@ -36,6 +46,10 @@ pub enum PgFieldMapsError {
     /// The lock wait ran out.
     #[error("the field map row's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
+    /// The database did not answer in time, and the connection is closed. A commit may have
+    /// happened all the same ([`PgFieldMapsError::may_have_committed`]).
+    #[error("the field maps' database did not answer")]
+    Unanswered(#[source] Unanswered),
     /// The job log refused the event.
     #[error("the field_map_drift event cannot be appended")]
     Log(#[source] PgJobLogError),
@@ -45,6 +59,40 @@ pub enum PgFieldMapsError {
     /// A stored value cannot be read back.
     #[error(transparent)]
     Decode(#[from] DecodeError),
+}
+
+impl PgFieldMapsError {
+    /// Whether what the call sent may have been committed all the same: a commit that got no
+    /// answer.
+    pub fn may_have_committed(&self) -> bool {
+        match self {
+            Self::Unanswered(error) => error.may_have_committed(),
+            Self::Log(error) => error.may_have_committed(),
+            _ => false,
+        }
+    }
+}
+
+impl From<StatementError> for PgFieldMapsError {
+    /// The database's error as [`pg`] reads it, and a missing answer as
+    /// [`PgFieldMapsError::Unanswered`].
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => pg(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
+}
+
+impl SessionFailure for PgFieldMapsError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
+            Self::Log(error) => error.keeps_session(),
+            Self::Pool(_) | Self::Unanswered(_) => false,
+            Self::OutOfRange(_) | Self::Decode(_) => true,
+        }
+    }
 }
 
 /// `error` as a [`PgFieldMapsError`]: a lock wait that ran out is [`PgFieldMapsError::Lock`].
@@ -109,6 +157,10 @@ pub enum Recorded {
     Written,
     /// Recording failed; nothing was recorded.
     Failed,
+    /// The observation's commit got no answer, so what it wrote may be recorded, or not: on the
+    /// locked path the row's change and its `field_map_drift` events, on the clean path its
+    /// `checked_at` stamp. No finding is reported and no operator warning raised.
+    Unconfirmed,
 }
 
 /// What [`PgFieldMaps::observe`] gives.
@@ -126,33 +178,46 @@ pub struct Observed<S: Scale> {
 #[derive(Clone, Debug)]
 pub struct PgFieldMaps {
     pool: Pool,
-    lock_wait: Duration,
-}
-
-/// The lock wait as the `lock_timeout` setting, whole milliseconds and at least 1.
-fn lock_setting(lock_wait: Duration) -> String {
-    format!("{}ms", lock_wait.as_nanos().div_ceil(1_000_000).max(1))
+    /// The lock wait of every write, and every answer limit.
+    bounds: LockBounds,
 }
 
 impl PgFieldMaps {
-    /// The rows in `pool`'s database, every write waiting at most [`FIELD_MAPS_LOCK_WAIT`].
+    /// The rows in `pool`'s database, every write waiting at most [`FIELD_MAPS_LOCK_WAIT`] for
+    /// its locks, and every answer that lock wait and the queue's answer margin.
     pub fn new(pool: Pool) -> Self {
         Self {
             pool,
-            lock_wait: FIELD_MAPS_LOCK_WAIT,
+            bounds: LockBounds::new(FIELD_MAPS_LOCK_WAIT, LOCK_IDLE_DEFAULT),
         }
     }
 
-    /// The rows whose writes wait at most `lock_wait`, rounded up to whole milliseconds.
+    /// The rows whose writes wait at most `lock_wait`, rounded up to whole milliseconds, with
+    /// the answer limit that follows.
     #[must_use]
     pub fn with_lock_wait(self, lock_wait: Duration) -> Self {
-        Self { lock_wait, ..self }
+        Self {
+            bounds: self.bounds.with_limits(lock_wait, LOCK_IDLE_DEFAULT),
+            ..self
+        }
+    }
+
+    /// The rows under `bounds`, for the tests that shorten the limits or end the waits early.
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) fn with_bounds(self, bounds: LockBounds) -> Self {
+        Self { bounds, ..self }
+    }
+
+    /// A pooled connection that waits for each answer no longer than the answer limit.
+    async fn client(&self) -> Result<LimitedClient, PgFieldMapsError> {
+        let object = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
+        Ok(LimitedClient::new(object, self.bounds.statement_limit()))
     }
 
     /// The plane's clock, `statement_timestamp()`.
     pub async fn clock(&self) -> Result<SystemTime, PgFieldMapsError> {
-        let client = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
-        let row = client.query_one(sql::CLOCK, &[]).await.map_err(pg)?;
+        let client = self.client().await?;
+        let row = client.query_one(sql::CLOCK, &[]).await?;
         row.try_get(0).map_err(pg)
     }
 
@@ -170,39 +235,28 @@ impl PgFieldMaps {
                     .map_err(|_| PgFieldMapsError::OutOfRange(format!("work item {:?}", item.0)))
             })
             .transpose()?;
-        let client = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
+        let client = self.client().await?;
         let row = client
             .query_one(
                 sql::GET,
                 &[&key.project.0, &key.tracker.as_str(), &key.role, &item],
             )
-            .await
-            .map_err(pg)?;
+            .await?;
         let pinned_at: Option<SystemTime> = row.try_get(11).map_err(pg)?;
         Ok((row_of(&row)?, pinned_at))
     }
 
-    /// Begins a READ COMMITTED transaction on `client` with the lock wait set.
-    async fn begin<'c>(
-        &self,
-        client: &'c mut deadpool_postgres::Object,
-    ) -> Result<Transaction<'c>, PgFieldMapsError> {
-        let tx = client
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()
-            .await
-            .map_err(pg)?;
-        tx.query_one(sql::LOCK_WAIT, &[&lock_setting(self.lock_wait)])
-            .await
-            .map_err(pg)?;
-        Ok(tx)
+    /// Begins a READ COMMITTED transaction with the lock wait set.
+    async fn begin(&self) -> Result<LimitedTx, PgFieldMapsError> {
+        let object = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
+        Ok(LimitedTx::begin(object, &self.bounds.tx_limits(false)).await?)
     }
 
     /// Tracks the entry with `sha256` read from `source` at `commit` at time `at`, in one upsert
     /// that checks the age again under the row's lock: inserts the row, resets it silently under
     /// a differing sha256, or moves its source, commit and time under the same one, only when `at` is no older than
-    /// the row's `config_at`. Returns the new revision when it wrote.
+    /// the row's `config_at`. Returns the new revision when it wrote; one that wrote nothing
+    /// rolls back.
     pub async fn track_config(
         &self,
         key: &FieldMapKey,
@@ -211,8 +265,6 @@ impl PgFieldMaps {
         commit: &RevId,
         at: SystemTime,
     ) -> Result<Option<u64>, PgFieldMapsError> {
-        let mut client = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
-        let tx = self.begin(&mut client).await?;
         let params: [&(dyn ToSql + Sync); 7] = [
             &key.project.0,
             &key.tracker.as_str(),
@@ -222,11 +274,16 @@ impl PgFieldMaps {
             &at,
             &source,
         ];
-        let written = tx.query_opt(sql::TRACK_CONFIG, &params).await.map_err(pg)?;
-        tx.commit().await.map_err(pg)?;
-        written
-            .map(|row| unsigned(row.try_get(0).map_err(pg)?, "revision"))
-            .transpose()
+        let tx = self.begin().await?;
+        let tracked = async {
+            let Some(row) = tx.query_opt(sql::TRACK_CONFIG, &params).await? else {
+                return Ok(Ending::Rollback(None));
+            };
+            let revision = unsigned(row.try_get(0).map_err(pg)?, "revision")?;
+            Ok(Ending::Commit(Some(revision)))
+        }
+        .await;
+        tx.end(tracked).await
     }
 
     /// Records `observation` by `job`, evaluated against `map` under the entry `sha256`, with
@@ -240,8 +297,14 @@ impl PgFieldMaps {
     /// locked path: one READ COMMITTED transaction that sets the lock wait, reads the clock,
     /// locks the row, records nothing under another sha256 or for a revision read below
     /// `checked_revision`, evaluates against the locked row, updates it when anything changed,
-    /// and appends one `field_map_drift` event per new finding last. A failure records nothing
-    /// and gives the reading evaluated against the unlocked row, logged.
+    /// and appends one `field_map_drift` event per new finding last. A transaction that changes
+    /// nothing rolls back.
+    ///
+    /// A failure records nothing and gives [`Recorded::Failed`] with the reading evaluated
+    /// against the unlocked row, logged. The exception is a commit that got no answer, which may
+    /// have recorded the observation: the locked path's row change and its events, or the clean
+    /// path's `checked_at` stamp. It gives [`Recorded::Unconfirmed`], with that reading and no
+    /// finding reported, logged too.
     #[allow(clippy::too_many_arguments)]
     pub async fn observe<S: Scale>(
         &self,
@@ -313,10 +376,17 @@ impl PgFieldMaps {
                 })
         };
         result.unwrap_or_else(|error| {
-            tracing::warn!(target: "field_maps", role = key.role, %error,
-                "the field map observation cannot be recorded; it records nothing");
+            let recorded = if error.may_have_committed() {
+                tracing::warn!(target: "field_maps", role = key.role, %error,
+                    "the field map observation's commit got no answer; it may be recorded");
+                Recorded::Unconfirmed
+            } else {
+                tracing::warn!(target: "field_maps", role = key.role, %error,
+                    "the field map observation cannot be recorded; it records nothing");
+                Recorded::Failed
+            };
             Observed {
-                recorded: Recorded::Failed,
+                recorded,
                 ..nothing(unlocked.reading)
             }
         })
@@ -330,8 +400,6 @@ impl PgFieldMaps {
         revision_read: u64,
     ) -> Result<bool, PgFieldMapsError> {
         let revision = bigint(revision_read, "revision")?;
-        let mut client = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
-        let tx = self.begin(&mut client).await?;
         let params: [&(dyn ToSql + Sync); 5] = [
             &key.project.0,
             &key.tracker.as_str(),
@@ -339,9 +407,15 @@ impl PgFieldMaps {
             &revision,
             &sha256,
         ];
-        let matched = tx.query_opt(sql::CHECKED, &params).await.map_err(pg)?;
-        tx.commit().await.map_err(pg)?;
-        Ok(matched.is_some())
+        let tx = self.begin().await?;
+        let matched = async {
+            Ok(match tx.query_opt(sql::CHECKED, &params).await? {
+                Some(_) => Ending::Commit(true),
+                None => Ending::Rollback(false),
+            })
+        }
+        .await;
+        tx.end(matched).await
     }
 
     /// The locked path; `None` when the locked row is gone or under another sha256.
@@ -361,71 +435,70 @@ impl PgFieldMaps {
             .0
             .parse::<i64>()
             .map_err(|_| PgFieldMapsError::OutOfRange(format!("job {:?}", job.id.0)))?;
-        let mut client = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
-        let tx = self.begin(&mut client).await?;
-        let now: SystemTime = tx
-            .query_one(sql::CLOCK, &[])
-            .await
-            .map_err(pg)?
-            .try_get(0)
-            .map_err(pg)?;
-        let locked = tx
-            .query_opt(
-                sql::LOCK_ROW,
-                &[&key.project.0, &key.tracker.as_str(), &key.role],
-            )
-            .await
-            .map_err(pg)?;
-        let Some(row) = locked.as_ref().map(row_of).transpose()?.flatten() else {
-            return Ok(None);
-        };
-        if row.config_sha256 != sha256 {
-            return Ok(None);
-        }
-        let outcome = evaluate(&row, map, observation, revision_read, now, last_good);
-        if !outcome.records || !outcome.changed {
-            tx.commit().await.map_err(pg)?;
-            return Ok(Some(outcome));
-        }
-        let options = options_to_json(&outcome.row.options).to_string();
-        let drift = drift_to_json(&outcome.row.drift).to_string();
-        let params: [&(dyn ToSql + Sync); 7] = [
-            &key.project.0,
-            &key.tracker.as_str(),
-            &key.role,
-            &options,
-            &drift,
-            &outcome.row.state.as_str(),
-            &now,
-        ];
-        tx.execute(sql::RECORD, &params).await.map_err(pg)?;
-        for report in &outcome.reported {
-            let body = json!({
-                "tracker": key.tracker.as_str(),
-                "role": key.role,
-                "finding": report.finding.as_str(),
-                "option": report.option,
-                "issue": report.issue.0,
-                "config_sha256": sha256,
-            });
-            let event = NewEvent {
-                job_id: Some(job_id),
-                project_id: Some(job.project.clone()),
-                issue: Some(job.issue.clone()),
-                attempt: None,
-                lease_epoch: None,
-                source: Source::Plane { runner: None },
-                at: Some(now),
-                kind: FIELD_MAP_DRIFT.to_owned(),
-                body: body.to_string().into_bytes(),
-                runner_job: None,
+        let tx = self.begin().await?;
+        let recorded = async {
+            let now: SystemTime = tx
+                .query_one(sql::CLOCK, &[])
+                .await?
+                .try_get(0)
+                .map_err(pg)?;
+            let locked = tx
+                .query_opt(
+                    sql::LOCK_ROW,
+                    &[&key.project.0, &key.tracker.as_str(), &key.role],
+                )
+                .await?;
+            let Some(row) = locked.as_ref().map(row_of).transpose()?.flatten() else {
+                return Ok(Ending::Rollback(None));
             };
-            PgJobLog::append_in(&tx, event)
-                .await
-                .map_err(PgFieldMapsError::Log)?;
+            if row.config_sha256 != sha256 {
+                return Ok(Ending::Rollback(None));
+            }
+            let outcome = evaluate(&row, map, observation, revision_read, now, last_good);
+            if !outcome.records || !outcome.changed {
+                return Ok(Ending::Rollback(Some(outcome)));
+            }
+            let options = options_to_json(&outcome.row.options).to_string();
+            let drift = drift_to_json(&outcome.row.drift).to_string();
+            let params: [&(dyn ToSql + Sync); 7] = [
+                &key.project.0,
+                &key.tracker.as_str(),
+                &key.role,
+                &options,
+                &drift,
+                &outcome.row.state.as_str(),
+                &now,
+            ];
+            tx.execute(sql::RECORD, &params).await?;
+            for report in &outcome.reported {
+                let body = json!({
+                    "tracker": key.tracker.as_str(),
+                    "role": key.role,
+                    "finding": report.finding.as_str(),
+                    "option": report.option,
+                    "issue": report.issue.0,
+                    "config_sha256": sha256,
+                });
+                let event = NewEvent {
+                    job_id: Some(job_id),
+                    project_id: Some(job.project.clone()),
+                    issue: Some(job.issue.clone()),
+                    attempt: None,
+                    lease_epoch: None,
+                    source: Source::Plane { runner: None },
+                    at: Some(now),
+                    kind: FIELD_MAP_DRIFT.to_owned(),
+                    body: body.to_string().into_bytes(),
+                    runner_job: None,
+                };
+                PgJobLog::append_in(&tx, event)
+                    .await
+                    .map_err(PgFieldMapsError::Log)?;
+            }
+            Ok(Ending::Commit(Some(outcome)))
         }
-        tx.commit().await.map_err(pg)?;
-        Ok(Some(outcome))
+        .await;
+        tx.end(recorded).await
     }
 
     /// Records a passing operator check of the entry `sha256` that listed `options`: `ok`,
@@ -438,41 +511,41 @@ impl PgFieldMaps {
         sha256: &str,
         options: BTreeMap<String, u64>,
     ) -> Result<bool, PgFieldMapsError> {
-        let mut client = self.pool.get().await.map_err(PgFieldMapsError::Pool)?;
-        let tx = self.begin(&mut client).await?;
-        let now: SystemTime = tx
-            .query_one(sql::CLOCK, &[])
-            .await
-            .map_err(pg)?
-            .try_get(0)
-            .map_err(pg)?;
-        let locked = tx
-            .query_opt(
-                sql::LOCK_ROW,
-                &[&key.project.0, &key.tracker.as_str(), &key.role],
-            )
-            .await
-            .map_err(pg)?;
-        let Some(row) = locked.as_ref().map(row_of).transpose()?.flatten() else {
-            return Ok(false);
-        };
-        if row.config_sha256 != sha256 {
-            return Ok(false);
+        let tx = self.begin().await?;
+        let passed = async {
+            let now: SystemTime = tx
+                .query_one(sql::CLOCK, &[])
+                .await?
+                .try_get(0)
+                .map_err(pg)?;
+            let locked = tx
+                .query_opt(
+                    sql::LOCK_ROW,
+                    &[&key.project.0, &key.tracker.as_str(), &key.role],
+                )
+                .await?;
+            let Some(row) = locked.as_ref().map(row_of).transpose()?.flatten() else {
+                return Ok(Ending::Rollback(false));
+            };
+            if row.config_sha256 != sha256 {
+                return Ok(Ending::Rollback(false));
+            }
+            let next = pass_check(&row, options, now);
+            let options = options_to_json(&next.options).to_string();
+            let drift = drift_to_json(&next.drift).to_string();
+            let params: [&(dyn ToSql + Sync); 6] = [
+                &key.project.0,
+                &key.tracker.as_str(),
+                &key.role,
+                &options,
+                &drift,
+                &now,
+            ];
+            tx.execute(sql::CHECK_PASSED, &params).await?;
+            Ok(Ending::Commit(true))
         }
-        let next = pass_check(&row, options, now);
-        let options = options_to_json(&next.options).to_string();
-        let drift = drift_to_json(&next.drift).to_string();
-        let params: [&(dyn ToSql + Sync); 6] = [
-            &key.project.0,
-            &key.tracker.as_str(),
-            &key.role,
-            &options,
-            &drift,
-            &now,
-        ];
-        tx.execute(sql::CHECK_PASSED, &params).await.map_err(pg)?;
-        tx.commit().await.map_err(pg)?;
-        Ok(true)
+        .await;
+        tx.end(passed).await
     }
 
     /// The fallback scope that covers a read of `option` on `issue`, with its finding, read

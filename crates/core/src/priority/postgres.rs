@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use tokio_postgres::Row;
 
 use super::{Links, Pass, PriorityChanged, StoredJob, Update, recompute, sql};
-use crate::job_log::PgJobLog;
+use crate::job_log::{PgJobLog, PgJobLogError};
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure, Unanswered};
 
 /// Why a [`PgPriority`] call failed.
@@ -161,6 +161,11 @@ impl PgPriority {
     /// gets no answer the columns may be written with none of the events: the next pass, which
     /// then finds nothing to change, appends none either.
     ///
+    /// Each event is appended in a transaction of its own. An append that fails is logged and
+    /// the pass goes on to the next event, except an append that got no answer: the database
+    /// has gone silent, so the pass appends no more events rather than wait once for each, and
+    /// the event it stopped at may be stored.
+    ///
     /// Only the priority columns and `jobs.priority` of work-item jobs are written: no status,
     /// lease or attempt, and no service job.
     pub async fn apply(
@@ -195,7 +200,10 @@ impl PgPriority {
             let event = changed.event(project.clone(), update.issue.clone(), at);
             if let Err(error) = self.log.append(event).await {
                 tracing::warn!(target: "priority", project = %project.0, job = update.job,
-                    %error, "the priority_changed event cannot be appended to the job log");
+                    %error, "{}", append_warning(&error));
+                if stops_the_pass(&error) {
+                    break;
+                }
                 continue;
             }
             applied.events.push(changed);
@@ -241,6 +249,25 @@ impl PgPriority {
         let coalesced = PgJobQueue::coalesce_in(tx, job).await?;
         Ok(!matches!(coalesced, Coalesced::Unchanged(_)))
     }
+}
+
+/// The warning of a `priority_changed` event whose append failed with `error`.
+fn append_warning(error: &PgJobLogError) -> &'static str {
+    match (error.may_have_committed(), stops_the_pass(error)) {
+        (true, _) => {
+            "the priority_changed event may be stored in the job log; the pass appends no more events"
+        }
+        (false, true) => {
+            "the priority_changed event cannot be appended to the job log; the pass appends no more events"
+        }
+        (false, false) => "the priority_changed event cannot be appended to the job log",
+    }
+}
+
+/// Whether an append that failed with `error` stops the pass: the database did not answer, so
+/// each further append would only wait as long again.
+fn stops_the_pass(error: &PgJobLogError) -> bool {
+    matches!(error, PgJobLogError::Unanswered(_))
 }
 
 /// The locked part of [`PgPriority::apply`]: each written update with the time of its write.
@@ -378,4 +405,32 @@ fn links(rows: &[Row]) -> Result<Links, PgPriorityError> {
         }
     }
     Ok(links)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::append_warning;
+    use crate::job_log::PgJobLogError;
+    use crate::queue::Unanswered;
+
+    #[test]
+    fn an_unanswered_commit_warns_that_the_event_may_be_stored() {
+        let unanswered = PgJobLogError::Unanswered(Unanswered::Commit(None));
+        assert_eq!(
+            append_warning(&unanswered),
+            "the priority_changed event may be stored in the job log; the pass appends no more events"
+        );
+        let silent = PgJobLogError::Unanswered(Unanswered::Statement(Duration::from_secs(25)));
+        assert_eq!(
+            append_warning(&silent),
+            "the priority_changed event cannot be appended to the job log; the pass appends no more events"
+        );
+        let refused = PgJobLogError::OutOfRange("issue");
+        assert_eq!(
+            append_warning(&refused),
+            "the priority_changed event cannot be appended to the job log"
+        );
+    }
 }

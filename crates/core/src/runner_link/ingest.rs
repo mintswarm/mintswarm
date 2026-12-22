@@ -24,12 +24,16 @@ use std::time::SystemTime;
 use deadpool_postgres::PoolError;
 use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, RunnerId};
 use mintswarm_proto::runner::v1::RunnerMode;
-use tokio_postgres::{IsolationLevel, Transaction};
 
 use super::{RunnerLink, RunnerLinkError};
 use crate::blob::{BlobStore, PgBlobError, well_formed};
 use crate::job_log::{NewEvent, PgJobLog, PgJobLogError, Source};
+use crate::limited::{Ending, LimitedTx, SessionFailure};
+use crate::queue::StatementError;
 use crate::registry::RunnerRegistration;
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 /// Locks the row of runner `$1` `FOR SHARE` when it is not revoked; no row otherwise.
 const SHARE_LIVE_RUNNER: &str = "SELECT 1 FROM mintswarm.runners \
@@ -102,6 +106,35 @@ pub enum EventError {
     /// The runner was revoked during the call; nothing was stored for this event.
     #[error("the runner was revoked")]
     Revoked,
+}
+
+impl EventError {
+    /// Whether the event may have been stored all the same: its transaction's commit got no
+    /// answer.
+    pub fn may_have_committed(&self) -> bool {
+        match self {
+            Self::Log(error) => error.may_have_committed(),
+            _ => false,
+        }
+    }
+}
+
+impl From<StatementError> for EventError {
+    /// A statement's error as the job log's, which the event's transaction is.
+    fn from(error: StatementError) -> Self {
+        Self::Log(error.into())
+    }
+}
+
+impl SessionFailure for EventError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Log(error) => error.keeps_session(),
+            Self::Records(error) => error.code().is_some(),
+            Self::Pool(_) => false,
+            Self::Revoked | Self::MalformedDigest(_) | Self::Blob(_) => true,
+        }
+    }
 }
 
 /// The first item whose blobs the plane lacks.
@@ -177,9 +210,14 @@ impl RunnerLink {
     ///    the runner's job id in `runner_job`, and commits. A replayed position stores nothing
     ///    new. The transaction first locks the runner's row `FOR SHARE`, before any other lock:
     ///    when the runner was revoked since the call began, it stores nothing and ingest stops,
-    ///    reporting the event as failed with [`EventError::Revoked`]. When a statement or the
-    ///    commit fails, the transaction rolls back and ingest stops, reporting the event as
-    ///    failed.
+    ///    reporting the event as failed with [`EventError::Revoked`]. When a statement fails,
+    ///    nothing of the event is stored and ingest stops, reporting the event as failed. Each
+    ///    answer is waited for no longer than the job queue's lock wait and answer margin.
+    ///
+    /// A commit that got no answer may have happened all the same: the event is reported as
+    /// failed with an error for which [`EventError::may_have_committed`] is true. A resent
+    /// event is then stored once, deduplicated by its outbox position, and the watermark read
+    /// back counts it.
     ///
     /// The watermark is read back after the last event, so the answer always holds what was
     /// committed.
@@ -271,54 +309,51 @@ impl RunnerLink {
         registration: &RunnerRegistration,
         event: ObservedEvent,
     ) -> Result<(), EventError> {
-        let mut client = self.queue.pool().get().await.map_err(EventError::Pool)?;
-        let tx = client
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()
-            .await
-            .map_err(|error| EventError::Log(PgJobLogError::Query(error)))?;
-        // The runner's row lock comes first, before the records row and the job log's head
-        // lock, so a revocation commits before this event or after it.
-        let live = tx
-            .query_opt(SHARE_LIVE_RUNNER, &[&runner.0])
-            .await
-            .map_err(|error| EventError::Log(PgJobLogError::Query(error)))?;
-        if live.is_none() {
-            return Err(EventError::Revoked);
+        let object = self.queue.pool().get().await.map_err(EventError::Pool)?;
+        let tx = LimitedTx::begin(object, &self.queue.bounds().tx_limits(false)).await?;
+        let stored = async {
+            // The runner's row lock comes first, before the records row and the job log's head
+            // lock, so a revocation commits before this event or after it.
+            if tx
+                .query_opt(SHARE_LIVE_RUNNER, &[&runner.0])
+                .await?
+                .is_none()
+            {
+                return Err(EventError::Revoked);
+            }
+            if let Some(record) = &event.record {
+                insert_record(&tx, runner, outbox_epoch, registration, &event, record).await?;
+            }
+            let new = NewEvent {
+                job_id: None,
+                project_id: Some(registration.project.clone()),
+                issue: None,
+                attempt: event.attempt,
+                lease_epoch: event.lease_epoch,
+                source: Source::Runner {
+                    runner_id: runner.clone(),
+                    outbox_epoch: outbox_epoch.to_owned(),
+                    runner_seq: event.seq,
+                },
+                at: event.at,
+                kind: event.kind,
+                body: event.body,
+                runner_job: event.job.map(|job| job.0),
+            };
+            PgJobLog::append_in(&tx, new)
+                .await
+                .map_err(EventError::Log)?;
+            Ok(Ending::Commit(()))
         }
-        if let Some(record) = &event.record {
-            insert_record(&tx, runner, outbox_epoch, registration, &event, record).await?;
-        }
-        let new = NewEvent {
-            job_id: None,
-            project_id: Some(registration.project.clone()),
-            issue: None,
-            attempt: event.attempt,
-            lease_epoch: event.lease_epoch,
-            source: Source::Runner {
-                runner_id: runner.clone(),
-                outbox_epoch: outbox_epoch.to_owned(),
-                runner_seq: event.seq,
-            },
-            at: event.at,
-            kind: event.kind,
-            body: event.body,
-            runner_job: event.job.map(|job| job.0),
-        };
-        PgJobLog::append_in(&tx, new)
-            .await
-            .map_err(EventError::Log)?;
-        tx.commit()
-            .await
-            .map_err(|error| EventError::Log(PgJobLogError::Query(error)))
+        .await;
+        tx.end(stored).await
     }
 }
 
 /// Stores `record`, which `event` puts, at its outbox position in `tx`, unless that position is
 /// stored already.
 async fn insert_record(
-    tx: &Transaction<'_>,
+    tx: &LimitedTx,
     runner: &RunnerId,
     outbox_epoch: &str,
     registration: &RunnerRegistration,
@@ -350,7 +385,10 @@ async fn insert_record(
         ],
     )
     .await
-    .map_err(EventError::Records)?;
+    .map_err(|error| match error {
+        StatementError::Postgres(error) => EventError::Records(error),
+        error => error.into(),
+    })?;
     Ok(())
 }
 

@@ -26,7 +26,18 @@
 //!   history, and logs one `runner_removed` event for each.
 //!
 //! Every write that also appends to the job log takes its row locks first and appends last, as
-//! [`PgJobLog::append_in`] requires. Every time is the plane's clock, `statement_timestamp()`.
+//! `PgJobLog::append_in` requires. Every time is the plane's clock, `statement_timestamp()`.
+//!
+//! - **Limits.** Every transaction waits for a row lock as long as the job queue's lock wait,
+//!   and for each answer that lock wait and the queue's answer margin; [`PgRegistry::prune_offline`]
+//!   waits the longer limit. A long wait for a runner's row is the server's lock error,
+//!   [`RegistryError::Query`] with SQLSTATE `55P03`. A single call waits the same answer limit,
+//!   with no lock wait of its own, so a write's long wait for a row reads as a missing answer.
+//! - **Missing answers.** A missing answer is [`RegistryError::Unanswered`] and closes the
+//!   connection. A commit, or a single write, that got no answer may have happened
+//!   ([`RegistryError::may_have_committed`]).
+//! - **Refusals.** A refusal inside a transaction rolls it back and returns the connection to the
+//!   pool, as does a write that changes nothing.
 
 use std::fmt;
 use std::time::Duration;
@@ -37,10 +48,10 @@ use mintswarm_domain::hosting::{GitHost, Host, RemoteRepository};
 use mintswarm_domain::ids::{ProjectId, RunnerId};
 use mintswarm_proto::job::queue::Holder;
 use serde_json::{Value, json};
-use tokio_postgres::{IsolationLevel, Transaction};
 
 use crate::job_log::{NewEvent, PgJobLog, PgJobLogError, Source};
-use crate::queue::{DELAY_MAX, holder_text};
+use crate::limited::{AnswerLimit, Ending, LimitedClient, LimitedTx, SessionFailure};
+use crate::queue::{DELAY_MAX, LockBounds, StatementError, Unanswered, holder_text};
 
 /// The length of a runner's Ed25519 public key, in bytes.
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -141,9 +152,14 @@ pub enum RegistryError {
     /// No connection could be taken from the pool.
     #[error("no connection to the registry database")]
     Pool(#[source] PoolError),
-    /// The database refused a statement, or the connection failed.
+    /// The database refused a statement, or the connection failed; a lock wait that ran out
+    /// too (SQLSTATE `55P03`).
     #[error("the registry database failed")]
     Query(#[source] tokio_postgres::Error),
+    /// The database did not answer in time, and the connection is closed. A commit, or a single
+    /// write, may have happened all the same ([`RegistryError::may_have_committed`]).
+    #[error("the registry database did not answer")]
+    Unanswered(#[source] Unanswered),
     /// Appending to the job log failed.
     #[error("the job log failed")]
     Log(#[source] PgJobLogError),
@@ -175,6 +191,38 @@ pub enum RegistryError {
     /// Refused before any statement runs.
     #[error("{0} cannot be stored in the registry")]
     OutOfRange(&'static str),
+}
+
+impl RegistryError {
+    /// Whether what the call sent may have been committed all the same: a commit, or a single
+    /// write, that got no answer.
+    pub fn may_have_committed(&self) -> bool {
+        match self {
+            Self::Unanswered(error) => error.may_have_committed(),
+            Self::Log(error) => error.may_have_committed(),
+            _ => false,
+        }
+    }
+}
+
+impl From<StatementError> for RegistryError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Query(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
+}
+
+impl SessionFailure for RegistryError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Query(error) => error.code().is_some(),
+            Self::Log(error) => error.keeps_session(),
+            Self::Pool(_) | Self::Unanswered(_) => false,
+            _ => true,
+        }
+    }
 }
 
 /// A registration token's id.
@@ -304,14 +352,19 @@ fn runner_event(
 pub struct PgRegistry {
     pool: Pool,
     git: GitHost,
+    /// The lock wait and the answer limits of every call.
+    bounds: LockBounds,
 }
 
 impl PgRegistry {
-    /// The registry over `pool`'s database, reading remotes on `github.com`.
+    /// The registry over `pool`'s database, reading remotes on `github.com`, with the job
+    /// queue's default lock wait and answer limits: those of a [`PgJobQueue`](crate::queue::PgJobQueue)
+    /// whose bounds were never set.
     pub fn new(pool: Pool) -> Self {
         Self {
             pool,
             git: GitHost::default(),
+            bounds: LockBounds::default(),
         }
     }
 
@@ -321,21 +374,27 @@ impl PgRegistry {
         self
     }
 
-    /// Opens a READ COMMITTED transaction on `client`.
-    async fn begin(
-        client: &mut deadpool_postgres::Object,
-    ) -> Result<deadpool_postgres::Transaction<'_>, RegistryError> {
-        client
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()
-            .await
-            .map_err(RegistryError::Query)
+    /// This registry under `bounds`: the job queue's, for the runner link on its database.
+    pub(crate) fn with_bounds(self, bounds: LockBounds) -> Self {
+        Self { bounds, ..self }
+    }
+
+    /// A pooled connection that waits for each answer no longer than `limit`.
+    async fn client(&self, limit: AnswerLimit) -> Result<LimitedClient, RegistryError> {
+        let object = self.pool.get().await.map_err(RegistryError::Pool)?;
+        Ok(LimitedClient::new(object, limit))
+    }
+
+    /// Begins a READ COMMITTED transaction under the registry's lock wait, with the longer limit
+    /// when `long` is true.
+    async fn begin(&self, long: bool) -> Result<LimitedTx, RegistryError> {
+        let object = self.pool.get().await.map_err(RegistryError::Pool)?;
+        Ok(LimitedTx::begin(object, &self.bounds.tx_limits(long)).await?)
     }
 
     /// Stores a registration token for `project` whose plaintext is `plaintext`, as its sha256
     /// only, expiring `ttl` after the plane's clock, usable `max_uses` times, giving each runner
-    /// it registers `tags`.
+    /// it registers `tags`. With no answer the token may be stored.
     pub async fn create_token(
         &self,
         project: &ProjectId,
@@ -349,39 +408,37 @@ impl PgRegistry {
             .filter(|uses| *uses > 0)
             .ok_or(RegistryError::OutOfRange("a use limit"))?;
         let sha = sha256_hex(plaintext.as_bytes());
-        let client = self.pool.get().await.map_err(RegistryError::Pool)?;
+        let client = self.client(self.bounds.statement_limit()).await?;
         let row = client
-            .query_one(
+            .autocommit(client.query_one(
                 CREATE_TOKEN,
                 &[&project.0, &sha, &tags, &seconds(ttl), &max_uses],
-            )
-            .await
-            .map_err(RegistryError::Query)?;
+            ))
+            .await?;
         Ok(TokenId(row.get(0)))
     }
 
-    /// Revokes token `token`; true when it was not revoked before.
+    /// Revokes token `token`; true when it was not revoked before. With no answer the token may
+    /// be revoked.
     pub async fn revoke_token(&self, token: TokenId) -> Result<bool, RegistryError> {
-        let client = self.pool.get().await.map_err(RegistryError::Pool)?;
+        let client = self.client(self.bounds.statement_limit()).await?;
         let row = client
-            .query_opt(REVOKE_TOKEN, &[&token.0])
-            .await
-            .map_err(RegistryError::Query)?;
+            .autocommit(client.query_opt(REVOKE_TOKEN, &[&token.0]))
+            .await?;
         Ok(row.is_some())
     }
 
     /// Uses the token whose plaintext is `plaintext` once, in the caller's transaction `tx`,
     /// with one statement. A missing, expired, revoked or used-up token is
     /// [`RegistryError::InvalidToken`]. A rollback of `tx` gives the use back.
-    pub async fn use_token_in(
-        tx: &Transaction<'_>,
+    pub(crate) async fn use_token_in(
+        tx: &LimitedTx,
         plaintext: &str,
     ) -> Result<TokenGrant, RegistryError> {
         let sha = sha256_hex(plaintext.as_bytes());
         let row = tx
             .query_opt(USE_TOKEN, &[&sha])
-            .await
-            .map_err(RegistryError::Query)?
+            .await?
             .ok_or(RegistryError::InvalidToken)?;
         Ok(TokenGrant {
             token: TokenId(row.get(0)),
@@ -395,6 +452,10 @@ impl PgRegistry {
     /// bytes; uses the token; checks every remote against the project's repositories; inserts
     /// the runner's row, `online` with no workers and no instance; and appends a
     /// `runner_registered` event about it to the job log. Any refusal rolls everything back.
+    ///
+    /// A commit that got no answer may have happened ([`RegistryError::may_have_committed`]),
+    /// so the same registration tried again blindly may be refused with
+    /// [`RegistryError::RunnerExists`]: the runner is registered already, by the first try.
     pub async fn register(&self, registration: Registration) -> Result<Registered, RegistryError> {
         let Registration {
             runner,
@@ -412,59 +473,56 @@ impl PgRegistry {
         }
         let protocol_minor = i32::try_from(protocol_minor)
             .map_err(|_| RegistryError::OutOfRange("a protocol minor version"))?;
-        let mut client = self.pool.get().await.map_err(RegistryError::Pool)?;
-        let tx = Self::begin(&mut client).await?;
-        let exists: bool = tx
-            .query_one(RUNNER_EXISTS, &[&runner.0])
-            .await
-            .map_err(RegistryError::Query)?
-            .get(0);
-        if exists {
-            return Err(RegistryError::RunnerExists(runner));
-        }
-        let grant = Self::use_token_in(&tx, &token).await?;
-        let repositories = repositories_in(&tx, &grant.project).await?;
-        check_against(&self.git, &repositories, &remotes)?;
-        let inserted = tx
-            .query_opt(
-                INSERT_RUNNER,
-                &[
-                    &runner.0,
-                    &grant.project.0,
-                    &public_key,
-                    &host,
-                    &protocol_minor,
-                    &grant.tags,
-                ],
+        let tx = self.begin(false).await?;
+        let registered = async {
+            let exists: bool = tx.query_one(RUNNER_EXISTS, &[&runner.0]).await?.get(0);
+            if exists {
+                return Err(RegistryError::RunnerExists(runner.clone()));
+            }
+            let grant = Self::use_token_in(&tx, &token).await?;
+            let repositories = repositories_in(&tx, &grant.project).await?;
+            check_against(&self.git, &repositories, &remotes)?;
+            let inserted = tx
+                .query_opt(
+                    INSERT_RUNNER,
+                    &[
+                        &runner.0,
+                        &grant.project.0,
+                        &public_key,
+                        &host,
+                        &protocol_minor,
+                        &grant.tags,
+                    ],
+                )
+                .await?;
+            if inserted.is_none() {
+                return Err(RegistryError::RunnerExists(runner.clone()));
+            }
+            let body = json!({
+                "token": grant.token.0,
+                "host": host,
+                "protocol_minor": protocol_minor,
+                "tags": grant.tags,
+            });
+            PgJobLog::append_in(
+                &tx,
+                runner_event(
+                    &runner,
+                    Some(grant.project.clone()),
+                    RUNNER_REGISTERED,
+                    &body,
+                ),
             )
             .await
-            .map_err(RegistryError::Query)?;
-        if inserted.is_none() {
-            return Err(RegistryError::RunnerExists(runner));
+            .map_err(RegistryError::Log)?;
+            Ok(Ending::Commit(Registered {
+                runner: runner.clone(),
+                project: grant.project,
+                tags: grant.tags,
+            }))
         }
-        let body = json!({
-            "token": grant.token.0,
-            "host": host,
-            "protocol_minor": protocol_minor,
-            "tags": grant.tags,
-        });
-        PgJobLog::append_in(
-            &tx,
-            runner_event(
-                &runner,
-                Some(grant.project.clone()),
-                RUNNER_REGISTERED,
-                &body,
-            ),
-        )
-        .await
-        .map_err(RegistryError::Log)?;
-        tx.commit().await.map_err(RegistryError::Query)?;
-        Ok(Registered {
-            runner,
-            project: grant.project,
-            tags: grant.tags,
-        })
+        .await;
+        tx.end(registered).await
     }
 
     /// Checks every one of `remotes` against the repositories of `runner`'s project, as a
@@ -476,19 +534,17 @@ impl PgRegistry {
         runner: &RunnerId,
         remotes: &[String],
     ) -> Result<ProjectId, RegistryError> {
-        let client = self.pool.get().await.map_err(RegistryError::Pool)?;
+        let client = self.client(self.bounds.statement_limit()).await?;
         let project: Option<String> = client
             .query_opt(RUNNER_PROJECT, &[&runner.0])
-            .await
-            .map_err(RegistryError::Query)?
+            .await?
             .map(|row| row.get(0));
         let Some(project) = project.map(ProjectId) else {
             return Err(RegistryError::UnknownRunner(runner.clone()));
         };
         let repositories: Vec<(String, String)> = client
             .query(PROJECT_REPOSITORIES, &[&project.0])
-            .await
-            .map_err(RegistryError::Query)?
+            .await?
             .iter()
             .map(|row| (row.get(0), row.get(1)))
             .collect();
@@ -501,11 +557,8 @@ impl PgRegistry {
         &self,
         runner: &RunnerId,
     ) -> Result<Option<RunnerRegistration>, RegistryError> {
-        let client = self.pool.get().await.map_err(RegistryError::Pool)?;
-        let row = client
-            .query_opt(RUNNER_REGISTRATION, &[&runner.0])
-            .await
-            .map_err(RegistryError::Query)?;
+        let client = self.client(self.bounds.statement_limit()).await?;
+        let row = client.query_opt(RUNNER_REGISTRATION, &[&runner.0]).await?;
         Ok(row.map(|row| RunnerRegistration {
             project: ProjectId(row.get(0)),
             revoked: row.get(1),
@@ -518,29 +571,26 @@ impl PgRegistry {
     /// runner; false, having written nothing, when it was revoked already.
     /// [`RegistryError::UnknownRunner`] for a runner that is not registered.
     pub async fn revoke_runner(&self, runner: &RunnerId) -> Result<bool, RegistryError> {
-        let mut client = self.pool.get().await.map_err(RegistryError::Pool)?;
-        let tx = Self::begin(&mut client).await?;
-        let project: Option<String> = tx
-            .query_opt(LOCK_RUNNER, &[&runner.0])
+        let tx = self.begin(false).await?;
+        let revoked = async {
+            let project: Option<String> = tx
+                .query_opt(LOCK_RUNNER, &[&runner.0])
+                .await?
+                .ok_or_else(|| RegistryError::UnknownRunner(runner.clone()))?
+                .get(0);
+            if tx.query_opt(REVOKE_RUNNER, &[&runner.0]).await?.is_none() {
+                return Ok(Ending::Rollback(false));
+            }
+            PgJobLog::append_in(
+                &tx,
+                runner_event(runner, project.map(ProjectId), RUNNER_REVOKED, &json!({})),
+            )
             .await
-            .map_err(RegistryError::Query)?
-            .ok_or_else(|| RegistryError::UnknownRunner(runner.clone()))?
-            .get(0);
-        let revoked = tx
-            .query_opt(REVOKE_RUNNER, &[&runner.0])
-            .await
-            .map_err(RegistryError::Query)?;
-        if revoked.is_none() {
-            return Ok(false);
+            .map_err(RegistryError::Log)?;
+            Ok(Ending::Commit(true))
         }
-        PgJobLog::append_in(
-            &tx,
-            runner_event(runner, project.map(ProjectId), RUNNER_REVOKED, &json!({})),
-        )
-        .await
-        .map_err(RegistryError::Log)?;
-        tx.commit().await.map_err(RegistryError::Query)?;
-        Ok(true)
+        .await;
+        tx.end(revoked).await
     }
 
     /// Records `capabilities` as `runner`'s latest, in one transaction under the runner row's
@@ -556,34 +606,34 @@ impl PgRegistry {
         capabilities: &Value,
     ) -> Result<bool, RegistryError> {
         let text = capabilities.to_string();
-        let mut client = self.pool.get().await.map_err(RegistryError::Pool)?;
-        let tx = Self::begin(&mut client).await?;
-        let row = tx
-            .query_opt(LOCK_RUNNER, &[&runner.0])
+        let tx = self.begin(false).await?;
+        let recorded = async {
+            let row = tx
+                .query_opt(LOCK_RUNNER, &[&runner.0])
+                .await?
+                .ok_or_else(|| RegistryError::UnknownRunner(runner.clone()))?;
+            if row.get::<_, bool>(1) {
+                return Err(RegistryError::Revoked(runner.clone()));
+            }
+            let project: Option<String> = row.get(0);
+            let Some(row) = tx
+                .query_opt(RECORD_CAPABILITIES, &[&runner.0, &text])
+                .await?
+            else {
+                return Ok(Ending::Rollback(false));
+            };
+            let sha: String = row.get(0);
+            let body = json!({ "hello_sha256": sha, "capabilities": capabilities });
+            PgJobLog::append_in(
+                &tx,
+                runner_event(runner, project.map(ProjectId), CAPABILITIES_CHANGED, &body),
+            )
             .await
-            .map_err(RegistryError::Query)?
-            .ok_or_else(|| RegistryError::UnknownRunner(runner.clone()))?;
-        if row.get::<_, bool>(1) {
-            return Err(RegistryError::Revoked(runner.clone()));
+            .map_err(RegistryError::Log)?;
+            Ok(Ending::Commit(true))
         }
-        let project: Option<String> = row.get(0);
-        let Some(row) = tx
-            .query_opt(RECORD_CAPABILITIES, &[&runner.0, &text])
-            .await
-            .map_err(RegistryError::Query)?
-        else {
-            return Ok(false);
-        };
-        let sha: String = row.get(0);
-        let body = json!({ "hello_sha256": sha, "capabilities": capabilities });
-        PgJobLog::append_in(
-            &tx,
-            runner_event(runner, project.map(ProjectId), CAPABILITIES_CHANGED, &body),
-        )
-        .await
-        .map_err(RegistryError::Log)?;
-        tx.commit().await.map_err(RegistryError::Query)?;
-        Ok(true)
+        .await;
+        tx.end(recorded).await
     }
 
     /// Deletes every runner last seen more than `retention` before the plane's clock that no
@@ -591,59 +641,92 @@ impl PgRegistry {
     /// one `runner_removed` event for each to the job log, after the delete, in one
     /// transaction. Gives how many it deleted. The job log's acknowledgement watermarks are
     /// left as they are. A revoked runner is kept, so its revocation is never undone and its id
-    /// is never registered again.
+    /// is never registered again. Each answer is waited for no longer than the longer limit.
     pub async fn prune_offline(&self, retention: Duration) -> Result<u64, RegistryError> {
-        let mut client = self.pool.get().await.map_err(RegistryError::Pool)?;
-        let tx = Self::begin(&mut client).await?;
-        let mut removed: Vec<(String, Option<String>)> = tx
-            .query(PRUNE_OFFLINE, &[&seconds(retention)])
-            .await
-            .map_err(RegistryError::Query)?
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
-        removed.sort();
-        for (runner, project) in &removed {
-            PgJobLog::append_in(
-                &tx,
-                runner_event(
-                    &RunnerId(runner.clone()),
-                    project.clone().map(ProjectId),
-                    RUNNER_REMOVED,
-                    &json!({ "reason": "offline" }),
-                ),
-            )
-            .await
-            .map_err(RegistryError::Log)?;
+        let tx = self.begin(true).await?;
+        let pruned = async {
+            let mut removed: Vec<(String, Option<String>)> = tx
+                .query(PRUNE_OFFLINE, &[&seconds(retention)])
+                .await?
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect();
+            removed.sort();
+            for (runner, project) in &removed {
+                PgJobLog::append_in(
+                    &tx,
+                    runner_event(
+                        &RunnerId(runner.clone()),
+                        project.clone().map(ProjectId),
+                        RUNNER_REMOVED,
+                        &json!({ "reason": "offline" }),
+                    ),
+                )
+                .await
+                .map_err(RegistryError::Log)?;
+            }
+            Ok(Ending::Commit(removed.len() as u64))
         }
-        tx.commit().await.map_err(RegistryError::Query)?;
-        Ok(removed.len() as u64)
+        .await;
+        tx.end(pruned).await
     }
 }
 
 /// The repositories of `project`, read in `tx`.
 async fn repositories_in(
-    tx: &Transaction<'_>,
+    tx: &LimitedTx,
     project: &ProjectId,
 ) -> Result<Vec<(String, String)>, RegistryError> {
     Ok(tx
         .query(PROJECT_REPOSITORIES, &[&project.0])
-        .await
-        .map_err(RegistryError::Query)?
+        .await?
         .iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect())
 }
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CREATE_TOKEN, INSERT_RUNNER, LOCK_RUNNER, PROJECT_REPOSITORIES, PRUNE_OFFLINE,
+        CREATE_TOKEN, INSERT_RUNNER, LOCK_RUNNER, PROJECT_REPOSITORIES, PRUNE_OFFLINE, PgRegistry,
         RECORD_CAPABILITIES, REVOKE_RUNNER, REVOKE_TOKEN, RUNNER_EXISTS, RUNNER_PROJECT,
         RUNNER_REGISTRATION, Registration, RegistryError, USE_TOKEN, check_against,
     };
+    use std::collections::BTreeMap;
+
+    use deadpool_postgres::{Manager, Pool};
+    use tokio_postgres::NoTls;
+
+    use crate::queue::{LockReport, PgJobQueue};
     use mintswarm_domain::hosting::GitHost;
     use mintswarm_domain::ids::RunnerId;
+
+    /// `serve` builds its registry with [`PgRegistry::new`] and its queue with
+    /// `PgJobQueue::new`, adding only priority settings and a lock report, so the registry's
+    /// transactions take the same limits as the queue's, as the runner link's registry does.
+    #[test]
+    fn a_new_registry_has_the_limits_of_the_queue_serve_builds() {
+        let pool = Pool::builder(Manager::new(tokio_postgres::Config::new(), NoTls))
+            .build()
+            .expect("the pool settings are valid");
+        let registry = PgRegistry::new(pool.clone());
+        let queue = PgJobQueue::new(pool)
+            .with_priority(BTreeMap::new())
+            .with_lock_report(LockReport::new(|_| {}));
+        for long in [false, true] {
+            let ours = registry.bounds.tx_limits(long);
+            let its = queue.bounds().tx_limits(long);
+            assert_eq!(ours.lock_wait(), its.lock_wait(), "long {long}");
+            assert_eq!(ours.answer(), its.answer(), "long {long}");
+        }
+        assert_eq!(
+            registry.bounds.statement_limit().duration(),
+            queue.bounds().statement_limit().duration()
+        );
+    }
 
     #[test]
     fn a_registration_never_prints_its_token() {
