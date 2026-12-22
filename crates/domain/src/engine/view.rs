@@ -274,10 +274,17 @@ impl<'a> RunView<'a> {
     }
 
     /// The resources: the state's, oldest first, with the owner the plan gives them, then those
-    /// the plan records, in its order.
+    /// the plan records, in its order. A resource that the plan retires is left out, so a
+    /// retirement takes effect within its own plan.
     pub(super) fn resources(&self) -> impl Iterator<Item = SeenResource<'a>> + use<'a> {
         let moved = &self.plan.moved;
-        let stored = self.state.resources.iter().map(|resource| {
+        let retired = &self.plan.retired;
+        let kept = self
+            .state
+            .resources
+            .iter()
+            .filter(move |resource| !retired.contains(&resource.id));
+        let stored = kept.map(|resource| {
             let changed = moved.iter().rfind(|(id, _)| *id == resource.id);
             SeenResource {
                 id: ResourceRef::Stored(resource.id.clone()),
@@ -297,6 +304,25 @@ impl<'a> RunView<'a> {
                 owner: resource.owner.clone(),
             });
         stored.chain(planned)
+    }
+
+    /// The frame and the place of the result that made `resource`; `None` when no result names
+    /// it.
+    pub(super) fn maker(&self, resource: &ResourceRef) -> Option<(FrameRef, &'a CallPlace)> {
+        match resource {
+            ResourceRef::Stored(id) => self
+                .state
+                .results
+                .iter()
+                .find(|result| result.made.contains(id))
+                .map(|result| (FrameRef::Stored(result.frame.clone()), &result.place)),
+            ResourceRef::New(index) => self
+                .plan
+                .results
+                .iter()
+                .find(|result| result.made.contains(index))
+                .map(|result| (result.frame.clone(), &result.place)),
+        }
     }
 
     /// The revisions: the state's, with the validity the plan gives them, then the plan's own.

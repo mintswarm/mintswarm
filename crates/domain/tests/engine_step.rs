@@ -14,6 +14,7 @@ fn the_step_reads_no_clock_id_source_or_io() {
         include_str!("../src/engine/step.rs"),
         include_str!("../src/engine/walk.rs"),
         include_str!("../src/engine/control.rs"),
+        include_str!("../src/engine/rewind.rs"),
     ];
     let tokens = [
         "std::time",

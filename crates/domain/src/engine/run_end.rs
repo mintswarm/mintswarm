@@ -8,13 +8,13 @@
 //! rule that refuses leaves the plan as it was.
 
 use super::ending::{
-    ASSIGN, EndingError, Endings, atomically, delete, in_rewind, in_rewind_chain, set_owner,
-    set_state,
+    ASSIGN, EndingError, Endings, atomically, delete, in_rewind_chain, set_owner, set_state,
 };
 use super::plan::{
     DeletionReason, EdgeEnd, EdgeReason, FrameRef, JobRef, NewEdge, NewJob, Plan, PlannedWork,
 };
 use super::results::committed_merges;
+use super::rewind;
 use super::state::{Cause, Closing, FrameStatus, InteractionKind, LiveWork, Owner, RunEnding};
 use super::view::{ResourceRef, RunView};
 use crate::ids::{FrameId, JobId};
@@ -161,7 +161,10 @@ impl<'a> Endings<'a> {
             HandedTo::Uncaught(status) => new_escalation(plan, Cause::Uncaught { status }),
         };
         let view = self.view(plan);
-        let running = self.running_rewind(&view);
+        let running = match rewind::running(&view, self.finished)? {
+            Some(chain) => rewind::resources(&view, &chain)?,
+            None => Vec::new(),
+        };
         let mut moved = Vec::new();
         for resource in view.resources() {
             let kept = match &resource.owner {
@@ -172,7 +175,7 @@ impl<'a> Endings<'a> {
                         || in_rewind_chain(&view, &FrameRef::Stored(frame.clone()))
                 }
             };
-            if !kept && running.as_ref() != Some(&resource.id) {
+            if !kept && !running.contains(&resource.id) {
                 moved.push(resource.id);
             }
         }
@@ -320,34 +323,6 @@ impl<'a> Endings<'a> {
             .iter()
             .any(|job| matches!(job.work, PlannedWork::Call { .. }));
         owned || live || planned
-    }
-
-    /// The resource whose rewind is running: while a live job of a rewind chain exists, the
-    /// newest resource that an abandoned frame owns, an assignment excepted. Rewinds run one at a
-    /// time, the newest first, and a resource is retired only when its whole chain has ended. The
-    /// finished job is not running, as for the other live jobs the rules read.
-    fn running_rewind(&self, view: &RunView<'_>) -> Option<ResourceRef> {
-        let running = self.state.jobs.iter().any(|job| match &job.work {
-            LiveWork::Call { frame, place, .. } => {
-                self.finished != Some(&job.id)
-                    && !deleted(view.plan, &job.id)
-                    && (in_rewind(place) || in_rewind_chain(view, &FrameRef::Stored(frame.clone())))
-            }
-            _ => false,
-        });
-        if !running {
-            return None;
-        }
-        view.resources()
-            .filter(|resource| resource.effect != ASSIGN)
-            .filter(|resource| match &resource.owner {
-                Owner::Frame(frame) => view
-                    .frame(&FrameRef::Stored(frame.clone()))
-                    .is_some_and(|seen| seen.state.status == FrameStatus::Abandoned),
-                Owner::Interaction(_) | Owner::WorkItem => false,
-            })
-            .last()
-            .map(|resource| resource.id)
     }
 }
 

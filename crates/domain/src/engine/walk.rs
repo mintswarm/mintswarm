@@ -4,14 +4,16 @@
 //! before.
 
 use super::bind::{Binding, bind};
-use super::ending::{Endings, set_state};
+use super::ending::{Endings, in_rewind, set_state};
 use super::guard::{ExceededEnd, GuardError};
 use super::invocation::{Advanced, Invocations};
 use super::plan::{FrameRef, NewFrame, Plan, PlannedResult};
 use super::record::record_copies;
 use super::revision::RevisionRef;
+use super::rewind::{self, Chain};
 use super::state::{EnteredBy, FrameState, PreviousRun, ResultEnd, RunState};
 use super::step::{StepError, is_human_action};
+use super::view::ResourceRef;
 use super::view::{RunView, ViewError};
 use crate::ids::JobId;
 use crate::pipeline::call::ChainEntry;
@@ -104,6 +106,17 @@ pub(super) enum Item {
         /// The outcome.
         outcome: Outcome,
     },
+    /// A status leaves the rewind chain `chain`, which has failed.
+    Failed(Failed),
+}
+
+/// A rewind chain that a status has left: the step's end phase escalates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Failed {
+    /// The chain.
+    pub(super) chain: Chain,
+    /// The status.
+    pub(super) status: StatusKey,
 }
 
 impl<'a> Walk<'a> {
@@ -225,13 +238,17 @@ impl<'a> Walk<'a> {
         })
     }
 
-    /// Runs the work list from `first` until the plan reaches a wait.
-    pub(super) fn run(&self, plan: &mut Plan, first: Item) -> Result<(), StepError> {
+    /// Runs the work list from `first` until the plan reaches a wait, and gives the rewind chain
+    /// that a status has left, if one has.
+    pub(super) fn run(&self, plan: &mut Plan, first: Item) -> Result<Option<Failed>, StepError> {
         let mut next = Some(first);
         while let Some(item) = next {
+            if let Item::Failed(failed) = item {
+                return Ok(Some(failed));
+            }
             next = self.item(plan, item)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn item(&self, plan: &mut Plan, item: Item) -> Result<Option<Item>, StepError> {
@@ -257,6 +274,7 @@ impl<'a> Walk<'a> {
             Item::Out { frame, status } => self.out(plan, frame, status),
             Item::Site { frame, position } => self.site(plan, frame, position),
             Item::Leave { frame, outcome } => self.leave(plan, frame, outcome),
+            Item::Failed(failed) => Ok(Some(Item::Failed(failed))),
         }
     }
 
@@ -373,7 +391,8 @@ impl<'a> Walk<'a> {
     }
 
     /// The status of the call at `place` passes up: a hook's ends its holder's batch and becomes
-    /// the holder's status, and any other call's leaves the call list that holds it.
+    /// the holder's status, a rewind chain's call's leaves the chain, which has then failed, and
+    /// any other call's leaves the call list that holds it.
     fn up(
         &self,
         plan: &mut Plan,
@@ -386,6 +405,12 @@ impl<'a> Walk<'a> {
                 self.invocations()
                     .fail_batch(plan, &frame, &holder, status)?,
             ),
+            None if in_rewind(&place) => {
+                let unknown = || PlaceError::UnknownStep(place.steps.len());
+                let (chain, _) =
+                    rewind::root(&self.view(plan), &frame, &place)?.ok_or_else(unknown)?;
+                Item::Failed(Failed { chain, status })
+            }
             None => Item::Out { frame, status },
         })
     }
@@ -507,15 +532,32 @@ impl<'a> Walk<'a> {
             PlaceChain::Exceeded { .. } => {
                 Some(self.past_root(plan, &frame, &holder, ExceededEnd::FallThrough)?)
             }
-            // The step runs no hook chain itself, and timeout and rewind chains are their own
-            // steps'.
+            PlaceChain::Rewind { .. } => {
+                let chain = rewind::chain_at(&self.view(plan), &frame, holder)?;
+                self.retire(plan, &chain)?;
+                None
+            }
+            // The step runs no hook chain itself, and timeout chains are their own steps'.
             PlaceChain::SiteBefore
             | PlaceChain::SiteAfter { .. }
             | PlaceChain::ActionBefore
             | PlaceChain::ActionAfter { .. }
-            | PlaceChain::Timeout(_)
-            | PlaceChain::Rewind { .. } => None,
+            | PlaceChain::Timeout(_) => None,
         })
+    }
+
+    /// The rewind chain `chain` has ended: the resources it undoes are retired, their rows to be
+    /// deleted. A resource that the same plan records has no row yet, and stays.
+    pub(super) fn retire(&self, plan: &mut Plan, chain: &Chain) -> Result<(), StepError> {
+        let resources = rewind::resources(&self.view(plan), chain)?;
+        for resource in resources {
+            if let ResourceRef::Stored(id) = resource
+                && !plan.retired.contains(&id)
+            {
+                plan.retired.push(id);
+            }
+        }
+        Ok(())
     }
 
     /// Control moves past the root of a chain of the call at `holder` in `frame`: the frame's own

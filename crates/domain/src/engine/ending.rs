@@ -267,7 +267,8 @@ impl<'a> Endings<'a> {
 
     /// Who owns what a late job of `frame` made with the effect `effect`.
     ///
-    /// An assignment goes to the job's own frame, where it is due for release. Anything else goes
+    /// An assignment goes to the job's own frame, where it is due for release. Anything that a job
+    /// of a rewind chain's frame made goes to the work item, since nothing undoes a rewind. Anything else goes
     /// up from the frame while the frame has left: the first frame that is active or abandoned
     /// owns it, so an abandoned one has it undone. Above a root frame that has left, the heir of
     /// the closing value owns it, the plan's before the state's.
@@ -282,6 +283,9 @@ impl<'a> Endings<'a> {
             view.frame(&FrameRef::Stored(frame.clone()))
                 .ok_or_else(|| ViewError::UnknownFrame(FrameRef::Stored(frame.clone())))?;
             return Ok(Owner::Frame(frame.clone()));
+        }
+        if in_rewind_chain(&view, &FrameRef::Stored(frame.clone())) {
+            return Ok(Owner::WorkItem);
         }
         let mut at = frame.clone();
         for _ in 0..=view.frames().count() {

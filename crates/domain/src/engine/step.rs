@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use super::bind::BindError;
+use super::bind::{BindError, Bound};
 use super::ending::{ASSIGN, EndingError};
 use super::guard::GuardError;
 use super::invocation::{InvocationError, JobEnd, JobResult};
@@ -17,16 +17,21 @@ use super::plan::{
     PlannedResult, PlannedWork, Reopening,
 };
 use super::record::{Ended, RecordError, record_outputs};
+use super::rewind::{self, Chain, RewindJob, Unmade};
 use super::state::RunState;
 use super::state::{
     InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, ReportedFact, ResultEnd,
 };
-use super::view::ViewError;
-use super::walk::{Item, Walk, hook_holder};
-use crate::ids::{FrameId, JobId};
-use crate::pipeline::StatusKey;
+use super::view::{ResourceRef, ViewError};
+use super::walk::{Failed, Item, Walk, hook_holder};
+use crate::ids::{FrameId, JobId, ResourceId};
 use crate::pipeline::action::ActionImpl;
+use crate::pipeline::builtins::Executor;
 use crate::pipeline::load::{CallPlace, CompiledProgram, PlaceChain, PlaceError};
+use crate::pipeline::{Outcome, StatusKey};
+
+/// The one outcome a default rewind declares, until the built-ins' rewinds give theirs (#1249).
+const DONE: &str = "done";
 
 /// What has just finished, the input of a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +103,9 @@ pub enum StepError {
     /// The job that spent its retries is a call job, whose spent retries arrive as its `failed`
     /// status.
     InCall(JobId),
+    /// A resource is still to be undone, yet no recorded result names it as made, so nothing
+    /// can undo it; `None` names one the plan records.
+    Unmade(Option<ResourceId>),
 }
 
 impl fmt::Display for StepError {
@@ -114,6 +122,10 @@ impl fmt::Display for StepError {
             StepError::InCall(job) => write!(
                 f,
                 "the job {job:?} is a call job, whose spent retries are its `failed` status"
+            ),
+            StepError::Unmade(resource) => write!(
+                f,
+                "no recorded result made the resource {resource:?}, which is still to be undone"
             ),
         }
     }
@@ -166,6 +178,16 @@ impl From<RecordError> for StepError {
 impl From<ViewError> for StepError {
     fn from(error: ViewError) -> StepError {
         StepError::View(error)
+    }
+}
+
+impl From<Unmade> for StepError {
+    fn from(error: Unmade) -> StepError {
+        match error {
+            Unmade::View(error) => StepError::View(error),
+            Unmade::Resource(ResourceRef::Stored(id)) => StepError::Unmade(Some(id)),
+            Unmade::Resource(ResourceRef::New(_)) => StepError::Unmade(None),
+        }
     }
 }
 
@@ -262,11 +284,14 @@ impl<'a> Inputs<'a> {
             return Err(StepError::UnknownJob(end.job.clone()));
         };
         if *late {
-            return self.late(plan, end, frame, place, *assessment);
+            return self.late(plan, end, live, frame, place, *assessment);
         }
         let mut end = end.clone();
         let walk = self.walk(Some(&live.id));
         let stored = FrameRef::Stored(frame.clone());
+        if !assessment && rewind::is_default_place(&walk.view(plan), &stored, place)? {
+            return self.default_rewind(plan, &walk, live, &end, frame, place);
+        }
         let mut unknown = None;
         if !assessment {
             self.give_owners(&walk, plan, &mut end, frame, place)?;
@@ -292,9 +317,87 @@ impl<'a> Inputs<'a> {
                 }
             }
         }
-        walk.run(plan, Item::Advanced(advanced))?;
-        self.link_successors(plan, live);
-        Ok(())
+        let failed = walk.run(plan, Item::Advanced(advanced))?;
+        self.link_successors(plan, live)?;
+        self.end_phase(plan, &walk, Some(live), failed)
+    }
+
+    /// The job of a default rewind has ended. It records its result, and neither the routing of
+    /// the call it undoes nor that call's hooks apply. A default rewind declares only `done`,
+    /// which retires what it undoes; any other outcome is the status `failed`, and a status is a
+    /// failed rewind. What the job made goes to the work item, an `assign` resource to the job's
+    /// frame, and each escalation it reported blocks `release`.
+    fn default_rewind(
+        &self,
+        plan: &mut Plan,
+        walk: &Walk<'_>,
+        live: &LiveJob,
+        end: &JobEnd,
+        frame: &FrameId,
+        place: &CallPlace,
+    ) -> Result<(), StepError> {
+        plan.finished = Some(Fate::Ended);
+        let stored = FrameRef::Stored(frame.clone());
+        let holder = place.holder(place.steps.len() - 1);
+        let chain = rewind::chain_at(&walk.view(plan), &stored, holder)?;
+        let path = walk.placed(plan, &stored, place)?.path;
+        let mut result = PlannedResult {
+            frame: stored,
+            place: place.clone(),
+            path,
+            end: failed_end(StatusKey::Failed),
+            read: end.bindings.read(),
+            produced: Vec::new(),
+            made: Vec::new(),
+            facts: Vec::new(),
+            late: false,
+        };
+        let mut status = Some(StatusKey::Failed);
+        match &end.result {
+            JobResult::Outcome {
+                outcome,
+                facts,
+                made,
+                ..
+            } => {
+                let first = plan.resources.len();
+                for resource in made {
+                    let owner = if resource.effect == ASSIGN {
+                        Owner::Frame(frame.clone())
+                    } else {
+                        Owner::WorkItem
+                    };
+                    plan.resources.push(NewResource {
+                        owner,
+                        ..resource.clone()
+                    });
+                }
+                result.made = (first..plan.resources.len()).collect();
+                result.facts = facts.clone();
+                if *outcome == Outcome::parse(DONE).expect("`done` is an outcome") {
+                    result.end = ResultEnd::Outcome(outcome.clone());
+                    status = None;
+                }
+            }
+            JobResult::Status(key) => {
+                result.end = failed_end(*key);
+                status = Some(*key);
+            }
+            // A built-in's undo runs on the plane and never suspends; a suspension is no end it
+            // declares.
+            JobResult::Suspended => {}
+        }
+        let facts = result.facts.clone();
+        plan.results.push(result);
+        self.escalated(plan, &facts);
+        let failed = match status {
+            None => {
+                walk.retire(plan, &chain)?;
+                None
+            }
+            Some(status) => Some(Failed { chain, status }),
+        };
+        self.end_phase(plan, walk, Some(live), failed)
     }
 
     /// An outcome that the program does not resolve for the job's call is the status `failed`,
@@ -333,7 +436,9 @@ impl<'a> Inputs<'a> {
     }
 
     /// Gives each resource the job made its owner: an assignment its human call's own job, as an
-    /// interaction, while that job is live, and everything else the job's frame.
+    /// interaction, while that job is live, else the job's frame; anything else the work item when
+    /// the job belongs to a rewind chain, since nothing undoes a rewind, and the job's frame
+    /// otherwise.
     fn give_owners(
         &self,
         walk: &Walk<'_>,
@@ -349,9 +454,12 @@ impl<'a> Inputs<'a> {
             return Ok(());
         }
         let interaction = self.assigning_call(walk, plan, frame, place)?;
+        let stored = FrameRef::Stored(frame.clone());
+        let rewinding = rewind::root(&walk.view(plan), &stored, place)?.is_some();
         for resource in made.iter_mut() {
             resource.owner = match (&interaction, resource.effect == ASSIGN) {
                 (Some(job), true) => Owner::Interaction(JobRef::Live(job.clone())),
+                (_, false) if rewinding => Owner::WorkItem,
                 _ => Owner::Frame(frame.clone()),
             };
         }
@@ -426,8 +534,8 @@ impl<'a> Inputs<'a> {
     /// The last call jobs the step planned, those no other planned call job waits for, block
     /// each live job that the finished job `live` blocked, but the item's `release` and the jobs
     /// the plan deletes: the calls of a hook's own routing run before the next element of its
-    /// batch.
-    fn link_successors(&self, plan: &mut Plan, live: &LiveJob) {
+    /// batch. A planned assignment release is no such job, since only an `assign` waits for it.
+    fn link_successors(&self, plan: &mut Plan, live: &LiveJob) -> Result<(), StepError> {
         let successors: Vec<&JobId> =
             live.blocks
                 .iter()
@@ -438,12 +546,15 @@ impl<'a> Inputs<'a> {
                 })
                 .collect();
         if successors.is_empty() {
-            return;
+            return Ok(());
         }
+        let releases = self.planned_releases(plan)?;
         let is_call = |index: usize| {
-            plan.jobs
-                .get(index)
-                .is_some_and(|job| matches!(job.work, PlannedWork::Call { .. }))
+            !releases.contains(&index)
+                && plan
+                    .jobs
+                    .get(index)
+                    .is_some_and(|job| matches!(job.work, PlannedWork::Call { .. }))
         };
         let tails: Vec<usize> = (0..plan.jobs.len())
             .filter(|index| is_call(*index))
@@ -466,22 +577,53 @@ impl<'a> Inputs<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The indices of the assignment releases the plan inserts.
+    fn planned_releases(&self, plan: &Plan) -> Result<Vec<usize>, StepError> {
+        let view = self.walk(None).view(plan);
+        let mut found = Vec::new();
+        for (job, chain, _) in rewind::jobs(&view, None)? {
+            if let RewindJob::New(index) = job
+                && rewind::is_release(&view, &chain)?
+            {
+                found.push(index);
+            }
+        }
+        Ok(found)
     }
 
     /// A late job has ended: its result is recorded, marked late, what it made goes where its
-    /// frame's resources went, and no call is planned. A late human call's own job that ends
-    /// with an outcome or a status gives what it owns to its frame. Each escalation the late
-    /// result names blocks the item's `release`, as an on-time one does. An assessment's late
-    /// end records nothing, since its call is no longer wanted.
+    /// frame's resources went, and no call of the run's own is planned. A late human call's own
+    /// job that ends with an outcome or a status gives what it owns to its frame. Each escalation
+    /// the late result names blocks the item's `release`, as an on-time one does. An
+    /// assessment's late end records nothing, since its call is no longer wanted. Then the end
+    /// phase runs, which may plan a rewind or a release, or close the run.
     fn late(
         &self,
         plan: &mut Plan,
         end: &JobEnd,
+        live: &LiveJob,
         frame: &FrameId,
         place: &CallPlace,
         assessment: bool,
     ) -> Result<(), StepError> {
         let walk = self.walk(Some(&end.job));
+        self.late_result(plan, &walk, end, frame, place, assessment)?;
+        self.end_phase(plan, &walk, Some(live), None)
+    }
+
+    /// Records what a late job made, as [`Self::late`] says.
+    fn late_result(
+        &self,
+        plan: &mut Plan,
+        walk: &Walk<'_>,
+        end: &JobEnd,
+        frame: &FrameId,
+        place: &CallPlace,
+        assessment: bool,
+    ) -> Result<(), StepError> {
         let endings = walk.endings();
         plan.finished = Some(Fate::Ended);
         if assessment {
@@ -579,11 +721,14 @@ impl<'a> Inputs<'a> {
     /// A person has answered the escalation `escalation`, and gives whether the answer is refused
     /// because the run is closing.
     ///
-    /// The escalation is waited for when it blocks a job other than the item's `release`: each
-    /// such job is re-opened with its attempts reset, whether or not the run is closing. One that
-    /// nothing waits for ends, and what it owns goes to the frame of the `escalate` call that
-    /// raised it; while the run is closing it may hold the run's resources, so its answer is
-    /// refused instead.
+    /// A failed rewind's escalation, the one that blocks a job of a rewind chain, ends, also while
+    /// the run is closing, and re-opens nothing: the jobs it blocks have never run, and its
+    /// chain's rerun, planned behind it, becomes ready as its edges go. Any other escalation is
+    /// waited for when it blocks a job other than the item's `release`: each such job is re-opened
+    /// with its attempts reset, whether or not the run is closing. One that nothing waits for
+    /// ends, and what it owns goes to the frame of the `escalate` call that raised it; while the
+    /// run is closing it may hold the run's resources, so its answer is refused instead. The end
+    /// phase follows a taken answer.
     fn escalation(
         &self,
         plan: &mut Plan,
@@ -593,6 +738,12 @@ impl<'a> Inputs<'a> {
         let live = self.live(escalation)?;
         if live.work != LiveWork::Interaction(Some(InteractionKind::Escalation)) {
             return Err(StepError::NotAnEscalation(escalation.clone()));
+        }
+        let walk = self.walk(Some(escalation));
+        if rewind::failed_by(&walk.view(plan), escalation)?.is_some() {
+            plan.finished = Some(Fate::Ended);
+            self.end_phase(plan, &walk, None, None)?;
+            return Ok(false);
         }
         let waiting: Vec<&JobId> = live
             .blocks
@@ -623,11 +774,379 @@ impl<'a> Inputs<'a> {
         if waiting.is_empty()
             && let Some(frame) = self.raised_in(escalation)
         {
-            self.walk(Some(escalation))
-                .endings()
-                .end_interaction(plan, escalation, frame)?;
+            walk.endings().end_interaction(plan, escalation, frame)?;
         }
+        self.end_phase(plan, &walk, None, None)?;
         Ok(false)
+    }
+
+    /// The end phase, after the walk, a late job's end or an escalation's answer, in this order:
+    /// the escalation of a failed rewind, with its rerun planned behind it; the next rewind chain,
+    /// when none is running; the edges by which the running chain holds back what waits for it;
+    /// the releases of the `assign` resources that are due; the edges into each `assign` job the
+    /// plan inserts; and, while the run is closing, [`super::Endings::close`].
+    ///
+    /// `finished` is the live job whose end the step handles, and `failed` the rewind chain that a
+    /// status left in its walk.
+    fn end_phase(
+        &self,
+        plan: &mut Plan,
+        walk: &Walk<'_>,
+        finished: Option<&LiveJob>,
+        failed: Option<Failed>,
+    ) -> Result<(), StepError> {
+        let waiting = self.waiting(plan, walk, finished)?;
+        if let Some(failed) = failed {
+            self.escalate_rewind(plan, walk, finished, &waiting, failed)?;
+        }
+        let mut started: Vec<Chain> = Vec::new();
+        loop {
+            let view = walk.view(plan);
+            if rewind::running(&view, walk.finished)?.is_some() {
+                break;
+            }
+            let Some(chain) = rewind::next(&view)? else {
+                break;
+            };
+            // A chain that ended at once without retiring, such as one whose resources the same
+            // plan records, is not started again.
+            if started.contains(&chain) {
+                break;
+            }
+            started.push(chain.clone());
+            let run = rewind::next_run(&view, &chain)?;
+            if let Some(failed) = self.start(plan, walk, &chain, run)? {
+                self.escalate_rewind(plan, walk, finished, &waiting, failed)?;
+            }
+        }
+        self.hold_back(plan, walk, &waiting)?;
+        let due = rewind::due_releases(&walk.view(plan), walk.finished)?;
+        for chain in due {
+            let run = rewind::next_run(&walk.view(plan), &chain)?;
+            let release = insert_default(plan, &chain, run);
+            self.take_over_late_assign(plan, finished, &chain, release);
+        }
+        self.assign_edges(plan, walk)?;
+        if plan.closing.is_some() || self.state.closing.is_some() {
+            walk.endings().close(plan)?;
+        }
+        Ok(())
+    }
+
+    /// The live jobs that the finished job blocked, when it belongs to a rewind chain other than
+    /// an assignment release: the call jobs, of no rewind chain, that wait for the rewinds. The
+    /// item's `release`, a leased job and the jobs the plan deletes are left out.
+    fn waiting(
+        &self,
+        plan: &Plan,
+        walk: &Walk<'_>,
+        finished: Option<&LiveJob>,
+    ) -> Result<Vec<JobId>, StepError> {
+        let Some(LiveJob {
+            work: LiveWork::Call { frame, place, .. },
+            blocks,
+            ..
+        }) = finished
+        else {
+            return Ok(Vec::new());
+        };
+        let view = walk.view(plan);
+        let stored = FrameRef::Stored(frame.clone());
+        let Some((chain, _)) = rewind::root(&view, &stored, place)? else {
+            return Ok(Vec::new());
+        };
+        if rewind::is_release(&view, &chain)? {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for blocked in blocks {
+            let Some(job) = self.state.jobs.iter().find(|job| job.id == *blocked) else {
+                continue;
+            };
+            let LiveWork::Call { frame, place, .. } = &job.work else {
+                continue;
+            };
+            let gone = plan.deletions.iter().any(|gone| gone.job == job.id);
+            let stored = FrameRef::Stored(frame.clone());
+            if job.leased || gone || rewind::root(&view, &stored, place)?.is_some() {
+                continue;
+            }
+            found.push(job.id.clone());
+        }
+        Ok(found)
+    }
+
+    /// Starts the run `run` of `chain`: its first entry through the walk, or the default rewind's
+    /// job. It gives the failure when a status leaves the chain at once.
+    fn start(
+        &self,
+        plan: &mut Plan,
+        walk: &Walk<'_>,
+        chain: &Chain,
+        run: u32,
+    ) -> Result<Option<Failed>, StepError> {
+        if chain.default {
+            insert_default(plan, chain, run);
+            return Ok(None);
+        }
+        let item = Item::Chain {
+            frame: chain.frame.clone(),
+            holder: chain.holder.clone(),
+            chain: PlaceChain::Rewind { run },
+            from: 0,
+        };
+        walk.run(plan, item)
+    }
+
+    /// A status has left the rewind chain of `failed`: the plan inserts an escalation, which
+    /// blocks `release`, and plans the chain's run again from its start under the next run
+    /// number, behind that escalation. For a chain other than an assignment release, the
+    /// escalation also blocks the jobs that wait for the rewinds; for a release, the rerun takes
+    /// over the failed release's edges into the `assign` jobs that waited for it, and the
+    /// escalation blocks them too.
+    fn escalate_rewind(
+        &self,
+        plan: &mut Plan,
+        walk: &Walk<'_>,
+        finished: Option<&LiveJob>,
+        waiting: &[JobId],
+        failed: Failed,
+    ) -> Result<(), StepError> {
+        let chain = failed.chain;
+        let view = walk.view(plan);
+        let release = rewind::is_release(&view, &chain)?;
+        let run = rewind::next_run(&view, &chain)?;
+        let escalation = plan.jobs.len();
+        plan.jobs.push(NewJob {
+            work: PlannedWork::Escalation { cause: None },
+            attempts: 0,
+        });
+        let blocker = EdgeEnd::Job(JobRef::New(escalation));
+        add_edge(
+            plan,
+            EdgeEnd::Release,
+            blocker.clone(),
+            EdgeReason::Interaction,
+        );
+        let first = plan.jobs.len();
+        // A rerun whose first entry fails again at once raises no further escalation: the first
+        // one stands, and its answer finds the chain with no job, which the next end phase plans.
+        self.start(plan, walk, &chain, run)?;
+        let heads = heads(plan, first);
+        for head in &heads {
+            let blocked = EdgeEnd::Job(JobRef::New(*head));
+            add_edge(plan, blocked, blocker.clone(), EdgeReason::Interaction);
+        }
+        let waits: Vec<JobId> = if release {
+            let releases = finished.map(|live| live.blocks.as_slice()).unwrap_or(&[]);
+            releases
+                .iter()
+                .filter(|blocked| {
+                    self.state
+                        .jobs
+                        .iter()
+                        .any(|job| job.id == **blocked && job.work != LiveWork::Release)
+                        && !plan.deletions.iter().any(|gone| gone.job == **blocked)
+                })
+                .cloned()
+                .collect()
+        } else {
+            waiting.to_vec()
+        };
+        for job in waits {
+            let blocked = EdgeEnd::Job(JobRef::Live(job));
+            add_edge(
+                plan,
+                blocked.clone(),
+                blocker.clone(),
+                EdgeReason::Interaction,
+            );
+            if release {
+                for index in first..plan.jobs.len() {
+                    let rerun = EdgeEnd::Job(JobRef::New(index));
+                    add_edge(plan, blocked.clone(), rerun, EdgeReason::Pipeline);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every job of the running rewind chain blocks each job that waits for the rewinds: the live
+    /// jobs in `waiting`, and the first call job of each batch the plan inserts outside a rewind
+    /// chain.
+    fn hold_back(
+        &self,
+        plan: &mut Plan,
+        walk: &Walk<'_>,
+        waiting: &[JobId],
+    ) -> Result<(), StepError> {
+        let view = walk.view(plan);
+        let Some(running) = rewind::running(&view, walk.finished)? else {
+            return Ok(());
+        };
+        let mut blockers = Vec::new();
+        let mut rewinding = Vec::new();
+        for (job, chain, _) in rewind::jobs(&view, walk.finished)? {
+            if let RewindJob::New(index) = &job {
+                rewinding.push(*index);
+            }
+            if chain == running {
+                blockers.push(job);
+            }
+        }
+        let mut blocked: Vec<EdgeEnd> = waiting
+            .iter()
+            .map(|job| EdgeEnd::Job(JobRef::Live(job.clone())))
+            .collect();
+        let calls: Vec<usize> = (0..plan.jobs.len())
+            .filter(|index| !rewinding.contains(index))
+            .filter(|index| matches!(plan.jobs[*index].work, PlannedWork::Call { .. }))
+            .collect();
+        for index in &calls {
+            let follows = plan.edges.iter().any(|edge| {
+                edge.blocked == EdgeEnd::Job(JobRef::New(*index))
+                    && matches!(&edge.blocker, EdgeEnd::Job(JobRef::New(before)) if calls.contains(before))
+            });
+            if !follows {
+                blocked.push(EdgeEnd::Job(JobRef::New(*index)));
+            }
+        }
+        for blocker in blockers {
+            for waits in &blocked {
+                let (blocker, stored) = match &blocker {
+                    RewindJob::Live(id) => (EdgeEnd::Job(JobRef::Live(id.clone())), Some(id)),
+                    RewindJob::New(index) => (EdgeEnd::Job(JobRef::New(*index)), None),
+                };
+                let linked = match (stored, waits) {
+                    (Some(id), EdgeEnd::Job(JobRef::Live(waits))) => self
+                        .state
+                        .jobs
+                        .iter()
+                        .any(|job| job.id == *id && job.blocks.contains(waits)),
+                    _ => false,
+                };
+                if !linked {
+                    add_edge(plan, waits.clone(), blocker, EdgeReason::Pipeline);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// When the finished job is a late `assign`, the release that the plan inserts at `release`
+    /// for what it made takes over its edges into the `assign` jobs that waited for it.
+    fn take_over_late_assign(
+        &self,
+        plan: &mut Plan,
+        finished: Option<&LiveJob>,
+        chain: &Chain,
+        release: usize,
+    ) {
+        let Some(LiveJob {
+            work:
+                LiveWork::Call {
+                    frame,
+                    place,
+                    late: true,
+                    ..
+                },
+            blocks,
+            ..
+        }) = finished
+        else {
+            return;
+        };
+        if chain.frame != FrameRef::Stored(frame.clone()) || chain.holder != *place {
+            return;
+        }
+        for blocked in blocks {
+            let waits = self
+                .state
+                .jobs
+                .iter()
+                .any(|job| job.id == *blocked && matches!(job.work, LiveWork::Call { .. }));
+            if waits && !plan.deletions.iter().any(|gone| gone.job == *blocked) {
+                add_edge(
+                    plan,
+                    EdgeEnd::Job(JobRef::Live(blocked.clone())),
+                    EdgeEnd::Job(JobRef::New(release)),
+                    EdgeReason::Pipeline,
+                );
+            }
+        }
+    }
+
+    /// Every `assign` job the plan inserts outside a rewind chain waits for each assignment
+    /// release of the run, live or planned, and for each late `assign` that is still live.
+    fn assign_edges(&self, plan: &mut Plan, walk: &Walk<'_>) -> Result<(), StepError> {
+        let view = walk.view(plan);
+        let mut assigns = Vec::new();
+        for (index, job) in plan.jobs.iter().enumerate() {
+            let PlannedWork::Call {
+                frame,
+                place,
+                assessment: false,
+                ..
+            } = &job.work
+            else {
+                continue;
+            };
+            if rewind::root(&view, frame, place)?.is_none()
+                && self.calls_assign(walk, plan, frame, place)?
+            {
+                assigns.push(index);
+            }
+        }
+        if assigns.is_empty() {
+            return Ok(());
+        }
+        let mut blockers = Vec::new();
+        for (job, chain, _) in rewind::jobs(&view, walk.finished)? {
+            if rewind::is_release(&view, &chain)? {
+                blockers.push(match job {
+                    RewindJob::Live(id) => EdgeEnd::Job(JobRef::Live(id)),
+                    RewindJob::New(index) => EdgeEnd::Job(JobRef::New(index)),
+                });
+            }
+        }
+        for job in &self.state.jobs {
+            let LiveWork::Call {
+                frame,
+                place,
+                late: true,
+                ..
+            } = &job.work
+            else {
+                continue;
+            };
+            let gone = plan.deletions.iter().any(|gone| gone.job == job.id);
+            let stored = FrameRef::Stored(frame.clone());
+            if walk.finished != Some(&job.id)
+                && !gone
+                && self.calls_assign(walk, plan, &stored, place)?
+            {
+                blockers.push(EdgeEnd::Job(JobRef::Live(job.id.clone())));
+            }
+        }
+        for assign in assigns {
+            for blocker in &blockers {
+                let blocked = EdgeEnd::Job(JobRef::New(assign));
+                add_edge(plan, blocked, blocker.clone(), EdgeReason::Pipeline);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the call at `place` in `frame` is the built-in `assign`.
+    fn calls_assign(
+        &self,
+        walk: &Walk<'_>,
+        plan: &Plan,
+        frame: &FrameRef,
+        place: &CallPlace,
+    ) -> Result<bool, StepError> {
+        let placed = walk.placed(plan, frame, place)?;
+        Ok(placed.occurrence.action.is_none() && placed.site.call.as_str() == ASSIGN)
     }
 
     /// The frame of the `escalate` call whose result names `escalation`; `None` when none does.
@@ -642,6 +1161,63 @@ impl<'a> Inputs<'a> {
             })
             .map(|result| &result.frame)
     }
+}
+
+/// The result end of a status the engine records itself.
+fn failed_end(status: StatusKey) -> ResultEnd {
+    ResultEnd::Status {
+        status,
+        cause: None,
+    }
+}
+
+/// Inserts the job of the run `run` of the default rewind `chain`, at the place of the call that
+/// made what it undoes with a `rewind` step at index 0, and gives its index. The end phase inserts
+/// it itself, never through the invocation rules, so the hooks of that call never apply. It
+/// carries no bindings, since the resources it undoes are found by the result that made them; it
+/// runs on the plane, needs no worktree and is no assessment. It starts at 0 attempts, since no
+/// job has run at a place of its run, and blocks `release`.
+fn insert_default(plan: &mut Plan, chain: &Chain, run: u32) -> usize {
+    let index = plan.jobs.len();
+    plan.jobs.push(NewJob {
+        work: PlannedWork::Call {
+            frame: chain.frame.clone(),
+            place: chain.place(run, 0),
+            bindings: Bound::default(),
+            executor: Executor::Plane,
+            worktree: false,
+            assessment: false,
+        },
+        attempts: 0,
+    });
+    let job = EdgeEnd::Job(JobRef::New(index));
+    add_edge(plan, EdgeEnd::Release, job, EdgeReason::Pipeline);
+    index
+}
+
+/// Adds the edge by which `blocker` blocks `blocked`, unless the plan has it already.
+fn add_edge(plan: &mut Plan, blocked: EdgeEnd, blocker: EdgeEnd, reason: EdgeReason) {
+    let edge = NewEdge {
+        blocked,
+        blocker,
+        reason,
+    };
+    if !plan.edges.contains(&edge) {
+        plan.edges.push(edge);
+    }
+}
+
+/// The first jobs of the batches the plan inserts from `first` on: those that no other job from
+/// `first` on blocks.
+fn heads(plan: &Plan, first: usize) -> Vec<usize> {
+    (first..plan.jobs.len())
+        .filter(|index| {
+            !plan.edges.iter().any(|edge| {
+                edge.blocked == EdgeEnd::Job(JobRef::New(*index))
+                    && matches!(edge.blocker, EdgeEnd::Job(JobRef::New(before)) if before >= first)
+            })
+        })
+        .collect()
 }
 
 /// Whether `action` is a human one; `None` is not.

@@ -36,6 +36,7 @@ pub mod plan;
 pub mod record;
 pub mod results;
 pub mod revision;
+mod rewind;
 pub mod run_end;
 pub mod state;
 pub mod step;
