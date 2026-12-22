@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::pipeline::{
     Actions, Author, Authors, CancelOn, Chain, ChainEntry, CheckAction, CommentEvent, CommentKind,
     CommentPr, CommentSubject, CommentTrigger, ConcurrencyPer, Document, Import, IssueTrigger,
-    Limit, Name, OutcomeMap, PackManifest, PackName, PackPath, PackUrl, PrEvent, PrEventClass,
-    PrSource, PrState, PrTrigger, SemVer, Sender, Tag, Trigger, TriggerOn, Trust,
+    Limit, Name, Outcome, OutcomeMap, PackManifest, PackName, PackPath, PackUrl, PackWord, PrEvent,
+    PrEventClass, PrSource, PrState, PrTrigger, SemVer, Sender, Tag, Trigger, TriggerOn, Trust,
 };
 
 fn read<T: DeserializeOwned>(value: Value) -> T {
@@ -526,6 +526,35 @@ fn every_hand_written_branch_matches_its_reader() {
     one_branch_each::<Author>(&[json!("pr_author"), json!({ "action": "merge" })]);
     one_branch_each::<Authors>(&[json!("any"), json!(["any", { "action": "merge" }])]);
     one_branch_each::<Sender>(&[json!("keeper"), json!({ "action": "merge" })]);
+}
+
+/// Checks that `T`'s generated schema and its reader agree on each sample.
+fn schema_and_reader_agree<T: JsonSchema + DeserializeOwned + std::fmt::Debug>(samples: &[&str]) {
+    let schema = schemars::schema_for!(T).to_value();
+    let validator = jsonschema::validator_for(&schema).expect("the schema compiles");
+    for sample in samples {
+        let value = json!(sample);
+        let read = serde_json::from_value::<T>(value.clone()).is_ok();
+        assert_eq!(validator.is_valid(&value), read, "{sample:?}");
+    }
+}
+
+#[test]
+fn a_name_s_schema_refuses_what_its_reader_refuses() {
+    let longest = format!("a{}", "b".repeat(99));
+    let longer = format!("{longest}c");
+    let samples = [
+        "a",
+        "default",
+        "true",
+        "A",
+        longest.as_str(),
+        longer.as_str(),
+    ];
+    schema_and_reader_agree::<Name>(&samples);
+    schema_and_reader_agree::<Outcome>(&samples);
+    schema_and_reader_agree::<PackWord>(&samples);
+    assert!(Name::parse(&longest).is_ok() && Name::parse(&longer).is_err());
 }
 
 #[test]

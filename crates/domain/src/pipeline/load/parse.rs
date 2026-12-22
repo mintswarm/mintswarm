@@ -1,5 +1,8 @@
 //! Phase 1: every document, `pack.yaml` and entry deserialised on its own, so that each error
-//! names its file and its entry.
+//! names its file and its entry. A document whose path is longer than [`MAX_DOCUMENT_PATH`] is
+//! skipped with one `invalid_entry`, and an entry that nests more than [`MAX_ENTRY_NESTING`]
+//! mappings and lists is refused with `nested_too_deep` before it is deserialised, since
+//! deserialising recurses over what is written.
 
 use std::collections::BTreeMap;
 
@@ -7,6 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use super::driver::{GivenPack, Ir, ParsedDocument};
+use super::limits::{MAX_DOCUMENT_PATH, MAX_ENTRY_NESTING, nesting_past_the_limit};
 use super::{
     EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, Origin, PackInput, SourceFile,
 };
@@ -23,6 +27,9 @@ pub(super) fn parse(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
     let mut documents = Vec::new();
     let mut packs = Vec::new();
     for (path, value) in &ir.input.project.documents {
+        if refuse_long_path(&Origin::Project, path, &mut errors) {
+            continue;
+        }
         let file = SourceFile::project(path.clone());
         documents.extend(parse_document(file, None, value, &mut errors));
     }
@@ -41,6 +48,9 @@ pub(super) fn parse(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
             });
         }
         for (path, value) in &pack.documents {
+            if refuse_long_path(&origin, path, &mut errors) {
+                continue;
+            }
             let file = SourceFile {
                 origin: origin.clone(),
                 path: path.clone(),
@@ -51,6 +61,27 @@ pub(super) fn parse(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
     ir.documents.extend(documents);
     ir.packs.extend(packs);
     errors
+}
+
+/// Records one `invalid_entry` for a document of `origin` whose `path` is longer than
+/// [`MAX_DOCUMENT_PATH`] characters, naming its first 100, and whether it did.
+fn refuse_long_path(origin: &Origin, path: &str, errors: &mut Vec<LoadError>) -> bool {
+    if path.chars().count() <= MAX_DOCUMENT_PATH {
+        return false;
+    }
+    let shown: String = path.chars().take(100).collect();
+    errors.push(LoadError::new(
+        LoadErrorCode::InvalidEntry,
+        SourceFile {
+            origin: origin.clone(),
+            path: format!("{shown}…"),
+        },
+        format!(
+            "a document's path holds at most {MAX_DOCUMENT_PATH} characters, and `{shown}…` \
+             holds more"
+        ),
+    ));
+    true
 }
 
 /// A given pack's origin, from its owner and its `pack.yaml`'s `name` and `version` read on
@@ -91,13 +122,26 @@ fn parse_manifest(
     read(file, entry, value, errors)
 }
 
-/// Deserialises `value` as a `T`, or records an `invalid_entry` error naming `entry`.
+/// Deserialises `value` as a `T`, or records an `invalid_entry` error naming `entry`, or a
+/// `nested_too_deep` when it nests more than [`MAX_ENTRY_NESTING`] mappings and lists.
 fn read<T: DeserializeOwned>(
     file: &SourceFile,
     entry: EntryRef,
     value: &Value,
     errors: &mut Vec<LoadError>,
 ) -> Option<T> {
+    if let Some(path) = nesting_past_the_limit(&entry.name, value) {
+        errors.push(
+            LoadError::new(
+                LoadErrorCode::NestedTooDeep,
+                file.clone(),
+                format!("the entry nests more than {MAX_ENTRY_NESTING} mappings and lists"),
+            )
+            .with_entry(entry)
+            .with_call_path(path),
+        );
+        return None;
+    }
     match serde_json::from_value(value.clone()) {
         Ok(read) => Some(read),
         Err(e) => {
@@ -243,5 +287,37 @@ fn parse_imports(
         if let Some(import) = read(file, entry, item, errors) {
             into.push(import);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::pipeline::load::{DocumentSet, LoadInput};
+
+    fn errors_of(path: &str) -> Vec<LoadError> {
+        let input = LoadInput {
+            project: DocumentSet {
+                documents: vec![(path.to_owned(), json!({ "version": 1 }))],
+                ..DocumentSet::default()
+            },
+            packs: Vec::new(),
+        };
+        let mut ir = Ir::new(input);
+        parse(&mut ir, &LoadContext::default())
+    }
+
+    #[test]
+    fn a_document_path_holds_at_most_1000_characters() {
+        let path = format!("pipelines/{}.yaml", "a".repeat(MAX_DOCUMENT_PATH - 15));
+        assert_eq!(path.len(), MAX_DOCUMENT_PATH);
+        assert!(errors_of(&path).is_empty());
+        let longer = format!("pipelines/{}.yaml", "a".repeat(MAX_DOCUMENT_PATH - 14));
+        let errors = errors_of(&longer);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, LoadErrorCode::InvalidEntry);
+        assert_eq!(errors[0].file.path.chars().count(), 101);
     }
 }

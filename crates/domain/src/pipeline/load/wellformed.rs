@@ -24,10 +24,16 @@
 //!   `check` must be the `check.name` of a call occurrence whose pipeline's trigger takes no check
 //!   events, a call-list site, a chain call or a hook, in the pipeline's own call list or a called
 //!   sequence's; otherwise it is `unknown_check`.
+//!
+//! **Limits.** The reachability search builds the report phase's flow graphs, which pay for each
+//! wired call from the load's budget; past it the phase gives that one `expansion_too_large` in
+//! place of its other errors. Pairs of clashing triggers grow as the pipelines by each other, so
+//! they are kept only while the phase's findings have room.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::driver::Ir;
+use super::limits::{Budget, Findings, Refusal, refusal_errors};
 use super::report;
 use super::resolve::site_name;
 use super::routing::RouteSource;
@@ -45,13 +51,25 @@ use crate::pipeline::trigger::{
 
 /// Phase 8: returns every error the five well-formedness rules find.
 pub(super) fn well_formed(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
-    let ir = &*ir;
-    let found = walk::occurrences(ir);
-    let mut errors = unreachable(ir, &found);
-    errors.extend(no_way_out(ir, &found));
-    errors.extend(sequence_outputs(ir, &found));
-    errors.extend(triggers(ir));
-    errors.extend(pr_triggers(ir, &found));
+    let mut budget = std::mem::take(&mut ir.budget);
+    let mut cap = std::mem::take(&mut ir.findings);
+    let errors = {
+        let ir = &*ir;
+        let found = walk::occurrences(ir);
+        match unreachable(ir, &found, &mut budget) {
+            Ok(mut errors) => {
+                errors.extend(no_way_out(ir, &found));
+                errors.extend(sequence_outputs(ir, &found));
+                errors.retain(|error| cap.admit(error));
+                errors.extend(triggers(ir, &mut cap));
+                errors.extend(pr_triggers(ir, &found));
+                errors
+            }
+            Err(refusal) => refusal_errors(refusal),
+        }
+    };
+    ir.budget = budget;
+    ir.findings = cap;
     errors
 }
 
@@ -89,12 +107,17 @@ fn shadowed(ir: &Ir, found: &[Occurrence<'_>], o: &Occurrence<'_>) -> bool {
 }
 
 /// An `unreachable_call` per outermost call path that no search from the entries reaches.
-fn unreachable(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
+/// `Err` once the flow graphs pass the budget, with the refusal the first time it is given.
+fn unreachable(
+    ir: &Ir,
+    found: &[Occurrence<'_>],
+    budget: &mut Budget,
+) -> Result<Vec<LoadError>, Refusal> {
     let mut skipped = vec![false; found.len()];
     for (index, o) in found.iter().enumerate() {
         skipped[index] = o.holder.is_some_and(|h| skipped[h]) || shadowed(ir, found, o);
     }
-    let reached: BTreeSet<&CallPath> = report::reached(ir, found)
+    let reached: BTreeSet<&CallPath> = report::reached(ir, found, budget)?
         .into_iter()
         .map(|o| &found[o].path)
         .collect();
@@ -121,7 +144,7 @@ fn unreachable(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
             .with_call_path(o.path.clone()),
         );
     }
-    errors
+    Ok(errors)
 }
 
 /// The site name of the call-list position `o` sits at: its own, or its nearest holder's that
@@ -235,8 +258,8 @@ fn sequence_outputs(ir: &Ir, found: &[Occurrence<'_>]) -> Vec<LoadError> {
 }
 
 /// An `ambiguous_trigger` or `duplicate_trigger` per pair of pipelines whose `issue` triggers
-/// clash, in name order.
-fn triggers(ir: &Ir) -> Vec<LoadError> {
+/// clash, in name order, while `cap` has room for them.
+fn triggers(ir: &Ir, cap: &mut Findings) -> Vec<LoadError> {
     let issues: Vec<(&Name, &SourceFile, &IssueTrigger)> = ir
         .namespace
         .pipelines
@@ -248,6 +271,9 @@ fn triggers(ir: &Ir) -> Vec<LoadError> {
         .collect();
     let mut errors = Vec::new();
     for (at, (first, first_file, mine)) in issues.iter().enumerate() {
+        if cap.is_full() {
+            break;
+        }
         for (second, second_file, theirs) in &issues[at + 1..] {
             let (code, why) = match mine.precedence(theirs) {
                 Precedence::Ambiguous => (
@@ -261,7 +287,11 @@ fn triggers(ir: &Ir) -> Vec<LoadError> {
                 ),
                 Precedence::Unrelated | Precedence::Wins | Precedence::Loses => continue,
             };
-            errors.push(
+            if cap.is_full() {
+                break;
+            }
+            cap.push(
+                &mut errors,
                 LoadError::new(
                     code,
                     (*first_file).clone(),

@@ -7,9 +7,10 @@
 //! duplicate keys, which yq emits twice.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use serde_json::{Map, Number, Value};
-use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser, Tag};
+use yaml_rust2::parser::{Event, Parser, Tag};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
 use crate::{Error, Path};
@@ -22,20 +23,41 @@ const CORE_HANDLE: &str = "tag:yaml.org,2002:";
 /// before it exhausts memory, as yaml.v3's "excessive aliasing" check does.
 const MAX_NODES: usize = 100_000;
 
+/// The most mappings and lists a document may nest, an alias counting as the collections it
+/// expands to. The deepest YAML file of this repository nests 12; the pipeline loader holds one
+/// entry to 110 levels below its document's three, and everything below this bound stays under
+/// the 128 levels the JSON reader of a compiled program takes. The bound keeps the reading of a
+/// document, and every walk over the value it gives, from running out of stack.
+const MAX_NESTING: usize = 120;
+
+/// The most bytes of text a document may repeat beyond what is written: the keys, scalars and
+/// tags an alias repeats, and the text of every node's tag, whose handle holds the `%TAG` prefix
+/// the parser copies into each node that uses it. A count of exactly this many is allowed.
+const MAX_REPEATED_TEXT: usize = 10_000_000;
+
 /// Parse one YAML document into the JSON value `yq -p=yaml -o=json .` gives for it.
 ///
 /// Rejected, with the key path where there is one: YAML syntax errors, zero or several documents,
 /// duplicate keys, `<<` merge keys, keys that are not scalars, tags other than `!!str`, `!!map`
-/// and `!!seq`, scalars yq cannot marshal (`.inf`, `.nan`, `0b…`, integers beyond i64), and
-/// documents of more than [`MAX_NODES`] nodes once their aliases are expanded.
+/// and `!!seq`, scalars yq cannot marshal (`.inf`, `.nan`, `0b…`, integers beyond i64),
+/// documents of more than [`MAX_NODES`] nodes once their aliases are expanded, documents that
+/// nest more than [`MAX_NESTING`] mappings and lists, and documents whose aliases and tags repeat
+/// more than [`MAX_REPEATED_TEXT`] bytes of text. The first error of the reader is given, before
+/// a syntax error later in the text.
 pub fn parse_yaml(text: &str) -> Result<Value, Error> {
     let mut builder = Builder::default();
     let mut parser = Parser::new_from_str(text);
-    parser
-        .load(&mut builder, true)
-        .map_err(|error| Error::yaml(&Path::root(), error.to_string()))?;
-    if let Some(error) = builder.error {
-        return Err(error);
+    loop {
+        let (event, mark) = parser
+            .next_token()
+            .map_err(|error| Error::yaml(&Path::root(), error.to_string()))?;
+        if event == Event::StreamEnd {
+            break;
+        }
+        builder.on_event(event, mark);
+        if let Some(error) = builder.error.take() {
+            return Err(error);
+        }
     }
     let mut documents = builder.documents.into_iter();
     let (Some(document), None) = (documents.next(), documents.next()) else {
@@ -46,11 +68,12 @@ pub fn parse_yaml(text: &str) -> Result<Value, Error> {
         };
         return Err(Error::yaml(&Path::root(), message));
     };
-    to_value(&document, &Path::root())
+    to_value(&document.node, &Path::root())
 }
 
-/// A YAML node, with the place it starts.
-#[derive(Debug, Clone)]
+/// A YAML node, with the place it starts. A finished node is shared, by its parent and by its
+/// anchor, so an anchored node is never copied.
+#[derive(Debug)]
 enum Node {
     Scalar {
         value: String,
@@ -59,12 +82,12 @@ enum Node {
         mark: Marker,
     },
     Sequence {
-        items: Vec<Node>,
+        items: Vec<Rc<Node>>,
         tag: Option<Tag>,
         mark: Marker,
     },
     Mapping {
-        entries: Vec<(Node, Node)>,
+        entries: Vec<(Rc<Node>, Rc<Node>)>,
         tag: Option<Tag>,
         mark: Marker,
     },
@@ -78,122 +101,192 @@ impl Node {
             | Node::Mapping { mark, .. } => *mark,
         }
     }
+}
 
-    /// The number of nodes in this subtree, this one included.
-    fn size(&self) -> usize {
-        match self {
-            Node::Scalar { .. } => 1,
-            Node::Sequence { items, .. } => 1 + items.iter().map(Node::size).sum::<usize>(),
-            Node::Mapping { entries, .. } => {
-                1 + entries
-                    .iter()
-                    .map(|(key, value)| key.size() + value.size())
-                    .sum::<usize>()
-            }
-        }
+/// What a subtree holds: its nodes, how many collections it nests, and the text an alias of it
+/// repeats, its scalars and its tags.
+#[derive(Debug, Clone, Copy, Default)]
+struct Measure {
+    nodes: usize,
+    height: usize,
+    text: usize,
+}
+
+impl Measure {
+    /// Adds `child` to the measure of the collection that holds it.
+    fn add(&mut self, child: Measure) {
+        self.nodes = self.nodes.saturating_add(child.nodes);
+        self.height = self.height.max(child.height + 1);
+        self.text = self.text.saturating_add(child.text);
     }
 }
 
-/// A collection being built, with its anchor.
-enum Open {
-    Sequence(usize, Vec<Node>, Option<Tag>, Marker),
-    Mapping(usize, Vec<Node>, Option<Tag>, Marker),
+/// A finished node and its measure.
+#[derive(Debug, Clone)]
+struct Built {
+    node: Rc<Node>,
+    measure: Measure,
+}
+
+/// The text of `tag`: its handle, which holds the `%TAG` prefix, and its suffix.
+fn tag_len(tag: &Option<Tag>) -> usize {
+    tag.as_ref()
+        .map_or(0, |tag| tag.handle.len().saturating_add(tag.suffix.len()))
+}
+
+/// A collection being built, with its anchor and the measure of what it holds so far.
+struct Open {
+    mapping: bool,
+    anchor: usize,
+    items: Vec<Rc<Node>>,
+    tag: Option<Tag>,
+    mark: Marker,
+    measure: Measure,
 }
 
 /// Builds nodes from parser events.
 #[derive(Default)]
 struct Builder {
     stack: Vec<Open>,
-    anchors: HashMap<usize, Node>,
-    documents: Vec<Node>,
+    anchors: HashMap<usize, Built>,
+    documents: Vec<Built>,
     count: usize,
     /// The nodes built so far, each alias counting as the nodes it expands to.
     nodes: usize,
+    /// The text repeated so far: the text of each alias's node and of every tag.
+    repeated: usize,
     error: Option<Error>,
 }
 
 impl Builder {
-    /// Counts `added` nodes, and fails once the document holds more than [`MAX_NODES`].
-    fn grow(&mut self, added: usize, mark: Marker) -> bool {
+    fn fail(&mut self, message: &str, mark: Marker) -> bool {
+        self.error = Some(Error::yaml(&Path::root(), at(message, mark)));
+        false
+    }
+
+    /// Counts `added` nodes and `text` repeated bytes, and fails once the document holds more
+    /// than [`MAX_NODES`] nodes or repeats more than [`MAX_REPEATED_TEXT`] bytes.
+    fn grow(&mut self, added: usize, text: usize, mark: Marker) -> bool {
         self.nodes = self.nodes.saturating_add(added);
         if self.nodes > MAX_NODES {
             let message = format!("the document expands to more than {MAX_NODES} nodes");
-            self.error = Some(Error::yaml(&Path::root(), at(&message, mark)));
-            return false;
+            return self.fail(&message, mark);
+        }
+        self.repeated = self.repeated.saturating_add(text);
+        if self.repeated > MAX_REPEATED_TEXT {
+            let message = format!(
+                "the document repeats more than {MAX_REPEATED_TEXT} bytes of text through \
+                 aliases and tags"
+            );
+            return self.fail(&message, mark);
         }
         true
     }
 
-    fn finish(&mut self, anchor: usize, node: Node) {
+    /// Fails when `height` more levels of collections below the open ones pass [`MAX_NESTING`].
+    fn nest(&mut self, height: usize, mark: Marker) -> bool {
+        if self.stack.len().saturating_add(height) > MAX_NESTING {
+            let message = format!("the document nests more than {MAX_NESTING} mappings and lists");
+            return self.fail(&message, mark);
+        }
+        true
+    }
+
+    fn finish(&mut self, anchor: usize, built: Built) {
         if anchor != 0 {
-            self.anchors.insert(anchor, node.clone());
+            self.anchors.insert(anchor, built.clone());
         }
         match self.stack.last_mut() {
-            Some(Open::Sequence(_, items, _, _) | Open::Mapping(_, items, _, _)) => {
-                items.push(node)
+            Some(open) => {
+                open.measure.add(built.measure);
+                open.items.push(built.node);
             }
-            None => self.documents.push(node),
+            None => self.documents.push(built),
         }
     }
-}
 
-impl MarkedEventReceiver for Builder {
-    fn on_event(&mut self, event: Event, mark: Marker) {
-        if self.error.is_some() {
+    fn open(&mut self, mapping: bool, anchor: usize, tag: Option<Tag>, mark: Marker) {
+        let text = tag_len(&tag);
+        if !self.nest(1, mark) || !self.grow(1, text, mark) {
             return;
         }
+        self.stack.push(Open {
+            mapping,
+            anchor,
+            items: Vec::new(),
+            tag,
+            mark,
+            measure: Measure {
+                nodes: 1,
+                height: 1,
+                text,
+            },
+        });
+    }
+
+    fn on_event(&mut self, event: Event, mark: Marker) {
         match event {
             Event::DocumentStart => self.count += 1,
             Event::Scalar(value, style, anchor, tag) => {
-                if !self.grow(1, mark) {
+                let text = tag_len(&tag);
+                if !self.grow(1, text, mark) {
                     return;
                 }
-                let node = Node::Scalar {
+                let measure = Measure {
+                    nodes: 1,
+                    height: 0,
+                    text: text.saturating_add(value.len()),
+                };
+                let node = Rc::new(Node::Scalar {
                     value,
                     style,
                     tag,
                     mark,
-                };
-                self.finish(anchor, node);
+                });
+                self.finish(anchor, Built { node, measure });
             }
-            Event::Alias(anchor) => match self.anchors.get(&anchor).map(Node::size) {
-                Some(size) => {
-                    // Counted before the clone, so an oversized expansion is never built.
-                    if self.grow(size, mark) {
-                        let node = self.anchors[&anchor].clone();
-                        self.finish(0, node);
+            Event::Alias(anchor) => match self.anchors.get(&anchor).cloned() {
+                Some(built) => {
+                    // Counted before it is added, so an oversized expansion is never kept.
+                    let Measure {
+                        nodes,
+                        height,
+                        text,
+                    } = built.measure;
+                    if self.nest(height, mark) && self.grow(nodes, text, mark) {
+                        self.finish(0, built);
                     }
-                }
-                None => self.error = Some(Error::yaml(&Path::root(), at("unknown alias", mark))),
-            },
-            Event::SequenceStart(anchor, tag) => {
-                if !self.grow(1, mark) {
-                    return;
-                }
-                self.stack
-                    .push(Open::Sequence(anchor, Vec::new(), tag, mark));
-            }
-            Event::MappingStart(anchor, tag) => {
-                if !self.grow(1, mark) {
-                    return;
-                }
-                self.stack
-                    .push(Open::Mapping(anchor, Vec::new(), tag, mark));
-            }
-            Event::SequenceEnd | Event::MappingEnd => match self.stack.pop() {
-                Some(Open::Sequence(anchor, items, tag, mark)) => {
-                    self.finish(anchor, Node::Sequence { items, tag, mark });
-                }
-                Some(Open::Mapping(anchor, items, tag, mark)) => {
-                    let mut entries = Vec::with_capacity(items.len() / 2);
-                    let mut items = items.into_iter();
-                    while let (Some(key), Some(value)) = (items.next(), items.next()) {
-                        entries.push((key, value));
-                    }
-                    self.finish(anchor, Node::Mapping { entries, tag, mark });
                 }
                 None => {
-                    self.error = Some(Error::yaml(&Path::root(), at("unbalanced events", mark)));
+                    self.fail("unknown alias", mark);
+                }
+            },
+            Event::SequenceStart(anchor, tag) => self.open(false, anchor, tag, mark),
+            Event::MappingStart(anchor, tag) => self.open(true, anchor, tag, mark),
+            Event::SequenceEnd | Event::MappingEnd => match self.stack.pop() {
+                Some(Open {
+                    mapping,
+                    anchor,
+                    items,
+                    tag,
+                    mark,
+                    measure,
+                }) => {
+                    let node = if mapping {
+                        let mut entries = Vec::with_capacity(items.len() / 2);
+                        let mut items = items.into_iter();
+                        while let (Some(key), Some(value)) = (items.next(), items.next()) {
+                            entries.push((key, value));
+                        }
+                        Node::Mapping { entries, tag, mark }
+                    } else {
+                        Node::Sequence { items, tag, mark }
+                    };
+                    let node = Rc::new(node);
+                    self.finish(anchor, Built { node, measure });
+                }
+                None => {
+                    self.fail("unbalanced events", mark);
                 }
             },
             Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentEnd => {}
@@ -484,8 +577,143 @@ fn float_value(float: f64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NODES, float_form, go_int_base0, parse_yaml, resolve_plain, underscores_ok};
+    use super::{
+        Builder, MAX_NESTING, MAX_NODES, MAX_REPEATED_TEXT, Node, float_form, go_int_base0,
+        parse_yaml, resolve_plain, underscores_ok,
+    };
     use serde_json::{Value, json};
+    use std::rc::Rc;
+    use yaml_rust2::parser::{Event, Parser};
+
+    /// Whether `text` is refused for nesting too deep.
+    fn too_deep(text: &str) -> bool {
+        parse_yaml(text).is_err_and(|error| {
+            error
+                .to_string()
+                .contains(&format!("more than {MAX_NESTING} mappings and lists"))
+        })
+    }
+
+    /// Whether `text` is refused for repeating too much text.
+    fn repeats_too_much(text: &str) -> Option<String> {
+        let error = parse_yaml(text).err()?.to_string();
+        error
+            .contains(&format!("more than {MAX_REPEATED_TEXT} bytes of text"))
+            .then_some(error)
+    }
+
+    /// Block sequences nested `levels` deep, each on its own line, around `x`.
+    fn block_sequences(levels: usize) -> String {
+        (0..levels)
+            .map(|level| format!("{}-\n", "  ".repeat(level)))
+            .collect::<String>()
+            + &"  ".repeat(levels)
+            + "x\n"
+    }
+
+    /// Block mappings nested `levels` deep, around `x`.
+    fn block_mappings(levels: usize) -> String {
+        (0..levels)
+            .map(|level| format!("{}k:\n", "  ".repeat(level)))
+            .collect::<String>()
+            + &"  ".repeat(levels)
+            + "x\n"
+    }
+
+    /// Flow lists nested `levels` deep, around `x`.
+    fn flow_lists(levels: usize) -> String {
+        "[".repeat(levels) + "x" + &"]".repeat(levels)
+    }
+
+    /// A chain of anchored flow lists, each holding an alias of the one before, `levels` deep in
+    /// all.
+    fn chained_aliases(levels: usize) -> String {
+        let mut text = String::from("a0: &a0 [x]\n");
+        for level in 1..levels {
+            text.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
+        }
+        text
+    }
+
+    /// A shape of nesting: its name, the text of a document that nests it some levels deep, and
+    /// the deepest such document that parses.
+    type Shape = (&'static str, fn(usize) -> String, usize);
+
+    #[test]
+    fn nesting_is_bounded() {
+        // The mapping of the document is one level, so a chain under a key stands one deeper.
+        let shapes: [Shape; 4] = [
+            ("block sequences", block_sequences, MAX_NESTING),
+            ("block mappings", block_mappings, MAX_NESTING),
+            ("flow lists", flow_lists, MAX_NESTING),
+            ("chained aliases", chained_aliases, MAX_NESTING - 1),
+        ];
+        for (what, shape, levels) in shapes {
+            assert!(parse_yaml(&shape(levels)).is_ok(), "{what} at the cap");
+            assert!(too_deep(&shape(levels + 1)), "{what} one past the cap");
+        }
+        let deep = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| too_deep(&("- ".repeat(100_000) + "x\n")))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(deep, "100,000 levels are refused on a 2 MB stack");
+    }
+
+    #[test]
+    fn text_repeated_by_aliases_is_bounded() {
+        let long = "y".repeat(1_000_000);
+        let aliases =
+            |count: usize| format!("a: &a {long}\nb: [{}]\n", vec!["*a"; count].join(", "));
+        assert!(parse_yaml(&aliases(9)).is_ok());
+        assert!(
+            parse_yaml(&aliases(10)).is_ok(),
+            "exactly the limit is allowed"
+        );
+        assert!(repeats_too_much(&aliases(11)).is_some());
+    }
+
+    #[test]
+    fn text_repeated_by_tags_is_bounded() {
+        let prefix = "p".repeat(99_999);
+        let list = |items: usize| format!("%TAG !a! {prefix}\n---\n") + &"- !a!b x\n".repeat(items);
+        let error = parse_yaml(&list(100)).expect_err("the tag is not supported");
+        assert!(repeats_too_much(&list(100)).is_none(), "{error}");
+        assert!(error.to_string().contains("is not supported"), "{error}");
+        let error = repeats_too_much(&list(200)).expect("200 items repeat too much");
+        assert!(error.contains("line 103,"), "{error}");
+    }
+
+    #[test]
+    fn an_anchored_node_is_shared() {
+        let levels = 100;
+        let mut text = String::new();
+        for level in 0..levels {
+            text.push_str(&format!("&a{level} ["));
+        }
+        text.push_str("1, 2");
+        text.push_str(&"]".repeat(levels));
+        let plain = (0..levels).map(|_| "[").collect::<String>() + "1, 2" + &"]".repeat(levels);
+        assert_eq!(parse_yaml(&text), parse_yaml(&plain));
+        assert!(parse_yaml(&text).is_ok());
+
+        let mut builder = Builder::default();
+        let mut parser = Parser::new_from_str(&text);
+        loop {
+            let (event, mark) = parser.next_token().unwrap();
+            if event == Event::StreamEnd {
+                break;
+            }
+            builder.on_event(event, mark);
+        }
+        let innermost = &builder.anchors[&levels].node;
+        let parent = &builder.anchors[&(levels - 1)].node;
+        let Node::Sequence { items, .. } = &**parent else {
+            panic!("the parent is a list");
+        };
+        assert!(Rc::ptr_eq(innermost, &items[0]));
+    }
 
     #[test]
     fn plain_scalars_resolve_as_yq() {

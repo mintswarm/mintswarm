@@ -1952,6 +1952,7 @@ name = "mintswarm-domain"
 version = "0.1.0-rc.1"
 dependencies = [
  "jsonschema",
+ "jsonschema-regex",
  "prost-reflect",
  "protox",
  "schemars",

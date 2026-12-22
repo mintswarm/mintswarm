@@ -31,7 +31,15 @@
 //! to a fixed point. Each cycle is refused once (`invocation_cycle`), naming every call path on it
 //! from its first action.
 //!
-//! Findings of the definition pass fold as phase 5's do.
+//! Findings of the definition pass fold as phase 5's do, kept while the phase's text has room;
+//! the paths a cycle's error lists stop there too.
+//!
+//! What can multiply pays from the load's budget before it is kept: each guarded `restart`, a
+//! step and the size of its path, and as much again when it is also an edge between `exceeded`
+//! chains; each pass of the fixed point that carries literal names through parameters, the bytes
+//! of the names it passes on; and each name that reaches a built-in's action parameter through a
+//! parameter, a step. Past the budget the phase gives one `expansion_too_large`, at the call whose
+//! chain holds the `restart`, or naming the action.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,6 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use super::driver::{Ir, Namespace};
 use super::graph;
+use super::limits::{Budget, Findings, Refusal, STEP, Work, refusal_errors, size};
 use super::resolve::{site_name, visit_sites};
 use super::typecheck::{Finding, fold};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile};
@@ -121,6 +130,9 @@ pub(super) fn termination(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
     let mut pass = Pass {
         findings: Vec::new(),
         cycles: Vec::new(),
+        budget: std::mem::take(&mut ir.budget),
+        cap: std::mem::take(&mut ir.findings),
+        limit: None,
     };
     let mut table = LoopTable::default();
     for (name, defined) in &namespace.pipelines {
@@ -135,10 +147,28 @@ pub(super) fn termination(ir: &mut Ir, _: &LoadContext) -> Vec<LoadError> {
             table.lists.insert(entry, loops);
         }
     }
+    let cycles = if pass.budget.is_spent() {
+        Err(pass.limit.take().map(Box::new))
+    } else {
+        invocation_cycles(namespace, &mut pass.budget, &mut pass.cap)
+    };
+    let Pass {
+        findings,
+        cycles: reentries,
+        budget,
+        cap,
+        ..
+    } = pass;
+    ir.budget = budget;
+    ir.findings = cap;
+    let cycles = match cycles {
+        Ok(cycles) => cycles,
+        Err(limit) => return refusal_errors(limit),
+    };
     ir.loops = table;
-    let mut errors = fold(pass.findings);
-    errors.extend(pass.cycles);
-    errors.extend(invocation_cycles(namespace));
+    let mut errors = fold(findings);
+    errors.extend(reentries);
+    errors.extend(cycles);
     errors
 }
 
@@ -214,15 +244,24 @@ struct List<'a> {
     edges: BTreeMap<usize, Vec<(CallPath, usize)>>,
 }
 
-/// The definition pass: its findings, and the `exceeded_reentry` errors.
+/// The definition pass: its findings, the `exceeded_reentry` errors, what the load has spent and
+/// the text of the findings kept.
 struct Pass {
     findings: Vec<Finding>,
     cycles: Vec<LoadError>,
+    budget: Budget,
+    cap: Findings,
+    /// The `expansion_too_large` of the `restart` whose payment did not fit.
+    limit: Option<LoadError>,
 }
 
 impl Pass {
     /// Adds a finding at `scope`, folding on its place and `detail`.
     fn written(&mut self, scope: &Scope<'_>, code: LoadErrorCode, detail: &str, message: String) {
+        let path: usize = scope.path.0.iter().map(|n| n.as_str().len() + 1).sum();
+        if !self.cap.room(message.len() + path) {
+            return;
+        }
         self.findings.push(Finding {
             code,
             key: vec![
@@ -334,6 +373,9 @@ impl Pass {
     /// Checks the `restart: target` of a chain at `scope` that resets `resets`, and records it
     /// when it is guarded.
     fn restart(&mut self, list: &mut List<'_>, scope: &Scope<'_>, target: &Name, resets: &[usize]) {
+        if self.budget.is_spent() {
+            return;
+        }
         let Some(root_site) = list.calls.get(scope.root) else {
             return;
         };
@@ -368,6 +410,21 @@ impl Pass {
                 );
             }
         }
+        let kept = STEP.saturating_add(size(&scope.path));
+        let price = if scope.exceeded.is_some() {
+            kept.saturating_mul(2)
+        } else {
+            kept
+        };
+        if !self.budget.spend(price) {
+            self.limit = self.budget.refusal(
+                Work::FollowingNames,
+                scope.file,
+                Some(scope.entry),
+                &scope.path,
+            );
+            return;
+        }
         if let Some(from) = scope.exceeded {
             list.edges
                 .entry(from)
@@ -388,12 +445,21 @@ impl Pass {
         let counters = &list.loops.counters;
         let edges = |counter: &usize| list.edges.get(counter).cloned().unwrap_or_default();
         for cycle in graph::cycles(0..counters.len(), edges) {
+            if self.cap.is_full() {
+                break;
+            }
             let first = &counters[cycle[0].0];
-            let related: Vec<(SourceFile, CallPath)> = cycle
-                .iter()
-                .map(|(_, path)| (file.clone(), path.clone()))
-                .collect();
-            let at: Vec<String> = related.iter().map(|(_, path)| path.to_string()).collect();
+            let mut related: Vec<(SourceFile, CallPath)> = Vec::new();
+            let mut at: Vec<String> = Vec::new();
+            for (_, path) in &cycle {
+                let text = path.to_string();
+                if !self.cap.room(2 * text.len()) {
+                    at.push(format!("{} more", cycle.len() - related.len()));
+                    break;
+                }
+                related.push((file.clone(), path.clone()));
+                at.push(text);
+            }
             let message = if cycle.len() == 1 {
                 format!(
                     "the `exceeded` chain of {} restarts `{}` again at {}, re-entering its own \
@@ -414,7 +480,8 @@ impl Pass {
                     at.join(", ")
                 )
             };
-            self.cycles.push(
+            self.cap.push(
+                &mut self.cycles,
                 LoadError::new(LoadErrorCode::ExceededReentry, file.clone(), message)
                     .with_entry(entry.clone())
                     .with_call_path(below(root, &first.guarded))
@@ -441,8 +508,13 @@ enum Source {
 }
 
 /// The literal action names that can reach each `(action, param)` of the namespace, given
-/// directly at a call site or passed on through `$param.<name>`, followed to a fixed point.
-fn literal_reach(namespace: &Namespace) -> BTreeMap<(Name, Name), BTreeSet<String>> {
+/// directly at a call site or passed on through `$param.<name>`, followed to a fixed point. Each
+/// pass pays the bytes of the names it passes on; `Err` with the one `expansion_too_large`, naming
+/// the action they are passed to, once the budget is spent.
+fn literal_reach(
+    namespace: &Namespace,
+    budget: &mut Budget,
+) -> Result<BTreeMap<(Name, Name), BTreeSet<String>>, Refusal> {
     let mut gives: Vec<((Name, Name), Source)> = Vec::new();
     let mut give = |holder: Option<&Name>, site: &CallSite| {
         if !namespace.actions.contains_key(&site.call) {
@@ -476,6 +548,19 @@ fn literal_reach(namespace: &Namespace) -> BTreeMap<(Name, Name), BTreeSet<Strin
     loop {
         let mut added = false;
         for (key, source) in &gives {
+            let passed: u64 = match source {
+                Source::Literal(text) => text.len() as u64,
+                Source::Param(holder, param) => reach
+                    .get(&(holder.clone(), param.clone()))
+                    .map_or(0, |values| values.iter().map(|v| v.len() as u64).sum()),
+            };
+            if !budget.spend(passed) {
+                let (action, _) = key;
+                let file = &namespace.actions[action].file;
+                let entry = EntryRef::new(EntryCategory::Action, action.as_str());
+                let at = CallPath(Vec::new());
+                return Err(budget.refused(Work::FollowingNames, file, Some(&entry), &at));
+            }
             let values: Vec<String> = match source {
                 Source::Literal(text) => vec![text.clone()],
                 Source::Param(holder, param) => reach
@@ -489,7 +574,7 @@ fn literal_reach(namespace: &Namespace) -> BTreeMap<(Name, Name), BTreeSet<Strin
             }
         }
         if !added {
-            return reach;
+            return Ok(reach);
         }
     }
 }
@@ -499,9 +584,14 @@ fn none<'a>() -> std::iter::Empty<(&'a Name, &'a Pipeline, &'a SourceFile)> {
     std::iter::empty()
 }
 
-/// The edges of the invocation graph, by the action that makes them.
-fn invocation_edges(namespace: &Namespace) -> BTreeMap<Name, Vec<(Hop, Name)>> {
-    let reach = literal_reach(namespace);
+/// The edges of the invocation graph, by the action that makes them. Each name that reaches a
+/// built-in's action parameter through a parameter pays a step; `Err` with the one
+/// `expansion_too_large`, naming the action, once the budget is spent.
+fn invocation_edges(
+    namespace: &Namespace,
+    budget: &mut Budget,
+) -> Result<BTreeMap<Name, Vec<(Hop, Name)>>, Refusal> {
+    let reach = literal_reach(namespace, budget)?;
     let mut edges: BTreeMap<Name, Vec<(Hop, Name)>> = BTreeMap::new();
     for (name, defined) in &namespace.actions {
         let mut out: Vec<(Hop, Name)> = Vec::new();
@@ -538,6 +628,9 @@ fn invocation_edges(namespace: &Namespace) -> BTreeMap<Name, Vec<(Hop, Name)>> {
                         ParamArg::Text(ParamValue::Param(reference)) => {
                             let key = (name.clone(), reference.0.clone());
                             for v in reach.get(&key).into_iter().flatten() {
+                                if !budget.spend(STEP) {
+                                    return;
+                                }
                                 runs(Some(param), v);
                             }
                         }
@@ -546,32 +639,50 @@ fn invocation_edges(namespace: &Namespace) -> BTreeMap<Name, Vec<(Hop, Name)>> {
                 }
             }
         });
+        if budget.is_spent() {
+            let entry = EntryRef::new(EntryCategory::Action, name.as_str());
+            let at = CallPath(Vec::new());
+            return Err(budget.refused(Work::FollowingNames, &defined.file, Some(&entry), &at));
+        }
         edges.insert(name.clone(), out);
     }
-    edges
+    Ok(edges)
 }
 
 /// Refuses each cycle of the invocation graph, once per cycle, naming every call path on it from
-/// its first action.
-fn invocation_cycles(namespace: &Namespace) -> Vec<LoadError> {
-    let edges = invocation_edges(namespace);
+/// its first action while the phase's findings have room, and how many more there are.
+fn invocation_cycles(
+    namespace: &Namespace,
+    budget: &mut Budget,
+    cap: &mut Findings,
+) -> Result<Vec<LoadError>, Refusal> {
+    let edges = invocation_edges(namespace, budget)?;
     let out = |name: &Name| edges.get(name).cloned().unwrap_or_default();
     let mut errors = Vec::new();
     for cycle in graph::cycles(namespace.actions.keys().cloned(), out) {
+        if cap.is_full() {
+            break;
+        }
         let first = &cycle[0].0;
         let mut path = CallPath(Vec::new());
         let mut related = Vec::new();
         let mut hops = Vec::new();
-        for (node, hop) in &cycle {
+        for (index, (node, hop)) in cycle.iter().enumerate() {
             let skip = usize::from(!path.0.is_empty());
             path.0.extend(hop.path.0.iter().skip(skip).cloned());
+            let text = path.to_string();
+            if !cap.room(2 * text.len()) {
+                hops.push(format!("{} more", cycle.len() - index));
+                break;
+            }
             related.push((namespace.actions[node].file.clone(), path.clone()));
             hops.push(match &hop.param {
-                Some(param) => format!("{path} (its `{param}` parameter)"),
-                None => path.to_string(),
+                Some(param) => format!("{text} (its `{param}` parameter)"),
+                None => text,
             });
         }
-        errors.push(
+        cap.push(
+            &mut errors,
             LoadError::new(
                 LoadErrorCode::InvocationCycle,
                 namespace.actions[first].file.clone(),
@@ -585,5 +696,5 @@ fn invocation_cycles(namespace: &Namespace) -> Vec<LoadError> {
             .with_related(related),
         );
     }
-    errors
+    Ok(errors)
 }

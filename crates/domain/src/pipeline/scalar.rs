@@ -24,15 +24,28 @@ pub fn name_core() -> String {
         .to_owned()
 }
 
-/// A name: `[a-z][a-z0-9_]*`, none of `true`, `false` and `null`. Agents, actions, kinds,
-/// pipelines, call sites, `as:` names, outcomes, parameters, inputs and outputs are names.
+/// The most characters a [`Name`] holds. Every call path below a call repeats its names, so a
+/// longer one would multiply through the pipeline loader's expansion.
+pub const MAX_NAME_LENGTH: usize = 100;
+
+/// A name: `[a-z][a-z0-9_]*`, none of `true`, `false` and `null`, of at most
+/// [`MAX_NAME_LENGTH`] characters. Agents, actions, kinds, pipelines, call sites, `as:` names,
+/// outcomes, parameters, inputs and outputs are names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Name(String);
 
 impl Name {
-    /// Parses a name, refusing a string outside the grammar and `true`, `false` and `null`.
+    /// Parses a name, refusing a string outside the grammar, `true`, `false` and `null`, and
+    /// one longer than [`MAX_NAME_LENGTH`] characters.
     pub fn parse(text: &str) -> Result<Name, FormError> {
+        if text.len() > MAX_NAME_LENGTH {
+            return Err(FormError::new(
+                "name",
+                text,
+                format!("it holds more than {MAX_NAME_LENGTH} characters"),
+            ));
+        }
         if !IDENT.matches(text) {
             return Err(FormError::new(
                 "name",
@@ -78,8 +91,9 @@ impl JsonSchema for Name {
         json_schema!({
             "type": "string",
             "pattern": Name::pattern(),
+            "maxLength": MAX_NAME_LENGTH,
             "not": { "enum": NOT_NAMES },
-            "description": "A name: lower-case letters, digits and `_`, starting with a letter, and none of `true`, `false` and `null`.",
+            "description": "A name: lower-case letters, digits and `_`, starting with a letter, none of `true`, `false` and `null`, and at most 100 characters.",
         })
     }
 }
@@ -137,8 +151,9 @@ impl JsonSchema for Outcome {
         json_schema!({
             "type": "string",
             "pattern": Outcome::pattern(),
+            "maxLength": MAX_NAME_LENGTH,
             "not": { "enum": not_outcomes },
-            "description": "An outcome: a name other than `default`, which is a routing key.",
+            "description": "An outcome: a name other than `default`, which is a routing key, of at most 100 characters.",
         })
     }
 }
@@ -273,5 +288,20 @@ impl JsonSchema for ExitCodes {
             "additionalProperties": outcome,
             "description": "Each listed exit code's outcome; an exit code not listed gives the status `failed`.",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_and_an_outcome_hold_at_most_100_characters() {
+        let text = format!("a{}", "b".repeat(MAX_NAME_LENGTH - 1));
+        assert!(Name::parse(&text).is_ok());
+        assert!(Outcome::parse(&text).is_ok());
+        let longer = format!("{text}c");
+        assert!(Name::parse(&longer).is_err());
+        assert!(Outcome::parse(&longer).is_err());
     }
 }

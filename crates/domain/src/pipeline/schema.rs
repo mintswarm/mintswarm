@@ -17,12 +17,29 @@
 //! annotation only), and with a retriever that refuses every URI, so no reference is ever
 //! fetched: the crate is compiled without its HTTP and file resolvers, and a reference the walk
 //! does not visit fails the build instead of being retrieved.
+//!
+//! Every automaton a `pattern` or a `patternProperties` key builds holds at most
+//! [`MAX_PATTERN_SIZE`] bytes, or the schema does not build. The library builds each part of a
+//! pattern with leading lookaheads without a limit of its own, so each part is first built alone
+//! under the limit ([`check_pattern_parts`]).
 
 use std::fmt;
 
-use jsonschema::{Draft, Retrieve, Uri, Validator};
+use jsonschema::{Draft, PatternOptions, Retrieve, Uri, Validator};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+/// The most bytes one automaton built from a schema's pattern may hold, in the `regex` crate's
+/// size and lazy-DFA limits. It bounds the memory a short pattern such as `b{200000}` takes once
+/// built; a plain pattern such as `^[a-z]{1,100}$` builds a few KB.
+pub const MAX_PATTERN_SIZE: usize = 1_000_000;
+
+/// The most bytes of pointers and values [`external_references`] keeps, with
+/// [`REFERENCE_TEXT`] more counted for each; the first reference is always kept.
+const MAX_REFERENCES_TEXT: usize = 10_000_000;
+
+/// The bytes counted for each outside reference besides its pointer and value.
+const REFERENCE_TEXT: usize = 100;
 
 /// The one dialect a kind schema may declare in `$schema`.
 pub const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -186,6 +203,7 @@ impl PinnedSchema {
         if !external.is_empty() {
             return Err(SchemaError::ExternalReferences(external));
         }
+        check_pattern_parts(schema)?;
         let validator = build(schema).map_err(SchemaError::Build)?;
         Ok(PinnedSchema { validator })
     }
@@ -227,14 +245,87 @@ fn build(schema: &Value) -> Result<Validator, String> {
 }
 
 /// Builds the validator of `schema` as [`build`] does, with `retriever` in place of
-/// [`RefuseEvery`].
+/// [`RefuseEvery`]. Patterns are built with the library's default engine, fancy-regex, each
+/// automaton under [`MAX_PATTERN_SIZE`].
 fn build_with(schema: &Value, retriever: impl Retrieve + 'static) -> Result<Validator, String> {
     jsonschema::options()
         .with_draft(Draft::Draft202012)
         .should_validate_formats(false)
+        .with_pattern_options(
+            PatternOptions::fancy_regex()
+                .size_limit(MAX_PATTERN_SIZE)
+                .dfa_size_limit(MAX_PATTERN_SIZE),
+        )
         .with_retriever(retriever)
         .build(schema)
         .map_err(|error| error.to_string())
+}
+
+/// Whether the one-pattern schema of `part` builds under [`MAX_PATTERN_SIZE`], with the `regex`
+/// engine or, failing that, with fancy-regex.
+fn part_builds(part: &str) -> bool {
+    let schema = json!({ "pattern": part });
+    let options = || {
+        jsonschema::options()
+            .with_draft(Draft::Draft202012)
+            .should_validate_formats(false)
+            .with_retriever(RefuseEvery)
+    };
+    let regex = options()
+        .with_pattern_options(
+            PatternOptions::regex()
+                .size_limit(MAX_PATTERN_SIZE)
+                .dfa_size_limit(MAX_PATTERN_SIZE),
+        )
+        .build(&schema);
+    regex.is_ok()
+        || options()
+            .with_pattern_options(
+                PatternOptions::fancy_regex()
+                    .size_limit(MAX_PATTERN_SIZE)
+                    .dfa_size_limit(MAX_PATTERN_SIZE),
+            )
+            .build(&schema)
+            .is_ok()
+}
+
+/// Refuses a `pattern` at a schema position of `schema` that has leading lookaheads,
+/// `^(?=X1)...(?=Xn)Z`, and a part that builds under neither engine within
+/// [`MAX_PATTERN_SIZE`].
+///
+/// The library builds each such part with the `regex` crate and no size limit. The parts are
+/// split here with the library's own `split_leading_lookaheads`, which `jsonschema-regex` exports
+/// and which moves with `jsonschema`, and each is built alone first, and freed before the next. A
+/// part the library builds with the `regex` crate is regular, and a regular part that builds under
+/// the limit with either engine gives the same automaton, so the library's own build of it fits
+/// too. A part only fancy-regex accepts fails the library's `regex` build, which then builds the
+/// whole pattern under the limit.
+fn check_pattern_parts(schema: &Value) -> Result<(), SchemaError> {
+    let mut stack = vec![schema];
+    while let Some(schema) = stack.pop() {
+        let Value::Object(object) = schema else {
+            continue;
+        };
+        if let Some(Value::String(pattern)) = object.get("pattern")
+            && let Some(parts) = jsonschema_regex::split_leading_lookaheads(pattern)
+            && let Some(part) = parts.iter().find(|part| !part_builds(part))
+        {
+            return Err(SchemaError::Build(format!(
+                "the part `{part}` of the pattern `{pattern}` does not build within \
+                 {MAX_PATTERN_SIZE} bytes"
+            )));
+        }
+        for (keyword, value) in object {
+            if SINGLE.contains(&keyword.as_str()) {
+                stack.push(value);
+            } else if ARRAYS.contains(&keyword.as_str()) {
+                stack.extend(value.as_array().into_iter().flatten());
+            } else if MAPS.contains(&keyword.as_str()) {
+                stack.extend(value.as_object().into_iter().flat_map(|map| map.values()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every `$ref` and `$dynamicRef` at a schema position of `schema` whose value does not start
@@ -244,10 +335,36 @@ fn build_with(schema: &Value, retriever: impl Retrieve + 'static) -> Result<Vali
 /// keywords, `allOf`, `anyOf`, `oneOf` and `prefixItems`, and `properties`,
 /// `patternProperties`, `$defs` and `dependentSchemas`. Data under `enum`, `const`, `default`
 /// and `examples`, property names, and unknown keywords are not walked.
+///
+/// It stops once the pointers and values found pass [`MAX_REFERENCES_TEXT`] bytes, with
+/// [`REFERENCE_TEXT`] more counted for each; the first is always kept.
 pub fn external_references(schema: &Value) -> Vec<SchemaReference> {
-    let mut found = Vec::new();
-    walk(schema, "", &mut found);
-    found
+    let mut found = Found::default();
+    walk(schema, &mut String::new(), &mut found);
+    found.references
+}
+
+/// The outside references found so far, and the text they hold.
+#[derive(Default)]
+struct Found {
+    references: Vec<SchemaReference>,
+    text: usize,
+    full: bool,
+}
+
+impl Found {
+    /// Keeps `reference` while the text found stays within [`MAX_REFERENCES_TEXT`].
+    fn push(&mut self, reference: SchemaReference) {
+        let text = self
+            .text
+            .saturating_add(reference.pointer.len() + reference.value.len() + REFERENCE_TEXT);
+        if text > MAX_REFERENCES_TEXT && !self.references.is_empty() {
+            self.full = true;
+            return;
+        }
+        self.text = text;
+        self.references.push(reference);
+    }
 }
 
 /// `token` escaped as one JSON pointer token.
@@ -255,10 +372,14 @@ fn escape(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
 
-fn walk(schema: &Value, pointer: &str, found: &mut Vec<SchemaReference>) {
+/// Walks `schema` at `pointer`, which it restores before it returns.
+fn walk(schema: &Value, pointer: &mut String, found: &mut Found) {
     let Value::Object(object) = schema else {
         return;
     };
+    if found.full {
+        return;
+    }
     for keyword in REFERENCES {
         if let Some(Value::String(value)) = object.get(*keyword)
             && !value.starts_with('#')
@@ -270,18 +391,28 @@ fn walk(schema: &Value, pointer: &str, found: &mut Vec<SchemaReference>) {
         }
     }
     for (keyword, value) in object {
-        let at = format!("{pointer}/{}", escape(keyword));
+        let length = pointer.len();
+        pointer.push('/');
+        pointer.push_str(&escape(keyword));
         if SINGLE.contains(&keyword.as_str()) {
-            walk(value, &at, found);
+            walk(value, pointer, found);
         } else if ARRAYS.contains(&keyword.as_str()) {
             for (index, item) in value.as_array().into_iter().flatten().enumerate() {
-                walk(item, &format!("{at}/{index}"), found);
+                let at = pointer.len();
+                pointer.push_str(&format!("/{index}"));
+                walk(item, pointer, found);
+                pointer.truncate(at);
             }
         } else if MAPS.contains(&keyword.as_str()) {
             for (name, item) in value.as_object().into_iter().flatten() {
-                walk(item, &format!("{at}/{}", escape(name)), found);
+                let at = pointer.len();
+                pointer.push('/');
+                pointer.push_str(&escape(name));
+                walk(item, pointer, found);
+                pointer.truncate(at);
             }
         }
+        pointer.truncate(length);
     }
 }
 
@@ -361,6 +492,40 @@ mod tests {
             "x-unknown": { "$ref": "y.json" },
         });
         assert!(external_references(&schema).is_empty());
+    }
+
+    #[test]
+    fn a_pattern_builds_within_the_size_limit() {
+        let pattern = |pattern: &str| compile(&json!({ "type": "string", "pattern": pattern }));
+        assert!(matches!(
+            pattern("x?b{200000}y"),
+            Err(SchemaError::Build(_))
+        ));
+        assert!(pattern("^[a-z]{1,100}$").is_ok());
+    }
+
+    #[test]
+    fn each_leading_lookahead_builds_within_the_size_limit() {
+        let pattern = |pattern: &str| compile(&json!({ "type": "string", "pattern": pattern }));
+        assert!(matches!(
+            pattern("^(?=[a-z]?b{300000}[xy])x"),
+            Err(SchemaError::Build(_))
+        ));
+        let ten = format!("^{}x", "(?=[a-z]?b{30000}[xy])".repeat(10));
+        assert!(pattern(&ten).is_ok());
+        assert!(pattern("^(?=a)(?=b)(?<=x)y").is_ok());
+    }
+
+    #[test]
+    fn outside_references_stop_after_their_text() {
+        let key = "k".repeat(100_000);
+        let refs: serde_json::Map<String, Value> = (0..200)
+            .map(|index| (format!("p{index}"), json!({ "$ref": "x.json" })))
+            .collect();
+        let schema = json!({ "$defs": { key: { "properties": refs } } });
+        let found = external_references(&schema);
+        assert!(!found.is_empty() && found.len() < 200, "{}", found.len());
+        assert!(found[0].pointer.starts_with("/$defs/k"));
     }
 
     #[test]
