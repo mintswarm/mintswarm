@@ -3412,3 +3412,14 @@ terms:
     kind: "project"
     refs: ["docs/architecture/approvals.md#the-approved-shape"]
     symbols: ["HeadShape", "PgHeadShapes"]
+
+  - term: "unanswered append"
+    definition: >-
+      An append to the watch log, by webhook ingest or by the plane's event appender, that got
+      no answer from the database within the answer limit, and which may or may not have
+      happened. It gets one further try past the retry window unless a stop's deadline passes
+      first, and a repeated append of the same delivery is a duplicate.
+    kind: "project"
+    see: ["watch log", "answer limit", "unanswered commit"]
+    refs: ["crates/server/README.md"]
+    symbols: ["APPEND_RETRY_FOR"]

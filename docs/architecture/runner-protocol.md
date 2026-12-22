@@ -19,7 +19,7 @@ A runner talks to the control plane through one gRPC service in the package `min
 
 ### Development mode
 
-The plane serves `RunnerService` in a relaxed development mode when its settings hold `development_runner`, an address and one project; it is absent by default, and the plane then serves no `RunnerService`. `mintswarm-server serve` refuses a project with no code repository before it connects to anything. Runner authentication is relaxed: the runner still sends its authentication messages, and the plane ignores them, so nothing changes in the runner when authentication becomes real. The development service writes no runner row, no session and no event; its one write is the pushed heads runners report, to `mintswarm.pull_head_shapes`.
+The plane serves `RunnerService` in a relaxed development mode when its settings hold `development_runner`, an address and one project; it is absent by default, and the plane then serves no `RunnerService`. `mintswarm-server serve` refuses a project with no code repository before it connects to anything. Runner authentication is relaxed: the plane ignores `Register` and `Authenticate`, and a runner in a bare directory sends only the relaxed `Register` and opens `Connect` without a bearer ([Joining](#joining)). The development service writes no runner row, no session and no event; its one write is the pushed heads runners report, to `mintswarm.pull_head_shapes`.
 
 - **`Register`** skips its receive check and answers any request, an empty one included, with a fresh `runner_id` of the form `dev-<id>` that is recorded nowhere, the project's id, the `audience` `mintswarm-development`, no default tags, and the project's `repositories` and `memory_store`. Each remote is `https://<git>/<owner/name>.git`, on the plane's configured git host ([GitHub host settings](#github-host-settings)).
 - **`Authenticate`** skips its receive check and answers a default `AuthenticateResponse`, with no access token.
@@ -49,7 +49,7 @@ Plain HTTP/2 is allowed only to a loopback host, and never with a pinned or give
 
 `join` writes, in this order, `key.ed25519`, the key as PKCS#8 in PEM, with mode 0600; `ca.pem`, the pinned CA certificate in PEM, only when a fingerprint was given; and `runner.yaml`, with `plane_address` (the connection string's `url`), and the `runner_id` and `audience` `Register` answered. The registration token is never written and never printed. `Register` carries the public key, the host, OS and architecture, `workers_total` 1, `runner_version` and `protocol_minor`, with no repositories, tags or account (planned with #914).
 
-A bare `join`, without a connection string, only claims the directory, for the development plane, whose `Register` ignores the token. `run` and the daemon's session do not use this channel yet: `run` connects only over plain http to a loopback host, and the session sends a relaxed `Register` at each start (planned with #198). The access-token client below exists, and the session does not use it yet.
+A bare `join`, without a connection string, only claims the directory, for the development plane, whose `Register` ignores the token. `run` and the daemon's session do not use this channel: `run` connects only over plain http to a loopback host. In a joined directory the session skips `Register`, which `join` already made, and opens `Connect` with a bearer from the [access-token client](#access-tokens). In a bare directory it sends the relaxed `Register`, with only its version, once at each start, sends no `Authenticate`, and opens `Connect` without a bearer. A development plane therefore needs a bare join: a directory joined with a connection string always authenticates, and cannot connect to a development plane, whose `Authenticate` gives no token; its log says so. A directory whose `runner.yaml` names a `runner_id` and an `audience` but whose key cannot be read stops `run` at its start.
 
 ### Access tokens
 
@@ -61,6 +61,7 @@ A joined runner calls `Connect` and the blob RPCs with an access token, which it
 - **One refresh at a time.** All callers share it, and whoever waited for it takes its outcome. A caller dropped while it refreshes does not block the others: they get the held token while it is valid, and otherwise the next one refreshes.
 - **A failed refresh** leaves callers the held token while it is valid, and logs a warning. Without a valid token, they get the error, and the next caller tries again at once.
 - **The pause.** While the held token is valid, two refreshes start at least 60 seconds apart on the monotonic clock. This bounds the calls after a failure, and for a token issued with less than 20 minutes to live.
+- **On the stream.** Each stream the plane accepts has a refresher, which every `heartbeat_seconds` of its `HelloAccepted` asks the client for the token, so the client refreshes it when it is due, and sends it in `Reauthenticate` on that stream when it differs from the token the stream last presented. The stream stays open, and the runner logs `Reauthenticated` with its `expires_at`. A refresh is late by at most one heartbeat period. The link also hands the current token to its other calls.
 - **Secrets.** The token, the assertion and the key appear in no log line, no `Debug` output and no error. An error about a refusal carries only the status code, never the plane's message.
 
 ### GitHub host settings
@@ -160,6 +161,13 @@ The runner's link sends its outbox from the runner store, and implements `PlaneL
 - On accept, the store is acknowledged forward to `HelloAccepted.acked_seq`, and every row from the store's first unacknowledged `seq` is sent again.
 - When `heartbeat` hands directives over, it writes a `DirectiveReceipt` with the disposition `delivered` for each, in order, before it returns them. A `heartbeat` future dropped before it returns gives its directives back to the head of the queue, and they are handed over again with a second receipt. A failed receipt write queues them again for the next heartbeat.
 - Each `directive_id` is handed over once within a process; after a restart, a directive the plane still lists is handed over again with a second `delivered` receipt, which the plane settles idempotently.
+
+The session reconnects on its own:
+
+- **Backoff.** After a stream ends, it waits before it opens the next: the `GoAway`'s `reconnect_after`, as is, when it names one, and otherwise a delay drawn with full jitter, uniformly between zero and a bound that starts at 1 s and doubles with each failed attempt up to 60 s. A stream that stays open for one heartbeat period resets the bound to 1 s, so a stream that ends sooner, however often the plane accepts it, keeps the bound growing.
+- **Upgrade.** A `HelloRejected` with `upgrade_required` is final: the session stops reconnecting.
+- **Half-open connections.** The channel sends an HTTP/2 keep-alive ping every 20 s, idle or not, and drops the connection when one goes unanswered for 10 s. That ends the stream, and the next open connects afresh; a plane that still holds the old stream supersedes it when it accepts the new `Hello`.
+- **Store errors.** A sender that cannot read the runner store ends its stream as lost, and the session reconnects after the backoff.
 
 During the session:
 

@@ -1,6 +1,13 @@
 //! [`PgPriority`]: a project's priority columns in Postgres, read without a lock for a pass's
 //! due set, and recomputed and written in one locked transaction of the job queue.
+//!
+//! The reads take no lock: the clock is one statement under the queue's statement limit, and the
+//! jobs and the edges are read in one [`Snapshot`](crate::queue::Snapshot) of the queue, so they
+//! come from one committed state. A read with no answer within the limit is
+//! [`PgPriorityError::Unanswered`], and its connection is closed.
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod reads_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod unanswered_test;
 
@@ -17,7 +24,9 @@ use tokio_postgres::Row;
 
 use super::{Links, Pass, PriorityChanged, StoredJob, Update, recompute, sql};
 use crate::job_log::{PgJobLog, PgJobLogError};
-use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure, Unanswered};
+use crate::queue::{
+    LimitedClient, LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure, Unanswered, tx_error,
+};
 
 /// Why a [`PgPriority`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -31,8 +40,8 @@ pub enum PgPriorityError {
     /// The job queue's lock wait ran out; the call can be retried.
     #[error("the job queue's lock was not granted in time")]
     Lock(#[source] tokio_postgres::Error),
-    /// The database did not answer the locked transaction in time, or did not answer its commit,
-    /// which may have happened.
+    /// The database did not answer a read or the locked transaction in time, and the connection
+    /// is closed; a commit with no answer may have happened.
     #[error(transparent)]
     Unanswered(Unanswered),
     /// The locked transaction could not begin.
@@ -101,57 +110,29 @@ impl PgPriority {
 
     /// The database clock, which stamps each reading just before its request.
     pub async fn clock(&self) -> Result<SystemTime, PgPriorityError> {
-        let client = self
+        let object = self
             .queue
             .pool()
             .get()
             .await
             .map_err(PgPriorityError::Pool)?;
-        let row = client
-            .query_one(sql::CLOCK, &[])
-            .await
-            .map_err(PgPriorityError::Postgres)?;
+        let client = LimitedClient::new(object, self.queue.bounds().statement_limit());
+        let statement = client.prepare_cached(sql::CLOCK).await.map_err(tx_error)?;
+        let row = client.query_one(&statement, &[]).await.map_err(tx_error)?;
         row.try_get(0).map_err(PgPriorityError::Postgres)
     }
 
-    /// The open work-item jobs of `project` and its edges in `repository`, read without a lock,
-    /// with the issues whose jobs were never read or read more than `due` ago.
+    /// The open work-item jobs of `project` and its edges in `repository`, read without a lock
+    /// in one snapshot, with the issues whose jobs were never read or read more than `due` ago.
     pub async fn snapshot(
         &self,
         project: &ProjectId,
         repository: &str,
         due: Duration,
     ) -> Result<Snapshot, PgPriorityError> {
-        let client = self
-            .queue
-            .pool()
-            .get()
-            .await
-            .map_err(PgPriorityError::Pool)?;
-        let repository = repository.to_ascii_lowercase();
-        let window = due.as_secs_f64();
-        let jobs = client
-            .query(sql::JOBS, &[&project.0, &window])
-            .await
-            .map_err(PgPriorityError::Postgres)?;
-        let edges = client
-            .query(sql::EDGES, &[&project.0, &repository])
-            .await
-            .map_err(PgPriorityError::Postgres)?;
-        let mut due = BTreeSet::new();
-        let mut stored = Vec::with_capacity(jobs.len());
-        for row in &jobs {
-            let job = stored_job(row)?;
-            if get::<bool>(row, 9)? {
-                due.insert(job.issue.clone());
-            }
-            stored.push(job);
-        }
-        Ok(Snapshot {
-            jobs: stored,
-            links: links(&edges)?,
-            due,
-        })
+        let snapshot = self.queue.begin_snapshot().await?;
+        let result = read(snapshot.client(), project, repository, due).await;
+        snapshot.end(result).await
     }
 
     /// Recomputes the priority columns of `project`'s open work-item jobs under `pass`, in one
@@ -341,6 +322,42 @@ fn issue_of(value: i64) -> Result<IssueNumber, PgPriorityError> {
     u64::try_from(value)
         .map(IssueNumber)
         .map_err(|_| PgPriorityError::OutOfRange(format!("issue {value}")))
+}
+
+/// The statements of [`PgPriority::snapshot`] on `client`, a snapshot's: the jobs, then the
+/// edges.
+async fn read(
+    client: &LimitedClient,
+    project: &ProjectId,
+    repository: &str,
+    due: Duration,
+) -> Result<Snapshot, PgPriorityError> {
+    let repository = repository.to_ascii_lowercase();
+    let window = due.as_secs_f64();
+    let statement = client.prepare_cached(sql::JOBS).await.map_err(tx_error)?;
+    let jobs = client
+        .query(&statement, &[&project.0, &window])
+        .await
+        .map_err(tx_error)?;
+    let statement = client.prepare_cached(sql::EDGES).await.map_err(tx_error)?;
+    let edges = client
+        .query(&statement, &[&project.0, &repository])
+        .await
+        .map_err(tx_error)?;
+    let mut due = BTreeSet::new();
+    let mut stored = Vec::with_capacity(jobs.len());
+    for row in &jobs {
+        let job = stored_job(row)?;
+        if get::<bool>(row, 9)? {
+            due.insert(job.issue.clone());
+        }
+        stored.push(job);
+    }
+    Ok(Snapshot {
+        jobs: stored,
+        links: links(&edges)?,
+        due,
+    })
 }
 
 /// One row of [`sql::JOBS`].

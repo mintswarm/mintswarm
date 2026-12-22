@@ -379,12 +379,14 @@ async fn second_hello_is_failed_precondition() {
 async fn second_stream_supersedes_the_first() {
     let mut fake = fixture(plane()).await;
     let mut first = fake.accepted().await;
+    assert_eq!(fake.running.superseded(&fake.runner_id), 0);
 
     let mut second = fake.accepted().await;
 
     assert_eq!(go_away(first.body().await), GoAwayReason::Superseded);
     first.ends_ok().await;
     second.sync().await;
+    assert_eq!(fake.running.superseded(&fake.runner_id), 1);
 }
 
 #[tokio::test]

@@ -33,28 +33,24 @@ impl GithubStatusPoll {
 
 impl PlaneJobHandler for GithubStatusPoll {
     /// Reads the page and records it; an unreachable page or an unreadable body flags the
-    /// components instead. Fails only when the store write fails.
+    /// components instead. Fails only when the store write fails, with a warning that says
+    /// whether the reading may be recorded all the same; the next poll records it again.
     fn run(&self, _job: Job) -> HandlerFuture {
         let handler = self.clone();
         Box::pin(async move {
-            let reachable = match handler.client.read().await {
-                Ok(readings) => {
-                    handler
-                        .store
-                        .record(&readings)
-                        .await
-                        .map_err(|_| AttemptFailure::failed())?;
-                    true
-                }
-                Err(_) => {
-                    handler
-                        .store
-                        .mark_unreachable()
-                        .await
-                        .map_err(|_| AttemptFailure::failed())?;
-                    false
-                }
+            let (written, reachable) = match handler.client.read().await {
+                Ok(readings) => (handler.store.record(&readings).await, true),
+                Err(_) => (handler.store.mark_unreachable().await, false),
             };
+            if let Err(error) = written {
+                tracing::warn!(
+                    target: "github_status",
+                    %error,
+                    "{}",
+                    store_warning(error.may_have_committed())
+                );
+                return Err(AttemptFailure::failed());
+            }
             Ok(Done {
                 usage: json!({ "reachable": reachable }),
                 successors: Successors {
@@ -63,5 +59,32 @@ impl PlaneJobHandler for GithubStatusPoll {
                 },
             })
         })
+    }
+}
+
+/// The warning of a store write that failed: one whose commit got no answer may have recorded
+/// the reading all the same.
+fn store_warning(may_have_committed: bool) -> &'static str {
+    if may_have_committed {
+        "the GitHub status reading may be recorded; its commit got no answer"
+    } else {
+        "the GitHub status reading cannot be recorded"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::store_warning;
+
+    #[test]
+    fn the_warning_says_whether_the_reading_may_be_recorded() {
+        assert_eq!(
+            store_warning(true),
+            "the GitHub status reading may be recorded; its commit got no answer"
+        );
+        assert_eq!(
+            store_warning(false),
+            "the GitHub status reading cannot be recorded"
+        );
     }
 }

@@ -4,7 +4,9 @@
 //!
 //! [`start`] opens the runner directory with [`runner_dir::open`], which checks the plane
 //! address and the job tools socket's path, takes the directory's lock and makes `run/` with mode
-//! 0700. It then runs the start-up probe, the built-in and machine definitions ([`probe`]), at
+//! 0700, and reads the identity `join` wrote there ([`RunnerIdentity::read`]): a bare directory
+//! has none, and one whose identity cannot be read, a missing or broken key included, stops the
+//! start. It then runs the start-up probe, the built-in and machine definitions ([`probe`]), at
 //! once on a thread of its own, waiting at most the longest probe timeout, and records its
 //! results in the store. It then opens the memory store's clone ([`StoreClone`]) at
 //! `memory/store.git` with the probe's `tool.git` result, and the
@@ -16,9 +18,9 @@
 //! enables ([`crate::harness::usage`]), beside the session and whatever its state, so that a
 //! hanging CLI delays no heartbeat, and the probe [`probe::Timer`], which probes again every
 //! [`probe::PROBE_INTERVAL`] and publishes the capabilities when the store reports a change. It
-//! spawns the [`session::Session`], which registers once, then authenticates and opens a
+//! spawns the [`session::Session`], which in a bare directory registers once, then opens a
 //! `Connect` stream with an observer `Hello` carrying the latest capabilities and the store's
-//! outbox position on every cycle,
+//! outbox position on every cycle, with a bearer from the access-token client in a joined one,
 //! heartbeats with the latest limits the polls read and the capabilities' digest, sends a
 //! `CapabilitiesUpdate` when they change, answers credential requests by their `request_id` and
 //! reconnects with backoff, and last serves [`JobTools`] on the socket. The probes and the polls
@@ -29,10 +31,10 @@
 //! the credential helper answering for that git host, trusting its `github.ca_file` for it when one
 //! is set ([`GitHostSettings::from_config`]).
 //!
-//! While the plane's authentication is relaxed behind its development flag, the
-//! handshake is sent with empty values: `Register` and `Authenticate` at their defaults, and
-//! `Connect` without a bearer unless `Authenticate` returns an access token. The plane ignores
-//! them, and the runner needs no change when authentication becomes real.
+//! A bare directory serves a plane whose authentication is relaxed behind its development flag:
+//! the session sends the relaxed `Register` with only its version, no `Authenticate`, and
+//! `Connect` without a bearer. A joined directory always authenticates, so it cannot connect to
+//! such a plane, which gives no access token.
 //!
 //! The daemon's [`Store`], whose lock owns the runner directory, is shared: the daemon, the
 //! session, the service, the job records and every blocking task they start, a save's commit and bundle task
@@ -69,11 +71,14 @@ use crate::exec::store::Store;
 use crate::harness::usage::{Polls, Setup};
 use crate::memory::save::PullRequestHost;
 use crate::memory::store::{StoreClone, StoreCloneError};
+use crate::plane_auth::{IdentityError, RunnerIdentity};
 use crate::probe::{self, Capabilities, PROBE_INTERVAL, Timer};
 use crate::runner_dir::{self, RunnerDirError, TOOLS_SOCKET};
 use job_records::{JobRecords, RecordError};
 use job_tools::{JobTools, SocketError, ToolsServer};
-use session::{Backoff, DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP, Session, SessionConfig};
+use session::{
+    Backoff, Credentials, DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP, Session, SessionConfig,
+};
 
 /// The longest [`Daemon::shutdown`] waits for the job tools server, the usage polls and the probe
 /// timer, side by side, to stop gracefully.
@@ -85,6 +90,10 @@ pub enum DaemonError {
     /// The runner directory cannot be opened.
     #[error(transparent)]
     RunnerDir(#[from] RunnerDirError),
+    /// The directory is joined to a plane, but its identity cannot be read. The message is the
+    /// [`IdentityError`]'s, which holds none of the key's text.
+    #[error(transparent)]
+    Identity(IdentityError),
     /// The memory store's clone cannot be opened.
     #[error("cannot open the memory store's clone")]
     MemoryStore(#[source] StoreCloneError),
@@ -201,6 +210,7 @@ pub fn start(dir: &Path, log: impl Write + Send + 'static) -> Result<Daemon, Dae
 /// # Errors
 ///
 /// [`DaemonError::RunnerDir`] with the errors of [`runner_dir::open`],
+/// [`DaemonError::Identity`] when the directory is joined but its identity cannot be read,
 /// [`DaemonError::MemoryStore`] when the memory store's clone cannot be opened,
 /// [`DaemonError::Records`] when `run/jobs` cannot be made a directory, and
 /// [`DaemonError::Socket`] when the socket cannot be bound; all before the session starts.
@@ -211,6 +221,11 @@ pub fn start_with(
     log: impl Write + Send + 'static,
 ) -> Result<Daemon, DaemonError> {
     let (config, mut store) = runner_dir::open(dir)?;
+    let credentials = match RunnerIdentity::read(dir) {
+        Ok(identity) => Some(Credentials::new(identity)),
+        Err(IdentityError::NotRegistered(_)) => None,
+        Err(error) => return Err(DaemonError::Identity(error)),
+    };
     let mut log = SharedLog::new(log);
     let capabilities = start_up_probe(dir, config.harnesses(), &environment, &log);
     if let Err(err) = store.record_probes(&capabilities.results) {
@@ -240,6 +255,7 @@ pub fn start_with(
     session_config.workers_total = u32::try_from(config.workers()).unwrap_or(u32::MAX);
     session_config.backoff = backoff;
     session_config.store = Some(Arc::clone(&held));
+    session_config.credentials = credentials;
     // A log that cannot be written leaves the daemon running.
     let _ = writeln!(log, "mintswarm-runner: running in {}", dir.display());
     let _ = log.flush();

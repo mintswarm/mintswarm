@@ -10,13 +10,21 @@
 //! its lock, cannot move it back.
 //!
 //! [`MemoryCheckpoints`] keeps them in memory, for tests; [`PgCheckpoints`] keeps them in the
-//! `state_sync_checkpoint` table.
+//! `state_sync_checkpoint` table, waiting for each answer no longer than the statement limit. An
+//! advance whose answer is missing may have stored the checkpoint
+//! ([`CheckpointStore::may_have_committed`]); advancing it again is safe.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 
 use deadpool_postgres::{Pool, PoolError};
+
+use crate::limited::{LimitedClient, StatementError, Unanswered};
+use crate::queue::LockBounds;
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 /// Where the sweep keeps its checkpoints.
 pub trait CheckpointStore: Send + Sync {
@@ -35,6 +43,13 @@ pub trait CheckpointStore: Send + Sync {
         repository: &str,
         since: &str,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Whether an advance that failed with `error` may have stored its checkpoint all the same;
+    /// false unless the store says otherwise.
+    fn may_have_committed(error: &Self::Error) -> bool {
+        let _ = error;
+        false
+    }
 }
 
 /// The key of `repository`: its `owner/name` lowercased.
@@ -100,18 +115,55 @@ pub enum PgCheckpointError {
     /// The database refused a statement, or the connection failed.
     #[error("the checkpoint's database failed")]
     Query(#[source] tokio_postgres::Error),
+    /// The database did not answer in time, and the connection is closed. An advance may have
+    /// stored the checkpoint all the same.
+    #[error(transparent)]
+    Unanswered(Unanswered),
+}
+
+impl PgCheckpointError {
+    /// Whether an advance that failed this way may have stored its checkpoint all the same.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.may_have_committed())
+    }
+}
+
+impl From<StatementError> for PgCheckpointError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Query(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
 }
 
 /// Checkpoints in the `state_sync_checkpoint` table, which the embedded migration tree creates.
 #[derive(Clone, Debug)]
 pub struct PgCheckpoints {
     pool: Pool,
+    bounds: LockBounds,
 }
 
 impl PgCheckpoints {
-    /// The store over `pool`'s database.
+    /// The store over `pool`'s database, with the job queue's default limits.
     pub fn new(pool: Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            bounds: LockBounds::default(),
+        }
+    }
+
+    /// The store waiting as `bounds` say.
+    #[cfg(all(test, feature = "pg-tests"))]
+    #[must_use]
+    pub(crate) fn with_bounds(self, bounds: LockBounds) -> Self {
+        Self { bounds, ..self }
+    }
+
+    /// A pooled connection under the statement limit.
+    async fn client(&self) -> Result<LimitedClient, PgCheckpointError> {
+        let object = self.pool.get().await.map_err(PgCheckpointError::Pool)?;
+        Ok(LimitedClient::new(object, self.bounds.statement_limit()))
     }
 }
 
@@ -119,20 +171,26 @@ impl CheckpointStore for PgCheckpoints {
     type Error = PgCheckpointError;
 
     async fn load(&self, repository: &str) -> Result<Option<String>, Self::Error> {
-        let client = self.pool.get().await.map_err(PgCheckpointError::Pool)?;
-        let row = client
-            .query_opt(LOAD, &[&key(repository)])
-            .await
-            .map_err(PgCheckpointError::Query)?;
+        let client = self.client().await?;
+        let statement = client.prepare_cached(LOAD).await?;
+        let row = client.query_opt(&statement, &[&key(repository)]).await?;
         Ok(row.map(|row| row.get(0)))
     }
 
     async fn advance(&self, repository: &str, since: &str) -> Result<(), Self::Error> {
-        let client = self.pool.get().await.map_err(PgCheckpointError::Pool)?;
+        let client = self.client().await?;
         client
-            .execute(ADVANCE, &[&key(repository), &since])
-            .await
-            .map_err(PgCheckpointError::Query)?;
+            .autocommit(async {
+                let statement = client.prepare_cached(ADVANCE).await?;
+                client
+                    .execute(&statement, &[&key(repository), &since])
+                    .await
+            })
+            .await?;
         Ok(())
+    }
+
+    fn may_have_committed(error: &Self::Error) -> bool {
+        error.may_have_committed()
     }
 }

@@ -13,7 +13,10 @@
 //! with no row, or a row that says the shape changed, ends the chain.
 //!
 //! [`PgHeadShapes`] keeps the rows of one project in the `pull_head_shapes` table on the job
-//! queue's pool, and [`MemoryHeadShapes`] keeps them in memory for tests.
+//! queue's pool, and [`MemoryHeadShapes`] keeps them in memory for tests. Its write and its read
+//! are single statements outside the queue's lock, each waiting for its answer no longer than the
+//! queue's statement limit. A write whose answer is missing may have happened
+//! ([`HeadShapesError::may_have_committed`]); recording the same push again is safe.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -22,7 +25,11 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::ids::{ProjectId, RevId};
 
+use crate::limited::{LimitedClient, StatementError, Unanswered};
 use crate::queue::PgJobQueue;
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 /// One reported push of a job branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +55,26 @@ pub enum HeadShapesError {
     /// A statement failed.
     #[error("the head shapes statement failed: {0}")]
     Postgres(#[from] tokio_postgres::Error),
+    /// A statement got no answer in time, and the connection is closed. A write may have
+    /// happened all the same.
+    #[error("the head shapes statement got no answer: {0}")]
+    Unanswered(#[source] Unanswered),
+}
+
+impl HeadShapesError {
+    /// Whether a write that failed this way may have happened all the same.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.may_have_committed())
+    }
+}
+
+impl From<StatementError> for HeadShapesError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Postgres(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
 }
 
 /// A future a [`HeadShapes`] store returns.
@@ -100,6 +127,15 @@ impl PgHeadShapes {
     pub fn new(queue: PgJobQueue, project: ProjectId) -> Self {
         Self { queue, project }
     }
+
+    /// A pooled connection of the queue under its statement limit.
+    async fn client(&self) -> Result<LimitedClient, HeadShapesError> {
+        let object = self.queue.pool().get().await?;
+        Ok(LimitedClient::new(
+            object,
+            self.queue.bounds().statement_limit(),
+        ))
+    }
 }
 
 /// Writes or replaces a row.
@@ -118,19 +154,24 @@ const BRANCH_ROWS: &str = "SELECT head, previous_head, shape_kept \
 impl HeadShapes for PgHeadShapes {
     fn record(&self, shape: HeadShape) -> ShapesFuture<'_, ()> {
         Box::pin(async move {
-            let client = self.queue.pool().get().await?;
+            let client = self.client().await?;
             client
-                .execute(
-                    UPSERT,
-                    &[
-                        &self.project.0,
-                        &shape.repository,
-                        &shape.branch,
-                        &shape.head,
-                        &shape.previous_head,
-                        &shape.shape_kept,
-                    ],
-                )
+                .autocommit(async {
+                    let statement = client.prepare_cached(UPSERT).await?;
+                    client
+                        .execute(
+                            &statement,
+                            &[
+                                &self.project.0,
+                                &shape.repository,
+                                &shape.branch,
+                                &shape.head,
+                                &shape.previous_head,
+                                &shape.shape_kept,
+                            ],
+                        )
+                        .await
+                })
                 .await?;
             Ok(())
         })
@@ -143,9 +184,10 @@ impl HeadShapes for PgHeadShapes {
         head: &'a RevId,
     ) -> ShapesFuture<'a, Vec<RevId>> {
         Box::pin(async move {
-            let client = self.queue.pool().get().await?;
+            let client = self.client().await?;
+            let statement = client.prepare_cached(BRANCH_ROWS).await?;
             let rows: Rows = client
-                .query(BRANCH_ROWS, &[&self.project.0, &repository, &branch])
+                .query(&statement, &[&self.project.0, &repository, &branch])
                 .await?
                 .iter()
                 .map(|row| (row.get(0), (row.get(1), row.get(2))))

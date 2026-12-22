@@ -36,6 +36,9 @@ use crate::blob::{BlobStore, PgBlobError, PgBlobs};
 use crate::item_dag::micros;
 use crate::queue::PgJobQueue;
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
+
 /// What a review log entry records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogKind {
@@ -208,12 +211,19 @@ impl ReviewLogReads for PgJobQueue {
 
     async fn stored_document(&self, sha256: &str) -> Result<Option<Vec<u8>>, PgRunsError> {
         PgBlobs::new(self.pool().clone())
+            .with_bounds(self.bounds().clone())
             .get(sha256)
             .await
-            .map_err(|error| match error {
-                PgBlobError::Pool(error) => PgRunsError::Pool(error),
-                PgBlobError::Query(error) => PgRunsError::Postgres(error),
-            })
+            .map_err(blob_error)
+    }
+}
+
+/// A blob read's error as the review log's: a missing answer stays a missing answer.
+fn blob_error(error: PgBlobError) -> PgRunsError {
+    match error {
+        PgBlobError::Pool(error) => PgRunsError::Pool(error),
+        PgBlobError::Query(error) => PgRunsError::Postgres(error),
+        PgBlobError::Unanswered(error) => PgRunsError::Unanswered(error),
     }
 }
 

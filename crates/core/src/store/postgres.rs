@@ -10,10 +10,15 @@
 //! matches no row, so both leave the transaction usable. Any error of the client or the server
 //! poisons it, and so does a call whose future is dropped before it finishes.
 //!
+//! Every answer waits no longer than the statement limit, 30 s at the default. The transaction
+//! sets no lock wait, so a wait for another transaction's row past that limit reads as a missing
+//! answer, [`StoreError::Unanswered`]: it poisons the transaction, whose connection is closed. A
+//! commit with no answer may have happened ([`StoreError::may_have_committed`]).
+//!
 //! A project's stride schedule is kept in `priority_share`, one row per level keyed by
 //! `(project_id, level)`, with SQL of its own under the same rules.
 
-use deadpool_postgres::{Object, Pool};
+use deadpool_postgres::Pool;
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 
@@ -24,6 +29,11 @@ use super::{
     RowVersion, Store, StoreError, Stored, StoredShare, Transaction, Versioned, share_passes,
     share_with,
 };
+use crate::limited::LimitedClient;
+use crate::queue::LockBounds;
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 /// The schema every [`Versioned`] table is in.
 const SCHEMA: &str = "mintswarm";
@@ -52,12 +62,24 @@ const SHARE_EXISTS: &str =
 #[derive(Clone)]
 pub struct PgStore {
     pool: Pool,
+    bounds: LockBounds,
 }
 
 impl PgStore {
-    /// A store on `pool`, whose database holds the tables of the records it keeps.
+    /// A store on `pool`, whose database holds the tables of the records it keeps, waiting for
+    /// each answer no longer than the job queue's default statement limit.
     pub fn new(pool: Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            bounds: LockBounds::default(),
+        }
+    }
+
+    /// The store waiting as `bounds` say.
+    #[cfg(all(test, feature = "pg-tests"))]
+    #[must_use]
+    pub(crate) fn with_bounds(self, bounds: LockBounds) -> Self {
+        Self { bounds, ..self }
     }
 }
 
@@ -76,7 +98,7 @@ impl Store for PgStore {
         let object = self.pool.get().await.map_err(StoreError::Pool)?;
         // Open before `BEGIN` is sent: a failed or cancelled begin detaches the connection.
         let mut transaction = PgTransaction {
-            object: Some(object),
+            client: LimitedClient::new(object, self.bounds.statement_limit()),
             open: true,
             poisoned: false,
         };
@@ -87,8 +109,7 @@ impl Store for PgStore {
 
 /// A transaction of a [`PgStore`], owning its pooled connection.
 pub struct PgTransaction {
-    /// Always `Some` until `Drop` takes it.
-    object: Option<Object>,
+    client: LimitedClient,
     /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
     open: bool,
     /// Set while a call runs, and kept when it fails or its future is dropped.
@@ -106,23 +127,15 @@ impl std::fmt::Debug for PgTransaction {
 
 impl Drop for PgTransaction {
     fn drop(&mut self) {
-        if self.open
-            && let Some(object) = self.object.take()
-        {
-            // Out of the pool for good: dropping the client aborts its connection task, the
-            // server sees the disconnect and rolls back, and the pool gets its permit back.
-            drop(Object::take(object));
+        if self.open {
+            // Out of the pool for good: the server sees the disconnect and rolls back, and the
+            // pool gets its permit back.
+            self.client.close();
         }
     }
 }
 
 impl PgTransaction {
-    fn object(&self) -> &Object {
-        self.object
-            .as_ref()
-            .expect("the connection is taken only by Drop")
-    }
-
     /// Marks a call as running, or returns [`StoreError::Aborted`] once poisoned.
     fn enter(&mut self) -> Result<(), StoreError> {
         if self.poisoned {
@@ -140,15 +153,8 @@ impl PgTransaction {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, StoreError> {
         self.enter()?;
-        let object = self.object();
-        let statement = object
-            .prepare_cached(sql)
-            .await
-            .map_err(StoreError::Postgres)?;
-        let row = object
-            .query_opt(&statement, params)
-            .await
-            .map_err(StoreError::Postgres)?;
+        let statement = self.client.prepare_cached(sql).await?;
+        let row = self.client.query_opt(&statement, params).await?;
         self.poisoned = false;
         Ok(row)
     }
@@ -161,15 +167,8 @@ impl PgTransaction {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, StoreError> {
         self.enter()?;
-        let object = self.object();
-        let statement = object
-            .prepare_cached(sql)
-            .await
-            .map_err(StoreError::Postgres)?;
-        let rows = object
-            .query(&statement, params)
-            .await
-            .map_err(StoreError::Postgres)?;
+        let statement = self.client.prepare_cached(sql).await?;
+        let rows = self.client.query(&statement, params).await?;
         self.poisoned = false;
         Ok(rows)
     }
@@ -177,21 +176,20 @@ impl PgTransaction {
     /// Sends a statement without parameters; an error poisons the transaction.
     async fn statement(&mut self, sql: &str) -> Result<(), StoreError> {
         self.enter()?;
-        self.object()
-            .batch_execute(sql)
-            .await
-            .map_err(StoreError::Postgres)?;
+        self.client.batch_execute(sql).await?;
         self.poisoned = false;
         Ok(())
     }
 
-    /// Sends `COMMIT` or `ROLLBACK` and, once it succeeds, closes the transaction so that
-    /// dropping it returns the connection to the pool.
-    async fn finish(&mut self, sql: &str) -> Result<(), StoreError> {
-        self.object()
-            .batch_execute(sql)
-            .await
-            .map_err(StoreError::Postgres)?;
+    /// Sends `COMMIT`, or `ROLLBACK` when `commit` is false, and, once it succeeds, closes the
+    /// transaction so that dropping it returns the connection to the pool. A commit with no
+    /// answer is [`StoreError::Unanswered`], which may have happened.
+    async fn finish(&mut self, commit: bool) -> Result<(), StoreError> {
+        if commit {
+            self.client.commit().await?;
+        } else {
+            self.client.batch_execute("ROLLBACK").await?;
+        }
         self.open = false;
         Ok(())
     }
@@ -313,14 +311,14 @@ impl Transaction for PgTransaction {
         if self.poisoned {
             // The server may have aborted the transaction already, and would answer `COMMIT`
             // with a rollback. If the `ROLLBACK` fails, the drop closes the connection.
-            let _ = self.finish("ROLLBACK").await;
+            let _ = self.finish(false).await;
             return Err(StoreError::Aborted);
         }
-        self.finish("COMMIT").await
+        self.finish(true).await
     }
 
     async fn rollback(mut self) -> Result<(), StoreError> {
-        self.finish("ROLLBACK").await
+        self.finish(false).await
     }
 }
 
