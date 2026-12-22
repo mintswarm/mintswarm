@@ -507,7 +507,7 @@ An unsafe verdict therefore goes back to the maker even beside a low confidence 
 
 **A missing verdict never approves.** There are two cases:
 
-- **The assessment fails.** It has spent its retries, or is refused, and gives no verdict. The call ends with the status `failed`, not with an outcome, and its own job does not run ([How a plan meets the queue](pipeline-engine.md#how-a-plan-meets-the-queue)). The pipeline pack catches `failed` nowhere on this path, so it goes to the engine's escalation (planned, [#1247](https://github.com/mintswarm/mintswarm/issues/1247)).
+- **The assessment fails.** It has spent its retries, or is refused, and gives no verdict. The call ends with the status `failed`, not with an outcome, and its own job does not run ([How a plan meets the queue](pipeline-engine.md#how-a-plan-meets-the-queue)). The pipeline pack catches `failed` nowhere on this path, so it goes to the engine's escalation, `escalate_uncaught`, which `engine::step` calls ([How a run ends](pipeline-engine.md#how-a-run-ends); planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)).
 - **The call's own job runs without a usable verdict.** The rule gives `below_threshold`. This covers a verdict that is absent, does not read, is on another revision or is unusable. Any other absent input, such as the mode or the threshold, gives the same.
 
 **A verdict is unusable** when a safety verdict has no subject or no reason, or when the envelope breaks one of these rules, which the approval paths check too:

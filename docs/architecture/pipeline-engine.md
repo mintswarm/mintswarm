@@ -1,8 +1,8 @@
 # Pipeline engine
 
-**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine that runs a [compiled program](pipelines.md#the-check-tool) is planned. Its pure model is in `domain::engine`: the run state, the plan, the rules of one frame, the rules that bind a call, record its revisions and read the recorded results, the rules by which a frame ends ([How a frame ends](#how-a-frame-ends)), the rules that plan an invocation's jobs and advance it as each ends ([How an invocation runs](#how-an-invocation-runs)), and the rules by which a run ends and closes ([How a run ends](#how-a-run-ends)). Nothing calls it yet. The step that walks a call list, and the writer that loads a run and writes a plan, are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). The language it interprets is [pipelines.md](pipelines.md), and the queue a plan is written to is [job-queue.md](job-queue.md).
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The engine that runs a [compiled program](pipelines.md#the-check-tool) is planned. Its pure model is in `domain::engine`: the run state, the plan, the rules of one frame, the rules that bind a call, record its revisions and read the recorded results, the rules by which a frame ends ([How a frame ends](#how-a-frame-ends)), the rules that plan an invocation's jobs and advance it as each ends ([How an invocation runs](#how-an-invocation-runs)), the rules by which a run ends and closes ([How a run ends](#how-a-run-ends)), and `engine::step`, the step that walks a run from what has just finished to its next wait ([How a step walks](#how-a-step-walks)). Nothing calls the step yet. The rewinds are planned under [#1939](https://github.com/mintswarm/mintswarm/issues/1939), and the writer that loads a run and writes a plan under [#1944](https://github.com/mintswarm/mintswarm/issues/1944). The language it interprets is [pipelines.md](pipelines.md), and the queue a plan is written to is [job-queue.md](job-queue.md).
 
-The engine is a pure function. A step takes a run's state, the compiled program and the job that has just finished, and gives a plan: everything the queue and the run's tables have to change. It makes no id, reads no clock and draws no random value, so the same state always gives the same plan. The plane loads the state and writes the plan in one transaction.
+The engine is a pure function. A step takes the compiled program, a run's state, the run that opened it, when there is one, and what has just finished: a job's end, an interaction's answer, a spent job or an escalation's answer. It gives a plan, everything the queue and the run's tables have to change, or the closing refusal instead ([How a step walks](#how-a-step-walks)). It makes no id, reads no clock and draws no random value, so the same state always gives the same plan. The plane loads the state and writes the plan in one transaction.
 
 ## Where it lives
 
@@ -17,6 +17,9 @@ The engine is a pure function. A step takes a run's state, the compiled program 
 - [`crates/domain/src/engine/ending.rs`](../../crates/domain/src/engine/ending.rs): `Endings`, the rules by which a frame leaves, is abandoned or restarts, and what goes with its jobs.
 - [`crates/domain/src/engine/run_end.rs`](../../crates/domain/src/engine/run_end.rs): the rules of `Endings` by which a run ends, by a root exit, a hand-over, a `stop` or a `rematch`, and closes.
 - [`crates/domain/src/engine/invocation.rs`](../../crates/domain/src/engine/invocation.rs): `Invocations`, the rules that plan an invocation's hook batches and own work, and advance it as each of its jobs ends.
+- [`crates/domain/src/engine/step.rs`](../../crates/domain/src/engine/step.rs): `step`, with `Finished`, what has just finished, and `Planned`, a plan or the closing refusal.
+- [`crates/domain/src/engine/walk.rs`](../../crates/domain/src/engine/walk.rs): the walk of the call lists from a place: routing, statuses, chains and sequence frames.
+- [`crates/domain/src/engine/control.rs`](../../crates/domain/src/engine/control.rs): the seven control expressions of a chain.
 - Ids are text in the engine: `RunId`, `FrameId`, `ResourceId` and `JobId` of [`crates/domain/src/ids.rs`](../../crates/domain/src/ids.rs). The plane mints them, and the writer converts them to its own.
 
 ## The run state
@@ -117,7 +120,7 @@ A push and a merge of a late job count, since they changed the branch. The posit
 
 ## How a frame ends
 
-**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::ending`, and those by which a run ends in `engine::run_end` ([How a run ends](#how-a-run-ends)); nothing calls them yet. The steps that call them, the walk of a call list and the rewinds, are planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). [pipelines.md §6.3](pipelines.md#63-control-expressions), [§6.4](pipelines.md#64-loops-and-termination) and [§6.7](pipelines.md#67-effects-scopes-and-rewind) are the language's rules.
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::ending`, and those by which a run ends in `engine::run_end` ([How a run ends](#how-a-run-ends)); `engine::step` calls them ([How a step walks](#how-a-step-walks)). The rewinds are planned under [#1939](https://github.com/mintswarm/mintswarm/issues/1939). [pipelines.md §6.3](pipelines.md#63-control-expressions), [§6.4](pipelines.md#64-loops-and-termination) and [§6.7](pipelines.md#67-effects-scopes-and-rewind) are the language's rules.
 
 `Endings` holds the compiled program, the stored state and the job whose end the step handles. Each rule appends to the step's plan and reads the run through the view, so it sees what the same plan has already added. The finished job may still stand among the live jobs, and no rule deletes it or marks it late.
 
@@ -212,7 +215,7 @@ A sequence call that receives the status of its frame treats it as its own: its 
 
 | Ending | Records a result | Its `read` | Recorded by |
 | --- | --- | --- | --- |
-| A frame leaves with `done` or an `exit` | The sequence call's outcome, with the keys of its copies as `produced` | The sequence call bound again | The step that ends the frame ([#1938](https://github.com/mintswarm/mintswarm/issues/1938)), in the order of contract 1 |
+| A frame leaves with `done` or an `exit` | The sequence call's outcome, with the keys of its copies as `produced` | The sequence call bound again | `engine::step`, when it ends the frame, in the order of contract 1 |
 | A status leaves a frame | The sequence call's status | The sequence call bound again | The same step, before the handler starts (contract 2) |
 | A status leaves the root frame uncaught | None; the escalation's cause names the status | | [How a run ends](#how-a-run-ends) |
 | A frame is abandoned or settled | None | | |
@@ -223,7 +226,7 @@ A sequence call that receives the status of its frame treats it as its own: its 
 
 ## How a run ends
 
-**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::run_end`, as rules of `Endings` over the helpers of `engine::ending`, and nothing calls them yet. The step that decides which one applies, by walking the chains, is planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). [pipelines.md §6.3](pipelines.md#63-control-expressions) and [§6.7](pipelines.md#67-effects-scopes-and-rewind) are the language's rules.
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::run_end`, as rules of `Endings` over the helpers of `engine::ending`. `engine::step` decides which one applies, by walking the chains ([How a step walks](#how-a-step-walks)). [pipelines.md §6.3](pipelines.md#63-control-expressions) and [§6.7](pipelines.md#67-effects-scopes-and-rewind) are the language's rules.
 
 | Rule | What it does |
 | --- | --- |
@@ -257,7 +260,7 @@ Every job a plan inserts blocks `release` ([point 6](#how-a-plan-meets-the-queue
 
 ## How an invocation runs
 
-**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::invocation`, and nothing calls them yet. The step that calls them is planned under [#1247](https://github.com/mintswarm/mintswarm/issues/1247). [pipelines.md §6.2](pipelines.md#62-routing) gives the hook order.
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The rules are in `engine::invocation`, and `engine::step` calls them ([How a step walks](#how-a-step-walks)). [pipelines.md §6.2](pipelines.md#62-routing) gives the hook order.
 
 An invocation is one call at one place in one frame: its hooks and its own work. `Invocations` holds the compiled program, the stored state, the opening run and the job whose end the step handles. Each rule appends to the step's plan, reads the run through the view, and leaves the plan as it was when it refuses.
 
@@ -308,13 +311,60 @@ It resumes at the stop once the jobs before it have ended. When nothing could be
 
 ### What the step relies on
 
-The step that walks a call list ([#1938](https://github.com/mintswarm/mintswarm/issues/1938)) relies on these rules as follows:
+`engine::step` relies on these rules as follows:
 
 1. **A hook's own routing.** When a hook's outcome has a chain, or its routing catches its status, the rule gives `Outcome` or `Status` for the hook. The step plans that chain, links it before the live jobs that the hook's ended or deleted job blocked but `release`, and calls `go_on` when the chain has ended. The same holds for the work it plans after `Enter`, and for a handler of a call whose batch `fail_batch` ended. When a handler passes a hook's status up, the step calls `fail_batch` for the hook's holder.
 2. **A sequence hook.** Once its frame has left and its result is recorded, the step calls `ended_with` with its outcome.
 3. **Late jobs.** `advance` refuses a late job's end. The step that handles it records its result, marked late, from what its job carried ([Which ending records a result](#which-ending-records-a-result)).
-4. **Resources.** The step gives the resources a job made with their owners, since the built-ins that make them are [#1249](https://github.com/mintswarm/mintswarm/issues/1249)'s.
+4. **Resources.** The step gives the resources a job made with their owners, as [the owner rule](#owners) says, since the built-ins that make them are [#1249](https://github.com/mintswarm/mintswarm/issues/1249)'s.
 5. **Assignments.** The step that releases assignments ([#1939](https://github.com/mintswarm/mintswarm/issues/1939)) adds the edges of [point 10](#how-a-plan-meets-the-queue) into each `assign` job a plan inserts.
+
+## How a step walks
+
+**Status** (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). The step is `engine::step` in `engine::step`, `engine::walk` and `engine::control`. Nothing calls it before the writer, planned under [#1944](https://github.com/mintswarm/mintswarm/issues/1944).
+
+`step` takes the compiled program, the run's state, the run that opened it, when there is one, and what has just finished, and gives `Planned`: a plan, or `Closing`, the refusal of an input the closing run no longer takes. It changes nothing itself.
+
+### What has finished
+
+- **A job's end** (`Finished::Job`), with its bindings and its result. A late job's end records its result, marked late, gives what it made to [the owner](#owners) of its frame's resources by `late_owner`, and plans no call. Any other end goes through `advance` ([How an invocation runs](#how-an-invocation-runs)), whose refusal of a job with no verdict is the step's own error.
+- **An interaction's answer** (`Finished::Answered`), which goes through `answered`.
+- **A spent job** (`Finished::Spent`), a prepare, an await or another plane job that spent its attempts. It is kept, and an escalation that it and `release` wait on is inserted.
+- **An escalation's answer** (`Finished::Escalation`), `continue` or `steer`. The escalation ends, and each kept job it blocks is re-opened with `Attempts::Reset`. When nothing waits on it, the answer ends only it, and while the run is closing the step gives the closing refusal instead.
+
+### Routing
+
+An own job's outcome routes by its call's routing: the site's chain for it, else the action's, else the `default` chain. An outcome the call does not declare is the status `failed`; the resources and facts the job reported with it are kept, the resources owned as for any outcome and the escalations blocking `release`. An outcome with no chain, or an empty one, goes on from the place.
+
+### Going on from a place
+
+After a call, the walk goes on from its place: at a call site, to the next site, or, past the last, to the frame's leaving with `done`; in a hook batch, by `go_on`; in a chain, to the chain's next entry. An exhausted chain that an outcome started goes on after its holder, one that a status started passes the status up, and an exhausted `exceeded` chain goes on past its root site.
+
+### Owners
+
+The resources a job made go to the call's frame. Those an `assign` hook made go to the own job of the human call whose `before` batch holds it, an interaction that holds them while it waits. A human call's own job that ends with an outcome or a status gives its assignments to the call's frame. A late job's go to the owner `late_owner` gives.
+
+### Statuses and chains
+
+A status routes by the site's `on_status`, else the action's. A hook's status that nothing catches goes to `fail_batch` of its holder. Any other call's leaves its call list: a sequence frame's is recorded at the place that entered it, in the parent, and routed there; at the root it goes to `escalate_uncaught`. A frame stays active until a control expression ends it.
+
+A chain plans its calls one at a time, and acts on its control expressions:
+
+- **`skip`** settles the frame and goes on past the root site; in an `exceeded` chain, the hold ends as `skip`.
+- **`skip_to`** settles the frame and goes on at the target site.
+- **`restart`** transfers control backward through the guard. Ahead, the walk goes on at the target. Cancelled, the `exceeded` chain of the guarded call starts and the hold keeps the resets. Refused, the status `failed` routes as `RefusedTo` says.
+- **`exit`** settles the frame and leaves it with the outcome.
+- **`stop`** stops the run, or hands it over to the escalation of the latest `escalate` before it in the chain.
+- **`do_step`** ends the hold as `do_step`, applying its resets, and goes on at the guarded site.
+- **`rematch`** rematches the run.
+
+### Sequence frames
+
+Calling a sequence pushes a frame, entered at pass 1 with no counters, and plans its first site. When it leaves, the sequence call is bound again, its declared outputs are copied to its place, its outcome is recorded there, and the outcome routes at that place in the parent. A sequence hook's leaving goes on by `ended_with`.
+
+### Endings left to other children
+
+Some endings leave the run active with no live job but `release`: a `stop` with no `escalate` before it waits for the cancel path ([#1943](https://github.com/mintswarm/mintswarm/issues/1943)), and a `rematch` or a root exit with resources to undo waits for the rewinds ([#1939](https://github.com/mintswarm/mintswarm/issues/1939)).
 
 ## How a plan meets the queue
 

@@ -4172,26 +4172,26 @@ mod against_the_simulation {
     use super::{DEFINITIONS, FOUR_CALL, compile_fixture, compile_worked_example, outcome, path};
 
     /// The calls and transfers after which both stop.
-    const LIMIT: usize = 60;
+    pub(super) const LIMIT: usize = 60;
 
     /// The scripts generated for each frame.
     const SCRIPTS: u64 = 24;
 
     /// The outcome of each visit of each call, for both the simulation and the driver.
     #[derive(Debug, Clone, Default)]
-    struct Visits {
-        defaults: BTreeMap<CallPath, Outcome>,
-        overrides: BTreeMap<(CallPath, u32), Outcome>,
+    pub(super) struct Visits {
+        pub(super) defaults: BTreeMap<CallPath, Outcome>,
+        pub(super) overrides: BTreeMap<(CallPath, u32), Outcome>,
     }
 
     impl Visits {
-        fn outcome(&self, path: &CallPath, visit: u32) -> Option<&Outcome> {
+        pub(super) fn outcome(&self, path: &CallPath, visit: u32) -> Option<&Outcome> {
             self.overrides
                 .get(&(path.clone(), visit))
                 .or_else(|| self.defaults.get(path))
         }
 
-        fn script(&self) -> Script {
+        pub(super) fn script(&self) -> Script {
             let script = self
                 .defaults
                 .iter()
@@ -4208,10 +4208,10 @@ mod against_the_simulation {
 
     /// A fixed generator: a linear congruential one, so every run of the test sees the same
     /// scripts.
-    struct Lcg(u64);
+    pub(super) struct Lcg(pub(super) u64);
 
     impl Lcg {
-        fn next(&mut self, below: usize) -> usize {
+        pub(super) fn next(&mut self, below: usize) -> usize {
             self.0 = self
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
@@ -4251,7 +4251,7 @@ mod against_the_simulation {
 
     /// A script that gives every visit of every call of `view` an outcome the generator seeded
     /// with `seed` chooses.
-    fn generated(view: &FrameView, seed: u64) -> Visits {
+    pub(super) fn generated(view: &FrameView, seed: u64) -> Visits {
         let mut rng = Lcg(seed);
         let mut visits = Visits::default();
         for call in every_call(view) {
@@ -4798,3 +4798,8 @@ pipelines:
         assert!(seen.dropped_raised, "an end drops a raised counter's reset");
     }
 }
+
+#[path = "pipelines/engine_drive.rs"]
+mod engine_drive;
+#[path = "pipelines/engine_step.rs"]
+mod engine_step;

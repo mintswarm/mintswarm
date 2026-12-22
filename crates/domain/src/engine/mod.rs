@@ -13,6 +13,9 @@
 //! a run ends, by a root exit, a hand-over to an escalation, a `stop` or a `rematch`, and closes
 //! ([`run_end`]).
 //!
+//! The engine step ([`step()`]) composes them: from what has just finished ([`Finished`]) it walks
+//! the run to its next wait, and gives one plan ([`Planned`]).
+//!
 //! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
 //!
 //! Nothing here makes an id, reads a clock or draws a random value. Runs, frames, resources and
@@ -25,6 +28,7 @@
 //! and the program's call paths, names and outcomes are the types of [`crate::pipeline`].
 
 pub mod bind;
+mod control;
 pub mod ending;
 pub mod guard;
 pub mod invocation;
@@ -34,7 +38,9 @@ pub mod results;
 pub mod revision;
 pub mod run_end;
 pub mod state;
+pub mod step;
 pub mod view;
+mod walk;
 
 pub use bind::{BindError, Binding, Bound, BoundInput, BoundRevision, bind};
 pub use ending::{EndingError, Endings, RefusedTo, Restarted};
@@ -55,4 +61,5 @@ pub use state::{
     Hold, InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, RecordedResult, ReportedFact,
     Resource, ResultEnd, RunEnding, RunState,
 };
+pub use step::{EscalationAnswer, Finished, Planned, StepError, step};
 pub use view::{ResultView, RunView, ViewError};
