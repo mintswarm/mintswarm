@@ -3155,3 +3155,22 @@ terms:
     kind: "project"
     see: ["action availability", "user token"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "invocation"
+    definition: >-
+      One call of an action at one call place in one frame: its hooks and its own work, which
+      for a check_verdict call in judged or shadow mode is its assessment's job and then its
+      own. Its own work ends with its recorded result; each hook records its own.
+    kind: "project"
+    see: ["call place", "recorded result", "hook batch"]
+    not: ["call occurrence"]
+    refs: ["docs/architecture/pipeline-engine.md"]
+
+  - term: "hook batch"
+    definition: >-
+      The hooks of one invocation that the engine plans together as jobs, each blocked by the
+      one before it through a pipeline edge: the before hooks with the call's own work, or the
+      after hooks once that work has ended.
+    kind: "project"
+    see: ["invocation", "blocking edge"]
+    refs: ["docs/architecture/pipelines.md#62-routing"]
