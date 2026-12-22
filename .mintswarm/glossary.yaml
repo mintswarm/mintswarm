@@ -3102,7 +3102,8 @@ terms:
     definition: >-
       An interaction job that asks a person how a pipeline run goes on, raised by an `escalate`
       call or by the engine itself, such as for a status nothing catches, for a hand-over whose
-      escalation was already answered, or for a rewind chain that fails.
+      escalation was already answered, for a job outside any call that has spent its retries, or
+      for a rewind chain that fails.
     kind: "project"
     see: ["interaction job", "pipeline run", "hand-over"]
     refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind"]
@@ -3265,3 +3266,22 @@ terms:
     see: ["runner", "plane link"]
     refs: ["docs/architecture/runner-protocol.md"]
     symbols: ["RunnerMode"]
+
+  - term: "control expression"
+    definition: >-
+      The last entry of a chain that moves control instead of calling an action: skip, skip_to,
+      restart, exit, stop, do_step or rematch, acting at the root of its chain.
+    kind: "project"
+    see: ["call site"]
+    refs: ["docs/architecture/pipelines.md#63-control-expressions"]
+
+  - term: "engine step"
+    definition: >-
+      The pure function that takes a compiled program, a pipeline run's state with its opening
+      run, and what has just finished, and gives one plan that runs the run to its next wait, or
+      refuses an answer that a closing run cannot take.
+    kind: "project"
+    see: ["compiled program", "pipeline run", "invocation"]
+    not: ["step kind"]
+    refs: ["docs/architecture/pipeline-engine.md"]
+    symbols: ["engine::step"]
