@@ -28,8 +28,12 @@
 //! 2. half-closes the current stream, failing its waiting requests as disconnected, and waits,
 //!    for at most the call timeout, for its reader to read it to its end, so the plane never sees
 //!    two streams of the runner at once; the replaced stream's end publishes nothing;
-//! 3. calls `Authenticate`, takes `outbox_epoch`, `first_unacked_seq` and `last_seq` from the
-//!    runner store's outbox position in place of the `Hello`'s own, and opens `Connect` with it;
+//! 3. takes the current access token from the link's [`TokenSource`] when it has one, takes
+//!    `outbox_epoch`, `first_unacked_seq` and `last_seq` from the runner store's outbox position
+//!    in place of the `Hello`'s own, and opens `Connect` with it, with the token's sensitive
+//!    `Bearer` as its `authorization`; a link without a token source sends no `Authenticate` and
+//!    no `authorization`, as a development plane allows, and a failed token ends the generation
+//!    as failed with [`LinkError::Unauthenticated`];
 //! 4. waits, for at most the call timeout, for the reader's `HelloAck`, and publishes
 //!    `Ended(Failed)` when a call fails or runs out, or the ack does not come.
 //!
@@ -47,6 +51,16 @@
 //! queued and fires the notify handle, unless its `directive_id` was already handed over or is
 //! already queued. A `GoAway` and the stream's end fail every waiting request as disconnected.
 //!
+//! # The access token
+//!
+//! [`Link::access_token`] gives the token source's current token for the link's other calls, and
+//! `None` on a link without one. Each generation the plane accepts, on a link with a token
+//! source, gets a refresher, which every heartbeat period of its `HelloAccepted` asks the source
+//! for the token and, when it differs from the one the stream last presented, sends it in a
+//! `Reauthenticate` on that stream; the source decides when a token is refreshed. The refresher
+//! keeps no handle on the stream and stops once its generation's stream is gone or not open. A
+//! `Reauthenticated` is logged with the new expiry and keeps the stream open.
+//!
 //! # The outbox
 //!
 //! [`Link::report`] appends an event to the runner store's link outbox under the next seq, and
@@ -63,7 +77,8 @@
 //! original seq, keeps at most `max_in_flight_events` events and `max_in_flight_bytes` bytes
 //! unacknowledged, acknowledges the store on `Ack` and sends again from a `Resend`'s seq. The
 //! request stream takes an event batch only when no other message waits, and holds at most one
-//! batch ahead of the wire, so a heartbeat never waits behind the event window.
+//! batch ahead of the wire, so a heartbeat never waits behind the event window. A sender that
+//! cannot read the store ends its generation as lost, so the session reconnects.
 //!
 //! # Receipts
 //!
@@ -88,6 +103,7 @@
 
 mod codec;
 mod outbox;
+mod refresh;
 mod sender;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -98,9 +114,9 @@ use std::time::Duration;
 
 use mintswarm_domain::ids::Seq;
 use mintswarm_proto::check::Receive;
+use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::link::{self as plane_link, FromWireError, PlaneLink};
 use mintswarm_proto::runner::v1 as wire;
-use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -117,6 +133,7 @@ use sender::Signal;
 use super::ReportError;
 use crate::daemon::SharedLog;
 use crate::exec::store::{LinkPosition, Store, StoreError};
+use crate::plane_auth::{AccessToken, AuthError, TokenSource};
 
 /// The path of the `Connect` call.
 const CONNECT_PATH: &str = "/mintswarm.runner.v1.RunnerService/Connect";
@@ -152,6 +169,9 @@ pub enum LinkError {
     /// A call ran past the call timeout.
     #[error("the call timed out")]
     TimedOut,
+    /// The token source gave no access token for `Connect`.
+    #[error("the plane gave no access token: {0}")]
+    Unauthenticated(#[source] AuthError),
     /// The runner store's outbox position cannot be read.
     #[error("cannot read the outbox position: {0}")]
     Position(#[source] StoreError),
@@ -221,8 +241,8 @@ pub enum StreamEnd {
 pub(super) struct LinkSettings {
     /// The plane's URL, for the log.
     pub(super) plane_address: String,
-    /// How long `Authenticate`, opening `Connect`, the `HelloAck` or reading a replaced stream to
-    /// its end may take.
+    /// How long opening `Connect`, the `HelloAck` or reading a replaced stream to its end may
+    /// take.
     pub(super) call_timeout: Duration,
     /// How long after the last `HeartbeatAck` a fenced push credential request is still sent.
     pub(super) push_guard: Duration,
@@ -230,6 +250,9 @@ pub(super) struct LinkSettings {
     /// sends; without one, `Hello` carries a per-process epoch and an empty outbox, and the link
     /// has no outbox.
     pub(super) store: Option<Arc<Mutex<Store>>>,
+    /// The access-token client of a joined runner, whose token every `Connect` carries and
+    /// whose refreshed token goes to the open stream; `None` connects without a token.
+    pub(super) tokens: Option<Arc<TokenSource>>,
 }
 
 /// The answer a reader gives the open waiting for its `HelloAck`.
@@ -264,6 +287,8 @@ struct Stream {
     signals: Option<mpsc::UnboundedSender<Signal>>,
     /// Whether the plane accepted its `Hello`; calls are sent only then.
     open: bool,
+    /// The access token its `Connect` carried, which its refresher starts from.
+    presented: Option<Secret>,
     /// The requests waiting on it.
     pending: Pending,
     /// Its reader task.
@@ -382,6 +407,24 @@ impl Link {
         self.shared.lock().upgrade_required.is_some()
     }
 
+    /// The current access token for the link's calls, refreshed first when it is due; `None`
+    /// on a link without a token source, which connects without one.
+    ///
+    /// # Errors
+    ///
+    /// The [`AuthError`] of a token source that has no valid token.
+    pub fn access_token(
+        &self,
+    ) -> impl Future<Output = Result<Option<AccessToken>, AuthError>> + Send + 'static {
+        let tokens = self.shared.settings.tokens.clone();
+        async move {
+            match tokens {
+                Some(tokens) => tokens.token().await.map(Some),
+                None => Ok(None),
+            }
+        }
+    }
+
     /// Opens a stream with `hello`, replacing the current one; its `outbox_epoch`,
     /// `first_unacked_seq` and `last_seq` are taken from the runner store's outbox position.
     /// Dropping the returned future does not cancel the open.
@@ -389,9 +432,10 @@ impl Link {
     /// # Errors
     ///
     /// [`LinkError::Rejected`] with the plane's rejection. [`LinkError::Disconnected`] when the
-    /// link is closed or the stream ended before it was accepted, [`LinkError::Failed`] or
-    /// [`LinkError::TimedOut`] when `Authenticate`, `Connect` or the `HelloAck` failed or ran
-    /// out, and [`LinkError::Position`] when the store cannot be read.
+    /// link is closed or the stream ended before it was accepted, [`LinkError::Unauthenticated`]
+    /// when the token source gives no access token, [`LinkError::Failed`] or
+    /// [`LinkError::TimedOut`] when `Connect` or the `HelloAck` failed or ran out, and
+    /// [`LinkError::Position`] when the store cannot be read.
     pub fn hello(
         &self,
         hello: wire::Hello,
@@ -926,17 +970,17 @@ impl Shared {
             "cannot open a session: {}",
             failure_text(&error)
         ));
-        self.abandon(number);
+        self.abandon(number, StreamEnd::Failed);
         Err(error)
     }
 
-    /// Drops generation `number`'s stream when it is current, and ends it as failed unless it
+    /// Drops generation `number`'s stream when it is current, and ends it as `end` unless it
     /// has ended already.
-    fn abandon(&self, number: u64) {
+    fn abandon(&self, number: u64, end: StreamEnd) {
         let stream = {
             let mut state = self.lock();
             let stream = state.stream.take_if(|stream| stream.number == number);
-            self.publish(number, Phase::Ended(StreamEnd::Failed));
+            self.publish(number, Phase::Ended(end));
             stream
         };
         if let Some(stream) = stream {
@@ -947,8 +991,8 @@ impl Shared {
         }
     }
 
-    /// Authenticates, opens `Connect` with `hello` as generation `number` and waits for its
-    /// `HelloAck`.
+    /// Takes the access token, opens `Connect` with `hello` as generation `number` and waits for
+    /// its `HelloAck`.
     async fn connect(
         self: &Arc<Self>,
         number: u64,
@@ -957,22 +1001,13 @@ impl Shared {
         let Some(channel) = self.channel.clone() else {
             return self.failed(number, LinkError::Disconnected);
         };
-        let mut client = RunnerServiceClient::new(channel.clone());
         let call_timeout = self.settings.call_timeout;
-        let authenticated = tokio::time::timeout(
-            call_timeout,
-            client.authenticate(wire::AuthenticateRequest::default()),
-        )
-        .await;
-        let bearer = match authenticated {
-            Ok(Ok(response)) => response
-                .into_inner()
-                .receive()
-                .ok()
-                .and_then(|response| response.access_token)
-                .map(|token| token.value),
-            Ok(Err(status)) => return self.failed(number, LinkError::Failed(status.code())),
-            Err(_) => return self.failed(number, LinkError::TimedOut),
+        let token = match &self.settings.tokens {
+            Some(tokens) => match tokens.token().await {
+                Ok(token) => Some(token),
+                Err(error) => return self.failed(number, LinkError::Unauthenticated(error)),
+            },
+            None => None,
         };
         let position = match self.outbox_position().await {
             Ok(position) => position,
@@ -991,15 +1026,10 @@ impl Shared {
             body: Some(connect_request::Body::Hello(hello)),
         });
         let mut request = Request::new(Lanes::new(control, event_lane));
-        if let Some(token) = bearer {
-            match format!("Bearer {token}").parse() {
-                Ok(value) => {
-                    request.metadata_mut().insert("authorization", value);
-                }
-                Err(_) => self.log(format_args!(
-                    "the access token is not a valid header value; connecting without it"
-                )),
-            }
+        if let Some(token) = &token {
+            request
+                .metadata_mut()
+                .insert("authorization", token.bearer().clone());
         }
         let mut grpc = tonic::client::Grpc::new(channel);
         let connected = tokio::time::timeout(call_timeout, async {
@@ -1034,6 +1064,7 @@ impl Shared {
                 events: Some(events),
                 signals: None,
                 open: false,
+                presented: token.map(|token| token.secret().clone()),
                 pending: Pending::default(),
                 reader: Some(reader),
             });
@@ -1042,7 +1073,7 @@ impl Shared {
             Ok(Ok(Ok(accepted))) => opened(&self.generation.borrow(), number, accepted),
             Ok(Ok(Err(rejected))) => Err(LinkError::Rejected(rejected)),
             Ok(Err(_)) => {
-                self.abandon(number);
+                self.abandon(number, StreamEnd::Failed);
                 Err(LinkError::Disconnected)
             }
             Err(_) => self.failed(number, LinkError::TimedOut),
@@ -1202,6 +1233,14 @@ impl Shared {
                 self.signal(number, Signal::Resend(resend.from));
                 None
             }
+            Body::Reauthenticated(answer) => {
+                let expires_at = answer.expires_at.map_or(0, |at| at.seconds);
+                self.log(format_args!(
+                    "generation {number}: reauthenticated; the token expires at {expires_at} \
+                     (Unix seconds)"
+                ));
+                None
+            }
             Body::GoAway(go_away) => {
                 let reason = wire::GoAwayReason::try_from(go_away.reason)
                     .unwrap_or(wire::GoAwayReason::Unspecified);
@@ -1251,7 +1290,7 @@ impl Shared {
 
     /// Opens generation `number` with its `HelloAccepted`: queues its pending directives,
     /// starts the push guard's clock, publishes `Open`, starts the generation's sender on a
-    /// link with a store, and answers the open.
+    /// link with a store and its refresher on a link with a token source, and answers the open.
     fn accepted(
         self: &Arc<Self>,
         number: u64,
@@ -1277,6 +1316,7 @@ impl Shared {
                 state.confirmed = Some(Instant::now());
                 let published = Arc::new(accepted.clone());
                 self.publish(number, Phase::Open(Arc::clone(&published)));
+                self.start_refresher(&mut state, number, &published);
                 self.start_sender(&mut state, number, published);
             }
             (current, queued)
@@ -1290,6 +1330,37 @@ impl Shared {
             // The open may have stopped waiting, which leaves nothing to tell.
             let _ = ack.send(Ok(accepted));
         }
+    }
+
+    /// Starts generation `number`'s refresher, at the heartbeat period `accepted` names, when
+    /// the link has a token source and the generation is current.
+    fn start_refresher(
+        self: &Arc<Self>,
+        state: &mut State,
+        number: u64,
+        accepted: &wire::HelloAccepted,
+    ) {
+        let Some(tokens) = self.settings.tokens.clone() else {
+            return;
+        };
+        let Some(stream) = state.stream_of(number) else {
+            return;
+        };
+        let seconds = accepted
+            .timings
+            .as_ref()
+            .map_or(0, |timings| timings.heartbeat_seconds);
+        let fetch = move || {
+            let tokens = Arc::clone(&tokens);
+            async move { tokens.token().await.map(|token| token.secret().clone()) }
+        };
+        tokio::spawn(refresh::run(
+            Arc::clone(self),
+            number,
+            stream.presented.clone(),
+            super::heartbeat_period(seconds),
+            fetch,
+        ));
     }
 
     /// Starts generation `number`'s sender with its event lane, when the link has a store and

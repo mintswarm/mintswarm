@@ -55,7 +55,8 @@
 //! and any other failed receive check is refused the same way. A `Hello` below
 //! the minimum protocol minor or naming a remote outside the project is
 //! rejected; an accepted one supersedes the runner's older stream, which gets
-//! `GoAway{superseded}`. A new `outbox_epoch` marks every attempt the runner
+//! `GoAway{superseded}`, and [`RunningFakePlane::superseded`] counts each such
+//! replacement. A new `outbox_epoch` marks every attempt the runner
 //! held `Lost` before the `HelloAck`.
 //!
 //! When the fake holds no cursor for a `Hello`'s epoch, it seeds one at
@@ -642,6 +643,13 @@ impl RunningFakePlane {
     pub fn last_hello(&self, runner_id: &str) -> Option<Hello> {
         let mut state = self.plane.lock();
         state.ledger.runner(runner_id).last_hello.clone()
+    }
+
+    /// How many of the runner's registered streams an accepted `Hello` has
+    /// superseded so far.
+    pub fn superseded(&self, runner_id: &str) -> u64 {
+        let mut state = self.plane.lock();
+        state.ledger.runner(runner_id).superseded
     }
 
     /// Every `CapabilitiesUpdate` the runner sent on an accepted session, in order.
