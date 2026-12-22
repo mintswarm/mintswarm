@@ -3,6 +3,7 @@ syntax = "proto3";
 package mintswarm.control.v1;
 
 import "google/protobuf/timestamp.proto";
+import "mintswarm/auth/v1/availability.proto";
 import "mintswarm/job/v1/job.proto";
 import "mintswarm/runner/v1/artefact.proto";
 import "mintswarm/runner/v1/events.proto";
@@ -25,6 +26,12 @@ import "mintswarm/watch/v1/github.proto";
 // Text a GitHub user wrote, such as a title, travels as
 // `mintswarm.watch.v1.UntrustedText`; logins and repository names are
 // GitHub-constrained identifiers and travel as plain strings.
+//
+// Every response to a write that a person makes on GitHub through the plane
+// holds `string action_id`: the plane's action id, the same text that
+// `mintswarm.watch.v1.ActionRef.action_id` of the write's echo holds (design
+// #634, §11.2). No served write is such a write yet; directive and intake
+// writes are not.
 
 // A project: a `projects` row, with the repository its items are tracked in
 // and the code repositories its pull requests are in.
@@ -118,6 +125,10 @@ message Item {
   // `tracker.kinds` key, such as `goal` or `idea`, for mapped entries only.
   // Empty when none.
   string issue_type = 27;
+  // The availability of each action a person can take on the issue (design
+  // #634, §13), in both views. An empty list means availability was not
+  // evaluated. `mintswarm.watch.v1` never carries it.
+  repeated mintswarm.auth.v1.ActionAvailability availability = 28;
 }
 
 // The DAG's node kind of an item. `mintswarm.job.v1.WorkItemKind`, the kind
@@ -252,6 +263,10 @@ message Pull {
   google.protobuf.Timestamp closed_at = 22;
   // When the plane last read the pull request.
   google.protobuf.Timestamp reconciled_at = 23;
+  // The availability of each action a person can take on the pull request
+  // (design #634, §13). An empty list means availability was not evaluated.
+  // `mintswarm.watch.v1` never carries it.
+  repeated mintswarm.auth.v1.ActionAvailability availability = 24;
 }
 
 // Where a pull request stands on its way to a merge: the first of the values
