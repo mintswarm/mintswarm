@@ -14,7 +14,9 @@
 //! ([`run_end`]).
 //!
 //! The engine step ([`step()`]) composes them: from what has just finished ([`Finished`]) it walks
-//! the run to its next wait, and gives one plan ([`Planned`]).
+//! the run to its next wait, and gives one plan ([`Planned`]). The run entry ([`entry()`]) plans
+//! a run's start over the same walk: from a pinned work item and its issue's triggers it gives a
+//! run with its root frame and first jobs, an escalation, or no run ([`Entered`]).
 //!
 //! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
 //!
@@ -30,6 +32,7 @@
 pub mod bind;
 mod control;
 pub mod ending;
+pub mod entry;
 pub mod guard;
 pub mod invocation;
 pub mod plan;
@@ -44,6 +47,7 @@ mod walk;
 
 pub use bind::{BindError, Binding, Bound, BoundInput, BoundRevision, bind};
 pub use ending::{EndingError, Endings, RefusedTo, Restarted};
+pub use entry::{Entered, EnteredRun, Entry, EntryError, IssueFacts, LineageRun, entry};
 pub use guard::{ExceededEnd, GuardError, Guarded, Transfer};
 pub use invocation::{Advanced, InvocationError, Invocations, JobEnd, JobResult};
 pub use plan::{

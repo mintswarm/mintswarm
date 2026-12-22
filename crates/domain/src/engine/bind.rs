@@ -380,9 +380,9 @@ impl<'a> Call<'a> {
     /// A lost attempt is none, and neither is the status of a call that was never bound. A
     /// refused `restart`, or an assessment the loader does not expand, that names no revision is
     /// none either: the call was never bound, or read no revision, and binding it now gives the
-    /// same. The causes of a run's end, an uncaught status and a hand-over, stand only on
-    /// escalations and never on a call's result, so they read as bound, as a status without a
-    /// cause does.
+    /// same. The causes of a run's end and of a run's entry, an uncaught status, a hand-over, a
+    /// lineage match and an unmatched entry, stand only on escalations and never on a call's
+    /// result, so they read as bound, as a status without a cause does.
     fn recorded(&self, view: &RunView<'a>) -> Result<Option<&'a [RevisionRef]>, BindError> {
         let result = view.results().find(|result| {
             let bound = match result.end {
@@ -392,7 +392,13 @@ impl<'a> Call<'a> {
                     Some(Cause::CrossesMerge { .. } | Cause::UnexpandedAssessment { .. }) => {
                         !result.read.is_empty()
                     }
-                    Some(Cause::Uncaught { .. }) | Some(Cause::HandedOver { .. }) | None => true,
+                    Some(
+                        Cause::Uncaught { .. }
+                        | Cause::HandedOver { .. }
+                        | Cause::Lineage { .. }
+                        | Cause::Unmatched,
+                    )
+                    | None => true,
                 },
                 ResultEnd::LostAttempt => false,
             };
