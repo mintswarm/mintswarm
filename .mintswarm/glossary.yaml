@@ -3360,3 +3360,21 @@ terms:
     kind: "project"
     see: ["link event", "plane link", "outbox"]
     refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "timeout step"
+    definition: >-
+      One step of a human call's timeouts: a duration counted from when the call's interaction
+      became unblocked, and a chain that runs once when that time has passed while the call
+      still waits.
+    kind: "project"
+    see: ["human call"]
+    refs: ["docs/architecture/pipelines.md#69-timeouts-and-interpolation"]
+    symbols: ["TimeoutStep", "TimeoutClock"]
+
+  - term: "attempt timeout"
+    definition: >-
+      The timeout that an agent or command call site sets, which bounds the wall time of each
+      attempt of its job; an attempt that runs out is an ordinary failed attempt.
+    kind: "project"
+    see: ["attempt"]
+    refs: ["docs/architecture/pipelines.md#69-timeouts-and-interpolation"]
