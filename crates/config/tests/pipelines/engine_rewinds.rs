@@ -224,6 +224,50 @@ pipelines:
     )
 }
 
+/// A `rewind` chain whose first entry is a sequence call, in whose frame `v`'s `done` chain is a
+/// control expression, `stop` or `rematch`, before `u2`; the chain's second entry is `u`.
+fn nested_control(expression: &str) -> String {
+    format!(
+        r#"
+actions:
+  a:
+    impl: {{ kind: agent, agent: coder }}
+  m:
+    impl: {{ kind: agent, agent: coder }}
+  u:
+    impl: {{ kind: agent, agent: coder }}
+  v:
+    impl: {{ kind: agent, agent: coder }}
+    outcomes: [done, again]
+  undo:
+    impl:
+      kind: sequence
+      calls: [{{ call: v, outcome: {{ done: [{expression}] }} }}, {{ call: u, as: u2 }}]
+  undoable:
+    impl: {{ kind: sequence, calls: [{{ call: m }}] }}
+    rewind: [undo, u]
+  body:
+    impl:
+      kind: sequence
+      calls:
+        - call: m
+          as: first
+        - call: undoable
+        - call: a
+          as: last
+pipelines:
+  p:
+    trigger: {{ issue: {{ type: Task }} }}
+    state: implementing
+    calls:
+      - call: a
+        rounds: [{{ from: body, max: 3, exceeded: [stop] }}]
+      - call: body
+        on_status: {{ failed: [{{ restart: a }}] }}
+"#
+    )
+}
+
 /// A human call `{human}`, with its `assign` hook, as a `before` hook of `y`, in a frame that a
 /// failure of `last` or of `y` abandons. `hum` has no `release_assignments` hook, `hum_r` has
 /// one, and `hum_f` has a second `before` hook, `chk`.
@@ -305,6 +349,8 @@ pub(super) fn programs() -> Vec<CompiledProgram> {
         program_of("rematch-rewinds.yaml", REMATCH),
         program_of("stop.yaml", &control("stop")),
         program_of("skip.yaml", &control("skip")),
+        program_of("nested-stop.yaml", &nested_control("stop")),
+        program_of("nested-rematch.yaml", &nested_control("rematch")),
     ];
     for human in ["hum", "hum_r", "hum_f"] {
         programs.push(program_of("assigns.yaml", &assigns(human)));
@@ -1143,6 +1189,62 @@ fn stop_in_a_rewind_chain_ends_only_it() {
 #[test]
 fn skip_in_a_rewind_chain_ends_only_it() {
     ends_only_its_chain("skip");
+}
+
+/// Checks that `expression` in a sequence frame that a rewind chain's call entered ends that
+/// chain only.
+fn nested_ends_only_its_chain(expression: &str) {
+    let program = program_of(
+        &format!("nested-{expression}.yaml"),
+        &nested_control(expression),
+    );
+    let script = Script::default()
+        .makes("p/body/first", "ticket")
+        .makes("p/body/undoable/m", "ticket")
+        .status("p/body/last", 1, StatusKey::Failed);
+    let mut drive = Drive::start(&program, "p", script);
+    let last = drive.run_until("p/body/last");
+    let first = made_at(&drive, "p/body/first");
+    let made = made_at(&drive, "p/body/undoable/m");
+    drive.end(&last);
+    let v = drive.ready().expect("v in the chain's sequence frame");
+    let live = drive.state.jobs.iter().find(|job| job.id == v).unwrap();
+    let LiveWork::Call { frame, .. } = &live.work else {
+        unreachable!()
+    };
+    let entered = drive
+        .frame(frame)
+        .entered_by
+        .clone()
+        .expect("a sequence frame");
+    assert!(in_rewind(&entered.place), "{expression}");
+    let frames_before = drive.state.frames.clone();
+    drive.end(&v);
+    let plan = last_plan(&drive).clone();
+    assert_eq!(plan.retired, made, "{expression}");
+    assert_eq!(plan.closing, None, "{expression}");
+    assert!(plan.frame_states.is_empty(), "{expression}");
+    assert!(plan.deletions.is_empty(), "{expression}");
+    assert_eq!(drive.state.frames, frames_before, "{expression}");
+    assert!(drive.rewind_job("p/body/undoable", 1, 1).is_none());
+    // Neither `u2` nor the chain's second entry runs; the next chain starts in the same plan, and
+    // the waiting call runs on after it.
+    let next = drive.default_rewind_of(&first[0]).expect("the next chain");
+    assert_eq!(drive.ready(), Some(next.clone()));
+    drive.end(&next);
+    let a = drive.ready().expect("the waiting call");
+    assert_eq!(Some(a), drive.job_at("p/a"));
+    assert_eq!(drive.state.closing, None);
+}
+
+#[test]
+fn stop_in_a_rewind_chains_sequence_frame_ends_only_the_chain() {
+    nested_ends_only_its_chain("stop");
+}
+
+#[test]
+fn rematch_in_a_rewind_chains_sequence_frame_ends_only_the_chain() {
+    nested_ends_only_its_chain("rematch");
 }
 
 // ── Criterion 8 ──────────────────────────────────────────────────────────────────────────────

@@ -83,19 +83,25 @@ impl Walk<'_> {
         let Some(entry) = at.entries.get(at.index) else {
             return Ok(None);
         };
-        if at.in_rewind() {
+        let in_rewind = at.in_rewind();
+        if in_rewind || matches!(entry, ChainEntry::Stop | ChainEntry::Rematch) {
             // A control expression adds no path in a rewind chain: it ends that chain, as running
-            // out does, and changes no frame, hold or run.
+            // out does, and changes no frame, hold or run. In a sequence frame that a rewind
+            // chain's call entered, `stop` and `rematch`, which would end the run, end that chain
+            // the same way; the frame's other expressions act on that frame.
             let mut place = at.holder.clone();
             place.steps.push(PlaceStep {
                 chain: at.chain.clone(),
                 index: at.index,
             });
-            let unknown = || PlaceError::UnknownStep(place.steps.len());
-            let (chain, _) =
-                rewind::root(&self.view(plan), &at.frame, &place)?.ok_or_else(unknown)?;
-            self.retire(plan, &chain)?;
-            return Ok(None);
+            match rewind::root(&self.view(plan), &at.frame, &place)? {
+                Some((chain, _)) => {
+                    self.retire(plan, &chain)?;
+                    return Ok(None);
+                }
+                None if in_rewind => return Err(PlaceError::UnknownStep(place.steps.len()).into()),
+                None => {}
+            }
         }
         let exceeded = at.in_exceeded();
         let frame = at.frame.clone();
