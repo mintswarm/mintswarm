@@ -32,7 +32,11 @@
 //! queue's lock with every write of a run fenced by its ownership epoch, and the Control API's
 //! review log read over its revisions. [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
+//! [`action_endpoints`] is the action endpoint table: for each `ActionKind`, the `permissions()`
+//! function its endpoint needs, whether the endpoint accepts a user token (R11), and whether a
+//! person is ever offered it.
 
+pub mod action_endpoints;
 mod api_write;
 pub mod approvals;
 pub mod assigner;
