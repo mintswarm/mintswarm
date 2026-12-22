@@ -6,6 +6,7 @@ use std::fmt;
 use super::assignment::AssignmentTable;
 use super::expand::{self, CallTable};
 use super::kind_schemas::KindSchema;
+use super::limits::{Budget, Findings};
 use super::program::ProgramFile;
 use super::report::LoadReport;
 use super::routing::RoutingTable;
@@ -129,7 +130,8 @@ impl Driver {
     }
 
     /// Runs the phases in number order, the report phase last, running every check of a phase,
-    /// and stops after the first phase whose checks returned errors, with all of them.
+    /// and stops after the first phase whose checks returned errors, with all of them, up to the
+    /// text one phase keeps ([`super::MAX_FINDINGS_TEXT`]).
     pub fn run(&self, input: LoadInput, context: &LoadContext) -> Result<Ir, LoadFailure> {
         let mut ir = Ir::new(input);
         let ordered = self
@@ -138,10 +140,14 @@ impl Driver {
             .filter(|(phase, _)| **phase != Phase::REPORT)
             .chain(self.phases.get_key_value(&Phase::REPORT));
         for (phase, checks) in ordered {
-            let errors: Vec<LoadError> = checks
-                .iter()
-                .flat_map(|check| check(&mut ir, context))
-                .collect();
+            ir.findings = Findings::default();
+            let mut kept = Findings::default();
+            let mut errors: Vec<LoadError> = Vec::new();
+            for check in checks {
+                for error in check(&mut ir, context) {
+                    kept.push(&mut errors, error);
+                }
+            }
             if !errors.is_empty() {
                 return Err(LoadFailure {
                     phase: *phase,
@@ -205,6 +211,10 @@ pub struct Ir {
     /// Each namespace kind whose `frontmatter.schema` compiled, by kind name, with the schema
     /// file and its parsed value; filled by phase 2.
     pub schemas: BTreeMap<Name, KindSchema>,
+    /// What the load has spent of its budget, phases 2 to 10 together.
+    pub(crate) budget: Budget,
+    /// The text of the errors the running phase has kept.
+    pub(crate) findings: Findings,
 }
 
 impl Ir {
@@ -224,6 +234,8 @@ impl Ir {
             reports: BTreeMap::new(),
             files: BTreeMap::new(),
             schemas: BTreeMap::new(),
+            budget: Budget::default(),
+            findings: Findings::default(),
         }
     }
 }
