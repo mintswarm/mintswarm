@@ -31,6 +31,9 @@ use crate::executor::listen;
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::watch::{PlaneEvents, chain, pending_events};
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
+
 /// How often the assigner runs a pass without a notification: the fallback when one is lost,
 /// and what moves an assignment once its timeout or its runner's liveness runs out.
 pub const ASSIGN_TICK: Duration = Duration::from_secs(10);

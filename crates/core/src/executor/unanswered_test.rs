@@ -2,21 +2,28 @@
 //! have exhausted is re-opened all the same, also when the `fail` is aborted half-way. Each test
 //! runs an executor whose queue is behind a [`Relay`] that passes the commit on and loses its
 //! answer, so the job is exhausted and the executor cannot know it.
+//!
+//! The executor's single statements without an answer: an expiry pass whose probe got none fails
+//! and a later pass takes the lease back, and a renewal the executor gives up closes its
+//! connection and never counts as one that held the lease.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mintswarm_domain::ids::Fence;
 use mintswarm_domain::queue::Retries;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Holder, Job, JobQueue, RetrySettings, TakeFilter,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
+use tokio::time::Instant;
 use tokio_postgres::{Client, NoTls};
 
 use super::{
-    ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, RepeatingJob, Step,
-    Timings,
+    ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, RepeatingJob, Running,
+    Shared, Step, Timings, lock, renew_pass,
 };
 use crate::migrations;
 use crate::queue::{PgJobQueue, PgJobQueueError};
@@ -28,6 +35,15 @@ const FAILS: &str = "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED'";
 
 /// What only the statement that takes expired leases back holds.
 const EXPIRES: &str = "'ATTEMPT_OUTCOME_KIND_LOST'";
+
+/// What the startup message of every connection holds, which arms a relay at once.
+const STARTUP: &str = "user";
+
+/// What only the expiry pass's lock-free probe holds.
+const EXPIRY_PROBE: &str = "lease_expires_at <= statement_timestamp())";
+
+/// What only the renewal's statement holds.
+const RENEWAL: &str = "make_interval(secs => $3) FROM unnest($1::text[]";
 
 /// A lease no test outlives, renewed so seldom that no renewal is sent.
 const QUIET: Timings = Timings {
@@ -58,10 +74,24 @@ impl Reports {
                 step,
                 error: PgJobQueueError::Unanswered(error),
             } if error.may_have_committed() => unanswered(*step),
+            ExecutorReport::QueueFailed {
+                step,
+                error: PgJobQueueError::Unanswered(_),
+            } => format!("unanswered statement of {}", step.as_str()),
+            ExecutorReport::Exhausted(_) => "exhausted".to_owned(),
             ExecutorReport::Aborted { revoked: true, .. } => "revoked".to_owned(),
             other => format!("{other:?}"),
         };
         self.0.lock().expect("unpoisoned").push(text);
+    }
+
+    /// Where `text` first is among the reports.
+    fn first(&self, text: &str) -> Option<usize> {
+        self.0
+            .lock()
+            .expect("unpoisoned")
+            .iter()
+            .position(|report| report == text)
     }
 
     fn hold(&self, text: &str) -> bool {
@@ -213,4 +243,145 @@ async fn a_job_whose_expiry_got_no_answer_is_reopened() {
     let (_executor, reports) = start(&db, queue, Handlers::new(), timings);
     bounded(until_reopened(&admin, "ATTEMPT_OUTCOME_KIND_LOST")).await;
     assert!(reports.hold(&unanswered(Step::Expire)), "{:?}", reports.0);
+}
+
+/// Takes the one `prune_attempts` job on a queue no relay stands before, as `holder`, with a
+/// lease of `lease`, and gives its fence.
+async fn taken(db: &TestDatabase, holder: Holder, lease: Duration) -> Fence {
+    let direct = PgJobQueue::new(pool(db.config()));
+    direct
+        .insert(vec![RepeatingJob::prune_attempts().new_job()], Vec::new())
+        .await
+        .expect("the job is planned");
+    let filter = TakeFilter {
+        executor: Executor::Plane,
+        runner: None,
+        kinds: None,
+        limit: 1,
+        retries: one_attempt(),
+    };
+    let mut taken = direct
+        .take(filter, holder, lease)
+        .await
+        .expect("the queue answers");
+    assert_eq!(taken.len(), 1);
+    taken.remove(0).fence
+}
+
+#[tokio::test]
+async fn an_expiry_pass_whose_probe_got_no_answer_fails_and_a_later_one_expires() {
+    let (db, admin) = setup().await;
+    taken(
+        &db,
+        Holder::Plane("gone".to_owned()),
+        Duration::from_millis(1),
+    )
+    .await;
+    let relay = Relay::start(db.config(), STARTUP, EXPIRY_PROBE, Last::Passed).await;
+    let queue = PgJobQueue::new(pool(relay.config())).with_silence(relay.silence());
+    let timings = Timings {
+        expiry_tick: Duration::from_millis(200),
+        ..QUIET
+    };
+    let (_executor, reports) = start(&db, queue, Handlers::new(), timings);
+    bounded(until_reopened(&admin, "ATTEMPT_OUTCOME_KIND_LOST")).await;
+    let failed = reports.first("unanswered statement of expire");
+    let expired = reports.first("exhausted");
+    assert!(
+        matches!((failed, expired), (Some(failed), Some(expired)) if failed < expired),
+        "{:?}",
+        reports.0
+    );
+    assert!(!reports.hold(&unanswered(Step::Expire)), "{:?}", reports.0);
+}
+
+/// The shared state of an executor on `queue` that runs the job of `fence` since `held_since`,
+/// renewing every 300 ms, and reports to `reports`, with no task of its own.
+fn renewing(queue: PgJobQueue, fence: Fence, held_since: Instant, reports: &Reports) -> Shared {
+    let sink = reports.clone();
+    let task = tokio::spawn(std::future::pending::<()>()).abort_handle();
+    let running = HashMap::from([(
+        fence.attempt.0.clone(),
+        Running {
+            job: mintswarm_domain::ids::JobId("job".to_owned()),
+            fence,
+            task,
+            held_since,
+        },
+    )]);
+    Shared {
+        queue,
+        handlers: Handlers::new(),
+        retries: one_attempt(),
+        timings: Timings {
+            renew: Duration::from_millis(300),
+            ..QUIET
+        },
+        holder: Holder::Plane("renewing".to_owned()),
+        report: Arc::new(move |report: &ExecutorReport<'_>| sink.add(report)),
+        running: Arc::new(Mutex::new(running)),
+        repeating: Vec::new(),
+        reopened: Vec::new(),
+        reopen_repeating: tokio::sync::Notify::new(),
+    }
+}
+
+/// When the executor last counted the job of `fence` as held.
+fn held_since(shared: &Shared, fence: &Fence) -> Instant {
+    lock(&shared.running)
+        .get(&fence.attempt.0)
+        .expect("the job runs")
+        .held_since
+}
+
+/// A renewal the relay holds, behind the default 30 s limit, which the executor gives up after
+/// its 300 ms, and the state it is given up on.
+async fn given_up() -> (TestDatabase, Relay, Shared, Fence, Instant, Reports) {
+    let (db, _) = setup().await;
+    let fence = taken(
+        &db,
+        Holder::Plane("renewing".to_owned()),
+        Duration::from_secs(600),
+    )
+    .await;
+    let relay = Relay::start(db.config(), STARTUP, RENEWAL, Last::Held).await;
+    // No signal ends the wait: only the executor's own timeout can.
+    let queue = PgJobQueue::new(pool(relay.config()));
+    queue.plane_time().await.expect("the relay answers");
+    assert_eq!(queue.pool().status().size, 1);
+    let reports = Reports::default();
+    let since = Instant::now();
+    let shared = renewing(queue, fence.clone(), since, &reports);
+    bounded(renew_pass(&shared)).await;
+    (db, relay, shared, fence, since, reports)
+}
+
+#[tokio::test]
+async fn a_renewal_given_up_closes_its_connection() {
+    let (_db, relay, shared, _fence, _since, reports) = given_up().await;
+    assert!(
+        reports.hold(&format!("{:?}", ExecutorReport::TimedOut(Step::Renew))),
+        "{:?}",
+        reports.0
+    );
+    assert_eq!(shared.queue.pool().status().size, 0);
+    let heard = bounded(relay.heard()).await;
+    assert_eq!(heard.closed, 1, "{heard:?}");
+    bounded(renew_pass(&shared)).await;
+    assert_eq!(
+        reports.0.lock().expect("unpoisoned").len(),
+        1,
+        "{:?}",
+        reports.0
+    );
+    let status = shared.queue.pool().status();
+    assert_eq!((status.size, status.available), (1, 1), "{status:?}");
+}
+
+#[tokio::test]
+async fn a_renewal_given_up_never_counts_as_held() {
+    let (_db, _relay, shared, fence, since, _reports) = given_up().await;
+    assert_eq!(held_since(&shared, &fence), since);
+    bounded(renew_pass(&shared)).await;
+    assert!(held_since(&shared, &fence) > since);
 }
