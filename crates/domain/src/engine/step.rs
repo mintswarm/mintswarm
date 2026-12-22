@@ -435,8 +435,9 @@ impl<'a> Inputs<'a> {
 
     /// A late job has ended: its result is recorded, marked late, what it made goes where its
     /// frame's resources went, and no call is planned. A late human call's own job that ends
-    /// with an outcome or a status gives what it owns to its frame. An assessment's late end
-    /// records nothing, since its call is no longer wanted.
+    /// with an outcome or a status gives what it owns to its frame. Each escalation the late
+    /// result names blocks the item's `release`, as an on-time one does. An assessment's late
+    /// end records nothing, since its call is no longer wanted.
     fn late(
         &self,
         plan: &mut Plan,
@@ -507,6 +508,7 @@ impl<'a> Inputs<'a> {
         if walk.is_human(plan, &stored, place)? {
             endings.end_interaction(plan, &end.job, frame)?;
         }
+        self.escalated(plan, end);
         Ok(())
     }
 
@@ -606,7 +608,7 @@ impl<'a> Inputs<'a> {
     }
 }
 
-/// Whether the action of the call `placed` is a human one.
+/// Whether `action` is a human one; `None` is not.
 pub(super) fn is_human_action(action: Option<&crate::pipeline::action::Action>) -> bool {
     matches!(
         action.map(|action| &action.impl_),
