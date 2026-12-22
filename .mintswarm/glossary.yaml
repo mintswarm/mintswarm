@@ -2819,18 +2819,18 @@ terms:
   - term: "answer limit"
     definition: >-
       The longest the control plane waits for the database's answer to one statement, commit or
-      rollback of a locked transaction or a lock-free read; past it the call fails and the
-      connection is closed. The control plane keeps it itself, so it holds when the server has
-      gone silent.
+      rollback on a pooled connection; past it the call fails and the connection is closed. The
+      control plane keeps it itself, so it holds when the server has gone silent.
     kind: "project"
     see: ["locked transaction", "lock-free read", "unanswered commit"]
     refs: ["docs/architecture/job-queue.md#the-postgres-store"]
 
   - term: "unanswered commit"
     definition: >-
-      A commit the control plane sent and got no answer to, because the answer limit ran out or
-      the connection broke. It may have happened, so its caller neither reports it as rolled
-      back nor assumes that it succeeded.
+      A commit, or a write that commits by itself outside a transaction, that the control plane
+      sent and got no answer to, because the answer limit ran out or the connection broke. It
+      may have happened, so its caller neither reports it as rolled back nor assumes that it
+      succeeded.
     kind: "project"
     see: ["locked transaction", "answer limit"]
     refs: ["docs/architecture/job-queue.md#the-postgres-store"]
