@@ -412,7 +412,19 @@ impl World {
     /// `until` is ready, which it gives without ending it, or nothing is ready. Escalations and
     /// `cancelled` interactions are never ended: they wait for a person.
     pub(super) async fn drive(&mut self, script: &Script, until: Option<&str>) -> Option<Job> {
-        for _ in 0..200 {
+        self.drive_to(script, |_, path| {
+            until.is_some_and(|until| path == Some(until))
+        })
+        .await
+    }
+
+    /// [`World::drive`] until a ready job, with its call path, meets `stop`.
+    pub(super) async fn drive_to(
+        &mut self,
+        script: &Script,
+        stop: impl Fn(&Job, Option<&str>) -> bool,
+    ) -> Option<Job> {
+        for _ in 0..300 {
             let paths = self.paths().await;
             let item = self.item().await;
             let ready: Vec<Job> = item
@@ -431,10 +443,9 @@ impl World {
                 })
                 .cloned()
                 .collect();
-            if let Some(until) = until
-                && let Some(job) = ready
-                    .iter()
-                    .find(|job| paths.get(&job.id).is_some_and(|at| at == until))
+            if let Some(job) = ready
+                .iter()
+                .find(|job| stop(job, paths.get(&job.id).map(String::as_str)))
             {
                 return Some(job.clone());
             }
@@ -443,6 +454,11 @@ impl World {
             self.end_scripted(&job, path.as_deref(), script).await;
         }
         panic!("the drive does not settle");
+    }
+
+    /// Whether `job` is a human call's own job.
+    pub(super) fn is_human(job: &Job) -> bool {
+        job.kind == Kind::Interaction(QueueInteraction::HumanCall)
     }
 
     /// Ends `job`, the call at `path` when it is a call job, as `script` says.
@@ -474,14 +490,8 @@ impl World {
                         other => panic!("a human call answers with an outcome: {other:?}"),
                     };
                     self.answer(interaction, &outcome, outputs).await;
-                } else if let Some((key, _)) = script
-                    .suspends
-                    .iter()
-                    .find(|(key, _)| key.0 == path && key.1 == visit)
-                {
-                    let _ = key;
-                    self.suspend(&job.id, &script.suspends[&(path.to_owned(), visit)])
-                        .await;
+                } else if let Some(subject) = script.suspends.get(&(path.to_owned(), visit)) {
+                    self.suspend(&job.id, &subject.clone()).await;
                 } else {
                     self.end_leased(&job.id, result).await;
                 }

@@ -895,3 +895,302 @@ async fn the_dangling_owner_guard_rolls_back() {
         "nothing of the refused write is committed"
     );
 }
+
+#[tokio::test]
+async fn a_write_set_under_an_earlier_grants_fence_changes_nothing() {
+    use mintswarm_domain::engine::{Closing, RunEnding};
+
+    let world = World::start(TWO).await;
+    let fence = world.fence().await;
+    let stale = crate::runs::RunFence {
+        epoch: LeaseEpoch(fence.epoch.0 - 1),
+        ..fence.clone()
+    };
+    let writes = || {
+        vec![
+            super::resolve::Write::Closing {
+                closing: Closing {
+                    ending: RunEnding::Stopped,
+                    heir: None,
+                    worktree_lost: false,
+                },
+            },
+            super::resolve::Write::Close {
+                ending: RunEnding::Stopped,
+                clear_home: true,
+            },
+        ]
+    };
+    let before = world.dump().await;
+    let refused = world
+        .writer
+        .apply_set(
+            &super::harness_test::project(),
+            &super::harness_test::issue(),
+            &stale,
+            writes(),
+        )
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(WriterError::Runs(crate::runs::PgRunsError::Fenced))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        world.dump().await,
+        before,
+        "a stale run fence changes nothing"
+    );
+    // The same writes under the current fence commit, so only the fence refused them.
+    let written = world
+        .writer
+        .apply_set(
+            &super::harness_test::project(),
+            &super::harness_test::issue(),
+            &fence,
+            writes(),
+        )
+        .await;
+    assert!(
+        matches!(written, Ok(Written::Committed { .. })),
+        "{written:?}"
+    );
+    assert!(world.run_row().await.ended_at.is_some());
+}
+
+#[tokio::test]
+async fn a_suspension_whose_set_was_answered_is_ready_at_once() {
+    let mut world = World::start(TWO).await;
+    let a = world.ready_one("a").await;
+    let fence = world.lease(&a.id).await;
+    let request =
+        super::harness_test::open_request(&world.queue, &a.id, &json!({ "question": "which?" }))
+            .await;
+    let interaction = world.interaction_of(&request).await;
+    let answered = world.answer(interaction, "first", Vec::new()).await;
+    assert!(
+        matches!(answered, Written::Committed { .. }),
+        "{answered:?}"
+    );
+    let written = world
+        .write(Finish::Leased {
+            job: a.id.clone(),
+            fence,
+            end: JobResult::Suspended,
+            usage: json!({}),
+            continue_for: None,
+        })
+        .await
+        .expect("the suspension is written");
+    assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+    let ready = world.ready_one("a").await;
+    assert_eq!(ready.id, a.id, "the same job is ready at once");
+    assert_eq!(ready.lease, None);
+}
+
+/// A call with two `before` hooks, whose failure is skipped.
+const BATCH: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  k1:
+    impl: { kind: agent, agent: coder }
+  k2:
+    impl: { kind: agent, agent: coder }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        before: [k1, k2]
+        on_status: { failed: [skip] }
+      - call: a
+        as: last
+"#;
+
+#[tokio::test]
+async fn a_failed_first_hook_deletes_the_hooks_behind_it() {
+    let mut world = World::start(BATCH).await;
+    let k1 = world
+        .ready_path("p/a/k1")
+        .await
+        .expect("the first hook is ready");
+    let k2 = world
+        .live_path("p/a/k2")
+        .await
+        .expect("the second hook is planned");
+    let own = world
+        .live_path("p/a")
+        .await
+        .expect("the call's own job is planned");
+    let written = world
+        .end_leased(
+            &k1.id,
+            JobResult::Status(mintswarm_domain::pipeline::StatusKey::Failed),
+        )
+        .await;
+    assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+    assert!(
+        world.job(&k2.id).await.is_none(),
+        "the hook behind it goes in the same commit"
+    );
+    assert!(
+        world.job(&own.id).await.is_none(),
+        "and so does the call's own job"
+    );
+    assert_eq!(
+        world
+            .count("run_results", "call_path = 'p/a/k1' AND status = 'failed'")
+            .await,
+        1,
+        "the failure is recorded in that commit"
+    );
+    assert!(
+        world.ready_path("p/last").await.is_some(),
+        "the skip goes on"
+    );
+}
+
+/// A handler that runs a call, then passes the status up.
+const PASSES_UP: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  w:
+    impl: { kind: agent, agent: coder }
+  x:
+    impl: { kind: agent, agent: coder }
+  seq:
+    impl: { kind: sequence, calls: [{ call: w }] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+      - call: seq
+        on_status: { failed: [x] }
+"#;
+
+#[tokio::test]
+async fn an_uncaught_status_after_a_handler_hands_over() {
+    let script = super::harness_test::Script::default()
+        .makes("p/a", "ticket")
+        .status("p/seq/w", 1, mintswarm_domain::pipeline::StatusKey::Failed);
+    let mut world = World::start(PASSES_UP).await;
+    assert_eq!(world.drive(&script, None).await, None);
+    assert_eq!(
+        world
+            .count(
+                "run_results",
+                "place::text LIKE '%site_status%' AND status = 'ok'"
+            )
+            .await,
+        1,
+        "the handler ran its call"
+    );
+    let escalations = world.escalations().await;
+    assert_eq!(escalations.len(), 1, "the uncaught status escalates");
+    assert_eq!(world.count("run_resources", "true").await, 1);
+    assert_eq!(
+        world
+            .count(
+                "run_resources",
+                &format!(
+                    "owner_kind = 'interaction' AND owner_interaction = {}",
+                    escalations[0].0
+                )
+            )
+            .await,
+        1,
+        "the escalation owns every resource"
+    );
+    assert!(
+        !world
+            .item()
+            .await
+            .jobs
+            .iter()
+            .any(|job| super::convert::is_call(job.kind)),
+        "no rewind job is planned"
+    );
+}
+
+/// A chain of `escalate`, a call and `stop`.
+const ESCALATE_CALL_STOP: &str = r#"
+actions:
+  c:
+    impl: { kind: agent, agent: coder }
+  x:
+    impl: { kind: agent, agent: coder }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: c
+        outcome: { done: [escalate, x, stop] }
+"#;
+
+#[tokio::test]
+async fn an_escalation_answered_before_its_stop_hands_over_to_a_new_one() {
+    let script = super::harness_test::Script::default().makes("p/c", "ticket");
+    let mut world = World::start(ESCALATE_CALL_STOP).await;
+    let x = world
+        .drive(&script, Some("p/c/x"))
+        .await
+        .expect("x is ready");
+    let first = world.escalations().await;
+    assert_eq!(first.len(), 1, "escalate has opened one");
+    let answered = world.answer_escalation(&first[0], "continue").await;
+    assert!(
+        matches!(answered, Written::Committed { .. }),
+        "{answered:?}"
+    );
+    let stopped = world
+        .end_leased(&x.id, super::harness_test::outcome_of("done"))
+        .await;
+    assert!(matches!(stopped, Written::Committed { .. }), "{stopped:?}");
+    let escalations = world.escalations().await;
+    let new: Vec<_> = escalations
+        .iter()
+        .filter(|job| !first.contains(job))
+        .collect();
+    assert_eq!(
+        new.len(),
+        1,
+        "the stop raises a new escalation: {escalations:?}"
+    );
+    let subject: String = world
+        .admin
+        .query_one(
+            "SELECT subject::text FROM mintswarm.interactions WHERE job_id = $1",
+            &[&new[0].0.parse::<i64>().expect("an id")],
+        )
+        .await
+        .expect("the escalation has a record")
+        .get(0);
+    let subject: serde_json::Value = serde_json::from_str(&subject).expect("the subject is JSON");
+    assert!(
+        subject["engine_cause"].get("handed_over").is_some()
+            || subject["engine_cause"] == json!("handed_over"),
+        "{subject}"
+    );
+    assert_eq!(
+        world
+            .count(
+                "run_resources",
+                &format!(
+                    "NOT (owner_kind = 'interaction' AND owner_interaction = {})",
+                    new[0].0
+                )
+            )
+            .await,
+        0,
+        "the new escalation owns every resource in the commit of the stop"
+    );
+    assert_eq!(world.count("run_resources", "true").await, 1);
+}

@@ -244,14 +244,20 @@ async fn an_abandonment_rewinds_in_reverse_and_ends_after_the_rerun() {
                      WHERE status = 'abandoned')";
     assert_eq!(
         world
-            .count("run_revisions", &format!("{abandoned} AND validity = 'invalidated'"))
+            .count(
+                "run_revisions",
+                &format!("{abandoned} AND validity = 'invalidated'")
+            )
             .await,
         2,
         "the revisions of the abandoned frame, with no successor, are invalidated"
     );
     assert_eq!(
         world
-            .count("run_revisions", &format!("{abandoned} AND validity <> 'invalidated'"))
+            .count(
+                "run_revisions",
+                &format!("{abandoned} AND validity <> 'invalidated'")
+            )
             .await,
         0
     );
@@ -400,4 +406,123 @@ async fn a_failed_chain_reruns_on_continue_and_the_rematch_closes_after_it() {
         "{:?}",
         prepares[0].payload
     );
+}
+
+/// A gate whose `fail` restarts `w`, and a review whose `change_request` resets the gate's rounds
+/// and restarts `w`, guarded by two rounds, past which a person decides at `cap`.
+const CAP: &str = r#"
+actions:
+  w:
+    impl: { kind: agent, agent: coder }
+  g:
+    impl: { kind: agent, agent: coder }
+    outcomes: [pass, fail]
+  r:
+    impl: { kind: agent, agent: coder }
+    outcomes: [clean, change_request]
+  cap:
+    impl: { kind: human, who: { action: approve }, prompt: "Go on?" }
+    outcomes: [continue, accept, stop]
+    outcome: { continue: [do_step], accept: [skip], stop: [stop] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: w
+        rounds:
+          - { from: g, max: 3, exceeded: [stop] }
+          - { from: r, max: 2, exceeded: [cap] }
+      - call: g
+        outcome: { fail: [{ restart: w }] }
+      - call: r
+        outcome:
+          change_request:
+            - reset: { call: w, rounds: g }
+            - restart: w
+      - call: w
+        as: after
+"#;
+
+/// The count of the root frame's rounds of `w` from `from`.
+async fn rounds(world: &World, from: &str) -> i64 {
+    world
+        .admin
+        .query_opt(
+            "SELECT count::bigint FROM mintswarm.frame_counters \
+             WHERE guarded_call = 'w' AND from_call = $1",
+            &[&from],
+        )
+        .await
+        .expect("the test database answers")
+        .map_or(0, |row| row.get(0))
+}
+
+/// The root frame's held resets and pass.
+async fn root_hold(world: &World) -> (Option<String>, i32) {
+    let row = world
+        .admin
+        .query_one(
+            "SELECT held_resets::text, pass FROM mintswarm.run_frames WHERE parent_frame IS NULL",
+            &[],
+        )
+        .await
+        .expect("the run has a root frame");
+    (row.get(0), row.get(1))
+}
+
+#[tokio::test]
+async fn a_hold_at_the_review_cap_survives_a_rebuild() {
+    let script = Script::default()
+        .outcome("p/g", "pass")
+        .outcome_at("p/g", 3, "fail")
+        .outcome("p/r", "change_request");
+    for choice in ["continue", "accept", "stop"] {
+        let mut world = World::start(CAP).await;
+        let cap = world
+            .drive_to(&script, |job, _| World::is_human(job))
+            .await
+            .expect("the cap's human call is ready");
+        let (held, pass) = root_hold(&world).await;
+        assert!(held.is_some(), "the hold is written with the cap's call");
+        assert_eq!(cap.lease, None, "the human call holds no lease");
+        assert_eq!(
+            rounds(&world, "g").await,
+            1,
+            "the cancelled transfer's reset is held"
+        );
+        world.rebuild().await;
+        let interaction = world.interaction_of(&cap.id).await;
+        let answered = world.answer(interaction, choice, Vec::new()).await;
+        assert!(
+            matches!(answered, Written::Committed { .. }),
+            "{choice}: {answered:?}"
+        );
+        assert!(
+            world.job(&cap.id).await.is_none(),
+            "the answer ends the interaction"
+        );
+        let (held, after) = root_hold(&world).await;
+        assert_eq!(held, None, "{choice} drops the hold");
+        match choice {
+            "continue" => {
+                assert_eq!(after, pass + 1, "do_step starts the next pass");
+                let w = world.ready_path("p/w").await.expect("w runs again");
+                assert_eq!(w.payload["place"]["pass"], json!(after));
+                assert_eq!(rounds(&world, "g").await, 0, "the held reset is applied");
+            }
+            "accept" => {
+                assert_eq!(after, pass);
+                assert_eq!(rounds(&world, "g").await, 1, "accept drops the held reset");
+                assert!(
+                    world.ready_path("p/after").await.is_some(),
+                    "accept goes on"
+                );
+            }
+            _ => {
+                let closing = world.run_row().await.closing.expect("the run is closing");
+                assert_eq!(closing["ending"], json!("stopped"), "{closing}");
+            }
+        }
+    }
 }
