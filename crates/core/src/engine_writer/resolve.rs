@@ -481,9 +481,6 @@ pub(crate) async fn resolve<B: BlobStore>(
     let mut changed: BTreeMap<JobId, CallPayload> = BTreeMap::new();
     for update in &plan.payloads {
         let Some(stored) = payload(context.loaded, &update.job) else {
-            if matches!(update.change, PayloadChange::Verdict(_)) {
-                continue;
-            }
             return Err(WriterError::UnknownJob(update.job.clone()));
         };
         let call = match changed.remove(&update.job) {

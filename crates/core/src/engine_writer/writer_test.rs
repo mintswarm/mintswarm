@@ -740,3 +740,158 @@ async fn a_lost_home_clears_the_home_and_prepares_again() {
         "before any push a failover prepares from the pinned bases, none here"
     );
 }
+
+#[tokio::test]
+async fn a_suspended_job_waits_for_its_own_request() {
+    let mut world = World::start(TWO).await;
+    let a = world.ready_one("a").await;
+    let fence = world.lease(&a.id).await;
+    // The attempt's own request opens an `answer` interaction and its edge before it suspends.
+    let request = super::harness_test::insert(
+        &world.queue,
+        mintswarm_proto::job::interaction::RecordedJob {
+            job: super::harness_test::item_job(
+                Kind::Interaction(InteractionKind::Answer),
+                mintswarm_proto::job::v1::Executor::Interactive,
+                json!({}),
+            ),
+            record: Some(mintswarm_proto::job::interaction::NewInteraction {
+                subject: json!({ "question": "which?" }),
+                ..Default::default()
+            }),
+        },
+    )
+    .await;
+    let tx = world
+        .queue
+        .begin_locked()
+        .await
+        .expect("the transaction begins");
+    let linked = crate::queue::PgJobQueue::link_in(
+        &tx,
+        &mintswarm_proto::job::queue::Edge {
+            blocked: a.id.clone(),
+            blocker: request.clone(),
+            reason: mintswarm_proto::job::v1::BlockReason::Interaction,
+        },
+    )
+    .await;
+    tx.finish(linked)
+        .await
+        .expect("the request's edge is written");
+    let written = world
+        .write(Finish::Leased {
+            job: a.id.clone(),
+            fence,
+            end: JobResult::Suspended,
+            usage: json!({}),
+            continue_for: None,
+        })
+        .await
+        .expect("the suspension is written");
+    assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+    let item = world.item().await;
+    let stored = world.job(&a.id).await.expect("the suspended job stays");
+    assert_eq!(stored.lease, None, "it is stored without a lease");
+    let blockers: Vec<_> = item
+        .edges
+        .iter()
+        .filter(|edge| edge.blocked == a.id)
+        .map(|edge| edge.blocker.clone())
+        .collect();
+    assert_eq!(
+        blockers,
+        vec![request.clone()],
+        "only its request blocks it"
+    );
+    let release = item.release.clone().expect("release is live");
+    assert!(
+        item.edges
+            .iter()
+            .any(|edge| edge.blocked == release && edge.blocker == a.id),
+        "it blocks release"
+    );
+    let interaction = world.interaction_of(&request).await;
+    let answered = world
+        .write(Finish::Answer {
+            interaction,
+            answer: answer("first"),
+            outputs: Vec::new(),
+        })
+        .await
+        .expect("the answer is written");
+    assert!(
+        matches!(answered, Written::Committed { .. }),
+        "{answered:?}"
+    );
+    let ready = world.ready_one("a").await;
+    assert_eq!(ready.id, a.id, "the same job is ready again");
+    assert_eq!(ready.payload, stored.payload, "with the same bindings");
+    assert_eq!(ready.attempts, stored.attempts, "and the same attempts");
+}
+
+#[tokio::test]
+async fn the_dangling_owner_guard_rolls_back() {
+    use mintswarm_domain::engine::{Deletion, DeletionReason, JobRef, Plan};
+
+    let mut world = World::start(TWO).await;
+    let interaction = super::harness_test::insert(
+        &world.queue,
+        mintswarm_proto::job::interaction::RecordedJob {
+            job: super::harness_test::item_job(
+                Kind::Interaction(InteractionKind::Answer),
+                mintswarm_proto::job::v1::Executor::Interactive,
+                json!({}),
+            ),
+            record: Some(mintswarm_proto::job::interaction::NewInteraction {
+                subject: json!({}),
+                ..Default::default()
+            }),
+        },
+    )
+    .await;
+    let owned = interaction.clone();
+    let recorded = world
+        .write_plan(
+            move |_, _| Plan {
+                resources: vec![NewResource {
+                    effect: "assign".to_owned(),
+                    resource: json!({ "login": "ann" }),
+                    owner: Owner::Interaction(JobRef::Live(owned)),
+                }],
+                ..Plan::default()
+            },
+            super::resolve::Finished::default(),
+            super::apply::EndOf::Nothing,
+        )
+        .await
+        .expect("the resource is recorded");
+    assert!(
+        matches!(recorded, Written::Committed { .. }),
+        "{recorded:?}"
+    );
+    let before = world.dump().await;
+    let deleted = interaction.clone();
+    let refused = world
+        .write_plan(
+            move |_, _| Plan {
+                deletions: vec![Deletion {
+                    job: deleted,
+                    reason: DeletionReason::Withdrawn,
+                }],
+                ..Plan::default()
+            },
+            super::resolve::Finished::default(),
+            super::apply::EndOf::Nothing,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(WriterError::DanglingOwner(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        world.dump().await,
+        before,
+        "nothing of the refused write is committed"
+    );
+}
