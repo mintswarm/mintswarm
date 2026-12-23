@@ -1080,8 +1080,8 @@ fn has_live_job(stepped: &Stepped) -> bool {
 #[test]
 fn every_plan_that_leaves_the_run_active_has_a_live_job() {
     // Over drives that run past `closing`: every planned job, a rewind job, a rerun and a release
-    // included, blocks `release`, and a closing step that does not close leaves a live job or
-    // stops a `Stopped` run. No resource is retired twice.
+    // included, blocks `release`, and a step that does not close the run leaves a live job, the
+    // cancel path's job of a `Stopped` run among them. No resource is retired twice.
     let mut steps = 0;
     generated_drives(true, |drive| {
         check_retirements(drive);
