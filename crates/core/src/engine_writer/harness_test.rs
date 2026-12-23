@@ -10,8 +10,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::parse_yaml;
-use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::engine::{Entered, Entry, IssueFacts, JobResult, Plan, entry};
 use mintswarm_domain::ids::{
     AttemptId, Fence, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
@@ -19,9 +17,7 @@ use mintswarm_domain::ids::{
 use mintswarm_domain::interaction::Answerer;
 use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::pipeline::Outcome;
-use mintswarm_domain::pipeline::load::{
-    CompiledProgram, DocumentSet, LoadContext, LoadInput, compile,
-};
+use mintswarm_domain::pipeline::load::CompiledProgram;
 use mintswarm_domain::queue::Retries;
 use mintswarm_proto::job::interaction::{Answer, NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
@@ -49,9 +45,6 @@ pub(super) const ISSUE: u64 = 7;
 /// The run's home runner.
 pub(super) const HOME: &str = "runner-1";
 
-/// The head of every program: its version and its agent.
-pub(super) const HEAD: &str = "version: 1\nagents:\n  coder: {}\n";
-
 /// The retries every test's writer fails attempts under.
 pub(super) fn retries() -> RetrySettings {
     RetrySettings {
@@ -61,28 +54,6 @@ pub(super) fn retries() -> RetrySettings {
         },
         by_kind: BTreeMap::new(),
     }
-}
-
-/// The program `definitions` compiles to, after [`HEAD`].
-pub(super) fn program(definitions: &str) -> CompiledProgram {
-    let text = format!("{HEAD}{definitions}");
-    let path = "pipelines/p.yaml".to_owned();
-    let input = LoadInput {
-        project: DocumentSet {
-            documents: vec![(
-                path.clone(),
-                parse_yaml(&text).expect("the program is YAML"),
-            )],
-            listing: [(path.clone(), sha256_hex(path.as_bytes()))].into(),
-            contents: Default::default(),
-        },
-        packs: Vec::new(),
-    };
-    compile(
-        input,
-        &LoadContext::default().with_tracker_actions(["approve"]),
-    )
-    .unwrap_or_else(|errors| panic!("the program compiles: {errors:#?}"))
 }
 
 /// A test's world: its database, the queue on it, an admin connection, the program and its
@@ -182,7 +153,7 @@ impl World {
             .await
             .expect("the project is stored");
         let queue = queue_on(&db);
-        let program = program(definitions);
+        let program = super::resolve_test::program(definitions);
         let writer = writer_over(queue.clone(), &program).await;
         let mut ids = Vec::new();
         for kind in [JobKind::Prepare, JobKind::Release, JobKind::Pin] {
@@ -351,8 +322,8 @@ impl World {
             .iter()
             .filter(|job| job.status == JobStatus::Open && !blocked(job))
             .filter(|job| super::convert::is_call(job.kind))
-            .cloned()
             .filter(|job| job.payload["place"]["site"] == site)
+            .cloned()
             .collect()
     }
 

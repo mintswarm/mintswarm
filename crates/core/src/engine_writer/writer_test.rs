@@ -664,3 +664,79 @@ async fn continue_for_grants_the_next_call_in_the_same_commit() {
         Some(Holder::Session(ConsoleSessionId(SESSION.to_owned())))
     );
 }
+
+#[tokio::test]
+async fn an_observed_end_records_a_result_without_an_attempt() {
+    let mut world = World::start(TWO).await;
+    let a = world.ready_one("a").await;
+    let written = world
+        .write(Finish::Observed {
+            job: a.id.clone(),
+            result: super::harness_test::outcome_of("done"),
+        })
+        .await
+        .expect("the write commits");
+    assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+    assert_eq!(
+        world
+            .count(
+                "run_results",
+                &format!(
+                    "job_id = {} AND attempt IS NULL AND outcome = 'done'",
+                    a.id.0
+                )
+            )
+            .await,
+        1
+    );
+    world.ready_one("b").await;
+}
+
+#[tokio::test]
+async fn a_timeout_step_that_is_not_due_is_refused() {
+    let mut world = World::start(HUMAN).await;
+    world.finish("a", "done").await;
+    let human = world
+        .item()
+        .await
+        .jobs
+        .iter()
+        .find(|job| job.kind == Kind::Interaction(InteractionKind::HumanCall))
+        .expect("the human call is live")
+        .id
+        .clone();
+    let before = world.dump().await;
+    let refused = world
+        .write(Finish::Timeout {
+            job: human,
+            step: 0,
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(WriterError::NotDue { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(world.dump().await, before);
+}
+
+#[tokio::test]
+async fn a_lost_home_clears_the_home_and_prepares_again() {
+    let mut world = World::start(TWO).await;
+    // The call waits for its home, holding no lease.
+    let a = world.ready_one("a").await;
+    let written = world
+        .write(Finish::HomeLost { job: a.id.clone() })
+        .await
+        .expect("the write commits");
+    assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+    let run = world.run_row().await;
+    assert_eq!(run.run.home_runner, None, "the home runner is cleared");
+    assert_eq!(run.ended_at, None, "the run goes on");
+    let prepare = world.item().await.prepare.expect("a new prepare");
+    let prepare = world.job(&prepare).await.expect("the prepare is live");
+    assert_eq!(
+        prepare.payload,
+        json!({ "from": { "bases": {} } }),
+        "before any push a failover prepares from the pinned bases, none here"
+    );
+}

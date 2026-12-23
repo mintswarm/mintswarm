@@ -84,17 +84,6 @@ pub(crate) struct Target<'a> {
     pub(crate) item: &'a ItemJobs,
 }
 
-/// The id of the job `end` names, among the inserted `jobs`.
-fn end_id(end: &End, jobs: &[JobId]) -> Result<JobId, WriterError> {
-    match end {
-        End::Live(job) => Ok(job.clone()),
-        End::New(index) => jobs
-            .get(*index)
-            .cloned()
-            .ok_or_else(|| WriterError::Step(format!("no job {index} was inserted"))),
-    }
-}
-
 /// The ids the apply phase has minted so far.
 struct Minted {
     frames: Vec<runs::FrameId>,
