@@ -138,10 +138,13 @@ async fn drive(outcomes: &[&str], rebuild: bool) -> Vec<String> {
             .any(|edge| edge.blocked == release && edge.blocker == cancelled[0].id),
         "the cancelled interaction blocks release after the run has ended"
     );
+    let interaction = world.interaction_of(&cancelled[0].id).await;
     let after = world.dump().await;
     let written = world
-        .write(Finish::Refused {
-            job: cancelled[0].id.clone(),
+        .write(Finish::Answer {
+            interaction,
+            answer: super::harness_test::answer("resume"),
+            outputs: Vec::new(),
         })
         .await;
     assert_eq!(written.ok(), Some(Written::NoActiveRun));
@@ -1641,4 +1644,48 @@ async fn a_previous_run_binding_gets_the_rematched_runs_latest_revision() {
         "its result reads the rematched run's revision"
     );
     assert!(world.run_row().await.ended_at.is_some());
+}
+
+#[tokio::test]
+async fn an_ended_runs_escalation_is_answered_with_no_active_run() {
+    use mintswarm_domain::engine::LiveWork;
+
+    let script = Script::default().outcome("p/a", "again");
+    let mut world = World::start(PREVIOUS).await;
+    assert_eq!(world.drive(&script, None).await, None);
+    let first = world.run;
+    assert_eq!(world.run_row().await.outcome.as_deref(), Some("rematched"));
+    // An escalation the first run opened outlives it.
+    let escalation = super::harness_test::open_escalation(&world.queue).await;
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.interactions SET run_id = $2 WHERE job_id = $1",
+            &[&escalation.0.parse::<i64>().expect("an id"), &first.0],
+        )
+        .await
+        .expect("the record names the first run");
+    let pin = world
+        .live_of(Kind::Job(JobKind::Pin))
+        .await
+        .pop()
+        .expect("the rematch pins again");
+    world.enter(&pin.id, vec![first], "q", &["again"]).await;
+    assert_ne!(world.run, first, "a later run is active");
+    let loaded = world.loaded().await.expect("the later run loads");
+    let live = loaded
+        .state
+        .jobs
+        .iter()
+        .find(|job| job.id == escalation)
+        .expect("the escalation is a live job of the item");
+    assert_eq!(
+        live.work,
+        LiveWork::Other,
+        "it is not the later run's interaction"
+    );
+    let before = world.dump().await;
+    let answered = world.answer_escalation(&escalation, "continue").await;
+    assert_eq!(answered, Written::NoActiveRun);
+    assert_eq!(world.dump().await, before, "the answer changes nothing");
 }

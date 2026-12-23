@@ -289,3 +289,125 @@ fn no_production_file_outside_the_module_names_the_writer() {
         "production files name the writer: {named:?}"
     );
 }
+
+#[tokio::test]
+async fn deadline_and_withdrawn_go_in_calls_of_their_own() {
+    use mintswarm_domain::interaction::Extent;
+
+    let loaded = loaded(Vec::new());
+    let plan = Plan {
+        deletions: vec![
+            Deletion {
+                job: JobId("5".to_owned()),
+                reason: DeletionReason::Withdrawn,
+            },
+            Deletion {
+                job: JobId("6".to_owned()),
+                reason: DeletionReason::Deadline,
+            },
+            Deletion {
+                job: JobId("7".to_owned()),
+                reason: DeletionReason::Withdrawn,
+            },
+        ],
+        ..Plan::default()
+    };
+    let writes = writes(&plan, &loaded).await;
+    let deletions: Vec<_> = writes
+        .iter()
+        .filter_map(|write| match write {
+            Write::Delete { rule, jobs, .. } => Some((rule, jobs)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletions.len(), 2, "one call per reason: {writes:#?}");
+    let (deadline, late) = (&deletions[0], &deletions[1]);
+    assert_eq!(deadline.0.ending, DeletionReason::Deadline);
+    assert_eq!(deadline.1, &vec![JobId("6".to_owned())]);
+    assert_eq!(late.0.ending, DeletionReason::Withdrawn);
+    assert_eq!(late.1, &vec![JobId("5".to_owned()), JobId("7".to_owned())]);
+    for (rule, _) in &deletions {
+        assert_eq!(
+            rule.extent,
+            Extent::Run,
+            "a run's deletion leaves what outlives it"
+        );
+        assert!(!rule.reason.trim().is_empty(), "each rule has its reason");
+    }
+}
+
+#[tokio::test]
+async fn an_index_out_of_range_is_refused() {
+    use mintswarm_domain::engine::{Closing, EdgeEnd, EdgeReason, JobRef, NewEdge, RunEnding};
+
+    let loaded = loaded(Vec::new());
+    let program = program(ONE);
+    let project = mintswarm_domain::ids::ProjectId("p".to_owned());
+    let issue = mintswarm_domain::ids::IssueNumber(7);
+    let context = Context {
+        program: &program,
+        loaded: &loaded,
+        finished: &Finished::default(),
+        bases: None,
+        item: (&project, &issue),
+    };
+    let edge = Plan {
+        edges: vec![NewEdge {
+            blocked: EdgeEnd::Job(JobRef::New(3)),
+            blocker: EdgeEnd::Release,
+            reason: EdgeReason::Pipeline,
+        }],
+        ..Plan::default()
+    };
+    let heir = Plan {
+        closing: Some(Closing {
+            ending: RunEnding::Failed,
+            heir: Some(Owner::Interaction(JobRef::New(0))),
+            worktree_lost: false,
+        }),
+        ..Plan::default()
+    };
+    for (what, plan) in [("an edge", edge), ("an heir", heir)] {
+        let refused = resolve(&plan, &context, &MemoryBlobs::new()).await;
+        assert!(
+            matches!(refused, Err(super::WriterError::Step(_))),
+            "{what}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_close_comes_before_the_pins_and_the_grants() {
+    use mintswarm_domain::engine::RunEnding;
+
+    let loaded = loaded(Vec::new());
+    let plan = Plan {
+        closed: Some(RunEnding::Rematched),
+        clear_pins: true,
+        clear_home: true,
+        ..Plan::default()
+    };
+    let writes = writes(&plan, &loaded).await;
+    let at = |found: fn(&Write) -> bool| writes.iter().position(found).expect("the write");
+    let guard = at(|write| matches!(write, Write::Guard));
+    let close = at(|write| {
+        matches!(
+            write,
+            Write::Close {
+                clear_home: true,
+                ..
+            }
+        )
+    });
+    let pins = at(|write| matches!(write, Write::ClearPins));
+    let grants = at(|write| matches!(write, Write::Grants));
+    assert!(
+        guard < close && close < pins && pins < grants,
+        "{writes:#?}"
+    );
+    assert_eq!(grants, writes.len() - 1, "the grants are last");
+    assert!(
+        !writes.iter().any(|write| matches!(write, Write::ClearHome)),
+        "the close clears the home itself"
+    );
+}

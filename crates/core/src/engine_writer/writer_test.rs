@@ -3,7 +3,7 @@
 //! what an unreadable review does, and what the writer refuses outside a call.
 
 use mintswarm_domain::engine::{JobResult, NewResource, Owner, ReportedFact};
-use mintswarm_domain::ids::{AttemptId, Fence, LeaseEpoch};
+use mintswarm_domain::ids::{AttemptId, Fence, JobId, LeaseEpoch};
 use mintswarm_domain::pipeline::load::Sha256;
 use mintswarm_domain::pipeline::{Name, Outcome};
 use std::time::Duration;
@@ -782,7 +782,7 @@ async fn a_suspended_job_waits_for_its_own_request() {
     let written = world
         .write(Finish::Leased {
             job: a.id.clone(),
-            fence,
+            fence: fence.clone(),
             end: JobResult::Suspended,
             usage: json!({}),
             continue_for: None,
@@ -828,6 +828,48 @@ async fn a_suspended_job_waits_for_its_own_request() {
     assert_eq!(ready.id, a.id, "the same job is ready again");
     assert_eq!(ready.payload, stored.payload, "with the same bindings");
     assert_eq!(ready.attempts, stored.attempts, "and the same attempts");
+    // A claim by its runner takes its next attempt.
+    use mintswarm_proto::job::queue::{JobQueue, TakeFilter};
+    world.register_runner().await;
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.jobs SET assigned_runner = 'runner-1', assigned_at = now() \
+             WHERE id = $1",
+            &[&a.id.0.parse::<i64>().expect("an id")],
+        )
+        .await
+        .expect("the job is assigned");
+    let runner = mintswarm_domain::ids::RunnerId("runner-1".to_owned());
+    let taken = world
+        .queue
+        .take(
+            TakeFilter {
+                executor: ready.executor,
+                runner: Some(runner.clone()),
+                kinds: None,
+                limit: 1,
+                retries: Default::default(),
+            },
+            Holder::Runner(runner),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("the queue answers");
+    assert_eq!(taken.len(), 1, "the job is claimed");
+    assert_eq!(taken[0].job.id, a.id);
+    assert_ne!(
+        taken[0].fence.attempt, fence.attempt,
+        "a new attempt starts"
+    );
+    assert!(
+        taken[0].fence.lease_epoch > fence.lease_epoch,
+        "under a newer lease"
+    );
+    assert_eq!(
+        taken[0].job.attempts, stored.attempts,
+        "the suspended attempt charged nothing"
+    );
 }
 
 #[tokio::test]
@@ -1193,4 +1235,275 @@ async fn an_escalation_answered_before_its_stop_hands_over_to_a_new_one() {
         "the new escalation owns every resource in the commit of the stop"
     );
     assert_eq!(world.count("run_resources", "true").await, 1);
+}
+
+/// `a`, then `b` behind its `before` hook `k`: the next batch's first job blocks the second.
+const HOOKED_NEXT: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  k:
+    impl: { kind: agent, agent: coder }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+      - call: a
+        as: b
+        before: [k]
+"#;
+
+/// Ends `a` as the session's job, with `continue_for` when `continued`, and gives what was
+/// granted and the batch's jobs, `k` then `b`.
+async fn end_as_session(world: &mut World, continued: bool) -> (Vec<JobId>, JobId, JobId) {
+    let a = world.ready_one("a").await;
+    let fence = world.lease_to(&a.id, &format!("session:{SESSION}")).await;
+    let continue_for = continued.then(|| ContinueFor {
+        session: ConsoleSessionId(SESSION.to_owned()),
+        lease: Duration::from_secs(60),
+        retries: super::harness_test::retries(),
+        liveness: Duration::from_secs(60),
+    });
+    let written = world
+        .write(Finish::Leased {
+            job: a.id.clone(),
+            fence,
+            end: super::harness_test::outcome_of("done"),
+            usage: json!({}),
+            continue_for,
+        })
+        .await
+        .expect("the write commits");
+    let Written::Committed { completed, .. } = written else {
+        panic!("not committed: {written:?}");
+    };
+    let granted = completed
+        .map(|completed| {
+            completed
+                .continued
+                .iter()
+                .map(|taken| taken.job.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let k = world.live_path("p/b/k").await.expect("the hook is planned");
+    let b = world.live_path("p/b").await.expect("the call is planned");
+    (granted, k.id, b.id)
+}
+
+#[tokio::test]
+async fn continue_for_grants_only_the_first_job_of_the_next_batch() {
+    let mut world = World::start(HOOKED_NEXT).await;
+    let (granted, k, b) = end_as_session(&mut world, true).await;
+    assert_eq!(
+        granted,
+        vec![k.clone()],
+        "only the batch's first job is granted"
+    );
+    let session = Some(Holder::Session(ConsoleSessionId(SESSION.to_owned())));
+    assert_eq!(
+        world
+            .job(&k)
+            .await
+            .and_then(|job| job.lease)
+            .map(|lease| lease.holder),
+        session
+    );
+    assert_eq!(
+        world.job(&b).await.and_then(|job| job.lease),
+        None,
+        "the job it blocks is not granted"
+    );
+}
+
+#[tokio::test]
+async fn continue_for_grants_nothing_that_a_live_runner_fits() {
+    let mut world = World::start(HOOKED_NEXT).await;
+    world.register_runner().await;
+    let (granted, k, b) = end_as_session(&mut world, true).await;
+    assert!(
+        granted.is_empty(),
+        "a live runner fits the job: {granted:?}"
+    );
+    assert_eq!(world.job(&k).await.and_then(|job| job.lease), None);
+    assert_eq!(world.job(&b).await.and_then(|job| job.lease), None);
+}
+
+#[tokio::test]
+async fn without_continue_for_nothing_is_granted() {
+    let mut world = World::start(HOOKED_NEXT).await;
+    let (granted, k, b) = end_as_session(&mut world, false).await;
+    assert!(granted.is_empty(), "{granted:?}");
+    assert_eq!(world.job(&k).await.and_then(|job| job.lease), None);
+    assert_eq!(world.job(&b).await.and_then(|job| job.lease), None);
+}
+
+#[tokio::test]
+async fn an_answer_to_another_items_interaction_is_refused() {
+    let mut world = World::start(TWO).await;
+    let escalation = open_escalation(&world.queue).await;
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.interactions SET issue = issue + 1 WHERE job_id = $1",
+            &[&escalation.0.parse::<i64>().expect("an id")],
+        )
+        .await
+        .expect("the record names another item");
+    let interaction = world.interaction_of(&escalation).await;
+    let before = world.dump().await;
+    let refused = world
+        .write(Finish::Answer {
+            interaction,
+            answer: answer("continue"),
+            outputs: Vec::new(),
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(WriterError::OtherItem(_))),
+        "{refused:?}"
+    );
+    assert_eq!(world.dump().await, before);
+}
+
+#[tokio::test]
+async fn an_exhausted_prepare_is_kept_behind_its_escalation() {
+    let mut world = World::start(TWO).await;
+    let a = world.ready_one("a").await;
+    let lost = world
+        .write(Finish::HomeLost { job: a.id.clone() })
+        .await
+        .expect("the failover is written");
+    assert!(matches!(lost, Written::Committed { .. }), "{lost:?}");
+    let prepare = world.item().await.prepare.expect("the failover prepares");
+    let spent = world
+        .write(Finish::Exhausted {
+            job: prepare.clone(),
+        })
+        .await
+        .expect("the spent prepare is written");
+    assert!(matches!(spent, Written::Committed { .. }), "{spent:?}");
+    let item = world.item().await;
+    assert_eq!(item.prepare.as_ref(), Some(&prepare), "the prepare is kept");
+    let escalations = world.escalations().await;
+    assert_eq!(escalations.len(), 1, "the spent prepare escalates");
+    assert!(
+        item.edges
+            .iter()
+            .any(|edge| edge.blocked == prepare && edge.blocker == escalations[0]),
+        "the prepare waits behind its escalation"
+    );
+}
+
+#[tokio::test]
+async fn a_dangling_row_from_elsewhere_does_not_block_the_item() {
+    let world = World::start(TWO).await;
+    // A row that names a job this commit does not remove, and that is not live either.
+    world
+        .admin
+        .execute(
+            "INSERT INTO mintswarm.run_resources \
+             (resource_id, project_id, issue, run_id, effect, resource, owner_kind, \
+              owner_interaction, created_at) \
+             VALUES (gen_random_uuid(), 'p', 7, $1, 'assign', '{}'::jsonb, 'interaction', \
+                     999999, now())",
+            &[&world.run.0],
+        )
+        .await
+        .expect("the row is planted");
+    let a = world.ready_one("a").await;
+    let fence = world.lease(&a.id).await;
+    // Written past the harness, whose check after the commit would see the planted row.
+    let written = world
+        .writer
+        .write(
+            &super::harness_test::project(),
+            &super::harness_test::issue(),
+            Finish::Leased {
+                job: a.id.clone(),
+                fence,
+                end: super::harness_test::outcome_of("done"),
+                usage: json!({}),
+                continue_for: None,
+            },
+        )
+        .await
+        .expect("the write commits");
+    assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+    assert!(world.ready_path("p/b").await.is_some(), "the run goes on");
+}
+
+#[tokio::test]
+async fn a_failover_that_closes_the_run_clears_the_home_and_ends_it() {
+    let mut world = World::start(TWO).await;
+    let mut waiting = world.ready_one("a").await.id;
+    for loss in 1..=mintswarm_domain::queue::ATTEMPT_CAP {
+        if let Some(job) = world.live_path("p/a").await {
+            waiting = job.id;
+        }
+        let lost = world
+            .write(Finish::HomeLost {
+                job: waiting.clone(),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("loss {loss}: {error:?}"));
+        assert!(matches!(lost, Written::Committed { .. }), "{lost:?}");
+        if loss < mintswarm_domain::queue::ATTEMPT_CAP {
+            world.end_prepare().await;
+        }
+    }
+    let run = world.run_row().await;
+    assert!(run.ended_at.is_some(), "the uncaught failed ends the run");
+    assert_eq!(run.outcome.as_deref(), Some("failed"));
+    assert_eq!(run.ended_by, Some(EndedBy::Engine));
+    assert_eq!(run.run.home_runner, None, "the home is cleared");
+    assert_eq!(
+        world.count("work_item_owner", "run_id IS NOT NULL").await,
+        0
+    );
+    assert_eq!(world.item().await.prepare, None, "no prepare is left");
+}
+
+/// `a`'s `done` falls off the end, `bad` exits as `failed`, and `halt` stops.
+const ENDINGS: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, bad, halt]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        outcome: { bad: [{ exit: failed }], halt: [stop] }
+"#;
+
+#[tokio::test]
+async fn a_root_exit_ends_by_exit_and_the_engine_endings_by_engine() {
+    for (outcome, ended, by) in [
+        ("done", "done", EndedBy::Exit),
+        ("bad", "failed", EndedBy::Exit),
+        ("halt", "stopped", EndedBy::Engine),
+    ] {
+        let mut world = World::start(ENDINGS).await;
+        world.finish("a", outcome).await;
+        if outcome == "halt" {
+            // A stop closes through the cancel path.
+            let cancel = world
+                .live_of(Kind::Job(JobKind::CancelPath))
+                .await
+                .pop()
+                .expect("the cancel path follows");
+            world
+                .end_leased(&cancel.id, super::harness_test::outcome_of("done"))
+                .await;
+        }
+        let run = world.run_row().await;
+        assert!(run.ended_at.is_some(), "{outcome}");
+        assert_eq!(run.outcome.as_deref(), Some(ended), "{outcome}");
+        assert_eq!(run.ended_by, Some(by), "{outcome}");
+    }
 }

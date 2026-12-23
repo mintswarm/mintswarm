@@ -75,8 +75,6 @@ pub(super) struct World {
     pub(super) writer: EngineWriter<MemoryBlobs>,
     /// The run.
     pub(super) run: runs::RunId,
-    /// The jobs ended through the writer, to check that each is gone after its commit.
-    pub(super) gone: Vec<JobId>,
     /// How many jobs the driver has ended at each call path.
     pub(super) visits: BTreeMap<String, u32>,
 }
@@ -247,7 +245,6 @@ impl World {
             program,
             writer,
             run: runs::RunId(uuid::Uuid::nil()),
-            gone: Vec::new(),
             visits: BTreeMap::new(),
         };
         world.enter(&pin, Vec::new(), "p", &[]).await;
@@ -332,7 +329,6 @@ impl World {
             .await
             .expect("the entry is written");
         assert!(matches!(entered, Written::Committed { .. }), "{entered:?}");
-        self.gone.push(pin.clone());
     }
 
     /// The loaded state of the active run, read in a transaction that rolls back; `None` when the
@@ -736,7 +732,6 @@ impl World {
                     "{path}: its result is in the commit that ends {job:?}"
                 );
             }
-            self.gone.extend(ended);
             self.check().await;
         }
         written
@@ -933,23 +928,41 @@ impl World {
                 "release is ready while the run is active"
             );
         }
-        let gone: Vec<i64> = self
-            .gone
+        // Every interaction a resource names is a live job of the item, whichever write ended,
+        // deleted or withdrew the others.
+        let live: Vec<i64> = item
+            .jobs
             .iter()
-            .filter(|job| !item.jobs.iter().any(|live| live.id == **job))
-            .map(|job| job.0.parse().expect("a decimal id"))
+            .map(|job| job.id.0.parse().expect("a decimal id"))
             .collect();
         let dangling: i64 = self
             .admin
             .query_one(
                 "SELECT count(*) FROM mintswarm.run_resources \
-                 WHERE owner_kind = 'interaction' AND owner_interaction = ANY($1)",
-                &[&gone],
+                 WHERE owner_kind = 'interaction' AND NOT (owner_interaction = ANY($1))",
+                &[&live],
             )
             .await
             .expect("the test database answers")
             .get(0);
         assert_eq!(dangling, 0, "a resource names a job that is gone");
+    }
+
+    /// Registers the home runner as a live worker of the project with a free slot and the
+    /// Claude Code harness, which fits the item's runner jobs.
+    pub(super) async fn register_runner(&self) {
+        self.admin
+            .batch_execute(&format!(
+                "INSERT INTO mintswarm.runners \
+                 (runner_id, project_id, connected_instance, state, mode, workers_total, \
+                  workers_free, public_key, capabilities, last_seen) \
+                 VALUES ('{HOME}', '{PROJECT}', 'i1', 'online', 'worker', 1, 1, \
+                  decode(repeat('ab', 32), 'hex'), \
+                  '{{\"harnesses\": [{{\"id\": \"claude\", \"version\": \"1\", \"models\": []}}]}}', \
+                  now())"
+            ))
+            .await
+            .expect("the runner is stored");
     }
 
     /// The count of rows of `table` that `filter` selects.
