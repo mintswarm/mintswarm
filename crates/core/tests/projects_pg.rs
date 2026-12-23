@@ -134,6 +134,8 @@ secret_store:
     store: file
     service: mintswarm-secret-store
     account: plane
+installation:
+  config_repository: acme/widgets
 projects:
   - project_id: widgets
     weight: 2

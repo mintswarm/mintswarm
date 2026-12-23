@@ -34,6 +34,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use mintswarm_domain::project::AppRole;
 use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_github::{KeyStore, KeyStoreEnv, KeyStoreError, Tools, read_key};
 use serde::Serialize;
@@ -47,8 +48,9 @@ use tokio::time::Instant;
 pub use mintswarm_github::{Verdict, WebhookSecret as Secret, parse_signature, verify};
 
 /// The keeper's path before the role paths, still served as the keeper's. Each role's own path
-/// is this followed by `/` and [`App::name`].
-pub const PATH: &str = "/github/webhook";
+/// is this followed by `/` and [`App::name`]. Both come from `mintswarm_config`, which derives
+/// each role's webhook URL from them.
+pub const PATH: &str = mintswarm_config::WEBHOOK_PATH;
 
 /// The App-level events GitHub sends to every App without a subscription.
 pub const APP_LEVEL: [&str; 4] = [
@@ -90,13 +92,23 @@ impl App {
     /// Every role.
     pub const ALL: [App; 3] = [App::Bee, App::Keeper, App::Envoy];
 
-    /// The role's name, the last segment of its path.
-    pub fn name(self) -> &'static str {
+    /// The App role the path names: the envoy is the sign-in App.
+    pub fn role(self) -> AppRole {
         match self {
-            Self::Bee => "bee",
-            Self::Keeper => "keeper",
-            Self::Envoy => "envoy",
+            Self::Bee => AppRole::Bee,
+            Self::Keeper => AppRole::Keeper,
+            Self::Envoy => AppRole::SignIn,
         }
+    }
+
+    /// The role's name, the last segment of its path: its segment in
+    /// [`mintswarm_config::WEBHOOK_ROLES`].
+    pub fn name(self) -> &'static str {
+        let role = self.role();
+        mintswarm_config::WEBHOOK_ROLES
+            .iter()
+            .find(|(known, _)| *known == role)
+            .map_or("", |(_, segment)| segment)
     }
 
     /// The events the App is expected to send: [`APP_LEVEL`], and for the keeper
@@ -1039,4 +1051,26 @@ pub async fn serve(
             reason: io_reason(&source),
             source,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+
+    #[test]
+    fn the_role_names_are_the_config_segments_in_order() {
+        let names: Vec<&str> = App::ALL.iter().map(|app| app.name()).collect();
+        let segments: Vec<&str> = mintswarm_config::WEBHOOK_ROLES
+            .iter()
+            .map(|(_, segment)| *segment)
+            .collect();
+        assert_eq!(names, segments);
+        assert_eq!(names, ["bee", "keeper", "envoy"]);
+        let roles: Vec<_> = App::ALL.iter().map(|app| app.role()).collect();
+        let config_roles: Vec<_> = mintswarm_config::WEBHOOK_ROLES
+            .iter()
+            .map(|(role, _)| *role)
+            .collect();
+        assert_eq!(roles, config_roles);
+    }
 }

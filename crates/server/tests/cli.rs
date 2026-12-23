@@ -121,6 +121,48 @@ fn serve_waiting_for_the_database_stops_on_sigterm() {
     let status =
         wait_bounded(&mut child, Duration::from_secs(5)).expect("serve stops within 5 seconds");
     assert_eq!(code(status), Some(0), "a stop exits 0");
+    // The warning comes after the start lines, so the rest of stderr is read to its end.
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).expect("the rest of stderr is read");
+    let warnings: Vec<&str> = rest
+        .lines()
+        .filter(|line| line.contains("installation.webhook_url"))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "a loopback plane without webhook URLs warns once: {rest}"
+    );
+    assert!(
+        warnings[0].contains("forwarding-github-webhooks-to-a-local-plane"),
+        "the warning points to the forwarding instructions: {rest}"
+    );
+}
+
+#[test]
+fn serve_with_every_webhook_url_logs_no_webhook_warning() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let path = write_config(dir.path(), "127.0.0.1:0");
+    let mut text = std::fs::read_to_string(&path).expect("the settings are read");
+    text.push_str(
+        "installation:\n  webhook_url:\n    bee: https://smee.io/bee\n    keeper: https://smee.io/keeper\n    envoy: https://smee.io/envoy\n",
+    );
+    std::fs::write(&path, text).expect("the settings are written");
+    let mut child = isolated_serve(dir.path())
+        .args(["--api-listen", "127.0.0.1:0"])
+        .spawn()
+        .expect("mintswarm-server starts");
+    let lines = stderr_lines(&mut child);
+    let mut seen = wait_for_lines(&lines, &["listening on", "serving the API on"]);
+    stop_cleanly(&mut child);
+    // The reader thread ends once serve's stderr closes, so this reads stderr to its end.
+    seen.extend(lines.iter());
+    assert!(
+        !seen
+            .iter()
+            .any(|line| line.contains("installation.webhook_url")),
+        "every role has a webhook URL, so serve does not warn: {seen:?}"
+    );
 }
 
 /// The webhook secret the `serve` runs below read from `MSW_WEBHOOK_SECRET`.
@@ -238,7 +280,8 @@ fn serve_listens_on_any_address() {
         &config,
         format!(
             "listen: 0.0.0.0:{listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n\
-             secret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{}{WIDGETS}development_runner:\n  listen: 0.0.0.0:{runner}\n  project_id: widgets\n",
+             secret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n\
+             installation:\n  public_origin: https://plane.example.test\n{}{WIDGETS}development_runner:\n  listen: 0.0.0.0:{runner}\n  project_id: widgets\n",
             closed_port(),
             loopback_github()
         ),
