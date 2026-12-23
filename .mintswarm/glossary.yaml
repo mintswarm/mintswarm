@@ -3450,3 +3450,23 @@ terms:
     kind: "project"
     see: ["review cap", "review round"]
     refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "failover restart"
+    aliases: ["failover"]
+    definition: >-
+      The engine's restart of a pipeline run's current frame after the run has lost its home
+      runner. It plans a new prepare from the last pushed head, makes a backward transfer to the
+      first call site that ran after that push, and charges one attempt to the call whose job
+      was waiting.
+    kind: "project"
+    see: ["pass", "attempt", "recorded result", "home runner"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
+
+  - term: "home runner"
+    definition: >-
+      The runner that holds a pipeline run's worktree and unpushed commits, to which the run's
+      bound jobs are tied. The runner that takes the run's prepare becomes it, and a failover
+      restart clears it.
+    kind: "project"
+    see: ["pipeline run", "failover restart"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
