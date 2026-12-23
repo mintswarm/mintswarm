@@ -68,6 +68,28 @@ impl fmt::Display for BlobId {
     }
 }
 
+/// Reads blobs of one runner directory without holding the [`Store`](super::Store): a reader
+/// is taken under the store's lock, which it then no longer needs, so a long read never holds
+/// back the store's other callers.
+#[derive(Clone, Debug)]
+pub struct BlobReader {
+    /// The runner directory.
+    root: PathBuf,
+}
+
+impl BlobReader {
+    /// A reader of the blobs under the runner directory `root`.
+    pub(super) fn new(root: PathBuf) -> BlobReader {
+        BlobReader { root }
+    }
+
+    /// The content of blob `id`, re-hashed: refused with [`StoreError::BlobMissing`] when it is
+    /// not stored, and with [`StoreError::BlobCorrupt`] when it no longer matches its id.
+    pub fn get(&self, id: &BlobId) -> Result<Vec<u8>, StoreError> {
+        get(&self.root, id)
+    }
+}
+
 /// The path of blob `id` under the runner directory `root`.
 pub(super) fn blob_path(root: &Path, id: &BlobId) -> PathBuf {
     let (fan_out, rest) = id.0.split_at(2);

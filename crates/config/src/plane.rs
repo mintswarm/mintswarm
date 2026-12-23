@@ -7,7 +7,10 @@
 //! by their role, as [`APP_ROLE_SUFFIXES`] lists them, each with its SecretStore references
 //! (`apps`), and the settings the SecretStore is opened with, its key source among them
 //! (`secret_store`). Both are checked at load; `serve` opens the SecretStore from `secret_store`
-//! at start, and nothing reads `apps` yet.
+//! at start, and nothing reads `apps` yet. The installation settings (`installation`: the public
+//! origin, each App role's webhook URL and the config repository), the login providers
+//! (`providers`) and the bootstrap operators (`bootstrap_operators`) are read by the
+//! `installation` module; only the start-up webhook warning reads them yet.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password, and the SecretStore key a
@@ -23,7 +26,7 @@ use std::time::Duration;
 
 use mintswarm_domain::auth::SecretRef;
 pub use mintswarm_domain::hosting::Host;
-use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId};
+use mintswarm_domain::ids::{GitHubUserId, InstallationId, ProjectId, ProviderId};
 use mintswarm_domain::key_store::{KeyStore, valid_key_name};
 use mintswarm_domain::priority::{
     DEFAULT_KNEE, MAX_SCORE, MIN_SCORE, Priority, ShareError, ShareState,
@@ -41,6 +44,9 @@ use mintswarm_domain::vcs::BranchName;
 use serde_json::{Map, Value};
 
 use crate::github::{GITHUB, GithubSettings, plane_github};
+use crate::installation::{
+    BootstrapOperator, InstallationSettings, ProviderSettings, Sections, installation_sections,
+};
 use crate::record::{
     DEFAULT_MEMORY_BRANCH, field, host, location, mapping, mapping_name, memories, only_keys,
     optional_app_role, optional_installation, optional_target, owner_and_name, positive, repo_key,
@@ -148,6 +154,16 @@ pub struct PlaneConfig {
     /// `secret_store`: the settings the SecretStore is opened with, which `serve` opens it from at
     /// start. Checked at load.
     pub secret_store: SecretStoreSettings,
+    /// `installation`: the public origin, each App role's webhook URL and the config repository,
+    /// with the defaults and derived values filled in.
+    pub installation: InstallationSettings,
+    /// `providers`: the login providers by id, empty when absent. Checked at load and not read
+    /// yet.
+    pub providers: BTreeMap<ProviderId, ProviderSettings>,
+    /// `bootstrap_operators`: the people who may administer the plane before the config
+    /// repository's owners do, in the file's order, empty when absent. Checked at load and not
+    /// read yet.
+    pub bootstrap_operators: Vec<BootstrapOperator>,
 }
 
 /// One entry of `apps`: an App's identifiers and the SecretStore references to its secrets.
@@ -327,7 +343,10 @@ struct Override {
 /// `git` (`hostname[:port]` as [`GitHost::parse`] reads it, default [`DEFAULT_GIT_HOST`]), and
 /// `approvals`, a mapping of `since` (a UTC time `YYYY-MM-DDTHH:MM:SSZ`, absent by default),
 /// `apps`, a mapping keyed by the roles of [`APP_ROLE_SUFFIXES`], each role optional, and
-/// `secret_store`, a mapping of `key`. Any other key is rejected. An empty text holds no keys.
+/// `secret_store`, a mapping of `key`, `installation`, a mapping of `public_origin`,
+/// `webhook_url` and `config_repository`, `providers`, a mapping of login providers by id, and
+/// `bootstrap_operators`, a sequence of strings. Any other key is rejected. An empty text holds
+/// no keys.
 ///
 /// An `apps` entry is a mapping of `slug` (a non-empty string) and `id` (a positive integer),
 /// both required, and SecretStore references, each a non-empty string: `private_key`, required
@@ -338,6 +357,27 @@ struct Override {
 /// the key, which then wins over it. The file's `secret_store`, its `key` entry included, is
 /// checked in full even when the variable is set.
 ///
+/// `installation.public_origin` is an `http` or `https` origin, a lone trailing `/` trimmed, with
+/// no user info, path, query or fragment; it defaults to `http://<listen>` when `listen`, after
+/// [`LISTEN_ENV`], is a loopback address, and is required otherwise. `installation.webhook_url` is
+/// a mapping keyed by the segments of [`WEBHOOK_ROLES`], each role optional, each an `http` or
+/// `https` URL with no user info whose host is not a loopback address, kept exactly as given; a
+/// role without one gets `public_origin` followed by [`webhook_path`] when the origin is not a
+/// loopback address, and no URL otherwise. `installation.config_repository` is the `owner/name`
+/// of a repository some project serves, compared ignoring ASCII case and kept as written; it
+/// defaults to the one served repository, and is required when there are several.
+///
+/// A `providers` entry is a mapping of `kind`, `github` or `token`, and `session_limits`, a
+/// mapping of `idle` and `absolute`, each whole seconds above 0, the [`SessionLimits`] default
+/// for each one absent. A `github` entry also requires `admission`, a mapping of `organisations`
+/// and `logins` (non-empty lists of non-empty strings) and `role` (`write`, `maintain` or
+/// `admin`), at least one of the three. A `bootstrap_operators` entry is `github:<user id>`, a
+/// positive decimal, `token:<name>`, a non-empty name, or `oidc:<issuer>#<subject>`, an `http` or
+/// `https` issuer and a non-empty subject split at the first `#`.
+///
+/// [`WEBHOOK_ROLES`]: crate::WEBHOOK_ROLES
+/// [`webhook_path`]: crate::webhook_path
+/// [`SessionLimits`]: mintswarm_domain::auth::SessionLimits
 /// [`DEFAULT_GITHUB_API`]: crate::DEFAULT_GITHUB_API
 /// [`DEFAULT_GITHUB_WEB`]: crate::DEFAULT_GITHUB_WEB
 /// [`DEFAULT_GIT_HOST`]: crate::DEFAULT_GIT_HOST
@@ -399,6 +439,9 @@ pub fn load_plane_config(
             "approvals",
             "apps",
             "secret_store",
+            "installation",
+            "providers",
+            "bootstrap_operators",
         ]
         .contains(&key.as_str())
     }) {
@@ -487,6 +530,11 @@ pub fn load_plane_config(
         Some(value) => apps(value, &root.key("apps"))?,
     };
     let secret_store = secret_store(map.get("secret_store"), &root.key("secret_store"), &lookup)?;
+    let Sections {
+        installation,
+        providers,
+        bootstrap_operators,
+    } = installation_sections(map, listen, &projects)?;
     Ok(PlaneConfig {
         listen,
         database: DatabaseSettings { url, password },
@@ -499,6 +547,9 @@ pub fn load_plane_config(
         approvals,
         apps,
         secret_store,
+        installation,
+        providers,
+        bootstrap_operators,
     })
 }
 

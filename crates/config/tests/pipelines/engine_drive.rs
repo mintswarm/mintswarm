@@ -6,17 +6,19 @@
 //! blocks from a script, by call path and visit, and checks at every step that the step gives
 //! the same result twice and for the state read back from its JSON. A default rewind's job is
 //! ended by its own script, by the call path of the call it undoes and its run, and makes nothing.
+//! The cancel path's job is ended as done, or, under chaos on some draws, spent. A drive can be
+//! cloned, so that a test forks it at a state and drives the fork on.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::engine::{
-    Advanced, Bound, Closing, EdgeEnd, EnteredBy, EscalationAnswer, Fate, Finished, Frame,
+    Advanced, Bound, Cause, Closing, EdgeEnd, EnteredBy, EscalationAnswer, Fate, Finished, Frame,
     FrameRef, FrameState, InteractionKind, Invocations, JobEnd, JobRef, JobResult, LiveJob,
     LiveWork, NewFrame, NewResource, Owner, PayloadChange, Plan, PlaneTime, Planned, PlannedWork,
     PreviousRun, RecordedResult, ReportedFact, Resource, Revision, RevisionKey, RunEnding,
     RunState, StepError, TimeoutClock, Validity, due, step,
 };
-use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RunId};
+use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RevId, RunId};
 use mintswarm_domain::pipeline::builtins;
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, PlaceChain, PlacedCall, ProgramFrameKey, Sha256,
@@ -64,6 +66,9 @@ pub(super) struct Script {
     /// A generator that, when present, fires the due timeout steps of some ready human calls
     /// before a person answers them, and lets other ready jobs go first on some visits.
     pub(super) timeouts: Option<u64>,
+    /// The calls each of whose visits that end with an outcome report a push of the head
+    /// `<path>@<visit>`, by call path.
+    pub(super) pushes: BTreeSet<CallPath>,
 }
 
 impl Script {
@@ -89,6 +94,13 @@ impl Script {
     /// Each visit of the call at `path` that ends with an outcome makes a resource of `effect`.
     pub(super) fn makes(mut self, path: &str, effect: &str) -> Script {
         self.makes.insert(super::path(path), effect.to_owned());
+        self
+    }
+
+    /// Each visit of the call at `path` that ends with an outcome reports a push of the head
+    /// `<path>@<visit>`.
+    pub(super) fn pushes(mut self, path: &str) -> Script {
+        self.pushes.insert(super::path(path));
         self
     }
 
@@ -132,6 +144,7 @@ pub(super) struct Stepped {
 }
 
 /// A driven run.
+#[derive(Clone)]
 pub(super) struct Drive<'p> {
     pub(super) program: &'p CompiledProgram,
     pub(super) state: RunState,
@@ -158,6 +171,8 @@ pub(super) struct Drive<'p> {
     pub(super) held: BTreeSet<JobId>,
     /// The timeout steps the drive fired.
     pub(super) fired: usize,
+    /// Whether chaos may spend the cancel path's job, as it does on one draw in three.
+    pub(super) spend: bool,
     minted: usize,
     drafts: BTreeSet<FrameId>,
     chaos: Option<Lcg>,
@@ -249,6 +264,7 @@ impl<'p> Drive<'p> {
             past_closing: false,
             held: BTreeSet::new(),
             fired: 0,
+            spend: true,
             minted: 1,
             drafts: BTreeSet::new(),
             chaos,
@@ -434,7 +450,8 @@ impl<'p> Drive<'p> {
             .collect()
     }
 
-    /// The first live call job that is unleased, not kept, not held and blocked by no live job.
+    /// The first live call job, or cancel path's job, that is unleased, not kept, not held and
+    /// blocked by no live job.
     pub(super) fn ready(&self) -> Option<JobId> {
         self.ready_but(None)
     }
@@ -444,7 +461,7 @@ impl<'p> Drive<'p> {
         self.state
             .jobs
             .iter()
-            .filter(|job| matches!(job.work, LiveWork::Call { .. }))
+            .filter(|job| matches!(job.work, LiveWork::Call { .. } | LiveWork::CancelPath))
             .filter(|job| !job.leased && !self.kept.contains(&job.id))
             .filter(|job| !self.held.contains(&job.id) && Some(&job.id) != but)
             .find(|job| {
@@ -475,10 +492,10 @@ impl<'p> Drive<'p> {
             let job = match &finished {
                 Finished::Job(end) => Some(end.job.clone()),
                 Finished::Answered { interaction } => Some(interaction.clone()),
-                Finished::Spent { job } => Some(job.clone()),
+                Finished::Spent { job } | Finished::CancelPath { job } => Some(job.clone()),
                 Finished::Escalation { escalation, .. } => Some(escalation.clone()),
-                // A timeout step ends no job.
-                Finished::Timeout { .. } => None,
+                // A timeout step and a lost home end no job.
+                Finished::Timeout { .. } | Finished::HomeLost { .. } => None,
             };
             self.apply(plan, job.as_ref());
             if self.read_back {
@@ -504,8 +521,26 @@ impl<'p> Drive<'p> {
         self.state = back;
     }
 
-    /// Ends the job `job` as the script says, and steps.
+    /// Ends the job `job` as the script says, and steps. The cancel path's job ends as done, or,
+    /// under chaos while the drive may spend it, as spent on one draw in three.
     pub(super) fn end(&mut self, job: &JobId) -> Planned {
+        let cancel_path = self
+            .state
+            .jobs
+            .iter()
+            .any(|live| live.id == *job && live.work == LiveWork::CancelPath);
+        if cancel_path {
+            let spent = self.spend && self.chaos.as_mut().is_some_and(|lcg| lcg.next(3) == 0);
+            let finished = if spent {
+                Finished::Spent { job: job.clone() }
+            } else {
+                Finished::CancelPath { job: job.clone() }
+            };
+            self.ends += 1;
+            return self
+                .step(finished)
+                .unwrap_or_else(|error| panic!("the step refuses {job:?}: {error}"));
+        }
         let end = self.end_of(job);
         self.ends += 1;
         self.step(Finished::Job(end))
@@ -522,6 +557,51 @@ impl<'p> Drive<'p> {
         self.ends += 1;
         self.step(Finished::Job(end))
             .unwrap_or_else(|error| panic!("the step refuses {job:?}: {error}"))
+    }
+
+    /// Reports that the run lost its home while `job` waited for it, and steps.
+    pub(super) fn try_lose_home(&mut self, job: &JobId) -> Result<Planned, StepError> {
+        self.step(Finished::HomeLost { job: job.clone() })
+    }
+
+    /// Reports that the run lost its home while `job` waited for it, steps, and gives the plan.
+    pub(super) fn lose_home(&mut self, job: &JobId) -> Plan {
+        match self.try_lose_home(job) {
+            Ok(Planned::Plan(plan)) => plan,
+            other => panic!("a lost home at {job:?} gives {other:?}"),
+        }
+    }
+
+    /// The live `prepare`s, oldest first.
+    pub(super) fn prepares(&self) -> Vec<JobId> {
+        self.state
+            .jobs
+            .iter()
+            .filter(|job| job.work == LiveWork::Prepare)
+            .map(|job| job.id.clone())
+            .collect()
+    }
+
+    /// Ends the one live `prepare`, as the queue does once it has prepared the worktree: it is
+    /// deleted, and what it blocked waits for it no longer.
+    pub(super) fn prepared(&mut self) {
+        let prepares = self.prepares();
+        assert_eq!(prepares.len(), 1, "the live prepares: {prepares:?}");
+        self.state.jobs.retain(|job| job.id != prepares[0]);
+    }
+
+    /// Opens a `capacity` interaction that blocks `job`, as the queue does for a job that waits
+    /// for its home, and gives it.
+    pub(super) fn capacity(&mut self, job: &JobId) -> JobId {
+        let id = JobId(self.mint("j"));
+        self.state.jobs.push(LiveJob {
+            id: id.clone(),
+            leased: false,
+            work: LiveWork::Interaction(Some(InteractionKind::Capacity)),
+            cause: None,
+            blocks: vec![job.clone()],
+        });
+        id
     }
 
     /// Answers the escalation `escalation`.
@@ -679,6 +759,9 @@ impl<'p> Drive<'p> {
         }
         let mut facts = Vec::new();
         let mut made = Vec::new();
+        if self.script.pushes.contains(&path) {
+            facts.push(ReportedFact::Pushed(RevId(format!("{path}@{visit}"))));
+        }
         if builtin && call == "escalate" {
             let escalation = JobId(self.mint("j"));
             self.state.jobs.push(LiveJob {
@@ -760,6 +843,43 @@ impl<'p> Drive<'p> {
                 self.end(&job);
             }
         }
+    }
+
+    /// Ends one ready job as [`Drive::run`] would, a fired timeout step or another ready job
+    /// that goes first included, and gives whether it did: it does nothing once the run is
+    /// closed, or closing without `past_closing`, or when no job is ready.
+    pub(super) fn advance_one(&mut self) -> bool {
+        let closing = self.state.closing.is_some() && !self.past_closing;
+        if closing || self.closed.is_some() {
+            return false;
+        }
+        let Some(job) = self.ready() else {
+            return false;
+        };
+        if !self.timeouts_first(&job) {
+            self.end(&job);
+        }
+        true
+    }
+
+    /// The live escalations that the run waits for: a failed rewind's, and those that block a
+    /// job other than the item's `release`.
+    pub(super) fn waited_escalations(&self) -> Vec<JobId> {
+        self.state
+            .jobs
+            .iter()
+            .filter(|job| job.work == LiveWork::Interaction(Some(InteractionKind::Escalation)))
+            .filter(|job| {
+                matches!(job.cause, Some(Cause::RewindFailed { .. }))
+                    || job.blocks.iter().any(|blocked| {
+                        self.state
+                            .jobs
+                            .iter()
+                            .any(|other| other.id == *blocked && other.work != LiveWork::Release)
+                    })
+            })
+            .map(|job| job.id.clone())
+            .collect()
     }
 
     /// Runs as [`Drive::run`] does, and panics when the drive reaches `limit`.
@@ -904,8 +1024,11 @@ impl<'p> Drive<'p> {
                 PlannedWork::Escalation { .. } => {
                     LiveWork::Interaction(Some(InteractionKind::Escalation))
                 }
-                PlannedWork::Cancelled => LiveWork::Interaction(Some(InteractionKind::Cancelled)),
-                PlannedWork::Prepare => LiveWork::Prepare,
+                PlannedWork::Cancelled { .. } => {
+                    LiveWork::Interaction(Some(InteractionKind::Cancelled))
+                }
+                PlannedWork::CancelPath => LiveWork::CancelPath,
+                PlannedWork::Prepare { .. } => LiveWork::Prepare,
                 PlannedWork::Pin { .. } => LiveWork::Other,
                 PlannedWork::AwaitMerged => LiveWork::AwaitMerged,
             };
@@ -1029,6 +1152,7 @@ impl<'p> Drive<'p> {
             self.state.closing = Some(Closing {
                 ending: closing.ending.clone(),
                 heir: closing.heir.as_ref().map(owner_of),
+                worktree_lost: closing.worktree_lost,
             });
         }
         if let Some(ending) = &plan.closed {

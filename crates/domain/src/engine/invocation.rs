@@ -804,7 +804,8 @@ impl<'a> Invocations<'a> {
     }
 
     /// Inserts the job `work`, which blocks the item's `release` and waits for `predecessor`, or
-    /// without one for a `prepare` that is live or planned, and gives its index.
+    /// without one for a `prepare`: the newest the plan inserts, else a live one that the plan
+    /// does not delete. It gives the job's index.
     fn insert(
         &self,
         plan: &mut Plan,
@@ -822,7 +823,7 @@ impl<'a> Invocations<'a> {
         });
         let blocker = match predecessor {
             Some(before) => Some(EdgeEnd::Job(JobRef::New(before))),
-            None => self.prepare_pending(plan).then_some(EdgeEnd::Prepare),
+            None => self.prepare_pending(plan),
         };
         if let Some(blocker) = blocker {
             plan.edges.push(NewEdge {
@@ -834,11 +835,21 @@ impl<'a> Invocations<'a> {
         index
     }
 
-    /// Whether a `prepare` is live, or planned earlier in the plan.
-    fn prepare_pending(&self, plan: &Plan) -> bool {
-        self.live_jobs(plan)
-            .any(|job| job.work == LiveWork::Prepare)
-            || plan.jobs.iter().any(|job| job.work == PlannedWork::Prepare)
+    /// The `prepare` a batch's first job waits for: the newest one the plan inserts, by its
+    /// index, else [`EdgeEnd::Prepare`] while a live one stands that the plan does not delete;
+    /// `None` when there is neither.
+    fn prepare_pending(&self, plan: &Plan) -> Option<EdgeEnd> {
+        let planned = plan
+            .jobs
+            .iter()
+            .rposition(|job| matches!(job.work, PlannedWork::Prepare { .. }));
+        match planned {
+            Some(index) => Some(EdgeEnd::Job(JobRef::New(index))),
+            None => self
+                .live_jobs(plan)
+                .any(|job| job.work == LiveWork::Prepare)
+                .then_some(EdgeEnd::Prepare),
+        }
     }
 
     /// What follows a walk: [`Advanced::Goes`] when it planned a job, else what its stop says.
@@ -1048,7 +1059,7 @@ fn expanded(action: &Action) -> bool {
 }
 
 /// The executor of the job of `placed`, and whether it needs the run's worktree.
-fn executor_of(placed: &PlacedCall<'_>) -> Result<(Executor, bool), InvocationError> {
+pub(super) fn executor_of(placed: &PlacedCall<'_>) -> Result<(Executor, bool), InvocationError> {
     match &placed.occurrence.action {
         Some(action) => Ok(executor_of_action(action)),
         None => builtins::signature(placed.site.call.as_str())

@@ -107,7 +107,7 @@ None of these means "unlimited" or "0 % used".
 
 A directive (design [#577](https://github.com/mintswarm/mintswarm/issues/577), §5 and §6) is a read model over the [job queue](job-queue.md#the-reads), with no store of its own: an offer of one runner job to the session executors, or a runner job a console session holds. A console session names itself by its UUID, the lease holder `session:<uuid>` ([job-queue.md](job-queue.md#leases-and-fences)).
 
-- **Pending.** A runner job of a work item that the offer rule, `job::offer::offered` in `crates/proto`, accepts: `open` or `failed`, not refused, with retries left, its work item not paused, its `not_before` passed, blocked by its own `capacity` job and by no other edge, and with requirements a Claude Code session meets, no `probes` and no `harness` other than `claude`.
+- **Pending.** A runner job of a work item that the offer rule, `job::offer::offered_unless_homed` in `crates/proto`, accepts: `open` or `failed`, not refused, with retries left, its work item not paused, its `not_before` passed, blocked by its own `capacity` job and by no other edge, and with requirements a Claude Code session meets, no `probes` and no `harness` other than `claude`, and not a bound job of a run whose home runner stands ([Bound jobs](job-queue.md#assignment)).
 - **Held.** A runner job leased by a `session:` holder.
 
 The `Directive` resource, in `resources.proto`:

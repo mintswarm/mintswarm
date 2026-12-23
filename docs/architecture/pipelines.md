@@ -1037,7 +1037,8 @@ If every job's executor returns, every automatic execution reaches completion, f
 - **The failover restart.** When a run's worktree has to be prepared again on another runner from the branch's last pushed head, the engine restarts the current frame at the first call site of the current pass that ran after the last push, as the run's recorded results in `run_results` hold it (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253); [job-queue.md](job-queue.md#the-postgres-store)). It is a backward transfer for these rules, with that call site as the target:
   - the redone call sites' new revisions are the only current ones at or below the target;
   - forward references to their earlier revisions become stale, and resolve again from the redone revisions;
-  - revisions above the target stay current.
+  - revisions above the target stay current;
+  - before the run's first push nothing the frame committed has survived, so the target is the first call site of the frame that ran in any pass, and the worktree is prepared again from the commit the run's entry started from ([pipeline-engine.md](pipeline-engine.md#failover)).
 - **Revision.** Each output of an invocation is a revision.
   - Its content is immutable, kept in the blob store and addressed by sha256.
   - It is identified by run, frame, call path, output name, pass and call place, which tells apart the outputs of two hooks of one call site that call the same action (planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253); [job-queue.md](job-queue.md#the-postgres-store)).

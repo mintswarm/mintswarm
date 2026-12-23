@@ -11,6 +11,11 @@
 //!   `$6`; whose `target` CTE finds the row written and checks the run may write it; and whose
 //!   `written` CTE writes only when both hold. It returns the three as `fenced_flags!()`, so a
 //!   stale fence is told apart from a missing row.
+//! - The writes made for no run yet, or for the subject rather than a run, are not fenced, and
+//!   neither is [`CLAIM_HOME`], the claim's home write: a runner's claim runs under the queue's
+//!   lock with no run fence, and sets the home of the homeless active runs whose bound jobs it
+//!   granted. The engine writer runs under the same lock, so the home it loaded cannot change
+//!   under it.
 //! - Jsonb values are bound as text and read back as text, so the plane never interprets them.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
@@ -141,6 +146,13 @@ pub(super) const UPDATE_RUN: &str = concat!(
      AND EXISTS (SELECT 1 FROM target) RETURNING 1)",
     fenced_flags!()
 );
+
+/// Makes runner `$2` the home of each active run with no home that one of the jobs `$1` is
+/// bound to: the claim's home write, which no run fence guards.
+pub(super) const CLAIM_HOME: &str = "UPDATE mintswarm.pipeline_runs r SET home_runner = $2::text \
+     WHERE r.status = 'active' AND r.home_runner IS NULL \
+     AND r.run_id IN (SELECT j.bound_run FROM mintswarm.jobs j \
+     WHERE j.id = ANY($1::bigint[]) AND j.bound_run IS NOT NULL)";
 
 /// Sets the closing value of the fenced run to `$7`, or clears it, while the run is active.
 pub(super) const SET_CLOSING: &str = concat!(
@@ -353,6 +365,25 @@ pub(super) const RUN: &str = "SELECT run_id, project_id, issue, pipeline, defini
      outcome, admitted_at, ended_at, closing::text, ended_by \
      FROM mintswarm.pipeline_runs WHERE run_id = $1::uuid";
 
+/// The active run of the work item of project `$1` and issue `$2`, with the key and epoch of the
+/// owner row that names it: the columns of `RUN`, then the subject kind, number, group and epoch.
+pub(super) const ACTIVE_RUN: &str = "SELECT r.run_id, r.project_id, r.issue, r.pipeline, \
+     r.definitions_digest, r.program_sha256, r.trigger_kind, r.trigger_subject::text, r.lineage, \
+     r.origin_run, r.home_runner, r.outcome, r.admitted_at, r.ended_at, r.closing::text, \
+     r.ended_by, o.subject_kind, o.subject_number, o.group_name, o.lease_epoch \
+     FROM mintswarm.pipeline_runs r \
+     JOIN mintswarm.work_item_owner o ON o.run_id = r.run_id \
+     WHERE r.project_id = $1::text AND r.issue = $2::bigint AND r.status = 'active' \
+     ORDER BY r.run_id DESC LIMIT 1";
+
+/// The work item's resources of project `$1` and issue `$2` that an interaction job among `$3`
+/// owns, by id.
+pub(super) const DANGLING_OWNERS: &str = "SELECT resource_id, run_id, effect, resource::text, \
+     owner_kind, owner_frame, owner_interaction, created_at \
+     FROM mintswarm.run_resources WHERE project_id = $1::text AND issue = $2::bigint \
+     AND owner_kind = 'interaction' AND owner_interaction = ANY($3::bigint[]) \
+     ORDER BY resource_id";
+
 /// A run's frames, by id.
 pub(super) const FRAMES: &str = "SELECT frame_id, run_id, parent_frame, call_path, position, \
      pass, pass_targets, status, held_resets::text, entered_by::text \
@@ -479,6 +510,7 @@ const ALL: &[&str] = &[
     RAISE_LIMIT,
     RELEASE,
     UPDATE_RUN,
+    CLAIM_HOME,
     SET_CLOSING,
     INSERT_FRAME,
     UPDATE_FRAME,
@@ -512,9 +544,9 @@ const ALL: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL, DROP_PENDING, GRANT, INSERT_FRAME, INSERT_PENDING, INSERT_RESOURCE, INSERT_RESULT,
-        INSERT_REVISION, INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE, RETIRE_RESOURCE,
-        SET_CLOSING, SET_COUNTER, SET_VALIDITY, UPDATE_FRAME, UPDATE_RUN,
+        ALL, CLAIM_HOME, DROP_PENDING, GRANT, INSERT_FRAME, INSERT_PENDING, INSERT_RESOURCE,
+        INSERT_RESULT, INSERT_REVISION, INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE,
+        RETIRE_RESOURCE, SET_CLOSING, SET_COUNTER, SET_VALIDITY, UPDATE_FRAME, UPDATE_RUN,
     };
 
     /// The statements that stamp a row.
@@ -553,8 +585,16 @@ mod tests {
         RETIRE_RESOURCE,
     ];
 
-    /// The writes made for no run yet, or for the subject rather than a run.
-    const UNFENCED: &[&str] = &[INSERT_RUN, GRANT, RAISE_LIMIT, INSERT_PENDING, DROP_PENDING];
+    /// The writes made for no run yet, or for the subject rather than a run, and the claim's
+    /// home write, which a runner's claim makes under the queue's lock with no run fence.
+    const UNFENCED: &[&str] = &[
+        INSERT_RUN,
+        GRANT,
+        RAISE_LIMIT,
+        INSERT_PENDING,
+        DROP_PENDING,
+        CLAIM_HOME,
+    ];
 
     /// Whether `text` writes a row.
     fn writes(text: &str) -> bool {

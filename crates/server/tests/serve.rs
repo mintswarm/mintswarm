@@ -1202,6 +1202,8 @@ github_status:
   endpoint: http://127.0.0.1:{closed}/components.json
 github:
   api: http://127.0.0.1:1
+installation:
+  config_repository: acme/widgets
 projects:
   - project_id: widgets
     repositories:

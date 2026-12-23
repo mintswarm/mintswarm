@@ -9,7 +9,7 @@
 //!   under `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction
 //!   kept. A public method takes a transaction of its own. Its `_in` form takes the caller's
 //!   `LockedTx`, and the caller passes every error to `LockedTx::finish`, which rolls back. A
-//!   public read is one read-only snapshot without the lock. The eight forms in
+//!   public read is one read-only snapshot without the lock. The ten forms in
 //!   `runs/transaction.rs` read in the caller's locked transaction and see its writes. Every
 //!   statement is in `runs/sql.rs`.
 //! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id, a
@@ -54,7 +54,7 @@ mod sql;
     not(all(test, feature = "pg-tests")),
     expect(
         dead_code,
-        reason = "only the tests read in a caller's transaction until #1944 lands"
+        reason = "only the tests read in a caller's transaction until #1253 lands"
     )
 )]
 mod transaction;
@@ -669,6 +669,15 @@ fn subject_name(kind: SubjectKind) -> &'static str {
     match kind {
         SubjectKind::WorkItem => "work_item",
         SubjectKind::Pr => "pr",
+    }
+}
+
+/// The subject kind of a stored name.
+fn subject_kind(name: &str) -> Result<SubjectKind, PgRunsError> {
+    match name {
+        "work_item" => Ok(SubjectKind::WorkItem),
+        "pr" => Ok(SubjectKind::Pr),
+        other => Err(out_of_range(format!("subject kind {other:?}"))),
     }
 }
 
@@ -2052,6 +2061,19 @@ impl PgRuns {
     pub async fn drop_pending(&self, key: &OwnerKey, ids: &[Uuid]) -> Result<u64, PgRunsError> {
         self.locked(async |tx| Self::drop_pending_in(tx, key, ids).await)
             .await
+    }
+
+    /// Makes `runner` the home of each active run with no home that one of the jobs `jobs`, by
+    /// their keys, is bound to, in the caller's `tx`: a runner's claim calls it once it has
+    /// granted them, under the queue's lock. A run that has a home, or has ended, keeps its home
+    /// as it is. Returns how many runs it gave a home.
+    pub(crate) async fn claim_home_in(
+        tx: &LockedTx,
+        jobs: &[i64],
+        runner: &str,
+    ) -> Result<u64, TxError> {
+        let jobs = jobs.to_vec();
+        tx.execute(sql::CLAIM_HOME, &[&jobs, &runner]).await
     }
 
     /// [`PgRuns::drop_pending`] in the caller's `tx`.

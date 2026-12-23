@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::engine::{
     Bound, BoundInput, Cause, Closing, CounterKey, EdgeEnd, EdgeReason, EscalationAnswer, Fate,
-    Finished, FrameRef, FrameState, FrameStatus, JobRef, JobResult, LiveJob, LiveWork, NewEdge,
-    NewJob, NewResource, Owner, Plan, Planned, PlannedWork, ReportedFact, ResultEnd,
-    RevisionSource, RunEnding,
+    Finished, FrameRef, FrameState, FrameStatus, InteractionKind, JobRef, JobResult, LiveJob,
+    LiveWork, NewEdge, NewJob, NewResource, Owner, Plan, Planned, PlannedWork, ReportedFact,
+    ResultEnd, RevisionSource, RunEnding,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId};
 use mintswarm_domain::pipeline::load::{
@@ -841,6 +841,7 @@ fn a_cancelled_transfer_holds_its_resets_through_a_read_back() {
                     Some(Closing {
                         ending: RunEnding::Stopped,
                         heir: None,
+                        worktree_lost: false,
                     })
                 );
                 assert_eq!(drive.closed, None);
@@ -989,6 +990,7 @@ fn cannot_proceed_at_the_cap_of_plan_hands_the_draft_pr_to_the_escalation() {
         Some(Closing {
             ending: RunEnding::Failed,
             heir: Some(heir.clone()),
+            worktree_lost: false,
         })
     );
     let resource = drive
@@ -1047,21 +1049,6 @@ fn a_sequence_call_pushes_a_frame_and_exits_at_its_entering_place() {
 
 // ── Criterion 6 ──────────────────────────────────────────────────────────────────────────────
 
-/// The child that supplies the live job of a run that a step leaves open without one: the cancel
-/// path for a `stop` without an `escalate` (#1943). After a `rematch` or a root exit, every step
-/// leaves a live rewind, release or late job, or closes the run, and a hand-over has its heir
-/// escalation live, so neither is left out.
-fn left_to(stepped: &Stepped) -> Option<&'static str> {
-    let closing = stepped.after.closing.as_ref()?;
-    if stepped.closed || stepped.closed_before {
-        return None;
-    }
-    match closing.ending {
-        RunEnding::Stopped => Some("#1943"),
-        RunEnding::Rematched | RunEnding::Exit(_) | RunEnding::Failed => None,
-    }
-}
-
 /// Checks criterion 6 on one step.
 fn check_criterion_6(stepped: &Stepped) {
     for index in 0..stepped.plan.jobs.len() {
@@ -1074,11 +1061,8 @@ fn check_criterion_6(stepped: &Stepped) {
             stepped.plan
         );
     }
-    if stepped.closed || stepped.closed_before || has_live_job(stepped) {
-        return;
-    }
     assert!(
-        left_to(stepped).is_some(),
+        stepped.closed || stepped.closed_before || has_live_job(stepped),
         "no job is live after {:#?}",
         stepped.plan
     );
@@ -1096,8 +1080,8 @@ fn has_live_job(stepped: &Stepped) -> bool {
 #[test]
 fn every_plan_that_leaves_the_run_active_has_a_live_job() {
     // Over drives that run past `closing`: every planned job, a rewind job, a rerun and a release
-    // included, blocks `release`, and a closing step that does not close leaves a live job or
-    // stops a `Stopped` run. No resource is retired twice.
+    // included, blocks `release`, and a step that does not close the run leaves a live job, the
+    // cancel path's job of a `Stopped` run among them. No resource is retired twice.
     let mut steps = 0;
     generated_drives(true, |drive| {
         check_retirements(drive);
@@ -1110,15 +1094,196 @@ fn every_plan_that_leaves_the_run_active_has_a_live_job() {
 }
 
 #[test]
-fn criterion_6_leaves_out_a_stop_without_an_escalate_for_1943() {
+fn a_stop_without_an_escalate_closes_after_the_cancel_path() {
     let program = program_of("fix.yaml", FIX);
-    let mut drive = Drive::start(&program, "p", Script::default().outcome("p/c", "y"));
+    let script = Script::default().outcome("p/c", "y").makes("p/a", "ticket");
+    let mut drive = Drive::start(&program, "p", script);
     drive.past_closing = true;
-    drive.run_to_wait(DRIVE_LIMIT);
-    let stepped = drive.history.last().unwrap();
-    assert!(!has_live_job(stepped), "{:#?}", stepped.after.jobs);
-    assert_eq!(left_to(stepped), Some("#1943"));
-    assert!(drive.closed.is_none());
+    let cancel_path = loop {
+        let job = drive
+            .ready()
+            .expect("a job is ready before the cancel path");
+        let live = drive.state.jobs.iter().find(|live| live.id == job).unwrap();
+        if live.work == LiveWork::CancelPath {
+            break job;
+        }
+        drive.end(&job);
+        assert!(drive.closed.is_none());
+    };
+    // The rewind of what `a` made has run, and only the cancel path's job is left.
+    assert_eq!(drive.retired().len(), 1);
+    let live: Vec<&LiveWork> = drive.state.jobs.iter().map(|job| &job.work).collect();
+    assert_eq!(live, [&LiveWork::Release, &LiveWork::CancelPath]);
+    assert_eq!(
+        drive.state.closing,
+        Some(Closing {
+            ending: RunEnding::Stopped,
+            heir: None,
+            worktree_lost: false,
+        })
+    );
+    let Planned::Plan(plan) = drive.end(&cancel_path) else {
+        panic!("the cancel path's end is refused");
+    };
+    assert_eq!(plan.closed, Some(RunEnding::Stopped));
+    assert_eq!(drive.closed, Some(RunEnding::Stopped));
+    let cancelled = drive
+        .state
+        .jobs
+        .iter()
+        .find(|job| job.work == LiveWork::Interaction(Some(InteractionKind::Cancelled)))
+        .expect("the cancelled interaction");
+    assert!(cancelled.blocks.contains(&JobId("j-0".to_owned())));
+    assert!(
+        !drive
+            .state
+            .jobs
+            .iter()
+            .any(|job| job.work == LiveWork::AwaitMerged || job.work == LiveWork::CancelPath)
+    );
+    assert!(drive.state.resources.is_empty());
+}
+
+/// Cancels every live escalation of `fork` in rounds, those refused as closing excepted, running
+/// to the next wait after each round with nothing spent, and gives whether the fork closes within
+/// [`ANSWER_ROUNDS`] rounds.
+fn cancels_to_the_close(mut fork: Drive<'_>) -> bool {
+    fork.spend = false;
+    let mut refused: BTreeSet<JobId> = BTreeSet::new();
+    for _ in 0..ANSWER_ROUNDS {
+        if fork.closed.is_some() {
+            return true;
+        }
+        for escalation in fork.escalations() {
+            let live = fork.state.jobs.iter().any(|job| job.id == escalation);
+            if !live || refused.contains(&escalation) {
+                continue;
+            }
+            if fork.answer(&escalation, EscalationAnswer::Cancel) == Planned::Closing {
+                refused.insert(escalation);
+            }
+        }
+        let limit = fork.ends + DRIVE_LIMIT;
+        fork.run_to_wait(limit);
+    }
+    fork.closed.is_some()
+}
+
+/// The forks a drive took at its waited-for escalations: in all, at a failed rewind's, and at a
+/// kept cancel path job's.
+#[derive(Default)]
+struct Forks {
+    all: usize,
+    rewinds: usize,
+    cancel_paths: usize,
+}
+
+impl Forks {
+    /// Forks `drive` when the run waits for an escalation, and checks that cancelling closes the
+    /// fork.
+    fn at(&mut self, drive: &Drive<'_>, what: &str) {
+        let waited = drive.waited_escalations();
+        if waited.is_empty() || drive.closed.is_some() {
+            return;
+        }
+        for escalation in &waited {
+            let live = drive.state.jobs.iter().find(|job| job.id == *escalation);
+            let live = live.unwrap();
+            if matches!(live.cause, Some(Cause::RewindFailed { .. })) {
+                self.rewinds += 1;
+            }
+            let kept_cancel_path = live.blocks.iter().any(|blocked| {
+                drive
+                    .state
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == *blocked && job.work == LiveWork::CancelPath)
+            });
+            if kept_cancel_path {
+                self.cancel_paths += 1;
+            }
+        }
+        self.all += 1;
+        assert!(
+            cancels_to_the_close(drive.clone()),
+            "{what}: cancelling does not close the run from {:#?}",
+            drive.state
+        );
+    }
+
+    /// Ends ready jobs of `drive` one at a time, forking after each step.
+    fn run(&mut self, drive: &mut Drive<'_>, what: &str) {
+        while drive.advance_one() {
+            assert!(
+                drive.ends < DRIVE_LIMIT,
+                "{what}: the drive reached its bound"
+            );
+            self.at(drive, what);
+        }
+    }
+}
+
+#[test]
+fn cancel_closes_the_run_from_every_waited_escalation() {
+    let mut forks = Forks::default();
+    for (program, pipelines) in generated_programs() {
+        for pipeline in &pipelines {
+            for seed in 0..SEEDS {
+                let what = format!("{pipeline} {seed}");
+                let visits = generated_visits(&program, seed);
+                let makes = generated_makes(&visits);
+                let script = Script {
+                    visits,
+                    chaos: Some(seed + 1),
+                    makes,
+                    timeouts: Some(seed + 1),
+                    ..Script::default()
+                };
+                let mut drive = Drive::start(&program, pipeline, script);
+                drive.read_back = seed % 2 == 0;
+                drive.past_closing = true;
+                forks.run(&mut drive, &what);
+                // The answer rounds of `answer_in_rounds`, one job at a time.
+                let answer = if seed.is_multiple_of(2) {
+                    EscalationAnswer::Continue
+                } else {
+                    EscalationAnswer::Steer
+                };
+                let mut refused: BTreeSet<JobId> = BTreeSet::new();
+                for _ in 0..ANSWER_ROUNDS {
+                    if drive.closed.is_some() {
+                        break;
+                    }
+                    let mut planned = false;
+                    for escalation in drive.escalations() {
+                        let live = drive.state.jobs.iter().any(|job| job.id == escalation);
+                        if !live || refused.contains(&escalation) {
+                            continue;
+                        }
+                        match drive.answer(&escalation, answer) {
+                            Planned::Closing => {
+                                refused.insert(escalation);
+                            }
+                            Planned::Plan(_) => {
+                                planned = true;
+                                forks.at(&drive, &what);
+                            }
+                        }
+                    }
+                    if !planned {
+                        break;
+                    }
+                    forks.run(&mut drive, &what);
+                }
+            }
+        }
+    }
+    assert!(forks.all > 0, "no fork is taken");
+    assert!(forks.rewinds > 0, "no fork at a failed rewind's escalation");
+    assert!(
+        forks.cancel_paths > 0,
+        "no fork at a kept cancel path job's escalation"
+    );
 }
 
 /// Drives `body` of `file` under `script` past `closing`, and checks that the rewinds of what
@@ -1151,7 +1316,12 @@ fn closes_after_its_rewinds(file: &str, body: &str, script: Script, ending: RunE
             .plan
             .jobs
             .iter()
-            .filter(|job| matches!(job.work, PlannedWork::Pin { .. } | PlannedWork::Prepare))
+            .filter(|job| {
+                matches!(
+                    job.work,
+                    PlannedWork::Pin { .. } | PlannedWork::Prepare { .. }
+                )
+            })
             .count();
         assert_eq!(pins, 2, "{file}");
     }
@@ -1575,6 +1745,7 @@ fn a_closing_run_refuses_an_unwaited_escalation_answer() {
     drive.state.closing = Some(Closing {
         ending: RunEnding::Failed,
         heir: Some(Owner::Interaction(escalation.clone())),
+        worktree_lost: false,
     });
     for answer in [EscalationAnswer::Continue, EscalationAnswer::Steer] {
         assert_eq!(drive.answer(&escalation, answer), Planned::Closing);
@@ -1616,6 +1787,7 @@ fn continue_and_steer_reopen_a_kept_job_while_closing() {
         drive.state.closing = Some(Closing {
             ending: RunEnding::Stopped,
             heir: None,
+            worktree_lost: false,
         });
         let Planned::Plan(plan) = drive.answer(&escalation, answer) else {
             panic!("the answer is refused");
@@ -1660,6 +1832,7 @@ fn fix_restarts_a_after_x_and_stops_after_y_across_a_read_back() {
                 Some(Closing {
                     ending: RunEnding::Stopped,
                     heir: None,
+                    worktree_lost: false,
                 })
             ),
         }
@@ -1720,6 +1893,7 @@ fn an_enclosing_handler_that_passes_up_ends_as_run_endings_2() {
         Some(Closing {
             ending: RunEnding::Failed,
             heir: Some(Owner::Interaction(JobRef::New(escalation))),
+            worktree_lost: false,
         })
     );
     assert!(

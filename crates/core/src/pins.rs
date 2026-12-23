@@ -1454,6 +1454,23 @@ impl PgPins {
         Ok(tx.query_opt(sql::CLEAR_PINS, &[&key]).await?.is_some())
     }
 
+    /// The pinned bases of work item `item` by repository key, read in the caller's `tx`; empty
+    /// when it has none.
+    pub(crate) async fn bases_in(
+        tx: &LockedTx,
+        item: &WorkItemId,
+    ) -> Result<BTreeMap<RepoKey, RevId>, PgPinsError> {
+        let key = item_key(item)?;
+        let mut bases = BTreeMap::new();
+        for row in tx.query(sql::BASES, &[&key]).await? {
+            let repo_key: String = get(&row, 0)?;
+            let repo_key = RepoKey::new(repo_key)
+                .map_err(|error| PgPinsError::OutOfRange(format!("repo key {:?}", error.key)))?;
+            bases.insert(repo_key, RevId(get(&row, 1)?));
+        }
+        Ok(bases)
+    }
+
     /// The pins of work item `item`, read in one [`Snapshot`](crate::queue::Snapshot) of the
     /// queue without the lock, or `None` when it has none. A read with no answer within the
     /// statement limit is [`PgPinsError::Unanswered`], and its connection is closed.

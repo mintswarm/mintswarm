@@ -296,6 +296,7 @@ pub const fn executor_of(kind: Kind) -> Executor {
             | JobKind::CommandCall => Executor::Runner,
             JobKind::AwaitClosed | JobKind::AwaitMerged => Executor::External,
             JobKind::Pin
+            | JobKind::CancelPath
             | JobKind::Reclassify
             | JobKind::FileChildren
             | JobKind::PlanFloor

@@ -534,13 +534,13 @@ terms:
 
   - term: "blob"
     definition: >-
-      Bytes the control plane keeps by the lowercase hex sha256 of their content, stored once
-      whatever puts them and refused when they do not hash to the digest they are put under or
-      exceed the store's size limit.
+      Bytes kept by the lowercase hex sha256 of their content, in the control plane's blob store
+      or a runner's, stored once whatever puts them and refused when they do not hash to the
+      digest they are put under or exceed the store's size limit.
     kind: "project"
     see: ["control plane"]
-    refs: ["docs/architecture/runner-protocol.md"]
-    symbols: ["BlobStore"]
+    refs: ["docs/architecture/runner-protocol.md", "crates/runner/src/exec/store/blobs.rs"]
+    symbols: ["BlobStore", "BlobId"]
 
   - term: "artefact kind"
     definition: >-
@@ -2271,8 +2271,8 @@ terms:
   - term: "continued grant"
     definition: >-
       A lease that a console session receives in the transaction that completes its job, on a
-      runner job of the same work item that is ready, that nothing blocks and that no live
-      runner fits.
+      runner job of the same work item that is ready, that nothing blocks, that no live runner
+      fits, and that is not a bound job of a run whose home runner stands.
     kind: "project"
     see: ["lease", "session executor", "directive"]
     not: ["continuation"]
@@ -2386,10 +2386,11 @@ terms:
 
   - term: "late job"
     definition: >-
-      A leased job of a pipeline's run whose call is no longer wanted. It runs to its end, which
-      is recorded as late and routes nothing.
+      A leased job of a pipeline's run whose call is no longer wanted. It runs to its end,
+      through retries after a lapsed lease included, and that end is recorded as late and routes
+      nothing.
     kind: "project"
-    see: ["recorded result", "lease"]
+    see: ["recorded result", "lease", "exhausted job"]
 
   - term: "pass"
     definition: >-
@@ -3131,8 +3132,8 @@ terms:
   - term: "closing value"
     definition: >-
       The ending a pipeline run will end with, set by the step that settles it, together with
-      who receives what its late jobs still make; the run stays active with it until nothing is
-      left to undo or await.
+      who receives what its late jobs still make and whether the run has lost its worktree; the
+      run stays active with it until nothing is left to undo or await.
     kind: "project"
     see: ["pipeline run", "root exit", "hand-over"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
@@ -3464,9 +3465,117 @@ terms:
 
   - term: "home runner"
     definition: >-
-      The runner that holds a pipeline run's worktree and unpushed commits, to which the run's
-      bound jobs are tied. The runner that takes the run's prepare becomes it, and a failover
-      restart clears it.
+      The runner that holds an active pipeline run's worktree and unpushed commits, to which the
+      run's bound jobs are tied. The runner that takes the run's first bound job, normally its
+      prepare, becomes it. A console session never does, and a failover restart clears it.
     kind: "project"
-    see: ["pipeline run", "failover restart"]
+    see: ["pipeline run", "failover restart", "bound job"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "held event"
+    definition: >-
+      A link event the control plane has received but neither stored nor acknowledged, because a
+      blob it names is missing. The plane releases it once the blob is put.
+    kind: "project"
+    see: ["link event", "blob"]
+    refs: ["docs/architecture/runner-protocol.md", "crates/proto/src/fakes/plane/ledger.rs"]
+
+  - term: "cancel path"
+    aliases: ["lifecycle cancel path"]
+    definition: >-
+      The lifecycle step that ends a stopped pipeline run: one plane job undoes the run
+      resources that the work item owns with their default rewinds, and then a `cancelled`
+      interaction blocks the item's `release` until a person decides. It follows a `stop`
+      without an `escalate`, and a person's cancel at an escalation that the run waits for.
+    kind: "project"
+    see: ["run resource", "default rewind", "work item", "escalation"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind", "docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "kept job"
+    definition: >-
+      A job that a step does not delete when it ends: a suspended invocation behind the
+      interactions open on it, or a job outside any call that has spent its retries, behind an
+      escalation that a `continue` or a `steer` re-opens and a cancel gives up.
+    kind: "project"
+    see: ["escalation", "interaction job", "job"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "engine writer"
+    definition: >-
+      The core operation that loads a pipeline run's state, calls the engine step and writes the
+      step's plan, together with the end of the finished job, in one locked transaction under
+      the run's fence.
+    kind: "project"
+    see: ["engine step", "pipeline run", "run fence", "locked transaction"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "bound job"
+    definition: >-
+      A job of a pipeline run that must run on the run's home runner, where its worktree and
+      unpushed commits are: a command job, a runner built-in, a prepare, or an agent job whose
+      agent declares the edit capability. A read-only agent job is not bound.
+    kind: "project"
+    see: ["home runner", "pipeline run"]
+    refs: ["docs/architecture/job-queue.md#assignment"]
+
+  - term: "public origin"
+    definition: >-
+      The control plane's external origin (scheme, host and port, with no path),
+      installation.public_origin in mintswarm.yaml, from which the browser redirect URLs and
+      each App's derived webhook URL are built; a local plane defaults it to its loopback listen
+      address.
+    kind: "project"
+    see: ["control plane", "local plane", "allowed origin"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "local plane"
+    definition: >-
+      A control plane whose listen address is a loopback address, and whose public origin
+      defaults to that address.
+    kind: "project"
+    see: ["control plane", "public origin"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "login provider"
+    aliases: ["provider definition"]
+    definition: >-
+      A way of signing in to the control plane that mintswarm.yaml defines under providers, such
+      as github or token, with its admission rule and session limits.
+    kind: "project"
+    see: ["login admission", "session limits", "bootstrap operator"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "login admission"
+    definition: >-
+      A github login provider's rule for who may sign in through it: membership of listed
+      organisations, a login list, or a role of write or higher on a served repository.
+    kind: "project"
+    see: ["login provider"]
+    not: ["admission"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "bootstrap operator"
+    definition: >-
+      A person named in the plane's settings who may administer the plane before the config
+      repository's owners do, given as github:<user id>, token:<name> or oidc:<iss>#<sub>.
+    kind: "project"
+    see: ["config repository", "login provider"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "config repository"
+    definition: >-
+      The served repository whose mintswarm config owners administer the plane,
+      installation.config_repository in mintswarm.yaml; it defaults to the one served repository
+      when there is only one.
+    kind: "project"
+    see: ["bootstrap operator"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "session limits"
+    definition: >-
+      A mintswarm session's idle limit and absolute limit, 24 hours and 14 days by default and
+      settable per login provider.
+    kind: "project"
+    see: ["login provider"]
+    refs: ["crates/domain/src/auth/rules.rs"]
+    symbols: ["SessionLimits"]

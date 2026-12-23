@@ -2587,6 +2587,12 @@ const SECRET_STORE_UP: &str =
 const SECRET_STORE_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261223071137_secret_store.down.sql");
 
+/// The migration that adds the pipeline run a job is bound to.
+const JOB_BOUND_RUN_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261223122944_job_bound_run.up.sql");
+const JOB_BOUND_RUN_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261223122944_job_bound_run.down.sql");
+
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
 const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
@@ -2710,6 +2716,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        JOB_BOUND_RUN_DOWN,
+        "the job bound run's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         SECRET_STORE_DOWN,
@@ -2961,6 +2973,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, SECRET_STORE_UP, "the SecretStore's up migration").await;
+    run_migration(&admin, JOB_BOUND_RUN_UP, "the job bound run's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3631,6 +3644,29 @@ async fn schema_ready_needs_the_effect_service_kind() {
         .schema_ready()
         .await
         .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_bound_run_column() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(
+            &admin,
+            JOB_BOUND_RUN_DOWN,
+            "the job bound run's down migration",
+        )
+        .await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(&admin, JOB_BOUND_RUN_UP, "the job bound run's up migration").await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
 }
 
 #[tokio::test]
@@ -4566,8 +4602,8 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           attempt, lease_epoch, executor, started_at, ended_at, outcome) \
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
-    // The job kinds `reconcile_pull`, `priority_read`, `agent_call`, `command_call` and
-    // `builtin_call` and the interaction kinds `permission`, `human_call`, `assumption` and
+    // The job kinds `reconcile_pull`, `priority_read`, `agent_call`, `command_call`,
+    // `builtin_call` and `cancel_path` and the interaction kinds `permission`, `human_call`, `assumption` and
     // `review_request` postdate the job kind names migration, which has no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
         .filter(|kind| {
@@ -4578,6 +4614,7 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                     | JobKind::AgentCall
                     | JobKind::CommandCall
                     | JobKind::BuiltinCall
+                    | JobKind::CancelPath
             )
         })
         .map(Kind::Job)

@@ -17,7 +17,12 @@
 //! the run to its next wait, and gives one plan ([`Planned`]). The run entry ([`entry()`]) plans
 //! a run's start over the same walk: from a pinned work item and its issue's triggers it gives a
 //! run with its root frame and first jobs, an escalation, or no run ([`Entered`]). The due rule of
-//! a human call's timeouts ([`due`]) says which timeout step the step fires next.
+//! a human call's timeouts ([`due`]) says which timeout step the step fires next. When a run has
+//! lost its home runner ([`Finished::HomeLost`]), the step plans a failover restart: a new
+//! `prepare` from the last pushed head, and the current frame restarted after that push. A
+//! person's cancel at an escalation that the run waits for ([`EscalationAnswer::Cancel`]) gives
+//! up a failed rewind chain or a kept job and stops the run, and the end of the cancel path's job
+//! ([`Finished::CancelPath`]) closes a stopped run behind its `cancelled` interaction.
 //!
 //! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
 //!
@@ -32,9 +37,11 @@
 //! and the program's call paths, names and outcomes are the types of [`crate::pipeline`].
 
 pub mod bind;
+mod cancel;
 mod control;
 pub mod ending;
 pub mod entry;
+mod failover;
 pub mod guard;
 pub mod invocation;
 pub mod plan;

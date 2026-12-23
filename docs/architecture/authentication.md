@@ -1,6 +1,6 @@
 # Authentication
 
-Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, the settings that name the installation's Apps by role and give the key source of the plane's store of secrets (`secret_store`), and that store in `crates/core`. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
+Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, the settings that name the installation's Apps by role and give the key source of the plane's store of secrets (`secret_store`) and that store in `crates/core`, the installation settings (`installation`: the public origin, each App's webhook URL and the config repository), the login providers, bootstrap operators and session limits, and how to forward GitHub webhooks to a local plane. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
 
 ## Packages
 
@@ -166,7 +166,7 @@ Refreshing the read on these events is planned ([#670](https://github.com/mintsw
 
 ## App roles and the secret_store settings
 
-An installation has three GitHub Apps, each named in the plane's settings, `mintswarm.yaml`, by the part it plays rather than by its slug. `APP_ROLE_SUFFIXES` in `crates/config/src/plane.rs` is the one list of those roles, `AppRole` in `crates/domain`, each with the suffix its App's name takes after the installation's base name:
+An installation has three GitHub Apps, each named in the plane's settings, `mintswarm.yaml`, by the part it plays rather than by its slug, `AppRole` in `crates/domain`. Two lists in `crates/config` key those roles, each for its own purpose: `APP_ROLE_SUFFIXES` in `crates/config/src/plane.rs` gives each role's `apps` key and the suffix its App's name takes after the installation's base name, and `WEBHOOK_ROLES` in `crates/config/src/installation.rs` gives each role's webhook receiver path segment, which is also its key under [`installation.webhook_url`](#the-installation-settings):
 
 | Role | Suffix | Name for the base `acme` |
 | --- | --- | --- |
@@ -189,6 +189,65 @@ A missing `slug`, `id` or required `private_key`, a key a role does not take, an
 The plane checks both sections when it loads its settings. `serve` opens the store of secrets from `secret_store` at start, before it connects or binds anything, and exits 1, naming `secret_store.key`, when the key cannot be read or is not the base64 of 32 bytes. Nothing reads `apps` yet. Planned: minting the bee's and the keeper's tokens from the keys their entries reference ([#246](https://github.com/mintswarm/mintswarm/issues/246)).
 
 The store of secrets, in `crates/core`'s `core::ext`, keeps versioned entries in the `secret_versions` table. Each write adds a version, a UUIDv7, and a read gives the newest. Both run in the caller's `PgTx`, a transaction under the job queue's answer limit, so a version commits or rolls back with the rows written beside it, such as a GitHub link's, and a read inside the transaction sees its own write. Each version is encrypted with XChaCha20-Poly1305 under the store's key, with a random 24-byte nonce and the entry's name and version as associated data, so a row copied under another name does not decrypt. The key, in the entry or in `MINTSWARM_SECRET_STORE_KEY`, is the standard base64 of exactly 32 bytes, surrounding whitespace ignored. Neither the store nor its errors show the key or a value. [The settings](../../crates/server/README.md#the-settings) in the server's README say how to make the key.
+
+## The installation settings
+
+`installation` in `mintswarm.yaml` says where browsers and GitHub reach the plane, and which served repository administers it. `crates/config` checks it at load into `InstallationSettings`:
+
+- `public_origin`: the plane's external origin, an `http` or `https` URL of scheme, host and optional port. A lone trailing `/` is trimmed; user info, a path, a query or a fragment is refused at load. The browser redirects of the sign-in flows and each App's derived webhook URL are built from it. A local plane, one whose `listen`, after `MINTSWARM_LISTEN`, is a loopback address, defaults it to `http://<listen>`. Any other plane without it is refused at load at `installation.public_origin`. A local plane behind a tunnel may set it to the tunnel's origin, which then derives all three webhook URLs.
+- `webhook_url`: a mapping of `bee`, `keeper` and `envoy`, each optional: the URL GitHub posts that App's webhooks to, such as a forwarder's, used exactly as given, path included, as a smee.io channel URL needs. Its keys are the receiver's path segments, `WEBHOOK_ROLES`, so the sign-in App is `envoy` here and `sign-in` under `apps`. A URL whose host is a loopback address (`localhost` or a name under it, `127.0.0.0/8` or `::1`) is refused at load, since GitHub cannot reach it. A role without one gets `public_origin` followed by its receiver path, `/github/webhook/<role>`, when the origin is not a loopback address, and no webhook URL otherwise.
+- `config_repository`: the `owner/name` of the served repository whose owners administer the plane. The served repositories are those of every project's `repositories`, compared ignoring ASCII case as the plane routes them, and the key is kept as written. It defaults to the one served repository. A plane serving several without it, or a key naming none of them, is refused at load at `installation.config_repository`.
+
+When the public origin is a loopback address and an App role has no webhook URL, `serve` logs one warning at start-up that names `installation.webhook_url`, the roles without one, and [the forwarding instructions](#forwarding-github-webhooks-to-a-local-plane). Setting or changing a webhook URL later never recreates an App: the App's own webhook settings are updated, as the instructions end.
+
+## Login providers, bootstrap operators and session limits
+
+`providers` in `mintswarm.yaml` is a mapping of login providers by their id, the `ProviderId` a login binding records. Each entry has `kind`, `github` or `token`, and optional `session_limits`:
+
+- `github` signs in with a GitHub account and requires `admission`, a mapping of `organisations` (the organisations whose members are admitted), `logins` (the GitHub logins admitted) and `role` (the least role on a served repository that admits), at least one of the three. Each list is non-empty, of non-empty names. `role` takes only `write`, `maintain` or `admin`; `read`, `triage` and `no_access` are refused at load at `providers.<id>.admission.role`. How the rules combine is the github provider's evaluation, planned ([#660](https://github.com/mintswarm/mintswarm/issues/660)).
+- `token` signs in with a token, and takes nothing besides `kind` and `session_limits`.
+
+`session_limits` is a mapping of `idle` and `absolute`, each whole seconds above 0. A provider without it, or a limit it leaves out, takes `SessionLimits`' default in `crates/domain`: 24 hours idle and 14 days absolute.
+
+`bootstrap_operators` lists the people who may administer the plane before the config repository's owners do, each a string of one of three forms:
+
+- `github:<user id>`: a GitHub account's positive numeric id;
+- `token:<name>`: a token's non-empty name;
+- `oidc:<issuer>#<subject>`: an `http` or `https` issuer and a non-empty subject, split at the first `#`.
+
+Any other entry is refused at load at its index, such as `bootstrap_operators[1]`. An unknown key in any of these sections is refused at its own path, as everywhere else in `mintswarm.yaml`. Only the start-up warning reads them yet. Planned: the sessions and the token provider ([#658](https://github.com/mintswarm/mintswarm/issues/658)), the github provider ([#660](https://github.com/mintswarm/mintswarm/issues/660)), and the sign-in flows built on `public_origin` ([#661](https://github.com/mintswarm/mintswarm/issues/661), [#662](https://github.com/mintswarm/mintswarm/issues/662)).
+
+## Forwarding GitHub webhooks to a local plane
+
+GitHub's servers cannot reach a loopback address, so a local plane gets its Apps' webhooks through a forwarder. The receiver serves each App on `listen` at `/github/webhook/<role>`: `/github/webhook/bee`, `/github/webhook/keeper` and `/github/webhook/envoy`. An App's webhook can be set or changed at any time after the App is created, so none of these steps recreates an App.
+
+### smee.io
+
+smee.io needs no account. Open <https://smee.io/new> once per App; each gives a channel URL such as `https://smee.io/AbC123`. Install the smee client with `npm install --global smee-client`, and run one per App, forwarding its channel to that App's receiver path on the plane's `listen` port:
+
+```sh
+smee --url https://smee.io/<channel> --target http://127.0.0.1:<port>/github/webhook/<role>
+```
+
+smee.io sees every payload, and anyone with a channel URL can read its stream, so keep the channel URLs out of issues, logs and recordings; the webhook signature still protects the receiver from forged deliveries. Then:
+
+1. Set `installation.webhook_url.<role>` to that App's channel URL, such as `keeper: https://smee.io/AbC123`, and restart `serve`.
+2. On GitHub, in each App's settings (**General**, under **Webhook**), set **Webhook URL** to the same channel URL and tick **Active**. The App keeps its id, keys and installations: it is not recreated. `setup apps webhook` ([#663](https://github.com/mintswarm/mintswarm/issues/663)) is the planned other way to update it.
+
+### ngrok
+
+ngrok needs an account and its auth token, given once with `ngrok config add-authtoken <token>`. Start a tunnel to the plane's `listen` port, on a reserved domain so the address survives a restart, or without one to take the address ngrok prints:
+
+```sh
+ngrok http --url https://<reserved domain> <port>
+```
+
+One tunnel serves all three Apps, so each App's URL is `https://<tunnel domain>/github/webhook/<role>`. Then:
+
+1. Set `installation.webhook_url.<role>` to `https://<tunnel domain>/github/webhook/<role>` for each App, or set `installation.public_origin: https://<tunnel domain>` instead, which derives all three, and restart `serve`.
+2. On GitHub, in each App's settings (**General**, under **Webhook**), set **Webhook URL** to that same URL and tick **Active**. The App keeps its id, keys and installations: it is not recreated. `setup apps webhook` ([#663](https://github.com/mintswarm/mintswarm/issues/663)) is the planned other way to update it.
+
+Without a reserved domain the address changes at every start of the tunnel, and both steps are repeated.
 
 ## GitHub user tokens
 

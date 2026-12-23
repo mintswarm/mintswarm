@@ -363,6 +363,10 @@ enum JobKind {
   // One call of a built-in at a call site of a pipeline. The built-in, not this
   // kind, fixes the job's executor: the plane, a runner or an observed fact.
   JOB_KIND_BUILTIN_CALL = 43;
+  // The cancel path's job of a stopped pipeline run, which the plane carries
+  // out: it undoes what the work item owns, needs no worktree, has no call site
+  // and blocks `release`.
+  JOB_KIND_CANCEL_PATH = 44;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by

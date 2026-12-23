@@ -718,7 +718,18 @@ Besides the watch log, `serve` migrates the database, prunes the log to seven da
 
 ### The tunnel and the keeper's webhook
 
-GitHub must reach `listen` over HTTPS. Point your own tunnel at it, such as `ngrok http 127.0.0.1:8080` or a Cloudflare Tunnel to `http://127.0.0.1:8080`, and note its public address. Then, in the keeper App's settings (organisation settings, Developer settings, GitHub Apps, the keeper, General):
+GitHub must reach `listen` over HTTPS. Point your own tunnel at it, such as `ngrok http 127.0.0.1:8080` or a Cloudflare Tunnel to `http://127.0.0.1:8080`, and note its public address.
+
+From the first pre-release after `v0.1.0-rc.1`, add the tunnel's address to `serve.yaml` as `installation.public_origin`:
+
+```yaml
+installation:
+  public_origin: https://<tunnel address>
+```
+
+Then restart `mintswarm-serve`. The keeper's webhook URL is then the tunnel address followed by `/github/webhook/keeper`, the **Webhook URL** set below, and `serve` logs no webhook warning at start. With `v0.1.0-rc.1` itself, leave `installation` out, since its loader refuses it as an unknown key. The single repository of this guide's `serve.yaml` needs no `config_repository`. [Forwarding GitHub webhooks to a local plane](../architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane) describes the settings and the forwarders.
+
+Then, in the keeper App's settings (organisation settings, Developer settings, GitHub Apps, the keeper, General):
 
 1. Tick **Active** under **Webhook**.
 2. Set **Webhook URL** to the tunnel's address followed by `/github/webhook/keeper`, such as `https://widgets-hooks.example.com/github/webhook/keeper`.

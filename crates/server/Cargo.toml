@@ -50,6 +50,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 # The `Routes` of the watch and the Control API that the API listener hands to the transcoder.
 tonic = { workspace = true }
+# serve's start-up warnings, written as the plane's log lines; tests/process_log.rs raises
+# events through it too.
+tracing = { workspace = true }
 
 [dev-dependencies]
 hmac = { workspace = true }
@@ -66,6 +69,4 @@ tokio = { workspace = true, features = ["rt", "macros", "io-util", "process", "t
 tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true }
 tower = { workspace = true }
-# tests/process_log.rs raises events through it.
-tracing = { workspace = true }
 uuid = { workspace = true }

@@ -2,7 +2,9 @@
 //! which owns the one `Connect` stream of the process.
 //!
 //! [`Session::spawn`] makes the link over a lazy channel to the plane's address, with HTTP/2
-//! keep-alive pings so that a dead connection ends its stream, and starts the supervisor, which:
+//! keep-alive pings so that a dead connection ends its stream, and a second lazy channel from
+//! the same endpoint, with the same keep-alive, for the link's blob calls, so that their chunks
+//! never share a connection with `Connect`; it then starts the supervisor, which:
 //!
 //! 1. without [`SessionConfig::credentials`], sends the relaxed `Register`, once per process,
 //!    with only `runner_version` set, retrying with backoff until the call succeeds; its
@@ -382,7 +384,7 @@ impl Session {
     /// Starts the supervisor task on the current tokio runtime, logging to `log`.
     pub fn spawn(config: SessionConfig, log: impl Write + Send + 'static) -> Session {
         let log = SharedLog::new(log);
-        let channel = Endpoint::from_shared(config.plane_address.clone())
+        let endpoint = Endpoint::from_shared(config.plane_address.clone())
             .ok()
             .map(|endpoint| {
                 endpoint
@@ -390,8 +392,11 @@ impl Session {
                     .http2_keep_alive_interval(config.keep_alive_interval)
                     .keep_alive_timeout(config.keep_alive_timeout)
                     .keep_alive_while_idle(true)
-                    .connect_lazy()
             });
+        let channel = endpoint.as_ref().map(Endpoint::connect_lazy);
+        // The blob calls' own connection, so their chunks never share a flow-control window
+        // with `Connect`.
+        let blobs = endpoint.as_ref().map(Endpoint::connect_lazy);
         let client = channel.clone().map(RunnerServiceClient::new);
         let tokens =
             config
@@ -415,6 +420,7 @@ impl Session {
                 push_guard: config.push_guard,
                 store: config.store.clone(),
                 tokens,
+                blobs,
             },
             channel,
             log.clone(),
@@ -829,6 +835,7 @@ mod tests {
                 push_guard: config.push_guard,
                 store: None,
                 tokens: None,
+                blobs: None,
             },
             None,
             log.clone(),

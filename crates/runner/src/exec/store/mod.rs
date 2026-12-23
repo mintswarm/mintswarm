@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::file_lock::FileLock;
 
-pub use blobs::BlobId;
+pub use blobs::{BlobId, BlobReader};
 pub use leases::{Lease, LeaseResource};
 pub use link_outbox::{LINK_EVENT_RETENTION, LinkEvent, LinkPosition};
 pub use outbox::{Effect, EffectKind, EffectState, NewEffect};
@@ -341,6 +341,12 @@ impl Store {
     /// refused with [`StoreError::BlobCorrupt`].
     pub fn get_blob(&self, id: &BlobId) -> Result<Vec<u8>, StoreError> {
         blobs::get(&self.ctx.root, id)
+    }
+
+    /// A reader of this store's blobs that needs no further access to the store, so a long read
+    /// runs without holding it.
+    pub fn blob_reader(&self) -> BlobReader {
+        BlobReader::new(self.ctx.root.clone())
     }
 
     /// Insert `effect` into the outbox in its own transaction; see [`StoreTx::insert_effect`].

@@ -1444,6 +1444,45 @@ fn a_partial_fence_is_refused() {
 }
 
 #[test]
+fn a_runner_level_blob_header_has_no_fence() {
+    accepted(PutBlobRequest {
+        part: Some(put_blob_request::Part::Header(PutBlobHeader {
+            attempt_id: String::new(),
+            lease_epoch: 0,
+            ..put_blob_header()
+        })),
+    });
+}
+
+#[test]
+fn a_partial_blob_fence_is_refused() {
+    refused(
+        PutBlobRequest {
+            part: Some(put_blob_request::Part::Header(PutBlobHeader {
+                lease_epoch: 0,
+                ..put_blob_header()
+            })),
+        }
+        .receive(),
+        "mintswarm.runner.v1.PutBlobRequest",
+        "part.header.lease_epoch",
+        Rule::PartialFence,
+    );
+    refused(
+        PutBlobRequest {
+            part: Some(put_blob_request::Part::Header(PutBlobHeader {
+                attempt_id: String::new(),
+                ..put_blob_header()
+            })),
+        }
+        .receive(),
+        "mintswarm.runner.v1.PutBlobRequest",
+        "part.header.attempt_id",
+        Rule::PartialFence,
+    );
+}
+
+#[test]
 fn a_nested_stage_result_reports_its_first_violation() {
     let mut result = stage_result();
     result.status = StageStatus::Unspecified.into();

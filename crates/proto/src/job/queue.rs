@@ -836,6 +836,9 @@ pub enum MoveReason {
     Unseen,
     /// The assigned runner is live but no longer fits the job.
     Misfit,
+    /// The job is bound to a run whose home runner stands, and the assigned runner is not that
+    /// home.
+    Home,
 }
 
 impl MoveReason {
@@ -845,6 +848,7 @@ impl MoveReason {
             Self::Timeout => "timeout",
             Self::Unseen => "unseen",
             Self::Misfit => "misfit",
+            Self::Home => "home",
         }
     }
 }
@@ -996,9 +1000,10 @@ pub trait JobQueue: Send + Sync {
     /// - belongs to the completed job's work item and is a runner job, stored with the runner
     ///   executor;
     /// - has no blocker at all;
-    /// - is accepted by the offer rule ([`crate::job::offer::offered`]) under
-    ///   `retries.for_kind(job.kind)`: ready, with no probe and no harness other than Claude
-    ///   Code;
+    /// - is accepted by the offer rule with the home check
+    ///   ([`crate::job::offer::offered_unless_homed`]) under `retries.for_kind(job.kind)`:
+    ///   ready, with no probe and no harness other than Claude Code, and not bound to an active
+    ///   run whose home runner stands;
     /// - is fitted by no runner of the project live within `liveness`, as the assigner pass's
     ///   [`crate::job::assignment::fits`] judges over the runners read in the transaction.
     ///
@@ -1080,8 +1085,9 @@ pub trait JobQueue: Send + Sync {
     ///    already is [`OfferTake::Held`], with nothing changed;
     /// 3. a job in backoff, of a paused work item, or exhausted or refused under
     ///    `retries.for_kind(job.kind)` is [`OfferRefusal::NotReady`];
-    /// 4. a job the offer rule ([`crate::job::offer::offered`]) does not accept is
-    ///    [`OfferRefusal::NotFound`].
+    /// 4. a job the offer rule with the home check
+    ///    ([`crate::job::offer::offered_unless_homed`]) does not accept, a job bound to an
+    ///    active run whose home runner stands among them, is [`OfferRefusal::NotFound`].
     ///
     /// An offered job then has its `capacity` job deleted with its edge, and is taken as a
     /// runner's take takes in the job's project: the project's `phase2_ready_at` stamps, the

@@ -4208,6 +4208,7 @@ mod against_the_simulation {
 
     /// A fixed generator: a linear congruential one, so every run of the test sees the same
     /// scripts.
+    #[derive(Debug, Clone)]
     pub(super) struct Lcg(pub(super) u64);
 
     impl Lcg {
@@ -4799,8 +4800,12 @@ pipelines:
     }
 }
 
+#[path = "pipelines/engine_cancel.rs"]
+mod engine_cancel;
 #[path = "pipelines/engine_drive.rs"]
 mod engine_drive;
+#[path = "pipelines/engine_failover.rs"]
+mod engine_failover;
 #[path = "pipelines/engine_rewinds.rs"]
 mod engine_rewinds;
 #[path = "pipelines/engine_step.rs"]

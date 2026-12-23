@@ -161,6 +161,11 @@ The runner's link sends its outbox from the runner store, and implements `PlaneL
 - On accept, the store is acknowledged forward to `HelloAccepted.acked_seq`, and every row from the store's first unacknowledged `seq` is sent again.
 - When `heartbeat` hands directives over, it writes a `DirectiveReceipt` with the disposition `delivered` for each, in order, before it returns them. A `heartbeat` future dropped before it returns gives its directives back to the head of the queue, and they are handed over again with a second receipt. A failed receipt write queues them again for the next heartbeat.
 - Each `directive_id` is handed over once within a process; after a restart, a directive the plane still lists is handed over again with a second `delivered` receipt, which the plane settles idempotently.
+- The link uploads the blobs its events name beside the sender, on three triggers: `put_record`, and `report` for an event that names blobs, once the append is done; each accepted stream, which scans the unacknowledged rows; and `NeedBlobs`. Each batch calls `StatBlobs`, then `PutBlob` for each blob the plane lacks, both with the access token, at most two uploads at once. `StatBlobs` is bounded by the call timeout, and so are each part a `PutBlob` sends, so a plane that stops reading fails the upload, and the wait for its answer once the last chunk is sent. A sha256 already in flight is left out of a batch and kept as a re-ask, an empty batch makes no call, and a failure is retried only on the next trigger: a re-ask made while the upload was in flight, such as a `NeedBlobs` that met it, starts one fresh upload when it fails, and is dropped when it succeeds.
+- A blob larger than the `max_blob_bytes` of the last `HelloAccepted` is not uploaded; before the first, no local limit applies and the plane's refusal fails the upload.
+- The blob calls go over an HTTP/2 connection of their own, with the same keep-alive as the stream's, so their chunks never hold back heartbeats or directives, and blobs are read outside the runner store's mutex.
+- The upload tasks end when the link closes, and none starts after it.
+- Every `Hello` offers `need_blobs` in its `features`. The link answers `NeedBlobs` by uploading the named blobs with the fence of the event at its `seq`, and sends nothing again: the plane releases the held event once its blob is put.
 
 The session reconnects on its own:
 
@@ -323,11 +328,11 @@ The fence is the design's `(attempt_id, lease_epoch)` pair (design §7.4), writt
 - the permission requests (`PermissionRequest`) and the later answers (`PermissionAnswered`), with the `job_id` beside the pair; planned, as [Permission requests](#permission-requests) says;
 - the attempts each side holds (`HeldAttempt`, `PlaneHeldAttempt`), the leases (`LeaseState`) and the attempt-scoped directives.
 
-The plane drops a fenced event whose fence is stale in serve mode. In observe mode the plane holds no lease for the runner's attempts, so observed events and records are stored with their fence as given. A stale fence does not fail `PutBlob`: the blob is still stored, since it is content-addressed. A checkpoint blob is readable only under the job's current fence, which keeps it private to the attempt that resumes the job.
+The plane drops a fenced event whose fence is stale in serve mode. In observe mode the plane holds no lease for the runner's attempts, so observed events and records are stored with their fence as given. A `PutBlobHeader` carries the fence of the event that names its blob, or none for a runner-level event's blob. A stale fence does not fail `PutBlob`: the blob is still stored, since it is content-addressed. A checkpoint blob is readable only under the job's current fence, which keeps it private to the attempt that resumes the job.
 
 ## Receive checks
 
-`mintswarm_proto::check` holds one check for every `runner/v1` message that a runner or the plane receives, and for the stage result (design D15). `Receive::receive` returns the message unchanged when it keeps every rule of its type, and a typed error otherwise. The runner checks the answers to `Register` and `Authenticate` and every `ConnectResponse`, and the development plane checks every `ConnectRequest`. Still to be wired in are the plane's `Register` and `Authenticate`, the blob RPCs on both sides, and the runner's `Assignment::receive` on each assignment it takes.
+`mintswarm_proto::check` holds one check for every `runner/v1` message that a runner or the plane receives, and for the stage result (design D15). `Receive::receive` returns the message unchanged when it keeps every rule of its type, and a typed error otherwise. The runner checks the answers to `Register`, `Authenticate`, `StatBlobs` and `PutBlob` and every `ConnectResponse`, and the development plane checks every `ConnectRequest`. Still to be wired in are the plane's `Register` and `Authenticate`, the plane's blob RPCs, and the runner's `Assignment::receive` on each assignment it takes.
 
 - A refused message gives a `ReceiveError` that names the message, the dotted path of the field and the `Rule` it breaks:
   - `Missing`: a required message, `oneof` case, string, bytes or list is absent or empty;
@@ -338,7 +343,7 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
   - `Zero`: a number that counts from one, such as `seq`, `lease_epoch`, a revision or `Claim.slots`, is zero;
   - `Exclusive`: a field is set together with a field it excludes, such as a `ClaimResult` with both `assignments` and a `result` case;
   - `Mismatch`: a field differs from another field it must equal;
-  - `PartialFence`: a `RunnerEvent` sets some of its fence fields but not all;
+  - `PartialFence`: a `RunnerEvent` sets some of its fence fields but not all, or a `PutBlobHeader` one of `attempt_id` and `lease_epoch` but not the other;
   - `InvalidBranch`: a branch name, such as `RegisterResponse.repositories[].work_branch`, is not a valid branch name;
   - `InvalidRepoKey`: a repo key, such as `Hello.repositories[].repo_key`, is not one path component;
   - `Question`: a `StageResult` question, or its status, breaks the stage contract;
@@ -367,7 +372,7 @@ The plane drops a fenced event whose fence is stale in serve mode. In observe mo
 - A `CredentialResponse` needs its `request_id` and a `result`: a `Credential` with a `token` that holds a value, an `expires_at` and no empty `permissions` entry, or a `Denied` with a known `reason`.
 - A `Checkpoint`, in an `Assignment` or an `AttemptSuspended`, needs its `attempt_id`, `wip_ref` and `wip_commit`, and each file a path and a well-formed sha256. An `AttemptSuspended` needs its fence, a `SuspendReason` and its checkpoint, whose `attempt_id` must equal the event's `attempt_id` (`Mismatch` otherwise).
 - A `Facts` needs its fence and `spans` or `logs` (`Missing` on `spans` otherwise), and a `Telemetry` needs `metrics`. The OTLP content of either is left to the receiver.
-- Every `suspended_kept` entry of a `Heartbeat` is an id, and every `budget` entry has a `name`. Both blob calls need a `BlobPurpose`.
+- Every `suspended_kept` entry of a `Heartbeat` is an id, and every `budget` entry has a `name`. Both blob calls need a `BlobPurpose`. A `PutBlobHeader`'s fence is whole or empty, empty for a runner-level event's blob, while a `GetBlobRequest` needs both its `attempt_id` and a non-zero `lease_epoch`.
 - A runner-sent repository list (`RegisterRequest.repositories`, `Hello.repositories`) may be empty; a plane-sent one (`RegisterResponse.repositories`, `HelloAccepted.repositories`) is refused when empty. Each entry needs a valid `repo_key` and a `remote`, and a plane-sent entry a valid `work_branch`. A plane-sent `memory_store` (`RegisterResponse`, `HelloAccepted`) may be absent; a present one needs its `remote` and a valid `branch`.
 - The default instance of every checked message is refused, except `StatBlobsResponse`: an empty list means the plane holds every blob.
 

@@ -1563,6 +1563,7 @@ fn a_late_job_s_work_goes_where_its_frame_s_resources_went() {
     let heir = Closing {
         ending: RunEnding::Failed,
         heir: Some(Owner::Interaction(job("escalation"))),
+        worktree_lost: false,
     };
 
     let mut cases: Vec<(&str, Run<'_>, LateOwner)> = Vec::new();
@@ -1603,6 +1604,7 @@ fn a_late_job_s_work_goes_where_its_frame_s_resources_went() {
     run.plan.closing = Some(Closing {
         ending: RunEnding::Exit(Outcome::parse("done").unwrap()),
         heir: Some(Owner::WorkItem),
+        worktree_lost: false,
     });
     cases.push(("an heir in the plan", run, Ok(Owner::WorkItem)));
 

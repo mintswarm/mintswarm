@@ -80,6 +80,7 @@ Every subcommand writes each warning and error its code raises to stderr as one 
 - Where this document promises one line on stderr for an exit, it means the command's own line; warnings may come before it.
 - The `file` key store gives one warning at each read of a key.
 - A 5xx answer over HTTP JSON also gives a line whose target starts with `tower_http`, beside the warning that says what failed.
+- `serve` gives one warning at start, after its `listening on` and `serving the API on` lines, when `installation.public_origin` is a loopback address and an App role has no `installation.webhook_url`: it names the roles and points to [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane).
 
 ### The settings
 
@@ -181,7 +182,32 @@ secret_store:                   # required: the settings serve opens the SecretS
     store: file                 # required: keychain, secret-service, pass, systemd-creds or file
     service: mintswarm-secret-store   # required: [A-Za-z0-9][A-Za-z0-9._-]*
     account: plane              # required: the same rule
+installation:                   # optional: how browsers and GitHub reach the plane, and which served repository administers it
+  public_origin: https://plane.example.test   # required unless listen is a loopback address, which is then the default: an http or https origin with no path, query or fragment
+  webhook_url:                  # optional: the URL GitHub posts each App's webhooks to, used exactly as given; each role optional, never a loopback host
+    bee: https://smee.io/abc    # the roles are bee, keeper and envoy (the sign-in App), the receiver's path segments; any other key is refused
+    keeper: https://smee.io/def # a role without one gets public_origin followed by /github/webhook/<role> unless the origin is a loopback address
+    envoy: https://smee.io/ghi
+  config_repository: mintswarm/mintswarm      # required when the projects serve several repositories, the one served repository by default; matched ignoring ASCII case
+providers:                      # optional: the login providers by id
+  github:                       # the provider id
+    kind: github                # required: github or token
+    admission:                  # required for github: at least one of organisations, logins and role
+      organisations: [mintswarm]                # optional: a non-empty list of organisations whose members are admitted
+      logins: [alice]                           # optional: a non-empty list of GitHub logins admitted
+      role: write                               # optional: the least role on a served repository that admits: write, maintain or admin
+    session_limits:             # optional on every kind: each limit whole seconds above 0
+      idle: 86400               # optional: 24 hours by default
+      absolute: 1209600         # optional: 14 days by default
+  ci:
+    kind: token                 # a token provider takes only kind and session_limits
+bootstrap_operators:            # optional: who may administer the plane before the config repository's owners do
+  - github:12345                # github:<user id>, token:<name> or oidc:<issuer>#<subject>
+  - token:ci
+  - oidc:https://id.example.test#u-1
 ```
+
+`installation`, `providers` and `bootstrap_operators` are checked when the file loads, each refusing an unknown key at its own path; only the webhook warning under [Warnings](#warnings) reads them yet. [The installation settings](../../docs/architecture/authentication.md#the-installation-settings) and [login providers, bootstrap operators and session limits](../../docs/architecture/authentication.md#login-providers-bootstrap-operators-and-session-limits) describe them, and [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane) sets the webhook URLs up for a local plane.
 
 `apps` and `secret_store` are checked when the file loads. `serve` opens the SecretStore from `secret_store` at start, and exits 1 when its key cannot be read; nothing reads `apps` yet, and minting from the App entries is planned. The key, whether in the entry or in `MINTSWARM_SECRET_STORE_KEY`, is the base64 of exactly 32 random bytes, such as `head -c 32 /dev/urandom | base64` makes. [App roles and the secret_store settings](../../docs/architecture/authentication.md#app-roles-and-the-secret_store-settings) describes them.
 
@@ -242,6 +268,8 @@ Set `~/.config/mintswarm/compose/` up once:
   # listen and database come from compose: MINTSWARM_LISTEN and MINTSWARM_DATABASE_URL.
   secret_store:
     key: { store: file, service: mintswarm-secret-store, account: plane }
+  installation:
+    public_origin: https://<your ngrok domain>
   projects:
     - project_id: acme
       installations:
@@ -260,6 +288,8 @@ Set `~/.config/mintswarm/compose/` up once:
     listen: 0.0.0.0:7443
     project_id: acme
   ```
+
+Compose's `listen`, `0.0.0.0:8787`, is not a loopback address, so the plane is not a local one and `installation.public_origin` is required: the tunnel's origin, which also derives each App's webhook URL, `https://<your ngrok domain>/github/webhook/<role>`. `installation.config_repository` is required too when the projects serve several repositories. Without them `serve` refuses to start at load.
 
 The `file` key store refuses a key unless `keys/` and the key are owned by the uid `serve` runs as and have no group or other permission bits (`700` and `600`); otherwise, with a project that has a code repository, `serve` exits 1 at start with one line naming the keeper, and with `development_runner` set the bee's refused key is reported as `"development_runner":"tokens_unavailable"`. `serve` runs as uid and gid 1000 unless `MSW_UID` and `MSW_GID` say otherwise. On Docker Desktop for macOS the bind mount was seen to show the files as uid 1000 with their `600` and `700` kept. On other hosts, set `MSW_UID` and `MSW_GID` to the files' owner, or `chown` them to 1000. Check what the container sees with:
 
