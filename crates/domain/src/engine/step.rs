@@ -11,7 +11,7 @@ use std::fmt;
 use super::bind::{BindError, Bound};
 use super::ending::{ASSIGN, EndingError};
 use super::guard::GuardError;
-use super::invocation::{InvocationError, JobEnd, JobResult};
+use super::invocation::{Advanced, InvocationError, JobEnd, JobResult};
 use super::plan::{
     Attempts, DeletionReason, EdgeEnd, EdgeReason, Fate, FrameRef, JobRef, NewEdge, NewJob,
     NewResource, PayloadChange, PayloadUpdate, Plan, PlannedResult, PlannedWork, Reopening,
@@ -250,10 +250,10 @@ pub fn step(
     match finished {
         Finished::Job(end) => inputs.job(&mut plan, end)?,
         Finished::Answered { interaction } => {
-            inputs
-                .walk(Some(interaction))
-                .invocations()
-                .answered(&mut plan, interaction)?;
+            let walk = inputs.walk(Some(interaction));
+            walk.or_give_up(&mut plan, (), |plan| {
+                Ok(walk.invocations().answered(plan, interaction)?)
+            })?;
         }
         Finished::Spent { job } => inputs.spent(&mut plan, job)?,
         Finished::Escalation { escalation, answer } => {
@@ -343,7 +343,9 @@ impl<'a> Inputs<'a> {
             unknown = self.unknown_outcome(&walk, plan, &mut end, &stored, place)?;
         }
         let first_result = plan.results.len();
-        let advanced = walk.invocations().advance(plan, &end)?;
+        let advanced = walk.or_give_up(plan, Advanced::Goes, |plan| {
+            Ok(walk.invocations().advance(plan, &end)?)
+        })?;
         if ended && !assessment && walk.is_human(plan, &stored, place)? {
             walk.endings().end_interaction(plan, &end.job, frame)?;
         }

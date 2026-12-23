@@ -8,8 +8,8 @@
 //! [`cancel`]; every run closes as the cancel path closes it, with [`to_the_close`].
 
 use mintswarm_domain::engine::{
-    Cause, EscalationAnswer, Finished, FrameStatus, InteractionKind, JobRef, JobResult, LiveJob,
-    LiveWork, Owner, PayloadChange, Plan, Planned, PlannedWork, RunEnding,
+    Cause, EdgeEnd, EscalationAnswer, Finished, FrameStatus, InteractionKind, JobRef, JobResult,
+    LiveJob, LiveWork, Owner, PayloadChange, Plan, Planned, PlannedWork, RunEnding,
 };
 use mintswarm_domain::ids::{JobId, ResourceId};
 use mintswarm_domain::pipeline::StatusKey;
@@ -75,6 +75,43 @@ pipelines:
         on_status: { failed: [{ restart: a }] }
       - call: a
         as: after
+"#;
+
+/// As [`CHAIN`], with `undoable`'s `rewind` chain starting with `mark_pr_ready`, a built-in whose
+/// own job runs on the plane, with an `after` hook `h` that runs on the runner.
+const HOOKED: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, again]
+  m:
+    impl: { kind: agent, agent: coder }
+  h:
+    impl: { kind: agent, agent: coder }
+  u:
+    impl: { kind: agent, agent: coder }
+  undoable:
+    impl: { kind: sequence, calls: [{ call: m }] }
+    rewind: [{ call: mark_pr_ready, after: [h] }, u]
+  body:
+    impl:
+      kind: sequence
+      calls:
+        - call: m
+          as: first
+        - call: undoable
+        - call: a
+          as: last
+          outcome: { again: [rematch] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        rounds: [{ from: body, max: 3, exceeded: [stop] }]
+      - call: body
+        on_status: { failed: [{ restart: a }] }
 "#;
 
 /// A human call `hum` with an assignment, as a `before` hook of `y`, then `a`, whose `again`
@@ -641,6 +678,52 @@ fn after_a_cancelled_prepare_a_bound_chain_is_given_up() {
             .iter()
             .all(|frame| frame.state.status == FrameStatus::Abandoned)
     );
+    to_the_close(&mut drive);
+}
+
+#[test]
+fn after_a_cancelled_prepare_a_bound_hook_gives_its_chain_up() {
+    let program = program_of("hooked.yaml", HOOKED);
+    let script = Script::default().makes("p/body/undoable/m", "ticket");
+    let mut drive = Drive::start(&program, "p", script);
+    let plan = cancel_the_failover_prepare(&mut drive);
+    let tickets = made(&drive, "ticket");
+    assert_eq!(tickets.len(), 1);
+    // The chain's first call runs on the plane, and is planned.
+    let planned: Vec<_> = plan
+        .jobs
+        .iter()
+        .filter(|job| matches!(&job.work, PlannedWork::Call { place, .. } if in_rewind(place)))
+        .collect();
+    assert_eq!(planned.len(), 1, "{plan:#?}");
+    let ready = drive.ready().expect("the chain's first call");
+    let live = drive.state.jobs.iter().find(|job| job.id == ready).unwrap();
+    assert!(matches!(&live.work, LiveWork::Call { place, .. } if in_rewind(place)));
+
+    // Its end would plan the `after` hook on the runner: the chain is given up instead, and the
+    // call's result is still recorded.
+    let Planned::Plan(plan) = drive.end(&ready) else {
+        panic!("the end of the chain's first call is refused");
+    };
+    assert!(
+        !plan
+            .jobs
+            .iter()
+            .any(|job| matches!(job.work, PlannedWork::Call { .. })),
+        "{plan:#?}"
+    );
+    // No edge names a job that the plan does not insert.
+    let jobs = plan.jobs.len();
+    let named = |end: &EdgeEnd| matches!(end, EdgeEnd::Job(JobRef::New(index)) if *index >= jobs);
+    assert!(
+        !plan
+            .edges
+            .iter()
+            .any(|edge| named(&edge.blocked) || named(&edge.blocker)),
+        "{plan:#?}"
+    );
+    assert_eq!(plan.results.len(), 1, "{:?}", plan.results);
+    assert!(moves_to_the_item(&plan, &tickets), "{:?}", plan.moved);
     to_the_close(&mut drive);
 }
 
