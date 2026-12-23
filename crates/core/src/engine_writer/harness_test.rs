@@ -440,14 +440,16 @@ impl World {
                 .iter()
                 .filter(|job| job.status == JobStatus::Open)
                 .filter(|job| !item.edges.iter().any(|edge| edge.blocked == job.id))
-                .filter(|job| match job.kind {
-                    Kind::Job(JobKind::Release | JobKind::AwaitMerged | JobKind::Pin) => false,
-                    Kind::Interaction(
-                        QueueInteraction::Escalation
-                        | QueueInteraction::Cancelled
-                        | QueueInteraction::Capacity,
-                    ) => false,
-                    _ => true,
+                .filter(|job| {
+                    !matches!(
+                        job.kind,
+                        Kind::Job(JobKind::Release | JobKind::AwaitMerged | JobKind::Pin)
+                            | Kind::Interaction(
+                                QueueInteraction::Escalation
+                                    | QueueInteraction::Cancelled
+                                    | QueueInteraction::Capacity,
+                            )
+                    )
                 })
                 .cloned()
                 .collect();
