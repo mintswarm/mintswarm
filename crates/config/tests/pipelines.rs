@@ -4800,6 +4800,8 @@ pipelines:
     }
 }
 
+#[path = "pipelines/engine_cancel.rs"]
+mod engine_cancel;
 #[path = "pipelines/engine_drive.rs"]
 mod engine_drive;
 #[path = "pipelines/engine_failover.rs"]
