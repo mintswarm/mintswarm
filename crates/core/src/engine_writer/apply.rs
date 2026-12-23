@@ -312,6 +312,9 @@ pub(crate) async fn apply(
                 removed.extend(jobs);
                 removed.extend(withdrawn.into_iter().map(|ended| ended.job));
             }
+            Write::HomeWaits { jobs } => {
+                PgJobQueue::restart_home_waits_in(tx, &jobs).await?;
+            }
             Write::Guard => {
                 let dangling =
                     PgRuns::dangling_owners_in(tx, target.project, target.issue, &removed).await?;

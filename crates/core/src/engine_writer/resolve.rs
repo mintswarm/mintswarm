@@ -199,6 +199,11 @@ pub(crate) enum Write {
         /// The blockers kept.
         keep: Vec<JobId>,
     },
+    /// The live jobs whose wait for a home starts afresh: their stamps are cleared.
+    HomeWaits {
+        /// The jobs.
+        jobs: Vec<JobId>,
+    },
     /// The check that no resource of the item names a job the write removed.
     Guard,
     /// The run's closing value.
@@ -744,6 +749,12 @@ pub(crate) async fn resolve<B: BlobStore>(
             },
             jobs,
             keep: keep.clone(),
+        });
+    }
+    // The kept jobs whose wait for a home starts afresh, before the run's home is cleared.
+    if !plan.home_waits.is_empty() {
+        writes.push(Write::HomeWaits {
+            jobs: plan.home_waits.clone(),
         });
     }
     writes.push(Write::Guard);
