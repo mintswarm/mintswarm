@@ -173,6 +173,7 @@ async fn writes(plan: &Plan, loaded: &Loaded) -> Vec<Write> {
         finished: &Finished::default(),
         bases: None,
         item: (&project, &issue),
+        admitted: true,
     };
     resolve(plan, &context, &MemoryBlobs::new())
         .await
@@ -351,6 +352,7 @@ async fn an_index_out_of_range_is_refused() {
         finished: &Finished::default(),
         bases: None,
         item: (&project, &issue),
+        admitted: true,
     };
     let edge = Plan {
         edges: vec![NewEdge {

@@ -1,5 +1,7 @@
-//! The apply phase: a resolved plan's writes, in their order, under the run's fence in the
-//! writer's locked transaction.
+//! The apply phase: a resolved plan's writes, in their order, under an [`Authority`] in the
+//! writer's locked transaction: the run's fence, or, for an entry plan that admits no run, the work
+//! item's own authority, which allows only the queue's writes, the pins' clearing and the
+//! item-scoped move of a work item's resource, and refuses every write a run's fence guards.
 //!
 //! It keeps the id table that the symbolic references map through: each frame, job and resource
 //! the plan adds gets the id its insert returns, and each revision it records goes into the
@@ -70,12 +72,24 @@ pub(crate) struct Applied {
     pub(crate) refused: Option<AnswerRefusal>,
 }
 
-/// Where the writes go: the run, its fence, the work item and its jobs.
+/// What the writes are made under.
+#[derive(Clone, Copy)]
+pub(crate) enum Authority<'a> {
+    /// A run, under its fence.
+    Run {
+        /// The run.
+        run: &'a RunRow,
+        /// Its fence.
+        fence: &'a RunFence,
+    },
+    /// The work item, for no run: an entry plan's escalation or its leaving.
+    Item,
+}
+
+/// Where the writes go: the authority they are made under, the work item and its jobs.
 pub(crate) struct Target<'a> {
-    /// The run.
-    pub(crate) run: &'a RunRow,
-    /// Its fence.
-    pub(crate) fence: &'a RunFence,
+    /// What the writes are made under.
+    pub(crate) authority: Authority<'a>,
     /// The work item's project.
     pub(crate) project: &'a ProjectId,
     /// The work item's number.
@@ -123,7 +137,23 @@ impl Minted {
     }
 }
 
-/// Makes `writes` in order under `target`'s fence, ending the finished job as `end_of` says.
+impl<'a> Target<'a> {
+    /// The run and its fence, for the write `what` that only a run makes; under the item's
+    /// authority, [`WriterError::NoRun`].
+    fn run(&self, what: &'static str) -> Result<(&'a RunRow, &'a RunFence), WriterError> {
+        match self.authority {
+            Authority::Run { run, fence } => Ok((run, fence)),
+            Authority::Item => Err(WriterError::NoRun(what)),
+        }
+    }
+
+    /// The fence, for the write `what` that only a run makes.
+    fn fence(&self, what: &'static str) -> Result<&'a RunFence, WriterError> {
+        self.run(what).map(|(_, fence)| fence)
+    }
+}
+
+/// Makes `writes` in order under `target`'s authority, ending the finished job as `end_of` says.
 pub(crate) async fn apply(
     tx: &LockedTx,
     target: &Target<'_>,
@@ -131,7 +161,6 @@ pub(crate) async fn apply(
     end_of: EndOf,
     ids: &mut RevisionIds,
 ) -> Result<Applied, WriterError> {
-    let fence = target.fence;
     let mut minted = Minted {
         frames: Vec::new(),
         jobs: Vec::new(),
@@ -155,6 +184,7 @@ pub(crate) async fn apply(
                     .as_ref()
                     .map(|parent| minted.frame(parent))
                     .transpose()?;
+                let fence = target.fence("frame")?;
                 let id = PgRuns::insert_frame_in(tx, fence, &frame).await?;
                 for (guarded, from, count) in counters {
                     PgRuns::set_counter_in(tx, fence, id, &guarded, &from, count).await?;
@@ -197,7 +227,10 @@ pub(crate) async fn apply(
                     .filter(|(_, bound)| **bound)
                     .map(|(job, _)| job.clone())
                     .collect();
-                PgJobQueue::bind_run_in(tx, &bound, &fence.run).await?;
+                if !bound.is_empty() {
+                    let fence = target.fence("bound job")?;
+                    PgJobQueue::bind_run_in(tx, &bound, &fence.run).await?;
+                }
             }
             Write::End { fate } => {
                 let Some(end_of) = end_of.take() else {
@@ -227,6 +260,7 @@ pub(crate) async fn apply(
                 state,
                 counters,
             } => {
+                let fence = target.fence("frame state")?;
                 PgRuns::update_frame_in(tx, fence, frame, &state).await?;
                 for (guarded, from, count) in counters {
                     PgRuns::set_counter_in(tx, fence, frame, &guarded, &from, count).await?;
@@ -237,11 +271,12 @@ pub(crate) async fn apply(
                 revision,
                 facts,
             } => {
+                let fence = target.fence("revision")?;
                 let id = PgRuns::insert_revision_in(tx, fence, &revision, &facts).await?;
                 ids.insert(reference, id);
             }
             Write::Validity { key, validity } => {
-                PgRuns::set_validity_in(tx, fence, &key, validity).await?;
+                PgRuns::set_validity_in(tx, target.fence("validity")?, &key, validity).await?;
             }
             Write::Resource {
                 index,
@@ -254,6 +289,7 @@ pub(crate) async fn apply(
                         "resource {index} is out of order"
                     )));
                 }
+                let fence = target.fence("resource")?;
                 let owner = stored_owner(&minted.owner(&owner)?)?;
                 let id = PgRuns::insert_resource_in(
                     tx,
@@ -269,7 +305,22 @@ pub(crate) async fn apply(
             }
             Write::Move { resource, owner } => {
                 let owner = stored_owner(&minted.owner(&owner)?)?;
-                PgRuns::move_resource_in(tx, fence, resource, &owner).await?;
+                match (target.authority, owner) {
+                    (Authority::Run { fence, .. }, owner) => {
+                        PgRuns::move_resource_in(tx, fence, resource, &owner).await?;
+                    }
+                    (Authority::Item, runs::ResourceOwner::Interaction(job)) => {
+                        PgRuns::move_item_resource_in(
+                            tx,
+                            target.project,
+                            target.issue,
+                            resource,
+                            &job,
+                        )
+                        .await?;
+                    }
+                    (Authority::Item, _) => return Err(WriterError::NoRun("move")),
+                }
             }
             Write::Result {
                 frame,
@@ -301,10 +352,10 @@ pub(crate) async fn apply(
                         })
                     })
                     .collect::<Result<_, _>>()?;
-                PgRuns::insert_result_in(tx, fence, &result).await?;
+                PgRuns::insert_result_in(tx, target.fence("result")?, &result).await?;
             }
             Write::Retire { resource } => {
-                PgRuns::retire_resource_in(tx, fence, resource).await?;
+                PgRuns::retire_resource_in(tx, target.fence("retire")?, resource).await?;
             }
             Write::Delete { rule, jobs, keep } => {
                 let withdrawn =
@@ -332,13 +383,14 @@ pub(crate) async fn apply(
                     heir,
                     worktree_lost: closing.worktree_lost,
                 });
-                PgRuns::set_closing_in(tx, fence, Some(&value)).await?;
+                PgRuns::set_closing_in(tx, target.fence("closing")?, Some(&value)).await?;
             }
             Write::Close { ending, clear_home } => {
+                let (run, fence) = target.run("close")?;
                 let home = if clear_home {
                     None
                 } else {
-                    target.run.run.home_runner.as_ref()
+                    run.run.home_runner.as_ref()
                 };
                 match &ending {
                     RunEnding::Exit(outcome) => {
@@ -357,7 +409,7 @@ pub(crate) async fn apply(
                 PgRuns::release_in(tx, fence).await?;
             }
             Write::ClearHome => {
-                PgRuns::update_run_in(tx, fence, None, None).await?;
+                PgRuns::update_run_in(tx, target.fence("clear home")?, None, None).await?;
             }
             Write::ClearPins => {
                 let item = target.item.jobs.iter().find_map(|job| match &job.scope {
