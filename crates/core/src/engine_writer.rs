@@ -19,7 +19,9 @@
 //! active run: the transaction rolls back. Every error rolls it back too.
 //!
 //! Only tests call the writer until #1253: the assigner and the executors would pick up the jobs
-//! it inserts.
+//! it inserts. A [`Finish::HomeLost`] comes from the report of the runs that have lost their home
+//! runner, [`PgJobQueue::lost_homes`], and its plan's `home_waits` have their stamps cleared in
+//! the same transaction.
 
 mod apply;
 mod convert;
@@ -27,6 +29,8 @@ mod convert;
 mod convert_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod harness_test;
+#[cfg(all(test, feature = "pg-tests"))]
+mod home_loss_test;
 mod load;
 mod resolve;
 #[cfg(test)]
