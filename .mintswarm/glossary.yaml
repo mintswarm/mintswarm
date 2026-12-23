@@ -3300,11 +3300,11 @@ terms:
   - term: "SecretStore"
     aliases: ["secret store"]
     definition: >-
-      The control plane's transactional store of secret entries in Postgres, encrypted under a
-      key from its key source; settings and records point at an entry by a SecretStore
-      reference.
+      The control plane's transactional store of versioned secret entries in Postgres, encrypted
+      under a key from its key source, where each write adds a version and a read gives the
+      newest; settings and records point at an entry by a SecretStore reference.
     kind: "project"
-    see: ["control plane", "key store"]
+    see: ["control plane", "key store", "key source"]
     refs: ["crates/server/README.md"]
 
   - term: "key store"
@@ -3631,3 +3631,21 @@ terms:
     kind: "project"
     see: ["bound job", "home runner", "failover restart"]
     refs: ["docs/architecture/job-queue.md#assignment"]
+
+  - term: "key source"
+    definition: >-
+      Where the SecretStore's key comes from: a key-store entry named by secret_store.key, or
+      the key itself given by MINTSWARM_SECRET_STORE_KEY or its _FILE form, which wins.
+    kind: "project"
+    see: ["SecretStore", "key store"]
+    refs: ["docs/architecture/authentication.md#app-roles-and-the-secret_store-settings"]
+    symbols: ["KeySource"]
+
+  - term: "extension trait"
+    definition: >-
+      One of the traits in core::ext (Tenancy, AuthProvider, SecretStore, UsageSink) through
+      which the control plane reaches a part that differs between self-hosted and SaaS
+      installations, with the self-hosted implementations beside them.
+    kind: "project"
+    see: ["SecretStore", "control plane"]
+    refs: ["docs/architecture/repository-layout.md"]
