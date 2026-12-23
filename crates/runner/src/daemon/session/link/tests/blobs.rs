@@ -1,7 +1,8 @@
 //! The uploader's close path, its own connection, its re-asks and its `PutBlob` bound, against
 //! local stub planes that count the calls of every `RunnerService` method: a held upload ends at
 //! `close`, no upload starts after it, the blob calls reach only the blob channel's server, a
-//! `NeedBlobs` that met a failing upload starts one more, and an unanswered `PutBlob` fails.
+//! `NeedBlobs` that met a failing upload starts one more, and an unanswered `PutBlob`, or one
+//! the plane stops reading, fails.
 //!
 //! `put_record`'s own short-lived tasks hold an `Arc<Shared>` outside the uploader's `JoinSet`
 //! for a moment, so every reference count is waited on within [`BOUND`] before it is asserted.
@@ -40,6 +41,8 @@ struct Calls {
     fail_first_put: Mutex<Option<oneshot::Receiver<()>>>,
     /// When set, every `PutBlob` reads its upload and never answers.
     never_answer: AtomicBool,
+    /// When set, every `PutBlob` reads its header, then stops reading and never answers.
+    stall_after_header: AtomicBool,
 }
 
 impl Calls {
@@ -118,6 +121,10 @@ impl RunnerService for Stub {
 
         self.0.put_blob.fetch_add(1, Ordering::SeqCst);
         let mut parts = request.into_inner();
+        if self.0.stall_after_header.load(Ordering::SeqCst) {
+            let _header = parts.message().await?;
+            std::future::pending::<()>().await;
+        }
         let mut sha256 = String::new();
         let mut size = 0;
         while let Some(part) = parts.message().await? {
@@ -401,4 +408,20 @@ async fn a_paused_upload_is_not_bounded_by_the_call_timeout() {
     })
     .await;
     assert_eq!(link.blob_counts().failed, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_blob_the_plane_stops_reading_times_out() {
+    let tmp = TempDir::new().unwrap();
+    let (calls, blobs) = stub().await;
+    calls.stall_after_header.store(true, Ordering::SeqCst);
+    let (link, _store) = link_timed(&tmp, None, Some(blobs), Duration::from_millis(300));
+    // A few MiB, far past what the HTTP/2 window and the part channel can hold unread.
+    let bytes: Vec<u8> = (0..4 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+
+    put(&link, &bytes).await;
+    wait_for("the upload fails", || link.blob_counts().failed == 1).await;
+    let counts = link.blob_counts();
+    assert_eq!((counts.uploaded, counts.in_flight), (0, 0), "{counts:?}");
+    assert_eq!(calls.put_blob(), 1);
 }

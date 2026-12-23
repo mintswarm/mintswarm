@@ -93,8 +93,9 @@
 //!
 //! Each batch is stat-ed with `StatBlobs`, then each blob the plane lacks is uploaded with
 //! `PutBlob`, at most two at once, both calls carrying the access token when the link has a
-//! token source. `StatBlobs` is bounded by the call timeout, and so is the wait for the
-//! `PutBlob` answer once its last chunk is sent; the time an upload is held by a pause is not. A
+//! token source. `StatBlobs` is bounded by the call timeout; so is each part `PutBlob` sends, so
+//! a plane that stops reading fails the upload, and so is the wait for the `PutBlob` answer once
+//! its last chunk is sent; the time an upload is held by a pause is not. A
 //! sha256 already in flight is left out of a batch and kept as a re-ask with that batch's fence,
 //! and an empty batch makes no call. A failure is logged and retried only on the next trigger:
 //! a re-ask made while the upload was in flight starts one fresh upload when it fails or is

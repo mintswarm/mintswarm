@@ -13,8 +13,9 @@
 //!    store's mutex, and refuses a `PutBlobResponse` that fails its receive check or names
 //!    another sha256 or size.
 //!
-//! `PutBlob` waits for its answer for at most the call timeout once its last chunk is sent; the
-//! time an [`UploadPause`] holds it is not bounded. A failure is logged and retried only on the
+//! Each part `PutBlob` sends must be taken within the call timeout, so a plane that stops reading
+//! fails the upload, and the answer must come within the call timeout once the last chunk is
+//! sent; the time an [`UploadPause`] holds an upload is not bounded. A failure is logged and retried only on the
 //! next trigger. A sha256 that a batch asks for while it is in flight is kept as a re-ask, with
 //! that batch's fence: when its upload then fails or is refused, the re-ask starts one fresh
 //! upload, and when it succeeds or the plane already holds it, the re-ask is dropped. A re-run
@@ -574,7 +575,13 @@ async fn put_blob(shared: &Arc<Shared>, wanted: Wanted) -> Result<(), (Outcome, 
     let (parts, body) = mpsc::channel(1);
     let mut client = RunnerServiceClient::new(channel);
     let call = pin!(client.put_blob(with_bearer(ReceiverStream::new(body), token.as_ref())));
-    let produce = pin!(produce(parts, header, content, pause));
+    let produce = pin!(produce(
+        parts,
+        header,
+        content,
+        pause,
+        shared.settings.call_timeout,
+    ));
     let answer = match drive(call, produce, shared.settings.call_timeout).await {
         Some(Ok(answer)) => answer.into_inner(),
         Some(Err(status)) => return Err(failed(format!("upload failed: {:?}", status.code()))),
@@ -594,49 +601,70 @@ async fn put_blob(shared: &Arc<Shared>, wanted: Wanted) -> Result<(), (Outcome, 
 }
 
 /// Polls `call`, and `produce` beside it until it has sent the last chunk, then waits for
-/// `call`'s answer for at most `answer_timeout`; `None` when that runs out. The time `produce`
-/// takes, a pause included, is not bounded.
+/// `call`'s answer for at most `timeout`; `None` when that runs out, or when `produce` timed out
+/// on a part. Each part `produce` sends is bounded by `timeout`; the time a pause holds it is not.
 async fn drive<T>(
     mut call: std::pin::Pin<&mut impl Future<Output = T>>,
-    mut produce: std::pin::Pin<&mut impl Future<Output = ()>>,
-    answer_timeout: std::time::Duration,
+    mut produce: std::pin::Pin<&mut impl Future<Output = Produced>>,
+    timeout: std::time::Duration,
 ) -> Option<T> {
     tokio::select! {
         answer = &mut call => return Some(answer),
-        () = &mut produce => {}
+        produced = &mut produce => if produced == Produced::TimedOut {
+            return None;
+        },
     }
-    tokio::time::timeout(answer_timeout, call).await.ok()
+    tokio::time::timeout(timeout, call).await.ok()
 }
 
-/// Sends `header`, then `content` in chunks of [`CHUNK_BYTES`], holding after the first chunk
-/// while `pause` is armed; stops when the call has stopped reading.
+/// How [`produce`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Produced {
+    /// It sent every part, or the call stopped taking them because it has ended.
+    Sent,
+    /// A part waited longer than the call timeout to be taken: the plane stopped reading.
+    TimedOut,
+}
+
+/// Sends `header`, then `content` in chunks of [`CHUNK_BYTES`], each send bounded by `timeout`,
+/// holding after the first chunk while `pause` is armed, without a bound; stops when the call
+/// has stopped reading.
 async fn produce(
     parts: mpsc::Sender<wire::PutBlobRequest>,
     header: wire::PutBlobHeader,
     content: Vec<u8>,
     pause: Option<UploadPause>,
-) {
-    let part = |part| wire::PutBlobRequest { part: Some(part) };
-    if parts
-        .send(part(put_blob_request::Part::Header(header)))
-        .await
-        .is_err()
-    {
-        return;
+    timeout: std::time::Duration,
+) -> Produced {
+    let send = |part| {
+        let parts = &parts;
+        async move {
+            match tokio::time::timeout(
+                timeout,
+                parts.send(wire::PutBlobRequest { part: Some(part) }),
+            )
+            .await
+            {
+                Ok(Ok(())) => None,
+                // The call ended and dropped the body: its answer tells how.
+                Ok(Err(_)) => Some(Produced::Sent),
+                Err(_) => Some(Produced::TimedOut),
+            }
+        }
+    };
+    if let Some(ended) = send(put_blob_request::Part::Header(header)).await {
+        return ended;
     }
     let mut pause = pause;
     for chunk in content.chunks(CHUNK_BYTES) {
-        if parts
-            .send(part(put_blob_request::Part::Chunk(chunk.to_vec())))
-            .await
-            .is_err()
-        {
-            return;
+        if let Some(ended) = send(put_blob_request::Part::Chunk(chunk.to_vec())).await {
+            return ended;
         }
         if let Some(pause) = pause.take() {
             pause.hold().await;
         }
     }
+    Produced::Sent
 }
 
 /// The wanted blobs of the decoded `rows`; a row that does not decode is logged and skipped.
