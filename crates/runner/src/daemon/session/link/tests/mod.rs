@@ -14,6 +14,7 @@ mod codec;
 mod conformance;
 mod harness;
 mod outbox;
+mod scenarios;
 
 const MS: Duration = Duration::from_millis(1);
 
