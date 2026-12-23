@@ -14,16 +14,21 @@ use mintswarm_config::parse_yaml;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::engine::{Entered, Entry, IssueFacts, JobResult, Plan, entry};
 use mintswarm_domain::ids::{
-    AttemptId, Fence, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
+    AttemptId, Fence, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
 };
+use mintswarm_domain::interaction::Answerer;
+use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::pipeline::Outcome;
 use mintswarm_domain::pipeline::load::{
     CompiledProgram, DocumentSet, LoadContext, LoadInput, compile,
 };
 use mintswarm_domain::queue::Retries;
+use mintswarm_proto::job::interaction::{Answer, NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{Job, NewJob, NewJobScope, NewWorkItem, RetrySettings};
-use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
+use mintswarm_proto::job::v1::{
+    Executor, InteractionKind as QueueInteraction, JobKind, JobStatus, WorkItemKind,
+};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -33,7 +38,7 @@ use super::resolve::Finished;
 use super::{EngineWriter, Finish, WriterError, Written};
 use crate::blob::{BlobStore, MemoryBlobs};
 use crate::migrations;
-use crate::queue::{ItemJobs, PgJobQueue};
+use crate::queue::{ChargedJob, ItemJobs, PgJobQueue};
 use crate::runs::{self, NewRun, OwnerKey, PgRuns, SubjectKind, TriggerKind};
 use crate::testing::pg::{self, TestDatabase};
 
@@ -73,8 +78,11 @@ pub(super) fn program(definitions: &str) -> CompiledProgram {
         },
         packs: Vec::new(),
     };
-    compile(input, &LoadContext::default())
-        .unwrap_or_else(|errors| panic!("the program compiles: {errors:#?}"))
+    compile(
+        input,
+        &LoadContext::default().with_tracker_actions(["approve"]),
+    )
+    .unwrap_or_else(|errors| panic!("the program compiles: {errors:#?}"))
 }
 
 /// A test's world: its database, the queue on it, an admin connection, the program and its
@@ -361,6 +369,11 @@ impl World {
 
     /// Leases the job `job` to the run's home runner, and gives its fence.
     pub(super) async fn lease(&self, job: &JobId) -> Fence {
+        self.lease_to(job, &format!("runner:{HOME}")).await
+    }
+
+    /// Leases the job `job` to `holder`, and gives its fence.
+    pub(super) async fn lease_to(&self, job: &JobId, holder: &str) -> Fence {
         let key: i64 = job.0.parse().expect("a decimal id");
         let row = self
             .admin
@@ -371,7 +384,7 @@ impl World {
                  lease_epoch = lease_epoch + 1, lease_granted_at = now(), \
                  lease_expires_at = now() + interval '60 seconds' \
                  WHERE id = $1 RETURNING lease_attempt, lease_epoch",
-                &[&key, &format!("runner:{HOME}")],
+                &[&key, &holder],
             )
             .await
             .expect("the lease is written");
@@ -394,6 +407,20 @@ impl World {
         })
         .await
         .unwrap_or_else(|error| panic!("{site} ends with {outcome}: {error:?}"))
+    }
+
+    /// The interaction record of the job `job`.
+    pub(super) async fn interaction_of(&self, job: &JobId) -> InteractionId {
+        let key: i64 = job.0.parse().expect("a decimal id");
+        let row = self
+            .admin
+            .query_one(
+                "SELECT interaction_id::text FROM mintswarm.interactions WHERE job_id = $1",
+                &[&key],
+            )
+            .await
+            .expect("the job has an interaction record");
+        InteractionId(row.get(0))
     }
 
     /// The run's row.
@@ -503,8 +530,37 @@ pub(super) fn outcome_of(outcome: &str) -> JobResult {
     }
 }
 
+/// A person's answer with `outcome`.
+pub(super) fn answer(outcome: &str) -> Answer {
+    Answer {
+        outcome: Some(outcome.to_owned()),
+        answer: Value::Null,
+        answerer: Answerer::Login {
+            login: "ann".to_owned(),
+            client: PersonClient::Tracker,
+        },
+        source_url: None,
+    }
+}
+
+/// Opens an escalation on the work item, as the `escalate` built-in's executor does.
+pub(super) async fn open_escalation(queue: &PgJobQueue) -> JobId {
+    let kind = Kind::Interaction(QueueInteraction::Escalation);
+    insert(
+        queue,
+        RecordedJob {
+            job: item_job(kind, Executor::Interactive, json!({})),
+            record: Some(NewInteraction {
+                subject: json!({}),
+                ..NewInteraction::default()
+            }),
+        },
+    )
+    .await
+}
+
 /// Inserts `job` alone.
-pub(super) async fn insert(queue: &PgJobQueue, job: NewJob) -> JobId {
+pub(super) async fn insert(queue: &PgJobQueue, job: impl Into<ChargedJob>) -> JobId {
     let tx = queue.begin_locked().await.expect("the transaction begins");
     let result = PgJobQueue::insert_in(&tx, vec![job.into()], Vec::new()).await;
     tx.finish(result)

@@ -2,13 +2,20 @@
 //! together, what a refused or stale write leaves, how a run closes, what a spent job routes,
 //! what an unreadable review does, and what the writer refuses outside a call.
 
-use mintswarm_domain::engine::JobResult;
+use mintswarm_domain::engine::{JobResult, NewResource, Owner, ReportedFact};
 use mintswarm_domain::ids::{AttemptId, Fence, LeaseEpoch};
 use mintswarm_domain::pipeline::load::Sha256;
 use mintswarm_domain::pipeline::{Name, Outcome};
+use std::time::Duration;
+
+use mintswarm_domain::ids::ConsoleSessionId;
+use mintswarm_proto::job::queue::{ContinueFor, Holder};
 use serde_json::json;
 
-use super::harness_test::World;
+use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::v1::{InteractionKind, JobKind};
+
+use super::harness_test::{World, answer, open_escalation};
 use super::{Finish, WriterError, Written};
 use crate::blob::BlobStore;
 use crate::queue::{JobRefusal, PgJobQueueError};
@@ -336,5 +343,324 @@ async fn a_refused_prepare_is_refused_and_changes_nothing() {
         world.dump().await,
         leased,
         "a prepare's own end is no step input"
+    );
+}
+
+/// A human call with an assignment before it.
+const HUMAN: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  h:
+    impl: { kind: human, who: { action: approve }, prompt: "Well?" }
+    outcomes: [approve]
+    before: [{ call: assign, params: { reason: review } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+      - call: h
+      - call: a
+        as: last
+"#;
+
+#[tokio::test]
+async fn an_answer_before_the_before_hooks_finish_is_refused() {
+    let mut world = World::start(HUMAN).await;
+    world.finish("a", "done").await;
+    let item = world.item().await;
+    let human = item
+        .jobs
+        .iter()
+        .find(|job| job.kind == Kind::Interaction(InteractionKind::HumanCall))
+        .expect("the human call is inserted")
+        .id
+        .clone();
+    let interaction = world.interaction_of(&human).await;
+    assert_eq!(
+        world
+            .count(
+                "interactions",
+                &format!(
+                    "job_id = {} AND run_id = '{}' AND call_path = 'p/h'",
+                    human.0, world.run.0
+                )
+            )
+            .await,
+        1,
+        "the human call's record names the run and the call path"
+    );
+    let before = world.dump().await;
+    let refused = world
+        .write(Finish::Answer {
+            interaction: interaction.clone(),
+            answer: answer("approve"),
+            outputs: Vec::new(),
+        })
+        .await
+        .expect("the writer answers");
+    assert!(matches!(refused, Written::Refused(_)), "{refused:?}");
+    assert_eq!(
+        world.dump().await,
+        before,
+        "a refused answer changes nothing"
+    );
+    let assign = world.ready_one("h").await;
+    assert_eq!(assign.kind, Kind::Job(JobKind::BuiltinCall));
+    let fence = world.lease(&assign.id).await;
+    world
+        .write(Finish::Leased {
+            job: assign.id.clone(),
+            fence,
+            end: super::harness_test::outcome_of("done"),
+            usage: json!({}),
+            continue_for: None,
+        })
+        .await
+        .expect("the assignment ends");
+    let accepted = world
+        .write(Finish::Answer {
+            interaction,
+            answer: answer("approve"),
+            outputs: Vec::new(),
+        })
+        .await
+        .expect("the writer answers");
+    assert!(
+        matches!(accepted, Written::Committed { .. }),
+        "{accepted:?}"
+    );
+    assert!(
+        world.job(&human).await.is_none(),
+        "the answer ends the human call"
+    );
+    assert_eq!(
+        world
+            .count(
+                "run_results",
+                &format!(
+                    "call_path = 'p/h' AND outcome = 'approve' AND job_id = {} AND attempt IS NULL",
+                    human.0
+                )
+            )
+            .await,
+        1,
+        "the answer's result has its job and no attempt"
+    );
+    world.ready_one("last").await;
+}
+
+/// A human call with an assignment, then `[escalate, stop]`.
+const HAND_OVER: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  h:
+    impl: { kind: human, who: { action: approve }, prompt: "Well?" }
+    outcomes: [approve]
+    before: [{ call: assign, params: { reason: review } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+      - call: h
+      - call: a
+        as: last
+        outcome: { done: [escalate, stop] }
+"#;
+
+#[tokio::test]
+async fn a_stop_after_escalate_hands_every_resource_to_the_escalation() {
+    let mut world = World::start(HAND_OVER).await;
+    let a = world.ready_one("a").await;
+    let fence = world.lease(&a.id).await;
+    world
+        .write(Finish::Leased {
+            job: a.id.clone(),
+            fence,
+            end: JobResult::Outcome {
+                outcome: Outcome::parse("done").expect("an outcome"),
+                outputs: Vec::new(),
+                facts: Vec::new(),
+                made: vec![NewResource {
+                    effect: "ticket".to_owned(),
+                    resource: json!({ "ticket": 1 }),
+                    owner: Owner::WorkItem,
+                }],
+            },
+            usage: json!({}),
+            continue_for: None,
+        })
+        .await
+        .expect("a ends");
+    let assign = world.ready_one("h").await;
+    let fence = world.lease(&assign.id).await;
+    world
+        .write(Finish::Leased {
+            job: assign.id.clone(),
+            fence,
+            end: JobResult::Outcome {
+                outcome: Outcome::parse("done").expect("an outcome"),
+                outputs: Vec::new(),
+                facts: Vec::new(),
+                made: vec![NewResource {
+                    effect: "assign".to_owned(),
+                    resource: json!({ "login": "ann" }),
+                    owner: Owner::WorkItem,
+                }],
+            },
+            usage: json!({}),
+            continue_for: None,
+        })
+        .await
+        .expect("the assignment ends");
+    assert_eq!(
+        world.count("run_resources", "true").await,
+        2,
+        "the assignment is recorded"
+    );
+    let human = world
+        .item()
+        .await
+        .jobs
+        .iter()
+        .find(|job| job.kind == Kind::Interaction(InteractionKind::HumanCall))
+        .expect("the human call is live")
+        .id
+        .clone();
+    let interaction = world.interaction_of(&human).await;
+    world
+        .write(Finish::Answer {
+            interaction,
+            answer: answer("approve"),
+            outputs: Vec::new(),
+        })
+        .await
+        .expect("the answer is written");
+    // The assignment's rewind runs once the human call has ended, and retires its row.
+    world.finish("h", "done").await;
+    assert_eq!(world.count("run_resources", "effect = 'assign'").await, 0);
+    world.finish("last", "done").await;
+    let escalate = world.ready_one("last").await;
+    assert_eq!(
+        escalate.kind,
+        Kind::Job(JobKind::BuiltinCall),
+        "escalate is a built-in"
+    );
+    let escalation = open_escalation(&world.queue).await;
+    let fence = world.lease(&escalate.id).await;
+    let written = world
+        .write(Finish::Leased {
+            job: escalate.id.clone(),
+            fence,
+            end: JobResult::Outcome {
+                outcome: Outcome::parse("done").expect("an outcome"),
+                outputs: Vec::new(),
+                facts: vec![ReportedFact::Escalated(escalation.clone())],
+                made: Vec::new(),
+            },
+            usage: json!({}),
+            continue_for: None,
+        })
+        .await
+        .expect("the stop is written");
+    assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+    let item = world.item().await;
+    assert_eq!(
+        world
+            .count(
+                "run_resources",
+                &format!(
+                    "NOT (owner_kind = 'interaction' AND owner_interaction = {})",
+                    escalation.0
+                )
+            )
+            .await,
+        0,
+        "the escalation owns every resource"
+    );
+    assert_eq!(world.count("run_resources", "true").await, 1);
+    assert!(
+        !item
+            .jobs
+            .iter()
+            .any(|job| super::convert::is_call(job.kind)),
+        "no rewind job is planned for what the escalation owns"
+    );
+    let release = item.release.clone().expect("release is live");
+    assert!(
+        item.edges
+            .iter()
+            .any(|edge| edge.blocked == release && edge.blocker == escalation),
+        "the escalation blocks release"
+    );
+    let ended = world.run_row().await;
+    assert!(ended.ended_at.is_some(), "the stop ends the run");
+    assert_eq!(ended.ended_by, Some(EndedBy::Engine));
+    let interaction = world.interaction_of(&escalation).await;
+    let before = world.dump().await;
+    let written = world
+        .write(Finish::Answer {
+            interaction,
+            answer: answer("continue"),
+            outputs: Vec::new(),
+        })
+        .await;
+    assert_eq!(written.ok(), Some(Written::NoActiveRun));
+    assert_eq!(
+        world.dump().await,
+        before,
+        "an answer after the run has ended changes nothing"
+    );
+}
+
+/// The console session of the grant tests.
+const SESSION: &str = "0193b6f0-7c3e-7a52-9c1d-2f4e8a6b5c3d";
+
+#[tokio::test]
+async fn continue_for_grants_the_next_call_in_the_same_commit() {
+    let mut world = World::start(TWO).await;
+    let a = world.ready_one("a").await;
+    let fence = world.lease_to(&a.id, &format!("session:{SESSION}")).await;
+    let written = world
+        .write(Finish::Leased {
+            job: a.id.clone(),
+            fence,
+            end: super::harness_test::outcome_of("done"),
+            usage: json!({}),
+            continue_for: Some(ContinueFor {
+                session: ConsoleSessionId(SESSION.to_owned()),
+                lease: Duration::from_secs(60),
+                retries: super::harness_test::retries(),
+                liveness: Duration::from_secs(60),
+            }),
+        })
+        .await
+        .expect("the write commits");
+    let Written::Committed {
+        jobs,
+        completed: Some(completed),
+        ..
+    } = written
+    else {
+        panic!("no grants: {written:?}");
+    };
+    let granted: Vec<_> = completed
+        .continued
+        .iter()
+        .map(|taken| taken.job.id.clone())
+        .collect();
+    assert_eq!(
+        granted, jobs,
+        "the next call is granted to the session in the same commit"
+    );
+    let b = world.job(&jobs[0]).await.expect("b is live");
+    assert_eq!(
+        b.lease.map(|lease| lease.holder),
+        Some(Holder::Session(ConsoleSessionId(SESSION.to_owned())))
     );
 }
