@@ -6,11 +6,13 @@
 //! blocks from a script, by call path and visit, and checks at every step that the step gives
 //! the same result twice and for the state read back from its JSON. A default rewind's job is
 //! ended by its own script, by the call path of the call it undoes and its run, and makes nothing.
+//! The cancel path's job is ended as done, or, under chaos on some draws, spent. A drive can be
+//! cloned, so that a test forks it at a state and drives the fork on.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::engine::{
-    Advanced, Bound, Closing, EdgeEnd, EnteredBy, EscalationAnswer, Fate, Finished, Frame,
+    Advanced, Bound, Cause, Closing, EdgeEnd, EnteredBy, EscalationAnswer, Fate, Finished, Frame,
     FrameRef, FrameState, InteractionKind, Invocations, JobEnd, JobRef, JobResult, LiveJob,
     LiveWork, NewFrame, NewResource, Owner, PayloadChange, Plan, PlaneTime, Planned, PlannedWork,
     PreviousRun, RecordedResult, ReportedFact, Resource, Revision, RevisionKey, RunEnding,
@@ -142,6 +144,7 @@ pub(super) struct Stepped {
 }
 
 /// A driven run.
+#[derive(Clone)]
 pub(super) struct Drive<'p> {
     pub(super) program: &'p CompiledProgram,
     pub(super) state: RunState,
@@ -168,6 +171,8 @@ pub(super) struct Drive<'p> {
     pub(super) held: BTreeSet<JobId>,
     /// The timeout steps the drive fired.
     pub(super) fired: usize,
+    /// Whether chaos may spend the cancel path's job, as it does on one draw in three.
+    pub(super) spend: bool,
     minted: usize,
     drafts: BTreeSet<FrameId>,
     chaos: Option<Lcg>,
@@ -259,6 +264,7 @@ impl<'p> Drive<'p> {
             past_closing: false,
             held: BTreeSet::new(),
             fired: 0,
+            spend: true,
             minted: 1,
             drafts: BTreeSet::new(),
             chaos,
@@ -444,7 +450,8 @@ impl<'p> Drive<'p> {
             .collect()
     }
 
-    /// The first live call job that is unleased, not kept, not held and blocked by no live job.
+    /// The first live call job, or cancel path's job, that is unleased, not kept, not held and
+    /// blocked by no live job.
     pub(super) fn ready(&self) -> Option<JobId> {
         self.ready_but(None)
     }
@@ -454,7 +461,7 @@ impl<'p> Drive<'p> {
         self.state
             .jobs
             .iter()
-            .filter(|job| matches!(job.work, LiveWork::Call { .. }))
+            .filter(|job| matches!(job.work, LiveWork::Call { .. } | LiveWork::CancelPath))
             .filter(|job| !job.leased && !self.kept.contains(&job.id))
             .filter(|job| !self.held.contains(&job.id) && Some(&job.id) != but)
             .find(|job| {
@@ -514,8 +521,26 @@ impl<'p> Drive<'p> {
         self.state = back;
     }
 
-    /// Ends the job `job` as the script says, and steps.
+    /// Ends the job `job` as the script says, and steps. The cancel path's job ends as done, or,
+    /// under chaos while the drive may spend it, as spent on one draw in three.
     pub(super) fn end(&mut self, job: &JobId) -> Planned {
+        let cancel_path = self
+            .state
+            .jobs
+            .iter()
+            .any(|live| live.id == *job && live.work == LiveWork::CancelPath);
+        if cancel_path {
+            let spent = self.spend && self.chaos.as_mut().is_some_and(|lcg| lcg.next(3) == 0);
+            let finished = if spent {
+                Finished::Spent { job: job.clone() }
+            } else {
+                Finished::CancelPath { job: job.clone() }
+            };
+            self.ends += 1;
+            return self
+                .step(finished)
+                .unwrap_or_else(|error| panic!("the step refuses {job:?}: {error}"));
+        }
         let end = self.end_of(job);
         self.ends += 1;
         self.step(Finished::Job(end))
@@ -818,6 +843,43 @@ impl<'p> Drive<'p> {
                 self.end(&job);
             }
         }
+    }
+
+    /// Ends one ready job as [`Drive::run`] would, a fired timeout step or another ready job
+    /// that goes first included, and gives whether it did: it does nothing once the run is
+    /// closed, or closing without `past_closing`, or when no job is ready.
+    pub(super) fn advance_one(&mut self) -> bool {
+        let closing = self.state.closing.is_some() && !self.past_closing;
+        if closing || self.closed.is_some() {
+            return false;
+        }
+        let Some(job) = self.ready() else {
+            return false;
+        };
+        if !self.timeouts_first(&job) {
+            self.end(&job);
+        }
+        true
+    }
+
+    /// The live escalations that the run waits for: a failed rewind's, and those that block a
+    /// job other than the item's `release`.
+    pub(super) fn waited_escalations(&self) -> Vec<JobId> {
+        self.state
+            .jobs
+            .iter()
+            .filter(|job| job.work == LiveWork::Interaction(Some(InteractionKind::Escalation)))
+            .filter(|job| {
+                matches!(job.cause, Some(Cause::RewindFailed { .. }))
+                    || job.blocks.iter().any(|blocked| {
+                        self.state
+                            .jobs
+                            .iter()
+                            .any(|other| other.id == *blocked && other.work != LiveWork::Release)
+                    })
+            })
+            .map(|job| job.id.clone())
+            .collect()
     }
 
     /// Runs as [`Drive::run`] does, and panics when the drive reaches `limit`.

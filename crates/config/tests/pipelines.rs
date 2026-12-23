@@ -4208,6 +4208,7 @@ mod against_the_simulation {
 
     /// A fixed generator: a linear congruential one, so every run of the test sees the same
     /// scripts.
+    #[derive(Debug, Clone)]
     pub(super) struct Lcg(pub(super) u64);
 
     impl Lcg {
