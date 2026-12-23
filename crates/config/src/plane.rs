@@ -6,7 +6,8 @@
 //! from which the plane judges approval commands. It also names the installation's GitHub Apps
 //! by their role, as [`APP_ROLE_SUFFIXES`] lists them, each with its SecretStore references
 //! (`apps`), and the settings the SecretStore is opened with, its key source among them
-//! (`secret_store`). Both are checked at load; nothing reads them yet.
+//! (`secret_store`). Both are checked at load; `serve` opens the SecretStore from `secret_store`
+//! at start, and nothing reads `apps` yet.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password, and the SecretStore key a
@@ -144,8 +145,8 @@ pub struct PlaneConfig {
     /// `apps`: the installation's GitHub Apps by role, empty when absent; a role may be absent.
     /// Checked at load and not read yet.
     pub apps: BTreeMap<AppRole, AppSettings>,
-    /// `secret_store`: the settings the SecretStore is opened with. Checked at load and not read
-    /// yet.
+    /// `secret_store`: the settings the SecretStore is opened with, which `serve` opens it from at
+    /// start. Checked at load.
     pub secret_store: SecretStoreSettings,
 }
 
