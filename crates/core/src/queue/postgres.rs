@@ -335,7 +335,7 @@ impl EndedJob {
     /// permission requests and, when it was deleted, those that blocked it.
     #[cfg_attr(
         not(all(test, feature = "pg-tests")),
-        expect(dead_code, reason = "only the tests read it until #1944 lands")
+        expect(dead_code, reason = "only the tests read it until #1253 lands")
     )]
     pub(crate) fn withdrawn(&self) -> &[EndedInteraction] {
         &self.withdrawn
@@ -726,7 +726,7 @@ impl PgJobQueue {
         if offered(&listed.job, listed.paused, capacity_only, kind_retries, now).is_none() {
             return Ok(refused(OfferRefusal::NotFound));
         }
-        delete_in(tx, &[job_key(capacity)?], Named::ByExtent, None).await?;
+        delete_in(tx, &[job_key(capacity)?], &[], Named::ByExtent, None).await?;
         let (kinds, maxima, default) = overrides(retries)?;
         let claim = Claim {
             project,
@@ -816,7 +816,7 @@ impl PgJobQueue {
         }
         let mut deleted = Deleted::default();
         if !going.is_empty() {
-            deleted = delete_in(tx, &going, Named::ByExtent, Some(&job_ended())).await?;
+            deleted = delete_in(tx, &going, &[], Named::ByExtent, Some(&job_ended())).await?;
         }
         if reopened && let Some(carry) = &successors.carry {
             let base = json_text(&carry.base);
@@ -2007,7 +2007,7 @@ async fn decide_and_write(
         .map(job_key)
         .collect::<Result<Vec<_>, _>>()?;
     if !deleted.is_empty() {
-        delete_in(tx, &deleted, Named::ByExtent, None).await?;
+        delete_in(tx, &deleted, &[], Named::ByExtent, None).await?;
     }
     for assigned in &decision.assign {
         let key = job_key(&assigned.job)?;
@@ -2412,7 +2412,7 @@ impl JobQueue for PgJobQueue {
     ) -> Result<Vec<EndedInteraction>, PgJobQueueError> {
         let keys = jobs.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
         self.locked(async |tx| {
-            let deleted = delete_in(tx, &keys, Named::ByExtent, Some(&rule)).await?;
+            let deleted = delete_in(tx, &keys, &[], Named::ByExtent, Some(&rule)).await?;
             Ok(deleted.ended)
         })
         .await

@@ -9,7 +9,7 @@
 //!   under `JOB_QUEUE_LOCK_KEY`, and stamps its times with the plane's clock the transaction
 //!   kept. A public method takes a transaction of its own. Its `_in` form takes the caller's
 //!   `LockedTx`, and the caller passes every error to `LockedTx::finish`, which rolls back. A
-//!   public read is one read-only snapshot without the lock. The eight forms in
+//!   public read is one read-only snapshot without the lock. The ten forms in
 //!   `runs/transaction.rs` read in the caller's locked transaction and see its writes. Every
 //!   statement is in `runs/sql.rs`.
 //! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id, a
@@ -54,7 +54,7 @@ mod sql;
     not(all(test, feature = "pg-tests")),
     expect(
         dead_code,
-        reason = "only the tests read in a caller's transaction until #1944 lands"
+        reason = "only the tests read in a caller's transaction until #1253 lands"
     )
 )]
 mod transaction;
@@ -669,6 +669,15 @@ fn subject_name(kind: SubjectKind) -> &'static str {
     match kind {
         SubjectKind::WorkItem => "work_item",
         SubjectKind::Pr => "pr",
+    }
+}
+
+/// The subject kind of a stored name.
+fn subject_kind(name: &str) -> Result<SubjectKind, PgRunsError> {
+    match name {
+        "work_item" => Ok(SubjectKind::WorkItem),
+        "pr" => Ok(SubjectKind::Pr),
+        other => Err(out_of_range(format!("subject kind {other:?}"))),
     }
 }
 

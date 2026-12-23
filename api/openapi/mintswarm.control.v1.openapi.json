@@ -774,7 +774,8 @@
               "JOB_KIND_PRIORITY_READ",
               "JOB_KIND_AGENT_CALL",
               "JOB_KIND_COMMAND_CALL",
-              "JOB_KIND_BUILTIN_CALL"
+              "JOB_KIND_BUILTIN_CALL",
+              "JOB_KIND_CANCEL_PATH"
             ],
             "type": "string"
           }
@@ -1458,7 +1459,8 @@
               "JOB_KIND_PRIORITY_READ",
               "JOB_KIND_AGENT_CALL",
               "JOB_KIND_COMMAND_CALL",
-              "JOB_KIND_BUILTIN_CALL"
+              "JOB_KIND_BUILTIN_CALL",
+              "JOB_KIND_CANCEL_PATH"
             ],
             "type": "string"
           },
@@ -2913,7 +2915,8 @@
                   "JOB_KIND_PRIORITY_READ",
                   "JOB_KIND_AGENT_CALL",
                   "JOB_KIND_COMMAND_CALL",
-                  "JOB_KIND_BUILTIN_CALL"
+                  "JOB_KIND_BUILTIN_CALL",
+                  "JOB_KIND_CANCEL_PATH"
                 ],
                 "type": "string"
               },

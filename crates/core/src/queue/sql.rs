@@ -389,7 +389,8 @@ pub(super) const DELETE_EMPTY_WORK_ITEMS: &str = concat!(
 
 /// The jobs a deletion of the jobs `$1` takes: those, the interactions that block them, the ones
 /// that block these, and so on. A job of one of the kinds `$2` is left out at every level, but
-/// when `$3` holds, the jobs `$1` themselves are taken whatever their kind. Gives each job's id,
+/// when `$3` holds, the jobs `$1` themselves are taken whatever their kind. The recursive step
+/// never takes one of the jobs `$4`, nor what blocks only them. Gives each job's id,
 /// kind, whether it is one of `$1`, its record's id and whether that has an outcome, in order of
 /// id. An absent job gives no row.
 pub(super) const DELETION: &str = "WITH RECURSIVE going(id) AS (\
@@ -399,7 +400,8 @@ pub(super) const DELETION: &str = "WITH RECURSIVE going(id) AS (\
      SELECT j.id FROM going \
      JOIN mintswarm.job_blocks b ON b.blocked_id = going.id \
      JOIN mintswarm.jobs j ON j.id = b.blocker_id \
-     WHERE starts_with(j.kind, 'INTERACTION_KIND_') AND NOT (j.kind = ANY($2::text[]))) \
+     WHERE starts_with(j.kind, 'INTERACTION_KIND_') AND NOT (j.kind = ANY($2::text[])) \
+     AND NOT (j.id = ANY($4::bigint[]))) \
      SELECT j.id, j.kind, j.id = ANY($1::bigint[]), i.interaction_id, \
      EXISTS (SELECT 1 FROM mintswarm.interaction_outcomes o \
      WHERE o.interaction_id = i.interaction_id) \
@@ -776,6 +778,10 @@ pub(super) const REOPEN: &str = concat!(
 /// Replaces the whole payload of job `$1` with `$2`.
 pub(super) const REPLACE_PAYLOAD: &str =
     "UPDATE mintswarm.jobs SET payload = $2::text::jsonb WHERE id = $1";
+
+/// The interaction jobs among `$1` whose records name a run, with that run.
+pub(super) const INTERACTION_RUNS: &str = "SELECT job_id, run_id FROM mintswarm.interactions \
+     WHERE job_id = ANY($1::bigint[]) AND run_id IS NOT NULL";
 
 /// The record's subject and the payload of the escalation job `$1`; no row for a job that is gone
 /// or of another kind.

@@ -353,6 +353,25 @@ pub(super) const RUN: &str = "SELECT run_id, project_id, issue, pipeline, defini
      outcome, admitted_at, ended_at, closing::text, ended_by \
      FROM mintswarm.pipeline_runs WHERE run_id = $1::uuid";
 
+/// The active run of the work item of project `$1` and issue `$2`, with the key and epoch of the
+/// owner row that names it: the columns of `RUN`, then the subject kind, number, group and epoch.
+pub(super) const ACTIVE_RUN: &str = "SELECT r.run_id, r.project_id, r.issue, r.pipeline, \
+     r.definitions_digest, r.program_sha256, r.trigger_kind, r.trigger_subject::text, r.lineage, \
+     r.origin_run, r.home_runner, r.outcome, r.admitted_at, r.ended_at, r.closing::text, \
+     r.ended_by, o.subject_kind, o.subject_number, o.group_name, o.lease_epoch \
+     FROM mintswarm.pipeline_runs r \
+     JOIN mintswarm.work_item_owner o ON o.run_id = r.run_id \
+     WHERE r.project_id = $1::text AND r.issue = $2::bigint AND r.status = 'active' \
+     ORDER BY r.run_id DESC LIMIT 1";
+
+/// The work item's resources of project `$1` and issue `$2` that an interaction job among `$3`
+/// owns, by id.
+pub(super) const DANGLING_OWNERS: &str = "SELECT resource_id, run_id, effect, resource::text, \
+     owner_kind, owner_frame, owner_interaction, created_at \
+     FROM mintswarm.run_resources WHERE project_id = $1::text AND issue = $2::bigint \
+     AND owner_kind = 'interaction' AND owner_interaction = ANY($3::bigint[]) \
+     ORDER BY resource_id";
+
 /// A run's frames, by id.
 pub(super) const FRAMES: &str = "SELECT frame_id, run_id, parent_frame, call_path, position, \
      pass, pass_targets, status, held_resets::text, entered_by::text \

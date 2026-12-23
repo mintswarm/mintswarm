@@ -43,6 +43,11 @@ pub mod assigner;
 pub mod blob;
 pub mod cla;
 pub mod control;
+#[cfg_attr(
+    not(all(test, feature = "pg-tests")),
+    expect(dead_code, reason = "only tests call the writer until #1253 lands")
+)]
+mod engine_writer;
 pub mod executor;
 pub mod field_maps;
 pub mod file_tickets;

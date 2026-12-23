@@ -2775,3 +2775,59 @@ async fn the_assignment_job_outlives_its_work_item() {
         assert!(closed, "the assumption is closed");
     }
 }
+
+#[tokio::test]
+async fn a_deletion_keeps_the_named_blockers() {
+    for keeping in [true, false] {
+        let (_db, queue, admin) = setup().await;
+        let release = insert(&queue, job(Kind::Job(JobKind::Release), Executor::Plane)).await;
+        let waiting = insert(&queue, plane_job()).await;
+        let human = insert(&queue, interaction(InteractionKind::HumanCall)).await;
+        link(&queue, &waiting, &human).await;
+        link(&queue, &release, &human).await;
+        let keep = if keeping {
+            vec![human.clone()]
+        } else {
+            Vec::new()
+        };
+
+        let ended = run(&queue, async |tx| {
+            PgJobQueue::delete_unleased_keeping_in(
+                tx,
+                std::slice::from_ref(&waiting),
+                &keep,
+                &withdraw(Extent::Run),
+            )
+            .await
+        })
+        .await
+        .expect("the job is deleted");
+
+        assert_eq!(read(&queue, &waiting).await, None, "keeping: {keeping}");
+        let outcomes: i64 = admin
+            .query_one("SELECT count(*) FROM mintswarm.interaction_outcomes", &[])
+            .await
+            .expect("the test database answers")
+            .get(0);
+        if keeping {
+            assert_eq!(jobs_of(&ended), Vec::<JobId>::new());
+            assert!(read(&queue, &human).await.is_some(), "the call stays open");
+            assert_eq!(outcomes, 0, "the kept call has no outcome");
+            let blockers: Vec<i64> = admin
+                .query(
+                    "SELECT blocker_id FROM mintswarm.job_blocks WHERE blocked_id = $1",
+                    &[&key(&release)],
+                )
+                .await
+                .expect("the test database answers")
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert_eq!(blockers, vec![key(&human)], "it still blocks release");
+        } else {
+            assert_eq!(jobs_of(&ended), vec![human.clone()]);
+            assert_eq!(read(&queue, &human).await, None, "the call is withdrawn");
+            assert_eq!(outcomes, 1);
+        }
+    }
+}

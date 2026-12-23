@@ -254,10 +254,14 @@ pub(super) enum Named {
 /// [`JobRefusal::NoEnding`], and no kind is left out. A rule with no reason is
 /// [`JobRefusal::NoReason`]. Both come before the first write.
 ///
+/// The blockers `keep` are never taken with the jobs they block, nor what blocks only them: they
+/// stay open, and lose only their edges into the deleted jobs.
+///
 /// [`JobQueue::delete`]: mintswarm_proto::job::queue::JobQueue::delete
 pub(super) async fn delete_in(
     tx: &LockedTx,
     keys: &[i64],
+    keep: &[i64],
     named: Named,
     rule: Option<&EndingRule>,
 ) -> Result<Deleted, PgJobQueueError> {
@@ -275,7 +279,7 @@ pub(super) async fn delete_in(
     let going = tx
         .query(
             sql::DELETION,
-            &[&keys, &stay, &matches!(named, Named::Always)],
+            &[&keys, &stay, &matches!(named, Named::Always), &keep],
         )
         .await?
         .iter()
