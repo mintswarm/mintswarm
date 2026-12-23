@@ -178,7 +178,7 @@ fn line_program(handled: bool) -> mintswarm_domain::pipeline::load::CompiledProg
 
 /// Checks what every failover plan holds: the home cleared, no finished job, and at most one new
 /// `prepare`, which blocks `release`. Gives that `prepare`'s index and head.
-fn failover(plan: &Plan) -> Option<(usize, Option<RevId>)> {
+pub(super) fn failover(plan: &Plan) -> Option<(usize, Option<RevId>)> {
     assert!(plan.clear_home, "the plan clears the home: {plan:#?}");
     assert_eq!(plan.finished, None);
     let prepares: Vec<(usize, Option<RevId>)> = plan
@@ -230,7 +230,7 @@ fn new_blocks(plan: &Plan, blocker: usize, blocked: usize) -> bool {
 }
 
 /// Whether the plan deletes `job`.
-fn deletes(plan: &Plan, job: &JobId) -> bool {
+pub(super) fn deletes(plan: &Plan, job: &JobId) -> bool {
     plan.deletions.iter().any(|deletion| deletion.job == *job)
 }
 
@@ -272,7 +272,7 @@ fn live<'d>(drive: &'d Drive<'_>, job: &JobId) -> &'d LiveJob {
 }
 
 /// The place of the live call job `job`.
-fn place_of(drive: &Drive<'_>, job: &JobId) -> CallPlace {
+pub(super) fn place_of(drive: &Drive<'_>, job: &JobId) -> CallPlace {
     match &live(drive, job).work {
         LiveWork::Call { place, .. } => place.clone(),
         other => panic!("{job:?} is {other:?}"),
@@ -707,7 +707,7 @@ fn a_failover_before_any_push_in_the_second_pass() {
 
 /// Drives `CHAIN` until `last` has ended and the rewind chain's first job is ready, and gives
 /// that job.
-fn rewinding(drive: &mut Drive<'_>) -> JobId {
+pub(super) fn rewinding(drive: &mut Drive<'_>) -> JobId {
     let last = drive.run_until("p/body/last");
     drive.end(&last);
     let job = drive.ready().expect("the chain's first job");
@@ -716,7 +716,7 @@ fn rewinding(drive: &mut Drive<'_>) -> JobId {
 }
 
 /// The script of `CHAIN` whose `undoable` makes one resource and whose `last` fails once.
-fn chain_script() -> Script {
+pub(super) fn chain_script() -> Script {
     Script::default()
         .makes("p/body/undoable/m", "ticket")
         .status("p/body/last", 1, StatusKey::Failed)
