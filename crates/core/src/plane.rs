@@ -18,17 +18,18 @@
 use std::future::Future;
 use std::time::Duration;
 
-use deadpool_postgres::{Manager, Object, Pool, Runtime};
+use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::DatabaseSettings;
 use mintswarm_domain::project::ProjectRecord;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::NoTls;
 
 /// A database's connection config, as [`database_config`] gives it.
 pub use tokio_postgres::Config;
 
-use crate::migrations::{self, ApplyError, Outcome, plan_database, validate};
+use crate::limited::{AnswerLimit, LimitedClient};
+use crate::migrations::{self, ApplyError, Outcome, plan_on, validate};
 use crate::projects::{self, ReconcileError};
 use crate::queue::{LockBounds, PgJobQueue, PgJobQueueError};
 use crate::watch::{PgWatchLog, PgWatchLogError, WatchLog};
@@ -156,11 +157,13 @@ impl Leader {
     /// `readiness` whether the database answers and, while it waits, that it is not the leader.
     ///
     /// The lock is held on a dedicated connection with TCP keepalives on, apart from any pool.
-    /// A connection that fails or is lost while waiting is made again at the next interval, so
-    /// this never fails; it ends only once the lock is held. Once held, the session is checked
-    /// with `SELECT 1` every `interval`. The lock counts as lost when its connection ends, a
-    /// check fails, or a check has not answered within three intervals; a slower answer that
-    /// comes in time keeps the lead.
+    /// Its connect, the startup exchange included, waits at most `interval` or 2 seconds,
+    /// whichever is longer, and the try and the read of the session's process id one `interval`
+    /// each. A connection that fails, or gets no answer in time, is closed and made again at the
+    /// next interval, so this never fails; it ends only once the lock is held. Once held, the
+    /// session is checked with `SELECT 1` every `interval`. The lock counts as lost when its
+    /// connection ends, a check fails, or a check has not answered within three intervals; a
+    /// slower answer that comes in time keeps the lead.
     pub async fn acquire(
         config: &Config,
         interval: Duration,
@@ -179,23 +182,24 @@ impl Leader {
         };
         loop {
             match try_lock(&config, interval).await {
-                Attempt::Held(client, closed) => {
-                    let Ok(Ok(row)) = tokio::time::timeout(
-                        interval,
-                        client.query_one("SELECT pg_backend_pid()", &[]),
-                    )
-                    .await
-                    else {
-                        // The session went before it could be named; the lock goes with it.
+                Attempt::Held(mut client, closed) => {
+                    let named = client
+                        .query_one("SELECT pg_backend_pid()", &[])
+                        .await
+                        .and_then(|row| Ok(row.try_get::<_, i32>(0)?));
+                    let Ok(backend_pid) = named else {
+                        // The session went before it could be named; dropping the client
+                        // closes it, and the lock goes with it.
+                        drop(client);
                         publish(false, false);
                         tokio::time::sleep(interval).await;
                         continue;
                     };
-                    let backend_pid: i32 = row.get(0);
+                    client.limit_to(AnswerLimit::new(interval * CHECK_INTERVALS));
                     publish(true, true);
                     let (lost_tx, lost) = watch::channel(false);
                     let heartbeat = tokio::spawn(heartbeat(
-                        client,
+                        *client,
                         closed,
                         interval,
                         lost_tx,
@@ -229,44 +233,47 @@ impl Leader {
 /// The result of one try for the leader lock.
 enum Attempt {
     /// The lock is held on this client; `closed` resolves when its connection ends.
-    Held(Client, tokio::sync::oneshot::Receiver<()>),
+    Held(Box<LimitedClient>, tokio::sync::oneshot::Receiver<()>),
     /// The database answered, and another session holds the lock.
     Taken,
     /// No connection could be made, or it failed during the try.
     Unreachable,
 }
 
-/// Connects and tries the lock once, each step bounded by `interval` or the connect timeout.
+/// Connects and tries the lock once: the connect, its startup exchange included, bounded by
+/// `interval` or [`PROBE_TIMEOUT`], whichever is longer, and the try by `interval`. A try that
+/// fails or gets no answer drops its client, which closes the connection and ends its task.
 async fn try_lock(config: &Config, interval: Duration) -> Attempt {
-    let Ok((client, connection)) = config.connect(NoTls).await else {
-        return Attempt::Unreachable;
-    };
-    let (closed_tx, closed) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        // The connection's error has no one to go to; its end is what matters.
-        let _ = connection.await;
-        let _ = closed_tx.send(());
-    });
-    match tokio::time::timeout(
-        interval,
-        client.query_one("SELECT pg_try_advisory_lock($1)", &[&LEADER_LOCK_KEY]),
+    let Ok(mut client) = LimitedClient::connect(
+        config,
+        interval.max(PROBE_TIMEOUT),
+        AnswerLimit::new(interval),
     )
     .await
+    else {
+        return Attempt::Unreachable;
+    };
+    let Some(closed) = client.take_closed() else {
+        return Attempt::Unreachable;
+    };
+    match client
+        .query_one("SELECT pg_try_advisory_lock($1)", &[&LEADER_LOCK_KEY])
+        .await
     {
-        Ok(Ok(row)) => match row.try_get::<_, bool>(0) {
-            Ok(true) => Attempt::Held(client, closed),
+        Ok(row) => match row.try_get::<_, bool>(0) {
+            Ok(true) => Attempt::Held(Box::new(client), closed),
             Ok(false) => Attempt::Taken,
             Err(_) => Attempt::Unreachable,
         },
-        // Dropping the client ends the connection, and with it anything the try left behind.
-        _ => Attempt::Unreachable,
+        Err(_) => Attempt::Unreachable,
     }
 }
 
 /// Watches the lock's session until it is lost, then reports the loss on `lost` and in
-/// `readiness`. It owns the client, so the session lasts as long as it runs.
+/// `readiness`. It owns the client, so the session lasts as long as it runs; a check left without
+/// an answer leaves the client lost, so its end closes the connection.
 async fn heartbeat(
-    client: Client,
+    client: LimitedClient,
     closed: tokio::sync::oneshot::Receiver<()>,
     interval: Duration,
     lost: watch::Sender<bool>,
@@ -274,11 +281,7 @@ async fn heartbeat(
 ) {
     let client = &client;
     watch_session(closed, interval, || async move {
-        client
-            .simple_query("SELECT 1")
-            .await
-            .map(drop)
-            .map_err(drop)
+        client.batch_execute("SELECT 1").await.map_err(drop)
     })
     .await;
     readiness.send_modify(|state| state.leader = false);
@@ -321,24 +324,21 @@ pub struct Probe {
     pub migrations: bool,
 }
 
-/// Checks that the database answers and that every migration of `tree` is applied, each step
-/// bounded by 2 seconds. A tree that fails its check, or no longer matches the ledger, counts
-/// as migrations not current. A connection whose check timed out is not returned to the pool.
+/// Checks that the database answers and that every migration of `tree` is applied, the wait for
+/// a connection and each answer bounded by 2 seconds. A tree that fails its check, or no longer
+/// matches the ledger, counts as migrations not current. A connection that got no answer is not
+/// returned to the pool.
 pub async fn probe(pool: &Pool, tree: &[(&str, &[u8])]) -> Probe {
     let down = Probe {
         database: false,
         migrations: false,
     };
-    let Ok(Ok(mut client)) = tokio::time::timeout(PROBE_TIMEOUT, pool.get()).await else {
+    let Ok(Ok(object)) = tokio::time::timeout(PROBE_TIMEOUT, pool.get()).await else {
         return down;
     };
-    match tokio::time::timeout(PROBE_TIMEOUT, client.simple_query("SELECT 1")).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(_)) => return down,
-        Err(_) => {
-            detach(client);
-            return down;
-        }
+    let client = LimitedClient::new(object, AnswerLimit::new(PROBE_TIMEOUT));
+    if client.batch_execute("SELECT 1").await.is_err() {
+        return down;
     }
     let Ok(report) = validate(tree) else {
         return Probe {
@@ -346,29 +346,13 @@ pub async fn probe(pool: &Pool, tree: &[(&str, &[u8])]) -> Probe {
             migrations: false,
         };
     };
-    let migrations = match tokio::time::timeout(
-        PROBE_TIMEOUT,
-        plan_database(&mut client, &report, tree),
-    )
-    .await
-    {
-        Ok(Ok(plan)) => plan.pending.is_empty(),
-        Ok(Err(_)) => false,
-        Err(_) => {
-            detach(client);
-            false
-        }
-    };
+    let migrations = plan_on(&client, &report, tree)
+        .await
+        .is_ok_and(|plan| plan.pending.is_empty());
     Probe {
         database: true,
         migrations,
     }
-}
-
-/// Takes a connection out of its pool for good, so a statement left running on it never
-/// reaches the next caller.
-fn detach(client: Object) {
-    drop(Object::take(client));
 }
 
 /// Runs [`probe`] every `interval` and publishes its result to `readiness`.
@@ -504,12 +488,21 @@ pub enum StartError {
     /// The projects could not be reconciled.
     #[error(transparent)]
     Reconcile(ReconcileError),
+    /// The leader lock was lost while the plane started: while the migrations or the
+    /// reconciliation ran, which were stopped and their connections closed.
+    #[error("the leader lock was lost while the plane started")]
+    LeaderLost,
 }
 
 /// Starts the plane on the database of `config`: waits for the leader lock as
 /// [`Leader::acquire`] does, applies the embedded migrations, reconciles `projects` with
 /// [`projects::reconcile`] on a pool of its own, and starts the readiness probe, which runs until
 /// the returned [`Leader`] is dropped.
+///
+/// The migrations and the reconciliation race the loss of the leader lock: when it is lost
+/// first, they are dropped, which closes their connections, and the start ends with
+/// [`StartError::LeaderLost`]. That is what ends a migration file's statement, which has no
+/// answer limit, on a server that has gone silent.
 pub async fn start(
     config: &Config,
     projects: &[ProjectRecord],
@@ -517,17 +510,25 @@ pub async fn start(
     intervals: Intervals,
 ) -> Result<Leader, StartError> {
     let mut leader = Leader::acquire(config, intervals.lock, readiness).await;
-    migrate(config).await.map_err(StartError::Migrate)?;
-    let pool = Pool::builder(Manager::new(config.clone(), NoTls))
-        .max_size(POOL_SIZE)
-        .wait_timeout(Some(PROBE_TIMEOUT))
-        .create_timeout(Some(PROBE_TIMEOUT))
-        .runtime(Runtime::Tokio1)
-        .build()
-        .map_err(|_| StartError::Pool)?;
-    projects::reconcile(&pool, projects)
-        .await
-        .map_err(StartError::Reconcile)?;
+    let work = async {
+        migrate(config).await.map_err(StartError::Migrate)?;
+        let pool = Pool::builder(Manager::new(config.clone(), NoTls))
+            .max_size(POOL_SIZE)
+            .wait_timeout(Some(PROBE_TIMEOUT))
+            .create_timeout(Some(PROBE_TIMEOUT))
+            .runtime(Runtime::Tokio1)
+            .build()
+            .map_err(|_| StartError::Pool)?;
+        projects::reconcile(&pool, projects)
+            .await
+            .map_err(StartError::Reconcile)?;
+        Ok(pool)
+    };
+    let pool = tokio::select! {
+        biased;
+        () = leader.lost() => return Err(StartError::LeaderLost),
+        done = work => done?,
+    };
     leader.tasks.push(spawn_probe(
         pool,
         migrations::embedded(),
@@ -537,6 +538,8 @@ pub async fn start(
     Ok(leader)
 }
 
+#[cfg(all(test, feature = "pg-tests"))]
+mod start_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod unanswered_test;
 

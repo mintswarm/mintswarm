@@ -17,7 +17,12 @@
 //!   or leaves a broken session to the drop.
 //! - **Commit.** A commit with no answer is [`Unanswered::Commit`](super::Unanswered::Commit),
 //!   since it may have happened.
+//! - **Borrowed client.** [`LimitedTx::begin_on`] runs the transaction on a client its caller
+//!   keeps, such as the CLA store's own connection, under that client's answer limit. Dropped
+//!   while open, it closes that client's connection, and the client's later calls fail at once
+//!   with [`Unanswered`](super::Unanswered).
 
+use std::borrow::BorrowMut;
 use std::time::Duration;
 
 use deadpool_postgres::Object;
@@ -77,17 +82,18 @@ impl TxLimits {
     }
 }
 
-/// A READ COMMITTED transaction on a pooled connection, under the limits of its [`TxLimits`].
-pub(crate) struct LimitedTx {
-    client: LimitedClient,
+/// A READ COMMITTED transaction on a pooled connection, under the limits of its [`TxLimits`], or
+/// on a borrowed client, under that client's answer limit.
+pub(crate) struct LimitedTx<C: BorrowMut<LimitedClient> = LimitedClient> {
+    client: C,
     /// Set from before `BEGIN` is sent until `COMMIT` or `ROLLBACK` succeeds.
     open: bool,
 }
 
-impl Drop for LimitedTx {
+impl<C: BorrowMut<LimitedClient>> Drop for LimitedTx<C> {
     fn drop(&mut self) {
         if self.open {
-            self.client.close();
+            self.client.borrow_mut().close();
         }
     }
 }
@@ -116,11 +122,41 @@ impl LimitedTx {
             client: LimitedClient::new(object, limits.answer.clone()),
             open: true,
         };
-        tx.client.batch_execute(begin).await?;
-        let lock_wait = whole_millis(limits.lock_wait).to_string();
-        let statement = tx.client.prepare_cached(sql::LOCK_TIMEOUT).await?;
-        tx.client.execute(&statement, &[&lock_wait]).await?;
+        tx.start(begin, limits.lock_wait).await?;
         Ok(tx)
+    }
+}
+
+impl<'a> LimitedTx<&'a mut LimitedClient> {
+    /// Begins a transaction on `client`, which its caller keeps: the READ COMMITTED `BEGIN` and a
+    /// local lock wait of `lock_wait`, rounded up to whole milliseconds. Each answer waits the
+    /// client's own limit, which the caller keeps above the lock wait. The rules for the commit,
+    /// the rollback, [`LimitedTx::end`] and the drop are those of [`LimitedTx::begin`]; a drop
+    /// while open closes `client`.
+    pub(crate) async fn begin_on(
+        client: &'a mut LimitedClient,
+        lock_wait: Duration,
+    ) -> Result<Self, StatementError> {
+        let tx = Self { client, open: true };
+        tx.start(sql::BEGIN, lock_wait).await?;
+        Ok(tx)
+    }
+}
+
+impl<C: BorrowMut<LimitedClient>> LimitedTx<C> {
+    /// The client the transaction runs on.
+    fn client(&self) -> &LimitedClient {
+        self.client.borrow()
+    }
+
+    /// Sends `begin` and the local lock wait `lock_wait`.
+    async fn start(&self, begin: &str, lock_wait: Duration) -> Result<(), StatementError> {
+        let client = self.client();
+        client.batch_execute(begin).await?;
+        let lock_wait = whole_millis(lock_wait).to_string();
+        let statement = client.prepare_cached(sql::LOCK_TIMEOUT).await?;
+        client.execute(&statement, &[&lock_wait]).await?;
+        Ok(())
     }
 
     pub(crate) async fn query(
@@ -128,8 +164,8 @@ impl LimitedTx {
         text: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, StatementError> {
-        let statement = self.client.prepare_cached(text).await?;
-        self.client.query(&statement, params).await
+        let statement = self.client().prepare_cached(text).await?;
+        self.client().query(&statement, params).await
     }
 
     pub(crate) async fn query_opt(
@@ -137,8 +173,8 @@ impl LimitedTx {
         text: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, StatementError> {
-        let statement = self.client.prepare_cached(text).await?;
-        self.client.query_opt(&statement, params).await
+        let statement = self.client().prepare_cached(text).await?;
+        self.client().query_opt(&statement, params).await
     }
 
     pub(crate) async fn query_one(
@@ -146,8 +182,8 @@ impl LimitedTx {
         text: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, StatementError> {
-        let statement = self.client.prepare_cached(text).await?;
-        self.client.query_one(&statement, params).await
+        let statement = self.client().prepare_cached(text).await?;
+        self.client().query_one(&statement, params).await
     }
 
     pub(crate) async fn execute(
@@ -155,15 +191,15 @@ impl LimitedTx {
         text: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, StatementError> {
-        let statement = self.client.prepare_cached(text).await?;
-        self.client.execute(&statement, params).await
+        let statement = self.client().prepare_cached(text).await?;
+        self.client().execute(&statement, params).await
     }
 
     /// Commits. A commit that fails or has no answer leaves the transaction open, so the drop
     /// closes the connection; with no answer the error is
     /// [`Unanswered::Commit`](super::Unanswered::Commit), since it may have happened.
     pub(crate) async fn commit(mut self) -> Result<(), StatementError> {
-        self.client.commit().await?;
+        self.client().commit().await?;
         self.open = false;
         Ok(())
     }
@@ -171,7 +207,7 @@ impl LimitedTx {
     /// Rolls back and returns the connection to the pool. A failed rollback leaves the
     /// transaction open, so the drop closes the connection.
     pub(crate) async fn rollback(mut self) -> Result<(), StatementError> {
-        self.client.batch_execute(sql::ROLLBACK).await?;
+        self.client().batch_execute(sql::ROLLBACK).await?;
         self.open = false;
         Ok(())
     }

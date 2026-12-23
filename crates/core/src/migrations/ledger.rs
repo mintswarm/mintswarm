@@ -11,10 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use std::time::Duration;
+
+use deadpool_postgres::Object;
 use sha2::{Digest, Sha256};
-use tokio_postgres::{Client, IsolationLevel};
 
 use super::tree::{Migration, Report};
+use crate::limited::{AnswerLimit, LimitedClient, StatementError, Unanswered, sql};
 
 /// The schema that holds the ledger, apart from every schema the files create objects in.
 pub const LEDGER_SCHEMA: &str = "mintswarm_migrations";
@@ -27,7 +30,7 @@ pub(crate) const KIND_MIGRATION: &str = "migration";
 
 /// Creates the ledger's schema and table when they are missing. Idempotent; it runs only under
 /// the migration lock, so two runs never race on the catalogue.
-pub(crate) async fn bootstrap(client: &Client) -> Result<(), tokio_postgres::Error> {
+pub(crate) async fn bootstrap(client: &LimitedClient) -> Result<(), StatementError> {
     client
         .batch_execute(&format!(
             "CREATE SCHEMA IF NOT EXISTS {LEDGER_SCHEMA};
@@ -75,16 +78,22 @@ pub struct LedgerRow {
 /// Reads every ledger row, sorted by schema and version, in one read-only `REPEATABLE READ`
 /// snapshot. A missing ledger gives no rows, and nothing is created.
 ///
-/// The transaction rolls back when it is dropped, so an early return leaves the client outside
-/// a transaction.
-pub(crate) async fn read(client: &mut Client) -> Result<Vec<LedgerRow>, tokio_postgres::Error> {
-    let transaction = client
-        .build_transaction()
-        .isolation_level(IsolationLevel::RepeatableRead)
-        .read_only(true)
-        .start()
+/// After a statement the server refuses, it rolls back, ignoring how the rollback ends, so the
+/// client is left outside a transaction. A missing answer leaves the client lost.
+pub(crate) async fn read(client: &LimitedClient) -> Result<Vec<LedgerRow>, StatementError> {
+    client
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    let exists: bool = transaction
+    let read = read_rows(client).await;
+    if let Err(StatementError::Postgres(_)) = &read {
+        let _ = client.batch_execute(sql::ROLLBACK).await;
+    }
+    read
+}
+
+/// The ledger's rows, read in the open snapshot, and its `COMMIT`.
+async fn read_rows(client: &LimitedClient) -> Result<Vec<LedgerRow>, StatementError> {
+    let exists: bool = client
         .query_one(
             &format!("SELECT to_regclass('{LEDGER_SCHEMA}.{LEDGER_TABLE}') IS NOT NULL"),
             &[],
@@ -92,7 +101,7 @@ pub(crate) async fn read(client: &mut Client) -> Result<Vec<LedgerRow>, tokio_po
         .await?
         .try_get(0)?;
     let rows = if exists {
-        transaction
+        client
             .query(
                 &format!(
                     "SELECT schema, version, name, kind, sha256 FROM {LEDGER_SCHEMA}.{LEDGER_TABLE} \
@@ -104,7 +113,7 @@ pub(crate) async fn read(client: &mut Client) -> Result<Vec<LedgerRow>, tokio_po
     } else {
         Vec::new()
     };
-    transaction.commit().await?;
+    client.batch_execute(sql::COMMIT).await?;
     rows.iter()
         .map(|row| {
             Ok(LedgerRow {
@@ -182,6 +191,9 @@ pub enum PlanError {
         /// Every drift, in version order.
         drifts: Vec<Drift>,
     },
+    /// The database did not answer a read of the ledger in time, and the connection is closed.
+    #[error("could not read the migration ledger")]
+    Unanswered(#[source] Unanswered),
 }
 
 /// Each item on a line of its own.
@@ -278,21 +290,34 @@ pub fn plan<'tree>(
     Ok(Plan { pending, orphans })
 }
 
-/// Plans a checked tree against the ledger of the database `client` is connected to, without
-/// writing anything.
+/// Plans a checked tree against the ledger of the database `object`, a pooled connection, is
+/// connected to, without writing anything.
 ///
-/// The ledger is read in one read-only snapshot, and a missing ledger counts as no rows. It
-/// takes no advisory lock, so it never waits for a running [`apply`](super::apply), and it
-/// never creates the ledger. For a database known to be empty, a caller passes no rows to
-/// [`plan`] instead and makes no connection.
+/// The ledger is read in one read-only snapshot, and a missing ledger counts as no rows. Each
+/// answer is waited for at most `limit`; a missing one takes the connection out of its pool and
+/// closes it. It takes no advisory lock, so it never waits for a running
+/// [`apply`](super::apply), and it never creates the ledger. For a database known to be empty, a
+/// caller passes no rows to [`plan`] instead and makes no connection.
 pub async fn plan_database<'t>(
-    client: &mut Client,
+    object: Object,
+    limit: Duration,
     report: &'t Report,
     tree: &[(&str, &[u8])],
 ) -> Result<Plan<'t>, PlanError> {
-    let rows = read(client)
-        .await
-        .map_err(|source| PlanError::Ledger { source })?;
+    let client = LimitedClient::new(object, AnswerLimit::new(limit));
+    plan_on(&client, report, tree).await
+}
+
+/// Plans a checked tree against the ledger `client` reads, as [`plan_database`] does.
+pub(crate) async fn plan_on<'t>(
+    client: &LimitedClient,
+    report: &'t Report,
+    tree: &[(&str, &[u8])],
+) -> Result<Plan<'t>, PlanError> {
+    let rows = read(client).await.map_err(|error| match error {
+        StatementError::Postgres(source) => PlanError::Ledger { source },
+        StatementError::Unanswered(source) => PlanError::Unanswered(source),
+    })?;
     plan(report, tree, &rows).map_err(|drifts| PlanError::Drift { drifts })
 }
 

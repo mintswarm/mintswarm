@@ -7,6 +7,11 @@
 //! Signatures are on GitHub, the one host the keeper's subcommands serve. Times are stored as
 //! `timestamptz` and read back as UTC `YYYY-MM-DDTHH:MM:SSZ` text, whole seconds, in the shapes
 //! `tool cla check` reads.
+//!
+//! The connect, its startup exchange included, each read and each statement and commit of the two
+//! writes wait for their answer no longer than the job queue's answer limit, 30 s. A missing
+//! answer closes the connection, and every later call fails at once. Both writes run in a
+//! [`LimitedTx`] with the queue's lock wait, 10 s, and both are safe to repeat.
 
 use std::num::NonZeroU64;
 
@@ -14,7 +19,16 @@ use mintswarm_domain::cla::{ClaCommitSeen, ClaCommitsSeen, ClaNewSignatures};
 use mintswarm_domain::data_kinds::{ClaSignatureRecord, ClaSignatureSource, ClaSignaturesData};
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::tracker::Login;
-use tokio_postgres::{Client, Config, GenericClient, NoTls, Row};
+use tokio_postgres::{Config, Row};
+
+use crate::limited::{
+    AnswerLimit, Ending, LimitedClient, LimitedTx, SessionFailure, StatementError, Unanswered,
+    answer_limit,
+};
+use crate::queue::LOCK_WAIT_DEFAULT;
+
+#[cfg(all(test, feature = "pg-tests"))]
+mod unanswered_test;
 
 /// A time column as UTC `YYYY-MM-DDTHH:MM:SSZ` text.
 macro_rules! utc {
@@ -113,6 +127,36 @@ pub enum ClaStoreError {
     /// A stored row holds a value no record has.
     #[error("a stored CLA row holds {0}")]
     Stored(String),
+    /// The database did not answer in time, and the connection is closed: every later call of
+    /// the store fails at once. A write whose commit got no answer may have happened.
+    #[error(transparent)]
+    Unanswered(Unanswered),
+}
+
+impl ClaStoreError {
+    /// Whether a write that failed this way may have happened all the same.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::Unanswered(error) if error.may_have_committed())
+    }
+}
+
+impl From<StatementError> for ClaStoreError {
+    fn from(error: StatementError) -> Self {
+        match error {
+            StatementError::Postgres(error) => Self::Database(error),
+            StatementError::Unanswered(error) => Self::Unanswered(error),
+        }
+    }
+}
+
+impl SessionFailure for ClaStoreError {
+    fn keeps_session(&self) -> bool {
+        match self {
+            Self::Connect(_) | Self::Unanswered(_) => false,
+            Self::Database(error) => error.code().is_some(),
+            Self::OutOfRange(_) | Self::Stored(_) => true,
+        }
+    }
 }
 
 /// A project's repository, as `project_repositories` spells it.
@@ -126,18 +170,28 @@ pub struct ClaProject {
 
 /// The CLA records over one connection to the plane's database.
 pub struct ClaStore {
-    client: Client,
+    client: LimitedClient,
 }
 
 impl ClaStore {
-    /// Connects to the database `config` names.
+    /// Connects to the database `config` names, waiting at most 30 s for the connect, its
+    /// startup exchange included.
     pub async fn connect(config: &Config) -> Result<Self, ClaStoreError> {
-        let (client, connection) = config
-            .connect(NoTls)
+        Self::connect_within(config, AnswerLimit::new(answer_limit(LOCK_WAIT_DEFAULT))).await
+    }
+
+    /// Connects as [`ClaStore::connect`] does, waiting at most `limit` for the connect and for
+    /// each answer.
+    pub(crate) async fn connect_within(
+        config: &Config,
+        limit: AnswerLimit,
+    ) -> Result<Self, ClaStoreError> {
+        let client = LimitedClient::connect(config, limit.duration(), limit)
             .await
-            .map_err(ClaStoreError::Connect)?;
-        // The connection's error reaches the caller through the client's next call.
-        tokio::spawn(connection);
+            .map_err(|error| match error {
+                StatementError::Postgres(error) => ClaStoreError::Connect(error),
+                StatementError::Unanswered(error) => ClaStoreError::Unanswered(error),
+            })?;
         Ok(Self { client })
     }
 
@@ -165,46 +219,55 @@ impl ClaStore {
         commits: &ClaCommitsSeen,
     ) -> Result<ClaSignaturesData, ClaStoreError> {
         let pr = bigint(pr)?;
-        let transaction = self.client.transaction().await?;
+        let tx = LimitedTx::begin_on(&mut self.client, LOCK_WAIT_DEFAULT).await?;
+        let outcome = Self::write_record(&tx, project, pr, signatures, commits).await;
+        tx.end(outcome).await
+    }
+
+    /// The statements of [`ClaStore::record`] in `tx`.
+    async fn write_record(
+        tx: &LimitedTx<&mut LimitedClient>,
+        project: &ClaProject,
+        pr: i64,
+        signatures: &ClaNewSignatures,
+        commits: &ClaCommitsSeen,
+    ) -> Result<Ending<ClaSignaturesData>, ClaStoreError> {
         for signature in &signatures.signatures {
             let comment_id = signature.comment_id.map(id).transpose()?;
-            transaction
-                .execute(
-                    INSERT_SIGNATURE,
-                    &[
-                        &project.project_id,
-                        &host(),
-                        &id(signature.user_id)?,
-                        &signature.login.0,
-                        &signature.version,
-                        &source_name(signature.source),
-                        &project.repository,
-                        &pr,
-                        &comment_id,
-                        &signature.url,
-                        &signature.sha256,
-                        &signature.editor_login.0,
-                        &signature.edited_at,
-                    ],
-                )
-                .await?;
+            tx.execute(
+                INSERT_SIGNATURE,
+                &[
+                    &project.project_id,
+                    &host(),
+                    &id(signature.user_id)?,
+                    &signature.login.0,
+                    &signature.version,
+                    &source_name(signature.source),
+                    &project.repository,
+                    &pr,
+                    &comment_id,
+                    &signature.url,
+                    &signature.sha256,
+                    &signature.editor_login.0,
+                    &signature.edited_at,
+                ],
+            )
+            .await?;
         }
         for commit in &commits.commits {
-            transaction
-                .execute(
-                    INSERT_COMMIT,
-                    &[&project.project_id, &project.repository, &pr, &commit.sha],
-                )
-                .await?;
+            tx.execute(
+                INSERT_COMMIT,
+                &[&project.project_id, &project.repository, &pr, &commit.sha],
+            )
+            .await?;
         }
-        let unmarked = signatures_of(
-            &transaction,
-            UNMARKED,
-            &[&project.project_id, &host(), &project.repository, &pr],
-        )
-        .await?;
-        transaction.commit().await?;
-        Ok(unmarked)
+        let rows = tx
+            .query(
+                UNMARKED,
+                &[&project.project_id, &host(), &project.repository, &pr],
+            )
+            .await?;
+        Ok(Ending::Commit(signatures_of(&rows)?))
     }
 
     /// Every signature of `project` on GitHub, in the order recorded.
@@ -212,7 +275,11 @@ impl ClaStore {
         &self,
         project: &ClaProject,
     ) -> Result<ClaSignaturesData, ClaStoreError> {
-        signatures_of(&self.client, SIGNATURES, &[&project.project_id, &host()]).await
+        let rows = self
+            .client
+            .query(SIGNATURES, &[&project.project_id, &host()])
+            .await?;
+        signatures_of(&rows)
     }
 
     /// The commits of pull request `pr` of `project`'s repository, in the order first seen.
@@ -246,23 +313,32 @@ impl ClaStore {
         rows: &ClaSignaturesData,
         url: &str,
     ) -> Result<(), ClaStoreError> {
-        let transaction = self.client.transaction().await?;
+        let tx = LimitedTx::begin_on(&mut self.client, LOCK_WAIT_DEFAULT).await?;
+        let outcome = Self::write_evidence(&tx, project, rows, url).await;
+        tx.end(outcome).await
+    }
+
+    /// The statements of [`ClaStore::mark_evidence`] in `tx`.
+    async fn write_evidence(
+        tx: &LimitedTx<&mut LimitedClient>,
+        project: &ClaProject,
+        rows: &ClaSignaturesData,
+        url: &str,
+    ) -> Result<Ending<()>, ClaStoreError> {
         for row in &rows.signatures {
-            transaction
-                .execute(
-                    MARK_EVIDENCE,
-                    &[
-                        &project.project_id,
-                        &host(),
-                        &id(row.user_id)?,
-                        &row.version,
-                        &url,
-                    ],
-                )
-                .await?;
+            tx.execute(
+                MARK_EVIDENCE,
+                &[
+                    &project.project_id,
+                    &host(),
+                    &id(row.user_id)?,
+                    &row.version,
+                    &url,
+                ],
+            )
+            .await?;
         }
-        transaction.commit().await?;
-        Ok(())
+        Ok(Ending::Commit(()))
     }
 }
 
@@ -271,13 +347,8 @@ fn host() -> &'static str {
     Host::Github.name()
 }
 
-/// The signature rows `sql` selects with `params`.
-async fn signatures_of(
-    client: &impl GenericClient,
-    sql: &str,
-    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
-) -> Result<ClaSignaturesData, ClaStoreError> {
-    let rows = client.query(sql, params).await?;
+/// The signatures of `rows`, read from the columns of `signature_columns!`.
+fn signatures_of(rows: &[Row]) -> Result<ClaSignaturesData, ClaStoreError> {
     let signatures = rows.iter().map(signature_of).collect::<Result<_, _>>()?;
     Ok(ClaSignaturesData { signatures })
 }

@@ -1,8 +1,9 @@
 //! The [`LimitedClient`] on its own: a call dropped while it waits closes the connection, a
-//! client dropped at rest returns it to the pool, and a
-//! write sent through [`LimitedClient::autocommit`] that gets no answer may have happened.
+//! client dropped at rest returns it to the pool, a
+//! write sent through [`LimitedClient::autocommit`] that gets no answer may have happened, and an
+//! owned connection's connect and calls end within their limit and close it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio_postgres::NoTls;
 
@@ -112,4 +113,114 @@ async fn an_unanswered_write_may_have_happened_and_an_unanswered_read_did_not() 
             .get(0);
         assert_eq!(written, 0);
     }
+}
+
+/// The answer limit of the owned connections' tests.
+const SHORT: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn an_owned_connect_that_gets_no_greeting_ends_within_its_limit() {
+    let server = silent_server(b"").await;
+    bounded(async {
+        let started = Instant::now();
+        let connected =
+            LimitedClient::connect(server.config(), SHORT, AnswerLimit::new(SHORT)).await;
+        let Err(StatementError::Unanswered(Unanswered::Statement(limit))) = connected else {
+            panic!("the connect has no answer: {:?}", connected.err());
+        };
+        assert_eq!(limit, SHORT);
+        assert!(started.elapsed() < SHORT * 3, "{:?}", started.elapsed());
+        let heard = server.heard().await;
+        assert_eq!(heard.closed, 1, "{heard:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_owned_call_that_gets_no_answer_closes_the_connection_and_ends_its_task() {
+    let server = silent_server(GREETING).await;
+    bounded(async {
+        let mut client = LimitedClient::connect(server.config(), SHORT, AnswerLimit::new(SHORT))
+            .await
+            .expect("the server greets");
+        let closed = client
+            .take_closed()
+            .expect("an owned client signals its end");
+        let started = Instant::now();
+        let answered = client.query("SELECT 1", &[]).await;
+        assert!(
+            matches!(
+                answered,
+                Err(StatementError::Unanswered(Unanswered::Statement(_)))
+            ),
+            "{answered:?}"
+        );
+        assert!(started.elapsed() < SHORT * 3, "{:?}", started.elapsed());
+        let again = client.query("SELECT 1", &[]).await;
+        assert!(
+            matches!(again, Err(StatementError::Unanswered(_))),
+            "{again:?}"
+        );
+        drop(client);
+        let _ = closed.await;
+        let heard = server.heard().await;
+        assert_eq!(heard.closed, 1, "{heard:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_owned_call_dropped_while_it_waits_closes_the_connection() {
+    let server = silent_server(GREETING).await;
+    bounded(async {
+        let client = LimitedClient::connect(
+            server.config(),
+            SHORT,
+            AnswerLimit::new(Duration::from_secs(30)),
+        )
+        .await
+        .expect("the server greets");
+        let dropped =
+            tokio::time::timeout(Duration::from_millis(200), client.query("SELECT 1", &[])).await;
+        assert!(dropped.is_err(), "the server never answers");
+        assert!(client.is_lost());
+        drop(client);
+        let heard = server.heard().await;
+        assert_eq!(heard.closed, 1, "{heard:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_owned_client_gets_its_answers_and_finish_ends_its_task() {
+    let db = pg::database().await.expect("the test database is created");
+    bounded(async {
+        let mut client =
+            LimitedClient::connect(db.config(), SHORT * 10, AnswerLimit::new(SHORT * 10))
+                .await
+                .expect("the database accepts connections");
+        let mut closed = client
+            .take_closed()
+            .expect("an owned client signals its end");
+        let one: i32 = client
+            .query_one("SELECT 1", &[])
+            .await
+            .expect("the database answers")
+            .get(0);
+        assert_eq!(one, 1);
+        let statement = client
+            .prepare_cached("SELECT $1::int + 1")
+            .await
+            .expect("the database prepares");
+        let two: i32 = client
+            .query_one(&statement, &[&1_i32])
+            .await
+            .expect("the database answers")
+            .get(0);
+        assert_eq!(two, 2);
+        assert!(closed.try_recv().is_err(), "the connection is open");
+        client.finish().await;
+        assert!(closed.try_recv().is_ok(), "the task ended by itself");
+    })
+    .await;
 }

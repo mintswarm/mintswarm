@@ -216,8 +216,9 @@ impl RunnerLinkError {
 /// What a runner link reports.
 #[derive(Debug)]
 pub enum LinkReport<'a> {
-    /// The notification connection failed; waiting claims poll until it is open again.
-    ListenFailed(&'a tokio_postgres::Error),
+    /// The notification connection failed or got no answer;
+    /// waiting claims poll until it is open again.
+    ListenFailed(&'a listen::ListenError),
     /// A claimed job's payload gave no work, so its attempt failed.
     Undecodable {
         /// The job.
@@ -281,7 +282,7 @@ impl RunnerLink {
             settings.poll,
             {
                 let report = Arc::clone(&report);
-                move |error: &tokio_postgres::Error| report(&LinkReport::ListenFailed(error))
+                move |error: &listen::ListenError| report(&LinkReport::ListenFailed(error))
             },
         ));
         tasks.spawn({

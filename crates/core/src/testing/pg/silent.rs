@@ -1,6 +1,7 @@
 //! Servers that stop answering, for the tests of what waits for an answer: [`silent_server`],
 //! which never answers, and [`Relay`], which stands in front of a real server and stops passing
-//! its answers on half-way.
+//! its answers on half-way, holds its connections until it is opened, or passes one answer on
+//! late.
 //!
 //! Both read what a client sends message by message, as the Postgres protocol frames it: the
 //! startup message is its length and its body, and every later one is a type byte, the length and
@@ -66,7 +67,12 @@ impl SilentServer {
 
     /// Everything the clients sent, once one of them has closed its connection.
     pub(crate) async fn heard(&self) -> Heard {
-        once_closed(&self.heard).await
+        once_closed(&self.heard, 1).await
+    }
+
+    /// Everything the clients sent, once `closed` of them have closed their connections.
+    pub(crate) async fn heard_closed(&self, closed: usize) -> Heard {
+        once_closed(&self.heard, closed).await
     }
 }
 
@@ -108,10 +114,24 @@ pub(crate) enum Last {
 /// that holds the arming text, its first later message that holds the trigger text is the last
 /// one: from then on the client gets nothing more. That happens on one connection only; every
 /// other one keeps working, before and after.
+///
+/// A [held](Relay::held) relay instead holds every connection with no greeting until it is
+/// opened, and a [delaying](Relay::delaying) one passes the answer to the trigger on late.
 pub(crate) struct Relay {
     config: Config,
     silence: Arc<Notify>,
     heard: watch::Receiver<Heard>,
+    /// Whether a held relay passes its new connections on.
+    opened: Arc<AtomicBool>,
+}
+
+/// What a relay does on the trigger.
+#[derive(Clone, Copy, Debug)]
+enum Turn {
+    /// Goes silent as [`Last`] says.
+    Silent(Last),
+    /// Passes the trigger's request on, and its answer after the delay.
+    Delay(Duration),
 }
 
 /// What one relay's connections share.
@@ -119,8 +139,8 @@ struct Script {
     upstream: Config,
     arming: &'static str,
     trigger: &'static str,
-    last: Last,
-    /// Whether a connection has gone silent already.
+    turn: Turn,
+    /// Whether a connection has met its trigger already.
     spent: AtomicBool,
     silence: Arc<Notify>,
     sink: watch::Sender<Heard>,
@@ -135,6 +155,27 @@ impl Relay {
         trigger: &'static str,
         last: Last,
     ) -> Self {
+        Self::scripted(upstream, arming, trigger, Turn::Silent(last)).await
+    }
+
+    /// A relay to the server of `upstream` that passes everything on, except that on the first
+    /// connection that has sent `arming` it passes the answer to the first message with `trigger`
+    /// on only after `delay`.
+    pub(crate) async fn delaying(
+        upstream: &Config,
+        arming: &'static str,
+        trigger: &'static str,
+        delay: Duration,
+    ) -> Self {
+        Self::scripted(upstream, arming, trigger, Turn::Delay(delay)).await
+    }
+
+    async fn scripted(
+        upstream: &Config,
+        arming: &'static str,
+        trigger: &'static str,
+        turn: Turn,
+    ) -> Self {
         let (listener, config) = loopback(upstream).await;
         let (sink, heard) = watch::channel(Heard::default());
         let silence = Arc::new(Notify::new());
@@ -142,7 +183,7 @@ impl Relay {
             upstream: upstream.clone(),
             arming,
             trigger,
-            last,
+            turn,
             spent: AtomicBool::new(false),
             silence: Arc::clone(&silence),
             sink,
@@ -159,7 +200,53 @@ impl Relay {
             config,
             silence,
             heard,
+            opened: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// A relay to the server of `upstream` that accepts every connection and sends nothing on it
+    /// until [`Relay::open`], recording each such connection that its client closes. Connections
+    /// accepted after [`Relay::open`] pass through to `upstream` unchanged.
+    pub(crate) async fn held(upstream: &Config) -> Self {
+        let (listener, config) = loopback(upstream).await;
+        let (sink, heard) = watch::channel(Heard::default());
+        let opened = Arc::new(AtomicBool::new(false));
+        let upstream = upstream.clone();
+        let open = Arc::clone(&opened);
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.expect("a client connects");
+                if open.load(Ordering::SeqCst) {
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move {
+                        let mut server = connect(&upstream).await?;
+                        tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+                        io::Result::Ok(())
+                    });
+                    continue;
+                }
+                let sink = sink.clone();
+                tokio::spawn(async move {
+                    let mut messages = Messages::new(client);
+                    if let Ok(Some(_startup)) = messages.next().await {
+                        messages.listen(&sink).await;
+                    } else {
+                        sink.send_modify(|heard| heard.closed += 1);
+                    }
+                });
+            }
+        });
+        Self {
+            config,
+            silence: Arc::new(Notify::new()),
+            heard,
+            opened,
+        }
+    }
+
+    /// Lets a held relay pass the connections it accepts from now on through.
+    pub(crate) fn open(&self) {
+        self.opened.store(true, Ordering::SeqCst);
     }
 
     /// The connection settings for the server behind the relay.
@@ -176,72 +263,91 @@ impl Relay {
 
     /// What the client sent after the last message, once it has closed the connection.
     pub(crate) async fn heard(&self) -> Heard {
-        once_closed(&self.heard).await
+        once_closed(&self.heard, 1).await
+    }
+
+    /// What the clients sent after the last message, once `closed` of them have closed their
+    /// connections: for a held relay, its held connections.
+    pub(crate) async fn heard_closed(&self, closed: usize) -> Heard {
+        once_closed(&self.heard, closed).await
     }
 }
 
 impl Script {
-    /// Passes messages and answers on until the last message, then goes silent as told.
+    /// Passes messages and answers on until the last message, then goes silent as told, or
+    /// delays the answer to the trigger and goes on.
     async fn relay(&self, mut client: TcpStream) -> io::Result<()> {
         client.set_nodelay(true)?;
         let (from_client, mut to_client) = client.split();
         let mut from_client = Messages::new(from_client);
-        let mut server = self.connect().await?;
+        let mut server = connect(&self.upstream).await?;
         let mut answer = vec![0; 8192];
         let mut armed = false;
-        let mut last = loop {
-            tokio::select! {
-                read = server.read(&mut answer) => match read? {
-                    0 => return Ok(()),
-                    read => to_client.write_all(&answer[..read]).await?,
-                },
-                message = from_client.next() => {
-                    let Some(message) = message? else {
-                        return Ok(());
-                    };
-                    let text = String::from_utf8_lossy(&message);
-                    if armed && text.contains(self.trigger) && !self.spent.swap(true, Ordering::SeqCst)
-                    {
-                        break message;
+        loop {
+            let mut last = loop {
+                tokio::select! {
+                    read = server.read(&mut answer) => match read? {
+                        0 => return Ok(()),
+                        read => to_client.write_all(&answer[..read]).await?,
+                    },
+                    message = from_client.next() => {
+                        let Some(message) = message? else {
+                            return Ok(());
+                        };
+                        let text = String::from_utf8_lossy(&message);
+                        if armed && text.contains(self.trigger) && !self.spent.swap(true, Ordering::SeqCst)
+                        {
+                            break message;
+                        }
+                        armed |= text.contains(self.arming);
+                        server.write_all(&message).await?;
                     }
-                    armed |= text.contains(self.arming);
-                    server.write_all(&message).await?;
                 }
-            }
-        };
-        // The messages that prepare a statement are one request, which a `Sync` ends.
-        let mut kind = last[0];
-        while kind != b'Q' && kind != b'S' {
-            let Some(message) = from_client.next().await? else {
-                return Ok(());
             };
-            kind = message[0];
-            last.extend(message);
-        }
-        if self.last != Last::Held {
-            server.write_all(&last).await?;
-        }
-        if self.last != Last::Closed {
-            self.silence.notify_waiters();
-            from_client.listen(&self.sink).await;
-        }
-        Ok(())
-    }
-
-    /// A connection to the server, over TCP or a Unix socket as its settings say.
-    async fn connect(&self) -> io::Result<Box<dyn Socket>> {
-        let port = self.upstream.get_ports().first().copied().unwrap_or(5432);
-        match self.upstream.get_hosts().first() {
-            Some(Host::Tcp(host)) => {
-                let socket = TcpStream::connect((host.as_str(), port)).await?;
-                socket.set_nodelay(true)?;
-                Ok(Box::new(socket))
+            // The messages that prepare a statement are one request, which a `Sync` ends.
+            let mut kind = last[0];
+            while kind != b'Q' && kind != b'S' {
+                let Some(message) = from_client.next().await? else {
+                    return Ok(());
+                };
+                kind = message[0];
+                last.extend(message);
             }
-            Some(Host::Unix(dir)) => Ok(Box::new(
-                UnixStream::connect(dir.join(format!(".s.PGSQL.{port}"))).await?,
-            )),
-            None => Err(io::Error::other("the settings name no host")),
+            let last_kind = match self.turn {
+                Turn::Delay(delay) => {
+                    // The answer waits in the socket while nothing reads it; the trigger is spent,
+                    // so the loop passes everything on from now on.
+                    server.write_all(&last).await?;
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Turn::Silent(last_kind) => last_kind,
+            };
+            if last_kind != Last::Held {
+                server.write_all(&last).await?;
+            }
+            if last_kind != Last::Closed {
+                self.silence.notify_waiters();
+                from_client.listen(&self.sink).await;
+            }
+            return Ok(());
         }
+    }
+}
+
+/// A connection to the server of `upstream`, over TCP or a Unix socket as its settings say.
+async fn connect(upstream: &Config) -> io::Result<Box<dyn Socket>> {
+    let port = upstream.get_ports().first().copied().unwrap_or(5432);
+    match upstream.get_hosts().first() {
+        Some(Host::Tcp(host)) => {
+            let socket = TcpStream::connect((host.as_str(), port)).await?;
+            socket.set_nodelay(true)?;
+            Ok(Box::new(socket))
+        }
+        Some(Host::Unix(dir)) => Ok(Box::new(
+            UnixStream::connect(dir.join(format!(".s.PGSQL.{port}"))).await?,
+        )),
+        None => Err(io::Error::other("the settings name no host")),
     }
 }
 
@@ -326,11 +432,11 @@ async fn loopback(settings: &Config) -> (TcpListener, Config) {
     (listener, config)
 }
 
-/// What `heard` holds once a client has closed its connection.
-async fn once_closed(heard: &watch::Receiver<Heard>) -> Heard {
+/// What `heard` holds once `closed` clients have closed their connections.
+async fn once_closed(heard: &watch::Receiver<Heard>, closed: usize) -> Heard {
     heard
         .clone()
-        .wait_for(|heard| heard.closed > 0)
+        .wait_for(|heard| heard.closed >= closed)
         .await
         .expect("the server runs until the test ends")
         .clone()

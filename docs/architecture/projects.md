@@ -65,6 +65,8 @@ At start the leader reconciles the records of `mintswarm.yaml` with `projects::r
 
 Projects the file no longer names are left as they are, and keep their repositories.
 
+The transaction is a `LimitedTx` with a local lock wait of 10 s and an [answer limit](job-queue.md#the-postgres-store) of 30 s. A missing answer, or a lock wait that runs out, fails the start and closes the connection, which never goes back to the pool. A commit that got no answer may have happened; the next start writes only what still differs. While it runs, as while the migrations run, the start watches the leader lock: losing it ends the start with `LeaderLost` and closes the connection.
+
 ## Routing
 
 `ProjectRoutes` maps every repository a project names, by host and `owner/name` folded to ASCII lower case, to the project: its code repositories, its trackers' locators, its definitions and settings locations and its memory store. One project may name a repository in several roles; two projects naming one repository give `SharedRepository`, which names the repository and both projects.
