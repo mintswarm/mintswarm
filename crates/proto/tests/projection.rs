@@ -171,7 +171,7 @@ fn the_kind_table_covers_every_job_and_interaction_kind_exactly() {
         .chain(specified::<InteractionKind>().map(Kind::Interaction))
         .collect();
     assert_eq!(listed, all);
-    assert_eq!(TABLE.len(), 56);
+    assert_eq!(TABLE.len(), 57);
     for (kind, row) in TABLE {
         if let Value(value) = row {
             assert!(VALUES.contains(value), "{}", kind.as_str_name());
