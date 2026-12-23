@@ -1288,3 +1288,220 @@ async fn the_last_push_and_a_merge_are_read_from_the_results_after_the_log_is_pr
         "and plans no restart"
     );
 }
+
+/// A planning sequence whose review judges its plan and whose declared output copies it, a
+/// pushing `code`, a gate round, and a diff review guarded by one round past which a person
+/// decides at `cap`.
+const REVISIONS: &str = r#"
+actions:
+  wp:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+  rp:
+    impl: { kind: agent, agent: coder }
+    inputs: { subject: { kind: [plan] } }
+    outputs: { findings: review_result }
+    outcomes: [clean, change_request]
+    evidence: { subject: subject, pass: [clean] }
+  planning:
+    impl:
+      kind: sequence
+      calls:
+        - call: wp
+        - call: rp
+          with: { subject: wp:plan }
+    outputs: { plan: { kind: plan, from: wp:plan } }
+  code:
+    impl: { kind: agent, agent: coder }
+  g:
+    impl: { kind: agent, agent: coder }
+    outputs: { report: gate_report }
+  rd:
+    impl: { kind: agent, agent: coder }
+    outputs: { findings: review_result }
+    outcomes: [clean, change_request]
+    evidence: { subject: { provided: pr_diff }, pass: [clean] }
+  cap:
+    impl: { kind: human, who: { action: approve }, prompt: "Go on?" }
+    inputs: { findings: review_result }
+    outputs: { steer: steer }
+    outcomes: [continue, accept, stop]
+    evidence: { subject: findings, pass: [accept] }
+    outcome: { continue: [do_step], accept: [skip], stop: [stop] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: planning
+      - call: code
+        rounds:
+          - from: rd
+            max: 1
+            exceeded: [{ call: cap, with: { findings: rd:findings } }]
+      - call: g
+      - call: rd
+        outcome: { change_request: [{ restart: code }] }
+"#;
+
+/// A stored revision's facts, as the review log reads them.
+#[derive(Debug)]
+struct Facts {
+    id: String,
+    path: String,
+    output: String,
+    sha256: String,
+    data_kind: Option<String>,
+    job: Option<i64>,
+    attempt: Option<String>,
+    at_review_cap: bool,
+    judged: Option<(String, String)>,
+    refers_to: Option<String>,
+}
+
+/// Every stored revision's facts, in commit order.
+async fn revision_facts(world: &World) -> Vec<Facts> {
+    world
+        .admin
+        .query(
+            "SELECT revision_id::text, call_path, output, sha256, data_kind, job_id, attempt, \
+             at_review_cap, judged_kind, judged_revision, refers_to::text \
+             FROM mintswarm.run_revisions ORDER BY revision_id",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .into_iter()
+        .map(|row| {
+            let kind: Option<String> = row.get(8);
+            let revision: Option<String> = row.get(9);
+            Facts {
+                id: row.get(0),
+                path: row.get(1),
+                output: row.get(2),
+                sha256: row.get(3),
+                data_kind: row.get(4),
+                job: row.get(5),
+                attempt: row.get(6),
+                at_review_cap: row.get(7),
+                judged: kind.zip(revision),
+                refers_to: row.get(10),
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn stored_revisions_carry_their_facts() {
+    use crate::blob::BlobStore;
+    use mintswarm_domain::digest::sha256_hex;
+    use mintswarm_domain::pipeline::Name;
+    use mintswarm_domain::pipeline::load::Sha256;
+
+    let review = "verdict: changes_required\nfindings: []\n";
+    let gate = json!({
+        "round": 1, "commit": "c".repeat(40), "verdict": "passed", "passed": 1, "failed": 0,
+        "skipped": 0, "gates": [{ "name": "rust-test", "status": "passed" }],
+    })
+    .to_string();
+    let script = Script::default()
+        .pushes("p/code")
+        .document("p/planning/rp", "findings", review)
+        .document("p/rd", "findings", review)
+        .document("p/g", "report", &gate)
+        .outcome("p/planning/rp", "clean")
+        .outcome("p/rd", "change_request");
+    let mut world = World::start(REVISIONS).await;
+    let cap = world
+        .drive_to(&script, |job, _| World::is_human(job))
+        .await
+        .expect("the review cap asks a person");
+    let steer = b"text: go on\n".to_vec();
+    let sha = sha256_hex(&steer);
+    world
+        .writer
+        .blobs()
+        .put(&sha, &steer)
+        .await
+        .expect("the steer is stored");
+    let interaction = world.interaction_of(&cap.id).await;
+    let answered = world
+        .answer(
+            interaction,
+            "accept",
+            vec![(Name::parse("steer").expect("a name"), Sha256(sha.clone()))],
+        )
+        .await;
+    assert!(
+        matches!(answered, Written::Committed { .. }),
+        "{answered:?}"
+    );
+    assert_eq!(world.drive(&script, None).await, None);
+    assert!(world.run_row().await.ended_at.is_some(), "the run ends");
+
+    let facts = revision_facts(&world).await;
+    let find = |path: &str, output: &str| -> Vec<&Facts> {
+        facts
+            .iter()
+            .filter(|fact| fact.path == path && fact.output == output)
+            .collect()
+    };
+    // Every revision a job produced names the job and its attempt.
+    for fact in facts.iter().filter(|fact| fact.path != "p/planning") {
+        assert!(fact.job.is_some(), "{fact:?}");
+        if fact.output != "steer" {
+            assert!(fact.attempt.is_some(), "{fact:?}");
+        }
+    }
+    let plan = find("p/planning/wp", "plan");
+    assert_eq!(plan.len(), 1);
+    let plan_review = find("p/planning/rp", "findings");
+    assert_eq!(plan_review.len(), 1);
+    assert_eq!(
+        plan_review[0].judged,
+        Some(("plan".to_owned(), plan[0].sha256.clone())),
+        "the plan review judged the plan"
+    );
+    assert_eq!(plan_review[0].data_kind.as_deref(), Some("review_result"));
+    let copy = find("p/planning", "plan");
+    assert_eq!(
+        copy.len(),
+        1,
+        "the leaving sequence copies its plan: {facts:#?}"
+    );
+    assert_eq!(copy[0].job, None, "a copy has no job");
+    assert_eq!(copy[0].attempt, None);
+    assert_eq!(copy[0].refers_to.as_deref(), Some(plan[0].id.as_str()));
+    let gates = find("p/g", "report");
+    assert!(!gates.is_empty());
+    assert!(
+        gates
+            .iter()
+            .all(|fact| fact.data_kind.as_deref() == Some("gate_report"))
+    );
+    // Each diff review judged the head of the push before it; `accept` goes on past the second.
+    let diff_reviews = find("p/rd", "findings");
+    assert_eq!(diff_reviews.len(), 2, "{facts:#?}");
+    let pushed = |visit: u32| sha256_hex(format!("p/code@{visit}").as_bytes())[..40].to_owned();
+    assert_eq!(
+        diff_reviews[0].judged,
+        Some(("pr_diff".to_owned(), pushed(1))),
+        "the diff review judged the head its job ran on"
+    );
+    assert_eq!(
+        diff_reviews[1].judged,
+        Some(("pr_diff".to_owned(), pushed(2)))
+    );
+    // The person's answer: no attempt, at the review cap, and referring to the review.
+    let answers: Vec<&Facts> = facts.iter().filter(|fact| fact.output == "steer").collect();
+    assert_eq!(answers.len(), 1, "{facts:#?}");
+    let answer = answers[0];
+    assert_eq!(answer.job, Some(cap.id.0.parse().expect("an id")));
+    assert_eq!(answer.attempt, None, "a person's answer has no attempt");
+    assert!(answer.at_review_cap, "the answer is at the review cap");
+    assert_eq!(
+        answer.refers_to.as_deref(),
+        Some(diff_reviews[1].id.as_str()),
+        "it refers to the review it was given"
+    );
+}

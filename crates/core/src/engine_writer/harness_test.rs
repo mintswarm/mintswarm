@@ -702,8 +702,30 @@ impl World {
             | Finish::Refused { job } => Some(job.clone()),
             _ => None,
         };
+        // A call job whose invocation the write finishes: a result that is not a suspension.
+        let finishes = match &finish {
+            Finish::Leased { end, .. } => !matches!(end, JobResult::Suspended),
+            Finish::Observed { .. } | Finish::Exhausted { .. } => true,
+            _ => false,
+        };
+        let path = match (&ended, finishes) {
+            (Some(job), true) => self.paths().await.get(job).cloned(),
+            _ => None,
+        };
         let written = self.writer.write(&project(), &issue(), finish).await;
         if let Ok(Written::Committed { .. }) = &written {
+            if let (Some(job), Some(path)) = (&ended, &path) {
+                let stored = self
+                    .count(
+                        "run_results",
+                        &format!("job_id = {} AND call_path = '{path}'", job.0),
+                    )
+                    .await;
+                assert!(
+                    stored >= 1,
+                    "{path}: its result is in the commit that ends {job:?}"
+                );
+            }
             self.gone.extend(ended);
             self.check().await;
         }
