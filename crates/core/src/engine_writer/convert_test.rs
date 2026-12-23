@@ -1,5 +1,5 @@
-//! The converters both ways: ids, a call job's payload, closing values, results' ends and the
-//! cause in an escalation's subject.
+//! The converters both ways: ids, a call job's payload, closing values, results' ends, the
+//! cause in an escalation's subject and the run a `pin`'s payload names.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::convert::{
     CallPayload, PrepareFrom, closing_of, closing_value, end_columns, engine_cause,
-    escalation_subject, prepare_payload, stored_run,
+    escalation_subject, pin_payload, prepare_payload, rematched_of, run_id, stored_run,
 };
 
 fn name(text: &str) -> Name {
@@ -135,4 +135,25 @@ fn a_prepare_payload_names_where_it_prepares_from() {
         json!({ "from": { "head": head.0 } })
     );
     assert_eq!(prepare_payload(&PrepareFrom::Pins), json!({}));
+}
+
+#[test]
+fn a_pins_payload_reads_back_the_run_it_names() {
+    let run = crate::runs::RunId(Uuid::now_v7());
+    let payload = pin_payload(Some(&run_id(run)));
+    assert_eq!(
+        rematched_of(&payload).expect("the payload reads"),
+        Some(run)
+    );
+    assert_eq!(
+        rematched_of(&pin_payload(None)).expect("the payload reads"),
+        None
+    );
+    for malformed in [
+        json!({ "rematched": "not-a-run" }),
+        json!({ "rematched": run.0.simple().to_string() }),
+        json!({ "rematched": 7 }),
+    ] {
+        assert!(rematched_of(&malformed).is_err(), "{malformed}");
+    }
 }
