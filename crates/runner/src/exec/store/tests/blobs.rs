@@ -106,3 +106,19 @@ fn put_repairs_a_corrupt_blob() {
     assert_eq!(store.get_blob(&id).unwrap(), b"hello");
     assert_eq!(mode_of(&path), 0o444);
 }
+
+#[test]
+fn a_blob_reader_reads_without_the_store_lock() {
+    let (_tmp, runner_dir) = fresh_runner_dir();
+    let store = std::sync::Mutex::new(open(&runner_dir, OutboxMode::Live).unwrap());
+    let id = store.lock().unwrap().put_blob(b"hello").unwrap();
+    let reader = {
+        let guard = store.lock().unwrap();
+        guard.blob_reader()
+    };
+    let _held = store.lock().unwrap();
+    assert_eq!(reader.get(&id).unwrap(), b"hello");
+    let missing = BlobId::of(b"absent");
+    let err = reader.get(&missing).unwrap_err();
+    assert!(matches!(err, StoreError::BlobMissing(_)), "{err:?}");
+}

@@ -9,6 +9,7 @@ use mintswarm_proto::runner::v1::{directive, hello_ack};
 
 use super::*;
 
+mod blobs;
 mod codec;
 mod outbox;
 
@@ -26,6 +27,7 @@ fn link() -> Link {
             push_guard: Duration::from_secs(40),
             store: None,
             tokens: None,
+            blobs: None,
         },
         None,
         SharedLog::new(std::io::sink()),

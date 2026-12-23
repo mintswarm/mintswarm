@@ -80,6 +80,43 @@
 //! batch ahead of the wire, so a heartbeat never waits behind the event window. A sender that
 //! cannot read the store ends its generation as lost, so the session reconnects.
 //!
+//! # Blob uploads
+//!
+//! The bytes the outbox's events name travel through the blob calls, not the stream: the
+//! uploader in the `blobs` module puts them beside the sender, on three triggers:
+//! [`Link::put_record`], and [`Link::report`] for an event that names blobs, once the append is
+//! done; each accepted generation, whose scan pages through the unacknowledged rows, 256 a page,
+//! each page in its own blocking call, and uploads the blobs of each page that names any; and a
+//! `NeedBlobs`, answered by uploading the named blobs with the fence of the event at its seq. A
+//! `Hello` always offers `need_blobs` in its `features`. The link never resends after a
+//! `NeedBlobs`: the plane releases the held event once its blob is put.
+//!
+//! Each batch is stat-ed with `StatBlobs`, then each blob the plane lacks is uploaded with
+//! `PutBlob`, at most two at once, both calls carrying the access token when the link has a
+//! token source. `StatBlobs` is bounded by the call timeout; so is each part `PutBlob` sends, so
+//! a plane that stops reading fails the upload, and so is the wait for the `PutBlob` answer once
+//! its last chunk is sent; the time an upload is held by a pause is not. A
+//! sha256 already in flight is left out of a batch and kept as a re-ask with that batch's fence,
+//! and an empty batch makes no call. A failure is logged and retried only on the next trigger:
+//! a re-ask made while the upload was in flight starts one fresh upload when it fails or is
+//! refused, and is dropped when it succeeds, so a failure never loops. A blob larger than the
+//! `max_blob_bytes` of the last `HelloAccepted` is not uploaded; before the first, no local limit
+//! applies and the plane's refusal fails the upload.
+//!
+//! The blob calls go over a connection of their own, the session's second channel, so their
+//! chunks never share a flow-control window with `Connect`, and blobs are read through a
+//! [`BlobReader`](crate::exec::store::BlobReader) outside the store's mutex, so a long read never
+//! holds back the receipts. Every `StatBlobsResponse` and `PutBlobResponse` goes through its
+//! receive check, and one that fails it, names a blob not asked for or a sha256 or size other
+//! than the one put, is refused and not acted on.
+//!
+//! Every outcome clears its sha256's in-flight mark before its count in [`BlobCounts`] moves,
+//! both under one mutex, so a reader that sees a count also sees the mark cleared. Every upload,
+//! scan and `NeedBlobs` task goes into one `JoinSet` behind the same mutex as a `closed` flag:
+//! each spawn checks the flag under it, and `Link::close` sets the flag and aborts every task
+//! under it, so no upload outlives the link's session or starts after it.
+//! [`Link::pause_next_upload`] and [`Link::blob_counts`] are test and diagnostic seams.
+//!
 //! # Receipts
 //!
 //! [`Link::heartbeat`] writes a `DirectiveReceipt{DELIVERED}` for each directive it hands over, in
@@ -101,6 +138,7 @@
 //! The log names only states, the plane's URL, counts, request ids and error classes: never a
 //! token or another secret value.
 
+mod blobs;
 mod codec;
 mod outbox;
 mod refresh;
@@ -126,6 +164,7 @@ use tonic::{Request, Streaming};
 use uuid::Uuid;
 use wire::{connect_request, connect_response, credential_request, credential_response, hello_ack};
 
+pub use blobs::{BlobCounts, UploadPause};
 use codec::{ConnectCodec, EventFrame, Lanes};
 pub use outbox::{HeartbeatFuture, OutboxError};
 use sender::Signal;
@@ -137,6 +176,9 @@ use crate::plane_auth::{AccessToken, AuthError, TokenSource};
 
 /// The path of the `Connect` call.
 const CONNECT_PATH: &str = "/mintswarm.runner.v1.RunnerService/Connect";
+
+/// The feature under which the plane asks for missing blobs with `NeedBlobs`.
+const NEED_BLOBS: &str = "need_blobs";
 
 /// Why a link call failed.
 #[derive(Debug, thiserror::Error)]
@@ -253,6 +295,9 @@ pub(super) struct LinkSettings {
     /// The access-token client of a joined runner, whose token every `Connect` carries and
     /// whose refreshed token goes to the open stream; `None` connects without a token.
     pub(super) tokens: Option<Arc<TokenSource>>,
+    /// The channel of the blob calls, a connection of their own; `None` puts them on the
+    /// stream's channel.
+    pub(super) blobs: Option<Channel>,
 }
 
 /// The answer a reader gives the open waiting for its `HelloAck`.
@@ -355,6 +400,8 @@ struct Shared {
     fallback_epoch: String,
     /// The last seq appended to the link outbox; it only rises.
     appended: watch::Sender<u64>,
+    /// The uploader of the blobs the outbox's events name.
+    uploads: blobs::Uploads,
 }
 
 /// The runner's link with the plane; see the module docs.
@@ -392,6 +439,7 @@ impl Link {
                 notify: Arc::new(Notify::new()),
                 fallback_epoch: Uuid::now_v7().to_string(),
                 appended,
+                uploads: blobs::Uploads::default(),
             }),
         }
     }
@@ -562,7 +610,9 @@ impl Link {
         &self,
         ev: wire::RunnerEvent,
     ) -> impl Future<Output = Result<(), LinkError>> + Send + 'static {
-        self.shared.append(move |tx| tx.append_link_event(&ev))
+        let wanted = blobs::named_blobs(&ev);
+        let append = self.shared.append(move |tx| tx.append_link_event(&ev));
+        self.shared.upload_after(append, wanted)
     }
 
     /// Stores `bytes` in the runner store's blob store under their sha256 and appends `ev`, the
@@ -579,10 +629,12 @@ impl Link {
     ) -> impl Future<Output = Result<(), LinkError>> + Send + 'static {
         let checked = outbox::names_record(&ev, &bytes)
             .then(|| {
-                self.shared.append(move |tx| {
+                let wanted = blobs::named_blobs(&ev);
+                let append = self.shared.append(move |tx| {
                     tx.put_blob(&bytes)?;
                     tx.append_link_event(&ev)
-                })
+                });
+                self.shared.upload_after(append, wanted)
             })
             .ok_or(LinkError::Outbox(OutboxError::RecordMismatch));
         async move { checked?.await }
@@ -704,8 +756,10 @@ impl Link {
     }
 
     /// Closes the link: the current generation ends as lost, its stream is dropped, its waiting
-    /// requests fail as disconnected, and no stream is opened again.
+    /// requests fail as disconnected, no stream is opened again, and every upload task is
+    /// aborted, none starting after it.
     pub(super) fn close(&self) {
+        self.shared.uploads.close();
         let stream = {
             let mut state = self.shared.lock();
             state.closed = true;
@@ -1016,6 +1070,9 @@ impl Shared {
             }
             Err(error) => return self.failed(number, LinkError::Outbox(error)),
         };
+        if !hello.features.iter().any(|feature| feature == NEED_BLOBS) {
+            hello.features.push(NEED_BLOBS.to_owned());
+        }
         hello.outbox_epoch = position.outbox_epoch;
         hello.first_unacked_seq = position.first_unacked_seq;
         hello.last_seq = position.last_seq;
@@ -1233,6 +1290,15 @@ impl Shared {
                 self.signal(number, Signal::Resend(resend.from));
                 None
             }
+            Body::NeedBlobs(need) => {
+                self.log(format_args!(
+                    "the plane needs {} blobs for seq {}",
+                    need.sha256.len(),
+                    need.seq
+                ));
+                self.start_need_blobs(need.seq, need.sha256);
+                None
+            }
             Body::Reauthenticated(answer) => {
                 let expires_at = answer.expires_at.map_or(0, |at| at.seconds);
                 self.log(format_args!(
@@ -1323,6 +1389,11 @@ impl Shared {
         };
         for _ in 0..queued {
             self.notify.notify_one();
+        }
+        if current {
+            self.uploads
+                .limit(accepted.limits.map_or(0, |limits| limits.max_blob_bytes));
+            self.start_scan(number);
         }
         // A stream no longer current, abandoned by its open or dropped by `close`, is never
         // opened: its open sees the reply dropped and answers disconnected.

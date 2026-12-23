@@ -90,8 +90,7 @@ fn put_blob_request(at: &At<'_>, m: &PutBlobRequest) -> Checked {
         put_blob_request::Part::Header(header) => {
             let at = at.child("part.header");
             at.sha256("sha256", &header.sha256)?;
-            at.id("attempt_id", &header.attempt_id)?;
-            at.non_zero("lease_epoch", header.lease_epoch)?;
+            blob_fence(&at, &header.attempt_id, header.lease_epoch)?;
             at.required::<BlobPurpose>("purpose", header.purpose)?;
             Ok(())
         }
@@ -530,6 +529,17 @@ fn runner_fence(at: &At<'_>, m: &RunnerEvent) -> Checked {
         .find_map(|(&s, name)| (!s).then_some(name))
         .unwrap_or("lease_epoch");
     Err(at.fail(empty, Rule::PartialFence))
+}
+
+/// A blob header carries the fence of the event that names the blob, or none
+/// of it for a runner-level event's blob.
+fn blob_fence(at: &At<'_>, attempt_id: &str, lease_epoch: u64) -> Checked {
+    match (attempt_id.is_empty(), lease_epoch == 0) {
+        (true, true) => Ok(()),
+        (false, false) => at.id("attempt_id", attempt_id),
+        (true, false) => Err(at.fail("attempt_id", Rule::PartialFence)),
+        (false, true) => Err(at.fail("lease_epoch", Rule::PartialFence)),
+    }
 }
 
 // Received by the runner.

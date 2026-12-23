@@ -152,7 +152,7 @@ message PutBlobRequest {
   }
 }
 
-// What an uploaded blob is, and the attempt that uploads it.
+// What an uploaded blob is, and the attempt that uploads it, if any.
 message PutBlobHeader {
   // The blob's sha256, which the plane checks as it stores the bytes.
   string sha256 = 1;
@@ -160,9 +160,11 @@ message PutBlobHeader {
   uint64 size = 2;
   // The blob's media type.
   string media_type = 3;
-  // The fence's attempt.
+  // The fence's attempt; empty, with `lease_epoch` 0, for the blob of a
+  // runner-level event.
   string attempt_id = 4;
-  // The fence's lease epoch.
+  // The fence's lease epoch; 0, with `attempt_id` empty, for the blob of a
+  // runner-level event.
   uint64 lease_epoch = 5;
   // What the blob is for.
   BlobPurpose purpose = 6;
