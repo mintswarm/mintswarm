@@ -97,6 +97,7 @@ const TABLE: &[(Kind, KindProjection)] = &[
     (Kind::Job(JobKind::AgentCall), NotProjected),
     (Kind::Job(JobKind::CommandCall), NotProjected),
     (Kind::Job(JobKind::BuiltinCall), NotProjected),
+    (Kind::Job(JobKind::CancelPath), NotProjected),
     (Kind::Interaction(InteractionKind::Capacity), NotProjected),
     (Kind::Interaction(InteractionKind::HumanCall), NotProjected),
     (Kind::Interaction(InteractionKind::Assumption), NotProjected),

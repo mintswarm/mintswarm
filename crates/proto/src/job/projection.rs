@@ -130,6 +130,7 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | JobKind::AgentCall
             | JobKind::CommandCall
             | JobKind::BuiltinCall
+            | JobKind::CancelPath
             | JobKind::Unspecified => NotProjected,
         },
         Kind::Interaction(kind) => match kind {
