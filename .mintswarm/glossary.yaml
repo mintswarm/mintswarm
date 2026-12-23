@@ -2271,8 +2271,8 @@ terms:
   - term: "continued grant"
     definition: >-
       A lease that a console session receives in the transaction that completes its job, on a
-      runner job of the same work item that is ready, that nothing blocks and that no live
-      runner fits.
+      runner job of the same work item that is ready, that nothing blocks, that no live runner
+      fits, and that is not a bound job of a run whose home runner stands.
     kind: "project"
     see: ["lease", "session executor", "directive"]
     not: ["continuation"]
@@ -3465,11 +3465,11 @@ terms:
 
   - term: "home runner"
     definition: >-
-      The runner that holds a pipeline run's worktree and unpushed commits, to which the run's
-      bound jobs are tied. The runner that takes the run's prepare becomes it, and a failover
-      restart clears it.
+      The runner that holds an active pipeline run's worktree and unpushed commits, to which the
+      run's bound jobs are tied. The runner that takes the run's first bound job, normally its
+      prepare, becomes it. A console session never does, and a failover restart clears it.
     kind: "project"
-    see: ["pipeline run", "failover restart"]
+    see: ["pipeline run", "failover restart", "bound job"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
 
   - term: "held event"
@@ -3508,3 +3508,12 @@ terms:
     kind: "project"
     see: ["engine step", "pipeline run", "run fence", "locked transaction"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "bound job"
+    definition: >-
+      A job of a pipeline run that must run on the run's home runner, where its worktree and
+      unpushed commits are: a command job, a runner built-in, a prepare, or an agent job whose
+      agent declares the edit capability. A read-only agent job is not bound.
+    kind: "project"
+    see: ["home runner", "pipeline run"]
+    refs: ["docs/architecture/job-queue.md#assignment"]
