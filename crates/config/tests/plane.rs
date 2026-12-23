@@ -63,6 +63,8 @@ secret_store:
     store: file
     service: mintswarm-secret-store
     account: plane
+installation:
+  config_repository: mintswarm/mintswarm
 projects:
   - project_id: mintswarm
     name: Mintswarm
@@ -319,6 +321,11 @@ fn full_document_loads() {
     .expect("a valid record");
     assert_eq!(config.projects.len(), 2);
     assert_eq!(config.projects[0], mintswarm);
+    assert_eq!(
+        config.installation.config_repository.as_deref(),
+        Some("mintswarm/mintswarm")
+    );
+    assert_eq!(config.installation.public_origin, "http://127.0.0.1:8080");
 }
 
 #[test]
