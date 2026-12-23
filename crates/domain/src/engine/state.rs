@@ -479,7 +479,7 @@ pub struct LiveJob {
     /// What it does.
     pub work: LiveWork,
     /// Why the engine raised it, for an escalation the engine raised with a cause, as its
-    /// payload holds it; `None` for any other job.
+    /// interaction record's subject holds it; `None` for any other job.
     pub cause: Option<Cause>,
     /// The jobs it blocks.
     pub blocks: Vec<JobId>,
