@@ -289,7 +289,8 @@ impl Inputs<'_> {
             .next_pass(target);
         set_state(plan, frame, state);
         walk.endings().clear(plan, frame)?;
-        let position = usize::try_from(target).map_err(|_| GuardError::PositionOutOfRange(0))?;
+        let position =
+            usize::try_from(target).map_err(|_| GuardError::PositionOutOfRange(usize::MAX))?;
         walk.run(
             plan,
             Item::Site {

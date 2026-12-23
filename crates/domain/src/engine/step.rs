@@ -932,10 +932,10 @@ impl<'a> Inputs<'a> {
         Ok(false)
     }
 
-    /// The end phase, after the walk, a late job's end or an escalation's answer, in this order:
-    /// the escalation of a failed rewind, with its rerun planned behind it; the next rewind chain,
-    /// when none is running and no unanswered escalation of a failed run names it; the edges by which the running chain holds back what waits for it;
-    /// the releases of the `assign` resources that are due; the edges into each `assign` job the
+    /// The end phase, after the walk, a late job's end, an escalation's answer or a failover, in
+    /// this order: the escalation of a failed rewind, with its rerun planned behind it; the next
+    /// rewind chain, when none is running and no unanswered escalation of a failed run names it;
+    /// the edges by which the running chain holds back what waits for it; the releases of the `assign` resources that are due; the edges into each `assign` job the
     /// plan inserts; and, while the run is closing, [`super::Endings::close`].
     ///
     /// `finished` is the live job whose end the step handles, and `failed` the rewind chain that a
