@@ -250,19 +250,26 @@ impl World {
             gone: Vec::new(),
             visits: BTreeMap::new(),
         };
-        world.enter(&pin, Vec::new()).await;
+        world.enter(&pin, Vec::new(), "p", &[]).await;
         world
     }
 
-    /// Admits a run with `lineage` and enters it through `engine::entry` in the plan that ends
-    /// `pin`. A rematched run, the last of `lineage`, is the entry's previous run.
-    pub(super) async fn enter(&mut self, pin: &JobId, lineage: Vec<runs::RunId>) {
+    /// Admits a run of `pipeline` with `lineage` and enters it through `engine::entry` in the plan
+    /// that ends `pin`, for an issue with `labels`. A rematched run, the last of `lineage`, is the
+    /// entry's previous run.
+    pub(super) async fn enter(
+        &mut self,
+        pin: &JobId,
+        lineage: Vec<runs::RunId>,
+        pipeline: &str,
+        labels: &[&str],
+    ) {
         let (run, _) = PgRuns::new(self.queue.clone())
             .admit(
                 &NewRun {
                     project: project(),
                     issue: issue(),
-                    pipeline: "p".to_owned(),
+                    pipeline: pipeline.to_owned(),
                     definitions_digest: "0".repeat(64),
                     program_sha256: self.program.sha256(),
                     trigger_kind: TriggerKind::Issue,
@@ -294,6 +301,7 @@ impl World {
             })
             .collect();
         let entering = pin.clone();
+        let labels: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
         let entered = self
             .write_plan(
                 move |program, loaded| {
@@ -301,7 +309,7 @@ impl World {
                         run: loaded.state.run.clone(),
                         issue: IssueFacts {
                             type_: "Task".to_owned(),
-                            labels: Vec::new(),
+                            labels: labels.clone(),
                             trusted: true,
                         },
                         lineage: &earlier,

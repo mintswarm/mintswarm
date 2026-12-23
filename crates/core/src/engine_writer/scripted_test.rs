@@ -1505,3 +1505,140 @@ async fn stored_revisions_carry_their_facts() {
         "it refers to the review it was given"
     );
 }
+
+/// In `p`, `w` writes a plan and `a` can `rematch`; in `q`, which a label selects, `need` reads
+/// `w`'s plan of the run the rematch ended.
+const PREVIOUS: &str = r#"
+actions:
+  w:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+  a:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, again]
+    outcome: { again: [rematch] }
+  b:
+    impl: { kind: agent, agent: coder }
+  need:
+    impl: { kind: agent, agent: coder }
+    inputs: { plan: plan }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: w
+      - call: a
+  q:
+    trigger: { issue: { type: Task, labels: [again] } }
+    state: implementing
+    calls:
+      - call: b
+      - call: need
+        with: { plan: { provided: previous_run, ref: "w:plan" } }
+"#;
+
+#[tokio::test]
+async fn a_previous_run_binding_gets_the_rematched_runs_latest_revision() {
+    let script = Script::default().outcome("p/a", "again");
+    let mut world = World::start(PREVIOUS).await;
+    assert_eq!(world.drive(&script, None).await, None);
+    let first = world.run;
+    let closed = world.run_row().await;
+    assert_eq!(closed.outcome.as_deref(), Some("rematched"));
+    let result: String = world
+        .admin
+        .query_one(
+            "SELECT result_id::text FROM mintswarm.run_results \
+             WHERE run_id = $1 AND call_path = 'p/w'",
+            &[&first.0],
+        )
+        .await
+        .expect("w's result is stored")
+        .get(0);
+    let (latest, sha): (String, String) = {
+        let row = world
+            .admin
+            .query_one(
+                "SELECT revision_id::text, sha256 FROM mintswarm.run_revisions \
+                 WHERE run_id = $1 AND call_path = 'p/w'",
+                &[&first.0],
+            )
+            .await
+            .expect("w's plan is stored");
+        (row.get(0), row.get(1))
+    };
+    // A job of `w` that came late in that run, at a greater pass, with its revision. Its ids
+    // follow the original's within the same millisecond, so later ids still follow them.
+    let after = |id: &str| format!("{}ffffffffffff", &id[..id.len() - 12]);
+    let late = after(&latest);
+    world
+        .admin
+        .execute(
+            "INSERT INTO mintswarm.run_revisions \
+             (run_id, frame_id, call_path, output, pass, kind, sha256, validity, recorded_at, \
+              revision_id, data_kind, job_id, attempt, place) \
+             SELECT run_id, frame_id, call_path, output, pass + 1, kind, repeat('e', 64), \
+                    'invalidated', recorded_at + interval '1 second', $2::text::uuid, data_kind, \
+                    job_id + 1000, attempt, jsonb_set(place, '{pass}', to_jsonb(pass + 1)) \
+             FROM mintswarm.run_revisions WHERE run_id = $1 AND call_path = 'p/w'",
+            &[&first.0, &late],
+        )
+        .await
+        .expect("the late revision is stored");
+    world
+        .admin
+        .execute(
+            "INSERT INTO mintswarm.run_results \
+             (result_id, run_id, frame_id, call_path, pass, place, job_id, attempt, status, \
+              outcome, cause, read_revisions, produced_revisions, made_resources, facts, late, \
+              recorded_at) \
+             SELECT $3::text::uuid, run_id, frame_id, call_path, \
+                    pass + 1, jsonb_set(place, '{pass}', to_jsonb(pass + 1)), job_id + 1000, attempt, status, outcome, cause, \
+                    read_revisions, ARRAY[$2::text::uuid], made_resources, facts, true, \
+                    recorded_at + interval '1 second' \
+             FROM mintswarm.run_results WHERE run_id = $1 AND call_path = 'p/w'",
+            &[&first.0, &late, &after(&result)],
+        )
+        .await
+        .expect("the late result is stored");
+    let pin = world
+        .live_of(Kind::Job(JobKind::Pin))
+        .await
+        .pop()
+        .expect("the rematch pins again");
+    world.enter(&pin.id, vec![first], "q", &["again"]).await;
+    assert_ne!(world.run, first, "a new run is active");
+    // The new run's `a` ends as an ordinary job, and the writer plans `need` after it.
+    let need = world
+        .drive_to(&script, |_, path| path == Some("q/need"))
+        .await
+        .expect("need is ready");
+    let bound = need.payload["bindings"].to_string();
+    assert!(
+        bound.contains(&sha),
+        "need binds the latest revision: {bound}"
+    );
+    assert!(
+        !bound.contains(&"e".repeat(64)),
+        "never the late one: {bound}"
+    );
+    let path = world.paths().await.get(&need.id).cloned();
+    world.end_scripted(&need, path.as_deref(), &script).await;
+    let read: String = world
+        .admin
+        .query_one(
+            "SELECT read_revisions::text FROM mintswarm.run_results \
+             WHERE run_id = $1 AND call_path = 'q/need'",
+            &[&world.run.0],
+        )
+        .await
+        .expect("need's result is stored")
+        .get(0);
+    assert_eq!(
+        read,
+        format!("{{{latest}}}"),
+        "its result reads the rematched run's revision"
+    );
+    assert!(world.run_row().await.ended_at.is_some());
+}
