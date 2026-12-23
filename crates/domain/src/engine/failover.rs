@@ -187,6 +187,7 @@ impl Inputs<'_> {
             LiveWork::Interaction(_)
             | LiveWork::Release
             | LiveWork::AwaitMerged
+            | LiveWork::CancelPath
             | LiveWork::Other => Ok(None),
         }
     }

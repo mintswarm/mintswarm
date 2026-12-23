@@ -841,6 +841,7 @@ fn a_cancelled_transfer_holds_its_resets_through_a_read_back() {
                     Some(Closing {
                         ending: RunEnding::Stopped,
                         heir: None,
+                        worktree_lost: false,
                     })
                 );
                 assert_eq!(drive.closed, None);
@@ -989,6 +990,7 @@ fn cannot_proceed_at_the_cap_of_plan_hands_the_draft_pr_to_the_escalation() {
         Some(Closing {
             ending: RunEnding::Failed,
             heir: Some(heir.clone()),
+            worktree_lost: false,
         })
     );
     let resource = drive
@@ -1580,6 +1582,7 @@ fn a_closing_run_refuses_an_unwaited_escalation_answer() {
     drive.state.closing = Some(Closing {
         ending: RunEnding::Failed,
         heir: Some(Owner::Interaction(escalation.clone())),
+        worktree_lost: false,
     });
     for answer in [EscalationAnswer::Continue, EscalationAnswer::Steer] {
         assert_eq!(drive.answer(&escalation, answer), Planned::Closing);
@@ -1621,6 +1624,7 @@ fn continue_and_steer_reopen_a_kept_job_while_closing() {
         drive.state.closing = Some(Closing {
             ending: RunEnding::Stopped,
             heir: None,
+            worktree_lost: false,
         });
         let Planned::Plan(plan) = drive.answer(&escalation, answer) else {
             panic!("the answer is refused");
@@ -1665,6 +1669,7 @@ fn fix_restarts_a_after_x_and_stops_after_y_across_a_read_back() {
                 Some(Closing {
                     ending: RunEnding::Stopped,
                     heir: None,
+                    worktree_lost: false,
                 })
             ),
         }
@@ -1725,6 +1730,7 @@ fn an_enclosing_handler_that_passes_up_ends_as_run_endings_2() {
         Some(Closing {
             ending: RunEnding::Failed,
             heir: Some(Owner::Interaction(JobRef::New(escalation))),
+            worktree_lost: false,
         })
     );
     assert!(

@@ -812,7 +812,7 @@ impl<'a> Inputs<'a> {
     fn spent(&self, plan: &mut Plan, job: &JobId) -> Result<(), StepError> {
         let live = self.live(job)?;
         match live.work {
-            LiveWork::Prepare | LiveWork::AwaitMerged | LiveWork::Other => {}
+            LiveWork::Prepare | LiveWork::AwaitMerged | LiveWork::CancelPath | LiveWork::Other => {}
             LiveWork::Call { .. } => return Err(StepError::InCall(job.clone())),
             LiveWork::Interaction(_) | LiveWork::Release => {
                 return Err(StepError::UnknownJob(job.clone()));

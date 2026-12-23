@@ -661,7 +661,11 @@ impl<'a> Endings<'a> {
                     }
                     own.clone()
                 }
-                LiveWork::Prepare | LiveWork::Release | LiveWork::AwaitMerged | LiveWork::Other => {
+                LiveWork::Prepare
+                | LiveWork::Release
+                | LiveWork::AwaitMerged
+                | LiveWork::CancelPath
+                | LiveWork::Other => {
                     continue;
                 }
             };

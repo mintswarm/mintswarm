@@ -512,6 +512,7 @@ fn a_root_exit_hands_the_root_frames_resources_to_the_work_item() {
         Some(Closing {
             ending: RunEnding::Exit(outcome("done")),
             heir: Some(Owner::WorkItem),
+            worktree_lost: false,
         })
     );
     // The assignment is due for release, so the run stays closing.
@@ -544,6 +545,7 @@ fn a_root_exit_settles_the_inner_frames_and_ends_the_roots_calls() {
         Some(Closing {
             ending: RunEnding::Exit(outcome("done")),
             heir: Some(Owner::WorkItem),
+            worktree_lost: false,
         })
     );
 }
@@ -635,6 +637,7 @@ fn an_uncaught_status_hands_everything_to_the_engines_escalation() {
         Some(Closing {
             ending: RunEnding::Failed,
             heir: Some(new_owner(0)),
+            worktree_lost: false,
         })
     );
     assert_eq!(run.plan.closed, Some(RunEnding::Failed));
@@ -685,6 +688,7 @@ fn a_stop_after_an_escalate_hands_everything_over_and_fails() {
         Some(Closing {
             ending: RunEnding::Failed,
             heir: Some(live_owner("escalation")),
+            worktree_lost: false,
         })
     );
     // The assignment is due for release, so the run stays closing.
@@ -879,6 +883,7 @@ fn a_rematch_with_nothing_to_undo_closes_and_pins_again() {
         Some(Closing {
             ending: RunEnding::Rematched,
             heir: None,
+            worktree_lost: false,
         })
     );
     assert_eq!(run.plan.closed, Some(RunEnding::Rematched));
@@ -922,6 +927,7 @@ fn a_rematch_with_something_to_undo_stays_open() {
         Some(Closing {
             ending: RunEnding::Rematched,
             heir: None,
+            worktree_lost: false,
         })
     );
     assert_eq!(run.plan.closed, None);
@@ -988,6 +994,7 @@ fn each_ending_settles_the_table_outcome_and_leaves_a_release_blocker() {
         Some(Closing {
             ending: RunEnding::Stopped,
             heir: None,
+            worktree_lost: false,
         })
     );
     assert_eq!(stopped.plan.closed, None);
@@ -1069,6 +1076,7 @@ fn an_ending_refuses_a_run_that_is_closing() {
     stored.state.closing = Some(Closing {
         ending: RunEnding::Stopped,
         heir: None,
+        worktree_lost: false,
     });
     refused(&stored, &EndingError::Closing, "in the state");
 
@@ -1076,6 +1084,7 @@ fn an_ending_refuses_a_run_that_is_closing() {
     planned.plan.closing = Some(Closing {
         ending: RunEnding::Failed,
         heir: Some(live_owner("escalation")),
+        worktree_lost: false,
     });
     refused(&planned, &EndingError::Closing, "in the plan");
 }
@@ -1103,6 +1112,7 @@ fn close_closes_a_stored_closing_run_with_nothing_left() {
     run.state.closing = Some(Closing {
         ending: RunEnding::Failed,
         heir: Some(Owner::Interaction(job("escalation"))),
+        worktree_lost: false,
     });
 
     let closed = run.rules(|rules, plan| rules.close(plan)).unwrap();
@@ -1139,6 +1149,7 @@ fn close_waits_for_a_call_job_the_plan_inserts() {
     run.state.closing = Some(Closing {
         ending: RunEnding::Rematched,
         heir: None,
+        worktree_lost: false,
     });
     let mut planned = run.clone();
     // A rewind chain's call, which the same step has planned.

@@ -962,7 +962,10 @@ impl<'p> Drive<'p> {
                 PlannedWork::Escalation { .. } => {
                     LiveWork::Interaction(Some(InteractionKind::Escalation))
                 }
-                PlannedWork::Cancelled => LiveWork::Interaction(Some(InteractionKind::Cancelled)),
+                PlannedWork::Cancelled { .. } => {
+                    LiveWork::Interaction(Some(InteractionKind::Cancelled))
+                }
+                PlannedWork::CancelPath => LiveWork::CancelPath,
                 PlannedWork::Prepare { .. } => LiveWork::Prepare,
                 PlannedWork::Pin { .. } => LiveWork::Other,
                 PlannedWork::AwaitMerged => LiveWork::AwaitMerged,
@@ -1087,6 +1090,7 @@ impl<'p> Drive<'p> {
             self.state.closing = Some(Closing {
                 ending: closing.ending.clone(),
                 heir: closing.heir.as_ref().map(owner_of),
+                worktree_lost: closing.worktree_lost,
             });
         }
         if let Some(ending) = &plan.closed {

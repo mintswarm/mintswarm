@@ -126,6 +126,7 @@ impl<'a> Endings<'a> {
         plan.closing = Some(Closing {
             ending: RunEnding::Exit(outcome.clone()),
             heir: Some(Owner::WorkItem),
+            worktree_lost: false,
         });
         if self.awaits_merge(&self.view(plan)) {
             let index = plan.jobs.len();
@@ -185,6 +186,7 @@ impl<'a> Endings<'a> {
         plan.closing = Some(Closing {
             ending: RunEnding::Failed,
             heir: Some(heir),
+            worktree_lost: false,
         });
         self.close_in(plan)
     }
@@ -197,7 +199,11 @@ impl<'a> Endings<'a> {
         let mut frames = vec![root];
         frames.extend(self.below(&view, &frames[0]));
         self.end_frames(plan, &frames, FrameStatus::Abandoned)?;
-        plan.closing = Some(Closing { ending, heir: None });
+        plan.closing = Some(Closing {
+            ending,
+            heir: None,
+            worktree_lost: false,
+        });
         Ok(())
     }
 
