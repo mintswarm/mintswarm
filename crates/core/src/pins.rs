@@ -27,7 +27,7 @@
 //!   together, the one way pins move. Both stamp `pinned_at` with the plane's clock.
 //!   [`PgPins::clear`] removes all of them, so that the next `pin` job takes them afresh; a
 //!   caller that clears adds that job in the same transaction. Every statement is in
-//!   `pins/sql.rs`. [`PgPins::get_in`] reads them in a caller's locked transaction.
+//!   `pins/sql.rs`. `PgPins::get_in` reads them in a caller's locked transaction.
 //! - **The definitions digest.** [`definitions_digest`] is the sha256 a pipeline run pins as the
 //!   content of its definitions, computed from the rows alone, without commits, so equal content
 //!   gives an equal digest and the stored rows give the digest of the rows written.
@@ -1576,13 +1576,14 @@ fn in_digest(row: &ConfigRow) -> bool {
 /// The definitions digest of a work item's pin rows `rows`: the lower-case hex sha256 that a
 /// pipeline run pins as the content of its definitions (`pipeline_runs.definitions_digest`).
 ///
-/// It covers the rows [`in_digest`] selects, sorted bytewise by stored location name and then by
-/// document, whatever the order of `rows`. The input it hashes is the line
-/// `mintswarm definitions digest v1`, then for each row the location name and the document, each
-/// as a big-endian `u32` length and its UTF-8 bytes, and then `0x00` for an absent row or `0x01`
-/// followed by the 64 hex characters of its sha256. Commits and paths are left out, so the same
-/// content at another commit gives the same digest, and the rows read back from the store give
-/// the digest of the rows written.
+/// It covers every row of the definitions location, present or absent, and the settings rows the
+/// program is compiled against, `settings.yaml` and each `repository-settings/*.yaml`, sorted
+/// bytewise by stored location name and then by document, whatever the order of `rows`. The input
+/// it hashes is the line `mintswarm definitions digest v1`, then for each row the location name
+/// and the document, each as a big-endian `u32` length and its UTF-8 bytes, and then `0x00` for an
+/// absent row or `0x01` followed by the 64 hex characters of its sha256. Commits and paths are
+/// left out, so the same content at another commit gives the same digest, and the rows read back
+/// from the store give the digest of the rows written.
 pub fn definitions_digest(rows: &[ConfigRow]) -> String {
     let mut covered: Vec<(&str, &str, Option<&str>)> = rows
         .iter()
