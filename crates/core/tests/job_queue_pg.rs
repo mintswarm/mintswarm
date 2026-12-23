@@ -2581,6 +2581,12 @@ const EFFECT_KIND_UP: &str =
 const EFFECT_KIND_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261220143505_effect_service_kind.down.sql");
 
+/// The migration that adds the SecretStore's versioned entries, `secret_versions`.
+const SECRET_STORE_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261223071137_secret_store.up.sql");
+const SECRET_STORE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261223071137_secret_store.down.sql");
+
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
 const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
@@ -2704,6 +2710,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        SECRET_STORE_DOWN,
+        "the SecretStore's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         EFFECT_KIND_DOWN,
@@ -2948,6 +2960,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the effect service kind's up migration",
     )
     .await;
+    run_migration(&admin, SECRET_STORE_UP, "the SecretStore's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
