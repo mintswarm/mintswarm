@@ -12,7 +12,8 @@
 //!   public read is one read-only snapshot without the lock. The ten forms in
 //!   `runs/transaction.rs` read in the caller's locked transaction and see its writes. Every
 //!   statement is in `runs/sql.rs`.
-//! - **Ids.** Run, frame and resource ids are UUIDv7s minted here. A pending event's id, a
+//! - **Ids.** Run, frame and resource ids are UUIDv7s. Frame and resource ids are minted here;
+//!   [`PgRuns::admit`] mints a run's id, and `PgRuns::admit_in` takes the one its caller mints. A pending event's id, a
 //!   revision's and a result's are [`watch::next_id`] of the newest stored one of their kind,
 //!   read in the same locked transaction, so each sorts in commit order by id even when the clock
 //!   steps back.
@@ -38,7 +39,9 @@
 //! - **Resources.** A run writes the resources a frame of it owns, and those its work item
 //!   owns, whichever run created them: it moves them to a frame of it, an interaction job or
 //!   the work item, and retires them, which deletes their rows. It also moves a resource it
-//!   created from an interaction to a frame of it. Writes after a run has ended, the cancel
+//!   created from an interaction to a frame of it. For no run, `PgRuns::move_item_resource_in`
+//!   moves a work item's resource to an interaction of the item, refused while any run owns the
+//!   item's key. Writes after a run has ended, the cancel
 //!   path's rewind and an interaction's release, are the engine's (#1250, #1253).
 //! - **Uninterpreted values.** Held resets, a run's trigger subject and closing value, a frame's
 //!   `entered_by`, the call place of a revision and of a result, a result's cause and facts, a
@@ -581,6 +584,9 @@ pub enum PgRunsError {
         "the row written is not there or not the run's, or the revision it refers to is not there"
     )]
     NotFound,
+    /// A run owns the work item's key, so an item-scoped write is refused.
+    #[error("a run owns the work item's key")]
+    ItemOwned,
     /// The owner key given to `admit` is not the run's: another project's, or a work item key
     /// naming another issue.
     #[error("the owner key is not the run's subject")]
@@ -610,6 +616,7 @@ impl TxFailure for PgRunsError {
             Self::OutOfRange(_)
             | Self::Fenced
             | Self::NotFound
+            | Self::ItemOwned
             | Self::KeyMismatch
             | Self::Id(_) => true,
         }
@@ -1286,15 +1293,18 @@ impl PgRuns {
         owner: &OwnerKey,
         limit: Option<&LimitKey>,
     ) -> Result<Option<(RunId, RunFence)>, PgRunsError> {
-        self.locked(async |tx| Self::admit_in(tx, run, owner, limit).await)
+        let id = RunId(Uuid::now_v7());
+        self.locked(async |tx| Self::admit_in(tx, id, run, owner, limit).await)
             .await
     }
 
-    /// [`PgRuns::admit`] in the caller's `tx`. `None` means that nothing of the admission was
+    /// [`PgRuns::admit`] in the caller's `tx`, inserting the run under `id`, a UUIDv7 the caller
+    /// mints. `None` means that nothing of the admission was
     /// written; what the caller wrote before it stays, so a caller that needs the run turns
     /// `None` into an error.
     pub(crate) async fn admit_in(
         tx: &LockedTx,
+        id: RunId,
         run: &NewRun,
         owner: &OwnerKey,
         limit: Option<&LimitKey>,
@@ -1306,7 +1316,7 @@ impl PgRuns {
         }
         let key = KeyColumns::owner(owner)?;
         let limit = limit.map(KeyColumns::limit).transpose()?;
-        let id = Uuid::now_v7();
+        let id = id.0;
         let issue = bigint(run.issue.0, "issue")?;
         let trigger_kind = trigger_name(run.trigger_kind);
         let subject = json_text(&run.trigger_subject);
@@ -1925,6 +1935,39 @@ impl PgRuns {
             &columns.with(&[&resource.0, &kind, &frame, &interaction]),
         )
         .await
+    }
+
+    /// Moves `resource`, which the work item of `project` and `issue` owns, to the live
+    /// interaction job `interaction` of the same work item, for no run: the move of an
+    /// escalation that entry plans. It writes only while no run owns the item's key, in any
+    /// group, and answers [`PgRunsError::ItemOwned`] otherwise; a resource the work item does not
+    /// own, and a job that is not a live interaction of the item, are [`PgRunsError::NotFound`].
+    /// Either writes nothing.
+    pub(crate) async fn move_item_resource_in(
+        tx: &LockedTx,
+        project: &ProjectId,
+        issue: &IssueNumber,
+        resource: ResourceId,
+        interaction: &JobId,
+    ) -> Result<(), PgRunsError> {
+        let number = bigint(issue.0, "issue")?;
+        let job = job_key(interaction, "interaction job")?;
+        let row = tx
+            .query_one(
+                sql::MOVE_ITEM_RESOURCE,
+                &[&project.0, &number, &resource.0, &job],
+            )
+            .await?;
+        let owned: bool = get(&row, 0)?;
+        let target: bool = get(&row, 1)?;
+        let written: bool = get(&row, 2)?;
+        if owned {
+            Err(PgRunsError::ItemOwned)
+        } else if target && written {
+            Ok(())
+        } else {
+            Err(PgRunsError::NotFound)
+        }
     }
 
     /// Retires `resource`: deletes its row, when a frame of the fenced run or the run's work item

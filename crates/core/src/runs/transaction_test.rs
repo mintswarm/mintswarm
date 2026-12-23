@@ -1,7 +1,8 @@
 //! The `_in` forms of [`PgRuns`] and [`PgPins::clear_in`], composed in one locked transaction on a
 //! real database: what commits or rolls back together, that a read sees the writes before it, that
 //! a refused retire deletes nothing, that a run ended and released in one transaction makes way
-//! for the next, and that a recorded result commits or rolls back with the run's other writes. Every test takes its transactions from [`PgJobQueue::begin_locked`], ends
+//! for the next, that a recorded result commits or rolls back with the run's other writes, that an
+//! admission takes the id its caller mints, and the item-scoped move of a work item's resource. Every test takes its transactions from [`PgJobQueue::begin_locked`], ends
 //! each with [`LockedTx::finish`], and has a database of its own.
 
 use std::collections::BTreeMap;
@@ -13,22 +14,23 @@ use mintswarm_domain::ids::{
     AttemptId, IssueNumber, JobId, LeaseEpoch, ProjectId, RepoKey, RevId, RunnerId, WorkItemId,
 };
 use mintswarm_domain::vcs::RepoPath;
+use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{JobQueue, NewJob, NewJobScope, NewWorkItem};
-use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
+use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, WorkItemKind};
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 
 use super::{
     Counter, DocumentFacts, FrameId, FrameRow, FrameState, FrameStatus, Judged, JudgedRevision,
     LimitKey, NewFrame, NewPendingEvent, NewResource, NewResult, NewRevision, NewRun, OwnerKey,
-    OwnerRow, PgRuns, PgRunsError, ProducedFacts, ResourceOwner, ResourceRow, RevisionFacts,
-    RevisionKey, RevisionRef, RevisionRow, RunFence, RunId, RunRow, SubjectKind, TriggerKind,
-    Validity,
+    OwnerRow, PgRuns, PgRunsError, ProducedFacts, ResourceId, ResourceOwner, ResourceRow,
+    RevisionFacts, RevisionKey, RevisionRef, RevisionRow, RunFence, RunId, RunRow, SubjectKind,
+    TriggerKind, Validity,
 };
 use crate::migrations;
 use crate::pins::{ConfigRow, ItemPins, PgPins};
-use crate::queue::{LockedTx, PgJobQueue};
+use crate::queue::{ChargedJob, LockedTx, PgJobQueue};
 use crate::testing::pg::{self, TestDatabase};
 
 const PROJECT: &str = "p";
@@ -195,9 +197,14 @@ fn pending_event(number: u64) -> NewPendingEvent {
     }
 }
 
+/// A run id, minted as an admission's caller mints it.
+fn minted() -> RunId {
+    RunId(uuid::Uuid::now_v7())
+}
+
 /// Admits a run of [`ISSUE`] in `tx`, whose key must be free, with its root frame.
 async fn admit_in(tx: &LockedTx) -> Result<(RunFence, FrameId), PgRunsError> {
-    let (_, fence) = PgRuns::admit_in(tx, &new_run(), &item_key(), None)
+    let (_, fence) = PgRuns::admit_in(tx, minted(), &new_run(), &item_key(), None)
         .await?
         .expect("the key is free");
     let root = PgRuns::insert_frame_in(tx, &fence, &new_frame(None, "root")).await?;
@@ -254,7 +261,7 @@ async fn whole_run(tx: &LockedTx) -> Result<(RunFence, FrameId, NewPendingEvent)
         number: ISSUE,
         group: "recover".to_owned(),
     };
-    let (run, fence) = PgRuns::admit_in(tx, &new_run(), &item_key(), Some(&limit))
+    let (run, fence) = PgRuns::admit_in(tx, minted(), &new_run(), &item_key(), Some(&limit))
         .await?
         .expect("the key is free");
     let owner = PgRuns::owner_in(tx, &item_key())
@@ -263,7 +270,7 @@ async fn whole_run(tx: &LockedTx) -> Result<(RunFence, FrameId, NewPendingEvent)
     assert_eq!((owner.run, &owner.epoch), (Some(run), &fence.epoch));
     // The key is owned now, so a second admission writes nothing.
     assert_eq!(
-        PgRuns::admit_in(tx, &new_run(), &item_key(), Some(&limit)).await?,
+        PgRuns::admit_in(tx, minted(), &new_run(), &item_key(), Some(&limit)).await?,
         None
     );
 
@@ -658,4 +665,122 @@ async fn a_result_commits_or_rolls_back_with_the_runs_writes() {
         .expect("it is stored")
         .closing;
     assert_eq!(closing, Some(json!({ "exit": "done" })));
+}
+
+#[tokio::test]
+async fn an_admission_stores_the_run_under_the_id_its_caller_mints() {
+    let (_db, queue, runs, _admin) = setup().await;
+    let id = minted();
+    let (admitted, fence) = run(&queue, async |tx| {
+        Ok(PgRuns::admit_in(tx, id, &new_run(), &item_key(), None)
+            .await?
+            .expect("the key is free"))
+    })
+    .await
+    .expect("the run commits");
+    assert_eq!(admitted, id);
+    assert_eq!(fence.run, id);
+    let row = runs
+        .run(id)
+        .await
+        .expect("the run reads")
+        .expect("it is stored under the given id");
+    assert_eq!(row.id, id);
+    let owner = runs
+        .owner(&item_key())
+        .await
+        .expect("the owner reads")
+        .expect("the key is granted");
+    assert_eq!(owner.run, Some(id));
+}
+
+/// Inserts an escalation, with its record, on the work item of `issue`.
+async fn escalation(queue: &PgJobQueue, issue: u64) -> JobId {
+    let job = RecordedJob {
+        job: NewJob {
+            scope: NewJobScope::Item(NewWorkItem {
+                project: project(),
+                issue: IssueNumber(issue),
+                kind: WorkItemKind::Implementation,
+                parent: None,
+            }),
+            kind: Kind::Interaction(InteractionKind::Escalation),
+            executor: Executor::Interactive,
+            requirements: json!({}),
+            payload: json!({}),
+            priority: 0,
+            delay: Duration::ZERO,
+            coalesce_key: None,
+        },
+        record: Some(NewInteraction {
+            subject: json!({}),
+            ..NewInteraction::default()
+        }),
+    };
+    let tx = queue.begin_locked().await.expect("the transaction begins");
+    let inserted = PgJobQueue::insert_in(&tx, vec![ChargedJob::from(job)], Vec::new()).await;
+    tx.finish(inserted)
+        .await
+        .expect("the escalation is inserted")
+        .remove(0)
+}
+
+/// The owner of `resource`, as stored.
+async fn owner_of(runs: &PgRuns, resource: ResourceId) -> ResourceOwner {
+    runs.resources(&project(), IssueNumber(ISSUE))
+        .await
+        .expect("the resources read")
+        .into_iter()
+        .find(|row| row.id == resource)
+        .expect("the resource is stored")
+        .owner
+}
+
+#[tokio::test]
+async fn the_item_scoped_move_waits_for_no_run_to_own_the_items_key() {
+    let (_db, queue, runs, admin) = setup().await;
+    work_item(&queue, &admin).await;
+    let ours = escalation(&queue, ISSUE).await;
+    let theirs = escalation(&queue, ISSUE + 1).await;
+    let (fence, item_owned, frame_owned) = run(&queue, async |tx| {
+        let (fence, root) = admit_in(tx).await?;
+        let item_owned =
+            PgRuns::insert_resource_in(tx, &fence, &label(ResourceOwner::WorkItem)).await?;
+        let frame_owned =
+            PgRuns::insert_resource_in(tx, &fence, &label(ResourceOwner::Frame(root))).await?;
+        Ok((fence, item_owned, frame_owned))
+    })
+    .await
+    .expect("the run commits");
+    let issue = IssueNumber(ISSUE);
+    let move_to = async |resource: ResourceId, job: &JobId| {
+        run(&queue, async |tx| {
+            PgRuns::move_item_resource_in(tx, &project(), &issue, resource, job).await
+        })
+        .await
+    };
+
+    let before = dump(&admin).await;
+    let owned = move_to(item_owned, &ours).await;
+    assert!(matches!(owned, Err(PgRunsError::ItemOwned)), "{owned:?}");
+    assert_eq!(owner_of(&runs, item_owned).await, ResourceOwner::WorkItem);
+    assert_eq!(dump(&admin).await, before);
+
+    run(&queue, async |tx| end_in(tx, &fence).await)
+        .await
+        .expect("the run ends and releases");
+    let before = dump(&admin).await;
+    let frame = move_to(frame_owned, &ours).await;
+    assert!(matches!(frame, Err(PgRunsError::NotFound)), "{frame:?}");
+    let other = move_to(item_owned, &theirs).await;
+    assert!(matches!(other, Err(PgRunsError::NotFound)), "{other:?}");
+    assert_eq!(dump(&admin).await, before, "a refused move writes nothing");
+
+    move_to(item_owned, &ours)
+        .await
+        .expect("the move is made once no run owns the key");
+    assert_eq!(
+        owner_of(&runs, item_owned).await,
+        ResourceOwner::Interaction(ours)
+    );
 }
