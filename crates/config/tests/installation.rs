@@ -1,0 +1,548 @@
+//! The installation settings, login providers and bootstrap operators of `mintswarm.yaml`: the
+//! public origin and its local default, each App role's webhook URL, given or derived, and the
+//! start-up warning, the config repository, the providers' admission rules and session limits,
+//! the bootstrap operator forms, and that every section refuses an unknown key.
+
+#![cfg(test)]
+
+use std::ffi::OsString;
+use std::time::Duration;
+
+use mintswarm_config::{
+    BootstrapOperator, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission, LISTEN_ENV, PlaneConfig,
+    ProviderKind, WEBHOOK_PATH, WEBHOOK_ROLES, load_plane_config, webhook_path,
+};
+use mintswarm_domain::auth::{DEFAULT_ABSOLUTE_LIMIT, DEFAULT_IDLE_LIMIT, SessionLimits};
+use mintswarm_domain::ids::{GitHubUserId, ProviderId};
+use mintswarm_domain::project::AppRole;
+use mintswarm_domain::tracker::RepoRole;
+
+/// A document listening on `listen`, with `extra` appended.
+fn document(listen: &str, extra: &str) -> String {
+    format!(
+        "listen: {listen}\ndatabase:\n  url: postgres://db/mintswarm\nsecret_store:\n  key: {{ store: file, service: mintswarm-secret-store, account: plane }}\n{extra}"
+    )
+}
+
+fn load_with(text: &str, vars: &[(&str, &str)]) -> Result<PlaneConfig, Error> {
+    let vars: Vec<(String, OsString)> = vars
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
+        .collect();
+    load_plane_config(text, move |name| {
+        vars.iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.clone())
+    })
+}
+
+fn load(text: &str) -> Result<PlaneConfig, Error> {
+    load_with(text, &[])
+}
+
+/// [`load`] of a local plane's document with `extra` appended.
+fn local(extra: &str) -> Result<PlaneConfig, Error> {
+    load(&document("127.0.0.1:8080", extra))
+}
+
+fn schema_error_at(result: Result<PlaneConfig, Error>, path: &str) -> Error {
+    let error = result.expect_err("the config is refused");
+    assert!(matches!(error, Error::Schema { .. }), "{error:?}");
+    assert_eq!(error.path(), path, "{error}");
+    error
+}
+
+/// A project entry `id` serving each of `repos`, under `projects:`.
+fn project(id: &str, repos: &[&str]) -> String {
+    let mut text = format!("  - project_id: {id}\n    repositories:\n");
+    for (index, repo) in repos.iter().enumerate() {
+        text.push_str(&format!(
+            "      - repo_key: r{index}\n        repo: {repo}\n        work_branch: main\n"
+        ));
+    }
+    text.push_str(
+        "    trackers:
+      - tracker_key: t
+        repo: o/t
+        mapping: default
+    locations:
+      definitions:
+        repo: o/t
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: o/s
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: t
+",
+    );
+    text
+}
+
+/// Every role's webhook URL, given under `installation.webhook_url` as `https://smee.io/<role>`.
+const EVERY_URL: &str = "installation:
+  webhook_url:
+    bee: https://smee.io/bee
+    keeper: https://smee.io/keeper
+    envoy: https://smee.io/envoy
+";
+
+#[test]
+fn the_roles_are_the_receivers_path_segments() {
+    assert_eq!(WEBHOOK_PATH, "/github/webhook");
+    assert_eq!(
+        WEBHOOK_ROLES,
+        [
+            (AppRole::Bee, "bee"),
+            (AppRole::Keeper, "keeper"),
+            (AppRole::SignIn, "envoy"),
+        ]
+    );
+    assert_eq!(webhook_path(AppRole::SignIn), "/github/webhook/envoy");
+}
+
+#[test]
+fn a_local_plane_without_a_public_origin_takes_its_listen_address() {
+    let config = local("").expect("loads");
+    assert_eq!(config.installation.public_origin, "http://127.0.0.1:8080");
+    let config = load(&document("'[::1]:8080'", "")).expect("loads");
+    assert_eq!(config.installation.public_origin, "http://[::1]:8080");
+    let config = load_with(
+        &document("0.0.0.0:8787", ""),
+        &[(LISTEN_ENV, "127.0.0.1:9000")],
+    )
+    .expect("the override is applied first");
+    assert_eq!(config.installation.public_origin, "http://127.0.0.1:9000");
+}
+
+#[test]
+fn a_non_local_plane_without_a_public_origin_is_refused() {
+    for listen in ["0.0.0.0:8787", "192.0.2.1:80"] {
+        let error = schema_error_at(load(&document(listen, "")), "installation.public_origin");
+        assert!(error.message().starts_with("is missing"), "{error}");
+    }
+    let config = load(&document(
+        "0.0.0.0:8787",
+        "installation:\n  public_origin: https://plane.example.test\n",
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.installation.public_origin,
+        "https://plane.example.test"
+    );
+}
+
+#[test]
+fn a_public_origin_with_a_path_query_fragment_or_user_info_is_refused() {
+    for origin in [
+        "https://x.test/p",
+        "https://x.test?q",
+        "https://x.test#f",
+        "https://u@x.test",
+        "https://x.test//",
+        "ftp://x.test",
+        "https://",
+        "x.test",
+    ] {
+        schema_error_at(
+            local(&format!("installation:\n  public_origin: '{origin}'\n")),
+            "installation.public_origin",
+        );
+    }
+    let config = local("installation:\n  public_origin: https://x.test:8443/\n").expect("loads");
+    assert_eq!(config.installation.public_origin, "https://x.test:8443");
+}
+
+#[test]
+fn a_webhook_url_is_used_exactly_as_given_path_included() {
+    let config = local("installation:\n  webhook_url:\n    keeper: https://smee.io/AbC123\n")
+        .expect("loads");
+    assert_eq!(
+        config.installation.webhook_url(AppRole::Keeper),
+        Some("https://smee.io/AbC123")
+    );
+    let config = local(EVERY_URL).expect("loads");
+    for (role, segment) in WEBHOOK_ROLES {
+        assert_eq!(
+            config.installation.webhook_url(role),
+            Some(format!("https://smee.io/{segment}").as_str())
+        );
+    }
+}
+
+#[test]
+fn a_loopback_origin_without_webhook_urls_warns_once_and_points_to_the_instructions() {
+    let config = local("").expect("loads");
+    assert!(config.installation.webhook_urls.is_empty());
+    let warning = config.installation.webhook_warning().expect("a warning");
+    assert!(!warning.contains('\n'), "one line: {warning}");
+    assert!(warning.contains("installation.webhook_url"), "{warning}");
+    assert!(warning.contains("bee, keeper, envoy"), "{warning}");
+    assert!(
+        warning.ends_with(&format!("see {FORWARDING_INSTRUCTIONS}")),
+        "{warning}"
+    );
+    assert_eq!(
+        FORWARDING_INSTRUCTIONS,
+        "docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane"
+    );
+    // A role left without one is named, and the roles that have one are not.
+    let config =
+        local("installation:\n  webhook_url:\n    bee: https://smee.io/b\n").expect("loads");
+    let warning = config.installation.webhook_warning().expect("a warning");
+    assert!(warning.contains("keeper, envoy"), "{warning}");
+    assert!(!warning.contains("bee"), "{warning}");
+}
+
+#[test]
+fn a_loopback_origin_with_every_webhook_url_does_not_warn() {
+    let config = local(EVERY_URL).expect("loads");
+    assert_eq!(config.installation.webhook_warning(), None);
+}
+
+#[test]
+fn a_webhook_url_on_a_loopback_host_is_refused() {
+    for (_, role) in WEBHOOK_ROLES {
+        for url in [
+            "http://localhost:8787/x",
+            "http://app.localhost/x",
+            "http://127.0.0.2/x",
+            "http://[::1]/x",
+        ] {
+            schema_error_at(
+                local(&format!(
+                    "installation:\n  webhook_url:\n    {role}: '{url}'\n"
+                )),
+                &format!("installation.webhook_url.{role}"),
+            );
+        }
+    }
+    for url in ["https://u@smee.io/x", "smee.io/x", "42"] {
+        schema_error_at(
+            local(&format!("installation:\n  webhook_url:\n    bee: {url}\n")),
+            "installation.webhook_url.bee",
+        );
+    }
+}
+
+#[test]
+fn a_non_loopback_origin_derives_each_roles_url_from_the_receiver_path() {
+    let config = local("installation:\n  public_origin: https://plane.test\n").expect("loads");
+    assert_eq!(
+        config.installation.webhook_url(AppRole::Bee),
+        Some("https://plane.test/github/webhook/bee")
+    );
+    assert_eq!(
+        config.installation.webhook_url(AppRole::Keeper),
+        Some("https://plane.test/github/webhook/keeper")
+    );
+    assert_eq!(
+        config.installation.webhook_url(AppRole::SignIn),
+        Some("https://plane.test/github/webhook/envoy")
+    );
+    assert_eq!(config.installation.webhook_warning(), None);
+    // A given URL still wins for its own role.
+    let config = local(
+        "installation:\n  public_origin: https://plane.test\n  webhook_url:\n    envoy: https://smee.io/e\n",
+    )
+    .expect("loads");
+    assert_eq!(
+        config.installation.webhook_url(AppRole::SignIn),
+        Some("https://smee.io/e")
+    );
+    assert_eq!(
+        config.installation.webhook_url(AppRole::Bee),
+        Some("https://plane.test/github/webhook/bee")
+    );
+}
+
+#[test]
+fn providers_without_session_limits_take_the_defaults_and_each_may_override_them() {
+    let providers = "providers:
+  github:
+    kind: github
+    admission: { role: write }
+  ci:
+    kind: token
+";
+    let config = local(providers).expect("loads");
+    for id in ["github", "ci"] {
+        let limits = config.providers[&ProviderId(id.to_owned())].session_limits;
+        assert_eq!(limits.idle, DEFAULT_IDLE_LIMIT, "{id}");
+        assert_eq!(limits.absolute, DEFAULT_ABSOLUTE_LIMIT, "{id}");
+    }
+    assert_eq!(DEFAULT_IDLE_LIMIT, Duration::from_secs(24 * 60 * 60));
+    assert_eq!(
+        DEFAULT_ABSOLUTE_LIMIT,
+        Duration::from_secs(14 * 24 * 60 * 60)
+    );
+    let config = local(&format!(
+        "{providers}    session_limits: {{ idle: 3600 }}\n"
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.providers[&ProviderId("ci".to_owned())].session_limits,
+        SessionLimits {
+            idle: Duration::from_secs(3600),
+            absolute: DEFAULT_ABSOLUTE_LIMIT,
+        }
+    );
+    assert_eq!(
+        config.providers[&ProviderId("github".to_owned())].session_limits,
+        SessionLimits::default()
+    );
+    let config = local(&format!(
+        "{providers}    session_limits: {{ absolute: 7200 }}\n"
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.providers[&ProviderId("ci".to_owned())]
+            .session_limits
+            .absolute,
+        Duration::from_secs(7200)
+    );
+    for bad in ["0", "-1", "1.5", "an hour"] {
+        schema_error_at(
+            local(&format!(
+                "{providers}    session_limits: {{ idle: {bad} }}\n"
+            )),
+            "providers.ci.session_limits.idle",
+        );
+    }
+}
+
+#[test]
+fn several_served_repositories_need_a_config_repository() {
+    let two = format!(
+        "projects:\n{}{}",
+        project("a", &["acme/a"]),
+        project("b", &["acme/b"])
+    );
+    let error = schema_error_at(local(&two), "installation.config_repository");
+    assert!(error.message().starts_with("is missing"), "{error}");
+    let config = local(&format!(
+        "installation:\n  config_repository: acme/b\n{two}"
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.installation.config_repository.as_deref(),
+        Some("acme/b")
+    );
+}
+
+#[test]
+fn one_served_repository_is_the_config_repository() {
+    let config = local(&format!("projects:\n{}", project("a", &["acme/widgets"]))).expect("loads");
+    assert_eq!(
+        config.installation.config_repository.as_deref(),
+        Some("acme/widgets")
+    );
+    let config = local(&format!(
+        "projects:\n{}{}",
+        project("a", &["acme/widgets"]),
+        project("b", &["acme/widgets"])
+    ))
+    .expect("one repository listed by two projects");
+    assert_eq!(
+        config.installation.config_repository.as_deref(),
+        Some("acme/widgets")
+    );
+    let config = local(&format!(
+        "projects:\n{}{}",
+        project("a", &["acme/widgets"]),
+        project("b", &["Acme/Widgets"])
+    ))
+    .expect("one repository spelt two ways");
+    assert_eq!(
+        config.installation.config_repository.as_deref(),
+        Some("acme/widgets"),
+        "the first spelling"
+    );
+    let config = local("").expect("loads");
+    assert_eq!(config.installation.config_repository, None);
+}
+
+#[test]
+fn a_config_repository_matches_ignoring_case_and_must_be_served() {
+    let one = format!("projects:\n{}", project("a", &["acme/widgets"]));
+    let config = local(&format!(
+        "installation:\n  config_repository: Acme/Widgets\n{one}"
+    ))
+    .expect("loads");
+    assert_eq!(
+        config.installation.config_repository.as_deref(),
+        Some("Acme/Widgets"),
+        "kept as written"
+    );
+    let error = schema_error_at(
+        local(&format!(
+            "installation:\n  config_repository: acme/other\n{one}"
+        )),
+        "installation.config_repository",
+    );
+    assert_eq!(error.message(), "names no repository the plane serves");
+    schema_error_at(
+        local(&format!(
+            "installation:\n  config_repository: widgets\n{one}"
+        )),
+        "installation.config_repository",
+    );
+}
+
+/// A document with one github provider `gh` whose admission is `admission`.
+fn github_provider(admission: &str) -> Result<PlaneConfig, Error> {
+    local(&format!(
+        "providers:\n  gh:\n    kind: github\n    admission: {admission}\n"
+    ))
+}
+
+#[test]
+fn a_github_admission_role_below_write_is_refused() {
+    for role in ["read", "triage", "no_access", "owner"] {
+        let error = schema_error_at(
+            github_provider(&format!("{{ role: {role} }}")),
+            "providers.gh.admission.role",
+        );
+        assert!(error.message().contains("write or higher"), "{error}");
+    }
+    schema_error_at(
+        github_provider("{ organisations: [acme], role: read }"),
+        "providers.gh.admission.role",
+    );
+    for (name, role) in [
+        ("write", RepoRole::Write),
+        ("maintain", RepoRole::Maintain),
+        ("admin", RepoRole::Admin),
+    ] {
+        let config = github_provider(&format!("{{ role: {name} }}")).expect("loads");
+        assert_eq!(
+            config.providers[&ProviderId("gh".to_owned())].kind,
+            ProviderKind::GitHub(GitHubAdmission {
+                organisations: Vec::new(),
+                logins: Vec::new(),
+                role: Some(role),
+            })
+        );
+    }
+}
+
+#[test]
+fn a_github_admission_takes_organisations_and_logins_and_needs_one_rule() {
+    let config = github_provider("{ organisations: [acme], logins: [alice, bob] }").expect("loads");
+    assert_eq!(
+        config.providers[&ProviderId("gh".to_owned())].kind,
+        ProviderKind::GitHub(GitHubAdmission {
+            organisations: vec!["acme".to_owned()],
+            logins: vec!["alice".to_owned(), "bob".to_owned()],
+            role: None,
+        })
+    );
+    schema_error_at(github_provider("{}"), "providers.gh.admission");
+    schema_error_at(
+        github_provider("{ logins: [] }"),
+        "providers.gh.admission.logins",
+    );
+    schema_error_at(
+        github_provider("{ organisations: [''] }"),
+        "providers.gh.admission.organisations[0]",
+    );
+    schema_error_at(
+        local("providers:\n  gh:\n    kind: github\n"),
+        "providers.gh.admission",
+    );
+    schema_error_at(
+        local("providers:\n  gh:\n    kind: oidc\n"),
+        "providers.gh.kind",
+    );
+    schema_error_at(local("providers:\n  gh: {}\n"), "providers.gh.kind");
+    schema_error_at(
+        local("providers:\n  ci:\n    kind: token\n    admission: { role: write }\n"),
+        "providers.ci.admission",
+    );
+}
+
+#[test]
+fn bootstrap_operators_take_three_forms() {
+    let config =
+        local("bootstrap_operators: ['github:12345', 'token:ci', 'oidc:https://id.test#u#1']\n")
+            .expect("loads");
+    assert_eq!(
+        config.bootstrap_operators,
+        [
+            BootstrapOperator::GitHub(GitHubUserId(12345)),
+            BootstrapOperator::Token("ci".to_owned()),
+            BootstrapOperator::Oidc {
+                issuer: "https://id.test".to_owned(),
+                subject: "u#1".to_owned(),
+            },
+        ]
+    );
+    assert!(local("").expect("loads").bootstrap_operators.is_empty());
+}
+
+#[test]
+fn a_bootstrap_operator_of_another_form_is_refused() {
+    for entry in [
+        "'github:abc'",
+        "'github:0'",
+        "'github:+1'",
+        "'github:'",
+        "'token:'",
+        "'oidc:https://id.test'",
+        "'oidc:#s'",
+        "'oidc:https://id.test#'",
+        "'oidc:id.test#s'",
+        "'ldap:x'",
+        "12345",
+    ] {
+        let error = schema_error_at(
+            local(&format!("bootstrap_operators: ['token:ci', {entry}]\n")),
+            "bootstrap_operators[1]",
+        );
+        assert!(
+            error.message().contains("oidc:<issuer>#<subject>"),
+            "{error}"
+        );
+    }
+    schema_error_at(
+        local("bootstrap_operators: token:ci\n"),
+        "bootstrap_operators",
+    );
+}
+
+#[test]
+fn unknown_keys_are_refused_in_every_section() {
+    for (extra, path) in [
+        (
+            "installation:\n  origin: https://x.test\n",
+            "installation.origin",
+        ),
+        (
+            "installation:\n  webhook_url:\n    sign-in: https://smee.io/s\n",
+            "installation.webhook_url.sign-in",
+        ),
+        (
+            "providers:\n  gh:\n    kind: github\n    admission: { role: write }\n    scope: x\n",
+            "providers.gh.scope",
+        ),
+        (
+            "providers:\n  ci:\n    kind: token\n    admission: x\n",
+            "providers.ci.admission",
+        ),
+        (
+            "providers:\n  gh:\n    kind: github\n    admission: { role: write, teams: [a] }\n",
+            "providers.gh.admission.teams",
+        ),
+        (
+            "providers:\n  ci:\n    kind: token\n    session_limits: { idle: 1, sliding: 2 }\n",
+            "providers.ci.session_limits.sliding",
+        ),
+    ] {
+        let error = schema_error_at(local(extra), path);
+        assert!(error.message().starts_with("unknown key"), "{error}");
+    }
+    for section in ["installation", "providers"] {
+        schema_error_at(local(&format!("{section}: [x]\n")), section);
+    }
+}

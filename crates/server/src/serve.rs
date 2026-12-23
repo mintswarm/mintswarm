@@ -1994,6 +1994,9 @@ async fn serve_plane(
     let api_addr = api_listener.local_addr().unwrap_or(settings.api_listen);
     eprintln!("mintswarm-server serve: listening on http://{addr}");
     eprintln!("mintswarm-server serve: serving the API on http://{api_addr}");
+    if let Some(warning) = config.installation.webhook_warning() {
+        tracing::warn!("{warning}");
+    }
     if let Some(log) = &log {
         eprintln!(
             "mintswarm-server serve: appending deliveries to {}",
@@ -2494,7 +2497,9 @@ mod tests {
     #[test]
     fn code_repositories_are_the_github_ones_in_order() {
         let config = plane_config(
-            "projects:
+            "installation:
+  config_repository: acme/widgets
+projects:
   - project_id: widgets
     repositories:
       - repo_key: acme--widgets
@@ -2555,7 +2560,7 @@ mod tests {
     #[test]
     fn tracked_takes_the_required_ci_of_the_setup_or_its_default() {
         let config = plane_config(&format!(
-            "projects:\n{}{}",
+            "installation:\n  config_repository: acme/widgets\nprojects:\n{}{}",
             one_repository_project("widgets", "acme/widgets", "        required_ci: [ci]\n"),
             one_repository_project("gadgets", "acme/gadgets", ""),
         ));

@@ -1,6 +1,8 @@
 //! Loaders for mintswarm's YAML configuration: the repository config `.mintswarm/config.yaml`,
 //! the runner config, the control plane's `mintswarm.yaml` ([`load_plane_config`], with the
-//! Apps by role through [`APP_ROLE_SUFFIXES`] and the SecretStore settings), the capability
+//! Apps by role through [`APP_ROLE_SUFFIXES`], the SecretStore settings, and the installation
+//! settings, login providers and bootstrap operators, with each App role's webhook receiver path
+//! in [`WEBHOOK_ROLES`]), the capability
 //! probe definitions, the activity rules, which share one schema between the runner's defaults
 //! and `metrics.activity` in the repository config, the GitHub host settings both the plane and
 //! the runner read ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the
@@ -39,6 +41,7 @@ mod disk;
 mod documents;
 mod github;
 mod homes;
+mod installation;
 mod mapping;
 mod permission_sources;
 mod pipelines;
@@ -73,6 +76,10 @@ pub use homes::{
     LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_DIR, STAGE_FILES,
     STAGES_FILE, Scope, SplitActions, SplitDocuments, TENETS_FILE, TREE_HOMES, TreeHome,
     UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
+};
+pub use installation::{
+    BootstrapOperator, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationSettings,
+    ProviderKind, ProviderSettings, WEBHOOK_PATH, WEBHOOK_ROLES, webhook_path,
 };
 pub use mapping::TrackerMapping;
 pub use permission_sources::{
