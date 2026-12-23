@@ -2178,6 +2178,24 @@ impl PgJobQueue {
             .map(|(candidate, _)| (candidate.job.id, candidate.stale))
             .collect())
     }
+
+    /// The assigner's candidates under `settings` as the pass gives them to
+    /// [`assignment::decide`], its home included, read in a locked transaction that is rolled
+    /// back, for the parity tests.
+    #[doc(hidden)]
+    pub async fn assign_candidate_rows(
+        &self,
+        settings: &AssignSettings,
+    ) -> Result<Vec<Candidate>, PgJobQueueError> {
+        let params = AssignParams::new(settings)?;
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        let candidates = candidates_in(&tx, &params).await;
+        tx.rollback().await?;
+        Ok(candidates?
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect())
+    }
 }
 
 /// `result`, of a fenced write that has been rolled back if it failed, with the refusal of a stale
