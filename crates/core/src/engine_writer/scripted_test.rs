@@ -1054,3 +1054,237 @@ async fn a_rewind_chains_human_call_stays_when_the_job_it_blocks_goes() {
         "and it blocks release"
     );
 }
+
+#[tokio::test]
+async fn a_resources_row_goes_when_its_whole_chain_has_ended() {
+    let script = Script::default()
+        .makes("p/body/undoable/m", "ticket")
+        .status("p/body/last", 1, StatusKey::Failed);
+    let mut world = World::start(CHAIN).await;
+    let u2 = world
+        .drive_to(&script, |job, path| {
+            rewinding(job) && path.is_some_and(|path| path.ends_with("u2"))
+        })
+        .await
+        .expect("the chain's last call is ready");
+    assert_eq!(
+        world
+            .count("run_results", "call_path LIKE '%u1' AND status = 'ok'")
+            .await,
+        1,
+        "the chain's first call has ended"
+    );
+    assert_eq!(
+        world.count("run_resources", "true").await,
+        1,
+        "the row stays while its chain runs"
+    );
+    let path = world.paths().await.get(&u2.id).cloned();
+    world.end_scripted(&u2, path.as_deref(), &script).await;
+    assert_eq!(
+        world.count("run_resources", "true").await,
+        0,
+        "the row goes with the chain's last job"
+    );
+    assert_eq!(world.drive(&script, None).await, None);
+    assert!(world.run_row().await.ended_at.is_some());
+}
+
+/// `s` suspends, `y`'s `before` hook `k` fails and `y` skips, and `last` fails once, which
+/// abandons `body` and restarts the run.
+const WHOLE: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  s:
+    impl: { kind: agent, agent: coder }
+  k:
+    impl: { kind: agent, agent: coder }
+  y:
+    impl: { kind: agent, agent: coder }
+  body:
+    impl:
+      kind: sequence
+      calls:
+        - call: s
+        - call: y
+          before: [k]
+          on_status: { failed: [skip] }
+        - call: a
+          as: last
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        rounds: [{ from: body, max: 3, exceeded: [stop] }]
+      - call: body
+        on_status: { failed: [{ restart: a }] }
+"#;
+
+#[tokio::test]
+async fn release_is_never_ready_before_a_whole_scripted_run_ends() {
+    let script = Script::default()
+        .makes("p/a", "ticket")
+        .suspends("p/body/s", 1)
+        .status("p/body/y/k", 1, StatusKey::Failed)
+        .status("p/body/last", 1, StatusKey::Failed);
+    let mut world = World::start(WHOLE).await;
+    // Every commit of the drive checks that `release` is blocked while the run is active.
+    assert_eq!(world.drive(&script, None).await, None);
+    assert_eq!(
+        world
+            .count(
+                "run_frames",
+                "call_path = 'p/body' AND status = 'abandoned'"
+            )
+            .await,
+        1,
+        "the run went through an abandonment"
+    );
+    assert_eq!(
+        world
+            .count(
+                "run_results",
+                "call_path = 'p/body/y/k' AND status = 'failed'"
+            )
+            .await,
+        1,
+        "and a failed hook"
+    );
+    assert!(
+        world
+            .count("interactions", "kind = 'INTERACTION_KIND_ANSWER'")
+            .await
+            >= 1,
+        "and a suspension"
+    );
+    let run = world.run_row().await;
+    assert!(run.ended_at.is_some(), "the run has ended");
+    let item = world.item().await;
+    let release = item.release.clone().expect("release is live");
+    assert!(
+        !item.edges.iter().any(|edge| edge.blocked == release),
+        "release is ready once the run has ended"
+    );
+}
+
+/// `a` pushes, `m` merges, and `w`'s `again` restarts the run at `a`, across the merge.
+const MERGED: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  m:
+    impl: { kind: agent, agent: coder }
+  w:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, again]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        rounds: [{ from: w, max: 3, exceeded: [stop] }]
+      - call: m
+      - call: w
+        outcome: { again: [{ restart: a }] }
+"#;
+
+#[tokio::test]
+async fn the_last_push_and_a_merge_are_read_from_the_results_after_the_log_is_pruned() {
+    use mintswarm_domain::engine::{JobResult, ReportedFact};
+
+    let script = Script::default().pushes("p/a");
+    let mut world = World::start(MERGED).await;
+    let m = world
+        .drive_to(&script, |_, path| path == Some("p/m"))
+        .await
+        .expect("m is ready");
+    let pushed: String = world
+        .admin
+        .query_one(
+            "SELECT facts::text FROM mintswarm.run_results WHERE call_path = 'p/a'",
+            &[],
+        )
+        .await
+        .expect("a's result is stored with its push")
+        .get(0);
+    let pushed: serde_json::Value = serde_json::from_str(&pushed).expect("the facts are JSON");
+    let head = pushed[0]["pushed"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{pushed}"))
+        .to_owned();
+    let merged = world
+        .end_leased(
+            &m.id,
+            JobResult::Outcome {
+                outcome: mintswarm_domain::pipeline::Outcome::parse("done").expect("an outcome"),
+                outputs: Vec::new(),
+                facts: vec![ReportedFact::MergeCommitted],
+                made: Vec::new(),
+            },
+        )
+        .await;
+    assert!(matches!(merged, Written::Committed { .. }), "{merged:?}");
+    assert_eq!(
+        world
+            .count(
+                "run_results",
+                "call_path = 'p/m' AND facts::text LIKE '%merge%'"
+            )
+            .await,
+        1,
+        "the merge is in the commit that ends its job"
+    );
+    world
+        .queue
+        .prune_attempts(std::time::Duration::ZERO)
+        .await
+        .expect("the attempt log is pruned");
+    assert_eq!(
+        world.count("job_attempts", "true").await,
+        0,
+        "the log is gone"
+    );
+    world.rebuild().await;
+    let w = world.ready_path("p/w").await.expect("w is ready");
+    let lost = world
+        .write(Finish::HomeLost { job: w.id.clone() })
+        .await
+        .expect("the failover is written");
+    assert!(matches!(lost, Written::Committed { .. }), "{lost:?}");
+    let prepares = world.live_of(Kind::Job(JobKind::Prepare)).await;
+    assert_eq!(prepares.len(), 1);
+    assert_eq!(
+        prepares[0].payload,
+        json!({ "from": { "head": head } }),
+        "the failover's prepare starts from the last push"
+    );
+    world.end_prepare().await;
+    // The calls after the last push run again in the new worktree.
+    let m = world.ready_path("p/m").await.expect("m runs again");
+    world
+        .end_leased(&m.id, super::harness_test::outcome_of("done"))
+        .await;
+    let w = world.ready_path("p/w").await.expect("w is ready again");
+    let again = world
+        .end_leased(&w.id, super::harness_test::outcome_of("again"))
+        .await;
+    assert!(matches!(again, Written::Committed { .. }), "{again:?}");
+    assert_eq!(
+        world
+            .count(
+                "run_results",
+                "call_path = 'p/w' AND status = 'failed' AND cause::text LIKE '%crosses_merge%'"
+            )
+            .await,
+        1,
+        "the restart across the merge is refused"
+    );
+    assert!(
+        world.ready_path("p/a").await.is_none(),
+        "and plans no restart"
+    );
+}
