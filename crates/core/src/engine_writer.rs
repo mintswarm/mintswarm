@@ -436,6 +436,43 @@ impl<B: BlobStore> EngineWriter<B> {
         }))
     }
 
+    /// Applies the hand-built `writes` to the work item's active run under `fence`, the fence the
+    /// caller gives in place of the one the owner row holds, as the apply phase applies a
+    /// resolved plan: the tests' stale fences.
+    #[cfg(all(test, feature = "pg-tests"))]
+    pub(crate) async fn apply_set(
+        &self,
+        project: &ProjectId,
+        issue: &IssueNumber,
+        fence: &crate::runs::RunFence,
+        writes: Vec<self::resolve::Write>,
+    ) -> Result<Written, WriterError> {
+        let tx = self.queue.begin_locked().await?;
+        let body = async {
+            let Some((run, _)) = PgRuns::active_run_in(&tx, project, issue).await? else {
+                return Ok(Written::NoActiveRun);
+            };
+            let item = PgJobQueue::item_jobs_in(&tx, project, issue).await?;
+            let mut loaded = load_in(&tx, &run, item, project, issue).await?;
+            let target = Target {
+                run: &run,
+                fence,
+                project,
+                issue,
+                item: &loaded.item,
+            };
+            let mut ids = std::mem::take(&mut loaded.ids);
+            let applied = apply(&tx, &target, writes, EndOf::Nothing, &mut ids).await?;
+            Ok(Written::Committed {
+                frames: applied.frames,
+                jobs: applied.jobs,
+                completed: None,
+            })
+        };
+        let written = body.await;
+        tx.finish(written).await
+    }
+
     /// Writes the plan `make` gives for the loaded run of the work item, with `finished` ending
     /// as `end` says, as [`EngineWriter::write`] writes a step's: the tests' entry and hand-built
     /// plans.

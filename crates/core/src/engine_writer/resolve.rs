@@ -355,6 +355,18 @@ fn placed<'p>(
         .map_err(|error| WriterError::Step(error.to_string()))
 }
 
+/// The call path of the live call at `place` in the stored frame `frame`: the tests' driver.
+#[cfg(test)]
+pub(crate) fn path_of(
+    program: &CompiledProgram,
+    state: &RunState,
+    frame: &FrameId,
+    place: &CallPlace,
+) -> Result<mintswarm_domain::pipeline::CallPath, WriterError> {
+    let frame = FrameRef::Stored(frame.clone());
+    Ok(placed(program, state, &Plan::default(), &frame, place)?.path)
+}
+
 /// The queue kind of a planned call job at `placed`.
 fn call_kind(program: &CompiledProgram, placed: &PlacedCall<'_>, assessment: bool) -> Kind {
     let of_impl = |action: &ActionImpl| match action {

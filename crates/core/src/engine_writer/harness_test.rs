@@ -10,14 +10,18 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_domain::engine::{Entered, Entry, IssueFacts, JobResult, Plan, entry};
+use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::engine::{
+    Entered, Entry, IssueFacts, JobResult, LineageRun, LiveWork, NewResource, Owner, Plan,
+    ReportedFact, entry,
+};
 use mintswarm_domain::ids::{
-    AttemptId, Fence, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
+    AttemptId, Fence, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RevId, RunnerId,
 };
 use mintswarm_domain::interaction::Answerer;
 use mintswarm_domain::ownership::Client as PersonClient;
-use mintswarm_domain::pipeline::Outcome;
-use mintswarm_domain::pipeline::load::CompiledProgram;
+use mintswarm_domain::pipeline::load::{CompiledProgram, Sha256};
+use mintswarm_domain::pipeline::{Name, Outcome, StatusKey};
 use mintswarm_domain::queue::Retries;
 use mintswarm_proto::job::interaction::{Answer, NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
@@ -73,6 +77,75 @@ pub(super) struct World {
     pub(super) run: runs::RunId,
     /// The jobs ended through the writer, to check that each is gone after its commit.
     pub(super) gone: Vec<JobId>,
+    /// How many jobs the driver has ended at each call path.
+    pub(super) visits: BTreeMap<String, u32>,
+}
+
+/// What the driver ends each call with, by call path and visit, counted from 1; a visit of 0
+/// stands for every visit. A call with nothing scripted ends `done`, a human call `approve`, and
+/// a rewind job makes nothing.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Script {
+    /// Outcomes.
+    pub(super) outcomes: BTreeMap<(String, u32), String>,
+    /// Statuses.
+    pub(super) statuses: BTreeMap<(String, u32), StatusKey>,
+    /// The visits that suspend behind a request with this subject.
+    pub(super) suspends: BTreeMap<(String, u32), Value>,
+    /// The effect of what each call path makes.
+    pub(super) makes: BTreeMap<String, String>,
+    /// The call paths that report a push.
+    pub(super) pushes: std::collections::BTreeSet<String>,
+    /// The text of an output, by call path and output.
+    pub(super) documents: BTreeMap<(String, String), String>,
+}
+
+impl Script {
+    /// The call at `path` ends with `outcome` at every visit.
+    pub(super) fn outcome(mut self, path: &str, outcome: &str) -> Self {
+        self.outcomes
+            .insert((path.to_owned(), 0), outcome.to_owned());
+        self
+    }
+
+    /// The `visit`th call at `path` ends with `outcome`.
+    pub(super) fn outcome_at(mut self, path: &str, visit: u32, outcome: &str) -> Self {
+        self.outcomes
+            .insert((path.to_owned(), visit), outcome.to_owned());
+        self
+    }
+
+    /// The `visit`th call at `path` ends with `status`.
+    pub(super) fn status(mut self, path: &str, visit: u32, status: StatusKey) -> Self {
+        self.statuses.insert((path.to_owned(), visit), status);
+        self
+    }
+
+    /// The `visit`th call at `path` suspends behind a request.
+    pub(super) fn suspends(mut self, path: &str, visit: u32) -> Self {
+        self.suspends
+            .insert((path.to_owned(), visit), json!({ "question": path }));
+        self
+    }
+
+    /// The call at `path` makes a resource of `effect`.
+    pub(super) fn makes(mut self, path: &str, effect: &str) -> Self {
+        self.makes.insert(path.to_owned(), effect.to_owned());
+        self
+    }
+
+    /// The call at `path` reports a push.
+    pub(super) fn pushes(mut self, path: &str) -> Self {
+        self.pushes.insert(path.to_owned());
+        self
+    }
+
+    /// The call at `path` produces `output` with `text`.
+    pub(super) fn document(mut self, path: &str, output: &str, text: &str) -> Self {
+        self.documents
+            .insert((path.to_owned(), output.to_owned()), text.to_owned());
+        self
+    }
 }
 
 /// The queue over a new pool on `db`.
@@ -155,28 +228,46 @@ impl World {
         let queue = queue_on(&db);
         let program = super::resolve_test::program(definitions);
         let writer = writer_over(queue.clone(), &program).await;
-        let mut ids = Vec::new();
-        for kind in [JobKind::Prepare, JobKind::Release, JobKind::Pin] {
-            ids.push(
-                insert(
-                    &queue,
-                    item_job(Kind::Job(kind), Executor::Plane, json!({})),
-                )
-                .await,
-            );
+        for kind in [JobKind::Prepare, JobKind::Release] {
+            insert(
+                &queue,
+                item_job(Kind::Job(kind), Executor::Plane, json!({})),
+            )
+            .await;
         }
-        let pin = ids.pop().expect("the pin is inserted");
-        let (run, _) = PgRuns::new(queue.clone())
+        let pin = insert(
+            &queue,
+            item_job(Kind::Job(JobKind::Pin), Executor::Plane, json!({})),
+        )
+        .await;
+        let mut world = World {
+            db,
+            queue,
+            admin,
+            program,
+            writer,
+            run: runs::RunId(uuid::Uuid::nil()),
+            gone: Vec::new(),
+            visits: BTreeMap::new(),
+        };
+        world.enter(&pin, Vec::new()).await;
+        world
+    }
+
+    /// Admits a run with `lineage` and enters it through `engine::entry` in the plan that ends
+    /// `pin`. A rematched run, the last of `lineage`, is the entry's previous run.
+    pub(super) async fn enter(&mut self, pin: &JobId, lineage: Vec<runs::RunId>) {
+        let (run, _) = PgRuns::new(self.queue.clone())
             .admit(
                 &NewRun {
                     project: project(),
                     issue: issue(),
                     pipeline: "p".to_owned(),
                     definitions_digest: "0".repeat(64),
-                    program_sha256: program.sha256(),
+                    program_sha256: self.program.sha256(),
                     trigger_kind: TriggerKind::Issue,
                     trigger_subject: json!({}),
-                    lineage: Vec::new(),
+                    lineage: lineage.clone(),
                     origin: None,
                     home_runner: Some(RunnerId(HOME.to_owned())),
                 },
@@ -191,18 +282,21 @@ impl World {
             .await
             .expect("the run's tables answer")
             .expect("the run is admitted");
-        let mut world = World {
-            db,
-            queue,
-            admin,
-            program,
-            writer,
-            run,
-            gone: Vec::new(),
-        };
-        let entered = world
+        self.run = run;
+        let earlier: Vec<LineageRun> = lineage
+            .iter()
+            .rev()
+            .skip(1)
+            .rev()
+            .map(|run| LineageRun {
+                run: super::convert::run_id(*run),
+                pipeline: Name::parse("p").expect("a name"),
+            })
+            .collect();
+        let entering = pin.clone();
+        let entered = self
             .write_plan(
-                |program, loaded| {
+                move |program, loaded| {
                     let input = Entry {
                         run: loaded.state.run.clone(),
                         issue: IssueFacts {
@@ -210,9 +304,9 @@ impl World {
                             labels: Vec::new(),
                             trusted: true,
                         },
-                        lineage: &[],
-                        previous: None,
-                        pin: &pin,
+                        lineage: &earlier,
+                        previous: loaded.state.previous.as_ref(),
+                        pin: &entering,
                         jobs: &loaded.state.jobs,
                         resources: &loaded.state.resources,
                     };
@@ -230,8 +324,346 @@ impl World {
             .await
             .expect("the entry is written");
         assert!(matches!(entered, Written::Committed { .. }), "{entered:?}");
-        world.gone.push(pin);
-        world
+        self.gone.push(pin.clone());
+    }
+
+    /// The loaded state of the active run, read in a transaction that rolls back; `None` when the
+    /// item has no active run.
+    pub(super) async fn loaded(&self) -> Option<Loaded> {
+        let tx = self
+            .queue
+            .begin_locked()
+            .await
+            .expect("the transaction begins");
+        let active = PgRuns::active_run_in(&tx, &project(), &issue())
+            .await
+            .expect("the run's tables answer");
+        let loaded = match active {
+            Some((run, _)) => {
+                let item = PgJobQueue::item_jobs_in(&tx, &project(), &issue())
+                    .await
+                    .expect("the item's jobs are read");
+                Some(
+                    super::load::load_in(&tx, &run, item, &project(), &issue())
+                        .await
+                        .expect("the run loads"),
+                )
+            }
+            None => None,
+        };
+        tx.rollback().await.expect("the transaction rolls back");
+        loaded
+    }
+
+    /// The call path of each live call job of the active run.
+    pub(super) async fn paths(&self) -> BTreeMap<JobId, String> {
+        let Some(loaded) = self.loaded().await else {
+            return BTreeMap::new();
+        };
+        loaded
+            .state
+            .jobs
+            .iter()
+            .filter_map(|job| match &job.work {
+                LiveWork::Call { frame, place, .. } => Some((
+                    job.id.clone(),
+                    super::resolve::path_of(&self.program, &loaded.state, frame, place)
+                        .expect("the place resolves")
+                        .to_string(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The call job at `path` that is ready, with nothing blocking it, if one is.
+    pub(super) async fn ready_path(&self, path: &str) -> Option<Job> {
+        let paths = self.paths().await;
+        let item = self.item().await;
+        item.jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Open)
+            .filter(|job| !item.edges.iter().any(|edge| edge.blocked == job.id))
+            .find(|job| paths.get(&job.id).is_some_and(|at| at == path))
+            .cloned()
+    }
+
+    /// The live call job at `path`, ready or not.
+    pub(super) async fn live_path(&self, path: &str) -> Option<Job> {
+        let paths = self.paths().await;
+        self.item()
+            .await
+            .jobs
+            .into_iter()
+            .find(|job| paths.get(&job.id).is_some_and(|at| at == path))
+    }
+
+    /// The live jobs of `kind`.
+    pub(super) async fn live_of(&self, kind: Kind) -> Vec<Job> {
+        self.item()
+            .await
+            .jobs
+            .into_iter()
+            .filter(|job| job.kind == kind)
+            .collect()
+    }
+
+    /// Ends the ready jobs one at a time, oldest first, as `script` says, until the call job at
+    /// `until` is ready, which it gives without ending it, or nothing is ready. Escalations and
+    /// `cancelled` interactions are never ended: they wait for a person.
+    pub(super) async fn drive(&mut self, script: &Script, until: Option<&str>) -> Option<Job> {
+        for _ in 0..200 {
+            let paths = self.paths().await;
+            let item = self.item().await;
+            let ready: Vec<Job> = item
+                .jobs
+                .iter()
+                .filter(|job| job.status == JobStatus::Open)
+                .filter(|job| !item.edges.iter().any(|edge| edge.blocked == job.id))
+                .filter(|job| match job.kind {
+                    Kind::Job(JobKind::Release | JobKind::AwaitMerged | JobKind::Pin) => false,
+                    Kind::Interaction(
+                        QueueInteraction::Escalation
+                        | QueueInteraction::Cancelled
+                        | QueueInteraction::Capacity,
+                    ) => false,
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            if let Some(until) = until
+                && let Some(job) = ready
+                    .iter()
+                    .find(|job| paths.get(&job.id).is_some_and(|at| at == until))
+            {
+                return Some(job.clone());
+            }
+            let job = ready.into_iter().next()?;
+            let path = paths.get(&job.id).cloned();
+            self.end_scripted(&job, path.as_deref(), script).await;
+        }
+        panic!("the drive does not settle");
+    }
+
+    /// Ends `job`, the call at `path` when it is a call job, as `script` says.
+    pub(super) async fn end_scripted(&mut self, job: &Job, path: Option<&str>, script: &Script) {
+        match (job.kind, path) {
+            (Kind::Job(JobKind::Prepare), _) => {
+                self.end_unleased(&job.id).await;
+            }
+            (Kind::Job(JobKind::CancelPath), _) => {
+                self.end_leased(&job.id, outcome_of("done")).await;
+            }
+            (Kind::Interaction(QueueInteraction::Answer), _) => {
+                let interaction = self.interaction_of(&job.id).await;
+                self.answer(interaction, "answered", Vec::new()).await;
+            }
+            (kind, Some(path)) => {
+                let visit = {
+                    let count = self.visits.entry(path.to_owned()).or_insert(0);
+                    *count += 1;
+                    *count
+                };
+                let result = self.scripted(job, path, visit, script).await;
+                if kind == Kind::Interaction(QueueInteraction::HumanCall) {
+                    let interaction = self.interaction_of(&job.id).await;
+                    let (outcome, outputs) = match result {
+                        JobResult::Outcome {
+                            outcome, outputs, ..
+                        } => (outcome.to_string(), outputs),
+                        other => panic!("a human call answers with an outcome: {other:?}"),
+                    };
+                    self.answer(interaction, &outcome, outputs).await;
+                } else if let Some((key, _)) = script
+                    .suspends
+                    .iter()
+                    .find(|(key, _)| key.0 == path && key.1 == visit)
+                {
+                    let _ = key;
+                    self.suspend(&job.id, &script.suspends[&(path.to_owned(), visit)])
+                        .await;
+                } else {
+                    self.end_leased(&job.id, result).await;
+                }
+            }
+            (kind, None) => panic!("the drive cannot end a job of {kind:?}"),
+        }
+    }
+
+    /// The scripted end of the `visit`th job at `path`.
+    async fn scripted(&self, job: &Job, path: &str, visit: u32, script: &Script) -> JobResult {
+        if let Some(status) = script.statuses.get(&(path.to_owned(), visit)) {
+            return JobResult::Status(*status);
+        }
+        let outcome = script
+            .outcomes
+            .get(&(path.to_owned(), visit))
+            .or_else(|| script.outcomes.get(&(path.to_owned(), 0)))
+            .cloned()
+            .unwrap_or_else(|| {
+                if job.kind == Kind::Interaction(QueueInteraction::HumanCall) {
+                    "approve".to_owned()
+                } else {
+                    "done".to_owned()
+                }
+            });
+        let required: Vec<String> = job.payload["bindings"]["required"]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut outputs = Vec::new();
+        for output in required {
+            let text = script
+                .documents
+                .get(&(path.to_owned(), output.clone()))
+                .cloned()
+                .unwrap_or_else(|| format!("{path}@{visit}/{output}"));
+            let sha = sha256_hex(text.as_bytes());
+            self.writer
+                .blobs()
+                .put(&sha, text.as_bytes())
+                .await
+                .expect("the output is stored");
+            outputs.push((Name::parse(&output).expect("a name"), Sha256(sha)));
+        }
+        let builtin = job.kind == Kind::Job(JobKind::BuiltinCall);
+        let call = path.rsplit('/').next().unwrap_or(path);
+        let mut facts = Vec::new();
+        if script.pushes.contains(path) {
+            facts.push(ReportedFact::Pushed(RevId(
+                sha256_hex(format!("{path}@{visit}").as_bytes())[..40].to_owned(),
+            )));
+        }
+        if builtin && call == "escalate" {
+            facts.push(ReportedFact::Escalated(open_escalation(&self.queue).await));
+        }
+        let rewinding = super::convert::place_of(&job.payload["place"])
+            .is_ok_and(|place| super::convert::in_rewind(&place));
+        let effect = match call {
+            _ if rewinding => None,
+            "assign" if builtin => Some("assign".to_owned()),
+            _ => script.makes.get(path).cloned(),
+        };
+        let made = effect
+            .map(|effect| NewResource {
+                effect,
+                resource: json!({ "made_by": path, "visit": visit }),
+                owner: Owner::WorkItem,
+            })
+            .into_iter()
+            .collect();
+        JobResult::Outcome {
+            outcome: Outcome::parse(&outcome).expect("an outcome"),
+            outputs,
+            facts,
+            made,
+        }
+    }
+
+    /// Leases `job` and ends it with `result` through the writer.
+    pub(super) async fn end_leased(&mut self, job: &JobId, result: JobResult) -> Written {
+        let fence = self.lease(job).await;
+        self.write(Finish::Leased {
+            job: job.clone(),
+            fence,
+            end: result,
+            usage: json!({}),
+            continue_for: None,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{job:?} ends: {error:?}"))
+    }
+
+    /// Leases `job`, opens the `answer` request `subject` on it, as its attempt does, and suspends
+    /// it through the writer.
+    pub(super) async fn suspend(&mut self, job: &JobId, subject: &Value) -> JobId {
+        let fence = self.lease(job).await;
+        let request = open_request(&self.queue, job, subject).await;
+        let written = self
+            .write(Finish::Leased {
+                job: job.clone(),
+                fence,
+                end: JobResult::Suspended,
+                usage: json!({}),
+                continue_for: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{job:?} suspends: {error:?}"));
+        assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+        request
+    }
+
+    /// Answers `interaction` with `outcome` and `outputs` through the writer.
+    pub(super) async fn answer(
+        &mut self,
+        interaction: InteractionId,
+        outcome: &str,
+        outputs: Vec<(Name, Sha256)>,
+    ) -> Written {
+        self.write(Finish::Answer {
+            interaction,
+            answer: answer(outcome),
+            outputs,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the answer {outcome} is written: {error:?}"))
+    }
+
+    /// Answers the escalation `job` with `outcome`, `continue`, `steer` or `cancel`.
+    pub(super) async fn answer_escalation(&mut self, job: &JobId, outcome: &str) -> Written {
+        let interaction = self.interaction_of(job).await;
+        self.answer(interaction, outcome, Vec::new()).await
+    }
+
+    /// Pins the work item with one base for each of `bases`, by repository key and commit.
+    pub(super) async fn pin_item(&self, bases: &[(&str, &str)]) {
+        self.admin
+            .execute(
+                "INSERT INTO mintswarm.work_item_pins \
+                 (work_item_id, definitions_commit, settings_commit, pinned_at) \
+                 SELECT id, repeat('a', 40), repeat('b', 40), now() FROM mintswarm.work_items",
+                &[],
+            )
+            .await
+            .expect("the pins are stored");
+        for (repo, base) in bases {
+            self.admin
+                .execute(
+                    "INSERT INTO mintswarm.work_item_bases (work_item_id, repo_key, base_commit) \
+                     SELECT id, $1, $2 FROM mintswarm.work_items",
+                    &[repo, base],
+                )
+                .await
+                .expect("the base is stored");
+        }
+    }
+
+    /// The run's current fence, from its owner row.
+    pub(super) async fn fence(&self) -> runs::RunFence {
+        let tx = self
+            .queue
+            .begin_locked()
+            .await
+            .expect("the transaction begins");
+        let active = PgRuns::active_run_in(&tx, &project(), &issue())
+            .await
+            .expect("the run's tables answer");
+        tx.rollback().await.expect("the transaction rolls back");
+        active.expect("the run is active").1
+    }
+
+    /// The live escalations, oldest first.
+    pub(super) async fn escalations(&self) -> Vec<JobId> {
+        self.live_of(Kind::Interaction(QueueInteraction::Escalation))
+            .await
+            .into_iter()
+            .map(|job| job.id)
+            .collect()
     }
 
     /// Writes the plan `make` gives, as [`EngineWriter::write_plan`] does, then checks the world.
@@ -528,6 +960,37 @@ pub(super) async fn open_escalation(queue: &PgJobQueue) -> JobId {
         },
     )
     .await
+}
+
+/// Opens an `answer` request with `subject` on `job`, with its blocking edge, as an attempt's
+/// request does before it suspends.
+pub(super) async fn open_request(queue: &PgJobQueue, job: &JobId, subject: &Value) -> JobId {
+    let kind = Kind::Interaction(QueueInteraction::Answer);
+    let request = insert(
+        queue,
+        RecordedJob {
+            job: item_job(kind, Executor::Interactive, json!({})),
+            record: Some(NewInteraction {
+                subject: subject.clone(),
+                ..NewInteraction::default()
+            }),
+        },
+    )
+    .await;
+    let tx = queue.begin_locked().await.expect("the transaction begins");
+    let linked = PgJobQueue::link_in(
+        &tx,
+        &mintswarm_proto::job::queue::Edge {
+            blocked: job.clone(),
+            blocker: request.clone(),
+            reason: mintswarm_proto::job::v1::BlockReason::Interaction,
+        },
+    )
+    .await;
+    tx.finish(linked)
+        .await
+        .expect("the request's edge is written");
+    request
 }
 
 /// Inserts `job` alone.

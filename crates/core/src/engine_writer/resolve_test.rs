@@ -26,7 +26,7 @@ use crate::queue::ItemJobs;
 use crate::runs::DocumentFacts;
 
 /// The head of every test program: its version and its agent.
-const HEAD: &str = "version: 1\nagents:\n  coder: {}\n";
+const HEAD: &str = "version: 1\nagents:\n  coder: {}\nartefacts:\n  plan: { frontmatter: { builtin: plan_data } }\n";
 
 /// The program `definitions` compiles to, after [`HEAD`], with `approve` as a tracker action.
 pub(super) fn program(definitions: &str) -> CompiledProgram {

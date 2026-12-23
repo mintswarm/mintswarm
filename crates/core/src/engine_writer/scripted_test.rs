@@ -7,7 +7,9 @@ use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::v1::{InteractionKind, JobKind};
 use serde_json::json;
 
-use super::harness_test::World;
+use mintswarm_domain::pipeline::StatusKey;
+
+use super::harness_test::{Script, World};
 use super::{Finish, Written};
 use crate::runs::EndedBy;
 
@@ -158,4 +160,244 @@ async fn step_12_ends_the_same_across_a_rebuild() {
         let rebuilt = drive(outcomes, true).await;
         assert_eq!(straight, rebuilt, "the run of {outcomes:?} ends the same");
     }
+}
+
+/// `body` makes three resources and three plans, one in a sequence that leaves before the frame
+/// ends; its last call can fail, which restarts the run at `a` and abandons `body`'s frame.
+const ABANDON: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  m:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+  inner:
+    impl: { kind: sequence, calls: [{ call: m, as: mi }] }
+  body:
+    impl:
+      kind: sequence
+      calls:
+        - call: m
+          as: m1
+        - call: inner
+        - call: m
+          as: m2
+        - call: a
+          as: last
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        rounds: [{ from: body, max: 3, exceeded: [stop] }]
+      - call: body
+        on_status: { failed: [{ restart: a }] }
+"#;
+
+/// The `made_by` of each resource row of the item, oldest first.
+async fn made_by(world: &World) -> Vec<String> {
+    world
+        .admin
+        .query(
+            "SELECT resource->>'made_by' FROM mintswarm.run_resources ORDER BY created_at, resource_id",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_abandonment_rewinds_in_reverse_and_ends_after_the_rerun() {
+    let script = Script::default()
+        .makes("p/body/m1", "ticket")
+        .makes("p/body/inner/mi", "ticket")
+        .makes("p/body/m2", "ticket")
+        .status("p/body/last", 1, StatusKey::Failed);
+    let mut world = World::start(ABANDON).await;
+    let last = world
+        .drive(&script, Some("p/body/last"))
+        .await
+        .expect("last is ready");
+    assert_eq!(
+        made_by(&world).await,
+        ["p/body/m1", "p/body/inner/mi", "p/body/m2"]
+    );
+    world
+        .end_scripted(&last, Some("p/body/last"), &script)
+        .await;
+    assert_eq!(
+        world
+            .count(
+                "run_frames",
+                "call_path = 'p/body' AND status = 'abandoned'"
+            )
+            .await,
+        1,
+        "the frame is abandoned in the commit of the restart"
+    );
+    // `mi`'s plan is in the frame of `inner`, which had left before.
+    let abandoned = "frame_id IN (SELECT frame_id FROM mintswarm.run_frames \
+                     WHERE status = 'abandoned')";
+    assert_eq!(
+        world
+            .count("run_revisions", &format!("{abandoned} AND validity = 'invalidated'"))
+            .await,
+        2,
+        "the revisions of the abandoned frame, with no successor, are invalidated"
+    );
+    assert_eq!(
+        world
+            .count("run_revisions", &format!("{abandoned} AND validity <> 'invalidated'"))
+            .await,
+        0
+    );
+    // One rewind job at a time, the newest resource first; each row goes with its chain's job.
+    let mut undone = Vec::new();
+    for _ in 0..3 {
+        let before = made_by(&world).await;
+        let paths = world.paths().await;
+        let item = world.item().await;
+        let ready: Vec<_> = item
+            .jobs
+            .iter()
+            .filter(|job| super::convert::is_call(job.kind))
+            .filter(|job| !item.edges.iter().any(|edge| edge.blocked == job.id))
+            .cloned()
+            .collect();
+        assert_eq!(ready.len(), 1, "one rewind job is ready: {ready:#?}");
+        let path = paths.get(&ready[0].id).cloned();
+        assert_ne!(
+            path.as_deref(),
+            Some("p/a"),
+            "the restart waits for the rewinds"
+        );
+        world
+            .end_scripted(&ready[0], path.as_deref(), &script)
+            .await;
+        let after = made_by(&world).await;
+        let gone: Vec<_> = before
+            .into_iter()
+            .filter(|made| !after.contains(made))
+            .collect();
+        assert_eq!(gone.len(), 1, "each commit retires one row");
+        undone.extend(gone);
+    }
+    assert_eq!(undone, ["p/body/m2", "p/body/inner/mi", "p/body/m1"]);
+    assert!(
+        world.ready_path("p/a").await.is_some(),
+        "the restart runs after the rewinds"
+    );
+}
+
+/// `undoable` makes what `m` makes, and its `rewind` chain is `u1`, with a `before` hook, then
+/// `u2`, whose `failed` a handler passes up. Its `last` call can `rematch`.
+const CHAIN: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, again]
+  m:
+    impl: { kind: agent, agent: coder }
+  h:
+    impl: { kind: agent, agent: coder }
+  u1:
+    impl: { kind: agent, agent: coder }
+    outputs: { plan: plan }
+    before: [h]
+  u2:
+    impl: { kind: agent, agent: coder }
+  undoable:
+    impl: { kind: sequence, calls: [{ call: m }, { call: m, as: m2 }] }
+    rewind:
+      - u1
+      - call: u2
+        on_status: { failed: [h] }
+  body:
+    impl:
+      kind: sequence
+      calls:
+        - call: m
+          as: first
+        - call: undoable
+        - call: a
+          as: last
+          outcome: { again: [rematch] }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        rounds: [{ from: body, max: 3, exceeded: [stop] }]
+      - call: body
+        on_status: { failed: [{ restart: a }] }
+      - call: a
+        as: after
+"#;
+
+#[tokio::test]
+async fn a_failed_chain_reruns_on_continue_and_the_rematch_closes_after_it() {
+    let script = Script::default()
+        .makes("p/body/undoable/m", "ticket")
+        .outcome("p/body/last", "again")
+        .status("p/body/undoable/u2", 1, StatusKey::Failed);
+    let mut world = World::start(CHAIN).await;
+    world.pin_item(&[("code", &"c".repeat(40))]).await;
+    assert_eq!(
+        world.drive(&script, None).await,
+        None,
+        "the run waits for a person"
+    );
+    let escalations = world.escalations().await;
+    assert_eq!(escalations.len(), 1, "the failed chain escalates");
+    let run = world.run_row().await;
+    assert_eq!(
+        run.ended_at, None,
+        "the run does not end while its chain has failed"
+    );
+    assert_eq!(world.count("run_resources", "true").await, 1);
+    let continued = world.answer_escalation(&escalations[0], "continue").await;
+    assert!(
+        matches!(continued, Written::Committed { .. }),
+        "{continued:?}"
+    );
+    assert_eq!(world.drive(&script, None).await, None);
+    let ended = world.run_row().await;
+    assert!(
+        ended.ended_at.is_some(),
+        "the run ends once the chain has run again"
+    );
+    assert_eq!(ended.ended_by, Some(EndedBy::Engine));
+    assert_eq!(ended.outcome.as_deref(), Some("rematched"));
+    assert_eq!(
+        world.count("run_resources", "true").await,
+        0,
+        "the rerun retired the row"
+    );
+    assert_eq!(
+        world.count("work_item_pins", "true").await,
+        0,
+        "the pins are cleared"
+    );
+    assert_eq!(
+        world.count("work_item_owner", "run_id IS NOT NULL").await,
+        0
+    );
+    let pins = world.live_of(Kind::Job(JobKind::Pin)).await;
+    assert_eq!(pins.len(), 1, "one new pin");
+    assert_eq!(
+        pins[0].payload,
+        json!({ "rematched": world.run.0.hyphenated().to_string() })
+    );
+    let prepares = world.live_of(Kind::Job(JobKind::Prepare)).await;
+    assert_eq!(prepares.len(), 1, "one new prepare");
+    assert!(
+        prepares[0].payload["from"].get("bases").is_none(),
+        "{:?}",
+        prepares[0].payload
+    );
 }
