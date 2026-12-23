@@ -3433,3 +3433,20 @@ terms:
     see: ["answer limit"]
     refs: ["crates/core/src/plane.rs"]
     symbols: ["LEADER_LOCK_KEY", "Leader"]
+
+  - term: "merge triage"
+    definition: >-
+      The light review of a conflict-resolving merge or rebase, which judges only what the merge
+      did to an already reviewed change and returns clean or investigate with the points worth a
+      closer look.
+    kind: "project"
+    see: ["review round"]
+    refs: [".mintswarm/pipelines/agents/merge-triage.md"]
+
+  - term: "review evidence"
+    definition: >-
+      A result of an action that declares evidence, whose outcome is in the declaration's pass
+      list, bound to the revision of the subject it judged.
+    kind: "project"
+    see: ["review cap", "review round"]
+    refs: ["docs/architecture/pipelines.md#66-passes-revisions-and-evidence"]
