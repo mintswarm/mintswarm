@@ -29,7 +29,7 @@ use mintswarm_domain::ids::{
     RunnerId, WorkItemId,
 };
 use mintswarm_domain::interaction::EndingRule;
-use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
+use mintswarm_domain::queue::{DEFAULT_AFFINITY_GRACE, Retries, RetryClass, RetryDecision};
 use serde_json::Value;
 
 /// Who holds a job's lease, or last held it.
@@ -825,6 +825,37 @@ pub struct AssignSettings {
     pub liveness: Duration,
     /// The retry settings, so the pass skips exhausted jobs as [`Job::ready`] does.
     pub retries: RetrySettings,
+    /// How long a bound job waits for its run's home runner once the pass finds it away, by
+    /// project.
+    pub affinity_grace: AffinityGraces,
+}
+
+/// The affinity grace of each project, `pipeline.affinity_grace`: how long a bound job waits for
+/// its run's home runner, from the moment the assigner pass first finds the home away, before
+/// the run may be reported as having lost it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffinityGraces {
+    /// The grace of a project not in [`projects`](Self::projects), and of a job with no project.
+    pub default: Duration,
+    /// The grace of each project that sets its own.
+    pub projects: BTreeMap<ProjectId, Duration>,
+}
+
+impl AffinityGraces {
+    /// The grace of `project`: its own, or the default.
+    pub fn of(&self, project: &ProjectId) -> Duration {
+        self.projects.get(project).copied().unwrap_or(self.default)
+    }
+}
+
+impl Default for AffinityGraces {
+    /// [`DEFAULT_AFFINITY_GRACE`] for every project.
+    fn default() -> Self {
+        Self {
+            default: DEFAULT_AFFINITY_GRACE,
+            projects: BTreeMap::new(),
+        }
+    }
 }
 
 /// Why an assigner pass moved an assignment to another runner.
@@ -879,6 +910,11 @@ pub struct Assigned {
     pub capacity_raised: Vec<JobId>,
     /// The `capacity` jobs it deleted because a runner fits their job now.
     pub capacity_deleted: Vec<JobId>,
+    /// The bound jobs whose home it found away and stamped.
+    pub home_stamped: Vec<JobId>,
+    /// The bound jobs whose stamp it cleared, their home back or their run without a standing
+    /// home.
+    pub home_unstamped: Vec<JobId>,
 }
 
 impl Assigned {
@@ -887,6 +923,8 @@ impl Assigned {
         self.assigned.is_empty()
             && self.capacity_raised.is_empty()
             && self.capacity_deleted.is_empty()
+            && self.home_stamped.is_empty()
+            && self.home_unstamped.is_empty()
     }
 }
 
