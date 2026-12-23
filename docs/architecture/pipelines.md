@@ -38,7 +38,7 @@ The document has these parts:
 
 - **Lengths.** Every name (entries, call sites, `as:` names, outcomes, parameters, inputs and outputs) holds at most 100 characters, and so does each of the two words of a pack's name (`@<owner>/<name>`). A document's path holds at most 1,000 characters; a longer one is `invalid_entry` in phase 1, before the document is read.
 - **Agent and kind keys.** Every key of an agent and of a custom kind is optional:
-  - an agent, under `agents`, takes `model`, `effort` and `harness`, each a string; `fragments`, a list of file references ([References](#references)), empty when absent; and `capabilities`, a list of the agent capabilities it declares, empty when absent. A capability is `read`, `search`, `shell` or `edit`, the same four names a stage file's frontmatter `capabilities` takes, in any order and none twice: an unknown name or a duplicate is a phase 1 error. Phase 9 refuses one outside the project's ceiling ([The `check` tool](#the-check-tool), [Permissions](permissions.md#agent-capabilities));
+  - an agent, under `agents`, takes `model`, `effort` and `harness`, each a string; `fragments`, a list of file references ([References](#references)), empty when absent; and `capabilities`, a list of the agent capabilities it declares, empty when absent. A capability is `read`, `search`, `shell` or `edit`, the same four names a stage file's frontmatter `capabilities` takes, in any order and none twice: an unknown name or a duplicate is a phase 1 error. Phase 9 refuses one outside the project's ceiling ([The `check` tool](#the-check-tool), [Permissions](permissions.md#agent-capabilities)); and `inject`, a list of provider names ([Reserved words](#reserved-words)), the providers whose inputs the agent's jobs receive, in order, empty when absent. A name listed twice is a phase 1 error, and a name that is no provider is `unknown_provider` in phase 4. Delivering the inputs is planned with [#1248](https://github.com/mintswarm/mintswarm/issues/1248);
   - a custom kind, under `artefacts`, takes:
     - `format`, `markdown` or `html`, and `markdown` when absent;
     - `frontmatter`, what checks its frontmatter: either `{ builtin: <data-only kind> }`, naming a built-in data-only kind ([Reserved words](#reserved-words)), such as `plan_data`, whose data message checks it, or `{ schema: <file reference> }`, naming a JSON Schema 2020-12 file. Absent, the frontmatter holds no data keys. The loader refuses a `builtin` that names no built-in data-only kind (`unknown_kind`), and types an `any<X>` input by the data message the `builtin` names ([6.5](#65-binding-and-definite-assignment)). A `schema` file must be a valid JSON Schema 2020-12 document: its `$schema`, when given, is `https://json-schema.org/draft/2020-12/schema`, and every `$ref` and `$dynamicRef` starts with `#`, so it refers only inside itself. The loader never retrieves a reference, and `format` is an annotation only ([The `check` tool](#the-check-tool), phase 2);
@@ -851,12 +851,13 @@ The rules below are normative for the types, the loader and the engine.
 - **The invocation graph** is acyclic. It is built after load-time parameters are substituted, and has a node per action. An action has an edge to every action it calls: in its call list, and in its hooks, outcome chains, status chains, timeout chains, rewind chains and `exceeded` chains. It also has an edge to every action named by a literal given to a `type: action` parameter or to a built-in's action parameter, such as `check_verdict`'s `assessment`. A `$param.<name>` given to a built-in's action parameter has an edge to every literal that can reach that parameter through call sites, directly or passed on through other actions' parameters, followed to a fixed point. The loader refuses each cycle once (`invocation_cycle`), naming every call path on it from its first action. A chain on a pipeline's call site belongs to the pipeline, which is no node, so it adds no edge: a call nested there is no cycle, whatever it calls.
 - **`do_step`** is legal only as an outcome of a human action reached from an `exceeded` chain; the loader refuses it anywhere else, call site by call site, as [6.3](#63-control-expressions) states. A person's `do_step` is the only way past a bound.
 
-**The pipeline pack's loops pass these rules.** `implement_stage` calls `write_code` (position 1), `run_gates` (2), `push` (3), `check_review` (4) and `review_code` (5):
+**The pipeline pack's loops pass these rules.** `implement_stage` calls `write_code` (position 1), `run_gates` (2), `summarise_gates` (3), `push` (4), `check_review` (5) and `review_code` (6):
 
 ```yaml
 - call: write_code
+  with: { gate_summary: summarise_gates:summary }
   rounds:
-    - from: run_gates
+    - from: summarise_gates
       max: 2
       exceeded: [{ exit: gates_exhausted }]
     - from: review_code
@@ -875,18 +876,22 @@ The rules below are normative for the types, the loader and the engine.
       - { call: add_label, params: { label: "component:agents" } }
       - restart: write_code
 - call: run_gates
-  outcome: { fail: [{ restart: write_code }] }
+  outcome: { pass: [{ skip_to: push }] }
+- call: summarise_gates
+  with: { issue: { provided: issue }, report: run_gates:report }
+  outcome: { done: [{ restart: write_code }] }
 # …
 - call: review
   as: review_code
   outcome:
     change_request:
-      - reset: { call: write_code, rounds: run_gates }
+      - reset: { call: write_code, rounds: summarise_gates }
       - restart: write_code
 ```
 
-- Three counters guard `write_code`. From the highest rank they are `from: review_code` (position 5), `from: run_gates` (position 2) and `from: write_code` (position 1).
-- `review_code`'s `change_request` resets `(write_code, run_gates)` and restarts `write_code`, consuming `(write_code, review_code)`. This is legal.
+- A failed gate round falls through to `summarise_gates`, whose summary `write_code` reads in its next pass. A project that drops the summary overrides the call site away, and its `run_gates` `fail` then restarts `write_code` itself, with the counter `from: run_gates`.
+- Three counters guard `write_code`. From the highest rank they are `from: review_code` (position 6), `from: summarise_gates` (position 3) and `from: write_code` (position 1).
+- `review_code`'s `change_request` resets `(write_code, summarise_gates)` and restarts `write_code`, consuming `(write_code, review_code)`. This is legal.
 - At the cap, that reset is held with `review_cap`'s wait. It applies only if the person chooses `continue`, which `review_cap` routes to `[do_step]`, and gives the extra pass a fresh gate budget. Otherwise it is dropped.
 - `write_code`'s `agents_component_missing` restarts `write_code` itself and consumes `(write_code, write_code)`. It resets nothing, and no chain resets its counter.
 - In `plan_stage`, three counters guard `write_plan`. From the highest rank they are `from: approve_plan` (position 6), `from: check_verdict` (position 4) and `from: review_plan` (position 2). `approve_plan`'s `change` and `check_verdict`'s `unsafe` each reset `(write_plan, review_plan)` and consume their own counter. This is legal.
@@ -932,7 +937,7 @@ The rules below are normative for the types, the loader and the engine.
 
   The limit therefore holds per entry into `plan_stage` or `decompose_stage`, and per run for a landing. A recovery run (`fix_checks`, `resolve_conflict`, `address_changes`) starts its own count at zero.
 
-**A reset the loader refuses.** A `run_gates` outcome `fail: [{ reset: { call: write_code, rounds: review_code } }, { restart: write_code }]` consumes the lower-ranked `(write_code, run_gates)` while resetting the higher-ranked `(write_code, review_code)`. A gate failure would then undo the review bound for ever, so the loader refuses it.
+**A reset the loader refuses.** In a stage whose `run_gates` `fail` restarts `write_code` itself, as a project that drops the summary writes it, a `run_gates` outcome `fail: [{ reset: { call: write_code, rounds: review_code } }, { restart: write_code }]` consumes the lower-ranked `(write_code, run_gates)` while resetting the higher-ranked `(write_code, review_code)`. A gate failure would then undo the review bound for ever, so the loader refuses it.
 
 **A construction that conditional resets bound.** A sequence calls A (position 1), B (2), C (3) and D (4):
 
