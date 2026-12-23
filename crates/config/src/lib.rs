@@ -103,10 +103,11 @@ pub use project_config::{
 pub use record::DEFAULT_MEMORY_BRANCH;
 pub use runner::{DEFAULT_WALL_CLOCK, RunnerConfig, Stage, load_runner_config};
 pub use schema::{
-    ApprovalKnob, Component, Crates, DEFAULT_DEADMISSION_GRACE, DependencyReview, Formatter,
-    GatesSummary, LIB_PACKAGES, Landing, MIN_CONFIDENCE, Mode, PACKAGES, PlanApproval, RepoConfig,
-    ReviewCaps, ReviewClear, RunGate, check_ingest, check_landing, check_plan_approval,
-    check_report, check_review, load_repo_config, load_repo_config_with_roles,
+    ApprovalKnob, Component, Crates, DEFAULT_AFFINITY_GRACE, DEFAULT_DEADMISSION_GRACE,
+    DependencyReview, Formatter, GatesSummary, LIB_PACKAGES, Landing, MIN_CONFIDENCE, Mode,
+    PACKAGES, PlanApproval, RepoConfig, ReviewCaps, ReviewClear, RunGate, check_ingest,
+    check_landing, check_plan_approval, check_report, check_review, load_repo_config,
+    load_repo_config_with_roles,
 };
 pub use setup::load_project_setup;
 pub use shlex::{SplitError, is_shell_punctuation, shell_words, shlex_split};
