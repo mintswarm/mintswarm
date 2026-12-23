@@ -673,7 +673,11 @@ impl<B: BlobStore> EngineWriter<B> {
                     return Err(WriterError::OtherItem(interaction));
                 }
                 // An interaction that outlived its run is answered as having none.
-                if record.run.as_ref().is_some_and(|run| *run != loaded.state.run) {
+                if record
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| *run != loaded.state.run)
+                {
                     return Ok(Err(Written::NoActiveRun));
                 }
                 let job = record.job.clone();
