@@ -102,7 +102,8 @@ pub enum Rule {
     /// `AttemptSuspended` checkpoint's `attempt_id` and its event's.
     Mismatch,
     /// A runner event sets some of its fence fields (`job_id`, `attempt_id`,
-    /// `lease_epoch`) but not all of them.
+    /// `lease_epoch`) but not all of them, or a `PutBlobHeader` sets one of
+    /// `attempt_id` and `lease_epoch` but not the other.
     PartialFence,
     /// A branch name, such as `RegisterResponse.repositories[].work_branch`,
     /// is not a valid branch name, as `BranchName::is_valid` reads it.
