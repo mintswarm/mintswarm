@@ -2386,10 +2386,11 @@ terms:
 
   - term: "late job"
     definition: >-
-      A leased job of a pipeline's run whose call is no longer wanted. It runs to its end, which
-      is recorded as late and routes nothing.
+      A leased job of a pipeline's run whose call is no longer wanted. It runs to its end,
+      through retries after a lapsed lease included, and that end is recorded as late and routes
+      nothing.
     kind: "project"
-    see: ["recorded result", "lease"]
+    see: ["recorded result", "lease", "exhausted job"]
 
   - term: "pass"
     definition: >-
@@ -3497,4 +3498,13 @@ terms:
       escalation that a `continue` or a `steer` re-opens and a cancel gives up.
     kind: "project"
     see: ["escalation", "interaction job", "job"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "engine writer"
+    definition: >-
+      The core operation that loads a pipeline run's state, calls the engine step and writes the
+      step's plan, together with the end of the finished job, in one locked transaction under
+      the run's fence.
+    kind: "project"
+    see: ["engine step", "pipeline run", "run fence", "locked transaction"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
