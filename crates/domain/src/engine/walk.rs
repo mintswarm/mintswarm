@@ -7,7 +7,9 @@ use super::bind::{Binding, bind};
 use super::ending::{Endings, in_rewind, set_state};
 use super::guard::{ExceededEnd, GuardError};
 use super::invocation::{Advanced, Invocations};
-use super::plan::{FrameRef, NewFrame, PayloadChange, PayloadUpdate, Plan, PlannedResult};
+use super::plan::{
+    FrameRef, NewFrame, PayloadChange, PayloadUpdate, Plan, PlannedResult, PlannedWork,
+};
 use super::record::record_copies;
 use super::revision::RevisionRef;
 use super::rewind::{self, Chain};
@@ -17,6 +19,7 @@ use super::timeout;
 use super::view::ResourceRef;
 use super::view::{RunView, ViewError};
 use crate::ids::JobId;
+use crate::pipeline::builtins::Executor;
 use crate::pipeline::call::ChainEntry;
 use crate::pipeline::load::{
     CallPlace, CompiledProgram, PlaceChain, PlaceError, PlaceStep, PlacedCall, ProgramFrame,
@@ -525,7 +528,7 @@ impl<'a> Walk<'a> {
                         chain: chain.clone(),
                         index,
                     });
-                    let advanced = self.invocations().plan_call(plan, &frame, &place)?;
+                    let advanced = self.plan_call_or_give_up(plan, &frame, &place)?;
                     return Ok(Some(Item::Advanced(advanced)));
                 }
                 ChainEntry::Reset(_) => {}
@@ -666,8 +669,59 @@ impl<'a> Walk<'a> {
             site: site_name(site).clone(),
             steps: Vec::new(),
         };
-        let advanced = self.invocations().plan_call(plan, &frame, &place)?;
+        let advanced = self.plan_call_or_give_up(plan, &frame, &place)?;
         Ok(Some(Item::Advanced(advanced)))
+    }
+
+    /// Plans the call at `place` in `frame` as [`Invocations::plan_call`] does. Once the run has
+    /// given up its worktree, as its closing value marks it, the call is planned into a draft
+    /// first: when the draft holds a job of a rewind chain that runs on the runner, a bound job,
+    /// the plan stays as it was, the chain is given up ([`super::cancel::give_up_chain`]), with
+    /// the frames its calls entered, the one the walk stands in among them, and the walk goes on
+    /// as [`Advanced::Goes`] says. A default rewind's job runs on the plane, and the walk never
+    /// plans it.
+    fn plan_call_or_give_up(
+        &self,
+        plan: &mut Plan,
+        frame: &FrameRef,
+        place: &CallPlace,
+    ) -> Result<Advanced, StepError> {
+        let lost = self
+            .endings()
+            .closing_value(plan)
+            .is_some_and(|closing| closing.worktree_lost);
+        if !lost {
+            return Ok(self.invocations().plan_call(plan, frame, place)?);
+        }
+        let mut draft = plan.clone();
+        let advanced = self.invocations().plan_call(&mut draft, frame, place)?;
+        let mut bound = None;
+        {
+            let view = self.view(&draft);
+            for job in &draft.jobs[plan.jobs.len()..] {
+                if let PlannedWork::Call {
+                    frame,
+                    place,
+                    executor: Executor::Runner,
+                    ..
+                } = &job.work
+                    && let Some((chain, _)) = rewind::root(&view, frame, place)?
+                {
+                    bound = Some(chain);
+                    break;
+                }
+            }
+        }
+        match bound {
+            Some(chain) => {
+                super::cancel::give_up_chain(plan, self, &chain)?;
+                Ok(Advanced::Goes)
+            }
+            None => {
+                *plan = draft;
+                Ok(advanced)
+            }
+        }
     }
 
     /// `frame` leaves with `outcome`. A root frame's exit ends the run. A sequence's frame, in
