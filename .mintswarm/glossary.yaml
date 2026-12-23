@@ -534,13 +534,13 @@ terms:
 
   - term: "blob"
     definition: >-
-      Bytes the control plane keeps by the lowercase hex sha256 of their content, stored once
-      whatever puts them and refused when they do not hash to the digest they are put under or
-      exceed the store's size limit.
+      Bytes kept by the lowercase hex sha256 of their content, in the control plane's blob store
+      or a runner's, stored once whatever puts them and refused when they do not hash to the
+      digest they are put under or exceed the store's size limit.
     kind: "project"
     see: ["control plane"]
-    refs: ["docs/architecture/runner-protocol.md"]
-    symbols: ["BlobStore"]
+    refs: ["docs/architecture/runner-protocol.md", "crates/runner/src/exec/store/blobs.rs"]
+    symbols: ["BlobStore", "BlobId"]
 
   - term: "artefact kind"
     definition: >-
@@ -3470,3 +3470,11 @@ terms:
     kind: "project"
     see: ["pipeline run", "failover restart"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "held event"
+    definition: >-
+      A link event the control plane has received but neither stored nor acknowledged, because a
+      blob it names is missing. The plane releases it once the blob is put.
+    kind: "project"
+    see: ["link event", "blob"]
+    refs: ["docs/architecture/runner-protocol.md", "crates/proto/src/fakes/plane/ledger.rs"]
