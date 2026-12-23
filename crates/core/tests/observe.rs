@@ -2161,6 +2161,7 @@ fn offered_row(id: u64, kind: JobKind, issue: u64, priority: i32, since: u64) ->
         other_edges: 0,
         phase2_ready_at: None,
         item_started: false,
+        home_runner: None,
         granted_at: None,
     }
 }

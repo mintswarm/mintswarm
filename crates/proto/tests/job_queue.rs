@@ -715,6 +715,7 @@ fn an_assigner_pass_result_starts_empty_and_move_reasons_take_their_names() {
     assert_eq!(MoveReason::Timeout.to_string(), "timeout");
     assert_eq!(MoveReason::Unseen.as_str(), "unseen");
     assert_eq!(MoveReason::Misfit.as_str(), "misfit");
+    assert_eq!(MoveReason::Home.as_str(), "home");
 }
 
 #[test]

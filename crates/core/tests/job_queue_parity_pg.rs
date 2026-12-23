@@ -8,12 +8,13 @@
 
 #![cfg(all(test, feature = "pg-tests"))]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::{PgJobQueue, StoredPresence};
+use mintswarm_core::runs::RunId;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::engine::DeletionReason;
@@ -22,7 +23,9 @@ use mintswarm_domain::ids::{
 };
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::queue::{Retries, RetryDecision};
-use mintswarm_proto::job::assignment::{Requirements, RunnerPresence, misfit, seen_within};
+use mintswarm_proto::job::assignment::{
+    Candidate, Requirements, RunnerPresence, decide, misfit, seen_within,
+};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AssignSettings, AttemptFailure, Carry, EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue,
@@ -774,6 +777,338 @@ async fn assign_candidates_match_the_domain_rules() {
         ]),
         "the fixtures cover both answers of each condition"
     );
+    // The probe agrees: true while any candidate is left, false once none is.
+    let mut left: Vec<JobId> = expected.into_keys().collect();
+    while let Some(next) = left.pop() {
+        assert!(queue.assign_probe(&assign).await.unwrap());
+        queue.delete(vec![next], withdrawn()).await.unwrap();
+    }
+    assert!(!queue.assign_probe(&assign).await.unwrap());
+}
+
+/// Inserts a run of the project for issue `issue`, active or ended, with the home `home`, and
+/// gives its id.
+async fn engine_run(admin: &Client, issue: u64, home: Option<&str>, active: bool) -> RunId {
+    let status = if active { "active" } else { "ended" };
+    let outcome = (!active).then_some("done");
+    let row = admin
+        .query_one(
+            "INSERT INTO mintswarm.pipeline_runs \
+             (run_id, project_id, issue, pipeline, definitions_digest, program_sha256, \
+             trigger_kind, trigger_subject, home_runner, status, outcome, admitted_at, ended_at, \
+             ended_by) \
+             VALUES (gen_random_uuid(), $1, $2, 'implement', repeat('1', 64), repeat('2', 64), \
+             'issue', '{}', $3, $4, $5, now(), CASE WHEN $4 = 'ended' THEN now() END, \
+             CASE WHEN $4 = 'ended' THEN 'exit' END) \
+             RETURNING run_id",
+            &[&PROJECT, &(issue as i64), &home, &status, &outcome],
+        )
+        .await
+        .expect("the run is stored");
+    RunId(row.get(0))
+}
+
+/// A bound-job fixture: its issue, the run it is bound to, and its assignment, a runner and how
+/// many seconds ago.
+type Fixture = (u64, Option<RunId>, Option<(&'static str, i64)>);
+
+/// The assigner's probe and candidate selection agree with the domain rules on bound jobs: a
+/// job bound to an active run with a home counts when it holds a `capacity` blocker, or when it
+/// is not on the home and the home fits as far as SQL sees; any other job, one of an ended run
+/// or of a run with no home included, counts as an unbound job does. `decide` acts on every
+/// selected homed candidate, and on none of those left out.
+#[tokio::test]
+async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
+    let (_db, queue, admin) = setup().await;
+    let timeout = Duration::from_secs(120);
+    let liveness = Duration::from_secs(60);
+    let assign = AssignSettings {
+        assignment_timeout: timeout,
+        liveness,
+        retries: settings(),
+    };
+    let project = ProjectId(PROJECT.into());
+    for runner in ["live", "other", "draining", "dead"] {
+        register_runner(queue.pool(), &project, &RunnerId(runner.into()))
+            .await
+            .expect("the runner registers");
+        queue
+            .hello_presence(&RunnerId(runner.into()), &hello(), "i-1", liveness)
+            .await
+            .unwrap()
+            .expect("the runner is registered");
+    }
+    queue
+        .heartbeat_presence(
+            &RunnerId("draining".into()),
+            &heartbeat(RunnerState::Draining),
+            "i-1",
+            liveness,
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.runners SET last_seen = now() - interval '1 hour' \
+             WHERE runner_id = 'dead'",
+            &[],
+        )
+        .await
+        .unwrap();
+    // One homed run on each runner, one with no home, and one ended run whose home is set.
+    let on_live = engine_run(&admin, 1, Some("live"), true).await;
+    let on_other = engine_run(&admin, 2, Some("other"), true).await;
+    let on_draining = engine_run(&admin, 3, Some("draining"), true).await;
+    let on_dead = engine_run(&admin, 4, Some("dead"), true).await;
+    let homeless = engine_run(&admin, 5, None, true).await;
+    let ended = engine_run(&admin, 6, Some("live"), false).await;
+    // Each job: its issue, the run it is bound to, and its assignment (runner, seconds ago).
+    // 0 homed unassigned. 1 homed on the home, fresh. 2 homed on the home, stale. 3 homed on
+    // another runner. 4 homed with a dead home, on another runner. 5 homed with a draining home,
+    // on the home. 6 homed with a draining home, unassigned. 7 homed with a capacity blocker.
+    // 8 homed with a draining home and a capacity blocker. 9 bound with no home, unassigned.
+    // 10 bound with no home, on a dead runner. 11 bound to the ended run, unassigned. 12 bound
+    // to the ended run, on another runner, fresh. 13 unbound, of the homed run's item, on
+    // another runner, fresh. 14 and 15 the capacity jobs of 7 and 8.
+    let fixtures: [Fixture; 14] = [
+        (1, Some(on_live), None),
+        (1, Some(on_live), Some(("live", 10))),
+        (1, Some(on_live), Some(("live", 300))),
+        (1, Some(on_live), Some(("other", 10))),
+        (4, Some(on_dead), Some(("other", 10))),
+        (3, Some(on_draining), Some(("draining", 10))),
+        (3, Some(on_draining), None),
+        (1, Some(on_live), None),
+        (3, Some(on_draining), None),
+        (5, Some(homeless), None),
+        (5, Some(homeless), Some(("dead", 10))),
+        (6, Some(ended), None),
+        (6, Some(ended), Some(("other", 10))),
+        (1, None, Some(("other", 10))),
+    ];
+    let mut jobs: Vec<NewJob> = fixtures
+        .iter()
+        .map(|(issue, _, _)| runner_job(*issue))
+        .collect();
+    for issue in [1, 3] {
+        jobs.push(NewJob {
+            kind: Kind::Interaction(InteractionKind::Capacity),
+            executor: Executor::Interactive,
+            ..job_of(issue, JobKind::Implement)
+        });
+    }
+    let ids = queue
+        .insert(
+            jobs,
+            vec![
+                NewEdge {
+                    blocked: EdgeEnd::New(7),
+                    blocker: EdgeEnd::New(14),
+                    reason: BlockReason::Capacity,
+                },
+                NewEdge {
+                    blocked: EdgeEnd::New(8),
+                    blocker: EdgeEnd::New(15),
+                    reason: BlockReason::Capacity,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET open_since = now() - interval '1000 seconds', \
+             not_before = now() - interval '1000 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut bound_to = BTreeMap::new();
+    for (index, (_, run, assigned)) in fixtures.iter().enumerate() {
+        if let Some(run) = run {
+            let bound = queue.bind_run(&[ids[index].clone()], run).await.unwrap();
+            assert_eq!(bound, 1);
+            bound_to.insert(ids[index].clone(), *run);
+        }
+        if let Some((runner, ago)) = assigned {
+            admin
+                .execute(
+                    "UPDATE mintswarm.jobs SET assigned_runner = $2, \
+                     assigned_at = now() - make_interval(secs => $3::double precision) \
+                     WHERE id = $1",
+                    &[&key(&ids[index]), runner, &(*ago as f64)],
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let now = queue.plane_time().await.unwrap();
+    let mut runners = BTreeMap::new();
+    for runner in ["live", "other", "draining", "dead"] {
+        let stored = queue
+            .runner_presence(&RunnerId(runner.into()))
+            .await
+            .unwrap()
+            .unwrap();
+        runners.insert(runner.to_owned(), stored);
+    }
+    let fits_as_sql_sees = |runner: &str| {
+        let stored = runners[runner].clone();
+        seen_within(stored.last_seen, now, liveness)
+            && misfit(
+                Some(&Requirements::default()),
+                Some(&project),
+                &as_presence(stored),
+            )
+            .is_none()
+    };
+    // The home each job's run gives it: only an active run's home binds.
+    let mut homes: BTreeMap<RunId, Option<RunnerId>> = BTreeMap::new();
+    for run in [on_live, on_other, on_draining, on_dead, homeless, ended] {
+        let row = admin
+            .query_one(
+                "SELECT CASE WHEN status = 'active' THEN home_runner END \
+                 FROM mintswarm.pipeline_runs WHERE run_id = $1",
+                &[&run.0],
+            )
+            .await
+            .unwrap();
+        homes.insert(run, row.get::<_, Option<String>>(0).map(RunnerId));
+    }
+    let home_of = |id: &JobId| {
+        bound_to
+            .get(id)
+            .and_then(|run| homes.get(run).cloned().flatten())
+    };
+    let retries = settings();
+    let mut expected = BTreeMap::new();
+    let mut left_out = Vec::new();
+    for id in &ids {
+        let row = read(&admin, id).await;
+        if row.job.executor != Executor::Runner {
+            continue;
+        }
+        let reasons: Vec<String> = admin
+            .query(
+                "SELECT reason FROM mintswarm.job_blocks WHERE blocked_id = $1",
+                &[&key(id)],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let blocked = reasons
+            .iter()
+            .any(|reason| reason != BlockReason::Capacity.as_str_name());
+        let has_capacity = reasons
+            .iter()
+            .any(|reason| reason == BlockReason::Capacity.as_str_name());
+        let kind_retries: Retries = retries.for_kind(row.job.kind);
+        if !row.job.ready(blocked, row.paused, kind_retries, now) {
+            continue;
+        }
+        let stale = row
+            .job
+            .stale(blocked, row.paused, kind_retries, now, timeout);
+        let home = home_of(id);
+        let counts = match (&home, &row.job.assigned_runner) {
+            (Some(home), assigned) => {
+                has_capacity || (assigned.as_ref() != Some(home) && fits_as_sql_sees(&home.0))
+            }
+            (None, None) => true,
+            (None, Some(runner)) => has_capacity || !fits_as_sql_sees(&runner.0) || stale,
+        };
+        if counts {
+            expected.insert(id.clone(), stale);
+        } else if let Some(home) = home {
+            left_out.push(Candidate {
+                job: row.job.clone(),
+                project: Some(project.clone()),
+                issue: None,
+                stale,
+                capacity: None,
+                home: Some(home),
+            });
+        }
+    }
+    let selected: BTreeMap<JobId, bool> = queue
+        .assign_candidates(&assign)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(selected, expected);
+    let index = |i: usize| ids[i].clone();
+    assert_eq!(
+        expected,
+        BTreeMap::from([
+            (index(0), false),
+            (index(3), false),
+            (index(7), false),
+            (index(8), false),
+            (index(9), false),
+            (index(10), false),
+            (index(11), false),
+        ]),
+        "the fixtures cover both answers of each condition"
+    );
+    assert_eq!(
+        left_out
+            .iter()
+            .map(|c| c.job.id.clone())
+            .collect::<Vec<_>>(),
+        [index(1), index(2), index(4), index(5), index(6)],
+        "every homed job left out is checked against decide"
+    );
+
+    // `decide` acts on every selected homed candidate, and on none left out.
+    let live: Vec<RunnerPresence> = runners
+        .values()
+        .filter(|stored| seen_within(stored.last_seen, now, liveness))
+        .cloned()
+        .map(as_presence)
+        .collect();
+    let candidates = queue.assign_candidate_rows(&assign).await.unwrap();
+    let homed: Vec<&Candidate> = candidates.iter().filter(|c| c.home.is_some()).collect();
+    assert_eq!(
+        homed
+            .iter()
+            .map(|c| c.job.id.clone())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([index(0), index(3), index(7), index(8)]),
+        "the store reads the home of an active run only"
+    );
+    for candidate in &homed {
+        assert_eq!(candidate.home, home_of(&candidate.job.id));
+        let decision = decide(
+            std::slice::from_ref(*candidate),
+            &live,
+            &BTreeMap::new(),
+            &HashMap::new(),
+        );
+        let assigned = decision
+            .assign
+            .iter()
+            .any(|a| a.job == candidate.job.id && Some(&a.runner) == candidate.home.as_ref());
+        let deleted = candidate
+            .capacity
+            .as_ref()
+            .is_some_and(|capacity| decision.delete.contains(capacity));
+        assert!(assigned || deleted, "{:?}: {decision:?}", candidate.job.id);
+        assert!(decision.raise.is_empty(), "{:?}", candidate.job.id);
+    }
+    for candidate in &left_out {
+        let decision = decide(
+            std::slice::from_ref(candidate),
+            &live,
+            &BTreeMap::new(),
+            &HashMap::new(),
+        );
+        assert!(decision.is_empty(), "{:?}: {decision:?}", candidate.job.id);
+    }
+
     // The probe agrees: true while any candidate is left, false once none is.
     let mut left: Vec<JobId> = expected.into_keys().collect();
     while let Some(next) = left.pop() {

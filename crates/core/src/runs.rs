@@ -2063,6 +2063,19 @@ impl PgRuns {
             .await
     }
 
+    /// Makes `runner` the home of each active run with no home that one of the jobs `jobs`, by
+    /// their keys, is bound to, in the caller's `tx`: a runner's claim calls it once it has
+    /// granted them, under the queue's lock. A run that has a home, or has ended, keeps its home
+    /// as it is. Returns how many runs it gave a home.
+    pub(crate) async fn claim_home_in(
+        tx: &LockedTx,
+        jobs: &[i64],
+        runner: &str,
+    ) -> Result<u64, TxError> {
+        let jobs = jobs.to_vec();
+        tx.execute(sql::CLAIM_HOME, &[&jobs, &runner]).await
+    }
+
     /// [`PgRuns::drop_pending`] in the caller's `tx`.
     pub(crate) async fn drop_pending_in(
         tx: &LockedTx,

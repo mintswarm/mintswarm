@@ -1,7 +1,7 @@
 //! The `plane.directive_pending` plane event: an assigner pass raised a `capacity` job for a
-//! runner job that the offer rule ([`offered`]) accepts, so the job is a pending directive a
-//! console session may take (design #577, §7). The event is a wake-up: a session reads the
-//! directive through `ObserveService.ListDirectives`.
+//! runner job that the offer rule ([`offered_unless_homed`]) accepts, so the job is a pending
+//! directive a console session may take (design #577, §7). The event is a wake-up: a session
+//! reads the directive through `ObserveService.ListDirectives`.
 //!
 //! [`pending_events`] reads, after the pass has committed, the jobs it raised `capacity` for,
 //! and gives one event per job the offer rule accepts, judged as the directive read judges it:
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
-use mintswarm_proto::job::offer::offered;
+use mintswarm_proto::job::offer::offered_unless_homed;
 use mintswarm_proto::job::queue::{Job, RetrySettings};
 use mintswarm_proto::watch::v1;
 
@@ -91,8 +91,9 @@ pub fn event(
 /// Each raised job's project comes from a [`JobSelect::One`] read; then one
 /// [`JobReads::directives`] snapshot per project gives the rows the offer rule is applied to,
 /// as the directive read applies it: a row is offered when its `capacity` job is its only
-/// blocker and [`offered`] accepts it at the snapshot's clock. A job that is gone, has no
-/// project, or whose row has no issue number or tracker repository gives no event.
+/// blocker and [`offered_unless_homed`] accepts it at the snapshot's clock, so a bound job of a
+/// run whose home runner stands gives none. A job that is gone, has no project, or whose row
+/// has no issue number or tracker repository gives no event.
 pub async fn pending_events<R: JobReads>(
     reads: &R,
     git: &GitHost,
@@ -129,10 +130,11 @@ pub async fn pending_events<R: JobReads>(
             let (Some(capacity), 0) = (&row.capacity, row.other_edges) else {
                 continue;
             };
-            let accepted = offered(
+            let accepted = offered_unless_homed(
                 job,
                 row.listed.paused,
                 true,
+                row.home_runner.is_some(),
                 retries.for_kind(job.kind),
                 listed.now,
             );

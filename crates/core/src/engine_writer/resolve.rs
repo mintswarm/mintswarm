@@ -22,6 +22,7 @@ use mintswarm_domain::engine::{
 };
 use mintswarm_domain::ids::{AttemptId, FrameId, JobId, RepoKey, RevId};
 use mintswarm_domain::interaction::{EndingRule, Extent};
+use mintswarm_domain::permissions::Capability;
 use mintswarm_domain::pipeline::action::ActionImpl;
 use mintswarm_domain::pipeline::builtins::Executor;
 use mintswarm_domain::pipeline::load::{CallPlace, CompiledProgram, PlacedCall, ProgramFrameKey};
@@ -62,6 +63,10 @@ pub(crate) struct Insert {
     pub(crate) attempts: u32,
     /// The frame a call job's payload names.
     pub(crate) frame: Option<FrameRef>,
+    /// Whether the job is bound to the run, so that only the run's home runner takes it: a
+    /// command job, a runner built-in, an agent job whose agent declares `edit`, and a
+    /// failover's `prepare` in a plan that keeps the run open.
+    pub(crate) bound: bool,
 }
 
 /// One end of an edge the plan adds, resolved but for the jobs the plan inserts.
@@ -396,6 +401,50 @@ fn call_kind(program: &CompiledProgram, placed: &PlacedCall<'_>, assessment: boo
     match &placed.occurrence.action {
         Some(action) => of_impl(&action.impl_),
         None => Kind::Job(JobKind::BuiltinCall),
+    }
+}
+
+/// Whether a call job of `kind`, stored with `executor`, at `placed` is bound to its run: a
+/// command job, a runner built-in, and an agent job whose agent declares
+/// [`Capability::Edit`]; for an assessment, the agent of the action its `assessment` param names.
+/// A read-only agent job, a plane built-in and a human call are not.
+fn call_binds(
+    program: &CompiledProgram,
+    placed: &PlacedCall<'_>,
+    assessment: bool,
+    kind: Kind,
+    executor: QueueExecutor,
+) -> bool {
+    if executor != QueueExecutor::Runner {
+        return false;
+    }
+    match kind {
+        Kind::Job(JobKind::CommandCall | JobKind::BuiltinCall) => true,
+        Kind::Job(JobKind::AgentCall) => {
+            let action = if assessment {
+                placed
+                    .site
+                    .params
+                    .iter()
+                    .find_map(|(name, value)| match (name.as_str(), value) {
+                        ("assessment", ParamArg::Text(ParamValue::Value(named))) => {
+                            Name::parse(named).ok()
+                        }
+                        _ => None,
+                    })
+                    .and_then(|name| program.actions.get(&name))
+            } else {
+                placed.occurrence.action.as_ref()
+            };
+            match action.map(|action| &action.impl_) {
+                Some(ActionImpl::Agent { agent, .. }) => program
+                    .agents
+                    .get(agent)
+                    .is_some_and(|agent| agent.capabilities.contains(&Capability::Edit)),
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -780,6 +829,7 @@ fn insert(
         subject,
         ..NewInteraction::default()
     };
+    let mut bound = false;
     let (kind, executor, payload, record, frame) = match work {
         PlannedWork::Call {
             frame,
@@ -836,6 +886,7 @@ fn insert(
                 Kind::Job(JobKind::BuiltinCall) => queue_executor(*executor),
                 kind => executor_of(kind),
             };
+            bound = call_binds(context.program, &at, *assessment, kind, executor);
             (
                 kind,
                 executor,
@@ -863,6 +914,9 @@ fn insert(
                 (None, Some(bases)) if plan.clear_home => PrepareFrom::Bases(bases.clone()),
                 (None, _) => PrepareFrom::Pins,
             };
+            // A failover's `prepare` in a plan that keeps the run open is the run's; a closing
+            // plan's belongs to the next run, which admission binds.
+            bound = plan.clear_home && plan.closed.is_none();
             plain(JobKind::Prepare, prepare_payload(&from))
         }
         PlannedWork::Pin { rematched } => plain(JobKind::Pin, pin_payload(rematched.as_ref())),
@@ -888,6 +942,7 @@ fn insert(
         job: RecordedJob { job, record },
         attempts,
         frame,
+        bound,
     })
 }
 

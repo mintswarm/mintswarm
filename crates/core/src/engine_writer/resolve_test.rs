@@ -25,8 +25,9 @@ use crate::blob::{BlobStore, MemoryBlobs};
 use crate::queue::ItemJobs;
 use crate::runs::DocumentFacts;
 
-/// The head of every test program: its version and its agent.
-const HEAD: &str = "version: 1\nagents:\n  coder: {}\nartefacts:\n  plan: { frontmatter: { builtin: plan_data } }\n";
+/// The head of every test program: its version and its agents, `editor` the one that declares
+/// `edit`.
+const HEAD: &str = "version: 1\nagents:\n  coder: {}\n  editor: { capabilities: [edit] }\nartefacts:\n  plan: { frontmatter: { builtin: plan_data } }\n";
 
 /// The program `definitions` compiles to, after [`HEAD`], with `approve` as a tracker action.
 pub(super) fn program(definitions: &str) -> CompiledProgram {

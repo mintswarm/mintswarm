@@ -182,7 +182,8 @@ macro_rules! item_started {
     };
 }
 
-/// The columns the claim order classes an assigner candidate by, after its `capacity` blocker:
+/// The columns the claim order classes an assigner candidate by, after its `capacity` blocker
+/// and its home runner:
 /// none for `plain`, and for `classed` its `phase2_ready_at` and whether its work item has
 /// started its phase 2, `$6` the phase-2 kinds and `$7` the implement kind.
 macro_rules! class_columns {
@@ -197,16 +198,36 @@ macro_rules! class_columns {
     };
 }
 
+/// Whether the runner `r` fits a job of the project `$project` as far as SQL sees, at the clock,
+/// `$n` the liveness window in seconds: live, `online`, a worker of that project, not throttled,
+/// and its budget not used up.
+macro_rules! runner_fits_as_sql_sees {
+    ($clock:ident, $n:literal, $project:literal) => {
+        concat!(
+            runner_live!($clock, $n),
+            " AND r.state = 'online' AND r.mode = 'worker' AND r.project_id = ",
+            $project,
+            " AND NOT ",
+            runner_throttled!($clock),
+            " AND NOT ",
+            runner_budget_exhausted!($clock)
+        )
+    };
+}
+
 /// The runner jobs an assigner pass handles, at the clock, with the job aliased `j`, its work
-/// item `w` and its assigned runner's presence row `r`: `$1` the default `max_attempts`, `$2`
-/// and `$3` the per-kind overrides' kinds and maxima, `$4` the liveness window and `$5` the
-/// assignment timeout, both in seconds.
+/// item `w`, its assigned runner's presence row `r` and the active run it is bound to `h`: `$1`
+/// the default `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and maxima, `$4` the
+/// liveness window and `$5` the assignment timeout, both in seconds.
 ///
 /// A job is a runner job, `open` or `failed`, past `not_before`, not refused, not exhausted,
 /// in a work item that is not paused, and blocked by nothing but its own `capacity` edge, as
-/// `Job::ready` with that edge left out. It counts when it is unassigned or has a `capacity`
+/// `Job::ready` with that edge left out. A job with no standing home, one bound to no run or to
+/// a run that is not active or has no home, counts when it is unassigned or has a `capacity`
 /// blocker, when its runner is not live, when its runner is live but does not fit as far as SQL
-/// sees (state, mode, project, throttle, budget), or when it is stale.
+/// sees (state, mode, project, throttle, budget), or when it is stale. A job whose run's home
+/// stands counts when it has a `capacity` blocker, which the pass deletes, or when it is not
+/// assigned to the home and the home fits as far as SQL sees.
 macro_rules! assign_candidates_from {
     ($clock:ident, $columns:ident) => {
         concat!(
@@ -217,12 +238,13 @@ macro_rules! assign_candidates_from {
             ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue), ",
             assignment_stale!($clock),
             ", (SELECT min(b.blocker_id) FROM mintswarm.job_blocks b \
-             WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY')",
+             WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY'), h.home_runner",
             class_columns!($columns),
             " FROM mintswarm.jobs j \
              LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
              LEFT JOIN overrides o ON o.kind = j.kind \
              LEFT JOIN mintswarm.runners r ON r.runner_id = j.assigned_runner \
+             LEFT JOIN mintswarm.pipeline_runs h ON h.run_id = j.bound_run AND h.status = 'active' \
              WHERE j.executor = 'EXECUTOR_RUNNER' \
              AND j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
              AND j.not_before <= ",
@@ -232,7 +254,7 @@ macro_rules! assign_candidates_from {
              AND j.attempts < coalesce(o.max_attempts, $1::bigint) \
              AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
              WHERE b.blocked_id = j.id AND b.reason <> 'BLOCK_REASON_CAPACITY') \
-             AND (j.assigned_runner IS NULL \
+             AND ((h.home_runner IS NULL AND (j.assigned_runner IS NULL \
              OR EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
              WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY') \
              OR r.runner_id IS NULL \
@@ -246,7 +268,12 @@ macro_rules! assign_candidates_from {
             runner_budget_exhausted!($clock),
             " OR ",
             assignment_stale!($clock),
-            ")"
+            ")) OR (h.home_runner IS NOT NULL AND (EXISTS (SELECT 1 FROM mintswarm.job_blocks b \
+             WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY') \
+             OR (j.assigned_runner IS DISTINCT FROM h.home_runner \
+             AND EXISTS (SELECT 1 FROM mintswarm.runners r WHERE r.runner_id = h.home_runner AND ",
+            runner_fits_as_sql_sees!($clock, "$4", "coalesce(j.project_id, w.project_id)"),
+            ")))))"
         )
     };
 }
@@ -528,14 +555,14 @@ pub(super) const STAMP_PHASE2_READY: &str = concat!(
 /// runner's own, whoever it is assigned to. `$2` is the default `max_attempts`, `$3` and
 /// `$4` the per-kind overrides' kinds and maxima, `$6` the phase-2 kinds and `$7` the implement
 /// kind. Each row gives the job's key, kind, project, priority, `open_since`,
-/// `phase2_ready_at`, assigned runner and whether its work item has started its phase 2, in no
-/// particular order: the take ranks them.
+/// `phase2_ready_at`, assigned runner, whether its work item has started its phase 2 and the
+/// home runner of the active run it is bound to, in no particular order: the take ranks them.
 pub(super) const TAKE_CANDIDATES: &str = concat!(
     "WITH overrides(kind, max_attempts) AS (\
      SELECT * FROM unnest($3::text[], $4::bigint[])), \
      ready AS (\
      SELECT j.id, j.kind, coalesce(j.project_id, w.project_id) AS project, j.priority, \
-     j.open_since, j.phase2_ready_at, j.assigned_runner, j.work_item_id \
+     j.open_since, j.phase2_ready_at, j.assigned_runner, j.work_item_id, j.bound_run \
      FROM mintswarm.jobs j \
      LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
      LEFT JOIN overrides o ON o.kind = j.kind \
@@ -552,7 +579,9 @@ pub(super) const TAKE_CANDIDATES: &str = concat!(
      SELECT r.id, r.kind, r.project, r.priority, r.open_since, r.phase2_ready_at, \
      r.assigned_runner, ",
     item_started!("r.work_item_id", "$6", "$7"),
-    " FROM ready r"
+    ", (SELECT h.home_runner FROM mintswarm.pipeline_runs h \
+     WHERE h.run_id = r.bound_run AND h.status = 'active') \
+     FROM ready r"
 );
 
 /// Grants the jobs `$1` as [`TAKE`] grants what it picks: `$2` the holder, `$3` the lease in
@@ -570,6 +599,11 @@ pub(super) const GRANT_IDS: &str = concat!(
      RETURNING ",
     job_columns!()
 );
+
+/// Binds the jobs `$1` to the pipeline run `$2`: from then on, while that run is active and has
+/// a home runner, only the home is assigned them, claims them or is offered them.
+pub(super) const BIND_RUN: &str =
+    "UPDATE mintswarm.jobs SET bound_run = $2::uuid WHERE id = ANY($1::bigint[])";
 
 /// Project `$1`'s stored stride schedule: each stored level's name, pass and active flag.
 pub(super) const LOAD_PRIORITY_SHARE: &str = "SELECT level, pass, active \
@@ -1041,8 +1075,8 @@ pub(super) const ANY_TO_ASSIGN: &str = concat!(
 
 /// The runner jobs an assigner pass handles, at the kept clock, as `assign_candidates_from!`
 /// selects them: the job columns, then the job's project, its number, whether its assignment is
-/// stale, its `capacity` blocker, its `phase2_ready_at` and whether its work item has started
-/// its phase 2, `$6` the phase-2 kinds and `$7` the implement kind. The rows go by priority and
+/// stale, its `capacity` blocker, the home runner of the active run it is bound to, its
+/// `phase2_ready_at` and whether its work item has started its phase 2, `$6` the phase-2 kinds and `$7` the implement kind. The rows go by priority and
 /// then age in the open list; the pass puts them in the claim order itself.
 pub(super) const ASSIGN_CANDIDATES: &str = concat!(
     assign_candidates_from!(kept, classed),
@@ -1066,13 +1100,15 @@ pub(super) const LIVE_RUNNERS: &str = concat!(
 /// Each runner's assignments it could claim now, at the kept clock, as [`TAKE`] would grant
 /// them: its `open` and `failed` runner jobs past `not_before`, not refused, not exhausted, in a
 /// work item that is not paused and blocked by nothing, of project `$4`; `$1` the default
-/// `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and maxima.
+/// `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and maxima. A job bound to an
+/// active run whose home is another runner is left out, as the claim leaves it out.
 pub(super) const PENDING_ASSIGNMENTS: &str = concat!(
     "WITH overrides(kind, max_attempts) AS (\
      SELECT * FROM unnest($2::text[], $3::bigint[])) \
      SELECT j.assigned_runner, count(*) FROM mintswarm.jobs j \
      LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
      LEFT JOIN overrides o ON o.kind = j.kind \
+     LEFT JOIN mintswarm.pipeline_runs h ON h.run_id = j.bound_run AND h.status = 'active' \
      WHERE j.executor = 'EXECUTOR_RUNNER' \
      AND j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
      AND j.assigned_runner IS NOT NULL \
@@ -1083,6 +1119,7 @@ pub(super) const PENDING_ASSIGNMENTS: &str = concat!(
      AND j.refused_at IS NULL \
      AND j.attempts < coalesce(o.max_attempts, $1::bigint) \
      AND NOT EXISTS (SELECT 1 FROM mintswarm.job_blocks b WHERE b.blocked_id = j.id) \
+     AND (h.home_runner IS NULL OR h.home_runner = j.assigned_runner) \
      GROUP BY j.assigned_runner"
 );
 
@@ -1131,7 +1168,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261216115108_runner_account_nickname` the runners' account nickname, and
 /// `20261216201304_ticket_drafts` the ticket drafts, and as `20261216152253_run_revision_facts`
 /// adds the facts of a revision the review log reads and `20261219165617_interaction_records` the
-/// interactions' records and `20261220101921_pin_policy` the pins' policy, is in place: the
+/// interactions' records and `20261220101921_pin_policy` the pins' policy and
+/// `20261223122944_job_bound_run` the run a job is bound to, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ` and
@@ -1140,6 +1178,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
 /// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
 /// `interaction_outcomes` tables, the `policy_sha256` column of `work_item_pins`, the
+/// `bound_run` column of `jobs`, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1190,6 +1229,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.work_item_pins') AND attname = 'policy_sha256' \
+         AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'bound_run' \
          AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
@@ -1411,11 +1453,21 @@ pub(super) const STAGE_RUNS: &str = concat!(
      ORDER BY r.started_at DESC, r.attempt COLLATE \"C\" DESC LIMIT $8"
 );
 
+/// The home runner of the active run the job `j` is bound to; NULL when it is bound to none, or
+/// the run has ended or has no home.
+macro_rules! bound_home {
+    () => {
+        "(SELECT h.home_runner FROM mintswarm.pipeline_runs h \
+         WHERE h.run_id = j.bound_run AND h.status = 'active')"
+    };
+}
+
 /// Project `$1`'s work-item runner jobs that are open or failed, and those whose lease the
 /// holder text `$2` holds, or none when NULL, with the listed columns and, after them, the
-/// lowest `capacity` blocker, the count of edges of any other reason, `phase2_ready_at` and
+/// lowest `capacity` blocker, the count of edges of any other reason, `phase2_ready_at`,
 /// whether the work item has started its phase 2, `$3` the phase-2 kinds and `$4` the
-/// implement kind. It compares no time: the reader judges readiness on the snapshot's clock.
+/// implement kind, and the home runner of the active run the job is bound to. It compares no
+/// time: the reader judges readiness on the snapshot's clock.
 pub(super) const DIRECTIVES_OF_PROJECT: &str = concat!(
     listed_job_columns!(),
     ", (SELECT min(b.blocker_id) FROM mintswarm.job_blocks b \
@@ -1424,6 +1476,8 @@ pub(super) const DIRECTIVES_OF_PROJECT: &str = concat!(
      WHERE b.blocked_id = j.id AND b.reason <> 'BLOCK_REASON_CAPACITY'), \
      j.phase2_ready_at, ",
     item_started!("j.work_item_id", "$3", "$4"),
+    ", ",
+    bound_home!(),
     " FROM mintswarm.jobs j \
      JOIN mintswarm.work_items w ON w.id = j.work_item_id \
      WHERE w.project_id = $1::text AND j.executor = 'EXECUTOR_RUNNER' \
@@ -1443,6 +1497,8 @@ pub(super) const DIRECTIVE_ONE: &str = concat!(
      WHERE b.blocked_id = j.id AND b.reason <> 'BLOCK_REASON_CAPACITY'), \
      j.phase2_ready_at, ",
     item_started!("j.work_item_id", "$2", "$3"),
+    ", ",
+    bound_home!(),
     ", coalesce((SELECT ",
     tracker_repository!(),
     " FROM mintswarm.projects p WHERE p.project_id = coalesce(j.project_id, w.project_id)), '') \
@@ -1507,6 +1563,7 @@ pub(super) const ALL: &[&str] = &[
     STAMP_PHASE2_READY,
     TAKE_CANDIDATES,
     GRANT_IDS,
+    BIND_RUN,
     LOAD_PRIORITY_SHARE,
     SAVE_PRIORITY_SHARE,
     FENCED_JOB,
@@ -2125,13 +2182,28 @@ mod tests {
             && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
     }
 
+    /// The aliases `text` gives `mintswarm.pipeline_runs`, whose `status` is the engine's
+    /// `active` or `ended`, not a job's.
+    fn run_aliases(text: &str) -> Vec<&str> {
+        text.match_indices("mintswarm.pipeline_runs ")
+            .filter_map(|(at, table)| {
+                text[at + table.len()..]
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+            })
+            .filter(|alias| !alias.is_empty())
+            .collect()
+    }
+
     /// The stored names of statuses, executors and block reasons are the generated `job/v1`
     /// names: every such literal parses, and every literal compared with or written to one of
-    /// those columns carries the column's prefix.
+    /// those columns carries the column's prefix. A run's `status`, through an alias of
+    /// `mintswarm.pipeline_runs`, is the engine's and is left out.
     #[test]
     fn stored_names_are_generated() {
         let mut found = Vec::new();
         for text in ALL {
+            let runs = run_aliases(text);
             for literal in quoted(text) {
                 for (_, prefix) in NAMED_COLUMNS {
                     if literal.starts_with(prefix) && !is_generated(prefix, literal) {
@@ -2142,6 +2214,12 @@ mod tests {
             for (column, prefix) in NAMED_COLUMNS {
                 for (at, _) in text.match_indices(column) {
                     if !column_at(text, at, column) {
+                        continue;
+                    }
+                    if runs
+                        .iter()
+                        .any(|alias| text[..at].ends_with(&format!("{alias}.")))
+                    {
                         continue;
                     }
                     let rest = text[at + column.len()..].trim_start();
@@ -2201,6 +2279,7 @@ mod tests {
             "'revision_id'",
             "'mintswarm.work_item_pins'",
             "'policy_sha256'",
+            "'bound_run'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",

@@ -56,6 +56,25 @@ pub fn offered(
     (requirements.probes.is_empty() && harness_fits).then_some(requirements)
 }
 
+/// [`offered`], with the home rule on top: `None` when `homed` holds, that is, when `job` is bound
+/// to an active run whose home runner stands, for only that runner may take it; otherwise what
+/// [`offered`] gives for the rest of the inputs. This is the rule the take, the continued grant,
+/// the directive read and the pending event all call, each with `homed` from the one directive
+/// row they read.
+pub fn offered_unless_homed(
+    job: &Job,
+    paused: bool,
+    capacity_only: bool,
+    homed: bool,
+    retries: Retries,
+    now: SystemTime,
+) -> Option<Requirements> {
+    if homed {
+        return None;
+    }
+    offered(job, paused, capacity_only, retries, now)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime};
@@ -64,6 +83,7 @@ mod tests {
     use mintswarm_domain::queue::Retries;
     use serde_json::{Value, json};
 
+    use super::offered_unless_homed;
     use super::{SESSION_HARNESS, offered};
     use crate::job::kind::Kind;
     use crate::job::queue::{Job, JobScope, ServiceScope};
@@ -247,5 +267,55 @@ mod tests {
             now(),
         );
         assert_eq!(requirements.and_then(|r| r.model), Some("opus".to_owned()));
+    }
+
+    #[test]
+    fn a_homed_job_is_refused_while_every_other_condition_holds() {
+        let ready = job(json!({}));
+        assert!(offers(&ready), "the job is offered without its home");
+        assert!(offered_unless_homed(&ready, false, true, true, RETRIES, now()).is_none());
+        let call = call(JobKind::CommandCall, Executor::Runner);
+        assert!(offered_unless_homed(&call, false, true, true, RETRIES, now()).is_none());
+    }
+
+    #[test]
+    fn with_no_standing_home_it_answers_as_offered() {
+        let cases = [
+            (job(json!({})), false, true),
+            (
+                job(json!({ "harness": SESSION_HARNESS, "model": "opus" })),
+                false,
+                true,
+            ),
+            (job(json!({ "probes": ["gpu"] })), false, true),
+            (job(json!({})), true, true),
+            (job(json!({})), false, false),
+        ];
+        for (job, paused, capacity_only) in cases {
+            let want = offered(&job, paused, capacity_only, RETRIES, now());
+            let got = offered_unless_homed(&job, paused, capacity_only, false, RETRIES, now());
+            assert_eq!(got, want, "{:?}", job.requirements);
+        }
+        let model = offered_unless_homed(
+            &job(json!({ "harness": SESSION_HARNESS, "model": "opus" })),
+            false,
+            true,
+            false,
+            RETRIES,
+            now(),
+        );
+        assert_eq!(model.and_then(|r| r.model), Some("opus".to_owned()));
+        assert!(
+            offered_unless_homed(
+                &job(json!({ "probes": ["gpu"] })),
+                false,
+                true,
+                false,
+                RETRIES,
+                now()
+            )
+            .is_none(),
+            "a refused job stays refused"
+        );
     }
 }
