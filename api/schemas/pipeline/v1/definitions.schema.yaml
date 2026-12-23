@@ -197,6 +197,7 @@ $defs:
         items:
           $ref: "#/$defs/Name"
         type: array
+        uniqueItems: true
       model:
         default: ~
         description: The model it runs on.

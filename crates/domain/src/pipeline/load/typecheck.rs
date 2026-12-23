@@ -409,8 +409,8 @@ impl Checker<'_> {
         });
     }
 
-    /// The checks of each definition: declared kind names, and the `who` of uncalled human
-    /// actions.
+    /// The checks of each definition: declared kind names, every agent's `inject` against the
+    /// providers, and the `who` of uncalled human actions.
     fn definitions(&mut self, found: &[Occurrence<'_>]) {
         for (name, defined) in &self.namespace.kinds {
             if let Some(FrontmatterDecl::Builtin(builtin)) = &defined.value.frontmatter

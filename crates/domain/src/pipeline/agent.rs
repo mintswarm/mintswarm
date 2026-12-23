@@ -41,6 +41,7 @@ pub struct Agent {
         deserialize_with = "distinct_providers",
         skip_serializing_if = "Vec::is_empty"
     )]
+    #[schemars(extend("uniqueItems" = true))]
     pub inject: Vec<Name>,
 }
 
