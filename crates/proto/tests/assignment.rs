@@ -98,6 +98,7 @@ fn candidate(job: Job) -> Candidate {
         issue: None,
         stale: false,
         capacity: None,
+        home: None,
     }
 }
 
@@ -765,4 +766,247 @@ fn stage_job() -> Value {
         "round": 1,
         "inputs": [{"path": "issue.md", "sha256": "c".repeat(64)}],
     })
+}
+
+/// `job` bound to a run whose home is `home`.
+fn homed(job: Job, home: &str) -> Candidate {
+    Candidate {
+        home: Some(rid(home)),
+        ..candidate(job)
+    }
+}
+
+/// `job` assigned to `runner` at `t0()`.
+fn assigned_to(mut job: Job, runner: &str) -> Job {
+    job.assigned_runner = Some(rid(runner));
+    job.assigned_at = Some(t0());
+    job
+}
+
+#[test]
+fn an_unassigned_homed_job_goes_to_the_home_over_a_freer_runner() {
+    let home = RunnerPresence {
+        workers_free: 1,
+        ..presence("a")
+    };
+    let freer = RunnerPresence {
+        workers_free: 4,
+        ..presence("b")
+    };
+    let decision = decide(
+        &[homed(job("1"), "a")],
+        &[home, freer],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(
+        decision.assign,
+        [AssignedJob {
+            job: JobId("1".into()),
+            runner: rid("a"),
+            moved: None,
+        }]
+    );
+    assert!(decision.raise.is_empty() && decision.delete.is_empty());
+}
+
+#[test]
+fn a_homed_job_assigned_elsewhere_moves_to_the_home() {
+    // b is live, fitting and fresh: without the home the job would stay there.
+    let decision = decide(
+        &[homed(assigned_to(job("1"), "b"), "a")],
+        &[presence("a"), presence("b")],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(
+        decision.assign,
+        [AssignedJob {
+            job: JobId("1".into()),
+            runner: rid("a"),
+            moved: Some((rid("b"), MoveReason::Home)),
+        }]
+    );
+    assert!(decision.raise.is_empty() && decision.delete.is_empty());
+}
+
+#[test]
+fn a_homed_job_waits_while_its_home_does_not_fit() {
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    let lacking = RunnerPresence {
+        probes: vec![],
+        ..presence("a")
+    };
+    let mut needs_git = job("1");
+    needs_git.requirements = json!({"probes": ["git"]});
+    for (home, runners) in [
+        ("draining", vec![draining, presence("b")]),
+        // Unseen: the home is not among the live runners.
+        ("unseen", vec![presence("b")]),
+        ("missing a capability", vec![lacking, presence("b")]),
+    ] {
+        for candidate in [
+            homed(needs_git.clone(), "a"),
+            homed(assigned_to(needs_git.clone(), "b"), "a"),
+            homed(assigned_to(needs_git.clone(), "a"), "a"),
+        ] {
+            let decision = decide(&[candidate], &runners, &BTreeMap::new(), &HashMap::new());
+            assert!(decision.is_empty(), "home {home}: {decision:?}");
+        }
+    }
+}
+
+#[test]
+fn a_homed_job_loses_its_capacity_job_while_its_home_does_not_fit() {
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    for job in [job("1"), assigned_to(job("1"), "b")] {
+        let blocked = Candidate {
+            capacity: Some(JobId("9".into())),
+            ..homed(job, "a")
+        };
+        let decision = decide(
+            &[blocked],
+            &[draining.clone(), presence("b")],
+            &BTreeMap::new(),
+            &HashMap::new(),
+        );
+        assert!(decision.assign.is_empty() && decision.raise.is_empty());
+        assert_eq!(decision.delete, [JobId("9".into())]);
+    }
+    // With the home fitting, the job goes there and loses its capacity job too.
+    let blocked = Candidate {
+        capacity: Some(JobId("9".into())),
+        ..homed(job("1"), "a")
+    };
+    let decision = decide(
+        &[blocked],
+        &[presence("a"), presence("b")],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert_eq!(decision.assign.len(), 1);
+    assert_eq!(decision.assign[0].runner, rid("a"));
+    assert_eq!(decision.delete, [JobId("9".into())]);
+}
+
+#[test]
+fn a_stale_assignment_on_the_home_stays() {
+    let stale = Candidate {
+        stale: true,
+        ..homed(assigned_to(job("1"), "a"), "a")
+    };
+    let decision = decide(
+        &[stale],
+        &[presence("a"), presence("b")],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    assert!(decision.is_empty(), "{decision:?}");
+}
+
+#[test]
+fn a_move_to_the_home_frees_nothing_on_the_runner_it_leaves() {
+    // b's pending assignments never counted job 1, which only the home can claim, so moving it
+    // away leaves b's one free worker as it was: job 2 then ties b and c and goes to b, the
+    // lower id, and job 3 goes to c. Had the move freed a slot on b, job 3 would go to b too.
+    let a = RunnerPresence {
+        workers_free: 1,
+        ..presence("a")
+    };
+    let b = RunnerPresence {
+        workers_free: 1,
+        ..presence("b")
+    };
+    let c = RunnerPresence {
+        workers_free: 1,
+        ..presence("c")
+    };
+    let decision = decide(
+        &[
+            homed(assigned_to(job("1"), "b"), "a"),
+            candidate(job("2")),
+            candidate(job("3")),
+        ],
+        &[a, b, c],
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    let runners: Vec<(&str, &str)> = decision
+        .assign
+        .iter()
+        .map(|a| (a.job.0.as_str(), a.runner.0.as_str()))
+        .collect();
+    // 1 → a (a 0). 2 → b (b and c tie at 1, lower id; b 0). 3 → c.
+    assert_eq!(runners, [("1", "a"), ("2", "b"), ("3", "c")]);
+}
+
+#[test]
+fn a_candidate_with_no_home_decides_as_before() {
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    let observer = RunnerPresence {
+        mode: RunnerMode::Observer,
+        ..presence("o")
+    };
+    let cases: Vec<(Candidate, Vec<RunnerPresence>)> = vec![
+        (candidate(job("1")), vec![presence("a"), presence("b")]),
+        (
+            candidate(assigned_to(job("1"), "a")),
+            vec![draining.clone(), presence("b")],
+        ),
+        (
+            Candidate {
+                stale: true,
+                ..candidate(assigned_to(job("1"), "a"))
+            },
+            vec![presence("a"), presence("b")],
+        ),
+        (
+            candidate(assigned_to(job("1"), "gone")),
+            vec![presence("b")],
+        ),
+        (candidate(job("1")), vec![observer.clone()]),
+        (
+            Candidate {
+                capacity: Some(JobId("9".into())),
+                ..candidate(job("1"))
+            },
+            vec![presence("a")],
+        ),
+    ];
+    let expected = [
+        (Some(("a", None)), 0, 0),
+        (Some(("b", Some(("a", MoveReason::Misfit)))), 0, 0),
+        (Some(("b", Some(("a", MoveReason::Timeout)))), 0, 0),
+        (Some(("b", Some(("gone", MoveReason::Unseen)))), 0, 0),
+        (None, 1, 0),
+        (Some(("a", None)), 0, 1),
+    ];
+    for ((candidate, runners), (assign, raised, deleted)) in cases.into_iter().zip(expected) {
+        assert_eq!(candidate.home, None);
+        let decision = decide(&[candidate], &runners, &BTreeMap::new(), &HashMap::new());
+        let got = decision.assign.first().map(|a| {
+            (
+                a.runner.0.clone(),
+                a.moved.clone().map(|(from, reason)| (from.0, reason)),
+            )
+        });
+        let want = assign.map(|(runner, moved): (&str, Option<(&str, MoveReason)>)| {
+            (
+                runner.to_owned(),
+                moved.map(|(from, reason)| (from.to_owned(), reason)),
+            )
+        });
+        assert_eq!(got, want);
+        assert_eq!(decision.raise.len(), raised);
+        assert_eq!(decision.delete.len(), deleted);
+    }
 }

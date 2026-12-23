@@ -1841,6 +1841,7 @@ async fn candidates_in(
                 .transpose()?,
             stale: get(row, rows::JOB_COLUMNS + 2)?,
             capacity: get::<Option<i64>>(row, rows::JOB_COLUMNS + 3)?.map(job_id),
+            home: None,
         };
         let started: bool = get(row, rows::JOB_COLUMNS + 5)?;
         let claim = ClaimCandidate {

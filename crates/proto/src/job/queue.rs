@@ -836,6 +836,9 @@ pub enum MoveReason {
     Unseen,
     /// The assigned runner is live but no longer fits the job.
     Misfit,
+    /// The job is bound to a run whose home runner stands, and the assigned runner is not that
+    /// home.
+    Home,
 }
 
 impl MoveReason {
@@ -845,6 +848,7 @@ impl MoveReason {
             Self::Timeout => "timeout",
             Self::Unseen => "unseen",
             Self::Misfit => "misfit",
+            Self::Home => "home",
         }
     }
 }

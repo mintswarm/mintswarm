@@ -416,6 +416,8 @@ pub struct Candidate {
     pub stale: bool,
     /// The `capacity` job that blocks it, if any.
     pub capacity: Option<JobId>,
+    /// The home runner of the active run the job is bound to, while it has one.
+    pub home: Option<RunnerId>,
 }
 
 /// A `capacity` job to raise for a job no runner fits.
@@ -478,7 +480,11 @@ pub(crate) fn id_order(id: &JobId) -> (bool, u64, &str) {
 ///   ([`MoveReason::Unseen`]), is live but does not fit ([`MoveReason::Misfit`]), or has left it
 ///   stale ([`MoveReason::Timeout`]); with no other fitting runner it stays;
 /// - with no fitting runner at all it gets a `capacity` job unless it has one, and with one it
-///   loses its `capacity` job.
+///   loses its `capacity` job;
+/// - with a [`home`](Candidate::home), only the home can fit it: assigned elsewhere, it moves
+///   to the home when the home fits ([`MoveReason::Home`]), it never moves away from the home,
+///   it never gets a `capacity` job, and it loses one it holds. A move to the home frees no
+///   capacity on the runner it leaves, whose pending assignments never counted it.
 pub fn decide(
     candidates: &[Candidate],
     runners: &[RunnerPresence],
@@ -498,20 +504,24 @@ pub fn decide(
         let job = &candidate.job;
         let requirements = Requirements::read(&job.requirements);
         let project = candidate.project.as_ref();
+        let home = candidate.home.as_ref();
         let fitting: Vec<&RunnerPresence> = runners
             .iter()
+            .filter(|runner| home.is_none_or(|home| &runner.runner == home))
             .filter(|runner| fits(requirements.as_ref(), project, runner))
             .collect();
         let current = job.assigned_runner.as_ref();
-        let reason = current.and_then(|current| {
-            match runners.iter().find(|runner| &runner.runner == current) {
+        let reason = current.and_then(|current| match home {
+            Some(home) if current == home => None,
+            Some(_) => Some(MoveReason::Home),
+            None => match runners.iter().find(|runner| &runner.runner == current) {
                 None => Some(MoveReason::Unseen),
                 Some(runner) if !fits(requirements.as_ref(), project, runner) => {
                     Some(MoveReason::Misfit)
                 }
                 Some(_) if candidate.stale => Some(MoveReason::Timeout),
                 Some(_) => None,
-            }
+            },
         });
         let wants_runner = current.is_none() || reason.is_some();
         if wants_runner {
@@ -533,6 +543,7 @@ pub fn decide(
                 }
                 if let Some(current) = current
                     && candidate.capacity.is_none()
+                    && home.is_none()
                     && let Some(slot) = free.get_mut(current)
                 {
                     *slot += 1;
@@ -544,7 +555,8 @@ pub fn decide(
                 });
             }
         }
-        match (fitting.is_empty(), &candidate.capacity) {
+        match (fitting.is_empty() && home.is_none(), &candidate.capacity) {
+            (_, Some(capacity)) if home.is_some() => decision.delete.push(capacity.clone()),
             (true, None) => decision.raise.push(CapacityNeed {
                 job: job.id.clone(),
                 payload: capacity_payload(job, requirements.as_ref(), project, runners),
