@@ -13,9 +13,16 @@
 //!    store's mutex, and refuses a `PutBlobResponse` that fails its receive check or names
 //!    another sha256 or size.
 //!
-//! A failure is logged and retried only on the next trigger. Every outcome clears its sha256's
-//! in-flight mark and then moves its count, both under the one counts mutex, so a reader of
-//! [`BlobCounts`] that sees a count also sees the mark cleared.
+//! `PutBlob` waits for its answer for at most the call timeout once its last chunk is sent; the
+//! time an [`UploadPause`] holds it is not bounded. A failure is logged and retried only on the
+//! next trigger. A sha256 that a batch asks for while it is in flight is kept as a re-ask, with
+//! that batch's fence: when its upload then fails or is refused, the re-ask starts one fresh
+//! upload, and when it succeeds or the plane already holds it, the re-ask is dropped. A re-run
+//! that fails again is retried only on a re-ask made during it, so a failure never loops.
+//!
+//! Every outcome clears its sha256's in-flight mark and its re-ask and then moves its count, all
+//! under the one counts mutex, so a reader of [`BlobCounts`] that sees a count also sees the mark
+//! cleared.
 //!
 //! Every task the uploader starts goes through `Shared::spawn_upload_task` into one `JoinSet`,
 //! behind the same mutex as the `closed` flag: a spawn after the link closed starts nothing, and
@@ -24,7 +31,7 @@
 //!
 //! The log names sha256s, counts and error classes, never a token.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -121,6 +128,8 @@ pub struct BlobCounts {
     /// `StatBlobsResponse`s and `PutBlobResponse`s refused by their receive check or because they
     /// do not match what was asked or put.
     pub refused: u64,
+    /// Blobs in flight when the counts were read: being stat-ed or uploaded.
+    pub in_flight: u64,
 }
 
 /// A blob an event names, with the event's fence and what the blob is for.
@@ -166,11 +175,22 @@ struct Tasks {
     set: JoinSet<()>,
 }
 
-/// The sha256s in flight and the counts, behind one mutex.
+/// The sha256s in flight, the re-asks and the counts, behind one mutex.
 #[derive(Default)]
-struct Tally {
+pub(super) struct Tally {
     in_flight: HashSet<String>,
+    /// The sha256s a batch asked for while they were in flight, with that batch's fence.
+    pub(super) reasked: HashMap<String, Wanted>,
     counts: BlobCounts,
+}
+
+/// How an outcome settles its re-asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// The plane holds the blob, or the uploader closed: a re-ask is dropped.
+    Done,
+    /// The stat or upload failed or was refused: a re-ask starts a fresh upload.
+    Failed,
 }
 
 /// The uploader's state, a field of the link's `Shared`. No guard of it lives across an
@@ -202,7 +222,7 @@ impl Uploads {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn tally(&self) -> MutexGuard<'_, Tally> {
+    pub(super) fn tally(&self) -> MutexGuard<'_, Tally> {
         self.tally.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -220,17 +240,27 @@ impl Uploads {
         }
     }
 
-    /// Clears the in-flight marks of `sha256s`, then moves the counts with `count`.
+    /// Clears the in-flight marks and the re-asks of `sha256s`, then moves the counts with
+    /// `count`; gives the re-asks to upload again when `settled` is [`Settled::Failed`].
+    #[must_use]
     fn settle<'a>(
         &self,
         sha256s: impl IntoIterator<Item = &'a str>,
+        settled: Settled,
         count: impl FnOnce(&mut BlobCounts),
-    ) {
+    ) -> Vec<Wanted> {
         let mut tally = self.tally();
+        let mut again = Vec::new();
         for sha256 in sha256s {
             tally.in_flight.remove(sha256);
+            if let Some(wanted) = tally.reasked.remove(sha256)
+                && settled == Settled::Failed
+            {
+                again.push(wanted);
+            }
         }
         count(&mut tally.counts);
+        again
     }
 }
 
@@ -248,7 +278,11 @@ impl Link {
 
     /// What the uploader has done since the link was made: a test and diagnostic seam.
     pub fn blob_counts(&self) -> BlobCounts {
-        self.shared.uploads.tally().counts
+        let tally = self.shared.uploads.tally();
+        BlobCounts {
+            in_flight: tally.in_flight.len() as u64,
+            ..tally.counts
+        }
     }
 }
 
@@ -289,18 +323,42 @@ impl Shared {
         }
         let fresh: Vec<Wanted> = {
             let mut tally = self.uploads.tally();
-            wanted
-                .into_iter()
-                .filter(|wanted| tally.in_flight.insert(wanted.sha256.clone()))
-                .collect()
+            let mut fresh = Vec::new();
+            for wanted in wanted {
+                if tally.in_flight.insert(wanted.sha256.clone()) {
+                    fresh.push(wanted);
+                } else if !fresh.iter().any(|other| other.sha256 == wanted.sha256) {
+                    tally.reasked.insert(wanted.sha256.clone(), wanted);
+                }
+            }
+            fresh
         };
         if fresh.is_empty() {
             return;
         }
         let sha256s: Vec<String> = fresh.iter().map(|wanted| wanted.sha256.clone()).collect();
         if !self.spawn_upload_task(stat(Arc::clone(self), fresh)) {
-            self.uploads
-                .settle(sha256s.iter().map(String::as_str), |_| {});
+            let _ = self
+                .uploads
+                .settle(sha256s.iter().map(String::as_str), Settled::Done, |_| {});
+        }
+    }
+
+    /// Settles `sha256s` with `settled` and `count`, then starts one fresh upload of the re-asks
+    /// a failure leaves.
+    fn settle(
+        self: &Arc<Self>,
+        sha256s: &[&str],
+        settled: Settled,
+        count: impl FnOnce(&mut BlobCounts),
+    ) {
+        let again = self.uploads.settle(sha256s.iter().copied(), settled, count);
+        if !again.is_empty() {
+            self.log(format_args!(
+                "{} blobs asked for again while they failed: uploading them again",
+                again.len()
+            ));
+            self.upload(again);
         }
     }
 
@@ -349,16 +407,15 @@ fn with_bearer<T>(message: T, token: Option<&AccessToken>) -> Request<T> {
 async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
     let sha256s: Vec<String> = batch.iter().map(|wanted| wanted.sha256.clone()).collect();
     let all = || sha256s.iter().map(String::as_str);
+    let all: Vec<&str> = all().collect();
     let Some(channel) = shared.blob_channel() else {
-        return shared.uploads.settle(all(), |_| {});
+        return shared.settle(&all, Settled::Done, |_| {});
     };
     let token = match shared.blob_token().await {
         Ok(token) => token,
         Err(error) => {
             let count = batch.len() as u64;
-            shared
-                .uploads
-                .settle(all(), |counts| counts.failed += count);
+            shared.settle(&all, Settled::Failed, |counts| counts.failed += count);
             shared.log(format_args!(
                 "cannot stat {count} blobs: no access token: {error}"
             ));
@@ -378,7 +435,7 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
     let answer = match answer {
         Ok(Ok(answer)) => answer.into_inner(),
         Ok(Err(status)) => {
-            shared.uploads.settle(all(), |counts| {
+            shared.settle(&all, Settled::Failed, |counts| {
                 counts.stats += 1;
                 counts.failed += count;
             });
@@ -389,9 +446,7 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
             return;
         }
         Err(_) => {
-            shared
-                .uploads
-                .settle(all(), |counts| counts.failed += count);
+            shared.settle(&all, Settled::Failed, |counts| counts.failed += count);
             shared.log(format_args!("cannot stat {count} blobs: timed out"));
             return;
         }
@@ -401,7 +456,7 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
             answer.missing
         }
         Ok(_) => {
-            shared.uploads.settle(all(), |counts| {
+            shared.settle(&all, Settled::Failed, |counts| {
                 counts.stats += 1;
                 counts.refused += 1;
             });
@@ -411,7 +466,7 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
             return;
         }
         Err(error) => {
-            shared.uploads.settle(all(), |counts| {
+            shared.settle(&all, Settled::Failed, |counts| {
                 counts.stats += 1;
                 counts.refused += 1;
             });
@@ -421,12 +476,12 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
             return;
         }
     };
-    shared.uploads.settle([], |counts| counts.stats += 1);
+    shared.settle(&[], Settled::Done, |counts| counts.stats += 1);
     for wanted in batch {
         if !missing.contains(&wanted.sha256) {
-            shared
-                .uploads
-                .settle([wanted.sha256.as_str()], |counts| counts.already_held += 1);
+            shared.settle(&[wanted.sha256.as_str()], Settled::Done, |counts| {
+                counts.already_held += 1;
+            });
             shared.log(format_args!(
                 "blob {}: the plane already holds it",
                 wanted.sha256
@@ -435,7 +490,7 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
         }
         let sha256 = wanted.sha256.clone();
         if !shared.spawn_upload_task(put(Arc::clone(&shared), wanted)) {
-            shared.uploads.settle([sha256.as_str()], |_| {});
+            shared.settle(&[sha256.as_str()], Settled::Done, |_| {});
         }
     }
 }
@@ -447,13 +502,15 @@ async fn put(shared: Arc<Shared>, wanted: Wanted) {
         Ok(()) => (Outcome::Uploaded, "uploaded".to_owned()),
         Err((outcome, detail)) => (outcome, detail),
     };
-    shared
-        .uploads
-        .settle([sha256.as_str()], |counts| match outcome {
-            Outcome::Uploaded => counts.uploaded += 1,
-            Outcome::Failed => counts.failed += 1,
-            Outcome::Refused => counts.refused += 1,
-        });
+    let settled = match outcome {
+        Outcome::Uploaded => Settled::Done,
+        Outcome::Failed | Outcome::Refused => Settled::Failed,
+    };
+    shared.settle(&[sha256.as_str()], settled, |counts| match outcome {
+        Outcome::Uploaded => counts.uploaded += 1,
+        Outcome::Failed => counts.failed += 1,
+        Outcome::Refused => counts.refused += 1,
+    });
     shared.log(format_args!("blob {sha256}: {detail}"));
 }
 
@@ -518,10 +575,10 @@ async fn put_blob(shared: &Arc<Shared>, wanted: Wanted) -> Result<(), (Outcome, 
     let mut client = RunnerServiceClient::new(channel);
     let call = pin!(client.put_blob(with_bearer(ReceiverStream::new(body), token.as_ref())));
     let produce = pin!(produce(parts, header, content, pause));
-    let answer = drive(call, produce).await;
-    let answer = match answer {
-        Ok(answer) => answer.into_inner(),
-        Err(status) => return Err(failed(format!("upload failed: {:?}", status.code()))),
+    let answer = match drive(call, produce, shared.settings.call_timeout).await {
+        Some(Ok(answer)) => answer.into_inner(),
+        Some(Err(status)) => return Err(failed(format!("upload failed: {:?}", status.code()))),
+        None => return Err(failed("upload failed: timed out".to_owned())),
     };
     match answer.receive() {
         Ok(answer) if answer.sha256 == wanted.sha256 && answer.size == size => Ok(()),
@@ -536,18 +593,19 @@ async fn put_blob(shared: &Arc<Shared>, wanted: Wanted) -> Result<(), (Outcome, 
     }
 }
 
-/// Polls `call` to its end, and `produce` beside it until it ends.
+/// Polls `call`, and `produce` beside it until it has sent the last chunk, then waits for
+/// `call`'s answer for at most `answer_timeout`; `None` when that runs out. The time `produce`
+/// takes, a pause included, is not bounded.
 async fn drive<T>(
     mut call: std::pin::Pin<&mut impl Future<Output = T>>,
     mut produce: std::pin::Pin<&mut impl Future<Output = ()>>,
-) -> T {
-    let mut produced = false;
-    loop {
-        tokio::select! {
-            answer = &mut call => return answer,
-            () = &mut produce, if !produced => produced = true,
-        }
+    answer_timeout: std::time::Duration,
+) -> Option<T> {
+    tokio::select! {
+        answer = &mut call => return Some(answer),
+        () = &mut produce => {}
     }
+    tokio::time::timeout(answer_timeout, call).await.ok()
 }
 
 /// Sends `header`, then `content` in chunks of [`CHUNK_BYTES`], holding after the first chunk
@@ -668,9 +726,9 @@ async fn need_blobs(shared: Arc<Shared>, seq: u64, sha256s: Vec<String>) {
         ));
         return;
     }
-    shared.log(format_args!(
-        "NeedBlobs for seq {seq}: uploading {} blobs",
-        wanted.len()
-    ));
+    let count = wanted.len();
     shared.upload(wanted);
+    shared.log(format_args!(
+        "NeedBlobs for seq {seq}: uploading {count} blobs"
+    ));
 }

@@ -1,16 +1,18 @@
-//! The uploader's close path and its own connection, against local stub planes that count the
-//! calls of every `RunnerService` method: a held upload ends at `close`, no upload starts after
-//! it, and the blob calls reach only the blob channel's server.
+//! The uploader's close path, its own connection, its re-asks and its `PutBlob` bound, against
+//! local stub planes that count the calls of every `RunnerService` method: a held upload ends at
+//! `close`, no upload starts after it, the blob calls reach only the blob channel's server, a
+//! `NeedBlobs` that met a failing upload starts one more, and an unanswered `PutBlob` fails.
 //!
 //! `put_record`'s own short-lived tasks hold an `Arc<Shared>` outside the uploader's `JoinSet`
 //! for a moment, so every reference count is waited on within [`BOUND`] before it is asserted.
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Endpoint, Server};
@@ -34,6 +36,10 @@ struct Calls {
     stat_blobs: AtomicU64,
     put_blob: AtomicU64,
     get_blob: AtomicU64,
+    /// When set, the first `PutBlob` reads its upload, waits for this and fails `UNAVAILABLE`.
+    fail_first_put: Mutex<Option<oneshot::Receiver<()>>>,
+    /// When set, every `PutBlob` reads its upload and never answers.
+    never_answer: AtomicBool,
 }
 
 impl Calls {
@@ -121,6 +127,14 @@ impl RunnerService for Stub {
                 None => {}
             }
         }
+        let fail = self.0.fail_first_put.lock().unwrap().take();
+        if let Some(fail) = fail {
+            let _ = fail.await;
+            return Err(Status::unavailable("stub"));
+        }
+        if self.0.never_answer.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(wire::PutBlobResponse { sha256, size }))
     }
 
@@ -157,6 +171,16 @@ fn link_with(
     channel: Option<Channel>,
     blobs: Option<Channel>,
 ) -> (Link, Arc<Mutex<Store>>) {
+    link_timed(tmp, channel, blobs, Duration::from_secs(5))
+}
+
+/// [`link_with`], with the call timeout `call_timeout`.
+fn link_timed(
+    tmp: &TempDir,
+    channel: Option<Channel>,
+    blobs: Option<Channel>,
+    call_timeout: Duration,
+) -> (Link, Arc<Mutex<Store>>) {
     let store = Store::open(
         &tmp.path().join("runner"),
         SystemClock,
@@ -167,7 +191,7 @@ fn link_with(
     let link = Link::new(
         LinkSettings {
             plane_address: "http://127.0.0.1:9".to_owned(),
-            call_timeout: Duration::from_secs(5),
+            call_timeout,
             push_guard: Duration::from_secs(40),
             store: Some(Arc::clone(&store)),
             tokens: None,
@@ -280,4 +304,101 @@ async fn blob_calls_use_the_blob_channel() {
     assert_eq!(stream_calls.total(), 0);
     let counts = link.blob_counts();
     assert_eq!((counts.failed, counts.refused), (0, 0), "{counts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_need_blobs_met_by_a_failing_upload_uploads_again() {
+    let tmp = TempDir::new().unwrap();
+    let (calls, blobs) = stub().await;
+    let (fail, failing) = oneshot::channel();
+    *calls.fail_first_put.lock().unwrap() = Some(failing);
+    let (link, _store) = link_with(&tmp, None, Some(blobs));
+    let bytes = b"a record whose first upload fails";
+
+    put(&link, bytes).await;
+    wait_for("the first PutBlob arrives", || calls.put_blob() == 1).await;
+    // The plane asks for the blob while its first upload is in flight.
+    let sha256 = BlobId::of(bytes).as_str().to_owned();
+    let need = connect_response::Body::NeedBlobs(wire::NeedBlobs {
+        seq: 1,
+        sha256: vec![sha256.clone()],
+    });
+    assert_eq!(dispatch(&link, 1, need), None);
+    wait_for("the NeedBlobs is kept as a re-ask", || {
+        link.shared.uploads.tally().reasked.contains_key(&sha256)
+    })
+    .await;
+
+    fail.send(()).unwrap();
+    wait_for("the re-ask uploads the blob", || {
+        link.blob_counts().uploaded == 1
+    })
+    .await;
+    tokio::time::sleep(QUIET_PERIOD).await;
+    let counts = link.blob_counts();
+    assert_eq!((counts.failed, counts.uploaded), (1, 1), "{counts:?}");
+    assert_eq!(calls.stat_blobs(), 2, "one stat per upload");
+    assert_eq!(calls.put_blob(), 2, "one re-run for the one re-ask");
+    assert!(link.shared.uploads.tally().reasked.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_upload_without_a_re_ask_is_not_run_again() {
+    let tmp = TempDir::new().unwrap();
+    let (calls, blobs) = stub().await;
+    let (fail, failing) = oneshot::channel();
+    *calls.fail_first_put.lock().unwrap() = Some(failing);
+    let (link, _store) = link_with(&tmp, None, Some(blobs));
+
+    put(&link, b"a record whose upload fails once").await;
+    wait_for("the PutBlob arrives", || calls.put_blob() == 1).await;
+    fail.send(()).unwrap();
+    wait_for("the upload fails", || link.blob_counts().failed == 1).await;
+    tokio::time::sleep(QUIET_PERIOD).await;
+    assert_eq!(
+        calls.put_blob(),
+        1,
+        "a failure is retried only on the next trigger"
+    );
+    assert_eq!(link.blob_counts().uploaded, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_put_blob_times_out() {
+    let tmp = TempDir::new().unwrap();
+    let (calls, blobs) = stub().await;
+    calls.never_answer.store(true, Ordering::SeqCst);
+    let (link, _store) = link_timed(&tmp, None, Some(blobs), Duration::from_millis(300));
+
+    put(&link, b"a record the plane never answers").await;
+    let started = std::time::Instant::now();
+    wait_for("the upload fails", || link.blob_counts().failed == 1).await;
+    assert!(started.elapsed() < BOUND);
+    let counts = link.blob_counts();
+    assert_eq!((counts.uploaded, counts.in_flight), (0, 0), "{counts:?}");
+    assert_eq!(calls.put_blob(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_upload_is_not_bounded_by_the_call_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let (_calls, blobs) = stub().await;
+    let (link, _store) = link_timed(&tmp, None, Some(blobs), Duration::from_millis(100));
+    let pause = UploadPause::new();
+    link.pause_next_upload(&pause);
+
+    put(&link, b"a record held past the call timeout").await;
+    tokio::time::timeout(BOUND, pause.paused())
+        .await
+        .expect("the upload is held within the bound");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let counts = link.blob_counts();
+    assert_eq!((counts.failed, counts.in_flight), (0, 1), "{counts:?}");
+
+    pause.release();
+    wait_for("the held blob is uploaded", || {
+        link.blob_counts().uploaded == 1
+    })
+    .await;
+    assert_eq!(link.blob_counts().failed, 0);
 }
