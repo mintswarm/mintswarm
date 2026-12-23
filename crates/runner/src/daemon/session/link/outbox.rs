@@ -99,6 +99,34 @@ impl Shared {
         }
     }
 
+    /// Spawns a task that awaits `append` and then uploads `wanted`, when it names any and the
+    /// append succeeded; the returned future waits for that task. Without `wanted`, it is
+    /// `append` itself.
+    pub(super) fn upload_after(
+        self: &Arc<Self>,
+        append: impl Future<Output = Result<(), LinkError>> + Send + 'static,
+        wanted: Vec<super::blobs::Wanted>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), LinkError>> + Send + 'static>> {
+        if wanted.is_empty() {
+            return Box::pin(append);
+        }
+        let shared = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let appended = append.await;
+            if appended.is_ok() {
+                shared.upload(wanted);
+            }
+            appended
+        });
+        Box::pin(async move {
+            match task.await {
+                Ok(result) => result,
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(_) => Err(LinkError::Outbox(OutboxError::Cancelled)),
+            }
+        })
+    }
+
     /// Puts `directives`, handed over but received by no caller, back at the head of the queue,
     /// out of the handed set, and fires the notify.
     pub(super) fn hand_back(&self, directives: Vec<wire::Directive>) {
