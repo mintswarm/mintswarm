@@ -9,7 +9,9 @@
 //! and refuses what it does: an option the role's map does not list, a status the repository does not have, a
 //! comment without a key line (whatever its mark; the note marker is not needed), a CODEOWNERS read
 //! at a revision that is not a full commit id, and `fetch_ready`, which it does not support.
-//! [`Issues::set_issue_type`] sets the stored issue's type. Assignments are released by
+//! [`Issues::set_issue_type`] sets the stored issue's type and its type name, the name GitHub
+//! shows for that kind under this repository's `tracker.kinds`: `Design`, `Plan`, or `Task` for
+//! an implementation. Assignments are released by
 //! [`releasable`], as on GitHub, with the own logins [`FakeTracker::with_own_logins`] gives; none by default. A test may also make it refuse a
 //! comment's reactions and edits, or an artifact's updates, as GitHub refuses a change the
 //! installation may not make. Artifact reads are counted per artifact, and a test may make one
@@ -2001,6 +2003,14 @@ impl Issues for FakeTracker {
                     issue: issue.clone(),
                 })?;
         held.issue_type = Some(kind);
+        held.type_name = Some(
+            match kind {
+                IssueType::Design => "Design",
+                IssueType::Plan => "Plan",
+                IssueType::Implementation => "Task",
+            }
+            .to_owned(),
+        );
         let now = state.now.clone();
         state.updated.insert(issue.clone(), now);
         state.writes.push(FakeWrite::SetIssueType { issue, kind });
