@@ -1065,6 +1065,9 @@ mod pg_tests {
         "MINTSWARM_DATABASE_PASSWORD_FILE",
     ];
 
+    /// The SecretStore key `serve` is given: the base64 of 32 bytes.
+    const SECRET_STORE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
     /// How long `serve` may take to report ready.
     const READY_WITHIN: Duration = Duration::from_secs(30);
 
@@ -1237,6 +1240,8 @@ projects:
             .env("HOME", home.path())
             .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
             .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
+            .env("MINTSWARM_SECRET_STORE_KEY", SECRET_STORE_KEY)
+            .env_remove("MINTSWARM_SECRET_STORE_KEY_FILE")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         for name in OVERRIDES {
@@ -1333,6 +1338,8 @@ github:
             .env("HOME", home.path())
             .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
             .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
+            .env("MINTSWARM_SECRET_STORE_KEY", SECRET_STORE_KEY)
+            .env_remove("MINTSWARM_SECRET_STORE_KEY_FILE")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         for name in OVERRIDES {

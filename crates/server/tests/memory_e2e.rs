@@ -900,7 +900,14 @@ projects:
                 .args(["serve", "--api-listen", "127.0.0.1:0", "--config"])
                 .arg(&settings),
             &home,
-            &[("MSW_WEBHOOK_SECRET", "it's a secret to everybody")],
+            &[
+                ("MSW_WEBHOOK_SECRET", "it's a secret to everybody"),
+                // The SecretStore's key: the base64 of 32 bytes.
+                (
+                    "MINTSWARM_SECRET_STORE_KEY",
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                ),
+            ],
         ),
         &base,
         Duration::ZERO,
