@@ -11,6 +11,7 @@ use super::*;
 
 mod blobs;
 mod codec;
+mod conformance;
 mod harness;
 mod outbox;
 
