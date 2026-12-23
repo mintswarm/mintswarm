@@ -29,9 +29,10 @@
 //! - `GetBudget` reads what the project's connected runners last reported of their harness
 //!   accounts and groups it by account nickname, under the rules `budget.rs` holds;
 //! - `ListDirectives` reads the project's directives (design #577, §5) from one snapshot of the
-//!   queue: the runner jobs the offer rule (`job::offer::offered`) accepts, ranked in the
-//!   project's claim order with `claim_order::ranked` under its stride schedule, observed with
-//!   the offered entries as a take observes them, and numbered 1 to n; then the runner jobs the
+//!   queue: the runner jobs the offer rule (`job::offer::offered_unless_homed`) accepts, so no
+//!   bound job of a run whose home runner stands, ranked in the project's claim order with
+//!   `claim_order::ranked` under its stride schedule, observed with the offered entries as a
+//!   take observes them, and numbered 1 to n; then the runner jobs the
 //!   request's console session leases, by ascending id. A held directive carries its lease's
 //!   attempt id, epoch and grant time. A listing serves `continued` false for every directive:
 //!   it is true only in the answer of the release that grants the job (#1799), which builds the
@@ -93,7 +94,7 @@ use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::assignment::Requirements;
 use mintswarm_proto::job::claim_order::{self, ClaimCandidate, classify, level_of};
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::offer::offered;
+use mintswarm_proto::job::offer::offered_unless_homed;
 use mintswarm_proto::job::planner::executor_of;
 use mintswarm_proto::job::queue::{Holder, JobScope, RetrySettings};
 use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
@@ -634,10 +635,11 @@ fn pending_directives<'a>(
     for row in &listed.rows {
         let job = &row.listed.job;
         let capacity_only = row.capacity.is_some() && row.other_edges == 0;
-        let Some(requirements) = offered(
+        let Some(requirements) = offered_unless_homed(
             job,
             row.listed.paused,
             capacity_only,
+            row.home_runner.is_some(),
             retries.for_kind(job.kind),
             listed.now,
         ) else {
@@ -1621,6 +1623,7 @@ mod tests {
             other_edges: 0,
             phase2_ready_at: None,
             item_started: false,
+            home_runner: None,
             granted_at: Some(at),
         }
     }

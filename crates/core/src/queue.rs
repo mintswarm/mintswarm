@@ -428,6 +428,9 @@ pub struct DirectiveRow {
     pub phase2_ready_at: Option<SystemTime>,
     /// Whether its work item has started its phase 2.
     pub item_started: bool,
+    /// The home runner of the active run it is bound to; `None` when it is bound to none, or the
+    /// run has ended or has no home. While it is `Some`, no session is offered the job.
+    pub home_runner: Option<RunnerId>,
     /// When its lease was granted; `None` while it is not leased.
     pub granted_at: Option<SystemTime>,
 }

@@ -271,11 +271,11 @@ pub(super) fn job(row: &Row) -> Result<Job, PgJobQueueError> {
     })
 }
 
-/// One row of `sql::TAKE_CANDIDATES`: the job's key, the job as the claim order reads it, and
-/// its assigned runner.
+/// One row of `sql::TAKE_CANDIDATES`: the job's key, the job as the claim order reads it, its
+/// assigned runner and the home runner of the active run it is bound to.
 pub(super) fn take_candidate(
     row: &Row,
-) -> Result<(i64, ClaimCandidate, Option<RunnerId>), PgJobQueueError> {
+) -> Result<(i64, ClaimCandidate, Option<RunnerId>, Option<RunnerId>), PgJobQueueError> {
     let key: i64 = get(row, 0)?;
     let kind = kind(&get::<String>(row, 1)?)?;
     let started: bool = get(row, 7)?;
@@ -287,7 +287,12 @@ pub(super) fn take_candidate(
         open_since: get(row, 4)?,
         phase2_ready_at: get(row, 5)?,
     };
-    Ok((key, candidate, get::<Option<String>>(row, 6)?.map(RunnerId)))
+    Ok((
+        key,
+        candidate,
+        get::<Option<String>>(row, 6)?.map(RunnerId),
+        get::<Option<String>>(row, 8)?.map(RunnerId),
+    ))
 }
 
 /// `base` with each level of the rows of `sql::LOAD_PRIORITY_SHARE` laid over its own: a level
@@ -455,6 +460,7 @@ pub(super) fn directive_row(
         other_edges: from_bigint(other_edges, "edge count")?,
         phase2_ready_at: get(row, LISTED_JOB_COLUMNS + 2)?,
         item_started: get(row, LISTED_JOB_COLUMNS + 3)?,
+        home_runner: get::<Option<String>>(row, LISTED_JOB_COLUMNS + 4)?.map(RunnerId),
         granted_at: granted_at(row)?,
         listed,
     })

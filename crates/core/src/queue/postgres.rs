@@ -30,7 +30,7 @@ use mintswarm_proto::job::claim_order::{
 };
 use mintswarm_proto::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::offer::offered;
+use mintswarm_proto::job::offer::offered_unless_homed;
 use mintswarm_proto::job::planner::job_executor;
 use mintswarm_proto::job::queue::{
     AssignSettings, Assigned, AttemptFailure, AttemptRecord, CheckpointRef, Coalesced, Completed,
@@ -45,6 +45,7 @@ use serde_json::Value;
 use tokio_postgres::error::SqlState;
 
 use crate::item_dag::PgItemDag;
+use crate::runs::{PgRuns, RunId};
 
 use super::interactions::{
     Deleted, Named, RecordWriter, check_record, check_records, delete_in, refresh_open_since_in,
@@ -284,6 +285,9 @@ struct Claim<'a> {
     limit: u32,
     holder: &'a String,
     lease: f64,
+    /// The taking runner, which becomes the home of each homeless active run whose bound job it
+    /// is granted; `None` for a session's take, which sets no home.
+    home: Option<&'a str>,
 }
 
 /// A leased job as a fenced primitive reads it.
@@ -620,7 +624,7 @@ impl PgJobQueue {
         else {
             return Ok(None);
         };
-        let tracker_repository: String = get(&row, rows::LISTED_JOB_COLUMNS + 4)?;
+        let tracker_repository: String = get(&row, rows::LISTED_JOB_COLUMNS + 5)?;
         rows::directive_row(&row, tracker_repository).map(Some)
     }
 
@@ -724,7 +728,17 @@ impl PgJobQueue {
         let (Some(capacity), Some(project)) = (&row.capacity, &listed.project) else {
             return Ok(refused(OfferRefusal::NotFound));
         };
-        if offered(&listed.job, listed.paused, capacity_only, kind_retries, now).is_none() {
+        let homed = row.home_runner.is_some();
+        if offered_unless_homed(
+            &listed.job,
+            listed.paused,
+            capacity_only,
+            homed,
+            kind_retries,
+            now,
+        )
+        .is_none()
+        {
             return Ok(refused(OfferRefusal::NotFound));
         }
         delete_in(tx, &[job_key(capacity)?], &[], Named::ByExtent, None).await?;
@@ -738,9 +752,10 @@ impl PgJobQueue {
             limit: 1,
             holder: &holder_text,
             lease: seconds(lease),
+            home: None,
         };
         let granted = self
-            .claim_in(tx, &claim, |candidate, _| candidate.job == *job)
+            .claim_in(tx, &claim, |candidate, _, _| candidate.job == *job)
             .await?;
         // The offer rule and the take's SQL readiness read the same job on the same clock.
         debug_assert!(
@@ -893,7 +908,10 @@ impl PgJobQueue {
                 continue;
             }
             let retries = continue_for.retries.for_kind(listed.job.kind);
-            let Some(requirements) = offered(&listed.job, listed.paused, true, retries, now) else {
+            let homed = row.home_runner.is_some();
+            let Some(requirements) =
+                offered_unless_homed(&listed.job, listed.paused, true, homed, retries, now)
+            else {
                 continue;
             };
             project = project.or_else(|| listed.project.clone());
@@ -934,9 +952,12 @@ impl PgJobQueue {
             limit: u32::try_from(granting.len()).unwrap_or(u32::MAX),
             holder: &holder,
             lease: seconds(continue_for.lease),
+            home: None,
         };
         let granted = self
-            .claim_in(tx, &claim, |candidate, _| granting.contains(&candidate.job))
+            .claim_in(tx, &claim, |candidate, _, _| {
+                granting.contains(&candidate.job)
+            })
             .await?;
         // The offer rule and the take's SQL readiness read the same jobs on the same clock.
         debug_assert_eq!(
@@ -1168,9 +1189,13 @@ impl PgJobQueue {
                         limit: filter.limit,
                         holder: &holder,
                         lease,
+                        home: Some(runner.as_str()),
                     };
-                    let mine = |_: &ClaimCandidate, assigned: Option<&RunnerId>| {
+                    let mine = |_: &ClaimCandidate,
+                                assigned: Option<&RunnerId>,
+                                home: Option<&RunnerId>| {
                         assigned.is_some_and(|assigned| assigned.0 == *runner)
+                            && home.is_none_or(|home| home.0 == *runner)
                     };
                     return self.claim_in(tx, &claim, mine).await.map(Some);
                 }
@@ -1246,13 +1271,17 @@ impl PgJobQueue {
     /// [`PgJobQueue::take_unless_revoked`] describes a runner's: the granted rows, in claim order.
     /// It stamps, reads, ranks and charges only the ready runner jobs of `claim.project`, in one
     /// list under one stride schedule. Every ready runner job of the project is observed, whoever
-    /// it is assigned to, and only those `eligible` accepts, given each with its assigned runner,
-    /// are admitted: a runner's own assignments, or the one job a console session takes.
+    /// it is assigned to, and only those `eligible` accepts, given each with its assigned runner
+    /// and the home runner of the active run it is bound to, are admitted: a runner's own
+    /// assignments that no other runner's home holds, or the one job a console session takes. A
+    /// runner's take then makes the runner the home of each homeless active run whose bound job
+    /// it was granted ([`PgRuns::claim_home_in`]), under the same lock, so that two runners never
+    /// both take a bound job of one homeless run.
     async fn claim_in(
         &self,
         tx: &LockedTx,
         claim: &Claim<'_>,
-        eligible: impl Fn(&ClaimCandidate, Option<&RunnerId>) -> bool,
+        eligible: impl Fn(&ClaimCandidate, Option<&RunnerId>, Option<&RunnerId>) -> bool,
     ) -> Result<Vec<tokio_postgres::Row>, PgJobQueueError> {
         let (phase_two, implement) = claim_kinds()?;
         let now = kept_clock(tx).await?;
@@ -1283,17 +1312,20 @@ impl PgJobQueue {
             .await?;
         let mut keys = HashMap::new();
         let mut assigned = HashMap::new();
+        let mut homes = HashMap::new();
         let mut candidates = Vec::with_capacity(rows.len());
         for row in &rows {
-            let (key, candidate, runner) = rows::take_candidate(row)?;
+            let (key, candidate, runner, home) = rows::take_candidate(row)?;
             keys.insert(candidate.job.clone(), key);
             assigned.insert(candidate.job.clone(), runner);
+            homes.insert(candidate.job.clone(), home);
             candidates.push(candidate);
         }
         let mine = |candidate: &ClaimCandidate| {
             eligible(
                 candidate,
                 assigned.get(&candidate.job).and_then(Option::as_ref),
+                homes.get(&candidate.job).and_then(Option::as_ref),
             )
         };
         let settings = self.settings_of(claim.project);
@@ -1323,6 +1355,9 @@ impl PgJobQueue {
         let mut rows = tx
             .query(sql::GRANT_IDS, &[&ids, claim.holder, &claim.lease])
             .await?;
+        if let Some(runner) = claim.home {
+            PgRuns::claim_home_in(tx, &ids, runner).await?;
+        }
         let place: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &key)| (key, i)).collect();
         let mut keyed = Vec::with_capacity(rows.len());
         for row in rows.drain(..) {
@@ -1388,6 +1423,29 @@ impl PgJobQueue {
                 Err(error)
             }
         }
+    }
+
+    /// Binds the jobs `jobs` to the pipeline run `run`, in one locked transaction of its own:
+    /// while the run is active and has a home runner, only the home is assigned them, claims
+    /// them or is offered them, and the runner that first claims one while the run has none
+    /// becomes its home. An absent job is skipped. Returns how many jobs it bound.
+    pub async fn bind_run(&self, jobs: &[JobId], run: &RunId) -> Result<u64, PgJobQueueError> {
+        self.locked(async |tx| Self::bind_run_in(tx, jobs, run).await)
+            .await
+    }
+
+    /// [`PgJobQueue::bind_run`] in the caller's locked transaction `tx`: the call the engine
+    /// writer makes for the bound jobs it inserts, and an admission for its run's `prepare`.
+    pub(crate) async fn bind_run_in(
+        tx: &LockedTx,
+        jobs: &[JobId],
+        run: &RunId,
+    ) -> Result<u64, PgJobQueueError> {
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+        let keys = jobs.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
+        Ok(tx.execute(sql::BIND_RUN, &[&keys, &run.0]).await?)
     }
 
     /// Runs `body` in one [`LockedTx`]: the prologue, the lock as the first statement that
@@ -1841,16 +1899,16 @@ async fn candidates_in(
                 .transpose()?,
             stale: get(row, rows::JOB_COLUMNS + 2)?,
             capacity: get::<Option<i64>>(row, rows::JOB_COLUMNS + 3)?.map(job_id),
-            home: None,
+            home: get::<Option<String>>(row, rows::JOB_COLUMNS + 4)?.map(RunnerId),
         };
-        let started: bool = get(row, rows::JOB_COLUMNS + 5)?;
+        let started: bool = get(row, rows::JOB_COLUMNS + 6)?;
         let claim = ClaimCandidate {
             job: candidate.job.id.clone(),
             project: candidate.project.clone(),
             class: classify(candidate.job.kind, started),
             level: level_of(candidate.job.priority),
             open_since: candidate.job.open_since,
-            phase2_ready_at: get(row, rows::JOB_COLUMNS + 4)?,
+            phase2_ready_at: get(row, rows::JOB_COLUMNS + 5)?,
         };
         Ok((candidate, claim))
     })
