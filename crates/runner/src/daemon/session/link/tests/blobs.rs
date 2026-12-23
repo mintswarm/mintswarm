@@ -270,7 +270,11 @@ async fn blob_calls_use_the_blob_channel() {
 
     assert_eq!(blob_calls.stat_blobs(), 1);
     assert_eq!(blob_calls.put_blob(), 1);
-    assert_eq!(blob_calls.total(), 2, "only the blob calls reach the blob server");
+    assert_eq!(
+        blob_calls.total(),
+        2,
+        "only the blob calls reach the blob server"
+    );
     assert_eq!(stream_calls.stat_blobs(), 0);
     assert_eq!(stream_calls.put_blob(), 0);
     assert_eq!(stream_calls.total(), 0);

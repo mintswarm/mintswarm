@@ -20,12 +20,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use mintswarm_domain::ids::Seq;
 use mintswarm_proto::fakes::plane::{FakePlane, RunningFakePlane};
+use mintswarm_proto::prost_types;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
 use mintswarm_proto::runner::v1::{
     self as wire, BlobPurpose, ProjectRepository, directive, get_blob_response, runner_event,
 };
-use mintswarm_proto::prost_types;
 use mintswarm_runner::daemon::session::link::{BlobCounts, UploadPause};
 use mintswarm_runner::daemon::session::{Backoff, Credentials, Link, Session, SessionConfig};
 use mintswarm_runner::exec::store::{BlobId, OutboxMode, Store, SystemClock};
@@ -368,7 +368,8 @@ async fn need_blobs_uploads_the_lost_blobs() {
     .await;
     assert_eq!((counts.failed, counts.refused), (0, 0), "{counts:?}");
     assert!(
-        log.text().contains("NeedBlobs for seq 1001: uploading 1 blobs"),
+        log.text()
+            .contains("NeedBlobs for seq 1001: uploading 1 blobs"),
         "{}",
         log.text()
     );
@@ -402,7 +403,11 @@ async fn directives_and_heartbeats_flow_during_a_large_upload() {
     assert_eq!(ids, [id.as_str()]);
 
     // At a one-second interval, the plane receives two more heartbeats within three seconds.
-    let count = || plane.last_heartbeat(&runner_id).map_or(0, |(count, _)| count);
+    let count = || {
+        plane
+            .last_heartbeat(&runner_id)
+            .map_or(0, |(count, _)| count)
+    };
     let before = count();
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -561,10 +566,7 @@ async fn refused_answer(mode: Mode) -> (BlobCounts, u64) {
     let link = session.link();
 
     put(&link, format!("a record answered {mode:?}").as_bytes()).await;
-    let counts = wait_counts(&link, "the answer is refused", |counts| {
-        counts.refused == 1
-    })
-    .await;
+    let counts = wait_counts(&link, "the answer is refused", |counts| counts.refused == 1).await;
     let puts = *puts.lock().unwrap();
     (counts, puts)
 }

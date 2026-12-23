@@ -263,10 +263,7 @@ impl Shared {
     /// The channel of the blob calls: the blob connection, or the stream's on a link without
     /// one; `None` when the plane's address is not a URL.
     fn blob_channel(&self) -> Option<Channel> {
-        self.settings
-            .blobs
-            .clone()
-            .or_else(|| self.channel.clone())
+        self.settings.blobs.clone().or_else(|| self.channel.clone())
     }
 
     /// Spawns `task` into the uploader's `JoinSet`, unless the link is closed; `true` when it
@@ -310,7 +307,11 @@ impl Shared {
     /// The token for a blob call, or the error class to log.
     async fn blob_token(&self) -> Result<Option<AccessToken>, String> {
         match &self.settings.tokens {
-            Some(tokens) => tokens.token().await.map(Some).map_err(|error| error.to_string()),
+            Some(tokens) => tokens
+                .token()
+                .await
+                .map(Some)
+                .map_err(|error| error.to_string()),
             None => Ok(None),
         }
     }
@@ -355,7 +356,9 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
         Ok(token) => token,
         Err(error) => {
             let count = batch.len() as u64;
-            shared.uploads.settle(all(), |counts| counts.failed += count);
+            shared
+                .uploads
+                .settle(all(), |counts| counts.failed += count);
             shared.log(format_args!(
                 "cannot stat {count} blobs: no access token: {error}"
             ));
@@ -369,11 +372,8 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
         },
         token.as_ref(),
     );
-    let answer = tokio::time::timeout(
-        shared.settings.call_timeout,
-        client.stat_blobs(request),
-    )
-    .await;
+    let answer =
+        tokio::time::timeout(shared.settings.call_timeout, client.stat_blobs(request)).await;
     let count = batch.len() as u64;
     let answer = match answer {
         Ok(Ok(answer)) => answer.into_inner(),
@@ -389,7 +389,9 @@ async fn stat(shared: Arc<Shared>, batch: Vec<Wanted>) {
             return;
         }
         Err(_) => {
-            shared.uploads.settle(all(), |counts| counts.failed += count);
+            shared
+                .uploads
+                .settle(all(), |counts| counts.failed += count);
             shared.log(format_args!("cannot stat {count} blobs: timed out"));
             return;
         }
@@ -445,11 +447,13 @@ async fn put(shared: Arc<Shared>, wanted: Wanted) {
         Ok(()) => (Outcome::Uploaded, "uploaded".to_owned()),
         Err((outcome, detail)) => (outcome, detail),
     };
-    shared.uploads.settle([sha256.as_str()], |counts| match outcome {
-        Outcome::Uploaded => counts.uploaded += 1,
-        Outcome::Failed => counts.failed += 1,
-        Outcome::Refused => counts.refused += 1,
-    });
+    shared
+        .uploads
+        .settle([sha256.as_str()], |counts| match outcome {
+            Outcome::Uploaded => counts.uploaded += 1,
+            Outcome::Failed => counts.failed += 1,
+            Outcome::Refused => counts.refused += 1,
+        });
     shared.log(format_args!("blob {sha256}: {detail}"));
 }
 

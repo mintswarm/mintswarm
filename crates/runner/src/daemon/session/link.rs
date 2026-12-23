@@ -159,8 +159,8 @@ use tonic::{Request, Streaming};
 use uuid::Uuid;
 use wire::{connect_request, connect_response, credential_request, credential_response, hello_ack};
 
-use codec::{ConnectCodec, EventFrame, Lanes};
 pub use blobs::{BlobCounts, UploadPause};
+use codec::{ConnectCodec, EventFrame, Lanes};
 pub use outbox::{HeartbeatFuture, OutboxError};
 use sender::Signal;
 
