@@ -526,3 +526,531 @@ async fn a_hold_at_the_review_cap_survives_a_rebuild() {
         }
     }
 }
+
+/// Whether `job`'s place stands in a rewind chain.
+fn rewinding(job: &mintswarm_proto::job::queue::Job) -> bool {
+    super::convert::place_of(&job.payload["place"])
+        .is_ok_and(|place| super::convert::in_rewind(&place))
+}
+
+/// A human call with an assignment, then `[escalate, stop]`.
+const HAND_OVER: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  h:
+    impl: { kind: human, who: { action: approve }, prompt: "Well?" }
+    outcomes: [approve]
+    before: [{ call: assign, params: { reason: review } }]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+      - call: h
+      - call: a
+        as: last
+        outcome: { done: [escalate, stop] }
+"#;
+
+#[tokio::test]
+async fn an_escalation_answered_during_the_release_keeps_everything() {
+    let script = Script::default().makes("p/a", "ticket");
+    let mut world = World::start(HAND_OVER).await;
+    let release = world
+        .drive_to(&script, |job, _| rewinding(job))
+        .await
+        .expect("the assignment's release is ready");
+    let last = world.ready_path("p/last").await.expect("last is ready");
+    world.end_scripted(&last, Some("p/last"), &script).await;
+    let escalate = world
+        .drive_to(&script, |_, path| {
+            path.is_some_and(|path| path.ends_with("/escalate"))
+        })
+        .await
+        .expect("escalate is ready");
+    let path = world.paths().await.get(&escalate.id).cloned();
+    world
+        .end_scripted(&escalate, path.as_deref(), &script)
+        .await;
+    let escalations = world.escalations().await;
+    assert_eq!(escalations.len(), 1);
+    let run = world.run_row().await;
+    assert!(
+        run.closing.is_some() && run.ended_at.is_none(),
+        "the release keeps the run open"
+    );
+    let before = world.dump().await;
+    let answered = world.answer_escalation(&escalations[0], "continue").await;
+    assert_eq!(
+        answered,
+        Written::Closing,
+        "the closing run keeps its escalation"
+    );
+    assert_eq!(world.dump().await, before);
+    assert_eq!(world.escalations().await, escalations);
+    let ended = world
+        .end_leased(&release.id, super::harness_test::outcome_of("done"))
+        .await;
+    assert!(matches!(ended, Written::Committed { .. }), "{ended:?}");
+    let run = world.run_row().await;
+    assert!(run.ended_at.is_some(), "the run closes after the release");
+    assert_eq!(world.count("run_resources", "true").await, 1);
+    assert_eq!(
+        world
+            .count(
+                "run_resources",
+                &format!(
+                    "owner_kind = 'interaction' AND owner_interaction = {}",
+                    escalations[0].0
+                )
+            )
+            .await,
+        1,
+        "the escalation still owns every resource"
+    );
+    let item = world.item().await;
+    let release_job = item.release.clone().expect("release is live");
+    assert!(
+        item.edges
+            .iter()
+            .any(|edge| edge.blocked == release_job && edge.blocker == escalations[0]),
+        "release is not ready"
+    );
+}
+
+#[tokio::test]
+async fn an_exhausted_late_call_job_ends_and_the_stopped_run_closes() {
+    use mintswarm_proto::job::queue::{JobQueue, RetrySettings};
+
+    let script = Script::default()
+        .makes("p/body/undoable/m", "ticket")
+        .status("p/body/last", 1, StatusKey::Failed)
+        .status("p/body/undoable/u2", 1, StatusKey::Failed);
+    let mut world = World::start(CHAIN).await;
+    assert_eq!(
+        world.drive(&script, None).await,
+        None,
+        "the failed chain waits for a person"
+    );
+    let escalation = world
+        .escalations()
+        .await
+        .pop()
+        .expect("the chain's escalation");
+    let rerun = world
+        .item()
+        .await
+        .jobs
+        .into_iter()
+        .find(|job| super::convert::is_call(job.kind) && rewinding(job))
+        .expect("the rerun's first job");
+    // The rerun's job runs while the person cancels.
+    world.lease(&rerun.id).await;
+    let cancelled = world.answer_escalation(&escalation, "cancel").await;
+    assert!(
+        matches!(cancelled, Written::Committed { .. }),
+        "{cancelled:?}"
+    );
+    let late = world.job(&rerun.id).await.expect("the leased job stays");
+    assert_eq!(
+        late.payload["late"],
+        json!(true),
+        "the cancel leaves it late"
+    );
+    let closing = world.run_row().await.closing.expect("the run is closing");
+    assert_eq!(closing["ending"], json!("stopped"), "{closing}");
+    // Its lease lapses until its one attempt is spent.
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.jobs SET lease_expires_at = now() - interval '1 second' \
+             WHERE id = $1",
+            &[&rerun.id.0.parse::<i64>().expect("an id")],
+        )
+        .await
+        .expect("the lease lapses");
+    let one = mintswarm_domain::queue::Retries {
+        max_attempts: 1,
+        backoff_seconds: 0,
+    };
+    world
+        .queue
+        .expire(RetrySettings {
+            default: one,
+            by_kind: Default::default(),
+        })
+        .await
+        .expect("the queue expires the lease");
+    let spent = world
+        .write(Finish::Exhausted {
+            job: rerun.id.clone(),
+        })
+        .await
+        .expect("the spent job is written");
+    assert!(matches!(spent, Written::Committed { .. }), "{spent:?}");
+    assert!(world.job(&rerun.id).await.is_none(), "the job is gone");
+    assert_eq!(
+        world
+            .count(
+                "run_results",
+                &format!("job_id = {} AND status = 'failed' AND late", rerun.id.0)
+            )
+            .await,
+        1,
+        "its result is recorded late with failed"
+    );
+    let cancel_path = world.live_of(Kind::Job(JobKind::CancelPath)).await;
+    assert_eq!(cancel_path.len(), 1, "the cancel path follows");
+    let item = world.item().await;
+    let release = item.release.clone().expect("release is live");
+    assert!(
+        item.edges
+            .iter()
+            .any(|edge| edge.blocked == release && edge.blocker == cancel_path[0].id)
+    );
+    assert!(
+        world.run_row().await.ended_at.is_none(),
+        "the run is still active"
+    );
+    end_cancel_path(&mut world).await;
+    let ended = world.run_row().await;
+    assert_eq!(ended.outcome.as_deref(), Some("stopped"));
+    assert_eq!(ended.ended_by, Some(EndedBy::Engine));
+    assert_eq!(
+        world.count("work_item_owner", "run_id IS NOT NULL").await,
+        0
+    );
+    let cancelled = world
+        .live_of(Kind::Interaction(InteractionKind::Cancelled))
+        .await;
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(
+        world
+            .count(
+                "interactions",
+                &format!(
+                    "job_id = {} AND kind = 'INTERACTION_KIND_CANCELLED'",
+                    cancelled[0].id.0
+                )
+            )
+            .await,
+        1,
+        "the cancelled interaction has its record"
+    );
+}
+
+/// The human call `h` at the root, with its `assign` hook and a second hook `w`, and one timeout
+/// step of an hour whose chain skips it.
+const TIMED: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  w:
+    impl: { kind: agent, agent: coder }
+  h:
+    impl: { kind: human, who: { action: approve }, prompt: "Well?" }
+    outcomes: [approve]
+    before: [{ call: assign, params: { reason: review } }, w]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+      - call: h
+        timeouts: [{ after: 1h, then: [skip] }]
+      - call: a
+        as: last
+"#;
+
+/// The resource rows that name the interaction `job`.
+async fn owned_by(world: &World, job: &mintswarm_domain::ids::JobId) -> i64 {
+    world
+        .count(
+            "run_resources",
+            &format!(
+                "owner_kind = 'interaction' AND owner_interaction = {}",
+                job.0
+            ),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn no_resource_names_a_gone_job_through_a_timeout() {
+    let script = Script::default();
+    let mut world = World::start(TIMED).await;
+    let h = world
+        .drive_to(&script, |job, _| World::is_human(job))
+        .await
+        .expect("the human call waits");
+    assert_eq!(
+        owned_by(&world, &h.id).await,
+        1,
+        "the assignment belongs to the call"
+    );
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.jobs SET open_since = now() - interval '2 hours' WHERE id = $1",
+            &[&h.id.0.parse::<i64>().expect("an id")],
+        )
+        .await
+        .expect("the wait is backdated");
+    let fired = world
+        .write(Finish::Timeout {
+            job: h.id.clone(),
+            step: 0,
+        })
+        .await
+        .expect("the timeout is written");
+    assert!(matches!(fired, Written::Committed { .. }), "{fired:?}");
+    assert!(
+        world.job(&h.id).await.is_none(),
+        "the timeout deletes the call"
+    );
+    assert_eq!(
+        owned_by(&world, &h.id).await,
+        0,
+        "the assignment was moved first"
+    );
+    assert_eq!(world.count("run_resources", "effect = 'assign'").await, 1);
+    assert_eq!(
+        world
+            .count(
+                "interaction_outcomes",
+                &format!(
+                    "ending = 'deadline' AND interaction_id IN \
+                     (SELECT interaction_id FROM mintswarm.interactions WHERE job_id = {})",
+                    h.id.0
+                )
+            )
+            .await,
+        1,
+        "the call ends as deadline"
+    );
+}
+
+/// `y`'s `before` hook is the human call `hum` with an assignment, in `body`, whose failure
+/// restarts the run at `a`.
+const ASSIGNS: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  y:
+    impl: { kind: agent, agent: coder }
+  hum:
+    impl: { kind: human, who: { action: approve }, prompt: "Well?" }
+    outcomes: [approve]
+    before: [{ call: assign, params: { reason: review } }]
+  body:
+    impl:
+      kind: sequence
+      calls:
+        - call: y
+          before: [hum]
+        - call: a
+          as: last
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        rounds: [{ from: body, max: 3, exceeded: [stop] }]
+      - call: body
+        on_status: { failed: [{ restart: a }] }
+"#;
+
+#[tokio::test]
+async fn no_resource_names_a_gone_job_through_an_abandonment() {
+    let script = Script::default();
+    let mut world = World::start(ASSIGNS).await;
+    let hum = world
+        .drive_to(&script, |job, _| World::is_human(job))
+        .await
+        .expect("the human call waits");
+    assert_eq!(owned_by(&world, &hum.id).await, 1);
+    let y = world
+        .live_path("p/body/y")
+        .await
+        .expect("y waits for its hook");
+    let failed = world
+        .end_leased(
+            &y.id,
+            mintswarm_domain::engine::JobResult::Status(StatusKey::Failed),
+        )
+        .await;
+    assert!(matches!(failed, Written::Committed { .. }), "{failed:?}");
+    assert_eq!(
+        world
+            .count(
+                "run_frames",
+                "call_path = 'p/body' AND status = 'abandoned'"
+            )
+            .await,
+        1
+    );
+    assert!(
+        world.job(&hum.id).await.is_none(),
+        "the abandonment deletes the human call"
+    );
+    assert_eq!(
+        owned_by(&world, &hum.id).await,
+        0,
+        "its assignment was moved first"
+    );
+    world.drive(&script, None).await;
+}
+
+#[tokio::test]
+async fn no_resource_names_a_gone_job_through_a_failover() {
+    let script = Script::default();
+    let mut world = World::start(ASSIGNS).await;
+    let hum = world
+        .drive_to(&script, |job, _| World::is_human(job))
+        .await
+        .expect("the human call waits");
+    let mut waiting = world.live_path("p/body/y").await.expect("y waits").id;
+    let mut human = hum.id.clone();
+    for loss in 1..=mintswarm_domain::queue::ATTEMPT_CAP {
+        if let Some(job) = world.live_path("p/body/y").await {
+            waiting = job.id;
+        }
+        if let Some(job) = world.live_path("p/body/y/hum").await {
+            human = job.id;
+        }
+        assert_eq!(owned_by(&world, &human).await, 1, "loss {loss}");
+        let lost = world
+            .write(Finish::HomeLost {
+                job: waiting.clone(),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("loss {loss}: {error:?}"));
+        assert!(matches!(lost, Written::Committed { .. }), "{lost:?}");
+        assert!(
+            world.job(&human).await.is_none(),
+            "loss {loss}: the failover deletes the human call of the batch"
+        );
+        assert_eq!(
+            owned_by(&world, &human).await,
+            0,
+            "loss {loss}: its assignment was moved first"
+        );
+        if loss < mintswarm_domain::queue::ATTEMPT_CAP {
+            world.end_prepare().await;
+            world
+                .drive_to(&script, |job, _| World::is_human(job))
+                .await
+                .expect("the human call waits again");
+        }
+    }
+    assert!(
+        world.job(&waiting).await.is_none(),
+        "the failover at the cap fails the call"
+    );
+}
+
+/// `undoable`'s `rewind` chain is the human call `hh`.
+const HUMAN_REWIND: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+  m:
+    impl: { kind: agent, agent: coder }
+  hh:
+    impl: { kind: human, who: { action: approve }, prompt: "Undo?" }
+    outcomes: [approve]
+  undoable:
+    impl: { kind: sequence, calls: [{ call: m }] }
+    rewind: [hh]
+  body:
+    impl:
+      kind: sequence
+      calls:
+        - call: undoable
+        - call: a
+          as: last
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        rounds: [{ from: body, max: 3, exceeded: [stop] }]
+      - call: body
+        on_status: { failed: [{ restart: a }] }
+"#;
+
+#[tokio::test]
+async fn a_rewind_chains_human_call_stays_when_the_job_it_blocks_goes() {
+    let script = Script::default()
+        .makes("p/body/undoable/m", "ticket")
+        .status("p/body/last", 1, StatusKey::Failed);
+    let mut world = World::start(HUMAN_REWIND).await;
+    let hh = world
+        .drive_to(&script, |job, _| World::is_human(job))
+        .await
+        .expect("the rewind chain's human call waits");
+    assert!(rewinding(&hh));
+    let a = world
+        .live_path("p/a")
+        .await
+        .expect("the restart waits for the rewinds");
+    let item = world.item().await;
+    assert!(
+        item.edges
+            .iter()
+            .any(|edge| edge.blocked == a.id && edge.blocker == hh.id),
+        "the human call blocks the waiting job"
+    );
+    // Each loss replaces the waiting job; the loss at the cap fails it.
+    let mut waiting = a.id.clone();
+    for loss in 1..=mintswarm_domain::queue::ATTEMPT_CAP {
+        if let Some(job) = world.live_path("p/a").await {
+            waiting = job.id;
+        }
+        let lost = world
+            .write(Finish::HomeLost {
+                job: waiting.clone(),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("loss {loss}: {error:?}"));
+        assert!(matches!(lost, Written::Committed { .. }), "{lost:?}");
+        if loss < mintswarm_domain::queue::ATTEMPT_CAP {
+            world.end_prepare().await;
+        }
+    }
+    assert!(
+        world.job(&waiting).await.is_none(),
+        "the failover at the cap deletes the waiting job"
+    );
+    assert!(
+        world.job(&hh.id).await.is_some(),
+        "the human call is still open"
+    );
+    assert_eq!(
+        world
+            .count(
+                "interaction_outcomes",
+                &format!(
+                    "interaction_id IN \
+                     (SELECT interaction_id FROM mintswarm.interactions WHERE job_id = {})",
+                    hh.id.0
+                )
+            )
+            .await,
+        0,
+        "with no outcome"
+    );
+    let item = world.item().await;
+    let release = item.release.clone().expect("release is live");
+    assert!(
+        item.edges
+            .iter()
+            .any(|edge| edge.blocked == release && edge.blocker == hh.id),
+        "and it blocks release"
+    );
+}
