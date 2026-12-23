@@ -80,7 +80,7 @@ mod sql;
     not(all(test, feature = "pg-tests")),
     expect(
         dead_code,
-        reason = "only the tests call these operations until #1086 and #1944 land"
+        reason = "only the tests call these operations until #1086 and #1253 land"
     )
 )]
 mod transaction;
@@ -109,9 +109,11 @@ pub(crate) use assignees::{Asked, SYNC_ASSIGNMENT, action, idle_payload};
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
 pub use locked::{LockReport, LockWait};
 pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
+pub(crate) use postgres::{ChargedJob, EndedJob};
 pub use presence::{PresenceWritten, StoredPresence};
 pub(crate) use rows::{capabilities_json, holder_text};
 pub(crate) use sql::tracker_repository;
+pub(crate) use transaction::{Attempts, ItemJobs};
 
 /// The transaction-level advisory lock of the job queue: `b"mswmjobq"`, distinct from the
 /// leader, migration and watch-log locks.

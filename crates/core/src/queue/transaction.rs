@@ -185,7 +185,7 @@ impl PgJobQueue {
             return Err(refused(JobRefusal::Blocked(job.clone())));
         }
         let successors = insert_in(tx, uncharged(jobs), edges).await?;
-        delete_in(tx, &[key], Named::ByExtent, Some(&job_ended())).await?;
+        delete_in(tx, &[key], &[], Named::ByExtent, Some(&job_ended())).await?;
         Ok(successors)
     }
 
@@ -222,7 +222,7 @@ impl PgJobQueue {
             reason: "the interaction it blocked has ended".to_owned(),
             extent: Extent::Run,
         };
-        let deleted = delete_in(tx, &[key], Named::Always, Some(&blockers)).await?;
+        let deleted = delete_in(tx, &[key], &[], Named::Always, Some(&blockers)).await?;
         Ok(EndedWait {
             successors,
             withdrawn: deleted.ended,
@@ -247,19 +247,9 @@ impl PgJobQueue {
         jobs: Vec<RecordedJob>,
         edges: Vec<NewEdge>,
     ) -> Result<Answered<AnsweredWait>, PgJobQueueError> {
-        let row = match Uuid::parse_str(&interaction.0) {
-            Ok(id) => tx.query_opt(sql::INTERACTION_ONE, &[&id]).await?,
-            Err(_) => None,
-        };
-        let record = row.map_or(Ok(None), |row| rows::interaction(&row, 0))?;
-        let found = match &record {
-            Some(record) => Some(found_in(tx, record).await?),
-            None => None,
-        };
-        let record = match (record, answerable(found)) {
-            (Some(record), Ok(())) => record,
-            (_, Err(refusal)) => return Ok(Answered::Refused(refusal)),
-            (None, Ok(())) => return Ok(Answered::Refused(AnswerRefusal::NotFound)),
+        let record = match Self::answerable_in(tx, interaction).await? {
+            Answered::Accepted(record) => record,
+            Answered::Refused(refusal) => return Ok(Answered::Refused(refusal)),
         };
         let (identity, login, client) = answer.answerer.into_parts();
         let outcome = InteractionOutcome {
@@ -280,6 +270,29 @@ impl PgJobQueue {
             },
             successors: ended.successors,
         }))
+    }
+
+    /// The record of `interaction` when [`answerable`] lets a person's answer end it, as
+    /// [`PgJobQueue::answer_in`] decides before its first write; the refusal otherwise. It writes
+    /// nothing, so a caller can learn the interaction's job and kind before it plans the answer.
+    pub(crate) async fn answerable_in(
+        tx: &LockedTx,
+        interaction: &InteractionId,
+    ) -> Result<Answered<InteractionRecord>, PgJobQueueError> {
+        let row = match Uuid::parse_str(&interaction.0) {
+            Ok(id) => tx.query_opt(sql::INTERACTION_ONE, &[&id]).await?,
+            Err(_) => None,
+        };
+        let record = row.map_or(Ok(None), |row| rows::interaction(&row, 0))?;
+        let found = match &record {
+            Some(record) => Some(found_in(tx, record).await?),
+            None => None,
+        };
+        Ok(match (record, answerable(found)) {
+            (Some(record), Ok(())) => Answered::Accepted(record),
+            (_, Err(refusal)) => Answered::Refused(refusal),
+            (None, Ok(())) => Answered::Refused(AnswerRefusal::NotFound),
+        })
     }
 
     /// Releases the lease of `fence` and keeps its job open, with its attempts, last executor,
@@ -387,7 +400,21 @@ impl PgJobQueue {
         jobs: &[JobId],
         rule: &EndingRule,
     ) -> Result<Vec<EndedInteraction>, PgJobQueueError> {
+        Self::delete_unleased_keeping_in(tx, jobs, &[], rule).await
+    }
+
+    /// [`PgJobQueue::delete_unleased_in`], except that the blockers `keep` are never taken with
+    /// the jobs they block: each stays open, with no outcome, and loses only its edges into the
+    /// deleted jobs. The engine's writer keeps a rewind chain's human call so when it deletes the
+    /// job that waits for the rewinds.
+    pub(crate) async fn delete_unleased_keeping_in(
+        tx: &LockedTx,
+        jobs: &[JobId],
+        keep: &[JobId],
+        rule: &EndingRule,
+    ) -> Result<Vec<EndedInteraction>, PgJobQueueError> {
         let keys = jobs.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
+        let keep = keep.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
         let standings = standings_in(tx, &keys).await?;
         let leased = keys.iter().find(|key| {
             standings
@@ -397,7 +424,7 @@ impl PgJobQueue {
         if let Some(&key) = leased {
             return Err(refused(JobRefusal::Leased(job_id(key))));
         }
-        let deleted = delete_in(tx, &keys, Named::ByExtent, Some(rule)).await?;
+        let deleted = delete_in(tx, &keys, &keep, Named::ByExtent, Some(rule)).await?;
         Ok(deleted.ended)
     }
 
@@ -417,6 +444,21 @@ impl PgJobQueue {
         let subject = rows::json(&get::<String>(&row, 0)?, "subject")?;
         let payload = rows::json(&get::<String>(&row, 1)?, "payload")?;
         Ok(EscalationPayload::from_parts(&subject, &payload))
+    }
+
+    /// The subject of the record of the escalation `job`, as stored; `None` for a job that is
+    /// gone or not an escalation.
+    pub(crate) async fn escalation_subject_in(
+        tx: &LockedTx,
+        job: &JobId,
+    ) -> Result<Option<Value>, PgJobQueueError> {
+        let Ok(key) = job_key(job) else {
+            return Ok(None);
+        };
+        let Some(row) = tx.query_opt(sql::ESCALATION, &[&key]).await? else {
+            return Ok(None);
+        };
+        Ok(Some(rows::json(&get::<String>(&row, 0)?, "subject")?))
     }
 
     /// The live jobs of the work item of `project` and `issue` with their edges; none when there
