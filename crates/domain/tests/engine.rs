@@ -526,6 +526,7 @@ fn whole_state() -> RunState {
         closing: Some(Closing {
             ending: RunEnding::Exit(Outcome::parse("done").unwrap()),
             heir: Some(Owner::Interaction(JobId("j-esc".into()))),
+            worktree_lost: false,
         }),
         frames: vec![
             Frame {
@@ -623,6 +624,34 @@ fn a_whole_run_state_reads_back_equal() {
             .state
             .end_exceeded(&implement(), ExceededEnd::DoStep)
     );
+}
+
+#[test]
+fn a_lost_worktree_and_the_cancel_paths_job_read_back_equal() {
+    let mut state = whole_state();
+    state.closing = Some(Closing {
+        ending: RunEnding::Stopped,
+        heir: None,
+        worktree_lost: true,
+    });
+    state.jobs.push(LiveJob {
+        id: JobId("j-cancel".into()),
+        leased: false,
+        work: LiveWork::CancelPath,
+        cause: None,
+        blocks: vec![JobId("j-release".into())],
+    });
+    let value = serde_json::to_value(&state).unwrap();
+    assert_eq!(value["closing"]["worktree_lost"], json!(true));
+    assert_eq!(value["jobs"][4]["work"], json!("cancel_path"));
+    let back: RunState = serde_json::from_value(value).unwrap();
+    assert_eq!(back, state);
+
+    // A closing value stored without the key reads as a kept worktree, and is written without it.
+    let value = serde_json::to_value(whole_state()).unwrap();
+    assert!(value["closing"].get("worktree_lost").is_none());
+    let back: RunState = serde_json::from_value(value).unwrap();
+    assert!(!back.closing.unwrap().worktree_lost);
 }
 
 #[test]

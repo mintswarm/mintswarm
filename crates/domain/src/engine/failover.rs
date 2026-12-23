@@ -46,16 +46,22 @@ impl Inputs<'_> {
     /// A job that is not live, is leased, or is neither a call job nor a `prepare` is refused
     /// ([`StepError::UnknownJob`]): only those wait for a home, and a job that waits holds no
     /// lease. The plan is built with a new `prepare`; when that plan closes the run, it is built
-    /// again without one, so that no `prepare` outlives the closed run.
+    /// again without one, so that no `prepare` outlives the closed run. A run whose closing value
+    /// marks its worktree as given up gets no new `prepare` at all.
     pub(super) fn home_lost(&self, plan: &mut Plan, job: &JobId) -> Result<(), StepError> {
         let waiting = self.live(job)?;
         let waits = matches!(waiting.work, LiveWork::Call { .. } | LiveWork::Prepare);
         if !waits || waiting.leased {
             return Err(StepError::UnknownJob(job.clone()));
         }
+        let lost = self
+            .walk(None)
+            .endings()
+            .closing_value(plan)
+            .is_some_and(|closing| closing.worktree_lost);
         let mut draft = plan.clone();
-        self.fail_over(&mut draft, waiting, true)?;
-        if draft.closed.is_some() {
+        self.fail_over(&mut draft, waiting, !lost)?;
+        if !lost && draft.closed.is_some() {
             draft = plan.clone();
             self.fail_over(&mut draft, waiting, false)?;
         }
@@ -187,6 +193,7 @@ impl Inputs<'_> {
             LiveWork::Interaction(_)
             | LiveWork::Release
             | LiveWork::AwaitMerged
+            | LiveWork::CancelPath
             | LiveWork::Other => Ok(None),
         }
     }

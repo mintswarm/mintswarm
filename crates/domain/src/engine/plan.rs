@@ -170,8 +170,16 @@ pub enum PlannedWork {
         /// Why the engine raised it, when it did so for a status it gave.
         cause: Option<Cause>,
     },
-    /// The `cancelled` interaction of a stopped run.
-    Cancelled,
+    /// The `cancelled` interaction of a stopped run, which blocks `release` until a person
+    /// decides.
+    Cancelled {
+        /// The resources the cancel path could not undo, which stay the work item's and which the
+        /// writer names in the interaction's record; empty when its job undid them all.
+        left: Vec<ResourceId>,
+    },
+    /// The cancel path's job of a stopped run: a plane job, with no worktree, that undoes what the
+    /// work item owns and blocks `release`. It has no call site.
+    CancelPath,
     /// A `prepare` of the run's worktree.
     Prepare {
         /// The commit it prepares from: the run's last pushed head, as a failover gives it;

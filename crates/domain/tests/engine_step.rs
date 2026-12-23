@@ -1,10 +1,10 @@
 //! Criterion 1 of `engine::step`, from its own crate: the step's signature takes everything it
-//! reads as an argument, the lost-home input among them, and its sources name no clock, id source,
-//! random source or I/O.
+//! reads as an argument, the lost-home and cancel inputs among them, and its sources name no
+//! clock, id source, random source or I/O.
 
 #![cfg(test)]
 
-use mintswarm_domain::engine::{Finished, Planned, PreviousRun, RunState, step};
+use mintswarm_domain::engine::{EscalationAnswer, Finished, Planned, PreviousRun, RunState, step};
 use mintswarm_domain::ids::JobId;
 use mintswarm_domain::pipeline::load::CompiledProgram;
 
@@ -17,6 +17,15 @@ fn the_step_reads_no_clock_id_source_or_io() {
     let _ = Finished::HomeLost {
         job: JobId("j-1".to_owned()),
     };
+    // So do the cancel inputs: the end of the cancel path's job, and a person's cancel at an
+    // escalation.
+    let _ = Finished::CancelPath {
+        job: JobId("j-1".to_owned()),
+    };
+    let _ = Finished::Escalation {
+        escalation: JobId("j-1".to_owned()),
+        answer: EscalationAnswer::Cancel,
+    };
     let sources = [
         include_str!("../src/engine/step.rs"),
         include_str!("../src/engine/walk.rs"),
@@ -24,6 +33,8 @@ fn the_step_reads_no_clock_id_source_or_io() {
         include_str!("../src/engine/rewind.rs"),
         include_str!("../src/engine/timeout.rs"),
         include_str!("../src/engine/failover.rs"),
+        include_str!("../src/engine/cancel.rs"),
+        include_str!("../src/engine/run_end.rs"),
     ];
     let tokens = [
         "std::time",

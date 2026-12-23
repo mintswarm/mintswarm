@@ -7,16 +7,20 @@ use super::bind::{Binding, bind};
 use super::ending::{Endings, in_rewind, set_state};
 use super::guard::{ExceededEnd, GuardError};
 use super::invocation::{Advanced, Invocations};
-use super::plan::{FrameRef, NewFrame, PayloadChange, PayloadUpdate, Plan, PlannedResult};
+use super::plan::{
+    EdgeEnd, FrameRef, JobRef, NewFrame, PayloadChange, PayloadUpdate, Plan, PlannedResult,
+    PlannedWork,
+};
 use super::record::record_copies;
 use super::revision::RevisionRef;
 use super::rewind::{self, Chain};
-use super::state::{EnteredBy, FrameState, PreviousRun, ResultEnd, RunState};
+use super::state::{EnteredBy, FrameState, Owner, PreviousRun, ResultEnd, RunState};
 use super::step::{StepError, is_human_action};
 use super::timeout;
 use super::view::ResourceRef;
 use super::view::{RunView, ViewError};
-use crate::ids::JobId;
+use crate::ids::{FrameId, JobId};
+use crate::pipeline::builtins::Executor;
 use crate::pipeline::call::ChainEntry;
 use crate::pipeline::load::{
     CallPlace, CompiledProgram, PlaceChain, PlaceError, PlaceStep, PlacedCall, ProgramFrame,
@@ -402,10 +406,11 @@ impl<'a> Walk<'a> {
         status: StatusKey,
     ) -> Result<Item, StepError> {
         Ok(match hook_holder(&place) {
-            Some(holder) => Item::Advanced(
-                self.invocations()
-                    .fail_batch(plan, &frame, &holder, status)?,
-            ),
+            Some(holder) => Item::Advanced(self.or_give_up(plan, Advanced::Goes, |plan| {
+                Ok(self
+                    .invocations()
+                    .fail_batch(plan, &frame, &holder, status)?)
+            })?),
             None if in_rewind(&place) => {
                 let unknown = || PlaceError::UnknownStep(place.steps.len());
                 let (chain, _) =
@@ -494,7 +499,9 @@ impl<'a> Walk<'a> {
             });
         };
         if is_hook(&last.chain) {
-            let advanced = self.invocations().go_on(plan, &frame, &place)?;
+            let advanced = self.or_give_up(plan, Advanced::Goes, |plan| {
+                Ok(self.invocations().go_on(plan, &frame, &place)?)
+            })?;
             return Ok(Item::Advanced(advanced));
         }
         Ok(Item::Chain {
@@ -525,7 +532,7 @@ impl<'a> Walk<'a> {
                         chain: chain.clone(),
                         index,
                     });
-                    let advanced = self.invocations().plan_call(plan, &frame, &place)?;
+                    let advanced = self.plan_call_or_give_up(plan, &frame, &place)?;
                     return Ok(Some(Item::Advanced(advanced)));
                 }
                 ChainEntry::Reset(_) => {}
@@ -666,8 +673,72 @@ impl<'a> Walk<'a> {
             site: site_name(site).clone(),
             steps: Vec::new(),
         };
-        let advanced = self.invocations().plan_call(plan, &frame, &place)?;
+        let advanced = self.plan_call_or_give_up(plan, &frame, &place)?;
         Ok(Some(Item::Advanced(advanced)))
+    }
+
+    /// Plans the call at `place` in `frame` as [`Invocations::plan_call`] does, under
+    /// [`Walk::or_give_up`].
+    fn plan_call_or_give_up(
+        &self,
+        plan: &mut Plan,
+        frame: &FrameRef,
+        place: &CallPlace,
+    ) -> Result<Advanced, StepError> {
+        self.or_give_up(plan, Advanced::Goes, |plan| {
+            Ok(self.invocations().plan_call(plan, frame, place)?)
+        })
+    }
+
+    /// Applies `rule`, an invocation rule that may plan call jobs, to the plan. Once the run has
+    /// given up its worktree, as its closing value marks it, the rule runs on a draft first: when
+    /// the jobs it planned include one of a rewind chain that runs on the runner, a bound job,
+    /// every job it planned is dropped with its edges, what an interaction among them owns goes
+    /// to that job's frame, the chain is given up ([`super::cancel::give_up_chain`]), with the
+    /// frames its calls entered, the one the walk stands in among them, and `given_up` is given.
+    /// Whatever else the rule did, such as recording the finished job's result, stays. A default
+    /// rewind's job runs on the plane, and no rule plans it.
+    pub(super) fn or_give_up<T>(
+        &self,
+        plan: &mut Plan,
+        given_up: T,
+        rule: impl FnOnce(&mut Plan) -> Result<T, StepError>,
+    ) -> Result<T, StepError> {
+        let lost = self
+            .endings()
+            .closing_value(plan)
+            .is_some_and(|closing| closing.worktree_lost);
+        if !lost {
+            return rule(plan);
+        }
+        let first = plan.jobs.len();
+        let mut draft = plan.clone();
+        let done = rule(&mut draft)?;
+        let mut bound = None;
+        {
+            let view = self.view(&draft);
+            for job in &draft.jobs[first..] {
+                if let PlannedWork::Call {
+                    frame,
+                    place,
+                    executor: Executor::Runner,
+                    ..
+                } = &job.work
+                    && let Some((chain, _)) = rewind::root(&view, frame, place)?
+                {
+                    bound = Some(chain);
+                    break;
+                }
+            }
+        }
+        let Some(chain) = bound else {
+            *plan = draft;
+            return Ok(done);
+        };
+        drop_jobs_from(&mut draft, first);
+        *plan = draft;
+        super::cancel::give_up_chain(plan, self, &chain)?;
+        Ok(given_up)
     }
 
     /// `frame` leaves with `outcome`. A root frame's exit ends the run. A sequence's frame, in
@@ -711,11 +782,50 @@ impl<'a> Walk<'a> {
             late: false,
         });
         self.endings().leave(plan, &frame)?;
-        let advanced = self
-            .invocations()
-            .ended_with(plan, &parent, &place, &outcome)?;
+        let advanced = self.or_give_up(plan, Advanced::Goes, |plan| {
+            Ok(self
+                .invocations()
+                .ended_with(plan, &parent, &place, &outcome)?)
+        })?;
         Ok(Some(Item::Advanced(advanced)))
     }
+}
+
+/// Drops the jobs that `plan` inserts from the index `first` on, with every edge into or out of
+/// them. What an interaction among them owns goes to that job's frame, as when an interaction
+/// ends, or to the work item when the frame is one the plan enters.
+fn drop_jobs_from(plan: &mut Plan, first: usize) {
+    let dropped = |job: &JobRef| matches!(job, JobRef::New(index) if *index >= first);
+    let named = |end: &EdgeEnd| matches!(end, EdgeEnd::Job(job) if dropped(job));
+    plan.edges
+        .retain(|edge| !named(&edge.blocked) && !named(&edge.blocker));
+    let frames: Vec<Option<FrameId>> = plan.jobs[first..]
+        .iter()
+        .map(|job| match &job.work {
+            PlannedWork::Call {
+                frame: FrameRef::Stored(frame),
+                ..
+            } => Some(frame.clone()),
+            _ => None,
+        })
+        .collect();
+    let rehome = |owner: &mut Owner<FrameId, JobRef>| {
+        if let Owner::Interaction(JobRef::New(index)) = owner
+            && *index >= first
+        {
+            *owner = match frames.get(*index - first).cloned().flatten() {
+                Some(frame) => Owner::Frame(frame),
+                None => Owner::WorkItem,
+            };
+        }
+    };
+    for resource in &mut plan.resources {
+        rehome(&mut resource.owner);
+    }
+    for (_, owner) in &mut plan.moved {
+        rehome(owner);
+    }
+    plan.jobs.truncate(first);
 }
 
 /// Whether `chain` is a hook's.

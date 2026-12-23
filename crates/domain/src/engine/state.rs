@@ -304,8 +304,8 @@ pub enum Owner<F = FrameId, J = JobId> {
     WorkItem,
 }
 
-/// How a run is closing: the ending a step settled, and who receives what the run's late jobs
-/// still make.
+/// How a run is closing: the ending a step settled, who receives what the run's late jobs still
+/// make, and whether the run has given up its worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Closing<J = JobId> {
@@ -316,6 +316,11 @@ pub struct Closing<J = JobId> {
     /// abandoned frame makes stays with that frame, to be undone, and an `assign` goes to its
     /// call's frame.
     pub heir: Option<Owner<FrameId, J>>,
+    /// The run has given up its worktree, so no rewind chain plans a bound job: a person's cancel
+    /// gave up the `prepare` that would have made it. A closing value stored without the key
+    /// reads as `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub worktree_lost: bool,
 }
 
 /// How a run ends.
@@ -512,6 +517,8 @@ pub enum LiveWork {
     Release,
     /// The item's `await_merged`.
     AwaitMerged,
+    /// The cancel path's job of a stopped run, which undoes what the work item owns.
+    CancelPath,
     /// Any other job of the item.
     Other,
 }

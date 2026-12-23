@@ -1,7 +1,8 @@
 //! How a run ends, as `docs/architecture/pipelines.md` §6.3 and §6.7 and the section "How a run
 //! ends" of `docs/architecture/pipeline-engine.md` state it: a root exit, a hand-over to an
 //! escalation after `[escalate, stop]` or for a status that nothing catches, a `stop` without an
-//! `escalate`, a `rematch`, and the closing rule that each calls.
+//! `escalate`, a `rematch`, a person's cancel, the closing rule that each calls, and the end of
+//! the cancel path that closes a stopped run.
 //!
 //! The rules stand on [`Endings`] beside the rules of a frame, over the helpers of
 //! [`super::ending`]. Each appends to the step's plan and reads the run through the view, and a
@@ -17,7 +18,7 @@ use super::results::committed_merges;
 use super::rewind;
 use super::state::{Cause, Closing, FrameStatus, InteractionKind, LiveWork, Owner, RunEnding};
 use super::view::{ResourceRef, RunView};
-use crate::ids::{FrameId, JobId};
+use crate::ids::{FrameId, JobId, ResourceId};
 use crate::pipeline::{Outcome, StatusKey};
 
 /// The effect of the work item's own draft PR, which a recovery pipeline goes on from. The PR of
@@ -70,7 +71,7 @@ impl<'a> Endings<'a> {
 
     /// A `stop` without an `escalate`: the root and every active frame below it, those of a
     /// rewind chain excepted, are abandoned, and the closing value is `Stopped` with no heir. The
-    /// run never closes here, since the cancel path follows the rewinds.
+    /// run never closes here, since the cancel path follows the rewinds ([`Endings::close`]).
     pub fn stop(&self, plan: &mut Plan) -> Result<(), EndingError> {
         atomically(plan, |plan| self.abandon_run(plan, RunEnding::Stopped))
     }
@@ -88,15 +89,123 @@ impl<'a> Endings<'a> {
     /// Closes the run when nothing is left to undo or await, and gives whether it is closed. The
     /// closing value is the plan's before the state's, and a run without one is refused.
     ///
-    /// A run closing as `Stopped` stays open for the cancel path. Something is left while an
-    /// abandoned frame owns a resource, a frame owns an assignment, a live call job of the run
-    /// other than the finished one is not deleted, the plan inserts a call job, or a live
-    /// `prepare` is leased. Otherwise the plan closes the run with its ending and deletes an
-    /// unleased live `prepare` as `withdrawn`. After `Rematched` it also clears the item's pins
-    /// and inserts a `pin` that names this run and a `prepare` that waits for it, both blocking
-    /// `release`.
+    /// Something is left while an abandoned frame owns a resource, a frame owns an assignment, a
+    /// live call job of the run other than the finished one is not deleted, the plan inserts a
+    /// call job, or a live `prepare` is leased. A run closing as `Stopped` then goes through the
+    /// cancel path: once nothing is left, the plan inserts the cancel path's job, a plane job that
+    /// blocks `release`, unless one is live or planned already, and the run stays open until that
+    /// job has ended ([`Endings::cancelled`]). Any other run closes with its ending, and the plan
+    /// deletes an unleased live `prepare` as `withdrawn`. After `Rematched` it also clears the
+    /// item's pins and inserts a `pin` that names this run and a `prepare` that waits for it, both
+    /// blocking `release`.
     pub fn close(&self, plan: &mut Plan) -> Result<bool, EndingError> {
         atomically(plan, |plan| self.close_in(plan))
+    }
+
+    /// A person's cancel at an escalation that the run waits for ends the run as a `stop` without
+    /// an `escalate` would: a run that is not closing is abandoned as [`Endings::stop`] abandons
+    /// it, a run closing as `Rematched` gets the closing value `Stopped` with no heir, so no `pin`
+    /// follows, and a run closing as `Exit`, `Failed` or `Stopped` keeps its ending and heir.
+    /// `worktree_lost` marks the closing value as having given up its worktree; a mark already set
+    /// stays.
+    pub fn cancel(&self, plan: &mut Plan, worktree_lost: bool) -> Result<(), EndingError> {
+        atomically(plan, |plan| {
+            let Some(mut closing) = self.closing_value(plan) else {
+                self.abandon_run(plan, RunEnding::Stopped)?;
+                if let Some(closing) = plan.closing.as_mut() {
+                    closing.worktree_lost |= worktree_lost;
+                }
+                return Ok(());
+            };
+            let before = closing.clone();
+            if closing.ending == RunEnding::Rematched {
+                closing.ending = RunEnding::Stopped;
+                closing.heir = None;
+            }
+            closing.worktree_lost |= worktree_lost;
+            if closing != before {
+                plan.closing = Some(closing);
+            }
+            Ok(())
+        })
+    }
+
+    /// The end of the cancel path's job of a stopped run, the finished job: done when `given_up`
+    /// is false, and given up by a person's cancel at its escalation otherwise.
+    ///
+    /// When the job is done, every stored resource the work item owns is retired. Either way the
+    /// plan deletes each live `await_merged` as `withdrawn`, inserts the `cancelled` interaction,
+    /// which blocks `release` through an `interaction` edge and names what the item still owns
+    /// when the job was given up, and closes the run as `Stopped`, as [`Endings::close`] closes
+    /// it. A run that is not closing is refused.
+    pub fn cancelled(&self, plan: &mut Plan, given_up: bool) -> Result<(), EndingError> {
+        atomically(plan, |plan| {
+            if self.closing_value(plan).is_none() {
+                return Err(EndingError::NotClosing);
+            }
+            let owned: Vec<ResourceId> = self
+                .view(plan)
+                .resources()
+                .filter(|resource| resource.owner == Owner::WorkItem)
+                .filter_map(|resource| match resource.id {
+                    ResourceRef::Stored(id) => Some(id),
+                    ResourceRef::New(_) => None,
+                })
+                .collect();
+            let left = if given_up {
+                owned
+            } else {
+                for id in owned {
+                    if !plan.retired.contains(&id) {
+                        plan.retired.push(id);
+                    }
+                }
+                Vec::new()
+            };
+            let awaits: Vec<JobId> = self
+                .state
+                .jobs
+                .iter()
+                .filter(|job| job.work == LiveWork::AwaitMerged)
+                .filter(|job| self.finished != Some(&job.id) && !deleted(plan, &job.id))
+                .map(|job| job.id.clone())
+                .collect();
+            for job in awaits {
+                delete(plan, &job, DeletionReason::Withdrawn);
+            }
+            let index = plan.jobs.len();
+            plan.jobs.push(NewJob {
+                work: PlannedWork::Cancelled { left },
+                attempts: 0,
+            });
+            blocks_release(plan, index, EdgeReason::Interaction);
+            self.shut(plan, &RunEnding::Stopped);
+            Ok(())
+        })
+    }
+
+    /// Who receives what a cancel gives up: the heir of the closing value, the plan's before the
+    /// state's, and the work item when there is none.
+    pub fn receiver(&self, plan: &Plan) -> Owner<FrameId, JobRef> {
+        self.closing_value(plan)
+            .and_then(|closing| closing.heir)
+            .unwrap_or(Owner::WorkItem)
+    }
+
+    /// The closing value, the plan's before the state's; `None` while the run is not closing.
+    pub(super) fn closing_value(&self, plan: &Plan) -> Option<Closing<JobRef>> {
+        if let Some(closing) = &plan.closing {
+            return Some(closing.clone());
+        }
+        self.state.closing.as_ref().map(|closing| Closing {
+            ending: closing.ending.clone(),
+            heir: closing.heir.as_ref().map(|heir| match heir {
+                Owner::Frame(frame) => Owner::Frame(frame.clone()),
+                Owner::Interaction(job) => Owner::Interaction(JobRef::Live(job.clone())),
+                Owner::WorkItem => Owner::WorkItem,
+            }),
+            worktree_lost: closing.worktree_lost,
+        })
     }
 
     fn exit_root_in(&self, plan: &mut Plan, outcome: &Outcome) -> Result<bool, EndingError> {
@@ -126,6 +235,7 @@ impl<'a> Endings<'a> {
         plan.closing = Some(Closing {
             ending: RunEnding::Exit(outcome.clone()),
             heir: Some(Owner::WorkItem),
+            worktree_lost: false,
         });
         if self.awaits_merge(&self.view(plan)) {
             let index = plan.jobs.len();
@@ -185,6 +295,7 @@ impl<'a> Endings<'a> {
         plan.closing = Some(Closing {
             ending: RunEnding::Failed,
             heir: Some(heir),
+            worktree_lost: false,
         });
         self.close_in(plan)
     }
@@ -197,7 +308,11 @@ impl<'a> Endings<'a> {
         let mut frames = vec![root];
         frames.extend(self.below(&view, &frames[0]));
         self.end_frames(plan, &frames, FrameStatus::Abandoned)?;
-        plan.closing = Some(Closing { ending, heir: None });
+        plan.closing = Some(Closing {
+            ending,
+            heir: None,
+            worktree_lost: false,
+        });
         Ok(())
     }
 
@@ -210,9 +325,37 @@ impl<'a> Endings<'a> {
         if plan.closed.is_some() {
             return Ok(true);
         }
-        if ending == RunEnding::Stopped || self.left_to_do(&self.view(plan)) {
+        if self.left_to_do(&self.view(plan)) {
             return Ok(false);
         }
+        if ending == RunEnding::Stopped {
+            let live = self.state.jobs.iter().any(|job| {
+                job.work == LiveWork::CancelPath
+                    && self.finished != Some(&job.id)
+                    && !deleted(plan, &job.id)
+            });
+            let planned = plan
+                .jobs
+                .iter()
+                .any(|job| job.work == PlannedWork::CancelPath);
+            if !live && !planned {
+                let index = plan.jobs.len();
+                plan.jobs.push(NewJob {
+                    work: PlannedWork::CancelPath,
+                    attempts: 0,
+                });
+                blocks_release(plan, index, EdgeReason::Pipeline);
+            }
+            return Ok(false);
+        }
+        self.shut(plan, &ending);
+        Ok(true)
+    }
+
+    /// Closes the run with `ending`: the plan deletes an unleased live `prepare` as `withdrawn`,
+    /// and after `Rematched` it clears the item's pins and inserts a `pin` and a `prepare` that
+    /// waits for it, both blocking `release`.
+    fn shut(&self, plan: &mut Plan, ending: &RunEnding) {
         plan.closed = Some(ending.clone());
         let prepares: Vec<JobId> = self
             .state
@@ -225,7 +368,7 @@ impl<'a> Endings<'a> {
         for prepare in prepares {
             delete(plan, &prepare, DeletionReason::Withdrawn);
         }
-        if ending == RunEnding::Rematched {
+        if *ending == RunEnding::Rematched {
             plan.clear_pins = true;
             let pin = plan.jobs.len();
             plan.jobs.push(NewJob {
@@ -247,7 +390,6 @@ impl<'a> Endings<'a> {
             blocks_release(plan, pin, EdgeReason::Pipeline);
             blocks_release(plan, prepare, EdgeReason::Pipeline);
         }
-        Ok(true)
     }
 
     /// The root frame of a run that may end: it is not closing, it has a root frame, and that
