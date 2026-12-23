@@ -11,6 +11,7 @@ use super::*;
 
 mod blobs;
 mod codec;
+mod harness;
 mod outbox;
 
 const MS: Duration = Duration::from_millis(1);
@@ -61,6 +62,7 @@ fn opening(link: &Link, number: u64) -> Sent {
         presented: None,
         pending: Pending::default(),
         reader: None,
+        heartbeat_acks: 0,
     });
     Sent {
         control,
