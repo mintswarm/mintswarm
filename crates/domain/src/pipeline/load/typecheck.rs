@@ -425,6 +425,19 @@ impl Checker<'_> {
                 );
             }
         }
+        for (name, defined) in &self.namespace.agents {
+            for provider in &defined.value.inject {
+                if builtins::provider(provider.as_str()).is_none() {
+                    self.of_definition(
+                        &defined.file,
+                        EntryRef::new(EntryCategory::Agent, name.as_str()),
+                        LoadErrorCode::UnknownProvider,
+                        &["inject", provider.as_str()],
+                        format!("`{provider}` is no provider"),
+                    );
+                }
+            }
+        }
         let called: BTreeSet<&Name> = found
             .iter()
             .filter(|o| o.called.action().is_some())

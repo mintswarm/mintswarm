@@ -3,7 +3,7 @@
 //! keys, `who` against the context's tracker action names, cross-run refs against their candidate
 //! origins, `origin_run` refused where there is no opening run, cut calls checked against their
 //! definition, and findings folded into one error per declaration and offending value that lists
-//! every call path.
+//! every call path, and every agent's `inject` against the providers.
 
 #![cfg(test)]
 
@@ -224,6 +224,23 @@ fn a_who_outside_the_context_names_fails_phase_4() {
         expected(&[("unknown_tracker_action", "pipeline p", "p/ask")])
     );
     with_who("approve_pr").unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+#[test]
+fn an_inject_name_that_is_no_provider_fails_phase_4_on_the_agent() {
+    let with_inject = |inject: Value| {
+        let actions = json!({ "w": agent(json!({}), json!({})) });
+        let pipelines = json!({ "p": pipeline(json!([{ "call": "w" }])) });
+        let mut project = definitions(json!({}), actions, pipelines);
+        project.documents[0].1["agents"]["g"]["inject"] = inject;
+        run(project, vec![], &context())
+    };
+    let errors = phase_4(with_inject(json!(["nonesuch"])));
+    assert_eq!(
+        summary(&errors),
+        expected(&[("unknown_provider", "agent g", "")])
+    );
+    with_inject(json!(["corpus_seed"])).unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 /// A pack `@acme/base` at 1.0.0 with one document, `definitions.yaml`.

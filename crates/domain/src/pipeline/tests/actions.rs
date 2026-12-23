@@ -200,8 +200,16 @@ fn work_state_accepts_six_refuses_derived() {
 }
 
 #[test]
+fn an_agent_injects_distinct_providers() {
+    let seeded: Agent = read(json!({ "inject": ["corpus_seed"] }));
+    assert_eq!(seeded.inject, vec![name("corpus_seed")]);
+    assert!(read::<Agent>(json!({})).inject.is_empty());
+    refused::<Agent>(json!({ "inject": ["corpus_seed", "corpus_seed"] }));
+}
+
+#[test]
 fn unknown_keys_refused() {
-    refused::<Agent>(json!({ "model": "opus", "inject": [] }));
+    refused::<Agent>(json!({ "model": "opus", "executor": "x" }));
     refused::<CustomKind>(json!({ "format": "markdown", "schema": {} }));
     refused::<Action>(json!({ "impl": { "kind": "agent", "agent": "a" }, "executor": "x" }));
     refused::<Action>(json!({ "impl": { "kind": "agent", "agent": "a", "extra": 1 } }));

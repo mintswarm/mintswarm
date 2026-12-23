@@ -16,8 +16,8 @@
 //! ([`CallTable`]), every `$param.<name>` substituted; phase 4 type-checks every call occurrence
 //! of the table against the namespace, the built-in signatures, the context's tracker action
 //! names and its factory settings, resolves each built-in's mode and threshold arguments, and
-//! checks every kind's outcome field, every action's evidence declaration and every human
-//! action's `approves` list, refusing
+//! checks every kind's outcome field, every action's evidence declaration, every human
+//! action's `approves` list and every agent's `inject`, refusing
 //! `origin_run` in a pipeline with no opening run; phase 5 checks routing and resolves every call occurrence's routing per outcome and status
 //! into the routing table ([`RoutingTable`]); phase 6 checks termination: a guard on every
 //! backward transfer, counter rank, the shape of `exceeded` chains and an acyclic invocation
