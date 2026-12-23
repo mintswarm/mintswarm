@@ -1969,7 +1969,7 @@ fn a_rematch_closes_after_its_last_rewind_and_late_job() {
     let prepare = plan
         .jobs
         .iter()
-        .position(|job| job.work == PlannedWork::Prepare)
+        .position(|job| matches!(job.work, PlannedWork::Prepare { head: None }))
         .expect("the new prepare");
     assert!(blocks_release(plan, pin));
     assert!(blocks_release(plan, prepare));

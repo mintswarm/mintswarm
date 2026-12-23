@@ -64,6 +64,12 @@ pub enum Finished {
         /// The step, by its index in the call site's `timeouts`, counted from 0.
         step: usize,
     },
+    /// The run has lost its home runner, with its worktree and unpushed commits, while `job`
+    /// waited for it: a failover restart follows ([`super::failover`]).
+    HomeLost {
+        /// The job that waits for the home: a call job, or a `prepare`, that holds no lease.
+        job: JobId,
+    },
 }
 
 /// A person's answer to an escalation that the step takes.
@@ -248,6 +254,7 @@ pub fn step(
             }
         }
         Finished::Timeout { job, step } => inputs.timeout(&mut plan, job, *step)?,
+        Finished::HomeLost { job } => inputs.home_lost(&mut plan, job)?,
     }
     Ok(Planned::Plan(plan))
 }
@@ -262,14 +269,14 @@ struct Unknown {
 
 /// What every step reads.
 #[derive(Clone, Copy)]
-struct Inputs<'a> {
-    program: &'a CompiledProgram,
-    state: &'a RunState,
-    opening: Option<&'a PreviousRun>,
+pub(super) struct Inputs<'a> {
+    pub(super) program: &'a CompiledProgram,
+    pub(super) state: &'a RunState,
+    pub(super) opening: Option<&'a PreviousRun>,
 }
 
 impl<'a> Inputs<'a> {
-    fn walk<'s>(&self, finished: Option<&'s JobId>) -> Walk<'s>
+    pub(super) fn walk<'s>(&self, finished: Option<&'s JobId>) -> Walk<'s>
     where
         'a: 's,
     {
@@ -282,7 +289,7 @@ impl<'a> Inputs<'a> {
     }
 
     /// The live job `job`.
-    fn live(&self, job: &JobId) -> Result<&'a LiveJob, StepError> {
+    pub(super) fn live(&self, job: &JobId) -> Result<&'a LiveJob, StepError> {
         self.state
             .jobs
             .iter()
@@ -645,7 +652,7 @@ impl<'a> Inputs<'a> {
     /// each live job that the finished job `live` blocked, but the item's `release` and the jobs
     /// the plan deletes: the calls of a hook's own routing run before the next element of its
     /// batch. A planned assignment release is no such job, since only an `assign` waits for it.
-    fn link_successors(&self, plan: &mut Plan, live: &LiveJob) -> Result<(), StepError> {
+    pub(super) fn link_successors(&self, plan: &mut Plan, live: &LiveJob) -> Result<(), StepError> {
         let successors: Vec<&JobId> =
             live.blocks
                 .iter()
@@ -933,7 +940,7 @@ impl<'a> Inputs<'a> {
     ///
     /// `finished` is the live job whose end the step handles, and `failed` the rewind chain that a
     /// status left in its walk.
-    fn end_phase(
+    pub(super) fn end_phase(
         &self,
         plan: &mut Plan,
         walk: &Walk<'_>,

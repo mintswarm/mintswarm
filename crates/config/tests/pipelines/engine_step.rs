@@ -1151,7 +1151,7 @@ fn closes_after_its_rewinds(file: &str, body: &str, script: Script, ending: RunE
             .plan
             .jobs
             .iter()
-            .filter(|job| matches!(job.work, PlannedWork::Pin { .. } | PlannedWork::Prepare))
+            .filter(|job| matches!(job.work, PlannedWork::Pin { .. } | PlannedWork::Prepare { .. }))
             .count();
         assert_eq!(pins, 2, "{file}");
     }

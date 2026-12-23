@@ -250,6 +250,39 @@ impl<'a> Endings<'a> {
         })
     }
 
+    /// Deletes as `withdrawn` the unleased open interactions that block the live job `job`, as a
+    /// failover deletes them with a `prepare` it replaces and from a rewind job it keeps: each of
+    /// the kind `only`, or, without one, each but an escalation and a `cancelled` interaction,
+    /// which stay. A `capacity` interaction, the one that blocks such a job, owns nothing.
+    pub(super) fn withdraw_interactions(
+        &self,
+        plan: &mut Plan,
+        job: &JobId,
+        only: Option<InteractionKind>,
+    ) {
+        let blockers: Vec<&JobId> = self
+            .state
+            .jobs
+            .iter()
+            .filter(|blocker| blocker.blocks.contains(job) && !blocker.leased)
+            .filter(|blocker| match (&blocker.work, only) {
+                (LiveWork::Interaction(kind), Some(only)) => *kind == Some(only),
+                (
+                    LiveWork::Interaction(Some(
+                        InteractionKind::Escalation | InteractionKind::Cancelled,
+                    )),
+                    None,
+                ) => false,
+                (LiveWork::Interaction(_), None) => true,
+                _ => false,
+            })
+            .map(|blocker| &blocker.id)
+            .collect();
+        for blocker in blockers {
+            delete(plan, blocker, DeletionReason::Withdrawn);
+        }
+    }
+
     /// The interaction `job` ends or is deleted: everything it owns goes to its call's frame
     /// `frame`, where an assignment is due for release.
     pub fn end_interaction(

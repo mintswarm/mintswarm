@@ -378,9 +378,9 @@ impl<'a> Call<'a> {
 
     /// The revisions that this call's first result names as read; `None` when it has no result.
     /// A lost attempt is none, and neither is the status of a call that was never bound. A
-    /// refused `restart`, or an assessment the loader does not expand, that names no revision is
-    /// none either: the call was never bound, or read no revision, and binding it now gives the
-    /// same. The causes of a run's end and of a run's entry, an uncaught status, a hand-over, a
+    /// refused `restart`, an assessment the loader does not expand, or a call that a failover
+    /// failed at `ATTEMPT_CAP`, that names no revision is none either: the call was never bound,
+    /// or read no revision, and binding it now gives the same. The causes of a run's end and of a run's entry, an uncaught status, a hand-over, a
     /// lineage match and an unmatched entry, and that of a failed rewind stand only on
     /// escalations and never on a call's result, so they read as bound, as a status without a
     /// cause does.
@@ -390,9 +390,11 @@ impl<'a> Call<'a> {
                 ResultEnd::Outcome(_) | ResultEnd::Suspended => true,
                 ResultEnd::Status { cause, .. } => match cause {
                     Some(Cause::ProvidedAbsent { .. }) => false,
-                    Some(Cause::CrossesMerge { .. } | Cause::UnexpandedAssessment { .. }) => {
-                        !result.read.is_empty()
-                    }
+                    Some(
+                        Cause::CrossesMerge { .. }
+                        | Cause::UnexpandedAssessment { .. }
+                        | Cause::HomeLost,
+                    ) => !result.read.is_empty(),
                     Some(
                         Cause::Uncaught { .. }
                         | Cause::HandedOver { .. }

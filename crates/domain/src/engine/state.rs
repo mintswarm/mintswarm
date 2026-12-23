@@ -431,6 +431,10 @@ pub enum Cause {
         /// call that made the resources.
         holder: CallPlace,
     },
+    /// The run lost its home runner while the call waited for it, and the attempts that
+    /// failovers charged the call reached `ATTEMPT_CAP`, so the call failed in place of a further
+    /// restart.
+    HomeLost,
     /// After a rematch, the issue's triggers select a pipeline that a run of the run lineage
     /// ran, so no run starts. It stands only on the escalation the entry raises for it
     /// ([`super::entry()`]).

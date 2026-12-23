@@ -567,11 +567,16 @@ fn only_the_first_jobs_of_an_entry_wait_for_prepare() {
     let mut run = Run::new(&program);
     run.made("root", &at("w"), "v1");
     run.plan.jobs.push(NewJob {
-        work: PlannedWork::Prepare,
+        work: PlannedWork::Prepare { head: None },
         attempts: 0,
     });
     run.plan_call("root", &at("approve")).unwrap();
-    assert_eq!(waits_for_prepare(&run), [new(1)]);
+    assert!(waits_for_prepare(&run).is_empty());
+    assert!(run.plan.edges.contains(&NewEdge {
+        blocked: new(1),
+        blocker: EdgeEnd::Job(JobRef::New(0)),
+        reason: EdgeReason::Pipeline,
+    }));
 }
 
 #[test]
