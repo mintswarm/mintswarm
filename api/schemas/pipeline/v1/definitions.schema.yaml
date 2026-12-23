@@ -190,6 +190,14 @@ $defs:
         default: ~
         description: The harness that runs it.
         type: string
+      inject:
+        description: |-
+          The providers whose inputs the agent's jobs receive, in order, none twice; empty when
+          absent. Phase 4 refuses a name that is no provider.
+        items:
+          $ref: "#/$defs/Name"
+        type: array
+        uniqueItems: true
       model:
         default: ~
         description: The model it runs on.

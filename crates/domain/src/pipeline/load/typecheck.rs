@@ -409,8 +409,8 @@ impl Checker<'_> {
         });
     }
 
-    /// The checks of each definition: declared kind names, and the `who` of uncalled human
-    /// actions.
+    /// The checks of each definition: declared kind names, every agent's `inject` against the
+    /// providers, and the `who` of uncalled human actions.
     fn definitions(&mut self, found: &[Occurrence<'_>]) {
         for (name, defined) in &self.namespace.kinds {
             if let Some(FrontmatterDecl::Builtin(builtin)) = &defined.value.frontmatter
@@ -423,6 +423,19 @@ impl Checker<'_> {
                     &[builtin.as_str()],
                     format!("`builtin: {builtin}` names no built-in data-only kind"),
                 );
+            }
+        }
+        for (name, defined) in &self.namespace.agents {
+            for provider in &defined.value.inject {
+                if builtins::provider(provider.as_str()).is_none() {
+                    self.of_definition(
+                        &defined.file,
+                        EntryRef::new(EntryCategory::Agent, name.as_str()),
+                        LoadErrorCode::UnknownProvider,
+                        &["inject", provider.as_str()],
+                        format!("`{provider}` is no provider"),
+                    );
+                }
             }
         }
         let called: BTreeSet<&Name> = found

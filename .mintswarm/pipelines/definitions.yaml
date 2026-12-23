@@ -10,6 +10,7 @@ agents:
   analyst:
     model: opus
     capabilities: [read, search, shell]
+    inject: [corpus_seed]
     fragments:
       - "pipelines/agents/analyse.md"
       - "pipelines/fragments/review-route.md"
@@ -20,6 +21,7 @@ agents:
   designer:
     model: opus
     capabilities: [read, search, shell]
+    inject: [corpus_seed]
     fragments:
       - "pipelines/agents/design.md"
       - "pipelines/fragments/address-artefact.md"
@@ -31,6 +33,7 @@ agents:
   planner:
     model: opus
     capabilities: [read, search, shell]
+    inject: [corpus_seed]
     fragments:
       - "pipelines/agents/plan.md"
       - "pipelines/fragments/address-artefact.md"
@@ -42,6 +45,7 @@ agents:
   decomposer:
     model: opus
     capabilities: [read, search, shell]
+    inject: [corpus_seed]
     fragments:
       - "pipelines/agents/decompose.md"
       - "pipelines/fragments/address-artefact.md"
@@ -61,12 +65,14 @@ agents:
     capabilities: [read, search, shell]
     fragments:
       - "pipelines/agents/review.md"
+      - "pipelines/fragments/dependency-review.md"
       - "pipelines/fragments/memories.md"
       - "pipelines/fragments/outputs.md"
       - "pipelines/fragments/glossary-review.md"
   assessor:
     model: sonnet
     capabilities: [read, shell]
+    inject: [corpus_seed]
     fragments:
       - "pipelines/agents/assess.md"
       - "pipelines/fragments/glossary.md"
@@ -77,6 +83,7 @@ agents:
   decomposition_assessor:
     model: opus
     capabilities: [read, shell]
+    inject: [corpus_seed]
     fragments:
       - "pipelines/agents/assess-decomposition.md"
       - "pipelines/fragments/tracker.md"
@@ -93,6 +100,12 @@ agents:
     capabilities: [read, search, shell]
     fragments:
       - "pipelines/agents/merge-triage.md"
+      - "pipelines/fragments/outputs.md"
+  gate_summariser:
+    model: sonnet
+    capabilities: [read, shell]
+    fragments:
+      - "pipelines/agents/gates.md"
       - "pipelines/fragments/outputs.md"
 
 # ── Artefact kinds ──────────────────────────────────────────────────────────────────────────
@@ -132,8 +145,9 @@ artefacts:
     outcome: verdict                               # the frontmatter field carrying the outcome
     template: "pipelines/templates/merge_triage.md"
     instructions: "pipelines/instructions/merge-triage-output.md"
-  # Markdown stand-ins for the merge triage's inputs, with no frontmatter check, until #1497 or
-  # #1248 gives them their shape and merge_work_branch produces them.
+  gates: { format: markdown }                    # a failed gate round's summary
+  # Markdown stand-ins for the merge triage's inputs, with no frontmatter check, until #1248
+  # gives them their shape and merge_work_branch produces them.
   conflict_resolutions: { format: markdown }
   work_branch_delta: { format: markdown }
 
@@ -190,6 +204,7 @@ actions:
       issue: issue
       plan: plan
       gates: { kind: gate_report, optional: true }
+      gate_summary: { kind: gates, optional: true }
       findings: { kind: review_result, optional: true }
       refusal: { kind: refusal, optional: true }
       verdict: { kind: verdict, optional: true }   # the safety verdicts that returned the change
@@ -218,6 +233,11 @@ actions:
     outputs: { triage: merge_triage }
     outcomes: [clean, investigate]
     evidence: { subject: { provided: pr_diff }, pass: [clean] }   # judges the head it ran on
+
+  summarise_gates:                               # a failed gate round, for the implementer
+    impl: { kind: agent, agent: gate_summariser, fragments: ["pipelines/agents/gate-summary.md"] }
+    inputs: { issue: issue, report: gate_report }
+    outputs: { summary: gates }
 
   assess_plan:
     impl: { kind: agent, agent: assessor }
@@ -405,12 +425,13 @@ actions:
             issue: { provided: issue }
             plan: $in.plan
             gates: run_gates:report
+            gate_summary: summarise_gates:summary
             findings: review_code:findings
             refusal: $in.refusal
             verdict: $in.verdict
           timeout: 2h
           rounds:
-            - from: run_gates
+            - from: summarise_gates
               max: 2
               exceeded: [{ exit: gates_exhausted }]
             - from: review_code
@@ -431,11 +452,15 @@ actions:
         - call: run_gates
           timeout: 30m
           outcome:
-            fail: [{ restart: write_code }]
+            pass: [{ skip_to: push }]
           check:
             name: mintswarm/gates
             title: "pipelines/templates/checks/gates-title.md"
             conclusions: { pass: success, fail: failure }
+        - call: summarise_gates                   # reached on a failed round; a project overrides it to drop the summary
+          with: { issue: { provided: issue }, report: run_gates:report }
+          outcome:
+            done: [{ restart: write_code }]
         - call: push
           after:
             - call: open_draft_pr                 # idempotent: later rounds find the PR
@@ -451,7 +476,7 @@ actions:
           after: [{ call: post_review, with: { findings: review_code:findings } }]
           outcome:
             change_request:
-              - reset: { call: write_code, rounds: run_gates }
+              - reset: { call: write_code, rounds: summarise_gates }
               - restart: write_code
             no_findings: [resolve_threads]
           check:

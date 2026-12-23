@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::refs::FileRef;
 use super::scalar::Name;
@@ -33,6 +34,29 @@ pub struct Agent {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     pub capabilities: BTreeSet<Capability>,
+    /// The providers whose inputs the agent's jobs receive, in order, none twice; empty when
+    /// absent. Phase 4 refuses a name that is no provider.
+    #[serde(
+        default,
+        deserialize_with = "distinct_providers",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[schemars(extend("uniqueItems" = true))]
+    pub inject: Vec<Name>,
+}
+
+/// Reads an agent's `inject`, refusing a provider listed twice.
+fn distinct_providers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Name>, D::Error> {
+    let names = Vec::<Name>::deserialize(deserializer)?;
+    let mut seen = BTreeSet::new();
+    for name in &names {
+        if !seen.insert(name) {
+            return Err(D::Error::custom(format!(
+                "the provider `{name}` is listed twice"
+            )));
+        }
+    }
+    Ok(names)
 }
 
 /// The format of a custom kind's artefacts.
