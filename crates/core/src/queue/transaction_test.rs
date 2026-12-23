@@ -2785,7 +2785,11 @@ async fn a_deletion_keeps_the_named_blockers() {
         let human = insert(&queue, interaction(InteractionKind::HumanCall)).await;
         link(&queue, &waiting, &human).await;
         link(&queue, &release, &human).await;
-        let keep = if keeping { vec![human.clone()] } else { Vec::new() };
+        let keep = if keeping {
+            vec![human.clone()]
+        } else {
+            Vec::new()
+        };
 
         let ended = run(&queue, async |tx| {
             PgJobQueue::delete_unleased_keeping_in(

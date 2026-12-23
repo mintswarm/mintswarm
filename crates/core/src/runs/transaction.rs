@@ -9,8 +9,7 @@ use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, ProjectId};
 use super::{
     Counter, FrameId, FrameRow, KeyColumns, OwnerKey, OwnerRow, PgRuns, PgRunsError, ResourceRow,
     ResultRow, RevisionRow, RunFence, RunId, RunRow, bigint, counter_row, frame_row, get, job_key,
-    owner_row, resource_row, result_row, revision_row, run_row, sql, subject_kind,
-    unsigned,
+    owner_row, resource_row, result_row, revision_row, run_row, sql, subject_kind, unsigned,
 };
 use crate::queue::LockedTx;
 
