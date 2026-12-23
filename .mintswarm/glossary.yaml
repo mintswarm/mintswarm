@@ -3517,3 +3517,65 @@ terms:
     kind: "project"
     see: ["home runner", "pipeline run"]
     refs: ["docs/architecture/job-queue.md#assignment"]
+
+  - term: "public origin"
+    definition: >-
+      The control plane's external origin (scheme, host and port, with no path),
+      installation.public_origin in mintswarm.yaml, from which the browser redirect URLs and
+      each App's derived webhook URL are built; a local plane defaults it to its loopback listen
+      address.
+    kind: "project"
+    see: ["control plane", "local plane", "allowed origin"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "local plane"
+    definition: >-
+      A control plane whose listen address is a loopback address, and whose public origin
+      defaults to that address.
+    kind: "project"
+    see: ["control plane", "public origin"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "login provider"
+    aliases: ["provider definition"]
+    definition: >-
+      A way of signing in to the control plane that mintswarm.yaml defines under providers, such
+      as github or token, with its admission rule and session limits.
+    kind: "project"
+    see: ["login admission", "session limits", "bootstrap operator"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "login admission"
+    definition: >-
+      A github login provider's rule for who may sign in through it: membership of listed
+      organisations, a login list, or a role of write or higher on a served repository.
+    kind: "project"
+    see: ["login provider"]
+    not: ["admission"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "bootstrap operator"
+    definition: >-
+      A person named in the plane's settings who may administer the plane before the config
+      repository's owners do, given as github:<user id>, token:<name> or oidc:<iss>#<sub>.
+    kind: "project"
+    see: ["config repository", "login provider"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "config repository"
+    definition: >-
+      The served repository whose mintswarm config owners administer the plane,
+      installation.config_repository in mintswarm.yaml; it defaults to the one served repository
+      when there is only one.
+    kind: "project"
+    see: ["bootstrap operator"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "session limits"
+    definition: >-
+      A mintswarm session's idle limit and absolute limit, 24 hours and 14 days by default and
+      settable per login provider.
+    kind: "project"
+    see: ["login provider"]
+    refs: ["crates/domain/src/auth/rules.rs"]
+    symbols: ["SessionLimits"]
