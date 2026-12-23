@@ -1119,7 +1119,9 @@ impl PgJobQueue {
     /// the one the runner's row names, so a runner with no registration takes nothing. The take
     /// stamps `phase2_ready_at` on that project's entries, reads only that project's ready
     /// runner jobs and ranks them with [`claim_order::ranked`], with no grouping or merge by
-    /// project. It admits up to the limit of those assigned to it, grants them, and charges each
+    /// project. It admits up to the limit of those assigned to it, a bound job only when the
+    /// runner is its run's home or the run has none, grants them, makes the runner the home of
+    /// each homeless active run whose bound job it granted, and charges each
     /// admitted phase-2 entry to its level in the project's stride schedule, saved in the same
     /// transaction. A take that admits no entry leaves the schedule as stored. The grants come
     /// back in claim order. A plane take goes by priority, then age in the open list.
