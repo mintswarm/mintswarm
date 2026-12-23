@@ -44,6 +44,9 @@ use tonic::{Request, Response, Status, Streaming};
 /// The longest any wait lasts before the test fails as hung.
 const BOUND: Duration = Duration::from_secs(30);
 
+/// How long a test waits for something that must not happen.
+const QUIET_PERIOD: Duration = Duration::from_millis(200);
+
 /// An hour: the ack delay that holds every `Ack` back for the length of a test.
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -205,6 +208,18 @@ async fn wait_counts(link: &Link, what: &str, done: impl Fn(&BlobCounts) -> bool
     link.blob_counts()
 }
 
+/// Waits, at most [`BOUND`], until every `NeedBlobs` the link dispatched has been answered, as
+/// its log shows, and no blob is in flight. An answered `NeedBlobs` has marked its blobs in
+/// flight before it logs, so nothing it started is left uncounted.
+async fn wait_settled(link: &Link, log: &Log) {
+    wait_for("the uploads settle", || {
+        let text = log.text();
+        text.matches("the plane needs ").count() == text.matches("NeedBlobs for seq ").count()
+            && link.blob_counts().in_flight == 0
+    })
+    .await;
+}
+
 /// Waits, at most [`BOUND`], until the link's `acked()` reaches `seq`.
 async fn wait_acked(link: &Link, seq: u64) {
     tokio::time::timeout(BOUND, async {
@@ -300,7 +315,7 @@ async fn a_held_blob_is_not_uploaded_again() {
     let plane = checking().start().await.unwrap();
     let (tmp, dir, _runner_id) = joined(&plane).await;
     let store = store(tmp.path());
-    let (session, _log) = connected(config(plane.url(), &dir, &store)).await;
+    let (session, log) = connected(config(plane.url(), &dir, &store)).await;
     let link = session.link();
     let bytes = b"one record put twice".to_vec();
 
@@ -310,8 +325,10 @@ async fn a_held_blob_is_not_uploaded_again() {
         counts.uploaded == 1
     })
     .await;
+    // A NeedBlobs for record 1 comes before its Ack, so every one is dispatched by now; once
+    // each has been answered and nothing is in flight, no stat for record 1 is left to count.
+    wait_settled(&link, &log).await;
 
-    // Record 1's in-flight mark is clear, so record 2's upload makes a stat of its own.
     let before = link.blob_counts();
     put(&link, &bytes).await;
     wait_acked(&link, 2).await;
@@ -319,7 +336,11 @@ async fn a_held_blob_is_not_uploaded_again() {
         counts.stats > before.stats && counts.already_held > before.already_held
     })
     .await;
+    wait_settled(&link, &log).await;
+    tokio::time::sleep(QUIET_PERIOD).await;
     let counts = link.blob_counts();
+    assert_eq!(counts.stats, before.stats + 1, "{counts:?}");
+    assert_eq!(counts.already_held, before.already_held + 1, "{counts:?}");
     assert_eq!(counts.uploaded, 1, "{counts:?}");
     assert_eq!((counts.failed, counts.refused), (0, 0), "{counts:?}");
 }
