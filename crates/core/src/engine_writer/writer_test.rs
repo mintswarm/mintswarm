@@ -1507,3 +1507,166 @@ async fn a_root_exit_ends_by_exit_and_the_engine_endings_by_engine() {
         assert_eq!(run.ended_by, Some(by), "{outcome}");
     }
 }
+
+/// Each kind of call in a row: an agent that declares `edit`, a command, the runner built-ins
+/// `commit` and `index_corpus`, a read-only agent, the plane built-in `mark_pr_ready`, and a
+/// human call.
+const KINDS: &str = r#"
+actions:
+  ed:
+    impl: { kind: agent, agent: editor }
+  cmd:
+    impl: { kind: command, argv: ["true"], exit_codes: { 0: done } }
+  a:
+    impl: { kind: agent, agent: coder }
+  h:
+    impl: { kind: human, who: { action: approve }, prompt: "Well?" }
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: ed
+      - call: cmd
+      - call: commit
+      - call: index_corpus
+      - call: a
+      - call: mark_pr_ready
+      - call: h
+"#;
+
+/// The run the job `job` is bound to, if any.
+async fn bound_run(world: &World, job: &JobId) -> Option<uuid::Uuid> {
+    let key: i64 = job.0.parse().expect("a decimal id");
+    world
+        .admin
+        .query_one(
+            "SELECT bound_run FROM mintswarm.jobs WHERE id = $1",
+            &[&key],
+        )
+        .await
+        .expect("the job is stored")
+        .get(0)
+}
+
+#[tokio::test]
+async fn the_writer_binds_the_jobs_that_must_stay_on_the_home() {
+    let mut world = World::start(KINDS).await;
+    let run = world.run.0;
+    for (site, bound) in [
+        ("ed", true),
+        ("cmd", true),
+        ("commit", true),
+        ("index_corpus", true),
+        ("a", false),
+        ("mark_pr_ready", false),
+    ] {
+        let job = world.ready_one(site).await;
+        let want = bound.then_some(run);
+        assert_eq!(bound_run(&world, &job.id).await, want, "{site}");
+        world.finish(site, "done").await;
+    }
+    let human = world
+        .live_of(Kind::Interaction(InteractionKind::HumanCall))
+        .await
+        .pop()
+        .expect("the human call is planned");
+    assert_eq!(bound_run(&world, &human.id).await, None, "the human call");
+}
+
+#[tokio::test]
+async fn a_failovers_prepare_is_bound_to_the_run() {
+    let mut world = World::start(TWO).await;
+    let a = world.ready_one("a").await;
+    let written = world
+        .write(Finish::HomeLost { job: a.id.clone() })
+        .await
+        .expect("the write commits");
+    assert!(matches!(written, Written::Committed { .. }), "{written:?}");
+    assert_eq!(world.run_row().await.run.home_runner, None);
+    let prepare = world.item().await.prepare.expect("a new prepare");
+    assert_eq!(
+        bound_run(&world, &prepare).await,
+        Some(world.run.0),
+        "the failover's prepare is the open run's"
+    );
+}
+
+/// `a` can rematch, by its outcome `again` or by a `failed` status, which a failover that
+/// runs out of attempts gives.
+const REMATCH: &str = r#"
+actions:
+  a:
+    impl: { kind: agent, agent: coder }
+    outcomes: [done, again]
+pipelines:
+  p:
+    trigger: { issue: { type: Task } }
+    state: implementing
+    calls:
+      - call: a
+        outcome: { again: [rematch] }
+        on_status: { failed: [rematch] }
+"#;
+
+#[tokio::test]
+async fn a_rematchs_prepare_is_stored_unbound() {
+    let mut world = World::start(REMATCH).await;
+    world.finish("a", "again").await;
+    let run = world.run_row().await;
+    assert_eq!(run.outcome.as_deref(), Some("rematched"));
+    let prepare = world
+        .item()
+        .await
+        .prepare
+        .expect("the rematch prepares again");
+    assert_eq!(
+        bound_run(&world, &prepare).await,
+        None,
+        "the closing plan's prepare is the next run's"
+    );
+}
+
+#[tokio::test]
+async fn a_failover_that_rematches_stores_its_prepare_unbound() {
+    let mut world = World::start(REMATCH).await;
+    let mut waiting = world.ready_one("a").await.id;
+    for loss in 1..=mintswarm_domain::queue::ATTEMPT_CAP {
+        if let Some(job) = world.live_path("p/a").await {
+            waiting = job.id;
+        }
+        let lost = world
+            .write(Finish::HomeLost {
+                job: waiting.clone(),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("loss {loss}: {error:?}"));
+        assert!(matches!(lost, Written::Committed { .. }), "{lost:?}");
+        if loss < mintswarm_domain::queue::ATTEMPT_CAP {
+            let prepare = world
+                .item()
+                .await
+                .prepare
+                .expect("a failover prepares again");
+            assert_eq!(
+                bound_run(&world, &prepare).await,
+                Some(world.run.0),
+                "loss {loss}: a failover that keeps the run open binds its prepare"
+            );
+            world.end_prepare().await;
+        }
+    }
+    let run = world.run_row().await;
+    assert_eq!(run.outcome.as_deref(), Some("rematched"));
+    assert_eq!(run.run.home_runner, None, "the failover cleared the home");
+    let prepare = world
+        .item()
+        .await
+        .prepare
+        .expect("the rematch prepares again");
+    assert_eq!(
+        bound_run(&world, &prepare).await,
+        None,
+        "the closing plan's prepare is the next run's"
+    );
+}

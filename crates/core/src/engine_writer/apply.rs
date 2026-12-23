@@ -163,6 +163,7 @@ pub(crate) async fn apply(
             }
             Write::Jobs { jobs, edges } => {
                 let mut charged = Vec::new();
+                let binds: Vec<bool> = jobs.iter().map(|insert| insert.bound).collect();
                 for insert in jobs {
                     let mut job = insert.job;
                     if let Some(frame) = &insert.frame {
@@ -189,6 +190,14 @@ pub(crate) async fn apply(
                     })
                     .collect();
                 minted.jobs = PgJobQueue::insert_in(tx, charged, edges).await?;
+                let bound: Vec<JobId> = minted
+                    .jobs
+                    .iter()
+                    .zip(&binds)
+                    .filter(|(_, bound)| **bound)
+                    .map(|(job, _)| job.clone())
+                    .collect();
+                PgJobQueue::bind_run_in(tx, &bound, &fence.run).await?;
             }
             Write::End { fate } => {
                 let Some(end_of) = end_of.take() else {
