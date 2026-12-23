@@ -485,7 +485,7 @@ impl<'p> Drive<'p> {
             let job = match &finished {
                 Finished::Job(end) => Some(end.job.clone()),
                 Finished::Answered { interaction } => Some(interaction.clone()),
-                Finished::Spent { job } => Some(job.clone()),
+                Finished::Spent { job } | Finished::CancelPath { job } => Some(job.clone()),
                 Finished::Escalation { escalation, .. } => Some(escalation.clone()),
                 // A timeout step and a lost home end no job.
                 Finished::Timeout { .. } | Finished::HomeLost { .. } => None,

@@ -70,6 +70,12 @@ pub enum Finished {
         /// The job that waits for the home: a call job, or a `prepare`, that holds no lease.
         job: JobId,
     },
+    /// The cancel path's job of a stopped run has ended, having undone what the work item owned:
+    /// the run closes as `stopped` behind a `cancelled` interaction.
+    CancelPath {
+        /// The cancel path's job.
+        job: JobId,
+    },
 }
 
 /// A person's answer to an escalation that the step takes.
@@ -79,6 +85,8 @@ pub enum EscalationAnswer {
     Continue,
     /// Run the work it waits for again, with the person's steer.
     Steer,
+    /// Give up the work it waits for, and end the run as a `stop` without an `escalate` does.
+    Cancel,
 }
 
 /// What a step gives.
@@ -255,6 +263,7 @@ pub fn step(
         }
         Finished::Timeout { job, step } => inputs.timeout(&mut plan, job, *step)?,
         Finished::HomeLost { job } => inputs.home_lost(&mut plan, job)?,
+        Finished::CancelPath { job } => inputs.cancel_path_done(&mut plan, job)?,
     }
     Ok(Planned::Plan(plan))
 }
@@ -871,15 +880,18 @@ impl<'a> Inputs<'a> {
     /// because the run is closing.
     ///
     /// A failed rewind's escalation, the one whose cause names its chain ([`rewind::failed_by`]),
-    /// ends, also while the run is closing, and re-opens nothing: the jobs it blocks have never
-    /// run, and its chain's rerun, planned behind it, becomes ready as its edges go. When no rerun
-    /// could be planned, the end phase plans the chain again once no newer chain runs or is owed,
-    /// and the chain that runs holds back the call jobs the escalation blocked. Any other
-    /// escalation is waited for when it blocks a job other than the item's `release`: each such
-    /// job is re-opened with its attempts reset, whether or not the run is closing. One that
-    /// nothing waits for ends, and what it owns goes to the frame of the `escalate` call that
-    /// raised it; while the run is closing it may hold the run's resources, so its answer is
-    /// refused instead. The end phase follows a taken answer.
+    /// ends, also while the run is closing. On a `continue` or a `steer` it re-opens nothing: the
+    /// jobs it blocks have never run, and its chain's rerun, planned behind it, becomes ready as
+    /// its edges go. When no rerun could be planned, the end phase plans the chain again once no
+    /// newer chain runs or is owed, and the chain that runs holds back the call jobs the
+    /// escalation blocked. A `cancel` gives the chain up instead ([`Inputs::give_up_rewind`]).
+    ///
+    /// Any other escalation is waited for when it blocks a job other than the item's `release`:
+    /// on a `continue` or a `steer` each such job is re-opened with its attempts reset, whether or
+    /// not the run is closing, and a `cancel` gives them up ([`Inputs::give_up_kept`]). One that
+    /// nothing waits for ends on every answer, and what it owns goes to the frame of the
+    /// `escalate` call that raised it; while the run is closing it may hold the run's resources,
+    /// so its answer is refused instead. The end phase follows a taken answer.
     fn escalation(
         &self,
         plan: &mut Plan,
@@ -891,7 +903,11 @@ impl<'a> Inputs<'a> {
             return Err(StepError::NotAnEscalation(escalation.clone()));
         }
         let walk = self.walk(Some(escalation));
-        if rewind::failed_by(&walk.view(plan), escalation)?.is_some() {
+        if let Some(chain) = rewind::failed_by(&walk.view(plan), escalation)? {
+            if answer == EscalationAnswer::Cancel {
+                self.give_up_rewind(plan, live, &chain)?;
+                return Ok(false);
+            }
             plan.finished = Some(Fate::Ended);
             let held = self.held(plan, &walk, &live.blocks)?;
             self.end_phase_holding(plan, &walk, None, None, &held)?;
@@ -911,12 +927,13 @@ impl<'a> Inputs<'a> {
         if waiting.is_empty() && self.state.closing.is_some() {
             return Ok(true);
         }
-        plan.finished = Some(Fate::Ended);
-        // `continue` and `steer` re-open the work alike; the steer reaches the job by its own
-        // record, and `cancel` is the cancel path's.
-        match answer {
-            EscalationAnswer::Continue | EscalationAnswer::Steer => {}
+        if answer == EscalationAnswer::Cancel && !waiting.is_empty() {
+            self.give_up_kept(plan, live, &waiting)?;
+            return Ok(false);
         }
+        plan.finished = Some(Fate::Ended);
+        // `continue` and `steer` re-open the work alike, and the steer reaches the job by its own
+        // record. Every answer ends an escalation that nothing waits for alike.
         for job in &waiting {
             plan.reopened.push(Reopening {
                 job: (*job).clone(),
