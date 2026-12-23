@@ -8,7 +8,7 @@ use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    AffinityGraces, AssignSettings, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
 use serde_json::json;
@@ -81,6 +81,7 @@ async fn a_pass_whose_probe_got_no_answer_fails_and_a_later_one_raises_capacity(
         assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
         liveness: Duration::from_secs(60),
         retries: RetrySettings::default(),
+        affinity_grace: AffinityGraces::default(),
     };
     let _assigner = Assigner::start(
         queue,

@@ -99,7 +99,7 @@ mod pg_tests {
     };
     use mintswarm_proto::job::kind::Kind;
     use mintswarm_proto::job::queue::{
-        AssignSettings, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+        AffinityGraces, AssignSettings, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     };
     use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
     use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
@@ -728,6 +728,7 @@ mod pg_tests {
                 assignment_timeout: Duration::from_secs(300),
                 liveness: Duration::from_secs(60),
                 retries: RetrySettings::default(),
+                affinity_grace: AffinityGraces::default(),
             })
             .await
             .expect("the assigner pass runs");
