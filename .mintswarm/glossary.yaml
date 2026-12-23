@@ -3504,9 +3504,10 @@ terms:
     definition: >-
       The core operation that loads a pipeline run's state, calls the engine step and writes the
       step's plan, together with the end of the finished job, in one locked transaction under
-      the run's fence.
+      the run's fence; when a pin ends, it calls the run entry instead and admits the run, or
+      writes the escalation or the work item's leaving, in the transaction that ends the pin.
     kind: "project"
-    see: ["engine step", "pipeline run", "run fence", "locked transaction"]
+    see: ["engine step", "pipeline run", "run fence", "locked transaction", "run entry"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
 
   - term: "bound job"
@@ -3579,3 +3580,13 @@ terms:
     see: ["login provider"]
     refs: ["crates/domain/src/auth/rules.rs"]
     symbols: ["SessionLimits"]
+
+  - term: "definitions digest"
+    definition: >-
+      The sha256 that a pipeline run pins as the content of its definitions, computed over the
+      work item's pin rows of the definitions location and its `settings.yaml` and repository
+      settings rows, each given by its location, document name and sha256 or an absent mark,
+      without commits, so equal content gives an equal digest.
+    kind: "project"
+    see: ["pipeline run", "pin"]
+    refs: ["docs/architecture/projects.md#pins"]
