@@ -236,7 +236,7 @@ impl<'a> Endings<'a> {
             });
             let prepare = plan.jobs.len();
             plan.jobs.push(NewJob {
-                work: PlannedWork::Prepare,
+                work: PlannedWork::Prepare { head: None },
                 attempts: 0,
             });
             plan.edges.push(NewEdge {

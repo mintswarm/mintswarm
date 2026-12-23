@@ -16,7 +16,7 @@ use mintswarm_domain::engine::{
     PreviousRun, RecordedResult, ReportedFact, Resource, Revision, RevisionKey, RunEnding,
     RunState, StepError, TimeoutClock, Validity, due, step,
 };
-use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RunId};
+use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RevId, RunId};
 use mintswarm_domain::pipeline::builtins;
 use mintswarm_domain::pipeline::load::{
     CallPlace, CompiledProgram, PlaceChain, PlacedCall, ProgramFrameKey, Sha256,
@@ -64,6 +64,9 @@ pub(super) struct Script {
     /// A generator that, when present, fires the due timeout steps of some ready human calls
     /// before a person answers them, and lets other ready jobs go first on some visits.
     pub(super) timeouts: Option<u64>,
+    /// The calls each of whose visits that end with an outcome report a push of the head
+    /// `<path>@<visit>`, by call path.
+    pub(super) pushes: BTreeSet<CallPath>,
 }
 
 impl Script {
@@ -89,6 +92,13 @@ impl Script {
     /// Each visit of the call at `path` that ends with an outcome makes a resource of `effect`.
     pub(super) fn makes(mut self, path: &str, effect: &str) -> Script {
         self.makes.insert(super::path(path), effect.to_owned());
+        self
+    }
+
+    /// Each visit of the call at `path` that ends with an outcome reports a push of the head
+    /// `<path>@<visit>`.
+    pub(super) fn pushes(mut self, path: &str) -> Script {
+        self.pushes.insert(super::path(path));
         self
     }
 
@@ -477,8 +487,8 @@ impl<'p> Drive<'p> {
                 Finished::Answered { interaction } => Some(interaction.clone()),
                 Finished::Spent { job } => Some(job.clone()),
                 Finished::Escalation { escalation, .. } => Some(escalation.clone()),
-                // A timeout step ends no job.
-                Finished::Timeout { .. } => None,
+                // A timeout step and a lost home end no job.
+                Finished::Timeout { .. } | Finished::HomeLost { .. } => None,
             };
             self.apply(plan, job.as_ref());
             if self.read_back {
@@ -522,6 +532,51 @@ impl<'p> Drive<'p> {
         self.ends += 1;
         self.step(Finished::Job(end))
             .unwrap_or_else(|error| panic!("the step refuses {job:?}: {error}"))
+    }
+
+    /// Reports that the run lost its home while `job` waited for it, and steps.
+    pub(super) fn try_lose_home(&mut self, job: &JobId) -> Result<Planned, StepError> {
+        self.step(Finished::HomeLost { job: job.clone() })
+    }
+
+    /// Reports that the run lost its home while `job` waited for it, steps, and gives the plan.
+    pub(super) fn lose_home(&mut self, job: &JobId) -> Plan {
+        match self.try_lose_home(job) {
+            Ok(Planned::Plan(plan)) => plan,
+            other => panic!("a lost home at {job:?} gives {other:?}"),
+        }
+    }
+
+    /// The live `prepare`s, oldest first.
+    pub(super) fn prepares(&self) -> Vec<JobId> {
+        self.state
+            .jobs
+            .iter()
+            .filter(|job| job.work == LiveWork::Prepare)
+            .map(|job| job.id.clone())
+            .collect()
+    }
+
+    /// Ends the one live `prepare`, as the queue does once it has prepared the worktree: it is
+    /// deleted, and what it blocked waits for it no longer.
+    pub(super) fn prepared(&mut self) {
+        let prepares = self.prepares();
+        assert_eq!(prepares.len(), 1, "the live prepares: {prepares:?}");
+        self.state.jobs.retain(|job| job.id != prepares[0]);
+    }
+
+    /// Opens a `capacity` interaction that blocks `job`, as the queue does for a job that waits
+    /// for its home, and gives it.
+    pub(super) fn capacity(&mut self, job: &JobId) -> JobId {
+        let id = JobId(self.mint("j"));
+        self.state.jobs.push(LiveJob {
+            id: id.clone(),
+            leased: false,
+            work: LiveWork::Interaction(Some(InteractionKind::Capacity)),
+            cause: None,
+            blocks: vec![job.clone()],
+        });
+        id
     }
 
     /// Answers the escalation `escalation`.
@@ -679,6 +734,9 @@ impl<'p> Drive<'p> {
         }
         let mut facts = Vec::new();
         let mut made = Vec::new();
+        if self.script.pushes.contains(&path) {
+            facts.push(ReportedFact::Pushed(RevId(format!("{path}@{visit}"))));
+        }
         if builtin && call == "escalate" {
             let escalation = JobId(self.mint("j"));
             self.state.jobs.push(LiveJob {
@@ -905,7 +963,7 @@ impl<'p> Drive<'p> {
                     LiveWork::Interaction(Some(InteractionKind::Escalation))
                 }
                 PlannedWork::Cancelled => LiveWork::Interaction(Some(InteractionKind::Cancelled)),
-                PlannedWork::Prepare => LiveWork::Prepare,
+                PlannedWork::Prepare { .. } => LiveWork::Prepare,
                 PlannedWork::Pin { .. } => LiveWork::Other,
                 PlannedWork::AwaitMerged => LiveWork::AwaitMerged,
             };

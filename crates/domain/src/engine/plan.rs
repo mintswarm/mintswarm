@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::bind::Bound;
 use super::revision::{PlannedRevision, RevisionKey, Validity};
 use super::state::{Cause, Closing, EnteredBy, FrameState, Owner, RecordedResult, RunEnding};
-use crate::ids::{FrameId, JobId, ResourceId, RunId};
+use crate::ids::{FrameId, JobId, ResourceId, RevId, RunId};
 use crate::pipeline::builtins::Executor;
 use crate::pipeline::load::{CallPlace, Sha256};
 use crate::pipeline::{CallPath, Duration};
@@ -56,6 +56,13 @@ pub struct Plan {
     pub closed: Option<RunEnding>,
     /// The plan clears the work item's pins, as the plan that closes a rematched run does.
     pub clear_pins: bool,
+    /// The plan clears the run's home runner, as every failover plan does, so that nothing it
+    /// plans is bound to the runner that is gone. The runner that takes the run's next `prepare`
+    /// becomes its home.
+    pub clear_home: bool,
+    /// The live jobs whose wait for a home starts afresh, as a failover marks the rewind jobs it
+    /// keeps.
+    pub home_waits: Vec<JobId>,
 }
 
 /// What happens to the finished job.
@@ -166,7 +173,11 @@ pub enum PlannedWork {
     /// The `cancelled` interaction of a stopped run.
     Cancelled,
     /// A `prepare` of the run's worktree.
-    Prepare,
+    Prepare {
+        /// The commit it prepares from: the run's last pushed head, as a failover gives it;
+        /// `None` for the commit the run's entry started from, which the writer fills in.
+        head: Option<RevId>,
+    },
     /// A `pin`.
     Pin {
         /// The run a rematch ended, from whose lineage and artefacts the entry that follows the

@@ -17,7 +17,9 @@
 //! the run to its next wait, and gives one plan ([`Planned`]). The run entry ([`entry()`]) plans
 //! a run's start over the same walk: from a pinned work item and its issue's triggers it gives a
 //! run with its root frame and first jobs, an escalation, or no run ([`Entered`]). The due rule of
-//! a human call's timeouts ([`due`]) says which timeout step the step fires next.
+//! a human call's timeouts ([`due`]) says which timeout step the step fires next. When a run has
+//! lost its home runner ([`Finished::HomeLost`]), the step plans a failover restart: a new
+//! `prepare` from the last pushed head, and the current frame restarted after that push.
 //!
 //! `docs/architecture/pipeline-engine.md` describes the model, and how a plan meets the queue.
 //!
@@ -35,6 +37,7 @@ pub mod bind;
 mod control;
 pub mod ending;
 pub mod entry;
+mod failover;
 pub mod guard;
 pub mod invocation;
 pub mod plan;

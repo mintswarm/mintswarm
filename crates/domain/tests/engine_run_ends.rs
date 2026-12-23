@@ -890,7 +890,7 @@ fn a_rematch_with_nothing_to_undo_closes_and_pins_again() {
             new_job(PlannedWork::Pin {
                 rematched: Some(RunId("run".to_owned())),
             }),
-            new_job(PlannedWork::Prepare),
+            new_job(PlannedWork::Prepare { head: None }),
         ]
     );
     assert_eq!(
