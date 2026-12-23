@@ -258,25 +258,24 @@ fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// The writer is `pub(crate)`, so only this crate's sources can name it.
 #[test]
 fn no_production_file_outside_the_module_names_the_writer() {
-    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let crates = core.parent().expect("the crate is in crates/");
-    let module = core.join("src").join("engine_writer");
+    // gate-inputs: none
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let module = src.join("engine_writer");
     let mut files = Vec::new();
-    for entry in fs::read_dir(crates).expect("crates/ lists").flatten() {
-        sources(&entry.path().join("src"), &mut files);
-    }
+    sources(&src, &mut files);
     assert!(
-        files.len() > 100,
-        "the crates' sources are found: {}",
+        files.len() > 50,
+        "the crate's sources are found: {}",
         files.len()
     );
     let named: Vec<&PathBuf> = files
         .iter()
         .filter(|file| !file.starts_with(&module))
-        .filter(|file| **file != core.join("src").join("engine_writer.rs"))
-        .filter(|file| **file != core.join("src").join("lib.rs"))
+        .filter(|file| **file != src.join("engine_writer.rs"))
+        .filter(|file| **file != src.join("lib.rs"))
         .filter(|file| {
             !file
                 .file_name()
