@@ -358,7 +358,8 @@ async fn put_record_stores_the_blob_and_reports_the_record() {
     assert_eq!(last.seq, 2);
     assert_eq!(last.body, record.body);
     // The plane acknowledges the warning before it; it holds the record until its blob is
-    // uploaded, which the link does not do yet.
+    // uploaded, and a FakePlane in development mode refuses the blob calls, which carry no
+    // bearer, so the record stays held.
     wait_acked(&link, 1).await;
     assert_eq!(plane_seqs(&plane), [1]);
 }
