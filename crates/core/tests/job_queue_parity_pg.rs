@@ -1,7 +1,8 @@
 //! Parity between `PgJobQueue`'s SQL and the queue model's pure rules: each fixture runs through the
 //! store and through `Job::ready`, `Job::grant`, `Job::expire`, `AttemptFailure::decide` and
-//! `Carry::payload`, and the assigner's probe and candidates through `Job::ready`, `Job::stale`,
-//! `seen_within` and `misfit`, and the results must agree. Rows are read with a reader local to
+//! `Carry::payload`, and the assigner's probe, candidates and sweep through `Job::ready`,
+//! `Job::stale`, `seen_within`, `grace_passed`, `misfit` and `home_away`, and the results must
+//! agree. Rows are read with a reader local to
 //! this file, so the store gains no read method.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -24,13 +25,13 @@ use mintswarm_domain::ids::{
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::assignment::{
-    Candidate, Requirements, RunnerPresence, decide, misfit, seen_within,
+    Candidate, Requirements, RunnerPresence, decide, grace_passed, home_away, misfit, seen_within,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, AttemptFailure, Carry, EdgeEnd, Expiry, Fenced, Holder, Job, JobQueue,
-    JobScope, Lease, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, RetrySettings,
-    ServiceScope, Successors, TakeFilter,
+    AffinityGraces, AssignSettings, AttemptFailure, Carry, EdgeEnd, Expiry, Fenced, Holder, Job,
+    JobQueue, JobScope, Lease, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem,
+    RetrySettings, ServiceScope, Successors, TakeFilter,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{
@@ -538,7 +539,7 @@ fn heartbeat(state: RunnerState) -> Heartbeat {
     }
 }
 
-/// A stored presence row as the domain's live runner, with no budget limit used up.
+/// A stored presence row as the domain's live runner.
 fn as_presence(stored: StoredPresence) -> RunnerPresence {
     RunnerPresence {
         runner: stored.runner,
@@ -553,7 +554,7 @@ fn as_presence(stored: StoredPresence) -> RunnerPresence {
         probes: stored.probes,
         step_kinds: stored.step_kinds,
         throttled: stored.throttled,
-        budget_exhausted: false,
+        budget_exhausted: stored.budget_exhausted,
     }
 }
 
@@ -569,6 +570,7 @@ async fn assign_candidates_match_the_domain_rules() {
         assignment_timeout: timeout,
         liveness,
         retries: settings(),
+        affinity_grace: AffinityGraces::default(),
     };
     let project = ProjectId(PROJECT.into());
     for runner in ["live", "draining", "dead"] {
@@ -808,15 +810,75 @@ async fn engine_run(admin: &Client, issue: u64, home: Option<&str>, active: bool
     RunId(row.get(0))
 }
 
+/// What `decide` does with one candidate's job, as a set the fixtures name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Decided {
+    /// It is assigned to a runner it was not on.
+    Assign,
+    /// Its assignment moves to another runner.
+    Move,
+    /// It is stamped: its home is away.
+    Stamp,
+    /// Its stamp is cleared.
+    Unstamp,
+    /// A `capacity` job is raised for it.
+    Raise,
+    /// Its `capacity` job is deleted.
+    Delete,
+}
+
+/// The outcomes `decide` gives `candidate` alone against the live `runners`.
+fn outcomes(candidate: &Candidate, runners: &[RunnerPresence]) -> BTreeSet<Decided> {
+    let decision = decide(
+        std::slice::from_ref(candidate),
+        runners,
+        &BTreeMap::new(),
+        &HashMap::new(),
+    );
+    let job = &candidate.job.id;
+    let mut found = BTreeSet::new();
+    for assigned in decision.assign.iter().filter(|a| &a.job == job) {
+        found.insert(if assigned.moved.is_some() {
+            Decided::Move
+        } else {
+            Decided::Assign
+        });
+    }
+    if decision.stamp.contains(job) {
+        found.insert(Decided::Stamp);
+    }
+    if decision.unstamp.contains(job) {
+        found.insert(Decided::Unstamp);
+    }
+    if decision.raise.iter().any(|need| &need.job == job) {
+        found.insert(Decided::Raise);
+    }
+    if candidate
+        .capacity
+        .as_ref()
+        .is_some_and(|capacity| decision.delete.contains(capacity))
+    {
+        found.insert(Decided::Delete);
+    }
+    found
+}
+
+/// The engine's id of the stored run `run`, as the store reads it.
+fn engine_run_id(run: RunId) -> mintswarm_domain::ids::RunId {
+    mintswarm_domain::ids::RunId(run.0.hyphenated().to_string())
+}
+
 /// A bound-job fixture: its issue, the run it is bound to, and its assignment, a runner and how
 /// many seconds ago.
 type Fixture = (u64, Option<RunId>, Option<(&'static str, i64)>);
 
 /// The assigner's probe and candidate selection agree with the domain rules on bound jobs: a
-/// job bound to an active run with a home counts when it holds a `capacity` blocker, or when it
-/// is not on the home and the home fits as far as SQL sees; any other job, one of an ended run
-/// or of a run with no home included, counts as an unbound job does. `decide` acts on every
-/// selected homed candidate, and on none of those left out.
+/// job bound to an active run with a home counts when it holds a `capacity` blocker, when it is
+/// not on the home and the home fits as far as SQL sees, when it is unstamped and its home is
+/// not present as far as SQL sees, when it is stamped and its home is present, when it is
+/// stamped and past its grace, or when it is on the home and stale; any other job, one of an
+/// ended run or of a run with no home included, counts as an unbound job does. `decide` gives
+/// each selected candidate the outcomes its fixture expects, and none to those left out.
 #[tokio::test]
 async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
     let (_db, queue, admin) = setup().await;
@@ -826,6 +888,7 @@ async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
         assignment_timeout: timeout,
         liveness,
         retries: settings(),
+        affinity_grace: AffinityGraces::default(),
     };
     let project = ProjectId(PROJECT.into());
     for runner in ["live", "other", "draining", "dead"] {
@@ -963,6 +1026,16 @@ async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
             )
             .is_none()
     };
+    // Present as far as SQL sees: live, online, a worker of the project, whatever its throttle
+    // and budget.
+    let present = |runner: &str| {
+        runners.get(runner).is_some_and(|stored| {
+            seen_within(stored.last_seen, now, liveness)
+                && stored.state == RunnerState::Online
+                && stored.mode == RunnerMode::Worker
+                && stored.project.as_ref() == Some(&project)
+        })
+    };
     // The home each job's run gives it: only an active run's home binds.
     let mut homes: BTreeMap<RunId, Option<RunnerId>> = BTreeMap::new();
     for run in [on_live, on_other, on_draining, on_dead, homeless, ended] {
@@ -1013,9 +1086,16 @@ async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
             .job
             .stale(blocked, row.paused, kind_retries, now, timeout);
         let home = home_of(id);
+        // No fixture here is stamped: the affinity grace test covers the stamps.
+        let stamped = false;
         let counts = match (&home, &row.job.assigned_runner) {
             (Some(home), assigned) => {
-                has_capacity || (assigned.as_ref() != Some(home) && fits_as_sql_sees(&home.0))
+                let on_home = assigned.as_ref() == Some(home);
+                has_capacity
+                    || (!on_home && fits_as_sql_sees(&home.0))
+                    || (!stamped && !present(&home.0))
+                    || (stamped && present(&home.0))
+                    || (on_home && stale)
             }
             (None, None) => true,
             (None, Some(runner)) => has_capacity || !fits_as_sql_sees(&runner.0) || stale,
@@ -1030,6 +1110,9 @@ async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
                 stale,
                 capacity: None,
                 home: Some(home),
+                run: bound_to.get(id).map(|run| engine_run_id(*run)),
+                stamped,
+                past_grace: false,
             });
         }
     }
@@ -1045,7 +1128,11 @@ async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
         expected,
         BTreeMap::from([
             (index(0), false),
+            (index(2), true),
             (index(3), false),
+            (index(4), false),
+            (index(5), false),
+            (index(6), false),
             (index(7), false),
             (index(8), false),
             (index(9), false),
@@ -1059,11 +1146,11 @@ async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
             .iter()
             .map(|c| c.job.id.clone())
             .collect::<Vec<_>>(),
-        [index(1), index(2), index(4), index(5), index(6)],
+        [index(1)],
         "every homed job left out is checked against decide"
     );
 
-    // `decide` acts on every selected homed candidate, and on none left out.
+    // `decide` gives each selected candidate its fixture's outcomes, and none to those left out.
     let live: Vec<RunnerPresence> = runners
         .values()
         .filter(|stored| seen_within(stored.last_seen, now, liveness))
@@ -1077,27 +1164,45 @@ async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
             .iter()
             .map(|c| c.job.id.clone())
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([index(0), index(3), index(7), index(8)]),
+        BTreeSet::from([
+            index(0),
+            index(2),
+            index(3),
+            index(4),
+            index(5),
+            index(6),
+            index(7),
+            index(8)
+        ]),
         "the store reads the home of an active run only"
     );
-    for candidate in &homed {
+    let outcomes_of: BTreeMap<usize, &[Decided]> = BTreeMap::from([
+        (0, &[Decided::Assign][..]),
+        (2, &[][..]),
+        (3, &[Decided::Move][..]),
+        (4, &[Decided::Stamp][..]),
+        (5, &[Decided::Stamp][..]),
+        (6, &[Decided::Stamp][..]),
+        (7, &[Decided::Assign, Decided::Delete][..]),
+        (8, &[Decided::Stamp, Decided::Delete][..]),
+        (9, &[Decided::Assign][..]),
+        (10, &[Decided::Move][..]),
+        (11, &[Decided::Assign][..]),
+    ]);
+    assert_eq!(
+        candidates.len(),
+        outcomes_of.len(),
+        "every selected fixture has its outcomes"
+    );
+    for candidate in &candidates {
         assert_eq!(candidate.home, home_of(&candidate.job.id));
-        let decision = decide(
-            std::slice::from_ref(*candidate),
-            &live,
-            &BTreeMap::new(),
-            &HashMap::new(),
-        );
-        let assigned = decision
-            .assign
+        let at = ids
             .iter()
-            .any(|a| a.job == candidate.job.id && Some(&a.runner) == candidate.home.as_ref());
-        let deleted = candidate
-            .capacity
-            .as_ref()
-            .is_some_and(|capacity| decision.delete.contains(capacity));
-        assert!(assigned || deleted, "{:?}: {decision:?}", candidate.job.id);
-        assert!(decision.raise.is_empty(), "{:?}", candidate.job.id);
+            .position(|id| *id == candidate.job.id)
+            .expect("a fixture");
+        let got = outcomes(candidate, &live);
+        let want: BTreeSet<Decided> = outcomes_of[&at].iter().copied().collect();
+        assert_eq!(got, want, "fixture {at}");
     }
     for candidate in &left_out {
         let decision = decide(
@@ -1226,4 +1331,577 @@ async fn carry_matches_carry_payload() {
     for (taken, current, base, repeat) in cases {
         carry_matches(taken, current, base, repeat).await;
     }
+}
+
+/// An affinity-grace fixture: its issue, the run it is bound to, its assignment (a runner and
+/// how many seconds ago), its stamp (how many seconds ago), its requirements, and what keeps
+/// it from being ready: a lease, a blocking edge, or a paused work item.
+struct GraceFixture {
+    issue: u64,
+    run: usize,
+    assigned: Option<(&'static str, i64)>,
+    stamped: Option<i64>,
+    requirements: Value,
+    held: Held,
+}
+
+/// What keeps a fixture from being ready, if anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Ready,
+    Leased,
+    Blocked,
+    Paused,
+}
+
+/// A ready, unassigned, unstamped fixture of issue `issue` bound to run `run`.
+fn grace_fixture(issue: u64, run: usize) -> GraceFixture {
+    GraceFixture {
+        issue,
+        run,
+        assigned: None,
+        stamped: None,
+        requirements: json!({}),
+        held: Held::Ready,
+    }
+}
+
+/// The parity of the assigner's probe, candidates and sweep with the domain rules on the
+/// affinity grace. Bound jobs, stamped and not, of homes that are live, dead, draining, paused,
+/// of another project, throttled, out of budget and without a runners row, and of an ended and
+/// a homeless run, are read under a per-project grace and under the default one. For each
+/// fixture the probe and the candidates agree with the rule built from `Job::ready`,
+/// `Job::stale`, `seen_within`, `grace_passed` and the home's SQL-visible presence, `past_grace`
+/// agrees with `grace_passed`, `decide` gives the outcomes the fixture expects, the sweep's
+/// targets are the stamped jobs that are not ready and whose run has no standing home or whose
+/// home is present, and after a pass the stamps left are exactly those of the jobs whose home
+/// still stands and is away.
+#[tokio::test]
+async fn assign_candidates_match_the_domain_rules_on_the_affinity_grace() {
+    let (_db, queue, admin) = setup().await;
+    let timeout = Duration::from_secs(120);
+    let liveness = Duration::from_secs(60);
+    let project = ProjectId(PROJECT.into());
+    let foreign = ProjectId("q".into());
+    admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&foreign.0],
+        )
+        .await
+        .unwrap();
+    let homes = [
+        "live",
+        "other",
+        "dead",
+        "draining",
+        "paused",
+        "foreign",
+        "throttled",
+        "broke",
+    ];
+    for runner in homes {
+        let of = if runner == "foreign" {
+            &foreign
+        } else {
+            &project
+        };
+        register_runner(queue.pool(), of, &RunnerId(runner.into()))
+            .await
+            .expect("the runner registers");
+        queue
+            .hello_presence(&RunnerId(runner.into()), &hello(), "i-1", liveness)
+            .await
+            .unwrap()
+            .expect("the runner is registered");
+    }
+    for (runner, state) in [
+        ("draining", RunnerState::Draining),
+        ("paused", RunnerState::Paused),
+    ] {
+        queue
+            .heartbeat_presence(&RunnerId(runner.into()), &heartbeat(state), "i-1", liveness)
+            .await
+            .unwrap();
+    }
+    admin
+        .batch_execute(
+            "UPDATE mintswarm.runners SET last_seen = now() - interval '1 hour' \
+             WHERE runner_id = 'dead'; \
+             UPDATE mintswarm.runners SET throttled_until = now() + interval '1 hour' \
+             WHERE runner_id = 'throttled'; \
+             UPDATE mintswarm.runners SET budget = '[{\"used_percent\": 100}]'::jsonb \
+             WHERE runner_id = 'broke';",
+        )
+        .await
+        .unwrap();
+    // The runs, by index: 0 on live, 1 on dead, 2 on draining, 3 on paused, 4 on foreign,
+    // 5 on throttled, 6 on broke, 7 on gone, which has no runners row, 8 with no home, and
+    // 9 ended, its home live.
+    let mut runs = Vec::new();
+    for (issue, home, active) in [
+        (1, Some("live"), true),
+        (2, Some("dead"), true),
+        (3, Some("draining"), true),
+        (4, Some("paused"), true),
+        (5, Some("foreign"), true),
+        (6, Some("throttled"), true),
+        (7, Some("broke"), true),
+        (8, Some("gone"), true),
+        (9, None, true),
+        (10, Some("live"), false),
+    ] {
+        runs.push(engine_run(&admin, issue, home, active).await);
+    }
+    let fixtures: Vec<GraceFixture> = vec![
+        // 0 live home, unassigned. 1 and 2 live home, stamped within and past the grace.
+        grace_fixture(1, 0),
+        GraceFixture {
+            assigned: Some(("live", 10)),
+            stamped: Some(60),
+            ..grace_fixture(1, 0)
+        },
+        GraceFixture {
+            assigned: Some(("live", 10)),
+            stamped: Some(3000),
+            ..grace_fixture(1, 0)
+        },
+        // 3 on the live home, stale.
+        GraceFixture {
+            assigned: Some(("live", 300)),
+            ..grace_fixture(1, 0)
+        },
+        // 4 to 6 dead home: unstamped, stamped within and past the grace.
+        grace_fixture(2, 1),
+        GraceFixture {
+            stamped: Some(60),
+            ..grace_fixture(2, 1)
+        },
+        GraceFixture {
+            stamped: Some(3000),
+            ..grace_fixture(2, 1)
+        },
+        // 7 draining home. 8 on the paused home. 9 home of another project.
+        grace_fixture(3, 2),
+        GraceFixture {
+            assigned: Some(("paused", 10)),
+            ..grace_fixture(4, 3)
+        },
+        grace_fixture(5, 4),
+        // 10 and 11 throttled home, unstamped and stamped past the grace. 12 out of budget.
+        grace_fixture(6, 5),
+        GraceFixture {
+            stamped: Some(3000),
+            ..grace_fixture(6, 5)
+        },
+        grace_fixture(7, 6),
+        // 13 and 14 a home with no runners row, unstamped and stamped past the grace.
+        grace_fixture(8, 7),
+        GraceFixture {
+            stamped: Some(3000),
+            ..grace_fixture(8, 7)
+        },
+        // 15 on the live home, stale, missing a probe.
+        GraceFixture {
+            assigned: Some(("live", 300)),
+            requirements: json!({"probes": ["docker"]}),
+            ..grace_fixture(1, 0)
+        },
+        // 16 of the ended run and 17 of the homeless run, ready, unassigned and stamped.
+        GraceFixture {
+            stamped: Some(60),
+            ..grace_fixture(10, 9)
+        },
+        GraceFixture {
+            stamped: Some(60),
+            ..grace_fixture(9, 8)
+        },
+        // 18 to 23 stamped and not ready: leased on the live home, blocked with the dead home,
+        // in a paused item of the ended run, leased of the homeless run, blocked on the live
+        // home, and leased with the draining home.
+        GraceFixture {
+            stamped: Some(60),
+            held: Held::Leased,
+            ..grace_fixture(1, 0)
+        },
+        GraceFixture {
+            stamped: Some(60),
+            held: Held::Blocked,
+            ..grace_fixture(2, 1)
+        },
+        GraceFixture {
+            stamped: Some(60),
+            held: Held::Paused,
+            ..grace_fixture(11, 9)
+        },
+        GraceFixture {
+            stamped: Some(60),
+            held: Held::Leased,
+            ..grace_fixture(9, 8)
+        },
+        GraceFixture {
+            stamped: Some(60),
+            held: Held::Blocked,
+            ..grace_fixture(1, 0)
+        },
+        GraceFixture {
+            stamped: Some(60),
+            held: Held::Leased,
+            ..grace_fixture(3, 2)
+        },
+    ];
+    let mut jobs: Vec<NewJob> = fixtures
+        .iter()
+        .map(|fixture| NewJob {
+            requirements: fixture.requirements.clone(),
+            ..runner_job(fixture.issue)
+        })
+        .collect();
+    // The plane job that blocks 19 and 22.
+    let blocker = jobs.len();
+    jobs.push(job_of(12, JobKind::Gates));
+    let edges = fixtures
+        .iter()
+        .enumerate()
+        .filter(|(_, fixture)| fixture.held == Held::Blocked)
+        .map(|(at, _)| NewEdge {
+            blocked: EdgeEnd::New(at),
+            blocker: EdgeEnd::New(blocker),
+            reason: BlockReason::Pipeline,
+        })
+        .collect();
+    let ids = queue.insert(jobs, edges).await.unwrap();
+    admin
+        .execute(
+            "UPDATE mintswarm.jobs SET open_since = now() - interval '1000 seconds', \
+             not_before = now() - interval '1000 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut bound_to = BTreeMap::new();
+    for (at, fixture) in fixtures.iter().enumerate() {
+        let id = &ids[at];
+        let run = runs[fixture.run];
+        assert_eq!(
+            queue
+                .bind_run(std::slice::from_ref(id), &run)
+                .await
+                .unwrap(),
+            1
+        );
+        bound_to.insert(id.clone(), run);
+        if let Some((runner, ago)) = fixture.assigned {
+            admin
+                .execute(
+                    "UPDATE mintswarm.jobs SET assigned_runner = $2, \
+                     assigned_at = now() - make_interval(secs => $3::double precision) \
+                     WHERE id = $1",
+                    &[&key(id), &runner, &(ago as f64)],
+                )
+                .await
+                .unwrap();
+        }
+        if let Some(ago) = fixture.stamped {
+            admin
+                .execute(
+                    "UPDATE mintswarm.jobs \
+                     SET home_away_since = now() - make_interval(secs => $2::double precision) \
+                     WHERE id = $1",
+                    &[&key(id), &(ago as f64)],
+                )
+                .await
+                .unwrap();
+        }
+        match fixture.held {
+            Held::Ready | Held::Blocked => {}
+            Held::Leased => {
+                admin
+                    .execute(
+                        "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_LEASED', \
+                         lease_holder = 'runner:live', last_executor = 'runner:live', \
+                         lease_attempt = 'attempt-' || id, lease_epoch = lease_epoch + 1, \
+                         lease_granted_at = now(), \
+                         lease_expires_at = now() + interval '60 seconds' WHERE id = $1",
+                        &[&key(id)],
+                    )
+                    .await
+                    .unwrap();
+            }
+            Held::Paused => {
+                admin
+                    .execute(
+                        "UPDATE mintswarm.work_items SET paused = true \
+                         WHERE id = (SELECT work_item_id FROM mintswarm.jobs WHERE id = $1)",
+                        &[&key(id)],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    let now = queue.plane_time().await.unwrap();
+    let mut runners = BTreeMap::new();
+    for runner in homes {
+        let stored = queue
+            .runner_presence(&RunnerId(runner.into()))
+            .await
+            .unwrap()
+            .unwrap();
+        runners.insert(runner.to_owned(), stored);
+    }
+    let live: BTreeMap<ProjectId, Vec<RunnerPresence>> = [project.clone(), foreign.clone()]
+        .into_iter()
+        .map(|of| {
+            let presences = runners
+                .values()
+                .filter(|stored| stored.project.as_ref() == Some(&of))
+                .filter(|stored| seen_within(stored.last_seen, now, liveness))
+                .cloned()
+                .map(as_presence)
+                .collect();
+            (of, presences)
+        })
+        .collect();
+    let project_live = &live[&project];
+    // Present as far as SQL sees: a runners row that is live, online and a worker of the
+    // project, whatever its throttle and budget.
+    let present = |runner: &RunnerId| {
+        runners.get(&runner.0).is_some_and(|stored| {
+            seen_within(stored.last_seen, now, liveness)
+                && stored.state == RunnerState::Online
+                && stored.mode == RunnerMode::Worker
+                && stored.project.as_ref() == Some(&project)
+        })
+    };
+    let fits_as_sql_sees = |runner: &RunnerId| {
+        present(runner)
+            && runners
+                .get(&runner.0)
+                .is_some_and(|s| !s.throttled && !s.budget_exhausted)
+    };
+    let mut standing: BTreeMap<RunId, Option<RunnerId>> = BTreeMap::new();
+    for run in &runs {
+        let row = admin
+            .query_one(
+                "SELECT CASE WHEN status = 'active' THEN home_runner END \
+                 FROM mintswarm.pipeline_runs WHERE run_id = $1",
+                &[&run.0],
+            )
+            .await
+            .unwrap();
+        standing.insert(*run, row.get::<_, Option<String>>(0).map(RunnerId));
+    }
+    let home_of = |id: &JobId| {
+        bound_to
+            .get(id)
+            .and_then(|run| standing.get(run).cloned().flatten())
+    };
+    let stamp_of = |id: &JobId| {
+        let at = ids.iter().position(|i| i == id).expect("a fixture");
+        fixtures[at]
+            .stamped
+            .map(|ago| now - Duration::from_secs(ago as u64))
+    };
+    let retries = settings();
+    // The outcomes `decide` gives each fixture that is a candidate.
+    let outcomes_of: BTreeMap<usize, &[Decided]> = BTreeMap::from([
+        (0, &[Decided::Assign][..]),
+        (1, &[Decided::Unstamp][..]),
+        (2, &[Decided::Unstamp][..]),
+        (3, &[][..]),
+        (4, &[Decided::Stamp][..]),
+        (6, &[][..]),
+        (7, &[Decided::Stamp][..]),
+        (8, &[Decided::Stamp][..]),
+        (9, &[Decided::Stamp][..]),
+        (11, &[Decided::Unstamp][..]),
+        (13, &[Decided::Stamp][..]),
+        (14, &[][..]),
+        (15, &[Decided::Stamp][..]),
+        (16, &[Decided::Assign, Decided::Unstamp][..]),
+        (17, &[Decided::Assign, Decided::Unstamp][..]),
+    ]);
+
+    let day = Duration::from_secs(86_400);
+    let ten_minutes = Duration::from_secs(600);
+    let own = |grace: Duration, default: Duration| AffinityGraces {
+        default,
+        projects: BTreeMap::from([(project.clone(), grace)]),
+    };
+    let graces = [
+        // The project's own grace, ten minutes; the default a day.
+        own(ten_minutes, day),
+        // The default, ten minutes.
+        AffinityGraces {
+            default: ten_minutes,
+            projects: BTreeMap::new(),
+        },
+        // The project's own grace, a day; the default ten minutes.
+        own(day, ten_minutes),
+    ];
+    for affinity_grace in &graces {
+        let grace = affinity_grace.of(&project);
+        let assign = AssignSettings {
+            assignment_timeout: timeout,
+            liveness,
+            retries: settings(),
+            affinity_grace: affinity_grace.clone(),
+        };
+        let past = |id: &JobId| stamp_of(id).is_some_and(|stamp| grace_passed(stamp, now, grace));
+        let mut expected = BTreeMap::new();
+        for id in &ids {
+            let row = read(&admin, id).await;
+            if row.job.executor != Executor::Runner {
+                continue;
+            }
+            let kind_retries: Retries = retries.for_kind(row.job.kind);
+            if !row.job.ready(row.blocked, row.paused, kind_retries, now) {
+                continue;
+            }
+            let stale = row
+                .job
+                .stale(row.blocked, row.paused, kind_retries, now, timeout);
+            let stamped = stamp_of(id).is_some();
+            let counts = match (home_of(id), &row.job.assigned_runner) {
+                (Some(home), assigned) => {
+                    let on_home = assigned.as_ref() == Some(&home);
+                    (!on_home && fits_as_sql_sees(&home))
+                        || (!stamped && !present(&home))
+                        || (stamped && present(&home))
+                        || (stamped && past(id))
+                        || (on_home && stale)
+                }
+                (None, None) => true,
+                (None, Some(runner)) => !fits_as_sql_sees(runner) || stale,
+            };
+            if counts {
+                expected.insert(id.clone(), stale);
+            }
+        }
+        let selected: BTreeMap<JobId, bool> = queue
+            .assign_candidates(&assign)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(selected, expected, "{affinity_grace:?}");
+        let index = |at: usize| ids[at].clone();
+        let mut want: BTreeSet<JobId> = [0, 1, 2, 3, 4, 7, 8, 9, 11, 13, 15, 16, 17]
+            .into_iter()
+            .map(index)
+            .collect();
+        if grace == ten_minutes {
+            want.extend([index(6), index(14)]);
+        }
+        assert_eq!(
+            expected.keys().cloned().collect::<BTreeSet<_>>(),
+            want,
+            "{affinity_grace:?}: the fixtures cover both answers of each condition"
+        );
+        assert!(queue.assign_probe(&assign).await.unwrap());
+
+        let candidates = queue.assign_candidate_rows(&assign).await.unwrap();
+        for candidate in &candidates {
+            let id = &candidate.job.id;
+            let at = ids.iter().position(|i| i == id).expect("a fixture");
+            assert_eq!(candidate.home, home_of(id), "fixture {at}");
+            assert_eq!(candidate.stamped, stamp_of(id).is_some(), "fixture {at}");
+            assert_eq!(candidate.past_grace, past(id), "fixture {at}");
+            assert_eq!(
+                candidate.run,
+                candidate.home.as_ref().map(|_| engine_run_id(bound_to[id])),
+                "fixture {at}"
+            );
+            let got = outcomes(candidate, project_live);
+            let want: BTreeSet<Decided> = outcomes_of[&at].iter().copied().collect();
+            assert_eq!(got, want, "{affinity_grace:?}: fixture {at}");
+        }
+
+        let swept: BTreeSet<(JobId, bool)> = queue
+            .assign_sweep_targets(&assign)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            swept,
+            BTreeSet::from([
+                (index(18), false),
+                (index(20), true),
+                (index(21), true),
+                (index(22), false),
+            ]),
+            "{affinity_grace:?}"
+        );
+    }
+
+    // After a pass, the stamps left are those of the jobs whose home stands and is away.
+    let assign = AssignSettings {
+        assignment_timeout: timeout,
+        liveness,
+        retries: settings(),
+        affinity_grace: graces[0].clone(),
+    };
+    let pass = queue.assign(assign.clone()).await.unwrap();
+    let index = |at: usize| ids[at].clone();
+    assert_eq!(
+        pass.home_stamped.iter().cloned().collect::<BTreeSet<_>>(),
+        [4, 7, 8, 9, 13, 15]
+            .into_iter()
+            .map(index)
+            .collect::<BTreeSet<_>>()
+    );
+    let mut left = BTreeSet::new();
+    let mut away = BTreeSet::new();
+    for (at, fixture) in fixtures.iter().enumerate() {
+        let id = &ids[at];
+        let stamped: bool = admin
+            .query_one(
+                "SELECT home_away_since IS NOT NULL FROM mintswarm.jobs WHERE id = $1",
+                &[&key(id)],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if stamped {
+            left.insert(at);
+        }
+        if let Some(home) = home_of(id) {
+            let requirements = Requirements::read(&fixture.requirements);
+            if home_away(requirements.as_ref(), Some(&project), &home, project_live) {
+                away.insert(at);
+            }
+        }
+    }
+    assert_eq!(left, away, "the stamps left are those of away homes");
+    assert_eq!(
+        left,
+        BTreeSet::from([4, 5, 6, 7, 8, 9, 13, 14, 15, 19, 23]),
+        "the fixtures cover each way a stamp stays or goes"
+    );
+    assert!(
+        queue
+            .assign_sweep_targets(&assign)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the pass swept every target"
+    );
+
+    // The probe agrees: true while any candidate is left, false once none is.
+    let mut remaining: Vec<JobId> = queue
+        .assign_candidates(&assign)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    while let Some(next) = remaining.pop() {
+        assert!(queue.assign_probe(&assign).await.unwrap());
+        queue.delete(vec![next], withdrawn()).await.unwrap();
+    }
+    assert!(!queue.assign_probe(&assign).await.unwrap());
 }

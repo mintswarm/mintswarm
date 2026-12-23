@@ -2,8 +2,9 @@
 //! bound job becomes the home, and from then on the assigner, the claims, the session offers and
 //! the continued grants serve the run's bound jobs to the home alone, while the run is active.
 //! Unbound jobs, and the bound jobs of an ended run or of a run with no home, are served as
-//! before. Each test admits its runs with an admin insert into `pipeline_runs` and binds its
-//! jobs with `PgJobQueue::bind_run`.
+//! before. A bound job whose home is away is stamped and waits within its affinity grace, which
+//! `affinity_grace_pg.rs` follows past its end. Each test admits its runs with an admin insert
+//! into `pipeline_runs` and binds its jobs with `PgJobQueue::bind_run`.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -33,8 +34,8 @@ use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, Assigned, Completed, ContinueFor, Edge, Fenced, Holder, JobQueue,
-    LoggedOutcome, MoveReason, NewJob, NewJobScope, NewWorkItem, OfferRefusal, OfferTake,
+    AffinityGraces, AssignSettings, Assigned, Completed, ContinueFor, Edge, Fenced, Holder,
+    JobQueue, LoggedOutcome, MoveReason, NewJob, NewJobScope, NewWorkItem, OfferRefusal, OfferTake,
     RetrySettings, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, WorkItemKind};
@@ -67,6 +68,7 @@ fn assign_settings() -> AssignSettings {
         assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
         liveness: LEASE,
         retries: settings(),
+        affinity_grace: AffinityGraces::default(),
     }
 }
 
@@ -570,9 +572,16 @@ async fn a_waiting_bound_job_raises_no_capacity_and_loses_one_it_held() {
 
     join(&queue, "a", 1, RunnerState::Draining).await;
     set_home(&admin, &run, "a").await;
+    // The home is away: the pass stamps the job, and within the grace it raises no capacity
+    // job and deletes the one the job held.
     let pass = assign(&queue).await;
     assert!(pass.capacity_raised.is_empty(), "{pass:?}");
     assert!(pass.assigned.is_empty(), "{pass:?}");
+    assert_eq!(
+        pass.home_stamped,
+        std::slice::from_ref(&waiting),
+        "{pass:?}"
+    );
     assert_eq!(pass.capacity_deleted, [JobId(held[0].to_string())]);
     assert!(capacity_of(&admin, &waiting).await.is_empty());
     assert!(!queue.assign_probe(&assign_settings()).await.unwrap());
