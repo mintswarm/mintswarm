@@ -382,7 +382,7 @@ async fn the_first_runner_to_claim_a_bound_job_becomes_the_home() {
     let (run, first, second) = split(&queue, &admin).await;
     assert_eq!(run_of(&admin, &run).await.0, None, "no home before a claim");
 
-    assert_eq!(claim(&queue, "a", 1).await, [first.clone()]);
+    assert_eq!(claim(&queue, "a", 1).await, std::slice::from_ref(&first));
     assert_eq!(run_of(&admin, &run).await.0.as_deref(), Some("a"));
     assert!(
         claim(&queue, "b", 1).await.is_empty(),
@@ -401,7 +401,7 @@ async fn the_first_runner_to_claim_a_bound_job_becomes_the_home() {
         [json!({"to": "a", "reason": "home"})]
     );
     passes.push(moved);
-    assert_eq!(claim(&queue, "a", 1).await, [second.clone()]);
+    assert_eq!(claim(&queue, "a", 1).await, std::slice::from_ref(&second));
 
     // b now has more free workers, and the third bound job still goes to a.
     join(&queue, "b", 4, RunnerState::Online).await;
@@ -560,7 +560,11 @@ async fn a_waiting_bound_job_raises_no_capacity_and_loses_one_it_held() {
     let run = admit(&admin).await;
     let waiting = insert_bound(&queue, runner_job(), &run).await;
     let raised = assign(&queue).await;
-    assert_eq!(raised.capacity_raised, [waiting.clone()], "no runner fits");
+    assert_eq!(
+        raised.capacity_raised,
+        std::slice::from_ref(&waiting),
+        "no runner fits"
+    );
     let held = capacity_of(&admin, &waiting).await;
     assert_eq!(held.len(), 1);
 
@@ -632,7 +636,11 @@ async fn a_session_cannot_take_a_bound_job_while_its_home_stands() {
         home_away(&queue, &admin, &run, away).await;
         assert_eq!(capacity_of(&admin, &bound).await.len(), 1, "{away:?}");
 
-        assert_eq!(list(&service).await, [twin.0.clone()], "{away:?}");
+        assert_eq!(
+            list(&service).await,
+            std::slice::from_ref(&twin.0),
+            "{away:?}"
+        );
         let events = pending_events(&queue, &GitHost::default(), &raised, &settings())
             .await
             .expect("the queue answers");
@@ -740,7 +748,11 @@ async fn continue_for_grants_no_bound_job_of_a_homed_run() {
         home_away(&queue, &admin, &run, away).await;
 
         let completed = complete_continued(&queue, fence).await;
-        assert_eq!(continued(&completed), [twin.clone()], "{away:?}");
+        assert_eq!(
+            continued(&completed),
+            std::slice::from_ref(&twin),
+            "{away:?}"
+        );
         assert_eq!(
             lease_of(&admin, &bound).await,
             ("JOB_STATUS_OPEN".to_owned(), None),
@@ -755,7 +767,10 @@ async fn a_session_takes_a_homeless_bound_job_and_sets_no_home() {
     let (_db, queue, _service, admin) = setup().await;
     let run = admit(&admin).await;
     let offered = insert_bound(&queue, runner_job(), &run).await;
-    assert_eq!(assign(&queue).await.capacity_raised, [offered.clone()]);
+    assert_eq!(
+        assign(&queue).await.capacity_raised,
+        std::slice::from_ref(&offered)
+    );
     let taken = take_offered(&queue, &offered).await;
     assert!(matches!(taken, OfferTake::Granted(_)), "{taken:?}");
     assert_eq!(run_of(&admin, &run).await.0, None, "a session sets no home");

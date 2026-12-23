@@ -808,6 +808,10 @@ async fn engine_run(admin: &Client, issue: u64, home: Option<&str>, active: bool
     RunId(row.get(0))
 }
 
+/// A bound-job fixture: its issue, the run it is bound to, and its assignment, a runner and how
+/// many seconds ago.
+type Fixture = (u64, Option<RunId>, Option<(&'static str, i64)>);
+
 /// The assigner's probe and candidate selection agree with the domain rules on bound jobs: a
 /// job bound to an active run with a home counts when it holds a `capacity` blocker, or when it
 /// is not on the home and the home fits as far as SQL sees; any other job, one of an ended run
@@ -866,7 +870,7 @@ async fn assign_candidates_match_the_domain_rules_on_bound_jobs() {
     // 10 bound with no home, on a dead runner. 11 bound to the ended run, unassigned. 12 bound
     // to the ended run, on another runner, fresh. 13 unbound, of the homed run's item, on
     // another runner, fresh. 14 and 15 the capacity jobs of 7 and 8.
-    let fixtures: [(u64, Option<RunId>, Option<(&str, i64)>); 14] = [
+    let fixtures: [Fixture; 14] = [
         (1, Some(on_live), None),
         (1, Some(on_live), Some(("live", 10))),
         (1, Some(on_live), Some(("live", 300))),
