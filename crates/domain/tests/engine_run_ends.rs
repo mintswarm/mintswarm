@@ -983,8 +983,8 @@ fn each_ending_settles_the_table_outcome_and_leaves_a_release_blocker() {
     assert_eq!(rematched.plan.closed, Some(RunEnding::Rematched));
     assert!(blocks_release(&rematched), "rematch");
 
-    // A `stop` without an `escalate` leaves its blocker to the cancel path (#1943), and a rematch
-    // with resources to undo stays open until the step's end phase has run their rewinds; only
+    // A `stop` without an `escalate` with resources to undo, and a rematch with them, stay open
+    // until the step's end phase has run their rewinds, and the stop's cancel path follows; only
     // their outcome is checked.
     let mut stopped = base.clone();
     stopped.resource("draft", "open_draft_pr", Owner::Frame(frame("i")));
@@ -1012,6 +1012,162 @@ fn each_ending_settles_the_table_outcome_and_leaves_a_release_blocker() {
     bare.exit_root("done");
     assert_eq!(bare.plan.closed, Some(RunEnding::Exit(outcome("done"))));
     assert!(!blocks_release(&bare), "root exit without a PR");
+}
+
+// ── A person's cancel and the cancel path ───────────────────────────────────────────────────
+
+/// A run of [`nested`] whose frames have all ended, stored as closing with `ending` and `heir`.
+fn closing_as(program: &CompiledProgram, ending: RunEnding, heir: Option<Owner>) -> Run<'_> {
+    let mut run = run_of_nested(program);
+    for id in ["root", "o", "i"] {
+        run.status(id, FrameStatus::Abandoned);
+    }
+    run.state.closing = Some(Closing {
+        ending,
+        heir,
+        worktree_lost: false,
+    });
+    run
+}
+
+#[test]
+fn a_cancel_stops_an_active_run() {
+    let program = nested();
+    let mut run = run_of_nested(&program);
+    run.rules(|rules, plan| rules.cancel(plan, true)).unwrap();
+    for id in ["root", "o", "i"] {
+        assert_eq!(run.status_of(id), FrameStatus::Abandoned, "{id}");
+    }
+    assert_eq!(
+        run.plan.closing,
+        Some(Closing {
+            ending: RunEnding::Stopped,
+            heir: None,
+            worktree_lost: true,
+        })
+    );
+    assert_eq!(run.plan.closed, None);
+}
+
+#[test]
+fn a_cancel_turns_a_rematch_into_a_stop_and_keeps_other_endings() {
+    let program = nested();
+    let mut rematched = closing_as(&program, RunEnding::Rematched, None);
+    rematched
+        .rules(|rules, plan| rules.cancel(plan, false))
+        .unwrap();
+    assert_eq!(
+        rematched.plan.closing,
+        Some(Closing {
+            ending: RunEnding::Stopped,
+            heir: None,
+            worktree_lost: false,
+        })
+    );
+    let heir = Owner::Interaction(job("escalation"));
+    for (ending, heir) in [
+        (RunEnding::Exit(outcome("done")), Some(Owner::WorkItem)),
+        (RunEnding::Failed, Some(heir)),
+        (RunEnding::Stopped, None),
+    ] {
+        let mut kept = closing_as(&program, ending.clone(), heir.clone());
+        kept.rules(|rules, plan| rules.cancel(plan, false)).unwrap();
+        assert_eq!(kept.plan, Plan::default(), "{ending:?}");
+        let receiver = kept.rules(|rules, plan| rules.receiver(plan));
+        let expected = match heir {
+            Some(Owner::Interaction(job)) => Owner::Interaction(JobRef::Live(job)),
+            _ => Owner::WorkItem,
+        };
+        assert_eq!(receiver, expected, "{ending:?}");
+        kept.rules(|rules, plan| rules.cancel(plan, true)).unwrap();
+        let closing = kept.plan.closing.as_ref().unwrap();
+        assert_eq!(closing.ending, ending);
+        assert!(closing.worktree_lost, "{ending:?}");
+    }
+}
+
+#[test]
+fn a_stop_with_nothing_left_plans_one_cancel_path_job_and_stays_open() {
+    let program = nested();
+    let mut run = run_of_nested(&program);
+    run.rules(|rules, plan| rules.stop(plan)).unwrap();
+    let closed = run.rules(|rules, plan| rules.close(plan)).unwrap();
+    assert!(!closed);
+    assert_eq!(run.plan.closed, None);
+    assert_eq!(run.plan.jobs, [new_job(PlannedWork::CancelPath)]);
+    assert_eq!(run.plan.edges, [into_release(0, EdgeReason::Pipeline)]);
+    // A second close in the same plan plans none.
+    let closed = run.rules(|rules, plan| rules.close(plan)).unwrap();
+    assert!(!closed);
+    assert_eq!(run.plan.jobs.len(), 1);
+
+    // With the cancel path's job live, the closing rule plans no other.
+    let mut live = closing_as(&program, RunEnding::Stopped, None);
+    live.live("cancel", false, LiveWork::CancelPath, &[]);
+    let closed = live.rules(|rules, plan| rules.close(plan)).unwrap();
+    assert!(!closed);
+    assert_eq!(live.plan, Plan::default());
+
+    // With something left to undo, it plans no job yet.
+    let mut owed = closing_as(&program, RunEnding::Stopped, None);
+    owed.resource("draft", "open_draft_pr", Owner::Frame(frame("i")));
+    let closed = owed.rules(|rules, plan| rules.close(plan)).unwrap();
+    assert!(!closed);
+    assert_eq!(owed.plan, Plan::default());
+}
+
+#[test]
+fn the_cancel_paths_end_retires_what_the_item_owns_and_closes_as_stopped() {
+    let program = nested();
+    let mut run = closing_as(&program, RunEnding::Stopped, None);
+    run.resource("pr", "open_draft_pr", Owner::WorkItem)
+        .resource("tickets", "file_tickets", Owner::WorkItem)
+        .live("cancel", false, LiveWork::CancelPath, &[])
+        .live("await", false, LiveWork::AwaitMerged, &[])
+        .live("prepare", false, LiveWork::Prepare, &[]);
+    run.finished = Some(job("cancel"));
+    let given_up = run.clone();
+
+    run.rules(|rules, plan| rules.cancelled(plan, false))
+        .unwrap();
+    assert_eq!(
+        run.plan.retired,
+        [
+            ResourceId("pr".to_owned()),
+            ResourceId("tickets".to_owned())
+        ]
+    );
+    assert_eq!(run.deletions(), withdrawn(&["await", "prepare"]));
+    assert_eq!(
+        run.plan.jobs,
+        [new_job(PlannedWork::Cancelled { left: Vec::new() })]
+    );
+    assert_eq!(run.plan.edges, [into_release(0, EdgeReason::Interaction)]);
+    assert_eq!(run.plan.closed, Some(RunEnding::Stopped));
+    assert!(!run.plan.clear_pins);
+
+    // Given up, it retires nothing, and the interaction names what the item still owns.
+    let mut given_up = given_up;
+    given_up
+        .rules(|rules, plan| rules.cancelled(plan, true))
+        .unwrap();
+    assert!(given_up.plan.retired.is_empty());
+    assert_eq!(given_up.deletions(), withdrawn(&["await", "prepare"]));
+    assert_eq!(
+        given_up.plan.jobs,
+        [new_job(PlannedWork::Cancelled {
+            left: vec![
+                ResourceId("pr".to_owned()),
+                ResourceId("tickets".to_owned())
+            ],
+        })]
+    );
+    assert_eq!(given_up.plan.closed, Some(RunEnding::Stopped));
+
+    // A run that is not closing is refused.
+    let mut active = run_of_nested(&program);
+    let refused = active.rules(|rules, plan| rules.cancelled(plan, false));
+    assert_eq!(refused, Err(EndingError::NotClosing));
 }
 
 // ── Refusals and the closing rule ────────────────────────────────────────────────────────────
