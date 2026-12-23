@@ -1437,7 +1437,8 @@ impl PgJobQueue {
     }
 
     /// [`PgJobQueue::bind_run`] in the caller's locked transaction `tx`: the call the engine
-    /// writer makes for the bound jobs it inserts, and an admission for its run's `prepare`.
+    /// writer makes for the bound jobs it inserts. An admission is to make it for its run's
+    /// `prepare` (planned, #1945).
     pub(crate) async fn bind_run_in(
         tx: &LockedTx,
         jobs: &[JobId],
