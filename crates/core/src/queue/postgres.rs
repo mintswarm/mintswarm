@@ -506,8 +506,9 @@ impl PgJobQueue {
     /// `ticket_drafts` table of `20261216201304_ticket_drafts`, the `run_revisions.revision_id`
     /// column of `20261216152253_run_revision_facts`, which the review log reads, the `asks`,
     /// `interactions` and `interaction_outcomes` tables of `20261219165617_interaction_records`,
-    /// the `work_item_pins.policy_sha256` column of `20261220101921_pin_policy`, the jobs'
-    /// statuses stored by their generated `job/v1` names, and the
+    /// the `work_item_pins.policy_sha256` column of `20261220101921_pin_policy`, the
+    /// `jobs.bound_run` column of `20261223122944_job_bound_run`, which the assigner, the claim
+    /// and the offer rule read, the jobs' statuses stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.
