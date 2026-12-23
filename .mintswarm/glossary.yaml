@@ -3590,3 +3590,14 @@ terms:
     kind: "project"
     see: ["pipeline run", "pin"]
     refs: ["docs/architecture/projects.md#pins"]
+
+  - term: "affinity grace"
+    definition: >-
+      How long a bound job waits for its run's home runner when the home is not live, or is live
+      but paused, draining or without a capability the job needs, counted on the control plane's
+      clock from the moment the assigner first finds the home away. Once it has passed, and
+      another live runner fits the job, the run is reported as having lost its home. A busy
+      home, and one held back only by its throttle or its budget, is waited for without limit.
+    kind: "project"
+    see: ["bound job", "home runner", "failover restart"]
+    refs: ["docs/architecture/job-queue.md#assignment"]
