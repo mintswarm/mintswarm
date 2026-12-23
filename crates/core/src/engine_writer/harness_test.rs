@@ -2,6 +2,9 @@
 //! program compiled from inline YAML and put in [`MemoryBlobs`], a run admitted and entered
 //! through the writer, and a driver that ends the ready call jobs through it by their call site.
 //!
+//! [`World::pinned`] gives a world whose item is pinned but has no run, for the entry write, and
+//! [`World::store_pins`] stores the item's pins with their rows and program.
+//!
 //! [`World::rebuild`] drops the writer and builds another over the same database, [`World::dump`]
 //! reads every table the writer writes, and [`World::check`] is run after every commit: `release`
 //! is not ready while the run is active, and no resource of the item names a job that is gone.
@@ -10,6 +13,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_config::Pins;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::engine::{
     Entered, Entry, IssueFacts, JobResult, LineageRun, LiveWork, NewResource, Owner, Plan,
@@ -17,6 +21,7 @@ use mintswarm_domain::engine::{
 };
 use mintswarm_domain::ids::{
     AttemptId, Fence, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RevId, RunnerId,
+    WorkItemId,
 };
 use mintswarm_domain::interaction::Answerer;
 use mintswarm_domain::ownership::Client as PersonClient;
@@ -38,6 +43,7 @@ use super::resolve::Finished;
 use super::{EngineWriter, Finish, WriterError, Written};
 use crate::blob::{BlobStore, MemoryBlobs};
 use crate::migrations;
+use crate::pins::{ConfigRow, ItemPins, PgPins};
 use crate::queue::{ChargedJob, ItemJobs, PgJobQueue};
 use crate::runs::{self, NewRun, OwnerKey, PgRuns, SubjectKind, TriggerKind};
 use crate::testing::pg::{self, TestDatabase};
@@ -207,6 +213,53 @@ impl World {
 
     /// A world whose run is admitted and entered, its `prepare` still live.
     pub(super) async fn admitted(definitions: &str) -> World {
+        let (mut world, pin) = World::fresh(definitions).await;
+        world.enter(&pin, Vec::new(), "p", &[]).await;
+        world
+    }
+
+    /// A world with no run whose work item has its `prepare`, its `release` and a `pin` that names
+    /// no run, for the entry write; the item has no pins until [`World::store_pins`].
+    pub(super) async fn pinned(definitions: &str) -> World {
+        World::fresh(definitions).await.0
+    }
+
+    /// Stores the work item's pins, replacing any, with `rows` and the sha256 of `program`, whose
+    /// canonical bytes go into the writer's blob store.
+    pub(super) async fn store_pins(&self, rows: Vec<ConfigRow>, program: Option<&CompiledProgram>) {
+        if let Some(program) = program {
+            self.writer
+                .blobs()
+                .put(&program.sha256(), &program.canonical_bytes())
+                .await
+                .expect("the program is stored");
+        }
+        let id: i64 = self
+            .admin
+            .query_one("SELECT id FROM mintswarm.work_items", &[])
+            .await
+            .expect("the work item is stored")
+            .get(0);
+        let pins = ItemPins {
+            bases: BTreeMap::new(),
+            pins: Pins {
+                definitions: RevId("a".repeat(40)),
+                settings: RevId("b".repeat(40)),
+            },
+            rows,
+            program: program.map(CompiledProgram::sha256),
+            policy: None,
+        };
+        let written = PgPins::new(self.queue.clone())
+            .repin(&WorkItemId(id.to_string()), &pins)
+            .await
+            .expect("the pins are stored");
+        assert!(written, "the work item is there");
+    }
+
+    /// A world with no run, whose item has its `prepare`, its `release` and a `pin` with an empty
+    /// payload, which it gives.
+    async fn fresh(definitions: &str) -> (World, JobId) {
         let (db, _) = pg::migrated_database(migrations::embedded())
             .await
             .expect("the test database is migrated");
@@ -238,7 +291,7 @@ impl World {
             item_job(Kind::Job(JobKind::Pin), Executor::Plane, json!({})),
         )
         .await;
-        let mut world = World {
+        let world = World {
             db,
             queue,
             admin,
@@ -247,8 +300,7 @@ impl World {
             run: runs::RunId(uuid::Uuid::nil()),
             visits: BTreeMap::new(),
         };
-        world.enter(&pin, Vec::new(), "p", &[]).await;
-        world
+        (world, pin)
     }
 
     /// Admits a run of `pipeline` with `lineage` and enters it through `engine::entry` in the plan

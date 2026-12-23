@@ -6,11 +6,16 @@
 //! ([`load_previous_in`]). It seeds the revision ids, by run and key, of the run, of every run of
 //! its lineage and of its opening run, so that a result's revisions read back whichever run they
 //! are of.
+//!
+//! [`load_entry_in`] loads what entry reads instead: the state of a run not admitted yet, under the
+//! id its writer minted, with the work item's resources and live jobs, the run a rematch ended and
+//! that run's lineage.
 
 use std::collections::HashMap;
 
-use mintswarm_domain::engine::{PreviousRun, RevisionRef, RunState};
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
+use mintswarm_domain::engine::{LineageRun, LiveJob, PreviousRun, RevisionRef, RunState};
+use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunId};
+use mintswarm_domain::pipeline::Name;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::Job;
 use mintswarm_proto::job::v1::InteractionKind;
@@ -18,7 +23,8 @@ use serde_json::Value;
 
 use super::WriterError;
 use super::convert::{
-    RevisionIds, closing_of, frame_of, live_job, resource_of, result_of, revision_of, run_id,
+    ConvertError, RevisionIds, closing_of, frame_of, live_job, resource_of, result_of, revision_of,
+    run_id,
 };
 use crate::queue::{ItemJobs, LockedTx, PgJobQueue};
 use crate::runs::{self, PgRuns, RunRow};
@@ -69,29 +75,7 @@ pub(crate) async fn load_in(
         .filter(|value| !value.is_null())
         .map(closing_of)
         .transpose()?;
-    let interactions: Vec<JobId> = item
-        .jobs
-        .iter()
-        .filter(|job| matches!(job.kind, Kind::Interaction(_)))
-        .map(|job| job.id.clone())
-        .collect();
-    let runs = PgJobQueue::interaction_runs_in(tx, &interactions).await?;
-    let mut jobs = Vec::new();
-    for job in &item.jobs {
-        let subject = match job.kind {
-            Kind::Interaction(InteractionKind::Escalation) => {
-                PgJobQueue::escalation_subject_in(tx, &job.id).await?
-            }
-            _ => None,
-        };
-        jobs.push(live_job(
-            job,
-            &id,
-            runs.get(&job.id),
-            &item.edges,
-            subject.as_ref(),
-        )?);
-    }
+    let jobs = live_jobs_in(tx, &item, &id).await?;
     let previous = match run.run.lineage.last() {
         Some(rematched) => Some(load_previous_in(tx, *rematched, &mut ids).await?),
         None => None,
@@ -110,7 +94,110 @@ pub(crate) async fn load_in(
         jobs,
         previous,
     };
-    Ok(Loaded {
+    Ok(loaded(state, opening, ids, item))
+}
+
+/// The state of the run `run`, minted by the entry's writer and not admitted yet, for the work
+/// item of `project` and `issue`, whose live jobs are `item`, with the run lineage the entry
+/// extends.
+///
+/// The state has no frame, revision or result, and holds the item's resources and live jobs. With
+/// `rematched`, the run a rematch ended, which must be stored ([`WriterError::UnknownRun`]
+/// otherwise), it is the state's previous run, and the lineage is that run's stored lineage, each
+/// run with its stored pipeline; the revision ids of each go into the loaded ids. Without one the
+/// previous run is `None` and the lineage empty, whatever earlier runs of the item ended with.
+pub(crate) async fn load_entry_in(
+    tx: &LockedTx,
+    run: runs::RunId,
+    item: ItemJobs,
+    project: &ProjectId,
+    issue: &IssueNumber,
+    rematched: Option<runs::RunId>,
+) -> Result<(Loaded, Vec<LineageRun>), WriterError> {
+    let id = run_id(run);
+    let mut ids = RevisionIds::default();
+    let mut lineage = Vec::new();
+    let previous = match rematched {
+        Some(rematched) => {
+            let row = PgRuns::run_in(tx, rematched)
+                .await?
+                .ok_or(WriterError::UnknownRun(rematched))?;
+            for earlier in &row.run.lineage {
+                let stored = PgRuns::run_in(tx, *earlier)
+                    .await?
+                    .ok_or(WriterError::UnknownRun(*earlier))?;
+                let pipeline = Name::parse(&stored.run.pipeline)
+                    .map_err(|_| ConvertError(format!("pipeline {:?}", stored.run.pipeline)))?;
+                seed_in(tx, *earlier, &mut ids).await?;
+                lineage.push(LineageRun {
+                    run: run_id(*earlier),
+                    pipeline,
+                });
+            }
+            Some(load_previous_in(tx, rematched, &mut ids).await?)
+        }
+        None => None,
+    };
+    let resources = PgRuns::resources_in(tx, project, issue)
+        .await?
+        .iter()
+        .map(resource_of)
+        .collect();
+    let jobs = live_jobs_in(tx, &item, &id).await?;
+    let state = RunState {
+        run: id,
+        closing: None,
+        frames: Vec::new(),
+        revisions: Vec::new(),
+        resources,
+        results: Vec::new(),
+        jobs,
+        previous,
+    };
+    Ok((loaded(state, None, ids, item), lineage))
+}
+
+/// The engine's live jobs of `item` for the run `run`, with the run each interaction's record
+/// names and each escalation's cause.
+async fn live_jobs_in(
+    tx: &LockedTx,
+    item: &ItemJobs,
+    run: &RunId,
+) -> Result<Vec<LiveJob>, WriterError> {
+    let interactions: Vec<JobId> = item
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.kind, Kind::Interaction(_)))
+        .map(|job| job.id.clone())
+        .collect();
+    let runs = PgJobQueue::interaction_runs_in(tx, &interactions).await?;
+    let mut jobs = Vec::new();
+    for job in &item.jobs {
+        let subject = match job.kind {
+            Kind::Interaction(InteractionKind::Escalation) => {
+                PgJobQueue::escalation_subject_in(tx, &job.id).await?
+            }
+            _ => None,
+        };
+        jobs.push(live_job(
+            job,
+            run,
+            runs.get(&job.id),
+            &item.edges,
+            subject.as_ref(),
+        )?);
+    }
+    Ok(jobs)
+}
+
+/// What the loader gives for `state`, with the item's jobs by id.
+fn loaded(
+    state: RunState,
+    opening: Option<PreviousRun>,
+    ids: RevisionIds,
+    item: ItemJobs,
+) -> Loaded {
+    Loaded {
         state,
         opening,
         ids,
@@ -120,7 +207,7 @@ pub(crate) async fn load_in(
             .map(|job| (job.id.clone(), job.clone()))
             .collect(),
         item,
-    })
+    }
 }
 
 /// The frames of `run` with their counters, and its revisions, whose ids go into `ids`.

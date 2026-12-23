@@ -619,6 +619,16 @@ pub(crate) fn pin_payload(rematched: Option<&RunId>) -> Value {
     }
 }
 
+/// The run a `pin`'s payload names, as [`pin_payload`] writes it: the run a rematch ended, or
+/// `None` for a payload without one. A `rematched` value that is no hyphenated run id is refused.
+pub(crate) fn rematched_of(payload: &Value) -> Result<Option<runs::RunId>, ConvertError> {
+    match payload.get("rematched") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(run)) => uuid(run, "rematched run").map(|id| Some(runs::RunId(id))),
+        Some(other) => Err(bad(format!("rematched run {other}"))),
+    }
+}
+
 /// The closing value of `closing` as the run's row keeps it.
 pub(crate) fn closing_value(closing: &Closing) -> Value {
     to_json!(closing)

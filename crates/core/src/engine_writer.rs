@@ -18,6 +18,12 @@
 //! Nothing is written for an answer that is refused, a run that is closing or an item without an
 //! active run: the transaction rolls back. Every error rolls it back too.
 //!
+//! [`EngineWriter::enter`] ends a work item's leased `pin` with what `engine::entry` gives, in one
+//! locked transaction of its own ([`enter`]): it admits the run and writes its root frame and first
+//! jobs, writes an escalation, or deletes the item's `prepare` and `release`, and re-pins an item
+//! whose pins do not cover its program. It takes the issue's facts as a value, read beforehand, and
+//! reads no tracker and no repository.
+//!
 //! Only tests call the writer until #1253: the assigner and the executors would pick up the jobs
 //! it inserts.
 
@@ -25,6 +31,9 @@ mod apply;
 mod convert;
 #[cfg(test)]
 mod convert_test;
+mod enter;
+#[cfg(all(test, feature = "pg-tests"))]
+mod entry_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod harness_test;
 mod load;
@@ -40,8 +49,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use mintswarm_domain::engine::{
-    EscalationAnswer, Finished as StepInput, JobEnd, JobResult, LiveWork, PlaneTime, Planned,
-    StepError, due, step,
+    EntryError, EscalationAnswer, Finished as StepInput, JobEnd, JobResult, LiveWork, PlaneTime,
+    Planned, StepError, due, step,
 };
 use mintswarm_domain::ids::{Fence, InteractionId, IssueNumber, JobId, ProjectId, ResourceId};
 use mintswarm_domain::interaction::AnswerRefusal;
@@ -56,7 +65,7 @@ use mintswarm_proto::job::v1::InteractionKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
-use self::apply::{Applied, EndOf, Target, apply};
+use self::apply::{Applied, Authority, EndOf, Target, apply};
 use self::convert::{CallPayload, ConvertError, is_call};
 use self::load::{Loaded, load_in};
 use self::resolve::{Context, Finished, Refusal, resolve};
@@ -202,6 +211,21 @@ pub(crate) enum WriterError {
     /// The answered interaction's record is of another work item.
     #[error("the interaction {0:?} is of another work item")]
     OtherItem(InteractionId),
+    /// The work item of a `pin` that entry ends has no pins.
+    #[error("the work item has no pins")]
+    NoPins,
+    /// Another run owns the work item's key, so entry admits no run.
+    #[error("another run owns the work item")]
+    Owned,
+    /// The run entry refuses.
+    #[error("the run entry refuses")]
+    Entry(#[source] EntryError),
+    /// A write that only a run makes, in a plan that admits none.
+    #[error("the {0} write needs a run, and the plan admits none")]
+    NoRun(&'static str),
+    /// A run the write reads is not stored.
+    #[error("the run {0:?} is not stored")]
+    UnknownRun(crate::runs::RunId),
 }
 
 impl From<PgJobQueueError> for WriterError {
@@ -275,7 +299,8 @@ impl<B: BlobStore> EngineWriter<B> {
     }
 
     /// Writes what `finish` says has finished for the work item of `project` and `issue`, with
-    /// the plan the step gives for it, in one locked transaction.
+    /// the plan the step gives for it, in one locked transaction. It writes to the item's active
+    /// run; the end of a `pin`, which starts one, is [`EngineWriter::enter`]'s.
     pub(crate) async fn write(
         &self,
         project: &ProjectId,
@@ -350,8 +375,10 @@ impl<B: BlobStore> EngineWriter<B> {
         self.write_plan_in(
             tx,
             Scope {
-                run: &run,
-                fence: &fence,
+                authority: Authority::Run {
+                    run: &run,
+                    fence: &fence,
+                },
                 project,
                 issue,
             },
@@ -364,8 +391,8 @@ impl<B: BlobStore> EngineWriter<B> {
         .await
     }
 
-    /// Resolves and applies `plan` for the run of `scope`, loaded as `loaded`, with `finished`
-    /// ending as `end` says, then makes the continued grants.
+    /// Resolves and applies `plan` under the authority of `scope`, for the run loaded as
+    /// `loaded`, with `finished` ending as `end` says, then makes the continued grants.
     #[expect(
         clippy::too_many_arguments,
         reason = "the parts of one write, each read once"
@@ -381,8 +408,7 @@ impl<B: BlobStore> EngineWriter<B> {
         end: EndOf,
     ) -> Result<Ending, WriterError> {
         let Scope {
-            run,
-            fence,
+            authority,
             project,
             issue,
         } = scope;
@@ -403,6 +429,7 @@ impl<B: BlobStore> EngineWriter<B> {
             finished: &finished,
             bases: bases.as_ref(),
             item: (project, issue),
+            admitted: matches!(authority, Authority::Run { .. }),
         };
         let writes = match resolve(plan, &context, &self.blobs).await? {
             Ok(writes) => writes,
@@ -411,8 +438,7 @@ impl<B: BlobStore> EngineWriter<B> {
             }
         };
         let target = Target {
-            run,
-            fence,
+            authority,
             project,
             issue,
             item: &loaded.item,
@@ -458,8 +484,7 @@ impl<B: BlobStore> EngineWriter<B> {
             let item = PgJobQueue::item_jobs_in(&tx, project, issue).await?;
             let mut loaded = load_in(&tx, &run, item, project, issue).await?;
             let target = Target {
-                run: &run,
-                fence,
+                authority: Authority::Run { run: &run, fence },
                 project,
                 issue,
                 item: &loaded.item,
@@ -498,8 +523,10 @@ impl<B: BlobStore> EngineWriter<B> {
             let mut loaded = load_in(&tx, &run, item, project, issue).await?;
             let plan = make(&program, &loaded);
             let scope = Scope {
-                run: &run,
-                fence: &fence,
+                authority: Authority::Run {
+                    run: &run,
+                    fence: &fence,
+                },
                 project,
                 issue,
             };
@@ -777,11 +804,10 @@ impl<B: BlobStore> EngineWriter<B> {
     }
 }
 
-/// The run a write goes to, with its fence and work item.
+/// What a write is made under, and its work item.
 #[derive(Clone, Copy)]
 struct Scope<'a> {
-    run: &'a crate::runs::RunRow,
-    fence: &'a crate::runs::RunFence,
+    authority: Authority<'a>,
     project: &'a ProjectId,
     issue: &'a IssueNumber,
 }

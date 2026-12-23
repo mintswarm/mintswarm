@@ -2,7 +2,8 @@
 //! rows a run writes and the `prepare` it releases, absent stage files, rate limits and missing
 //! documents that leave the item `queued` with nothing written, the program's sha256 and the
 //! refused definitions, config pushed after pinning, re-pinning, the plane's clock, deletion
-//! with the work item, and the pins and pin program migrations.
+//! with the work item, the definitions digest of the rows read back, and the pins and pin
+//! program migrations.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -13,12 +14,12 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::STAGE_FILES;
-use mintswarm_core::blob::{BlobStore, PgBlobs};
+use mintswarm_core::blob::{BlobStore, MemoryBlobs, PgBlobs};
 use mintswarm_core::executor::pin::{GRANT_DROPPED, PIN_FAILED, PinHandler};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
 use mintswarm_core::job_log::{JobEvents, PgJobLog, PgJobLogError};
 use mintswarm_core::migrations;
-use mintswarm_core::pins::{ItemPins, PgPins, PgPinsError, pin_item};
+use mintswarm_core::pins::{ItemPins, PgPins, PgPinsError, definitions_digest, pin_item};
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::host::FakeHost;
@@ -1528,4 +1529,47 @@ async fn an_item_with_an_invalid_policy_waits_and_pins_itself_once_it_is_fixed()
     assert_eq!(setup.stored(&item).await, (1, 1, PINNED_ROWS));
     assert!(setup.policy_column(&item).await.is_some());
     assert_eq!(setup.bodies(GRANT_DROPPED).await.len(), 2);
+}
+
+#[tokio::test]
+async fn the_rows_read_back_give_the_digest_of_the_rows_written() {
+    let setup = Setup::new().await;
+    let jobs = setup.enter(1).await;
+    let item = setup.item_of(&jobs[0]).await;
+    let host = FakeHost::new();
+    serve_program_on(
+        &host,
+        BASE,
+        SETTINGS_HEAD,
+        SETTINGS,
+        "judged",
+        VERDICT_PIPELINE,
+    );
+    let mut pins = pin_item(&host, &project_record(), &MemoryBlobs::new())
+        .await
+        .expect("the item pins")
+        .pins;
+    let written = definitions_digest(&pins.rows);
+    // Built out of the stored order.
+    pins.rows.reverse();
+    assert!(
+        setup
+            .pins
+            .insert(&item, &pins)
+            .await
+            .expect("the pins are stored")
+    );
+    let read = setup
+        .pins
+        .get(&item)
+        .await
+        .expect("the pins read")
+        .expect("the item is pinned");
+    assert_ne!(
+        read.rows, pins.rows,
+        "the rows read back in the stored order"
+    );
+    assert_eq!(read.rows.len(), pins.rows.len());
+    assert_eq!(definitions_digest(&read.rows), written);
+    assert_eq!(definitions_digest(&pins.rows), written);
 }

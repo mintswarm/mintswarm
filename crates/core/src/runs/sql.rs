@@ -15,7 +15,8 @@
 //!   neither is [`CLAIM_HOME`], the claim's home write: a runner's claim runs under the queue's
 //!   lock with no run fence, and sets the home of the homeless active runs whose bound jobs it
 //!   granted. The engine writer runs under the same lock, so the home it loaded cannot change
-//!   under it.
+//!   under it. Nor is [`MOVE_ITEM_RESOURCE`], the item-scoped move made for no run, which writes
+//!   only while no run owns the item's key.
 //! - Jsonb values are bound as text and read back as text, so the plane never interprets them.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
@@ -324,6 +325,26 @@ pub(super) const MOVE_RESOURCE: &str = concat!(
     fenced_flags!()
 );
 
+/// Moves resource `$3`, which the work item of project `$1` and issue `$2` owns, to the live
+/// interaction job `$4` of the same work item, when no run owns the item's key in any group:
+/// the item-scoped write, made for no run, of an escalation that entry plans. It returns whether
+/// a run owns the key, whether the resource and the job were found, and whether it wrote.
+pub(super) const MOVE_ITEM_RESOURCE: &str = "WITH owned AS (SELECT 1 FROM mintswarm.work_item_owner o \
+     WHERE o.project_id = $1::text AND o.subject_kind = 'work_item' \
+     AND o.subject_number = $2::bigint AND o.run_id IS NOT NULL), \
+     target AS (SELECT s.resource_id FROM mintswarm.run_resources s \
+     WHERE s.resource_id = $3::uuid AND s.owner_kind = 'work_item' \
+     AND s.project_id = $1::text AND s.issue = $2::bigint \
+     AND EXISTS (SELECT 1 FROM mintswarm.jobs j JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+     WHERE j.id = $4::bigint AND starts_with(j.kind, 'INTERACTION_KIND_') \
+     AND w.project_id = $1::text AND w.issue = $2::bigint)), \
+     written AS (UPDATE mintswarm.run_resources s SET owner_kind = 'interaction', \
+     owner_frame = NULL, owner_interaction = $4::bigint \
+     FROM target t WHERE s.resource_id = t.resource_id AND NOT EXISTS (SELECT 1 FROM owned) \
+     RETURNING 1) \
+     SELECT EXISTS (SELECT 1 FROM owned), EXISTS (SELECT 1 FROM target), \
+     EXISTS (SELECT 1 FROM written)";
+
 /// Deletes resource `$7`, when a frame of the fenced run owns it, or the run's work item does.
 /// It deletes only through the target and the owner, so a row the run may not retire is never
 /// deleted, not even until a rollback.
@@ -523,6 +544,7 @@ const ALL: &[&str] = &[
     INSERT_RESULT,
     INSERT_RESOURCE,
     MOVE_RESOURCE,
+    MOVE_ITEM_RESOURCE,
     RETIRE_RESOURCE,
     NEWEST_PENDING,
     INSERT_PENDING,
@@ -545,8 +567,8 @@ const ALL: &[&str] = &[
 mod tests {
     use super::{
         ALL, CLAIM_HOME, DROP_PENDING, GRANT, INSERT_FRAME, INSERT_PENDING, INSERT_RESOURCE,
-        INSERT_RESULT, INSERT_REVISION, INSERT_RUN, MOVE_RESOURCE, RAISE_LIMIT, RELEASE,
-        RETIRE_RESOURCE, SET_CLOSING, SET_COUNTER, SET_VALIDITY, UPDATE_FRAME, UPDATE_RUN,
+        INSERT_RESULT, INSERT_REVISION, INSERT_RUN, MOVE_ITEM_RESOURCE, MOVE_RESOURCE, RAISE_LIMIT,
+        RELEASE, RETIRE_RESOURCE, SET_CLOSING, SET_COUNTER, SET_VALIDITY, UPDATE_FRAME, UPDATE_RUN,
     };
 
     /// The statements that stamp a row.
@@ -594,6 +616,8 @@ mod tests {
         INSERT_PENDING,
         DROP_PENDING,
         CLAIM_HOME,
+        // The item-scoped write, refused while a run owns the item's key.
+        MOVE_ITEM_RESOURCE,
     ];
 
     /// Whether `text` writes a row.

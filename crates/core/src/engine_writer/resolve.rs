@@ -247,6 +247,9 @@ pub(crate) struct Context<'a> {
         &'a mintswarm_domain::ids::ProjectId,
         &'a mintswarm_domain::ids::IssueNumber,
     ),
+    /// Whether the loaded run is admitted: false for an entry plan that admits none, whose
+    /// interaction records name no run.
+    pub(crate) admitted: bool,
 }
 
 /// What the resolver refuses as the finished job's output, before anything is written.
@@ -824,7 +827,9 @@ fn insert(
     let state = &context.loaded.state;
     let run = &state.run;
     let record = |subject: Value, call_path: Option<String>| NewInteraction {
-        run: Some(mintswarm_domain::ids::RunId(run.0.clone())),
+        run: context
+            .admitted
+            .then(|| mintswarm_domain::ids::RunId(run.0.clone())),
         call_path,
         subject,
         ..NewInteraction::default()
