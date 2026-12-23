@@ -1377,7 +1377,7 @@ fn lost_homes_waits_for_the_grace() {
     // An unseen home counts as away too.
     assert_eq!(lost_homes(&[waiting(true)], &[presence("b")]).len(), 1);
     // No other fitter: no report.
-    assert!(lost_homes(&[waiting(true)], &[draining.clone()]).is_empty());
+    assert!(lost_homes(&[waiting(true)], std::slice::from_ref(&draining)).is_empty());
     // A throttled other runner does not fit, so it does not count.
     let throttled = RunnerPresence {
         throttled: true,
