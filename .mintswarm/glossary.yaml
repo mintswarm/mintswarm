@@ -3517,3 +3517,33 @@ terms:
     kind: "project"
     see: ["home runner", "pipeline run"]
     refs: ["docs/architecture/job-queue.md#assignment"]
+
+  - term: "conformance suite"
+    definition: >-
+      The cases of the scenario list that the PlaneLink trait can show, run against any
+      PlaneLink implementation through the ConformanceTarget it provides, on a fresh target per
+      case. The suite plays the runner and proves only the link's side.
+    kind: "project"
+    see: ["plane link", "scenario list", "transport-only scenario"]
+    refs: ["crates/proto/src/fakes/conformance.rs"]
+    symbols: ["ConformanceTarget", "LINK_LEVEL"]
+
+  - term: "scenario list"
+    definition: >-
+      The protocol's fixed, ordered list of named scenarios, each a sequence of actions, faults
+      and expectations, which the fakes, the conformance suite and the runner's link are run
+      against.
+    kind: "project"
+    see: ["conformance suite", "fake plane", "fake runner"]
+    refs: ["crates/proto/src/fakes/scenarios.rs"]
+    symbols: ["SCENARIOS"]
+
+  - term: "transport-only scenario"
+    definition: >-
+      A scenario of the scenario list with a step below the PlaneLink trait, inside a remote
+      link's transport, so the conformance suite cannot run it: superseded_stream, seq_gap,
+      need_blobs and token_refresh.
+    kind: "project"
+    see: ["scenario list", "conformance suite"]
+    refs: ["crates/proto/src/fakes/conformance.rs"]
+    symbols: ["is_transport_only"]
