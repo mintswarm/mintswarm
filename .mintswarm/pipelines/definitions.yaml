@@ -65,6 +65,7 @@ agents:
     capabilities: [read, search, shell]
     fragments:
       - "pipelines/agents/review.md"
+      - "pipelines/fragments/dependency-review.md"
       - "pipelines/fragments/memories.md"
       - "pipelines/fragments/outputs.md"
       - "pipelines/fragments/glossary-review.md"
