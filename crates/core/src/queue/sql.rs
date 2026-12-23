@@ -779,6 +779,10 @@ pub(super) const REOPEN: &str = concat!(
 pub(super) const REPLACE_PAYLOAD: &str =
     "UPDATE mintswarm.jobs SET payload = $2::text::jsonb WHERE id = $1";
 
+/// The interaction jobs among `$1` whose records name a run, with that run.
+pub(super) const INTERACTION_RUNS: &str = "SELECT job_id, run_id FROM mintswarm.interactions \
+     WHERE job_id = ANY($1::bigint[]) AND run_id IS NOT NULL";
+
 /// The record's subject and the payload of the escalation job `$1`; no row for a job that is gone
 /// or of another kind.
 pub(super) const ESCALATION: &str = "SELECT i.subject::text, j.payload::text \

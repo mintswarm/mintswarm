@@ -69,6 +69,13 @@ pub(crate) async fn load_in(
         .filter(|value| !value.is_null())
         .map(closing_of)
         .transpose()?;
+    let interactions: Vec<JobId> = item
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.kind, Kind::Interaction(_)))
+        .map(|job| job.id.clone())
+        .collect();
+    let runs = PgJobQueue::interaction_runs_in(tx, &interactions).await?;
     let mut jobs = Vec::new();
     for job in &item.jobs {
         let subject = match job.kind {
@@ -77,7 +84,13 @@ pub(crate) async fn load_in(
             }
             _ => None,
         };
-        jobs.push(live_job(job, &id, &item.edges, subject.as_ref())?);
+        jobs.push(live_job(
+            job,
+            &id,
+            runs.get(&job.id),
+            &item.edges,
+            subject.as_ref(),
+        )?);
     }
     let previous = match run.run.lineage.last() {
         Some(rematched) => Some(load_previous_in(tx, *rematched, &mut ids).await?),

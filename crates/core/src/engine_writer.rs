@@ -199,6 +199,9 @@ pub(crate) enum WriterError {
     /// A document of an output does not read, and no attempt holds the output.
     #[error("a document does not read: {0}")]
     Document(String),
+    /// The answered interaction's record is of another work item.
+    #[error("the interaction {0:?} is of another work item")]
+    OtherItem(InteractionId),
 }
 
 impl From<PgJobQueueError> for WriterError {
@@ -329,9 +332,9 @@ impl<B: BlobStore> EngineWriter<B> {
         let program = self.program(&run.run.program_sha256).await?;
         let item = PgJobQueue::item_jobs_in(tx, project, issue).await?;
         let mut loaded = load_in(tx, &run, item, project, issue).await?;
-        let input = match self.input(tx, &loaded, finish).await? {
+        let input = match self.input(tx, &loaded, (project, issue), finish).await? {
             Ok(input) => input,
-            Err(refusal) => return Ok(Ending::Rollback(Written::Refused(refusal))),
+            Err(written) => return Ok(Ending::Rollback(written)),
         };
         let planned = step(
             &program,
@@ -536,14 +539,16 @@ impl<B: BlobStore> EngineWriter<B> {
         Ok(Ending::Commit(Written::OutputFailed(decided)))
     }
 
-    /// The step's input for `finish`, with what the resolver and the apply phase need of it; the
-    /// refusal of an answer the interaction does not take.
+    /// The step's input for `finish`, with what the resolver and the apply phase need of it; or
+    /// what the write gives, rolled back: the refusal of an answer the interaction does not take,
+    /// and no active run for an interaction that a run other than the loaded one opened.
     async fn input(
         &self,
         tx: &LockedTx,
         loaded: &Loaded,
+        (project, issue): (&ProjectId, &IssueNumber),
         finish: Finish,
-    ) -> Result<Result<Input, AnswerRefusal>, WriterError> {
+    ) -> Result<Result<Input, Written>, WriterError> {
         let live = |job: &JobId| {
             loaded
                 .state
@@ -662,8 +667,15 @@ impl<B: BlobStore> EngineWriter<B> {
             } => {
                 let record = match PgJobQueue::answerable_in(tx, &interaction).await? {
                     Answered::Accepted(record) => record,
-                    Answered::Refused(refusal) => return Ok(Err(refusal)),
+                    Answered::Refused(refusal) => return Ok(Err(Written::Refused(refusal))),
                 };
+                if record.project != *project || record.issue.as_ref() != Some(issue) {
+                    return Err(WriterError::OtherItem(interaction));
+                }
+                // An interaction that outlived its run is answered as having none.
+                if record.run.as_ref().is_some_and(|run| *run != loaded.state.run) {
+                    return Ok(Err(Written::NoActiveRun));
+                }
                 let job = record.job.clone();
                 let step = match record.kind {
                     InteractionKind::HumanCall => {

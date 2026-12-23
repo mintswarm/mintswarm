@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::Fence;
-use mintswarm_domain::ids::{AttemptId, InteractionId, IssueNumber, JobId, ProjectId};
+use mintswarm_domain::ids::{AttemptId, InteractionId, IssueNumber, JobId, ProjectId, RunId};
 use mintswarm_domain::interaction::{
     AnswerRefusal, EndingRule, Extent, FoundInteraction, InteractionEnding, RecordedEnding,
     answerable,
@@ -75,6 +75,8 @@ pub(crate) struct AnsweredWait {
     pub(crate) ended: EndedInteraction,
     /// The successors' ids, in order.
     pub(crate) successors: Vec<JobId>,
+    /// The interactions that blocked the ended one and went with it, as withdrawn.
+    pub(crate) withdrawn: Vec<EndedInteraction>,
 }
 
 /// What decides whether an operation takes a job.
@@ -269,6 +271,7 @@ impl PgJobQueue {
                 kind: record.kind,
             },
             successors: ended.successors,
+            withdrawn: ended.withdrawn,
         }))
     }
 
@@ -444,6 +447,25 @@ impl PgJobQueue {
         let subject = rows::json(&get::<String>(&row, 0)?, "subject")?;
         let payload = rows::json(&get::<String>(&row, 1)?, "payload")?;
         Ok(EscalationPayload::from_parts(&subject, &payload))
+    }
+
+    /// The run each record of the interaction jobs among `jobs` names, for those that name one.
+    /// A job that is gone, or no interaction, or whose record names no run, is left out.
+    pub(crate) async fn interaction_runs_in(
+        tx: &LockedTx,
+        jobs: &[JobId],
+    ) -> Result<HashMap<JobId, RunId>, PgJobQueueError> {
+        let keys: Vec<i64> = jobs.iter().filter_map(|job| job_key(job).ok()).collect();
+        tx.query(sql::INTERACTION_RUNS, &[&keys])
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    job_id(get::<i64>(row, 0)?),
+                    RunId(get::<Uuid>(row, 1)?.to_string()),
+                ))
+            })
+            .collect()
     }
 
     /// The subject of the record of the escalation `job`, as stored; `None` for a job that is

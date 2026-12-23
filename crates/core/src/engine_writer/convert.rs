@@ -680,12 +680,15 @@ pub(crate) fn is_call(kind: Kind) -> bool {
 }
 
 /// The engine's live job of the stored `job` of the run `run`, with the jobs it blocks by
-/// `edges`, and the cause its escalation record's `subject` holds.
+/// `edges`, and the cause its escalation record's `subject` holds. `opened_by` is the run an
+/// interaction's record names, if it names one.
 ///
-/// A call job of another run is held as any other job of the item.
+/// A call job of another run, and an interaction whose record names another run, are held as
+/// any other job of the item.
 pub(crate) fn live_job(
     job: &Job,
     run: &RunId,
+    opened_by: Option<&RunId>,
     edges: &[Edge],
     subject: Option<&Value>,
 ) -> Result<LiveJob, ConvertError> {
@@ -705,6 +708,7 @@ pub(crate) fn live_job(
                 LiveWork::Other
             }
         }
+        Kind::Interaction(_) if opened_by.is_some_and(|opened| opened != run) => LiveWork::Other,
         Kind::Interaction(kind) => LiveWork::Interaction(match kind {
             QueueInteraction::Answer => Some(InteractionKind::Answer),
             QueueInteraction::Escalation => Some(InteractionKind::Escalation),

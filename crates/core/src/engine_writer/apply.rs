@@ -433,6 +433,7 @@ async fn end(
         } => match PgJobQueue::answer_in(tx, &interaction, answer, Vec::new(), Vec::new()).await? {
             Answered::Accepted(wait) => {
                 removed.push(wait.ended.job);
+                removed.extend(wait.withdrawn.into_iter().map(|ended| ended.job));
                 Ok(Ended::Done)
             }
             Answered::Refused(refusal) => Ok(Ended::Refused(refusal)),
