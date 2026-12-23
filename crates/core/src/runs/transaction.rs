@@ -1,14 +1,16 @@
 //! The reads of the engine's state in a caller's [`LockedTx`], beside the writes' `_in` forms: the
 //! owner row, a run, its frames, their counters, its revisions, its results, the latest reader of
-//! a revision and its work item's resources. Each sends the statement of the public read of the
-//! same name, and sees what the transaction wrote.
+//! a revision and its work item's resources, each by the statement of the public read of the same
+//! name, and the two the engine's writer adds, a work item's active run with its fence and the
+//! resources that interaction jobs own. Each sees what the transaction wrote.
 
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, JobId, LeaseEpoch, ProjectId};
 
 use super::{
     Counter, FrameId, FrameRow, KeyColumns, OwnerKey, OwnerRow, PgRuns, PgRunsError, ResourceRow,
-    ResultRow, RevisionRow, RunId, RunRow, bigint, counter_row, frame_row, owner_row, resource_row,
-    result_row, revision_row, run_row, sql,
+    ResultRow, RevisionRow, RunFence, RunId, RunRow, bigint, counter_row, frame_row, get, job_key,
+    owner_row, resource_row, result_row, revision_row, run_row, sql, subject_kind,
+    unsigned,
 };
 use crate::queue::LockedTx;
 
@@ -84,6 +86,61 @@ impl PgRuns {
     ) -> Result<Vec<ResourceRow>, PgRunsError> {
         let number = bigint(issue.0, "issue")?;
         let rows = tx.query(sql::RESOURCES, &[&project.0, &number]).await?;
+        rows.iter()
+            .map(|row| resource_row(row, project, issue))
+            .collect()
+    }
+
+    /// The active run of the work item of `project` and `issue`, with its fence: the key and
+    /// epoch of the owner row that names it; `None` when the item has no active run.
+    pub(crate) async fn active_run_in(
+        tx: &LockedTx,
+        project: &ProjectId,
+        issue: &IssueNumber,
+    ) -> Result<Option<(RunRow, RunFence)>, PgRunsError> {
+        let number = bigint(issue.0, "issue")?;
+        let Some(row) = tx
+            .query_opt(sql::ACTIVE_RUN, &[&project.0, &number])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let run = run_row(&row)?;
+        let kind: String = get(&row, 16)?;
+        let subject: i64 = get(&row, 17)?;
+        let epoch: i64 = get(&row, 19)?;
+        let fence = RunFence {
+            owner: OwnerKey {
+                project: project.clone(),
+                kind: subject_kind(&kind)?,
+                number: unsigned(subject, "subject number")?,
+                group: get(&row, 18)?,
+            },
+            run: run.id,
+            epoch: LeaseEpoch(unsigned(epoch, "lease epoch")?),
+        };
+        Ok(Some((run, fence)))
+    }
+
+    /// The resources of the work item of `project` and `issue` whose owner is one of the
+    /// interaction jobs `jobs`, by id.
+    pub(crate) async fn dangling_owners_in(
+        tx: &LockedTx,
+        project: &ProjectId,
+        issue: &IssueNumber,
+        jobs: &[JobId],
+    ) -> Result<Vec<ResourceRow>, PgRunsError> {
+        let number = bigint(issue.0, "issue")?;
+        let keys = jobs
+            .iter()
+            .map(|job| job_key(job, "interaction job"))
+            .collect::<Result<Vec<_>, _>>()?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = tx
+            .query(sql::DANGLING_OWNERS, &[&project.0, &number, &keys])
+            .await?;
         rows.iter()
             .map(|row| resource_row(row, project, issue))
             .collect()
