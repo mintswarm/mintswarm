@@ -2,7 +2,7 @@
 //! documents it reads and of the files the program references, absent optional documents and files,
 //! the blobs it stores, the compiled program of the pipeline definitions, refused beyond the ceiling
 //! at the definitions commit, a tracker mapping read
-//! back over the rows, the permission policy, what it leaves out and what fails it, what the hosted and the pinned reader list, and how its failures are classed,
+//! back over the rows, the definitions digest and whether the rows cover the program, the permission policy, what it leaves out and what fails it, what the hosted and the pinned reader list, and how its failures are classed,
 //! retried or refused. Only error classes and codes are checked.
 
 #![cfg(test)]
@@ -17,7 +17,8 @@ use mintswarm_core::blob::{BlobStore, MemoryBlobs};
 use mintswarm_core::executor::pin::{dropped_body, failure, failure_body};
 use mintswarm_core::field_maps::PinnedLocations;
 use mintswarm_core::pins::{
-    ConfigRow, DroppedGrant, HostedLocations, ItemPins, PinError, pin_item,
+    ConfigRow, DroppedGrant, HostedLocations, ItemPins, PinError, definitions_digest, pin_item,
+    rows_cover_program,
 };
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::host::FakeHost;
@@ -29,7 +30,9 @@ use mintswarm_domain::permissions::{
     AgentPolicy, BuildError, BuildProblem, Capability, Effect, Matcher, Network, Policy,
     PolicyRule, RuleSource,
 };
-use mintswarm_domain::pipeline::load::{DocumentSet, LoadContext, LoadInput, compile};
+use mintswarm_domain::pipeline::load::{
+    CompiledProgram, DocumentSet, LoadContext, LoadInput, compile,
+};
 use mintswarm_domain::project::{Location, ProjectRecord};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
@@ -1627,4 +1630,265 @@ async fn a_grant_that_cannot_be_read_fails_the_pin_and_keeps_the_hosts_wait() {
     let error = refused_pin(&host, &project).await;
     let body = check_retried(&error, "read_too_large");
     assert_eq!(body["errors"], Value::Null);
+}
+
+/// The fragment the digest tests' pipeline references.
+const FRAGMENT: &str = "agents/w.md";
+
+/// A host serving [`one_repo`] with its definitions at `base`, its settings at `settings`, the
+/// pipeline document `pipeline`, the fragment [`FRAGMENT`] as `fragment`, and `settings.yaml`
+/// with the approval knob as given.
+fn serve_digest(
+    base: &str,
+    settings_head: &str,
+    pipeline: &str,
+    fragment: &str,
+    settings: &str,
+) -> FakeHost {
+    let project = one_repo();
+    let host = FakeHost::new();
+    host.set_head("o/a", "main", base);
+    host.set_head("o/a", "mintswarm-settings", settings_head);
+    let defs = |name: &str| format!(".mintswarm/{name}");
+    host.put_file("o/a", base, &defs("definitions.yaml"), "{}\n");
+    for repository in project.repositories() {
+        host.put_file(
+            "o/a",
+            base,
+            &defs(&format!("repositories/{}.yaml", repository.repo_key)),
+            REPOSITORY,
+        );
+    }
+    host.put_file("o/a", base, &defs("pipelines/agents/plan.md"), PLAN_STAGE);
+    host.put_file("o/a", base, PIPELINE, pipeline);
+    host.put_file("o/a", base, &defs(FRAGMENT), fragment);
+    host.put_file("o/a", settings_head, "settings.yaml", settings);
+    host.put_file("o/a", settings_head, "mappings/default.yaml", MAPPING);
+    host
+}
+
+/// What the digest tests serve unless a test changes it.
+struct Served {
+    pipeline: String,
+    fragment: String,
+    settings: String,
+}
+
+impl Served {
+    fn new() -> Self {
+        Self {
+            pipeline: fragment_pipeline(FRAGMENT),
+            fragment: "You write plans.\n".to_owned(),
+            settings: settings_with_mode("judged"),
+        }
+    }
+
+    fn host(&self) -> FakeHost {
+        self.host_at(BASE_A, SETTINGS_HEAD)
+    }
+
+    fn host_at(&self, base: &str, settings_head: &str) -> FakeHost {
+        serve_digest(
+            base,
+            settings_head,
+            &self.pipeline,
+            &self.fragment,
+            &self.settings,
+        )
+    }
+}
+
+/// The pins `host` gives [`one_repo`], with their program.
+async fn pinned_program(host: &FakeHost) -> (ItemPins, Option<CompiledProgram>) {
+    let (pins, blobs) = pinned(&one_repo(), host).await;
+    let program = match &pins.program {
+        Some(sha256) => {
+            let bytes = blobs
+                .get(sha256)
+                .await
+                .expect("the store answers")
+                .expect("the program is stored");
+            Some(CompiledProgram::from_canonical_bytes(&bytes).expect("the program reads"))
+        }
+        None => None,
+    };
+    (pins, program)
+}
+
+/// The definitions digest of the pins `host` gives [`one_repo`].
+async fn digest_of(host: &FakeHost) -> String {
+    definitions_digest(&pinned(&one_repo(), host).await.0.rows)
+}
+
+#[tokio::test]
+async fn the_digest_is_64_hex_characters_and_moves_with_each_document_it_covers() {
+    let served = Served::new();
+    let base = digest_of(&served.host()).await;
+    assert_eq!(base.len(), 64);
+    assert!(
+        base.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+
+    let pipeline = Served {
+        pipeline: format!("{}# changed\n", served.pipeline),
+        ..Served::new()
+    };
+    assert_ne!(
+        digest_of(&pipeline.host()).await,
+        base,
+        "a pipeline document"
+    );
+    let fragment = Served {
+        fragment: "You write better plans.\n".to_owned(),
+        ..Served::new()
+    };
+    assert_ne!(digest_of(&fragment.host()).await, base, "a referenced file");
+    let settings = Served {
+        settings: format!("{}# changed\n", served.settings),
+        ..Served::new()
+    };
+    assert_ne!(digest_of(&settings.host()).await, base, "settings.yaml");
+
+    let host = served.host();
+    let path = "repository-settings/o--a.yaml";
+    host.put_file("o/a", SETTINGS_HEAD, path, REPOSITORY_SETTINGS);
+    let present = digest_of(&host).await;
+    assert_ne!(present, base, "a repository settings document that appears");
+    host.put_file(
+        "o/a",
+        SETTINGS_HEAD,
+        path,
+        "actions:\n  merge: { people: none, apps: [keeper] }\n",
+    );
+    let changed = digest_of(&host).await;
+    assert_ne!(
+        changed, present,
+        "a repository settings document that changes"
+    );
+    host.remove_file("o/a", SETTINGS_HEAD, path);
+    assert_eq!(
+        digest_of(&host).await,
+        base,
+        "a repository settings document that goes"
+    );
+}
+
+#[tokio::test]
+async fn the_digest_moves_when_a_referenced_file_appears_or_goes() {
+    let served = Served::new();
+    let (pins, _) = pinned_program(&served.host()).await;
+    let base = definitions_digest(&pins.rows);
+    let without: Vec<ConfigRow> = pins
+        .rows
+        .iter()
+        .filter(|row| row.document != FRAGMENT)
+        .cloned()
+        .collect();
+    assert_eq!(without.len() + 1, pins.rows.len(), "the fragment has a row");
+    assert_ne!(definitions_digest(&without), base, "the file goes");
+    let mut absent = pins.rows.clone();
+    for row in absent.iter_mut().filter(|row| row.document == FRAGMENT) {
+        row.sha256 = None;
+    }
+    assert_ne!(definitions_digest(&absent), base, "the file is absent");
+    assert_ne!(
+        definitions_digest(&absent),
+        definitions_digest(&without),
+        "an absent row is not a missing one"
+    );
+
+    // Pinned: a pipeline that references a second file, which then has a row.
+    let two = format!("{FRAGMENT}, agents/x.md");
+    let host = Served {
+        pipeline: fragment_pipeline(&two),
+        ..Served::new()
+    }
+    .host();
+    host.put_file("o/a", BASE_A, ".mintswarm/agents/x.md", "Also this.\n");
+    let (more, _) = pinned_program(&host).await;
+    assert!(more.rows.iter().any(|row| row.document == "agents/x.md"));
+    let added: Vec<ConfigRow> = more
+        .rows
+        .iter()
+        .filter(|row| row.document != "agents/x.md")
+        .cloned()
+        .collect();
+    assert_ne!(
+        definitions_digest(&more.rows),
+        definitions_digest(&added),
+        "the file appears"
+    );
+}
+
+#[tokio::test]
+async fn the_digest_leaves_out_trust_and_the_commits() {
+    let served = Served::new();
+    let base = digest_of(&served.host()).await;
+    let host = served.host();
+    host.put_file("o/a", SETTINGS_HEAD, "trust.yaml", TRUST);
+    assert_eq!(digest_of(&host).await, base, "trust.yaml appears");
+    host.put_file(
+        "o/a",
+        SETTINGS_HEAD,
+        "trust.yaml",
+        "ingest:\n  trusted:\n    labels: [other]\n",
+    );
+    assert_eq!(digest_of(&host).await, base, "trust.yaml changes");
+
+    // The same content at other definitions and settings commits.
+    let moved = served.host_at(BASE_B, OTHER_SETTINGS_HEAD);
+    let (pins, _) = pinned(&one_repo(), &moved).await;
+    assert_eq!(pins.pins.definitions, RevId(BASE_B.to_owned()));
+    assert_eq!(pins.pins.settings, RevId(OTHER_SETTINGS_HEAD.to_owned()));
+    assert_eq!(definitions_digest(&pins.rows), base);
+
+    // Any order of the rows.
+    let mut reversed = pins.rows.clone();
+    reversed.reverse();
+    assert_ne!(reversed, pins.rows);
+    assert_eq!(definitions_digest(&reversed), base);
+}
+
+#[tokio::test]
+async fn fresh_pins_cover_their_program_and_pins_without_its_files_do_not() {
+    let (pins, program) = pinned_program(&Served::new().host()).await;
+    let program = program.expect("the definitions compile");
+    assert!(rows_cover_program(&pins.rows, Some(&program)));
+
+    let without = |keep: &dyn Fn(&ConfigRow) -> bool| -> Vec<ConfigRow> {
+        pins.rows.iter().filter(|row| keep(row)).cloned().collect()
+    };
+    let no_documents =
+        without(&|row| !row.document.starts_with("pipelines/") || !row.document.ends_with(".yaml"));
+    assert!(no_documents.len() < pins.rows.len());
+    assert!(
+        !rows_cover_program(&no_documents, Some(&program)),
+        "pins taken before the pipeline documents had rows"
+    );
+    let no_fragment = without(&|row| row.document != FRAGMENT);
+    assert!(
+        !rows_cover_program(&no_fragment, Some(&program)),
+        "a referenced file's row is missing"
+    );
+    let mut changed = pins.rows.clone();
+    for row in changed.iter_mut().filter(|row| row.document == FRAGMENT) {
+        row.sha256 = Some("0".repeat(64));
+    }
+    assert!(
+        !rows_cover_program(&changed, Some(&program)),
+        "a referenced file's sha256 differs"
+    );
+    assert!(
+        !rows_cover_program(&pins.rows, None),
+        "pipeline documents with no program"
+    );
+}
+
+#[tokio::test]
+async fn pins_with_no_program_and_no_pipeline_documents_cover_it() {
+    let project = one_repo();
+    let (pins, _) = pinned(&project, &serve(&project, BASE_A)).await;
+    assert_eq!(pins.program, None);
+    assert!(rows_cover_program(&pins.rows, None));
 }

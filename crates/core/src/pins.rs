@@ -27,7 +27,12 @@
 //!   together, the one way pins move. Both stamp `pinned_at` with the plane's clock.
 //!   [`PgPins::clear`] removes all of them, so that the next `pin` job takes them afresh; a
 //!   caller that clears adds that job in the same transaction. Every statement is in
-//!   `pins/sql.rs`.
+//!   `pins/sql.rs`. [`PgPins::get_in`] reads them in a caller's locked transaction.
+//! - **The definitions digest.** [`definitions_digest`] is the sha256 a pipeline run pins as the
+//!   content of its definitions, computed from the rows alone, without commits, so equal content
+//!   gives an equal digest and the stored rows give the digest of the rows written.
+//!   [`rows_cover_program`] tells whether the rows hold every pipeline document and every file
+//!   the program references, which pins taken before those files had rows do not.
 //! - **Failures.** A [`PinError`] is classed with labels of our own ([`PinError::class`]). A
 //!   rate limit, a transport error and a failing blob store are transient; every other error is
 //!   permanent. Three permanent causes are refused ([`PinError::is_refused`]): pipeline
@@ -1481,6 +1486,21 @@ impl PgPins {
         snapshot.end(result).await
     }
 
+    /// The pins of work item `item`, read in the caller's locked `tx` with the statements of
+    /// [`PgPins::get`], or `None` when it has none: the engine writer's read at entry.
+    pub(crate) async fn get_in(
+        tx: &LockedTx,
+        item: &WorkItemId,
+    ) -> Result<Option<ItemPins>, PgPinsError> {
+        let key = item_key(item)?;
+        let Some(row) = tx.query_opt(sql::PINS, &[&key]).await? else {
+            return Ok(None);
+        };
+        let bases = tx.query(sql::BASES, &[&key]).await?;
+        let rows = tx.query(sql::ROWS, &[&key]).await?;
+        decode(&row, &bases, &rows).map(Some)
+    }
+
     /// The statements of [`PgPins::get`] on `client`, a snapshot's.
     async fn read(client: &LimitedClient, key: i64) -> Result<Option<ItemPins>, PgPinsError> {
         let query = async |text: &str| {
@@ -1495,35 +1515,128 @@ impl PgPins {
         else {
             return Ok(None);
         };
-        let pins = Pins {
-            definitions: RevId(get(&row, 0)?),
-            settings: RevId(get(&row, 1)?),
-        };
-        let program: Option<String> = get(&row, 2)?;
-        let policy: Option<String> = get(&row, 3)?;
-        let mut bases = BTreeMap::new();
-        for row in query(sql::BASES).await? {
-            let repo_key: String = get(&row, 0)?;
-            let repo_key = RepoKey::new(repo_key)
-                .map_err(|error| PgPinsError::OutOfRange(format!("repo key {:?}", error.key)))?;
-            bases.insert(repo_key, RevId(get(&row, 1)?));
-        }
-        let mut rows = Vec::new();
-        for row in query(sql::ROWS).await? {
-            rows.push(ConfigRow {
-                location: location_kind(get(&row, 0)?)?,
-                document: get(&row, 1)?,
-                path: RepoPath(get::<String>(&row, 2)?.into_bytes()),
-                commit: RevId(get(&row, 3)?),
-                sha256: get(&row, 4)?,
-            });
-        }
-        Ok(Some(ItemPins {
-            bases,
-            pins,
-            rows,
-            program,
-            policy,
-        }))
+        let bases = query(sql::BASES).await?;
+        let rows = query(sql::ROWS).await?;
+        decode(&row, &bases, &rows).map(Some)
     }
+}
+
+/// The pins of a work item from the rows of [`sql::PINS`], [`sql::BASES`] and [`sql::ROWS`].
+fn decode(pins: &Row, bases: &[Row], rows: &[Row]) -> Result<ItemPins, PgPinsError> {
+    let commits = Pins {
+        definitions: RevId(get(pins, 0)?),
+        settings: RevId(get(pins, 1)?),
+    };
+    let program: Option<String> = get(pins, 2)?;
+    let policy: Option<String> = get(pins, 3)?;
+    let mut by_key = BTreeMap::new();
+    for row in bases {
+        let repo_key: String = get(row, 0)?;
+        let repo_key = RepoKey::new(repo_key)
+            .map_err(|error| PgPinsError::OutOfRange(format!("repo key {:?}", error.key)))?;
+        by_key.insert(repo_key, RevId(get(row, 1)?));
+    }
+    let mut read = Vec::with_capacity(rows.len());
+    for row in rows {
+        read.push(ConfigRow {
+            location: location_kind(get(row, 0)?)?,
+            document: get(row, 1)?,
+            path: RepoPath(get::<String>(row, 2)?.into_bytes()),
+            commit: RevId(get(row, 3)?),
+            sha256: get(row, 4)?,
+        });
+    }
+    Ok(ItemPins {
+        bases: by_key,
+        pins: commits,
+        rows: read,
+        program,
+        policy,
+    })
+}
+
+/// The first line of the input [`definitions_digest`] hashes, which names its encoding.
+const DIGEST_VERSION: &[u8] = b"mintswarm definitions digest v1\n";
+
+/// Whether `row` is one the definitions digest covers: every row of the definitions location,
+/// present or absent, and the settings rows the program is compiled against, `settings.yaml`
+/// and each repository settings document (`repository-settings/*.yaml`), which
+/// [`LoadContextFromConfig::from_config`] reads. `trust.yaml` and the mappings are not.
+fn in_digest(row: &ConfigRow) -> bool {
+    match row.location {
+        LocationKind::Definitions => true,
+        LocationKind::Settings => {
+            row.document == "settings.yaml"
+                || (row.document.starts_with("repository-settings/")
+                    && row.document.ends_with(".yaml"))
+        }
+    }
+}
+
+/// The definitions digest of a work item's pin rows `rows`: the lower-case hex sha256 that a
+/// pipeline run pins as the content of its definitions (`pipeline_runs.definitions_digest`).
+///
+/// It covers the rows [`in_digest`] selects, sorted bytewise by stored location name and then by
+/// document, whatever the order of `rows`. The input it hashes is the line
+/// `mintswarm definitions digest v1`, then for each row the location name and the document, each
+/// as a big-endian `u32` length and its UTF-8 bytes, and then `0x00` for an absent row or `0x01`
+/// followed by the 64 hex characters of its sha256. Commits and paths are left out, so the same
+/// content at another commit gives the same digest, and the rows read back from the store give
+/// the digest of the rows written.
+pub fn definitions_digest(rows: &[ConfigRow]) -> String {
+    let mut covered: Vec<(&str, &str, Option<&str>)> = rows
+        .iter()
+        .filter(|row| in_digest(row))
+        .map(|row| {
+            (
+                location_name(row.location),
+                row.document.as_str(),
+                row.sha256.as_deref(),
+            )
+        })
+        .collect();
+    covered.sort_by(|a, b| (a.0.as_bytes(), a.1.as_bytes()).cmp(&(b.0.as_bytes(), b.1.as_bytes())));
+    let mut input = DIGEST_VERSION.to_vec();
+    for (location, document, sha256) in covered {
+        for part in [location, document] {
+            let length = u32::try_from(part.len()).unwrap_or(u32::MAX);
+            input.extend_from_slice(&length.to_be_bytes());
+            input.extend_from_slice(part.as_bytes());
+        }
+        match sha256 {
+            None => input.push(0x00),
+            Some(sha256) => {
+                input.push(0x01);
+                input.extend_from_slice(sha256.as_bytes());
+            }
+        }
+    }
+    sha256_hex(&input)
+}
+
+/// Whether the pin rows `rows` cover the compiled `program` the pins record, so that a
+/// definitions digest over them misses none of its files.
+///
+/// Of the definitions rows with a sha256, the pipeline documents are those [`document_set`]
+/// selects. With no program the rows cover it when they hold no pipeline document. With a
+/// program they cover it when they hold one, and every file the program's manifest serves from
+/// the project has a present definitions row whose document is its path and whose sha256 is its
+/// own. Files served from a pack are not compared. Pins taken before every pipeline document had
+/// a row hold a program but none of them, so they do not cover it.
+pub fn rows_cover_program(rows: &[ConfigRow], program: Option<&CompiledProgram>) -> bool {
+    let present: BTreeMap<String, String> = rows
+        .iter()
+        .filter(|row| row.location == LocationKind::Definitions)
+        .filter_map(|row| Some((row.document.clone(), row.sha256.clone()?)))
+        .collect();
+    let documents = document_set(&present);
+    let Some(program) = program else {
+        return documents.is_empty();
+    };
+    !documents.is_empty()
+        && program
+            .manifest
+            .values()
+            .filter(|file| file.origin == FileOrigin::Project)
+            .all(|file| present.get(&file.path) == Some(&file.sha256))
 }
