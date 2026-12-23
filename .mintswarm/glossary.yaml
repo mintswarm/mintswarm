@@ -3131,8 +3131,8 @@ terms:
   - term: "closing value"
     definition: >-
       The ending a pipeline run will end with, set by the step that settles it, together with
-      who receives what its late jobs still make; the run stays active with it until nothing is
-      left to undo or await.
+      who receives what its late jobs still make and whether the run has lost its worktree; the
+      run stays active with it until nothing is left to undo or await.
     kind: "project"
     see: ["pipeline run", "root exit", "hand-over"]
     refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
@@ -3478,3 +3478,23 @@ terms:
     kind: "project"
     see: ["link event", "blob"]
     refs: ["docs/architecture/runner-protocol.md", "crates/proto/src/fakes/plane/ledger.rs"]
+
+  - term: "cancel path"
+    aliases: ["lifecycle cancel path"]
+    definition: >-
+      The lifecycle step that ends a stopped pipeline run: one plane job undoes the run
+      resources that the work item owns with their default rewinds, and then a `cancelled`
+      interaction blocks the item's `release` until a person decides. It follows a `stop`
+      without an `escalate`, and a person's cancel at an escalation that the run waits for.
+    kind: "project"
+    see: ["run resource", "default rewind", "work item", "escalation"]
+    refs: ["docs/architecture/pipelines.md#67-effects-scopes-and-rewind", "docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
+
+  - term: "kept job"
+    definition: >-
+      A job that a step does not delete when it ends: a suspended invocation behind the
+      interactions open on it, or a job outside any call that has spent its retries, behind an
+      escalation that a `continue` or a `steer` re-opens and a cancel gives up.
+    kind: "project"
+    see: ["escalation", "interaction job", "job"]
+    refs: ["docs/architecture/pipeline-engine.md#how-a-plan-meets-the-queue"]
