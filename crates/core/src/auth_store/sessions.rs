@@ -1,0 +1,112 @@
+//! Sessions, in `sessions`: found by the SHA-256 of their token, which is never stored.
+
+use std::time::SystemTime;
+
+use mintswarm_domain::auth::{AdminPurpose, ClientKindName, Session, TokenHash};
+use mintswarm_domain::ids::{IdentityId, ProviderId, SessionId};
+use tokio_postgres::Row;
+
+use super::names;
+use super::{AuthStoreError, duration, micros, token_hash};
+use crate::ext::PgTx;
+
+/// Adds a session, every column in order.
+const INSERT: &str = "INSERT INTO mintswarm.sessions (id, token_hash, identity, provider, \
+     client_kind, host, created_at, last_seen, idle_limit_us, absolute_expiry, revoked_at, \
+     login_fresh_at, admin_window_at, admin_purpose, admitted_at, interactive) \
+     VALUES ($1::text, $2::bytea, $3::text, $4::text, $5::text, $6::text, $7::timestamptz, \
+     $8::timestamptz, $9::bigint, $10::timestamptz, $11::timestamptz, $12::timestamptz, \
+     $13::timestamptz, $14::text, $15::timestamptz, $16::boolean)";
+
+/// The session whose token hash is `$1`, every column in order.
+const FIND_BY_TOKEN_HASH: &str = "SELECT id, token_hash, identity, provider, client_kind, host, \
+     created_at, last_seen, idle_limit_us, absolute_expiry, revoked_at, login_fresh_at, \
+     admin_window_at, admin_purpose, admitted_at, interactive \
+     FROM mintswarm.sessions WHERE token_hash = $1::bytea";
+
+/// Sets session `$1`'s `last_seen` to `$2`.
+const TOUCH: &str = "UPDATE mintswarm.sessions SET last_seen = $2::timestamptz WHERE id = $1::text";
+
+/// Revokes session `$1` at `$2`, keeping an earlier revocation.
+const REVOKE: &str = "UPDATE mintswarm.sessions \
+     SET revoked_at = COALESCE(revoked_at, $2::timestamptz) WHERE id = $1::text";
+
+/// Adds `session`. Its client kind is checked before any statement is sent; a session with the
+/// same token hash is [`AuthStoreError::Conflict`] with
+/// [`Uniqueness::SessionToken`](super::Uniqueness::SessionToken).
+pub async fn insert(tx: &PgTx, session: &Session) -> Result<(), AuthStoreError> {
+    names::client_kind(&session.client_kind.0)?;
+    let idle_limit = micros(session.idle_limit, "Session::idle_limit")?;
+    tx.limited()
+        .execute(
+            INSERT,
+            &[
+                &session.id.0,
+                &session.token_hash.0.as_slice(),
+                &session.identity.0,
+                &session.provider.0,
+                &session.client_kind.0,
+                &session.host,
+                &session.created_at,
+                &session.last_seen,
+                &idle_limit,
+                &session.absolute_expiry,
+                &session.revoked_at,
+                &session.login_fresh_at,
+                &session.admin_window_at,
+                &session.admin_purpose.as_ref().map(|purpose| &purpose.0),
+                &session.admitted_at,
+                &session.interactive,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The session whose token hashes to `hash`, if there is one. Its client kind is checked as it
+/// is read.
+pub async fn find_by_token_hash(
+    tx: &PgTx,
+    hash: &TokenHash,
+) -> Result<Option<Session>, AuthStoreError> {
+    let row = tx
+        .limited()
+        .query_opt(FIND_BY_TOKEN_HASH, &[&hash.0.as_slice()])
+        .await?;
+    row.map(|row| session(&row)).transpose()
+}
+
+/// Sets session `id`'s `last_seen` to `at`; false when there is no such session.
+pub async fn touch(tx: &PgTx, id: &SessionId, at: SystemTime) -> Result<bool, AuthStoreError> {
+    Ok(tx.limited().execute(TOUCH, &[&id.0, &at]).await? == 1)
+}
+
+/// Revokes session `id` at `at`, keeping an earlier revocation; false when there is no such
+/// session.
+pub async fn revoke(tx: &PgTx, id: &SessionId, at: SystemTime) -> Result<bool, AuthStoreError> {
+    Ok(tx.limited().execute(REVOKE, &[&id.0, &at]).await? == 1)
+}
+
+/// The session of `row`, in the columns' order.
+fn session(row: &Row) -> Result<Session, AuthStoreError> {
+    let client_kind: String = row.get(4);
+    names::client_kind(&client_kind)?;
+    Ok(Session {
+        id: SessionId(row.get(0)),
+        token_hash: token_hash(row.get(1), "sessions.token_hash")?,
+        identity: IdentityId(row.get(2)),
+        provider: ProviderId(row.get(3)),
+        client_kind: ClientKindName(client_kind),
+        host: row.get(5),
+        created_at: row.get(6),
+        last_seen: row.get(7),
+        idle_limit: duration(row.get(8), "sessions.idle_limit_us")?,
+        absolute_expiry: row.get(9),
+        revoked_at: row.get(10),
+        login_fresh_at: row.get(11),
+        admin_window_at: row.get(12),
+        admin_purpose: row.get::<_, Option<String>>(13).map(AdminPurpose),
+        admitted_at: row.get(14),
+        interactive: row.get(15),
+    })
+}
