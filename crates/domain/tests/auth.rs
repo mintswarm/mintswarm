@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
     ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, DEFAULT_ADMIN_WINDOW,
-    GitHubLink, HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken,
+    GitHubLink, GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken,
     LoginTokenRefusal, ONE_TIME_LIFETIME, OneTimeRefusal, OwnershipChanges, PreSession,
     PreSessionPurpose, SecretRef, Session, SessionInvalid, SessionLimits, TokenHash,
     absolute_expiry,
@@ -59,6 +59,7 @@ fn session() -> Session {
         admin_purpose: None,
         admitted_at: Some(t0()),
         interactive: true,
+        github: None,
     }
 }
 
@@ -140,6 +141,16 @@ fn records_have_design_fields() {
         state: LinkStateName("LINK_STATE_ACTIVE".to_owned()),
     });
     round_trip(&session());
+    for organisation in [None, Some("acme".to_owned())] {
+        round_trip(&Session {
+            github: Some(GitHubSessionFacts {
+                user: GitHubUserId(583_231),
+                login: "octocat".to_owned(),
+                organisation,
+            }),
+            ..session()
+        });
+    }
     round_trip(&ActionRecord {
         id: ActionId("action-1".to_owned()),
         identity: identity_id(),
