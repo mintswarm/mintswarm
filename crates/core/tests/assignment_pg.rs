@@ -29,8 +29,8 @@ use mintswarm_proto::job::assignment::capacity_key;
 use mintswarm_proto::job::interaction::{Answer, Answered, NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, EdgeEnd, Fenced, JobQueue, MoveReason, NewEdge, NewJob, NewJobScope,
-    NewWorkItem, RetrySettings,
+    AffinityGraces, AssignSettings, EdgeEnd, Fenced, JobQueue, MoveReason, NewEdge, NewJob,
+    NewJobScope, NewWorkItem, RetrySettings,
 };
 use mintswarm_proto::job::v1::{
     BlockReason, Executor, InteractionKind, JobKind, JobStatus, WorkItemKind,
@@ -161,6 +161,7 @@ fn assign_settings() -> AssignSettings {
         assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
         liveness: LEASE,
         retries: RetrySettings::default(),
+        affinity_grace: AffinityGraces::default(),
     }
 }
 

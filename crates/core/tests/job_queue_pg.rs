@@ -26,9 +26,9 @@ use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::{EscalationPayload, PlanInput, plan};
 use mintswarm_proto::job::queue::{
-    AssignSettings, AttemptFailure, Carry, Coalesced, Completed, Edge, EdgeEnd, Expiry, Fenced,
-    Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem,
-    RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
+    AffinityGraces, AssignSettings, AttemptFailure, Carry, Coalesced, Completed, Edge, EdgeEnd,
+    Expiry, Fenced, Holder, JobQueue, JobScope, LoggedOutcome, NewEdge, NewJob, NewJobScope,
+    NewWorkItem, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1;
@@ -2593,6 +2593,12 @@ const JOB_BOUND_RUN_UP: &str =
 const JOB_BOUND_RUN_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261223122944_job_bound_run.down.sql");
 
+/// The migration that adds the stamp of a bound job whose home is away.
+const JOB_HOME_AWAY_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261223175542_job_home_away.up.sql");
+const JOB_HOME_AWAY_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261223175542_job_home_away.down.sql");
+
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
 const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
@@ -2716,6 +2722,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        JOB_HOME_AWAY_DOWN,
+        "the job home away's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         JOB_BOUND_RUN_DOWN,
@@ -2974,6 +2986,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     .await;
     run_migration(&admin, SECRET_STORE_UP, "the SecretStore's up migration").await;
     run_migration(&admin, JOB_BOUND_RUN_UP, "the job bound run's up migration").await;
+    run_migration(&admin, JOB_HOME_AWAY_UP, "the job home away's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3670,6 +3683,29 @@ async fn schema_ready_needs_the_bound_run_column() {
 }
 
 #[tokio::test]
+async fn schema_ready_needs_the_home_away_column() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(
+            &admin,
+            JOB_HOME_AWAY_DOWN,
+            "the job home away's down migration",
+        )
+        .await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(&admin, JOB_HOME_AWAY_UP, "the job home away's up migration").await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
+}
+
+#[tokio::test]
 async fn the_effect_kinds_down_migration_deletes_only_the_effects_without_a_work_item() {
     let (_db, queue, admin) = setup().await;
     let service = |kind: JobKind| {
@@ -4223,6 +4259,7 @@ async fn old_job_names_migrate_to_the_generated_names() {
             assignment_timeout: Duration::from_secs(600),
             liveness: LEASE,
             retries: settings(),
+            affinity_grace: AffinityGraces::default(),
         })
         .await
         .expect("the queue answers");

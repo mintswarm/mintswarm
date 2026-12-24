@@ -12,8 +12,8 @@
 //! path.
 //!
 //! The stage settings sit under `pipeline`, which holds two kinds of key: the shared keys
-//! `agent`, `clear`, `reviewers`, `non_production`, `experimental_folders`, `retries` and
-//! `deadmission_grace_seconds`, owned by no stage, and one block per [`Stage`], keyed by [`Stage::name`]. A block is
+//! `agent`, `clear`, `reviewers`, `non_production`, `experimental_folders`, `retries`,
+//! `deadmission_grace_seconds` and `affinity_grace`, owned by no stage, and one block per [`Stage`], keyed by [`Stage::name`]. A block is
 //! a mapping or null, null reading as an empty block that is present. Each block allows `agent`,
 //! which falls back key by key to `pipeline.agent`, and the stage's own keys, which `block_keys`
 //! gives: `pipeline.design.store`, `pipeline.plan.approval`, `pipeline.gates.*`,
@@ -46,6 +46,13 @@
 //! The `pipeline.deadmission_grace_seconds` check is the loader's own too: a non-negative integer
 //! of seconds, the de-admission grace, [`DEFAULT_DEADMISSION_GRACE`] (600 seconds) when absent.
 //! Null, a negative number, a fraction, a string or a bool is refused at the key's path.
+//!
+//! The `pipeline.affinity_grace` check is the loader's own too: a duration as the pipeline
+//! definitions write one, a positive integer without a leading zero and then `m`, `h` or `d`,
+//! such as `15m`, the time a bound job waits for its run's home runner once the assigner finds
+//! the home away, [`DEFAULT_AFFINITY_GRACE`] (15 minutes) when absent. Anything else, null, a
+//! number, a bool, an empty string and a duration in seconds included, is refused at the key's
+//! path.
 //!
 //! The `pipeline.experimental_folders` check is the loader's own as well: a list of literal folders,
 //! empty when absent or null. An entry is refused when it is blank or listed twice, is absolute,
@@ -130,8 +137,9 @@ pub use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
-use mintswarm_domain::pipeline::Name;
+use mintswarm_domain::pipeline::{Duration as PipelineDuration, DurationUnit, Name};
 use mintswarm_domain::project::AppRole;
+pub use mintswarm_domain::queue::DEFAULT_AFFINITY_GRACE;
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::role::{Role, RoleDescriptor, roles};
 use mintswarm_domain::tenets::{Conventions, Profile, Settings, Source};
@@ -271,6 +279,7 @@ pub struct RepoConfig {
     review_clear: ReviewClear,
     retries: Retries,
     deadmission_grace: Duration,
+    affinity_grace: Duration,
     gates_summary: GatesSummary,
     formatters: Vec<Formatter>,
     gates: Vec<RunGate>,
@@ -346,7 +355,7 @@ pub(crate) const TRACKER_KEYS: [&str; 10] = [
     "actions",
 ];
 /// The `pipeline` keys owned by no stage. No [`Stage`] is named after one of them.
-pub(crate) const SHARED_KEYS: [&str; 7] = [
+pub(crate) const SHARED_KEYS: [&str; 8] = [
     "agent",
     "clear",
     "reviewers",
@@ -354,6 +363,7 @@ pub(crate) const SHARED_KEYS: [&str; 7] = [
     "experimental_folders",
     "retries",
     "deadmission_grace_seconds",
+    "affinity_grace",
 ];
 /// `pipeline.deadmission_grace_seconds` when absent: 600 seconds.
 pub const DEFAULT_DEADMISSION_GRACE: Duration = Duration::from_secs(600);
@@ -488,6 +498,10 @@ impl RepoConfig {
                 None,
             )?),
         };
+        let affinity_grace = match pipeline.get("affinity_grace") {
+            None => DEFAULT_AFFINITY_GRACE,
+            Some(value) => check_affinity_grace(value, &pipeline_path.key("affinity_grace"))?,
+        };
         let Gates {
             summary: gates_summary,
             formatters,
@@ -512,6 +526,7 @@ impl RepoConfig {
             review_clear,
             retries,
             deadmission_grace,
+            affinity_grace,
             gates_summary,
             formatters,
             gates,
@@ -604,6 +619,12 @@ impl RepoConfig {
     /// [`DEFAULT_DEADMISSION_GRACE`] when absent.
     pub fn deadmission_grace(&self) -> Duration {
         self.deadmission_grace
+    }
+
+    /// `pipeline.affinity_grace`, how long a bound job waits for its run's home runner once the
+    /// assigner finds it away; [`DEFAULT_AFFINITY_GRACE`] when absent.
+    pub fn affinity_grace(&self) -> Duration {
+        self.affinity_grace
     }
 
     /// `pipeline.clear`, `major` when absent.
@@ -826,6 +847,21 @@ pub(crate) fn known(map: &Map<String, Value>, path: &Path, allowed: &[&str]) -> 
         Some(key) => Err(Error::schema(&path.key(key), "unknown key")),
         None => Ok(()),
     }
+}
+
+/// `pipeline.affinity_grace` at `path`: a duration string such as `15m`, as a time span.
+fn check_affinity_grace(value: &Value, path: &Path) -> Result<Duration, Error> {
+    let text = string(value, path)?;
+    let duration =
+        PipelineDuration::parse(text).map_err(|error| Error::schema(path, error.to_string()))?;
+    let unit: u64 = match duration.unit {
+        DurationUnit::Minutes => 60,
+        DurationUnit::Hours => 60 * 60,
+        DurationUnit::Days => 24 * 60 * 60,
+    };
+    Ok(Duration::from_secs(
+        u64::from(duration.amount).saturating_mul(unit),
+    ))
 }
 
 pub(crate) fn string<'a>(value: &'a Value, path: &Path) -> Result<&'a str, Error> {

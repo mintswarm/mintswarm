@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use mintswarm_domain::ids::{AttemptId, Fence, InteractionId, LeaseEpoch, RunnerId};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, Holder, JobFence, JobQueue, RetrySettings, TakeFilter,
+    AffinityGraces, AssignSettings, Holder, JobFence, JobQueue, RetrySettings, TakeFilter,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::runner::v1::{Heartbeat, Hello};
@@ -128,6 +128,7 @@ async fn call(queue: &PgJobQueue, call: Call) -> Result<(), PgJobQueueError> {
                 assignment_timeout: Duration::from_secs(60),
                 liveness,
                 retries: RetrySettings::default(),
+                affinity_grace: AffinityGraces::default(),
             })
             .await
             .map(drop),

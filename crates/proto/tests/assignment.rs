@@ -1,19 +1,23 @@
-//! The assigner pass's pure rules: `fits` and `misfit`, `score`, `decide`, `seen_within` and the
-//! work a payload gives.
+//! The assigner pass's pure rules: `fits` and `misfit`, `score`, `decide`, `seen_within`, the
+//! affinity grace's `home_away`, `grace_passed`, `unstamp_swept` and `lost_homes`, and the work a
+//! payload gives.
 
 #![cfg(test)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{AttemptId, Fence, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId};
-use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
+use mintswarm_domain::ids::{
+    AttemptId, Fence, IssueNumber, JobId, LeaseEpoch, ProjectId, RunId, RunnerId, WorkItemId,
+};
+use mintswarm_domain::queue::{DEFAULT_AFFINITY_GRACE, DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::job::assignment::{
-    Candidate, Misfit, ProbeSummary, Requirements, RunnerPresence, RunnerStats, WorkPayloadError,
-    capacity_key, decide, fits, misfit, score, seen_within, work_from_payload,
+    Candidate, Decision, HomeLoss, Misfit, ProbeSummary, Requirements, RunnerPresence, RunnerStats,
+    Swept, WorkPayloadError, capacity_key, decide, fits, grace_passed, home_away, lost_homes,
+    misfit, score, seen_within, unstamp_swept, work_from_payload,
 };
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::queue::{AssignedJob, Holder, Job, JobScope, MoveReason};
+use mintswarm_proto::job::queue::{AffinityGraces, AssignedJob, Holder, Job, JobScope, MoveReason};
 use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
 use mintswarm_proto::runner::v1::assignment::Work;
 use mintswarm_proto::runner::v1::{ArtefactKind, Harness, RunnerMode, RunnerState, StepKind};
@@ -99,6 +103,9 @@ fn candidate(job: Job) -> Candidate {
         stale: false,
         capacity: None,
         home: None,
+        run: None,
+        stamped: false,
+        past_grace: false,
     }
 }
 
@@ -768,11 +775,26 @@ fn stage_job() -> Value {
     })
 }
 
+/// The run every homed candidate is bound to.
+fn run() -> RunId {
+    RunId("run-1".into())
+}
+
 /// `job` bound to a run whose home is `home`.
 fn homed(job: Job, home: &str) -> Candidate {
     Candidate {
         home: Some(rid(home)),
+        run: Some(run()),
         ..candidate(job)
+    }
+}
+
+/// `candidate` stamped, its grace passed when `past`.
+fn stamped(candidate: Candidate, past: bool) -> Candidate {
+    Candidate {
+        stamped: true,
+        past_grace: past,
+        ..candidate
     }
 }
 
@@ -853,7 +875,26 @@ fn a_homed_job_waits_while_its_home_does_not_fit() {
             homed(assigned_to(needs_git.clone(), "b"), "a"),
             homed(assigned_to(needs_git.clone(), "a"), "a"),
         ] {
-            let decision = decide(&[candidate], &runners, &BTreeMap::new(), &HashMap::new());
+            let decision = decide(
+                std::slice::from_ref(&candidate),
+                &runners,
+                &BTreeMap::new(),
+                &HashMap::new(),
+            );
+            assert_eq!(
+                decision,
+                Decision {
+                    stamp: vec![JobId("1".into())],
+                    ..Decision::default()
+                },
+                "home {home}: the unstamped job is stamped and nothing else"
+            );
+            let decision = decide(
+                &[stamped(candidate, false)],
+                &runners,
+                &BTreeMap::new(),
+                &HashMap::new(),
+            );
             assert!(decision.is_empty(), "home {home}: {decision:?}");
         }
     }
@@ -1009,4 +1050,367 @@ fn a_candidate_with_no_home_decides_as_before() {
         assert_eq!(decision.raise.len(), raised);
         assert_eq!(decision.delete.len(), deleted);
     }
+}
+
+/// The one decision of `candidate` against `runners`.
+fn decide_one(candidate: Candidate, runners: &[RunnerPresence]) -> Decision {
+    decide(&[candidate], runners, &BTreeMap::new(), &HashMap::new())
+}
+
+/// A job asking for `requirements`.
+fn needing(requirements: Value) -> Job {
+    let mut needs = job("1");
+    needs.requirements = requirements;
+    needs
+}
+
+#[test]
+fn the_default_affinity_grace_is_fifteen_minutes() {
+    assert_eq!(DEFAULT_AFFINITY_GRACE, Duration::from_secs(15 * 60));
+    let graces = AffinityGraces::default();
+    assert_eq!(graces.of(&project()), Duration::from_secs(900));
+    assert_eq!(graces.of(&ProjectId("any".into())), DEFAULT_AFFINITY_GRACE);
+    let own = AffinityGraces {
+        projects: BTreeMap::from([(project(), Duration::from_secs(60))]),
+        ..AffinityGraces::default()
+    };
+    assert_eq!(own.of(&project()), Duration::from_secs(60));
+    assert_eq!(own.of(&ProjectId("other".into())), DEFAULT_AFFINITY_GRACE);
+}
+
+#[test]
+fn grace_passed_at_the_boundary() {
+    let grace = Duration::from_secs(900);
+    let stamp = t0();
+    assert!(!grace_passed(stamp, stamp, grace));
+    assert!(
+        !grace_passed(stamp, stamp + grace, grace),
+        "exactly the grace"
+    );
+    assert!(grace_passed(
+        stamp,
+        stamp + grace + Duration::from_micros(1),
+        grace
+    ));
+    assert!(!grace_passed(
+        stamp,
+        stamp + grace - Duration::from_micros(1),
+        grace
+    ));
+    // A clock earlier than the grace after the epoch has passed no grace.
+    assert!(!grace_passed(
+        SystemTime::UNIX_EPOCH,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+        grace
+    ));
+}
+
+#[test]
+fn an_away_home_stamps_its_job() {
+    let other_project = RunnerPresence {
+        project: Some(ProjectId("q".into())),
+        ..presence("a")
+    };
+    let cases: Vec<(&str, Job, Vec<RunnerPresence>)> = vec![
+        ("dead", job("1"), vec![presence("b")]),
+        (
+            "paused",
+            job("1"),
+            vec![
+                RunnerPresence {
+                    state: RunnerState::Paused,
+                    ..presence("a")
+                },
+                presence("b"),
+            ],
+        ),
+        (
+            "draining",
+            job("1"),
+            vec![
+                RunnerPresence {
+                    state: RunnerState::Draining,
+                    ..presence("a")
+                },
+                presence("b"),
+            ],
+        ),
+        ("of another project", job("1"), vec![other_project]),
+        (
+            "missing the harness",
+            needing(json!({"harness": "codex"})),
+            vec![presence("a")],
+        ),
+        (
+            "missing the step kind",
+            needing(json!({"work": {"kind": "step", "step": "commit"}})),
+            vec![presence("a")],
+        ),
+        (
+            "missing the probe",
+            needing(json!({"probes": ["docker"]})),
+            vec![presence("a")],
+        ),
+    ];
+    for (why, job, runners) in cases {
+        let requirements = Requirements::read(&job.requirements);
+        assert!(
+            home_away(requirements.as_ref(), Some(&project()), &rid("a"), &runners),
+            "{why}"
+        );
+        let decision = decide_one(homed(job, "a"), &runners);
+        assert_eq!(decision.stamp, [JobId("1".into())], "{why}: {decision:?}");
+        assert!(
+            decision.assign.is_empty() && decision.raise.is_empty(),
+            "{why}: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn a_busy_or_usage_limited_home_is_not_away() {
+    for (why, home) in [
+        (
+            "busy",
+            RunnerPresence {
+                workers_free: 0,
+                ..presence("a")
+            },
+        ),
+        (
+            "throttled",
+            RunnerPresence {
+                throttled: true,
+                ..presence("a")
+            },
+        ),
+        (
+            "out of budget",
+            RunnerPresence {
+                budget_exhausted: true,
+                ..presence("a")
+            },
+        ),
+    ] {
+        let runners = vec![home, presence("b")];
+        assert!(
+            !home_away(
+                Some(&Requirements::default()),
+                Some(&project()),
+                &rid("a"),
+                &runners
+            ),
+            "{why}"
+        );
+        for candidate in [
+            homed(job("1"), "a"),
+            homed(assigned_to(job("1"), "a"), "a"),
+            Candidate {
+                stale: true,
+                ..homed(assigned_to(job("1"), "a"), "a")
+            },
+        ] {
+            let decision = decide_one(candidate, &runners);
+            assert!(decision.stamp.is_empty(), "{why}: {decision:?}");
+            assert!(decision.raise.is_empty(), "{why}: {decision:?}");
+        }
+        // Past any grace, a usage-limited home still holds its job back from a report.
+        let waiting = stamped(homed(job("1"), "a"), true);
+        assert!(lost_homes(&[waiting], &runners).is_empty(), "{why}");
+    }
+}
+
+#[test]
+fn a_returning_home_unstamps_its_job() {
+    let decision = decide_one(stamped(homed(job("1"), "a"), false), &[presence("a")]);
+    assert_eq!(decision.unstamp, [JobId("1".into())]);
+    assert_eq!(decision.assign.len(), 1);
+    assert_eq!(decision.assign[0].runner, rid("a"));
+    assert!(decision.stamp.is_empty() && decision.raise.is_empty());
+    // A stamped job on its home, the home back, is unstamped too.
+    let decision = decide_one(
+        stamped(homed(assigned_to(job("1"), "a"), "a"), true),
+        &[presence("a")],
+    );
+    assert_eq!(
+        decision,
+        Decision {
+            unstamp: vec![JobId("1".into())],
+            ..Decision::default()
+        }
+    );
+}
+
+#[test]
+fn a_stamped_candidate_with_no_home_is_unstamped() {
+    // A job of an ended or homeless run comes through as an unbound job.
+    let decision = decide_one(
+        Candidate {
+            stamped: true,
+            ..candidate(job("1"))
+        },
+        &[presence("b")],
+    );
+    assert_eq!(decision.unstamp, [JobId("1".into())]);
+    assert_eq!(decision.assign.len(), 1, "{decision:?}");
+    assert_eq!(decision.assign[0].runner, rid("b"));
+    let decision = decide_one(
+        Candidate {
+            stamped: true,
+            ..candidate(job("1"))
+        },
+        &[],
+    );
+    assert_eq!(decision.unstamp, [JobId("1".into())]);
+    assert_eq!(decision.raise.len(), 1, "no runner fits the unbound job");
+}
+
+#[test]
+fn one_capacity_job_after_the_grace_with_no_other_fitter() {
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    let throttled = RunnerPresence {
+        throttled: true,
+        ..presence("b")
+    };
+    let runners = vec![draining, throttled];
+    let within = decide_one(stamped(homed(job("1"), "a"), false), &runners);
+    assert!(within.is_empty(), "within the grace: {within:?}");
+    let past = decide_one(stamped(homed(job("1"), "a"), true), &runners);
+    assert_eq!(past.raise.len(), 1, "{past:?}");
+    assert_eq!(past.raise[0].job, JobId("1".into()));
+    assert!(past.assign.is_empty() && past.stamp.is_empty() && past.delete.is_empty());
+    // A job that holds its capacity job keeps it.
+    let held = Candidate {
+        capacity: Some(JobId("9".into())),
+        ..stamped(homed(job("1"), "a"), true)
+    };
+    assert!(decide_one(held, &runners).is_empty());
+}
+
+#[test]
+fn a_homed_capacity_job_goes_when_the_home_or_another_runner_fits() {
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    let held = || Candidate {
+        capacity: Some(JobId("9".into())),
+        ..stamped(homed(job("1"), "a"), true)
+    };
+    let back = decide_one(held(), &[presence("a")]);
+    assert_eq!(back.delete, [JobId("9".into())]);
+    assert_eq!(back.unstamp, [JobId("1".into())]);
+    assert_eq!(back.assign.len(), 1);
+    let other = decide_one(held(), &[draining, presence("b")]);
+    assert_eq!(other.delete, [JobId("9".into())]);
+    assert!(other.assign.is_empty() && other.unstamp.is_empty() && other.raise.is_empty());
+}
+
+#[test]
+fn unstamp_swept_clears_only_present_homes() {
+    let swept = |requirements: Value| Swept {
+        job: JobId("1".into()),
+        project: Some(project()),
+        requirements,
+        home: rid("a"),
+    };
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    let throttled = RunnerPresence {
+        throttled: true,
+        ..presence("a")
+    };
+    assert_eq!(
+        unstamp_swept(&[swept(json!({}))], &[presence("a")]),
+        [JobId("1".into())],
+        "a present home"
+    );
+    assert_eq!(
+        unstamp_swept(&[swept(json!({}))], &[throttled]),
+        [JobId("1".into())],
+        "a throttled home is present"
+    );
+    assert!(
+        unstamp_swept(&[swept(json!({}))], &[draining, presence("b")]).is_empty(),
+        "an away home"
+    );
+    assert!(
+        unstamp_swept(&[swept(json!({}))], &[presence("b")]).is_empty(),
+        "an unseen home"
+    );
+    assert!(
+        unstamp_swept(&[swept(json!({"probes": ["docker"]}))], &[presence("a")]).is_empty(),
+        "a capability misfit"
+    );
+}
+
+#[test]
+fn lost_homes_waits_for_the_grace() {
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    let waiting = |past: bool| Candidate {
+        issue: Some(IssueNumber(7)),
+        ..stamped(homed(job("1"), "a"), past)
+    };
+    let with_other = vec![draining.clone(), presence("b")];
+    assert!(lost_homes(&[waiting(false)], &with_other).is_empty());
+    assert!(
+        lost_homes(&[homed(job("1"), "a")], &with_other).is_empty(),
+        "unstamped"
+    );
+    assert_eq!(
+        lost_homes(&[waiting(true)], &with_other),
+        [HomeLoss {
+            job: JobId("1".into()),
+            run: run(),
+            project: Some(project()),
+            issue: Some(IssueNumber(7)),
+        }]
+    );
+    // An unseen home counts as away too.
+    assert_eq!(lost_homes(&[waiting(true)], &[presence("b")]).len(), 1);
+    // No other fitter: no report.
+    assert!(lost_homes(&[waiting(true)], std::slice::from_ref(&draining)).is_empty());
+    // A throttled other runner does not fit, so it does not count.
+    let throttled = RunnerPresence {
+        throttled: true,
+        ..presence("b")
+    };
+    assert!(lost_homes(&[waiting(true)], &[draining.clone(), throttled]).is_empty());
+    // A home that is back is never reported.
+    assert!(lost_homes(&[waiting(true)], &[presence("a"), presence("b")]).is_empty());
+    // A candidate with no home is never reported.
+    let unbound = Candidate {
+        past_grace: true,
+        stamped: true,
+        ..candidate(job("1"))
+    };
+    assert!(lost_homes(&[unbound], &with_other).is_empty());
+}
+
+#[test]
+fn lost_homes_reports_one_job_per_run() {
+    let draining = RunnerPresence {
+        state: RunnerState::Draining,
+        ..presence("a")
+    };
+    let first = stamped(homed(job("2"), "a"), true);
+    let second = stamped(homed(job("1"), "a"), true);
+    let elsewhere = Candidate {
+        run: Some(RunId("run-2".into())),
+        ..stamped(homed(job("3"), "a"), true)
+    };
+    let losses = lost_homes(&[first, second, elsewhere], &[draining, presence("b")]);
+    let reported: Vec<(&str, &str)> = losses
+        .iter()
+        .map(|loss| (loss.job.0.as_str(), loss.run.0.as_str()))
+        .collect();
+    assert_eq!(reported, [("2", "run-1"), ("3", "run-2")]);
 }

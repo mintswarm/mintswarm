@@ -28,7 +28,8 @@ use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, Assigned, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    AffinityGraces, AssignSettings, Assigned, JobQueue, NewJob, NewJobScope, NewWorkItem,
+    RetrySettings,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
 use mintswarm_proto::runner::v1::{
@@ -61,6 +62,7 @@ fn settings() -> AssignSettings {
         assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
         liveness: LEASE,
         retries: retries(),
+        affinity_grace: AffinityGraces::default(),
     }
 }
 

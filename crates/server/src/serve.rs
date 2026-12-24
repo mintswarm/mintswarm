@@ -133,7 +133,7 @@ use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
 use mintswarm_proto::job::kind::Kind;
-use mintswarm_proto::job::queue::{AssignSettings, RetrySettings};
+use mintswarm_proto::job::queue::{AffinityGraces, AssignSettings, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
 use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_transcode::{AllowedOrigin, Transcoder};
@@ -432,7 +432,8 @@ impl Report {
             AssignerReport::Assigned(assigned) => Self::Assigner {
                 event: "assigned",
                 detail: format!(
-                    "{} assigned, {} moved, {} capacity raised, {} capacity deleted",
+                    "{} assigned, {} moved, {} capacity raised, {} capacity deleted, \
+                     {} homes away, {} homes back",
                     assigned
                         .assigned
                         .iter()
@@ -445,6 +446,8 @@ impl Report {
                         .count(),
                     assigned.capacity_raised.len(),
                     assigned.capacity_deleted.len(),
+                    assigned.home_stamped.len(),
+                    assigned.home_unstamped.len(),
                 ),
             },
             AssignerReport::DirectiveEventFailed { delivery, error } => Self::Assigner {
@@ -1647,6 +1650,9 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 assignment_timeout: queue_settings.assignment_timeout,
                 liveness: Timings::default().lease,
                 retries: RetrySettings::default(),
+                // Every project's `pipeline.affinity_grace` is the default until the plane loads
+                // project settings (#802).
+                affinity_grace: AffinityGraces::default(),
             },
             ASSIGN_TICK,
             directive_events,
@@ -3152,10 +3158,13 @@ projects:
                     ],
                     capacity_raised: vec![JobId("9".to_owned())],
                     capacity_deleted: vec![],
+                    home_stamped: vec![JobId("10".to_owned())],
+                    home_unstamped: vec![],
                 })),
                 serde_json::json!({
                     "assigner": "assigned",
-                    "detail": "1 assigned, 1 moved, 1 capacity raised, 0 capacity deleted",
+                    "detail": "1 assigned, 1 moved, 1 capacity raised, 0 capacity deleted, \
+                               1 homes away, 0 homes back",
                 }),
             ),
             (

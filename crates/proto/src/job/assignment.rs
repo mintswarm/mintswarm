@@ -1,19 +1,22 @@
 //! The assigner pass's pure rules: which runners fit a runner job ([`fits`] and [`misfit`]), how
-//! the fitting ones rank ([`score`]), and what one pass decides ([`decide`]) from facts a store
-//! read under the queue's lock.
+//! the fitting ones rank ([`score`]), what one pass decides ([`decide`]) from facts a store
+//! read under the queue's lock, when a bound job's home is away ([`home_away`]), which swept
+//! stamps a pass clears ([`unstamp_swept`]), and which runs have lost their home
+//! ([`lost_homes`]).
 //!
 //! No rule here reads a clock. A store computes every time-dependent fact against its own clock
 //! and passes it in as a flag: a runner's liveness (a runner the store did not return is not
-//! live), its throttle and budget, and a candidate's staleness. [`seen_within`] is the mirror of
-//! the store's liveness window, for the store's parity checks.
+//! live), its throttle and budget, a candidate's staleness and whether its affinity grace has
+//! passed. [`seen_within`] and [`grace_passed`] are the mirrors of the store's liveness window
+//! and of its grace, for the store's parity checks.
 //! `docs/architecture/job-queue.md`, "Assignment", describes the pass as a whole.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{Fence, IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::ids::{Fence, IssueNumber, JobId, ProjectId, RunId, RunnerId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
@@ -166,6 +169,12 @@ pub struct RunnerPresence {
 /// mirror of the store's liveness window.
 pub fn seen_within(last_seen: SystemTime, now: SystemTime, window: Duration) -> bool {
     now.checked_sub(window).is_none_or(|cut| last_seen > cut)
+}
+
+/// Whether the affinity grace `grace` of a bound job stamped at `stamp` has passed at `now`: the
+/// stamp is before `now − grace`. The mirror of the store's `past_grace` flag.
+pub fn grace_passed(stamp: SystemTime, now: SystemTime, grace: Duration) -> bool {
+    now.checked_sub(grace).is_some_and(|cut| stamp < cut)
 }
 
 /// Why a live runner does not fit a runner job.
@@ -418,6 +427,14 @@ pub struct Candidate {
     pub capacity: Option<JobId>,
     /// The home runner of the active run the job is bound to, while it has one.
     pub home: Option<RunnerId>,
+    /// The active run with a home that the job is bound to, while it has one.
+    pub run: Option<RunId>,
+    /// Whether the job holds a stamp: a pass found its home away and its home has not been
+    /// found back since.
+    pub stamped: bool,
+    /// Whether the job is stamped and its project's affinity grace has passed since the stamp,
+    /// at the store's clock ([`grace_passed`]).
+    pub past_grace: bool,
 }
 
 /// A `capacity` job to raise for a job no runner fits.
@@ -439,13 +456,125 @@ pub struct Decision {
     pub raise: Vec<CapacityNeed>,
     /// The `capacity` jobs to delete.
     pub delete: Vec<JobId>,
+    /// The bound jobs whose home is away, to stamp.
+    pub stamp: Vec<JobId>,
+    /// The stamped jobs whose home is back, or whose run has no standing home, to unstamp.
+    pub unstamp: Vec<JobId>,
 }
 
 impl Decision {
     /// Whether the pass decided nothing.
     pub fn is_empty(&self) -> bool {
-        self.assign.is_empty() && self.raise.is_empty() && self.delete.is_empty()
+        self.assign.is_empty()
+            && self.raise.is_empty()
+            && self.delete.is_empty()
+            && self.stamp.is_empty()
+            && self.unstamp.is_empty()
     }
+}
+
+/// Whether the home runner `home` of a bound job of `project` with `requirements` is away: it is
+/// not among the live `runners`, or it does not fit the job for a reason other than its
+/// throttle or its budget. A home held back only by its throttle or its budget is present and
+/// waited for without limit, as a busy one is.
+pub fn home_away(
+    requirements: Option<&Requirements>,
+    project: Option<&ProjectId>,
+    home: &RunnerId,
+    runners: &[RunnerPresence],
+) -> bool {
+    runners
+        .iter()
+        .find(|runner| &runner.runner == home)
+        .is_none_or(|runner| {
+            let unlimited = RunnerPresence {
+                throttled: false,
+                budget_exhausted: false,
+                ..runner.clone()
+            };
+            misfit(requirements, project, &unlimited).is_some()
+        })
+}
+
+/// A stamped job that is not a candidate, of a run whose home stands and is present as far as
+/// SQL sees: what the store's sweep gives the pass to judge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swept {
+    /// The job.
+    pub job: JobId,
+    /// Its project, its own or its work item's.
+    pub project: Option<ProjectId>,
+    /// Its requirements, as stored.
+    pub requirements: Value,
+    /// The home runner of the active run it is bound to.
+    pub home: RunnerId,
+}
+
+/// The swept `jobs` of one project whose stamp the pass clears: those whose home is not
+/// [`home_away`] among the project's live `runners`.
+pub fn unstamp_swept(jobs: &[Swept], runners: &[RunnerPresence]) -> Vec<JobId> {
+    jobs.iter()
+        .filter(|swept| {
+            let requirements = Requirements::read(&swept.requirements);
+            !home_away(
+                requirements.as_ref(),
+                swept.project.as_ref(),
+                &swept.home,
+                runners,
+            )
+        })
+        .map(|swept| swept.job.clone())
+        .collect()
+}
+
+/// A run reported as having lost its home runner, with the bound job that waited for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeLoss {
+    /// The job that waited past its grace.
+    pub job: JobId,
+    /// Its run.
+    pub run: RunId,
+    /// Its project, its own or its work item's.
+    pub project: Option<ProjectId>,
+    /// Its tracker number, its own or its work item's.
+    pub issue: Option<IssueNumber>,
+}
+
+/// The runs that have lost their home, from `candidates` in claim order and the live `runners`:
+/// a candidate counts when it is [`past_grace`](Candidate::past_grace), its home is
+/// [`home_away`], and a live runner other than the home fits it. Only the first such candidate
+/// of each run is kept.
+pub fn lost_homes(candidates: &[Candidate], runners: &[RunnerPresence]) -> Vec<HomeLoss> {
+    let mut reported = BTreeSet::new();
+    let mut losses = Vec::new();
+    for candidate in candidates {
+        let (Some(home), Some(run)) = (&candidate.home, &candidate.run) else {
+            continue;
+        };
+        if !candidate.past_grace || reported.contains(run) {
+            continue;
+        }
+        let requirements = Requirements::read(&candidate.job.requirements);
+        let project = candidate.project.as_ref();
+        if !home_away(requirements.as_ref(), project, home, runners) {
+            continue;
+        }
+        let others_fit = runners
+            .iter()
+            .filter(|runner| &runner.runner != home)
+            .any(|runner| fits(requirements.as_ref(), project, runner));
+        if !others_fit {
+            continue;
+        }
+        reported.insert(run.clone());
+        losses.push(HomeLoss {
+            job: candidate.job.id.clone(),
+            run: run.clone(),
+            project: candidate.project.clone(),
+            issue: candidate.issue.clone(),
+        });
+    }
+    losses
 }
 
 /// The `capacity` job's coalesce key for `job`.
@@ -482,9 +611,13 @@ pub(crate) fn id_order(id: &JobId) -> (bool, u64, &str) {
 /// - with no fitting runner at all it gets a `capacity` job unless it has one, and with one it
 ///   loses its `capacity` job;
 /// - with a [`home`](Candidate::home), only the home can fit it: assigned elsewhere, it moves
-///   to the home when the home fits ([`MoveReason::Home`]), it never moves away from the home,
-///   it never gets a `capacity` job, and it loses one it holds. A move to the home frees no
-///   capacity on the runner it leaves, whose pending assignments never counted it.
+///   to the home when the home fits ([`MoveReason::Home`]), and it never moves away from the
+///   home. A move to the home frees no capacity on the runner it leaves, whose pending
+///   assignments never counted it. When its home is [`home_away`] it is stamped unless it is,
+///   and when its home is not it loses its stamp. It gets a `capacity` job, or keeps one, only
+///   when its home is away, its grace has passed and no other live runner fits it; otherwise it
+///   loses one it holds;
+/// - stamped with no `home`, its run ended or without a home, it loses its stamp.
 pub fn decide(
     candidates: &[Candidate],
     runners: &[RunnerPresence],
@@ -555,8 +688,28 @@ pub fn decide(
                 });
             }
         }
-        match (fitting.is_empty() && home.is_none(), &candidate.capacity) {
-            (_, Some(capacity)) if home.is_some() => decision.delete.push(capacity.clone()),
+        let needs_capacity = match home {
+            Some(home) => {
+                let away = home_away(requirements.as_ref(), project, home, runners);
+                if away && !candidate.stamped {
+                    decision.stamp.push(job.id.clone());
+                } else if !away && candidate.stamped {
+                    decision.unstamp.push(job.id.clone());
+                }
+                let others_fit = runners
+                    .iter()
+                    .filter(|runner| &runner.runner != home)
+                    .any(|runner| fits(requirements.as_ref(), project, runner));
+                away && candidate.past_grace && !others_fit
+            }
+            None => {
+                if candidate.stamped {
+                    decision.unstamp.push(job.id.clone());
+                }
+                fitting.is_empty()
+            }
+        };
+        match (needs_capacity, &candidate.capacity) {
             (true, None) => decision.raise.push(CapacityNeed {
                 job: job.id.clone(),
                 payload: capacity_payload(job, requirements.as_ref(), project, runners),

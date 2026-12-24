@@ -25,7 +25,9 @@
 //! reads no tracker and no repository.
 //!
 //! Only tests call the writer until #1253: the assigner and the executors would pick up the jobs
-//! it inserts.
+//! it inserts. A [`Finish::HomeLost`] comes from the report of the runs that have lost their home
+//! runner, [`PgJobQueue::lost_homes`], and its plan's `home_waits` have their stamps cleared in
+//! the same transaction.
 
 mod apply;
 mod convert;
@@ -36,6 +38,8 @@ mod enter;
 mod entry_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod harness_test;
+#[cfg(all(test, feature = "pg-tests"))]
+mod home_loss_test;
 mod load;
 mod resolve;
 #[cfg(test)]

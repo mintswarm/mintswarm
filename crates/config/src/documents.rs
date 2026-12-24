@@ -150,6 +150,9 @@ pub struct SettingsPipeline {
     /// The de-admission grace, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadmission_grace_seconds: Option<Value>,
+    /// How long a bound job waits for its run's home runner, a duration such as `15m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_grace: Option<Value>,
     /// The analyse stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyse: Option<AgentBlock>,

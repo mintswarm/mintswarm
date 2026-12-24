@@ -28,8 +28,8 @@ use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
 use mintswarm_proto::job::interaction::Answer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, AttemptRecord, Edge, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope,
-    NewWorkItem, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
+    AffinityGraces, AssignSettings, AttemptRecord, Edge, Holder, JobQueue, LoggedOutcome, NewJob,
+    NewJobScope, NewWorkItem, RetrySettings, ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
@@ -301,6 +301,7 @@ async fn calls(queue: &PgJobQueue) -> Vec<(&'static str, Call)> {
                     assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
                     liveness: LEASE,
                     retries: settings(),
+                    affinity_grace: AffinityGraces::default(),
                 })
                 .await
                 .map(drop)
