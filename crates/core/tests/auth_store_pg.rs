@@ -2,7 +2,9 @@
 //! session token hashes, a session found by its token's hash with the token never stored, the
 //! auth.v1 names refused on write and on read and every value round-tripped, the link row lock's
 //! bounded wait, the single use of pre-sessions and host confirmations, accepted states, and no
-//! pre-session flow value in any error or `Debug` output.
+//! pre-session flow value in any error or `Debug` output; the static login tokens, unique by
+//! name and hash, revoked and removed, found through an identity's binding, with the token never
+//! stored; and the sessions of one identity, newest first.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -13,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::auth_store::{
     AuthStoreError, Consumed, LINK_LOCK_WAIT, Uniqueness, accepted, actions, bindings,
-    host_confirmations, identities, links, pre_sessions, sessions,
+    host_confirmations, identities, links, login_tokens, pre_sessions, sessions,
 };
 use mintswarm_core::ext::{PgTx, SingleTenant, TenantId};
 use mintswarm_core::migrations;
@@ -22,8 +24,8 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
     ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, GitHubLink,
-    HostConfirmation, Identity, LinkStateName, LoginBinding, OneTimeRefusal, PreSession,
-    PreSessionPurpose, SecretRef, Session, TokenHash,
+    HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken, OneTimeRefusal,
+    PreSession, PreSessionPurpose, SecretRef, Session, TokenHash,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
@@ -947,4 +949,210 @@ async fn no_error_or_debug_output_of_the_pre_session_functions_shows_its_flow_va
             assert!(!output.contains(secret), "{output}");
         }
     }
+}
+
+/// A 43-character static login token that no column may hold.
+const LOGIN_TOKEN: &str = "login-token-marker-0123456789-abcdefghijklm";
+
+fn login_token(name: &str, value: &str) -> LoginToken {
+    LoginToken {
+        name: name.to_owned(),
+        provider: ProviderId("token".to_owned()),
+        token_hash: TokenHash::of(value.as_bytes()),
+        created_at: now(),
+        expires_at: at(1_807_776_000),
+        revoked_at: None,
+    }
+}
+
+#[tokio::test]
+async fn a_login_token_round_trips_and_its_value_is_never_stored() {
+    let (_db, pool, admin) = setup().await;
+    let stored = LoginToken {
+        revoked_at: Some(at(1_800_000_100)),
+        ..login_token("ci", LOGIN_TOKEN)
+    };
+    let tx = begin(&pool).await;
+    login_tokens::insert(&tx, &stored)
+        .await
+        .expect("the token is stored");
+    login_tokens::insert(&tx, &login_token("bot", "another login token"))
+        .await
+        .expect("the token is stored");
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    let provider = ProviderId("token".to_owned());
+    let found =
+        login_tokens::find_by_token_hash(&tx, &provider, &TokenHash::of(LOGIN_TOKEN.as_bytes()))
+            .await
+            .unwrap();
+    assert_eq!(found, Some(stored.clone()));
+    let elsewhere = login_tokens::find_by_token_hash(
+        &tx,
+        &ProviderId("other".to_owned()),
+        &TokenHash::of(LOGIN_TOKEN.as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(elsewhere, None);
+    let names: Vec<String> = login_tokens::list(&tx)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|token| token.name)
+        .collect();
+    assert_eq!(names, ["bot", "ci"]);
+    tx.rollback().await.expect("the transaction rolls back");
+
+    let rows = admin
+        .query(
+            "SELECT row_to_json(t)::text, t.token_hash = sha256($1::bytea) \
+             FROM mintswarm.login_tokens t WHERE t.name = 'ci'",
+            &[&LOGIN_TOKEN.as_bytes()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let json: String = rows[0].get(0);
+    assert!(!json.contains(LOGIN_TOKEN), "{json}");
+    assert!(
+        rows[0].get::<_, bool>(1),
+        "token_hash is the token's SHA-256"
+    );
+}
+
+#[tokio::test]
+async fn a_login_token_name_or_hash_taken_is_a_conflict() {
+    let (_db, pool, _admin) = setup().await;
+    let tx = begin(&pool).await;
+    login_tokens::insert(&tx, &login_token("ci", LOGIN_TOKEN))
+        .await
+        .expect("the token is stored");
+    tx.commit().await.expect("the transaction commits");
+    let tx = begin(&pool).await;
+    assert_conflict(
+        login_tokens::insert(&tx, &login_token("ci", "a different token")).await,
+        Uniqueness::LoginTokenName,
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+    let tx = begin(&pool).await;
+    assert_conflict(
+        login_tokens::insert(&tx, &login_token("bot", LOGIN_TOKEN)).await,
+        Uniqueness::LoginTokenHash,
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn a_login_token_is_revoked_and_removed_and_found_through_its_binding() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1", "identity-2"]).await;
+    let provider = ProviderId("token".to_owned());
+    let tx = begin(&pool).await;
+    login_tokens::insert(&tx, &login_token("ci", LOGIN_TOKEN))
+        .await
+        .expect("the token is stored");
+    bindings::insert(
+        &tx,
+        &LoginBinding {
+            provider: provider.clone(),
+            subject: "ci".to_owned(),
+            identity: IdentityId("identity-1".to_owned()),
+        },
+    )
+    .await
+    .expect("the binding is stored");
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    let identity = IdentityId("identity-1".to_owned());
+    assert_eq!(
+        login_tokens::for_identity(&tx, &provider, &identity)
+            .await
+            .unwrap(),
+        Some(login_token("ci", LOGIN_TOKEN))
+    );
+    assert_eq!(
+        login_tokens::for_identity(&tx, &provider, &IdentityId("identity-2".to_owned()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        login_tokens::for_identity(&tx, &ProviderId("other".to_owned()), &identity)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        login_tokens::revoke(&tx, "ci", at(1_800_000_600))
+            .await
+            .unwrap()
+    );
+    assert!(
+        login_tokens::revoke(&tx, "ci", at(1_800_000_700))
+            .await
+            .unwrap()
+    );
+    assert!(!login_tokens::revoke(&tx, "missing", now()).await.unwrap());
+    let revoked = login_tokens::for_identity(&tx, &provider, &identity)
+        .await
+        .unwrap()
+        .expect("the token is found");
+    assert_eq!(revoked.revoked_at, Some(at(1_800_000_600)));
+    assert!(login_tokens::remove(&tx, "ci").await.unwrap());
+    assert!(!login_tokens::remove(&tx, "ci").await.unwrap());
+    assert_eq!(
+        login_tokens::for_identity(&tx, &provider, &identity)
+            .await
+            .unwrap(),
+        None
+    );
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn a_session_is_found_by_id_and_listed_for_its_identity_newest_first() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1", "identity-2"]).await;
+    let older = session("session-1", "identity-1", b"token one", "CLIENT_KIND_CLI");
+    let newer = Session {
+        created_at: at(1_800_000_010),
+        ..session(
+            "session-2",
+            "identity-1",
+            b"token two",
+            "CLIENT_KIND_CONSOLE_MCP",
+        )
+    };
+    let other = session("session-3", "identity-2", b"token three", "CLIENT_KIND_CLI");
+    let tx = begin(&pool).await;
+    for stored in [&older, &newer, &other] {
+        sessions::insert(&tx, stored)
+            .await
+            .expect("the session is stored");
+    }
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    assert_eq!(
+        sessions::find(&tx, &SessionId("session-2".to_owned()))
+            .await
+            .unwrap(),
+        Some(newer.clone())
+    );
+    assert_eq!(
+        sessions::find(&tx, &SessionId("missing".to_owned()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        sessions::list_for_identity(&tx, &IdentityId("identity-1".to_owned()))
+            .await
+            .unwrap(),
+        vec![newer, older]
+    );
+    tx.rollback().await.expect("the transaction rolls back");
 }

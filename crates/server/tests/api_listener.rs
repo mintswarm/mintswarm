@@ -13,7 +13,10 @@
 //! naming its client in `x-mintswarm-client`. A fourth hosts the same services, creates a ticket
 //! draft over gRPC and over HTTP JSON, updates and validates it over HTTP JSON, searches a
 //! ticket it wrote into the work-item DAG over gRPC and over HTTP JSON, and submits the invalid
-//! draft over gRPC and over HTTP JSON, which is refused with its findings.
+//! draft over gRPC and over HTTP JSON, which is refused with its findings. A fifth hosts the
+//! same services with a token login provider and shows, over gRPC on the bound socket, that
+//! `AuthService`'s `ListProviders` answers without a session and its `GetSession` without one is
+//! `UNAUTHENTICATED`.
 
 use std::process::{Command, Stdio};
 
@@ -57,7 +60,8 @@ mod pg_tests {
     use std::time::Duration;
 
     use mintswarm_config::{
-        ActionTable, PLANNING, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
+        ActionTable, PLANNING, ProviderKind, ProviderSettings, REQUIRED_OPTIONS, StateOption,
+        StateSettings, StatusMode, Trust,
     };
     use mintswarm_core::executor::reconcile::pull::{ReconcilePull, reconcile_pull_job};
     use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
@@ -77,9 +81,10 @@ mod pg_tests {
         AdmissionSettings, ITEM_CHANGED_KIND, MemoryWatchLog, PULL_CHANGED_KIND, ProjectAdmission,
         ProjectSenders, Retention, Senders,
     };
+    use mintswarm_domain::auth::SessionLimits;
     use mintswarm_domain::field::FieldSource;
     use mintswarm_domain::hosting::GitHost;
-    use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+    use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, ProviderId, RevId};
     use mintswarm_domain::item_dag::ItemKey;
     use mintswarm_domain::item_dag::pull::PullKey;
     use mintswarm_domain::tracker::{
@@ -87,6 +92,8 @@ mod pg_tests {
     };
     use mintswarm_domain::vcs::BranchName;
     use mintswarm_github::RetryPolicy;
+    use mintswarm_proto::auth::v1::auth_service_client::AuthServiceClient;
+    use mintswarm_proto::auth::v1::{GetSessionRequest, ListProvidersRequest};
     use mintswarm_proto::control::v1::control_service_client::ControlServiceClient;
     use mintswarm_proto::control::v1::intake_service_client::IntakeServiceClient;
     use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
@@ -507,8 +514,15 @@ mod pg_tests {
             .expect("a port");
         let addr = listener.local_addr().expect("bound");
         let reads = queue_on(&db).await;
-        let services =
-            async move { api_services(reads, admission, GitHost::default(), no_filers()) };
+        let services = async move {
+            api_services(
+                reads,
+                admission,
+                GitHost::default(),
+                no_filers(),
+                &BTreeMap::new(),
+            )
+        };
         let hosted = tokio::spawn(host(
             Arc::new(MemoryWatchLog::new()),
             senders,
@@ -763,6 +777,74 @@ mod pg_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn auth_service_lists_providers_without_a_session_and_guards_get_session() {
+        let db = database().await;
+        let (_admission, senders) = admission_and_senders();
+        let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("bound");
+        let queue = queue_on(&db).await;
+        let providers = BTreeMap::from([(
+            ProviderId("token".to_owned()),
+            ProviderSettings {
+                kind: ProviderKind::Token,
+                session_limits: SessionLimits::default(),
+            },
+        )]);
+        let services = async move {
+            api_services(
+                queue,
+                ProjectAdmission::default(),
+                GitHost::default(),
+                no_filers(),
+                &providers,
+            )
+        };
+        let hosted = tokio::spawn(host(
+            Arc::new(MemoryWatchLog::new()),
+            senders,
+            deliveries,
+            ApiListener::with_api(listener, services),
+            Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
+            None,
+            |_| {},
+        ));
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        let mut client = AuthServiceClient::new(channel);
+        let providers = client
+            .list_providers(ListProvidersRequest {})
+            .await
+            .expect("ListProviders is answered without a session")
+            .into_inner()
+            .providers;
+        let ids: Vec<&str> = providers
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect();
+        assert_eq!(ids, ["token"]);
+        let refused = client
+            .get_session(GetSessionRequest {})
+            .await
+            .expect_err("GetSession needs a session");
+        assert_eq!(refused.code(), Code::Unauthenticated);
+
+        receiver.close_queue();
+        tokio::time::timeout(DEADLINE, hosted)
+            .await
+            .expect("the host stops in time")
+            .expect("the host task ends")
+            .expect("the host stops cleanly");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn control_service_answers_over_grpc_and_http_json() {
         let db = database().await;
         let job = offered_job(&db).await;
@@ -774,8 +856,15 @@ mod pg_tests {
             .expect("a port");
         let addr = listener.local_addr().expect("bound");
         let queue = queue_on(&db).await;
-        let services =
-            async move { api_services(queue, admission, GitHost::default(), no_filers()) };
+        let services = async move {
+            api_services(
+                queue,
+                admission,
+                GitHost::default(),
+                no_filers(),
+                &BTreeMap::new(),
+            )
+        };
         let hosted = tokio::spawn(host(
             Arc::new(MemoryWatchLog::new()),
             senders,
@@ -924,8 +1013,15 @@ mod pg_tests {
             .expect("a port");
         let addr = listener.local_addr().expect("bound");
         let queue = queue_on(&db).await;
-        let services =
-            async move { api_services(queue, admission, GitHost::default(), no_filers()) };
+        let services = async move {
+            api_services(
+                queue,
+                admission,
+                GitHost::default(),
+                no_filers(),
+                &BTreeMap::new(),
+            )
+        };
         let hosted = tokio::spawn(host(
             Arc::new(MemoryWatchLog::new()),
             senders,

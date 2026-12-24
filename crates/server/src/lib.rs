@@ -26,6 +26,8 @@
 //! checks on a repository's work branch through a ruleset made as that user, which the `project
 //! setup landing` subcommand does. [`cla`] moves the plane's CLA records between its database and the files
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
+//! subcommands do. [`login_tokens`] creates, revokes, removes and lists the static login tokens
+//! of the plane's token login providers, which the `login-tokens create|revoke|remove|list`
 //! subcommands do. [`tool`] runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, `tool
 //! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
@@ -42,6 +44,7 @@ pub mod comment;
 pub mod control_api;
 pub mod label;
 pub mod land;
+pub mod login_tokens;
 pub mod pr;
 pub mod reclassify;
 pub mod request_review;

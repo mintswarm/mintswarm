@@ -10,7 +10,8 @@
 //! at start, and nothing reads `apps` yet. The installation settings (`installation`: the public
 //! origin, each App role's webhook URL and the config repository), the login providers
 //! (`providers`) and the bootstrap operators (`bootstrap_operators`) are read by the
-//! `installation` module; only the start-up webhook warning reads them yet.
+//! `installation` module; the start-up webhook warning reads them, and the session check and the
+//! token login provider of `AuthService` read `providers`.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password, and the SecretStore key a
@@ -157,8 +158,9 @@ pub struct PlaneConfig {
     /// `installation`: the public origin, each App role's webhook URL and the config repository,
     /// with the defaults and derived values filled in.
     pub installation: InstallationSettings,
-    /// `providers`: the login providers by id, empty when absent. Checked at load and not read
-    /// yet.
+    /// `providers`: the login providers by id, empty when absent. Checked at load; `serve`
+    /// serves the token-kind entries through `AuthService`, whose session check and token login
+    /// provider read them.
     pub providers: BTreeMap<ProviderId, ProviderSettings>,
     /// `bootstrap_operators`: the people who may administer the plane before the config
     /// repository's owners do, in the file's order, empty when absent. Checked at load and not

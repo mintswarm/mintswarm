@@ -4,6 +4,8 @@
 
 #![cfg(test)]
 
+use std::time::{Duration, SystemTime};
+
 use mintswarm_core::ext::{
     AuthError, AuthProvider, PgSecretStore, SecretStore, SingleTenant, Tenancy, VerifiedSubject,
 };
@@ -35,11 +37,17 @@ impl AuthProvider for Stub {
             Some(Credentials::Token(token)) if token.value == self.token => Ok(VerifiedSubject {
                 subject: String::from("ci-token"),
                 display_name: String::from("CI"),
+                expires_at: Some(expiry()),
             }),
             Some(Credentials::Token(_)) => Err(AuthError::WrongCredentials),
             _ => Err(AuthError::Refused(String::from("only tokens"))),
         }
     }
+}
+
+/// The expiry of the stub's token.
+fn expiry() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000)
 }
 
 fn stub(start: Start) -> Stub {
@@ -92,6 +100,7 @@ async fn a_provider_completes_a_login_with_the_subject_it_verified() {
         Ok(VerifiedSubject {
             subject: String::from("ci-token"),
             display_name: String::from("CI"),
+            expires_at: Some(expiry()),
         })
     );
     let wrong = provider

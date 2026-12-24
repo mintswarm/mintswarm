@@ -37,13 +37,16 @@
 //! person is ever offered it. [`ext`] holds the extension traits, `Tenancy`, `AuthProvider` and
 //! `SecretStore`, with their self-hosted implementations: one tenant, and the encrypted,
 //! versioned SecretStore in Postgres, written in the caller's transaction. [`auth_store`] keeps
-//! the plane's auth records, identities, sessions, GitHub links and the rest, in that transaction
-//! too.
+//! the plane's auth records, identities, sessions, GitHub links, static login tokens and the
+//! rest, in that transaction too. [`auth_service`] holds the plane's `AuthService`: the login
+//! providers it serves, the token login provider among them, the login and session RPCs, and the
+//! session check every guarded handler calls first.
 
 pub mod action_endpoints;
 mod api_write;
 pub mod approvals;
 pub mod assigner;
+pub mod auth_service;
 pub mod auth_store;
 pub mod blob;
 pub mod cla;
