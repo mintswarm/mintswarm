@@ -1,5 +1,6 @@
 //! Authentication and acting records: identities and their login bindings, sessions,
-//! pre-sessions, host confirmations, GitHub links, accepted ownership states and action records.
+//! pre-sessions, host confirmations, GitHub links, accepted ownership states, action records and
+//! the token login provider's static login tokens.
 //!
 //! The records are plain data, persisted by `core`. The action kind, the client kind and the
 //! link state are the auth.v1 enums `ActionKind`, `ClientKind` and `LinkState`: `crates/proto`
@@ -17,8 +18,8 @@ use crate::ids::{ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevI
 mod rules;
 
 pub use rules::{
-    DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT, ONE_TIME_LIFETIME,
-    OneTimeRefusal, SessionInvalid, SessionLimits, absolute_expiry,
+    DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT, LoginTokenRefusal,
+    ONE_TIME_LIFETIME, OneTimeRefusal, SessionInvalid, SessionLimits, absolute_expiry,
 };
 
 macro_rules! name {
@@ -305,4 +306,21 @@ pub struct ActionRecord {
     pub github_object_id: Option<String>,
     /// The delivery id of the matched webhook echo; absent until matched.
     pub echo_delivery_id: Option<String>,
+}
+
+/// A static login token of a token login provider: named uniquely across the installation, kept
+/// only as its SHA-256, and created, revoked and removed by a host command. Its name is the
+/// subject of its login binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginToken {
+    /// The token's name, unique across the installation.
+    pub name: String,
+    /// The token login provider it signs in through.
+    pub provider: ProviderId,
+    /// The hash of the token.
+    pub token_hash: TokenHash,
+    pub created_at: SystemTime,
+    /// When the token stops admitting; it caps the absolute expiry of the sessions it opens.
+    pub expires_at: SystemTime,
+    pub revoked_at: Option<SystemTime>,
 }
