@@ -42,7 +42,7 @@ service AuthService {
 
   // Polls a device-flow login with its handle: pending, or the session.
   //
-  // Errors: `NOT_FOUND` for an unknown or expired handle;
+  // Errors: `NOT_FOUND` for an unknown, expired or spent handle;
   // `PERMISSION_DENIED` when the person denied the authorisation or failed
   // admission (§6); `FAILED_PRECONDITION` for a provider whose own settings
   // refuse the login. An `UNAVAILABLE` after the person authorised the login
