@@ -4,6 +4,7 @@
 
 use mintswarm_domain::engine::{JobResult, NewResource, Owner, ReportedFact};
 use mintswarm_domain::ids::{AttemptId, Fence, JobId, LeaseEpoch};
+use mintswarm_domain::interaction::InteractionEnding;
 use mintswarm_domain::pipeline::load::Sha256;
 use mintswarm_domain::pipeline::{Name, Outcome};
 use std::time::Duration;
@@ -397,6 +398,7 @@ async fn an_answer_before_the_before_hooks_finish_is_refused() {
         .write(Finish::Answer {
             interaction: interaction.clone(),
             answer: answer("approve"),
+            ending: InteractionEnding::Answered,
             outputs: Vec::new(),
         })
         .await
@@ -424,6 +426,7 @@ async fn an_answer_before_the_before_hooks_finish_is_refused() {
         .write(Finish::Answer {
             interaction,
             answer: answer("approve"),
+            ending: InteractionEnding::Answered,
             outputs: Vec::new(),
         })
         .await
@@ -537,6 +540,7 @@ async fn a_stop_after_escalate_hands_every_resource_to_the_escalation() {
         .write(Finish::Answer {
             interaction,
             answer: answer("approve"),
+            ending: InteractionEnding::Answered,
             outputs: Vec::new(),
         })
         .await
@@ -607,6 +611,7 @@ async fn a_stop_after_escalate_hands_every_resource_to_the_escalation() {
         .write(Finish::Answer {
             interaction,
             answer: answer("continue"),
+            ending: InteractionEnding::Answered,
             outputs: Vec::new(),
         })
         .await;
@@ -816,6 +821,7 @@ async fn a_suspended_job_waits_for_its_own_request() {
         .write(Finish::Answer {
             interaction,
             answer: answer("first"),
+            ending: InteractionEnding::Answered,
             outputs: Vec::new(),
         })
         .await
@@ -1358,6 +1364,7 @@ async fn an_answer_to_another_items_interaction_is_refused() {
         .write(Finish::Answer {
             interaction,
             answer: answer("continue"),
+            ending: InteractionEnding::Answered,
             outputs: Vec::new(),
         })
         .await;

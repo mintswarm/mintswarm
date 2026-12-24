@@ -6,7 +6,7 @@
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::ids::InteractionId;
 use mintswarm_domain::interaction::outcome::subject_sha256;
-use mintswarm_domain::interaction::{AnswerRefusal, Answerer};
+use mintswarm_domain::interaction::{AnswerRefusal, Answerer, InteractionEnding};
 use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::pipeline::Outcome;
 use mintswarm_domain::{SteerData, SteerSource};
@@ -151,6 +151,7 @@ fn given(interaction: &InteractionId, outcome: &str, text: Option<&str>) -> Give
             login: "ann".to_owned(),
             client: PersonClient::Tracker,
         },
+        ending: InteractionEnding::Answered,
     }
 }
 

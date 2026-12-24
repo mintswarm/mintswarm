@@ -45,6 +45,9 @@
 //! be raised for it.
 
 pub mod github;
+pub(crate) mod observed;
+#[cfg(test)]
+mod observed_test;
 pub mod pull;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

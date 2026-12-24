@@ -36,7 +36,7 @@ mod approvals;
 pub mod glossary;
 pub mod steers;
 
-pub(super) use approvals::deciding;
+pub(crate) use approvals::deciding;
 
 /// The App that must have made every required CI check's run and every run of its suite.
 pub const ACTIONS_APP: &str = "github-actions";

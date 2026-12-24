@@ -11,7 +11,7 @@
 use mintswarm_domain::engine::Fate;
 use mintswarm_domain::engine::{Closing, FrameRef, JobRef, Owner, RunEnding};
 use mintswarm_domain::ids::{Fence, FrameId, InteractionId, IssueNumber, JobId, ProjectId};
-use mintswarm_domain::interaction::AnswerRefusal;
+use mintswarm_domain::interaction::{AnswerRefusal, InteractionEnding};
 use mintswarm_proto::job::interaction::{Answer, Answered};
 use mintswarm_proto::job::queue::JobScope;
 use mintswarm_proto::job::queue::{
@@ -54,6 +54,8 @@ pub(crate) enum EndOf {
         interaction: InteractionId,
         /// The answer.
         answer: Answer,
+        /// How the interaction ends.
+        ending: InteractionEnding,
     },
     /// No job ends: a timeout step or a lost home.
     Nothing,
@@ -494,7 +496,10 @@ async fn end(
         EndOf::Answer {
             interaction,
             answer,
-        } => match PgJobQueue::answer_in(tx, &interaction, answer, Vec::new(), Vec::new()).await? {
+            ending,
+        } => match PgJobQueue::answer_in(tx, &interaction, answer, ending, Vec::new(), Vec::new())
+            .await?
+        {
             Answered::Accepted(wait) => {
                 removed.push(wait.ended.job);
                 removed.extend(wait.withdrawn.into_iter().map(|ended| ended.job));

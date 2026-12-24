@@ -233,7 +233,9 @@ impl PgJobQueue {
 
     /// Ends `interaction` as a person's `answer`, with the successors `jobs` and their `edges`,
     /// when [`answerable`] lets it. The first answer wins. A text that is not a UUID names no
-    /// interaction.
+    /// interaction. The caller gives the `ending`: `answered` for an answer given through a
+    /// surface, `observed` for one the plane saw on the tracker, such as a review. Any other
+    /// ending is refused with [`JobRefusal::AnswerEnding`] before the first write.
     ///
     /// A refusal is a value, found before the first write, and the caller rolls back on it, as on
     /// a stale [`PgJobQueue::fail_in`].
@@ -246,9 +248,16 @@ impl PgJobQueue {
         tx: &LockedTx,
         interaction: &InteractionId,
         answer: Answer,
+        ending: InteractionEnding,
         jobs: Vec<RecordedJob>,
         edges: Vec<NewEdge>,
     ) -> Result<Answered<AnsweredWait>, PgJobQueueError> {
+        if !matches!(
+            ending,
+            InteractionEnding::Answered | InteractionEnding::Observed
+        ) {
+            return Err(refused(JobRefusal::AnswerEnding(ending)));
+        }
         let record = match Self::answerable_in(tx, interaction).await? {
             Answered::Accepted(record) => record,
             Answered::Refused(refusal) => return Ok(Answered::Refused(refusal)),
@@ -261,7 +270,7 @@ impl PgJobQueue {
             login,
             client: Some(client),
             source_url: answer.source_url,
-            ..InteractionOutcome::of(InteractionEnding::Answered)
+            ..InteractionOutcome::of(ending)
         };
         let ended = Self::end_interaction_in(tx, &record.job, &outcome, jobs, edges).await?;
         Ok(Answered::Accepted(AnsweredWait {
@@ -296,6 +305,19 @@ impl PgJobQueue {
             (_, Err(refusal)) => Answered::Refused(refusal),
             (None, Ok(())) => Answered::Refused(AnswerRefusal::NotFound),
         })
+    }
+
+    /// The record of the interaction of `job`, with its outcome; `None` for a job that is gone
+    /// or has no record.
+    pub(crate) async fn interaction_of_job_in(
+        tx: &LockedTx,
+        job: &JobId,
+    ) -> Result<Option<InteractionRecord>, PgJobQueueError> {
+        let Ok(key) = job_key(job) else {
+            return Ok(None);
+        };
+        let row = tx.query_opt(sql::INTERACTION_OF_JOB, &[&key]).await?;
+        row.map_or(Ok(None), |row| rows::interaction(&row, 0))
     }
 
     /// Releases the lease of `fence` and keeps its job open, with its attempts, last executor,

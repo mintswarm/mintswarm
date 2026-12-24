@@ -20,7 +20,7 @@ use mintswarm_domain::ids::Fence;
 use mintswarm_domain::ids::{
     AttemptId, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId, WorkItemId,
 };
-use mintswarm_domain::interaction::{EndingRule, Extent};
+use mintswarm_domain::interaction::{EndingRule, Extent, InteractionEnding};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::priority::ShareState;
 use mintswarm_domain::queue::{Retries, RetryDecision};
@@ -93,6 +93,9 @@ pub enum JobRefusal {
     /// The job to end as an interaction has no record.
     #[error("job {} has no interaction record", .0.0)]
     NoRecord(JobId),
+    /// An answer is given an ending other than `answered` or `observed`.
+    #[error("an answer cannot end as {}", .0.as_str())]
+    AnswerEnding(InteractionEnding),
 }
 
 /// Why a [`PgJobQueue`] call failed.
@@ -2555,7 +2558,15 @@ impl JobQueue for PgJobQueue {
         answer: Answer,
     ) -> Result<Answered<EndedInteraction>, PgJobQueueError> {
         let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
-        match Self::answer_in(&tx, &interaction, answer, Vec::new(), Vec::new()).await {
+        let answered = Self::answer_in(
+            &tx,
+            &interaction,
+            answer,
+            InteractionEnding::Answered,
+            Vec::new(),
+            Vec::new(),
+        );
+        match answered.await {
             Ok(Answered::Accepted(wait)) => tx.finish(Ok(Answered::Accepted(wait.ended))).await,
             // Nothing written: rolled back, so a refused answer wakes no one.
             Ok(Answered::Refused(refusal)) => {

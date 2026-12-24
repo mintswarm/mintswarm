@@ -38,10 +38,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::{Pool, PoolError};
+use mintswarm_domain::ids::JobId;
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
+use super::rows::job_id;
 use super::{JOB_QUEUE_LOCK_KEY, LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, LONG_ANSWER_LIMIT, sql};
 use crate::job_log::append_interactions_in;
 use crate::limited::{
@@ -450,6 +452,52 @@ impl LockedTx {
     /// blocker. Whether one gets a row is decided by how it stands when the transaction finishes.
     pub(super) fn interactions_freed(&self, keys: impl IntoIterator<Item = i64>) {
         self.with_changes(|changes| changes.freed.extend(keys));
+    }
+
+    /// The interactions this transaction made answerable so far, by their jobs in order, each
+    /// blocked by nothing now, without taking the kept changes: first those it freed and did not
+    /// open or end, then those it opened and did not end. It sends no statement when there are
+    /// neither.
+    #[cfg_attr(
+        not(all(test, feature = "pg-tests")),
+        expect(dead_code, reason = "only the tests call the writer until #1253 lands")
+    )]
+    pub(crate) async fn answerable_now(&self) -> Result<(Vec<JobId>, Vec<JobId>), TxError> {
+        let (freed, opened) = self.with_changes(|changes| {
+            let ended: BTreeSet<i64> = changes
+                .written
+                .iter()
+                .filter(|(_, kind)| *kind == INTERACTION_ENDED)
+                .map(|(key, _)| *key)
+                .collect();
+            let opened: BTreeSet<i64> = changes
+                .written
+                .iter()
+                .filter(|(key, kind)| *kind == INTERACTION_OPENED && !ended.contains(key))
+                .map(|(key, _)| *key)
+                .collect();
+            let freed: BTreeSet<i64> = changes
+                .freed
+                .iter()
+                .filter(|key| !changes.written.iter().any(|(written, _)| written == *key))
+                .copied()
+                .collect();
+            (freed, opened)
+        });
+        if freed.is_empty() && opened.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let keys: Vec<i64> = freed.union(&opened).copied().collect();
+        let (mut unblocked_freed, mut unblocked_opened) = (Vec::new(), Vec::new());
+        for row in self.query(sql::UNBLOCKED, &[&keys]).await? {
+            let key: i64 = row.try_get(0).map_err(pg)?;
+            if freed.contains(&key) {
+                unblocked_freed.push(job_id(key));
+            } else {
+                unblocked_opened.push(job_id(key));
+            }
+        }
+        Ok((unblocked_freed, unblocked_opened))
     }
 
     /// Appends the job-log rows of the transaction's interaction changes: one for each that opened

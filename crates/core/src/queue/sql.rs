@@ -1463,6 +1463,15 @@ pub(super) const INTERACTION_ONE: &str = concat!(
      WHERE i.interaction_id = $1"
 );
 
+/// The record of the interaction of job `$1` with its outcome; no row when the job has none.
+pub(super) const INTERACTION_OF_JOB: &str = concat!(
+    "SELECT ",
+    interaction_columns!(),
+    " FROM mintswarm.interactions i \
+     LEFT JOIN mintswarm.interaction_outcomes o ON o.interaction_id = i.interaction_id \
+     WHERE i.job_id = $1"
+);
+
 /// What the interaction `$1` says about its issue's assignees: its project, its issue, its kind
 /// and whether it lists someone.
 pub(super) const INTERACTION_ASSIGNS: &str = "SELECT i.project_id, i.issue, i.kind, \
@@ -1740,6 +1749,7 @@ pub(super) const ALL: &[&str] = &[
     JOBS_OF_PROJECT,
     INTERACTIONS_OF_PROJECT,
     INTERACTION_ONE,
+    INTERACTION_OF_JOB,
     INTERACTION_ASSIGNS,
     ASSIGNING_INTERACTIONS,
     JOB_ONE,
