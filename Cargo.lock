@@ -2019,6 +2019,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-types",
+ "unicode-normalization",
  "yaml-rust2",
 ]
 

@@ -7,7 +7,8 @@
 #![cfg(test)]
 
 use mintswarm_proto::check::{
-    QuestionViolation, Receive, ReceiveError, Rule, stage_header, stage_question, stage_questions,
+    QuestionViolation, Receive, ReceiveError, Rule, normalise_label, option_named, stage_header,
+    stage_question, stage_questions,
 };
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
@@ -23,6 +24,13 @@ fn option(id: &str) -> QuestionOption {
         label: id.to_owned(),
         consequence: "it follows".to_owned(),
         trade_off: None,
+    }
+}
+
+fn labelled(id: &str, label: &str) -> QuestionOption {
+    QuestionOption {
+        label: label.to_owned(),
+        ..option(id)
     }
 }
 
@@ -379,7 +387,7 @@ fn open_with_options() {
 #[test]
 fn duplicate_option_id() {
     let mut q = must_decide("q1");
-    q.options = vec![option("a"), option("b"), option("a")];
+    q.options = vec![option("a"), option("b"), labelled("a", "c")];
     breaks(
         result(StageStatus::NeedsInput, vec![q]),
         "questions[0].options",
@@ -524,6 +532,10 @@ fn every_violation_is_returned_in_the_domain_order() {
         ("questions[0].question", "q1: question is empty"),
         ("questions[0].options", "q1: option id \"a\" is not unique"),
         (
+            "questions[0].options",
+            "q1: label \"a\" names more than one option after normalisation",
+        ),
+        (
             "questions[0].recommendation.choice",
             "q1: 2 choices do not fit shape one",
         ),
@@ -616,6 +628,7 @@ fn stage_questions_lists_the_question_violations_in_order() {
         [
             "q1: question is empty",
             "q1: option id \"a\" is not unique",
+            "q1: label \"a\" names more than one option after normalisation",
             "q1: 2 choices do not fit shape one",
             "q1: choice \"a\" is chosen more than once",
             "q2: a recommended or assumption question needs a recommendation",
@@ -651,4 +664,198 @@ fn stage_question_lists_one_question_s_own_violations() {
     assert_eq!(stage_question(&must_decide("q1")), []);
     question.kind = 0;
     assert_eq!(stage_question(&question), []);
+}
+
+/// A `must_decide` question `q1` of shape `shape` with `options`.
+fn with_options(shape: QuestionShape, options: Vec<QuestionOption>) -> Question {
+    Question {
+        shape: shape.into(),
+        options,
+        ..must_decide("q1")
+    }
+}
+
+/// The id of the option of `question` that `name` names.
+fn named<'q>(question: &'q Question, name: &str) -> Option<&'q str> {
+    option_named(question, name).map(|o| o.id.as_str())
+}
+
+#[test]
+fn option_named_ignores_case_spacing_and_one_pair_of_quotes() {
+    let q = with_options(
+        QuestionShape::One,
+        vec![labelled("keep", "Keep it"), labelled("drop", "Drop it")],
+    );
+    for name in [
+        "Keep it",
+        "KEEP IT",
+        "  keep   it ",
+        "\"Keep it\"",
+        "'Keep it'",
+        "“Keep it”",
+        "‘Keep it’",
+    ] {
+        assert_eq!(named(&q, name), Some("keep"), "{name:?}");
+    }
+    assert_eq!(named(&q, "drop IT"), Some("drop"));
+}
+
+#[test]
+fn option_named_removes_only_one_pair_of_quotes() {
+    let q = with_options(
+        QuestionShape::One,
+        vec![labelled("keep", "Keep it"), labelled("drop", "Drop it")],
+    );
+    assert_eq!(named(&q, "\"\"Keep it\"\""), None);
+    assert_eq!(normalise_label("\"\"x\"\""), "\"x\"");
+}
+
+#[test]
+fn option_named_reads_labels_in_nfc() {
+    let q = with_options(
+        QuestionShape::One,
+        vec![labelled("cafe", "Café"), labelled("tea", "Tea")],
+    );
+    assert_eq!(named(&q, "Cafe\u{301}"), Some("cafe"));
+    assert_eq!(normalise_label("Cafe\u{301}"), "café");
+}
+
+#[test]
+fn option_named_names_yes_and_no_on_yes_no() {
+    let plain = with_options(
+        QuestionShape::YesNo,
+        vec![labelled("yes", "Yes"), labelled("no", "No")],
+    );
+    assert_eq!(named(&plain, "yes"), Some("yes"));
+    assert_eq!(named(&plain, "YES"), Some("yes"));
+    assert_eq!(named(&plain, "no"), Some("no"));
+
+    let worded = with_options(
+        QuestionShape::YesNo,
+        vec![labelled("yes", "Accept"), labelled("no", "Reject")],
+    );
+    assert_eq!(named(&worded, "yes"), Some("yes"));
+    assert_eq!(named(&worded, "no"), Some("no"));
+    assert_eq!(named(&worded, "Accept"), Some("yes"));
+
+    let bare = with_options(QuestionShape::YesNo, Vec::new());
+    assert_eq!(named(&bare, "yes"), None);
+    let one = with_options(
+        QuestionShape::One,
+        vec![labelled("yes", "Accept"), labelled("no", "Reject")],
+    );
+    assert_eq!(named(&one, "yes"), None);
+}
+
+#[test]
+fn option_named_refuses_a_prefix_or_an_unknown_name() {
+    let q = with_options(
+        QuestionShape::One,
+        vec![labelled("keep", "Keep it"), labelled("drop", "Drop it")],
+    );
+    assert_eq!(named(&q, "Keep"), None);
+    assert_eq!(named(&q, "Keep it now"), None);
+    assert_eq!(named(&q, "Something else"), None);
+}
+
+#[test]
+fn label_clash() {
+    let q = with_options(
+        QuestionShape::One,
+        vec![labelled("a", "Keep it"), labelled("b", "  keep   IT ")],
+    );
+    breaks(
+        result(StageStatus::NeedsInput, vec![q]),
+        "questions[0].options",
+        QuestionViolation::LabelClash {
+            id: id(),
+            label: "Keep it".to_owned(),
+        },
+        "q1: label \"Keep it\" names more than one option after normalisation",
+    );
+}
+
+#[test]
+fn labels_are_lower_cased_not_case_folded() {
+    let q = with_options(
+        QuestionShape::One,
+        vec![labelled("a", "Straße"), labelled("b", "STRASSE")],
+    );
+    let accepted = result(StageStatus::NeedsInput, vec![q.clone()]).receive();
+    assert!(accepted.is_ok(), "{accepted:?}");
+    assert_eq!(named(&q, "strasse"), Some("b"));
+    assert_eq!(named(&q, "STRASSE"), Some("b"));
+    assert_eq!(named(&q, "straße"), Some("a"));
+    assert_eq!(normalise_label("STRASSE"), "strasse");
+}
+
+#[test]
+fn label_clash_on_yes_no() {
+    let q = with_options(
+        QuestionShape::YesNo,
+        vec![labelled("yes", "No"), labelled("no", "Reject")],
+    );
+    breaks(
+        result(StageStatus::NeedsInput, vec![q]),
+        "questions[0].options",
+        QuestionViolation::LabelClash {
+            id: id(),
+            label: "No".to_owned(),
+        },
+        "q1: label \"No\" names more than one option after normalisation",
+    );
+}
+
+#[test]
+fn label_clash_on_yes_no_reported_once() {
+    let q = with_options(
+        QuestionShape::YesNo,
+        vec![labelled("yes", "No"), labelled("no", "No")],
+    );
+    breaks(
+        result(StageStatus::NeedsInput, vec![q]),
+        "questions[0].options",
+        QuestionViolation::LabelClash {
+            id: id(),
+            label: "No".to_owned(),
+        },
+        "q1: label \"No\" names more than one option after normalisation",
+    );
+}
+
+/// Asserts that a question whose option `a` has `label` breaks exactly
+/// `LabelForm` for `a`.
+fn breaks_label_form(label: &str) {
+    let q = with_options(
+        QuestionShape::One,
+        vec![labelled("a", label), labelled("b", "Other")],
+    );
+    breaks(
+        result(StageStatus::NeedsInput, vec![q]),
+        "questions[0].options",
+        QuestionViolation::LabelForm {
+            id: id(),
+            option: "a".to_owned(),
+        },
+        "q1: the label of option \"a\" is empty or holds \";\" or a line break",
+    );
+}
+
+#[test]
+fn label_form_empty() {
+    breaks_label_form("");
+    breaks_label_form(" ");
+    breaks_label_form("\"\"");
+    breaks_label_form("“ ”");
+}
+
+#[test]
+fn label_form_semicolon() {
+    breaks_label_form("Keep; it");
+}
+
+#[test]
+fn label_form_line_break() {
+    breaks_label_form("Keep\nit");
+    breaks_label_form("Keep\rit");
 }

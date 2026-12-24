@@ -12,10 +12,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use unicode_normalization::UnicodeNormalization;
+
 use super::{At, Receive, ReceiveError, Rule, enum_value, full_name};
 use crate::runner::v1::{
-    ArtefactKind, Question, QuestionKind, QuestionReferenceKind, QuestionShape, StageResult,
-    StageStatus,
+    ArtefactKind, Question, QuestionKind, QuestionOption, QuestionReferenceKind, QuestionShape,
+    StageResult, StageStatus,
 };
 
 /// A rule a question or a stage result's questions break. Each names the
@@ -66,6 +68,24 @@ pub enum QuestionViolation {
         id: String,
         /// The shared option id.
         option: String,
+    },
+    /// An option's label is empty or only whitespace, reads as empty after
+    /// [`normalise_label`] (a bare pair of quotes), or holds `;`, a line feed
+    /// or a carriage return.
+    LabelForm {
+        /// The question's id.
+        id: String,
+        /// The option's id.
+        option: String,
+    },
+    /// Two or more of the question's options have labels equal after
+    /// [`normalise_label`], or, on `yes_no`, the `yes` option's label reads
+    /// as `no` or the `no` option's as `yes`.
+    LabelClash {
+        /// The question's id.
+        id: String,
+        /// The label as written: the first of those that clash.
+        label: String,
     },
     /// The recommendation chooses the wrong number of options for the shape.
     ChoiceCount {
@@ -162,6 +182,18 @@ impl fmt::Display for QuestionViolation {
             }
             QuestionViolation::DuplicateOptionId { id, option } => {
                 write!(f, "{id}: option id {option:?} is not unique")
+            }
+            QuestionViolation::LabelForm { id, option } => {
+                write!(
+                    f,
+                    "{id}: the label of option {option:?} is empty or holds \";\" or a line break"
+                )
+            }
+            QuestionViolation::LabelClash { id, label } => {
+                write!(
+                    f,
+                    "{id}: label {label:?} names more than one option after normalisation"
+                )
             }
             QuestionViolation::ChoiceCount { id, shape, count } => {
                 let shape = shape_name(*shape);
@@ -422,6 +454,129 @@ fn status_rule(status: StageStatus, questions: &[Question]) -> Vec<QuestionViola
     }
 }
 
+/// The form an option label is compared in (design T28), in this order:
+///
+/// 1. Unicode NFC;
+/// 2. trimmed;
+/// 3. one pair of matching surrounding quotes removed, `"…"`, `'…'`, `“…”` or
+///    `‘…’`, when the trimmed text is at least two characters long, so that
+///    `""x""` reads as `"x"`;
+/// 4. trimmed again;
+/// 5. every run of white space read as one ASCII space;
+/// 6. each character lower-cased with [`char::to_lowercase`], Unicode's simple
+///    lowercase mapping rather than full case folding, so `Straße` and
+///    `STRASSE` stay apart.
+pub fn normalise_label(label: &str) -> String {
+    let composed: String = label.nfc().collect();
+    let trimmed = composed.trim();
+    let unquoted = unquote(trimmed).trim();
+    let mut out = String::with_capacity(unquoted.len());
+    let mut in_space = false;
+    for c in unquoted.chars() {
+        if c.is_whitespace() {
+            if !in_space {
+                out.push(' ');
+            }
+            in_space = true;
+        } else {
+            out.extend(c.to_lowercase());
+            in_space = false;
+        }
+    }
+    out
+}
+
+/// `text` without one pair of matching surrounding quotes, or `text` as it
+/// is when it has none.
+fn unquote(text: &str) -> &str {
+    const PAIRS: [(char, char); 4] = [('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')];
+    if text.chars().count() < 2 {
+        return text;
+    }
+    PAIRS
+        .iter()
+        .find_map(|&(open, close)| text.strip_prefix(open)?.strip_suffix(close))
+        .unwrap_or(text)
+}
+
+/// The option of `question` that `name` names, or `None`:
+///
+/// - the first option whose label equals `name` after [`normalise_label`];
+/// - failing that, on shape `yes_no` only, when `name` normalises to `yes` or
+///   `no`, the option whose id is that word.
+///
+/// It matches no prefix, distance, letter or number. A shape this build does
+/// not know gets no `yes` or `no` reading. On a `yes_no` question without
+/// options it names nothing.
+pub fn option_named<'q>(question: &'q Question, name: &str) -> Option<&'q QuestionOption> {
+    let name = normalise_label(name);
+    question
+        .options
+        .iter()
+        .find(|o| normalise_label(&o.label) == name)
+        .or_else(|| {
+            let yes_no = matches!(
+                enum_value::<QuestionShape>(question.shape),
+                Ok(QuestionShape::YesNo)
+            );
+            if yes_no && (name == "yes" || name == "no") {
+                question.options.iter().find(|o| o.id == name)
+            } else {
+                None
+            }
+        })
+}
+
+/// Whether `label` breaks the form rule of `LabelForm`: it is empty after
+/// [`normalise_label`], which also covers an empty or white-space label, or it
+/// holds `;`, a line feed or a carriage return.
+fn bad_label_form(label: &str) -> bool {
+    normalise_label(label).is_empty() || label.contains([';', '\n', '\r'])
+}
+
+/// The `LabelClash` violations of `question`, of shape `shape`, over the
+/// labels that keep their form rule: first one per normalised label that two
+/// or more options share, in order of first use, naming the first such label
+/// as written; then, on `yes_no`, one per option whose id is `yes` and whose
+/// label normalises to `no`, or whose id is `no` and whose label normalises
+/// to `yes`, in option order, unless the first rule already named its
+/// normalised label.
+fn label_clashes(question: &Question, shape: QuestionShape) -> Vec<QuestionViolation> {
+    let labels: Vec<(&QuestionOption, String)> = question
+        .options
+        .iter()
+        .filter(|o| !bad_label_form(&o.label))
+        .map(|o| (o, normalise_label(&o.label)))
+        .collect();
+    let shared = repeated(labels.iter().map(|(_, normal)| normal.as_str()));
+    let mut out: Vec<QuestionViolation> = shared
+        .iter()
+        .filter_map(|&normal| labels.iter().find(|(_, n)| n == normal))
+        .map(|(option, _)| QuestionViolation::LabelClash {
+            id: question.id.clone(),
+            label: option.label.clone(),
+        })
+        .collect();
+    if shape == QuestionShape::YesNo {
+        out.extend(
+            labels
+                .iter()
+                .filter(|(option, normal)| {
+                    let crossed = matches!(
+                        (option.id.as_str(), normal.as_str()),
+                        ("yes", "no") | ("no", "yes")
+                    );
+                    crossed && !shared.contains(&normal.as_str())
+                })
+                .map(|(option, _)| QuestionViolation::LabelClash {
+                    id: question.id.clone(),
+                    label: option.label.clone(),
+                }),
+        );
+    }
+    out
+}
+
 /// The ids a recommendation may choose: the option ids, `yes` and `no` for
 /// `yes_no` without options, and none for `open`.
 fn valid_choices(question: &Question, shape: QuestionShape) -> Vec<&str> {
@@ -448,17 +603,26 @@ fn valid_choices(question: &Question, shape: QuestionShape) -> Vec<&str> {
 /// 6. `OpenWithOptions` on `options`: `open` has no options.
 /// 7. `DuplicateOptionId` on `options`, once per option id that two or more
 ///    options share, in order of first use.
+/// 8. `LabelForm` on `options`, once per option in option order whose label
+///    is empty or only white space, reads as empty after [`normalise_label`],
+///    or holds `;`, a line feed or a carriage return.
+/// 9. `LabelClash` on `options`, over the labels that keep the form rule:
+///    once per label that two or more options share after
+///    [`normalise_label`], in order of first use, naming the first as
+///    written; then, on `yes_no`, once per option in option order whose id is
+///    `yes` and whose label reads as `no`, or the other way round, unless the
+///    first rule already named that label.
 ///
 /// With a recommendation:
 ///
-/// 8. `ChoiceCount` on `recommendation.choice`: it holds exactly one id for
-///    `one` and `yes_no`, at least one for `several`, and none for `open`.
-/// 9. `UnknownChoice` on `recommendation.choice`, once per bad id in
-///    `choice` order, except for `open`: each id is an option id, or `yes` or
-///    `no` for `yes_no` without options.
-/// 10. `DuplicateChoice` on `recommendation.choice`, once per id that
+/// 10. `ChoiceCount` on `recommendation.choice`: it holds exactly one id for
+///     `one` and `yes_no`, at least one for `several`, and none for `open`.
+/// 11. `UnknownChoice` on `recommendation.choice`, once per bad id in
+///     `choice` order, except for `open`: each id is an option id, or `yes` or
+///     `no` for `yes_no` without options.
+/// 12. `DuplicateChoice` on `recommendation.choice`, once per id that
 ///     `choice` holds more than once, in order of first use.
-/// 11. `AnswerNotOpen` on `recommendation.answer`: `answer` is set only for
+/// 13. `AnswerNotOpen` on `recommendation.answer`: `answer` is set only for
 ///     `open`.
 fn question_violations(
     question: &Question,
@@ -517,6 +681,20 @@ fn question_violations(
                     },
                 )
             }),
+    );
+    for option in question.options.iter().filter(|o| bad_label_form(&o.label)) {
+        out.push((
+            "options",
+            QuestionViolation::LabelForm {
+                id: id(),
+                option: option.id.clone(),
+            },
+        ));
+    }
+    out.extend(
+        label_clashes(question, shape)
+            .into_iter()
+            .map(|violation| ("options", violation)),
     );
     if let Some(recommendation) = &question.recommendation {
         let count = choice.len();

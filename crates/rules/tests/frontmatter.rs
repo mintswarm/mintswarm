@@ -551,10 +551,10 @@ fn each_question_refusal_has_its_class() {
             option: "A".to_owned()
         }
     );
-    assert_eq!(
+    assert!(matches!(
         rule(&with_option(option("a", "", "here"))),
-        QuestionRule::EmptyOptionField { option: a() }
-    );
+        QuestionRule::Violation(QuestionViolation::LabelForm { .. })
+    ));
     assert_eq!(
         rule(&with_option(option("a", "Domain", " "))),
         QuestionRule::EmptyOptionField { option: a() }
