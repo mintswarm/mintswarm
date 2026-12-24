@@ -845,6 +845,8 @@ fn breaks_label_form(label: &str) {
 fn label_form_empty() {
     breaks_label_form("");
     breaks_label_form(" ");
+    breaks_label_form("\"\"");
+    breaks_label_form("“ ”");
 }
 
 #[test]

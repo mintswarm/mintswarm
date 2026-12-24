@@ -69,8 +69,9 @@ pub enum QuestionViolation {
         /// The shared option id.
         option: String,
     },
-    /// An option's label is empty or only whitespace, or holds `;`, a line
-    /// feed or a carriage return.
+    /// An option's label is empty or only whitespace, reads as empty after
+    /// [`normalise_label`] (a bare pair of quotes), or holds `;`, a line feed
+    /// or a carriage return.
     LabelForm {
         /// The question's id.
         id: String,
@@ -526,9 +527,11 @@ pub fn option_named<'q>(question: &'q Question, name: &str) -> Option<&'q Questi
         })
 }
 
-/// Whether `label` breaks the form rule of `LabelForm`.
+/// Whether `label` breaks the form rule of `LabelForm`: it is empty after
+/// [`normalise_label`], which also covers an empty or white-space label, or it
+/// holds `;`, a line feed or a carriage return.
 fn bad_label_form(label: &str) -> bool {
-    label.trim().is_empty() || label.contains([';', '\n', '\r'])
+    normalise_label(label).is_empty() || label.contains([';', '\n', '\r'])
 }
 
 /// The `LabelClash` violations of `question`, of shape `shape`, over the
@@ -601,8 +604,8 @@ fn valid_choices(question: &Question, shape: QuestionShape) -> Vec<&str> {
 /// 7. `DuplicateOptionId` on `options`, once per option id that two or more
 ///    options share, in order of first use.
 /// 8. `LabelForm` on `options`, once per option in option order whose label
-///    is empty or only white space, or holds `;`, a line feed or a carriage
-///    return.
+///    is empty or only white space, reads as empty after [`normalise_label`],
+///    or holds `;`, a line feed or a carriage return.
 /// 9. `LabelClash` on `options`, over the labels that keep the form rule:
 ///    once per label that two or more options share after
 ///    [`normalise_label`], in order of first use, naming the first as
