@@ -3676,3 +3676,69 @@ terms:
     kind: "project"
     see: ["interaction job"]
     refs: ["docs/architecture/job-queue.md#interaction-records"]
+
+  - term: "mintswarm identity"
+    definition: >-
+      A person's identity in the control plane, to which their login bindings, their mintswarm
+      sessions and at most one GitHub link belong.
+    kind: "project"
+    see: ["login binding", "mintswarm session", "GitHub link"]
+    refs: ["crates/domain/src/auth.rs"]
+    symbols: ["Identity", "IdentityId"]
+
+  - term: "login binding"
+    definition: >-
+      A login provider's stable subject bound to a mintswarm identity, unique per provider and
+      subject.
+    kind: "project"
+    see: ["login provider", "mintswarm identity"]
+    refs: ["crates/domain/src/auth.rs"]
+    symbols: ["LoginBinding"]
+
+  - term: "mintswarm session"
+    definition: >-
+      A signed-in session of a mintswarm identity, presented by a session token that the plane
+      keeps only as its SHA-256 hash, and ended by its session limits or a revocation.
+    kind: "project"
+    see: ["mintswarm identity", "session limits"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["Session", "SessionId"]
+
+  - term: "pre-session"
+    definition: >-
+      The server-side state of one browser sign-in, link or fresh sign-in flow, keyed by the
+      hash of its cookie, single-use and short-lived.
+    kind: "project"
+    see: ["mintswarm session"]
+    refs: ["crates/domain/src/auth.rs"]
+    symbols: ["PreSession"]
+
+  - term: "host confirmation"
+    definition: >-
+      A single-use, short-lived one-time code with which a host operator confirms a plane
+      administration action, bound to a mintswarm session and a purpose.
+    kind: "project"
+    see: ["bootstrap operator", "mintswarm session"]
+    refs: ["crates/domain/src/auth.rs"]
+    symbols: ["HostConfirmation"]
+
+  - term: "accepted state"
+    definition: >-
+      The accepted ownership state of a repository's default or settings branch, made of the
+      accepted commit, how it was first accepted, the ownership policy it moved under, and the
+      first commit that did not count.
+    kind: "project"
+    see: ["config repository"]
+    refs: ["crates/domain/src/auth.rs"]
+    symbols: ["AcceptedState"]
+
+  - term: "user action record"
+    definition: >-
+      The plane's audit and correlation row for one GitHub write it makes as a person through
+      their GitHub link, with the identity, session, GitHub user, action kind, target, outcome
+      and the matched webhook echo.
+    kind: "project"
+    see: ["GitHub link"]
+    not: ["action record"]
+    refs: ["crates/domain/src/auth.rs"]
+    symbols: ["ActionRecord", "ActionId"]
