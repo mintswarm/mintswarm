@@ -114,15 +114,6 @@ impl AuthServiceImpl {
             .ok_or_else(|| Status::invalid_argument("the login provider is not known"))
     }
 
-    /// 256 random bits as base64url without padding.
-    fn mint_token(&self) -> Result<String, Status> {
-        let mut bytes = [0_u8; 32];
-        self.random
-            .fill(&mut bytes)
-            .map_err(|_| Status::internal("no random session token could be made"))?;
-        Ok(URL_SAFE_NO_PAD.encode(bytes))
-    }
-
     /// Opens a session of `subject` with `provider` for `request`, finding or creating its
     /// login binding and identity, and gives its grant.
     async fn open_session(
@@ -134,7 +125,8 @@ impl AuthServiceImpl {
         let provider_id = provider.id().clone();
         let limits = self.providers.limits(&provider_id).unwrap_or_default();
         let client_kind = client_kind_name(request.client_kind)?;
-        let token = self.mint_token()?;
+        let token = mint_token(&self.random)
+            .map_err(|_| Status::internal("no random session token could be made"))?;
         // One retry: a concurrent first login may create the binding first.
         for attempt in 0..2 {
             let now = (self.clock)();
@@ -191,6 +183,57 @@ impl AuthServiceImpl {
             "the login binding changed during the login; try again",
         ))
     }
+}
+
+/// No random token could be made: the system's random source failed.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("no random token could be made")]
+pub struct MintError;
+
+/// A new token of 256 bits from `random`, as base64url without padding: what a session token and
+/// a static login token are. Only its SHA-256 ([`TokenHash::of`] the returned text) is stored.
+///
+/// # Errors
+///
+/// [`MintError`] when `random` fails.
+pub fn mint_token(random: &SystemRandom) -> Result<String, MintError> {
+    let mut bytes = [0_u8; 32];
+    random.fill(&mut bytes).map_err(|_| MintError)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// A new static login token from the system's random source, as [`mint_token`] makes it.
+///
+/// # Errors
+///
+/// [`MintError`] when the random source fails.
+pub fn mint_login_token() -> Result<String, MintError> {
+    mint_token(&SystemRandom::new())
+}
+
+/// How many connections a host command's pool holds.
+const HOST_POOL_SIZE: usize = 2;
+
+/// How long a host command's pool waits for a connection, or to make one.
+const HOST_POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A small pool on the database of `config`, for a host command's [`PgTx`]s, such as the
+/// login-token commands'.
+///
+/// # Errors
+///
+/// [`StartError::Pool`](crate::plane::StartError::Pool) when the pool cannot be built.
+pub fn host_pool(config: &crate::plane::Config) -> Result<Pool, crate::plane::StartError> {
+    Pool::builder(deadpool_postgres::Manager::new(
+        config.clone(),
+        tokio_postgres::NoTls,
+    ))
+    .max_size(HOST_POOL_SIZE)
+    .wait_timeout(Some(HOST_POOL_WAIT))
+    .create_timeout(Some(HOST_POOL_WAIT))
+    .runtime(deadpool_postgres::Runtime::Tokio1)
+    .build()
+    .map_err(|_| crate::plane::StartError::Pool)
 }
 
 /// The identity `subject` of `provider` is bound to, creating the identity and its binding when
