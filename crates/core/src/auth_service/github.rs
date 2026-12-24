@@ -45,7 +45,7 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 
 use super::check::Clock;
 use super::mint_token;
-use super::repo_roles::{RefreshError, RepoRoleCache, meets};
+use super::repo_roles::{RefreshError, RepoRoleCache, RoleReader, meets};
 use crate::auth_store::device_logins::{self, DeviceLogin, NONCE_LEN};
 use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
 
@@ -93,6 +93,22 @@ pub struct AdmittedLogin {
 }
 
 impl GitHubLogin {
+    /// What the github providers read GitHub with: `users`, and a RepoRole cache on `pool` that
+    /// reads the roles of `served`, each `owner/name`, through `reader`, judging freshness by
+    /// `clock`.
+    pub fn new(
+        users: Arc<UserTokenClient>,
+        reader: Arc<dyn RoleReader>,
+        served: Vec<String>,
+        pool: Pool,
+        clock: Clock,
+    ) -> Self {
+        Self {
+            users,
+            roles: RepoRoleCache::new(pool, reader, served, clock),
+        }
+    }
+
     /// Admits the person `tokens` belong to under `admission`, then drops `tokens`: `GET /user`,
     /// then the login list, ignoring ASCII case, then each listed organisation's own membership,
     /// stopping at the first that admits, then a role on a served repository through the RepoRole

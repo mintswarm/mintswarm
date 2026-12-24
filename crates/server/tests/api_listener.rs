@@ -521,6 +521,7 @@ mod pg_tests {
                 GitHost::default(),
                 no_filers(),
                 &BTreeMap::new(),
+                None,
             )
         };
         let hosted = tokio::spawn(host(
@@ -801,6 +802,7 @@ mod pg_tests {
                 GitHost::default(),
                 no_filers(),
                 &providers,
+                None,
             )
         };
         let hosted = tokio::spawn(host(
@@ -863,6 +865,7 @@ mod pg_tests {
                 GitHost::default(),
                 no_filers(),
                 &BTreeMap::new(),
+                None,
             )
         };
         let hosted = tokio::spawn(host(
@@ -1020,6 +1023,7 @@ mod pg_tests {
                 GitHost::default(),
                 no_filers(),
                 &BTreeMap::new(),
+                None,
             )
         };
         let hosted = tokio::spawn(host(
