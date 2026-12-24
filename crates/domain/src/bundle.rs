@@ -140,7 +140,8 @@ pub enum Limit {
     Object,
     /// The bytes inflated over every entry of the pack, blobs included.
     Inflated,
-    /// The bytes kept: every delta, and every commit and tree resolved.
+    /// The bytes kept: every delta, and every commit and tree resolved, with a fixed cost for
+    /// every entry of the pack and every tree from the source.
     Kept,
     /// The length of a delta chain.
     Depth,
@@ -265,6 +266,8 @@ pub struct ChangesBundle {
     source_reads: u32,
     /// The trees asked for from a source, each asked once per bundle.
     tried: HashSet<ObjectId>,
+    /// Where in the thin bases the search for the next one to ask for goes on.
+    next_thin: usize,
 }
 
 impl ChangesBundle {
@@ -292,6 +295,7 @@ impl ChangesBundle {
             limits,
             source_reads: 0,
             tried: HashSet::new(),
+            next_thin: 0,
         })
     }
 

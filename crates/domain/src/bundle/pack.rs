@@ -73,6 +73,12 @@ const REF_DELTA: u8 = 7;
 /// The size of an inflation chunk.
 const CHUNK: usize = 64 << 10;
 
+/// The bytes every entry, and every tree from the object source, counts toward the kept limit
+/// besides its own bytes: more than the reader's bookkeeping for it (its offset, its queue slot
+/// and its index or map slot), so that a pack of many tiny or empty entries reaches the limit as
+/// a pack of large ones does.
+pub(super) const ENTRY_COST: u64 = 64;
+
 impl Pack {
     /// Reads and resolves the pack in `bytes`, which must be all of it, its trailer included.
     pub(super) fn read(bytes: &[u8], limits: Limits) -> Result<Self, BundleError> {
@@ -116,6 +122,7 @@ impl Pack {
         let mut ref_bases = Vec::new();
         let mut queue = Vec::new();
         for _ in 0..count {
+            pack.keep(ENTRY_COST)?;
             let offset = reader.pos as u64;
             starts.insert(offset);
             match reader.entry(&starts)? {
@@ -184,7 +191,7 @@ impl Pack {
     /// Adds tree `id` with `body`, which hashes to it, from the object source, and resolves the
     /// deltas built on it.
     pub(super) fn add_tree(&mut self, id: ObjectId, body: Vec<u8>) -> Result<(), BundleError> {
-        self.keep(body.len() as u64)?;
+        self.keep(ENTRY_COST + body.len() as u64)?;
         self.objects.insert(id, (Kind::Tree, body));
         self.resolve(vec![Queued {
             offset: None,
@@ -519,7 +526,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::{Entry, delta, pack, tree};
-    use super::{Kind, Pack};
+    use super::{ENTRY_COST, Kind, Pack};
     use crate::bundle::{BundleError, Limit, Limits, object_id};
 
     fn blob_tree(content: &str) -> Vec<u8> {
@@ -602,14 +609,29 @@ mod tests {
             Entry::Ofs(0, change.clone()),
         ];
         let mut limits = Limits::FIXED;
-        // Room for the whole tree and the delta, but not for the delta's result.
-        limits.kept = (small.len() + change.len() + large.len() - 1) as u64;
+        // Room for the two entries, the whole tree and the delta, but not for the delta's result.
+        limits.kept = 2 * ENTRY_COST + (small.len() + change.len() + large.len() - 1) as u64;
         assert_eq!(
             Pack::read(&pack(&entries), limits).unwrap_err(),
             BundleError::TooLarge(Limit::Kept)
         );
         limits.kept += 1;
         Pack::read(&pack(&entries), limits).unwrap();
+    }
+
+    #[test]
+    fn many_empty_entries_reach_the_kept_cap() {
+        let mut limits = Limits::FIXED;
+        limits.kept = 10 * ENTRY_COST;
+        let empty_trees: Vec<Entry> = (0..11).map(|_| Entry::Whole(2, Vec::new())).collect();
+        let empty_blobs: Vec<Entry> = (0..11).map(|_| Entry::Whole(3, Vec::new())).collect();
+        for entries in [empty_trees, empty_blobs] {
+            assert_eq!(
+                Pack::read(&pack(&entries), limits).unwrap_err(),
+                BundleError::TooLarge(Limit::Kept)
+            );
+            Pack::read(&pack(&entries[..10]), limits).unwrap();
+        }
     }
 
     #[test]

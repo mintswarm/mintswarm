@@ -68,8 +68,9 @@ impl ChangesBundle {
     /// The walk goes down the prefix in step on both sides, the other commit's side first, and
     /// stops at the first equal ids. An entry on the way that is missing or not a tree leaves its
     /// side with no entry from there on. A tree the bundle lacks is read from `source`: the tree
-    /// itself, then the bundle's thin bases as trees, those the other side met on the way first.
-    /// A base the source does not give as a tree stays unread; a tree still missing is
+    /// itself, then the bundle's thin bases as trees, in pack order. The other side's trees are
+    /// read first, so a bundle tree stored against one of them is resolved before it is looked
+    /// for. A base the source does not give as a tree stays unread; a tree still missing is
     /// [`BundleError::MissingObject`], and no error is ever an answer of no difference.
     pub async fn prefix_differs(
         &mut self,
@@ -85,20 +86,19 @@ impl ChangesBundle {
         let own_root = commit_tree_line(commit)?;
         let segments: Vec<&[u8]> = prefix.segments().collect();
         let (last, parents) = segments.split_last().ok_or(BundleError::Malformed)?;
-        let mut met = Vec::new();
         let mut sides = (Some(other_root), Some(own_root));
         for segment in parents {
             if sides.0 == sides.1 {
                 return Ok(false);
             }
-            let (theirs, ours) = self.entries(sides, segment, &mut met, source).await?;
+            let (theirs, ours) = self.entries(sides, segment, source).await?;
             let tree = |found: Option<Found>| found.filter(|f| f.mode == TREE_MODE).map(|f| f.id);
             sides = (tree(theirs), tree(ours));
         }
         if sides.0 == sides.1 {
             return Ok(false);
         }
-        let (theirs, ours) = self.entries(sides, last, &mut met, source).await?;
+        let (theirs, ours) = self.entries(sides, last, source).await?;
         Ok(theirs != ours)
     }
 
@@ -107,18 +107,14 @@ impl ChangesBundle {
         &mut self,
         (theirs, ours): (Option<ObjectId>, Option<ObjectId>),
         name: &[u8],
-        met: &mut Vec<ObjectId>,
         source: &impl ObjectSource,
     ) -> Result<(Option<Found>, Option<Found>), BundleError> {
         let theirs = match theirs {
-            Some(id) => {
-                met.push(id);
-                self.entry(id, name, met, source).await?
-            }
+            Some(id) => self.entry(id, name, source).await?,
             None => None,
         };
         let ours = match ours {
-            Some(id) => self.entry(id, name, met, source).await?,
+            Some(id) => self.entry(id, name, source).await?,
             None => None,
         };
         Ok((theirs, ours))
@@ -129,10 +125,9 @@ impl ChangesBundle {
         &mut self,
         id: ObjectId,
         name: &[u8],
-        met: &[ObjectId],
         source: &impl ObjectSource,
     ) -> Result<Option<Found>, BundleError> {
-        self.find_tree(id, met, source).await?;
+        self.find_tree(id, source).await?;
         let (_, body) = self.pack.get(&id).ok_or(BundleError::MissingObject(id))?;
         lookup(body, name)
     }
@@ -161,7 +156,6 @@ impl ChangesBundle {
     async fn find_tree(
         &mut self,
         id: ObjectId,
-        met: &[ObjectId],
         source: &impl ObjectSource,
     ) -> Result<(), BundleError> {
         loop {
@@ -171,7 +165,7 @@ impl ChangesBundle {
                 None => {}
             }
             let next = if self.tried.contains(&id) {
-                self.next_base(met)
+                self.next_base()
             } else {
                 Some(id)
             };
@@ -182,13 +176,18 @@ impl ChangesBundle {
         }
     }
 
-    /// The thin base to ask the source for next: one still waited on and not asked for yet,
-    /// those in `met` first, then in pack order.
-    fn next_base(&self, met: &[ObjectId]) -> Option<ObjectId> {
-        let open = |id: &&ObjectId| self.pack.waits_on(id) && !self.tried.contains(*id);
+    /// The thin base to ask the source for next: the first in pack order still waited on and
+    /// not asked for yet. A base that is neither never becomes one again, so the search goes on
+    /// from where the last one stopped, and the thin bases are passed over once per bundle.
+    fn next_base(&mut self) -> Option<ObjectId> {
         let thin = self.pack.thin_bases();
-        let first_met = met.iter().find(|id| thin.contains(id) && open(id));
-        first_met.or_else(|| thin.iter().find(open)).copied()
+        while let Some(base) = thin.get(self.next_thin) {
+            if self.pack.waits_on(base) && !self.tried.contains(base) {
+                return Some(*base);
+            }
+            self.next_thin += 1;
+        }
+        None
     }
 
     /// Asks the source for tree `id`, once per bundle, and adds it when given.
