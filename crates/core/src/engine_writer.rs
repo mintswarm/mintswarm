@@ -27,6 +27,12 @@
 //! `mintswarm_domain::interaction::outcome::decide` and write it as a [`Finish::Answer`] on the
 //! run they loaded, in the writer's own locked transaction or in the caller's.
 //!
+//! Every write of a plan also coalesces a `reconcile_pull` for the pull request of each
+//! `approve_pr` call it makes answerable, freed of its last `before` hook or opened with none, so
+//! that `reconcile_pull` finds a review given while the call was blocked ([`observed`]). The same
+//! module gives `reconcile_pull` the open `approve_pr` call of a pull request, through
+//! [`ReviewedCalls`].
+//!
 //! [`EngineWriter::enter`] ends a work item's leased `pin` with what `engine::entry` gives, in one
 //! locked transaction of its own ([`enter`]): it admits the run and writes its root frame and first
 //! jobs, writes an escalation, or deletes the item's `prepare` and `release`, and re-pins an item
@@ -53,6 +59,9 @@ mod harness_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod home_loss_test;
 mod load;
+mod observed;
+#[cfg(all(test, feature = "pg-tests"))]
+mod observed_test;
 mod resolve;
 #[cfg(test)]
 mod resolve_test;
@@ -81,11 +90,15 @@ use mintswarm_proto::job::v1::InteractionKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
+pub(crate) use self::answer::GivenAnswer;
+pub(crate) use self::observed::{OpenCall, ReviewedCalls};
+
 use self::apply::{Applied, Authority, EndOf, Target, apply};
 use self::convert::{CallPayload, ConvertError, is_call};
 use self::load::{Loaded, load_in};
 use self::resolve::{Context, Finished, Refusal, resolve};
 use crate::blob::BlobStore;
+use crate::item_dag::TrackedItemsError;
 use crate::pins::{PgPins, PgPinsError};
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
 use crate::runs::{PgRuns, PgRunsError};
@@ -248,6 +261,15 @@ pub(crate) enum WriterError {
     /// question set's: another path answers it.
     #[error("an interaction of the kind {0:?} is not answered by an outcome")]
     NoOutcomes(InteractionKind),
+    /// The work-item DAG's pull rows failed.
+    #[error("the work-item DAG failed")]
+    Items(#[source] TrackedItemsError),
+}
+
+impl From<TrackedItemsError> for WriterError {
+    fn from(error: TrackedItemsError) -> Self {
+        Self::Items(error)
+    }
 }
 
 impl From<PgJobQueueError> for WriterError {
@@ -281,6 +303,7 @@ impl TxFailure for WriterError {
             Self::Runs(error) => error.keeps_session(),
             Self::Pins(error) => error.keeps_session(),
             Self::Tx(error) => TxFailure::keeps_session(error),
+            Self::Items(error) => error.keeps_session(),
             _ => true,
         }
     }
@@ -517,6 +540,8 @@ impl<B: BlobStore> EngineWriter<B> {
         if let Some(refusal) = refused {
             return Ok(Ending::Rollback(Written::Refused(refusal)));
         }
+        self.plan_observed_in(tx, (project, issue), program, loaded, plan, &frames)
+            .await?;
         let completed = match ended {
             Some(ended) => Some(self.queue.continue_in(tx, ended, &jobs).await?),
             None => None,

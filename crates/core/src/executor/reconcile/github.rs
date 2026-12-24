@@ -9,19 +9,22 @@
 //! asks the App for a read-only installation token for the repository, and the issue is read
 //! without its comments. The pull reads use the same clients, one per code repository, and so
 //! does the sweep's [`PullListing`], which lists a code repository's open or closed pull
-//! requests.
+//! requests. The reads of an open `approve_pr` call's reviewers use them too: the changed files and
+//! each reviewer's role with the read-only token, and the CODEOWNERS file with one that may also
+//! read the repository's contents.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mintswarm_domain::field::FieldError;
+use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
-    Dependency, Direction, Issue, LabelSetters, Login, ParentIssue, PullDetail, RequestedReviewers,
-    Review,
+    ChangedFile, Dependency, Direction, Issue, LabelSetters, Login, ParentIssue, PullDetail,
+    RepoRole, RequestedReviewers, Review,
 };
 use mintswarm_github::{
-    FieldClient, GitHubReads, PullState, PullSummary, ReadError, Token, TokenError,
+    FieldClient, GitHubReads, GitHubRepoReads, PullState, PullSummary, ReadError, Token, TokenError,
 };
 
 use super::ReconcileReads;
@@ -234,6 +237,41 @@ impl<T: InstallationTokens> PullReads for GitHubReconcileReads<T> {
     ) -> Result<RequestedReviewers, GitHubTrackerError> {
         let (client, token) = self.client(repository, settings).await?;
         Ok(client.read_requested_reviewers(&token, pr).await?)
+    }
+
+    async fn read_codeowners(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        rev: RevId,
+    ) -> Result<Option<CodeOwnersFile>, GitHubTrackerError> {
+        let (client, _) = self
+            .clients(repository, settings)
+            .map_err(ReadError::Transport)?;
+        let (owner, repo) = split(repository);
+        let permissions = GitHubReads::permissions().and(GitHubRepoReads::permissions());
+        let token = self.tokens.token(owner, repo, &permissions).await?;
+        Ok(client.repo_reads(&token).codeowners(&rev).await?)
+    }
+
+    async fn read_changed_files(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        pr: PrNumber,
+    ) -> Result<Vec<ChangedFile>, GitHubTrackerError> {
+        let (client, token) = self.client(repository, settings).await?;
+        Ok(client.read_changed_files(&token, pr).await?)
+    }
+
+    async fn read_permission(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        login: Login,
+    ) -> Result<RepoRole, GitHubTrackerError> {
+        let (client, token) = self.client(repository, settings).await?;
+        Ok(client.read_permission(&token, &login).await?)
     }
 }
 
