@@ -348,8 +348,14 @@ impl GitHubProvider {
             }
             Ok(DevicePoll::Granted(tokens)) => {
                 // GitHub has spent the device code: no other call polls it again, so none can
-                // delete the device login this call opens its session with.
-                self.hold(stored).await?;
+                // delete the device login this call opens its session with. A failed hold ends
+                // the login as any failure after the grant does.
+                if self.hold(stored).await.is_err() {
+                    self.forget(&stored.handle_hash).await;
+                    return Err(DevicePollError::Login(AuthError::Unavailable(
+                        AFTER_GRANT.to_owned(),
+                    )));
+                }
                 tokens
             }
             Err(UserTokenError::DeviceExpired | UserTokenError::IncorrectDeviceCode) => {

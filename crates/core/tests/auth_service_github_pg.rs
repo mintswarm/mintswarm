@@ -861,3 +861,46 @@ async fn of_two_concurrent_polls_only_one_reaches_github() {
     world.clock.advance(INTERVAL);
     assert_code(world.poll(&world.service, &handle).await, Code::NotFound);
 }
+
+#[tokio::test]
+async fn a_failed_hold_after_the_grant_ends_the_login() {
+    let world = setup(admission(&["acme"], &[], None)).await;
+    let challenge = world.begin(&world.service).await;
+    let handle = challenge
+        .handle
+        .expect("the challenge carries its handle")
+        .value;
+    // The database refuses the write that holds the granted login, and nothing else.
+    world
+        .admin
+        .batch_execute(
+            "CREATE FUNCTION mintswarm.refuse_hold() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'the hold is refused'; END $$; \
+             CREATE TRIGGER refuse_hold BEFORE UPDATE ON mintswarm.device_logins \
+             FOR EACH ROW WHEN (NEW.next_poll_at >= NEW.expires_at) \
+             EXECUTE FUNCTION mintswarm.refuse_hold();",
+        )
+        .await
+        .expect("the trigger is created");
+
+    world.clock.advance(INTERVAL);
+    world.github.reply(200, user_token::ACCESS_TOKEN);
+    let status = assert_code(world.poll(&world.service, &handle).await, Code::Unavailable);
+    assert!(
+        status.message().contains("begin a new login"),
+        "{}",
+        status.message()
+    );
+    assert_eq!(world.count("device_logins").await, 0);
+    assert_eq!(world.count("sessions").await, 0);
+
+    // The spent handle is not polled again.
+    world.clock.advance(INTERVAL);
+    assert_code(world.poll(&world.service, &handle).await, Code::NotFound);
+    let polls = world
+        .sent()
+        .iter()
+        .filter(|sent| *sent == "POST /login/oauth/access_token")
+        .count();
+    assert_eq!(polls, 1);
+}
