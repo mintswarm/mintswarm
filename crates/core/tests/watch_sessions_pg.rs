@@ -1,9 +1,9 @@
 //! `WatchService` with the session check against Postgres, called in process with
 //! `tonic::Request` metadata and an injected clock: every RPC refused without a valid session
 //! and served with one; an open `Subscribe` stream ending with `UNAUTHENTICATED` when its
-//! session is revoked, reaches its absolute expiry or fails its admission re-check; and a stream
-//! keeping its session from idling out while it stays open. No real credential or network is
-//! used.
+//! session is revoked, reaches its absolute expiry or fails its admission re-check, whether its
+//! client reads or not; and a stream keeping its session from idling out while it stays open. No
+//! real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
@@ -544,6 +545,58 @@ async fn an_open_stream_keeps_its_session_from_idling_out() {
             "{provider}"
         );
     }
+}
+
+/// How often a client that barely reads takes one message: slow enough that it never reaches
+/// the end of a batch of the stream's reads within [`WAIT`].
+const SLOW_READ: Duration = Duration::from_millis(250);
+
+/// More events than one read of the log and the stream's channel hold together, so a stream
+/// whose client does not read waits in a send.
+const BACKLOG: usize = 150;
+
+#[tokio::test]
+async fn a_stream_whose_client_does_not_read_is_still_checked() {
+    let world = setup().await;
+    let token = world.session_of(IDLE_1S).await;
+    let mut stream = world.open_stream(&token).await;
+    for _ in 0..BACKLOG {
+        world.append().await;
+    }
+
+    // Nothing is read, so the stream's task waits in a send while its session is checked.
+    for _ in 0..6 {
+        world.clock.advance(Duration::from_millis(500));
+        world.until_touched(&token).await;
+    }
+
+    let session = world.stored(&token).await;
+    let tx = PgTx::begin(&world.pool)
+        .await
+        .expect("a transaction begins");
+    assert!(
+        sessions::revoke(&tx, &session.id, world.clock.now())
+            .await
+            .expect("the session is revoked")
+    );
+    tx.commit().await.expect("the transaction commits");
+
+    // The stream puts its terminal status before the messages it still holds, so a client
+    // taking one message every SLOW_READ sees the status as soon as the stream has ended.
+    let status = timeout(WAIT, async {
+        loop {
+            tokio::time::sleep(SLOW_READ).await;
+            let next = std::future::poll_fn(|cx| Poll::Ready(stream.as_mut().poll_next(cx))).await;
+            match next {
+                Poll::Ready(Some(Err(status))) => return status,
+                Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
+                Poll::Ready(None) => panic!("the stream ended without a status"),
+            }
+        }
+    })
+    .await
+    .expect("the stream ends within the wait");
+    assert_eq!(status.code(), Code::Unauthenticated, "{status:?}");
 }
 
 #[tokio::test]

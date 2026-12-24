@@ -44,8 +44,8 @@ pub const HEARTBEAT_DEFAULT_SECONDS: u32 = 30;
 /// `SubscribeRequest.heartbeat_seconds`).
 pub const HEARTBEAT_MIN_SECONDS: u32 = 5;
 
-/// The longest a stream opened with a session goes before it checks the session again: a
-/// revoked or no longer admitted session's stream ends within it.
+/// The longest a stream opened with a session goes before it checks the session again, whether
+/// its client is reading or not: a revoked or no longer admitted session's stream ends within it.
 pub const SESSION_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The shortest interval between two checks of a stream's session.
@@ -191,22 +191,42 @@ fn message(message: subscribe_response::Message) -> SubscribeResponse {
 
 /// Sends `message`, then restarts the idle timer `sleep`. A send that stays pending for
 /// [`SUBSCRIBE_UNREAD_TIMEOUT`] fails the stream with UNAVAILABLE.
+///
+/// While the send waits on a client that is not reading, the stream's `session`, if any, is
+/// still checked again whenever `recheck` fires: a refusal ends the stream, and otherwise the
+/// send keeps waiting within the same unread timeout.
 async fn send(
     tx: &mpsc::Sender<SubscribeResponse>,
     sleep: Pin<&mut Sleep>,
+    mut recheck: Pin<&mut Sleep>,
+    mut session: Option<&mut StreamSession>,
     period: Duration,
     message: SubscribeResponse,
 ) -> Result<(), End> {
-    match tokio::time::timeout(SUBSCRIBE_UNREAD_TIMEOUT, tx.send(message)).await {
-        Ok(Ok(())) => {
-            sleep.reset(Instant::now() + period);
-            Ok(())
+    let sending = tokio::time::timeout(SUBSCRIBE_UNREAD_TIMEOUT, tx.send(message));
+    tokio::pin!(sending);
+    loop {
+        tokio::select! {
+            biased;
+            sent = &mut sending => {
+                return match sent {
+                    Ok(Ok(())) => {
+                        sleep.reset(Instant::now() + period);
+                        Ok(())
+                    }
+                    Ok(Err(_)) => Err(End::Closed),
+                    Err(_) => Err(End::Failed(Status::unavailable(format!(
+                        "the client has not read from the stream for {} s",
+                        SUBSCRIBE_UNREAD_TIMEOUT.as_secs()
+                    )))),
+                };
+            }
+            () = &mut recheck, if session.is_some() => {
+                if let Some(session) = session.as_deref_mut() {
+                    session.recheck(recheck.as_mut()).await?;
+                }
+            }
         }
-        Ok(Err(_)) => Err(End::Closed),
-        Err(_) => Err(End::Failed(Status::unavailable(format!(
-            "the client has not read from the stream for {} s",
-            SUBSCRIBE_UNREAD_TIMEOUT.as_secs()
-        )))),
     }
 }
 
@@ -245,6 +265,8 @@ async fn serve<S: WatchLog>(
             send(
                 tx,
                 sleep.as_mut(),
+                recheck.as_mut(),
+                session.as_mut(),
                 period,
                 position_mark(MarkKind::CaughtUp, now),
             )
@@ -273,7 +295,15 @@ async fn serve<S: WatchLog>(
         let gapped = page.gap.is_some();
         if let Some(gap) = page.gap {
             let mark = subscribe_response::Message::Mark(gap_mark(gap));
-            send(tx, sleep.as_mut(), period, message(mark)).await?;
+            send(
+                tx,
+                sleep.as_mut(),
+                recheck.as_mut(),
+                session.as_mut(),
+                period,
+                message(mark),
+            )
+            .await?;
         }
         let full = page.events.len() >= SUBSCRIBE_BATCH_SIZE;
         let last = page
@@ -284,7 +314,15 @@ async fn serve<S: WatchLog>(
             .map_err(End::Failed)?;
         for event in page.events {
             let event = subscribe_response::Message::Event(event);
-            send(tx, sleep.as_mut(), period, message(event)).await?;
+            send(
+                tx,
+                sleep.as_mut(),
+                recheck.as_mut(),
+                session.as_mut(),
+                period,
+                message(event),
+            )
+            .await?;
         }
         if full {
             position = last;
@@ -299,7 +337,15 @@ async fn serve<S: WatchLog>(
         };
         if !caught_up {
             let mark = position_mark(MarkKind::CaughtUp, position);
-            send(tx, sleep.as_mut(), period, mark).await?;
+            send(
+                tx,
+                sleep.as_mut(),
+                recheck.as_mut(),
+                session.as_mut(),
+                period,
+                mark,
+            )
+            .await?;
             caught_up = true;
         }
 
@@ -317,7 +363,7 @@ async fn serve<S: WatchLog>(
                 },
                 () = &mut sleep => {
                     let mark = position_mark(MarkKind::Heartbeat, position);
-                    send(tx, sleep.as_mut(), period, mark).await?;
+                    send(tx, sleep.as_mut(), recheck.as_mut(), session.as_mut(), period, mark).await?;
                 }
                 () = &mut recheck, if session.is_some() => {
                     if let Some(session) = session.as_mut() {
