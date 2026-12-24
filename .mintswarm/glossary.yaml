@@ -3763,3 +3763,12 @@ terms:
     kind: "project"
     see: ["mintswarm session", "session limits", "login provider"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "landing candidate"
+    aliases: ["candidate"]
+    definition: >-
+      What landing_floor outputs as what may merge: a pull request's number with its head, its
+      base, its diff with the diff's sha256, and the plan revision it implements.
+    kind: "project"
+    refs: ["crates/domain/src/landing_kinds.rs"]
+    symbols: ["CandidateData"]
