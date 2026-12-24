@@ -33,8 +33,9 @@ pub struct SteerData {
     /// When it was last edited, on one line; `None` when it never was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_at: Option<String>,
-    /// Its URL, on one line.
-    pub url: String,
+    /// Its URL, on one line; `None` for an answer given in mintswarm, which has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// Why it counts as a steer.
     pub via: SteerVia,
 }
@@ -51,6 +52,8 @@ pub enum SteerSource {
     Review,
     /// A comment in a pull request review.
     ReviewComment,
+    /// An answer given in mintswarm: in the UI, the console or the CLI.
+    Answer,
 }
 
 /// The data of a `review_result`.

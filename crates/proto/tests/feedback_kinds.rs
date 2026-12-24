@@ -140,13 +140,14 @@ fn proto_names(name: &str, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// The serde name of `source`, through an exhaustive match: a fifth variant does not compile here.
+/// The serde name of `source`, through an exhaustive match: a sixth variant does not compile here.
 const fn source_name(source: SteerSource) -> &'static str {
     match source {
         SteerSource::IssueComment => "issue_comment",
         SteerSource::PrComment => "pr_comment",
         SteerSource::Review => "review",
         SteerSource::ReviewComment => "review_comment",
+        SteerSource::Answer => "answer",
     }
 }
 
@@ -187,7 +188,13 @@ fn the_proto_enums_are_the_domain_serde_names() {
     let sources = proto_names("mintswarm.runner.v1.SteerSource", "STEER_SOURCE_");
     assert_eq!(
         sources,
-        ["issue_comment", "pr_comment", "review", "review_comment"]
+        [
+            "issue_comment",
+            "pr_comment",
+            "review",
+            "review_comment",
+            "answer"
+        ]
     );
     agrees(&sources, source_name);
     let vias = proto_names("mintswarm.runner.v1.SteerVia", "STEER_VIA_");
@@ -240,6 +247,12 @@ fn accepted() -> Vec<(ArtefactKind, &'static str, Value)> {
         .remove("edited_at");
     unedited["kind"] = json!("issue_comment");
     unedited["via"] = json!("account");
+    let mut answered = steer_sample();
+    let fields = answered.as_object_mut().expect("a steer");
+    fields.remove("edited_at");
+    fields.remove("url");
+    answered["kind"] = json!("answer");
+    answered["via"] = json!("account");
     let mut routed = review_result_sample();
     routed["findings"][0]["route"] = json!("analysis");
     vec![
@@ -249,6 +262,11 @@ fn accepted() -> Vec<(ArtefactKind, &'static str, Value)> {
             steer_sample(),
         ),
         (ArtefactKind::Steer, "a steer never edited", unedited),
+        (
+            ArtefactKind::Steer,
+            "an answer given in mintswarm, without a url",
+            answered,
+        ),
         (
             ArtefactKind::ReviewResult,
             "a changes_required result with two findings",
