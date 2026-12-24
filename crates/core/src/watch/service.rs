@@ -18,20 +18,22 @@ use mintswarm_proto::watch::v1::{
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
+use tonic::metadata::MetadataMap;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::subscribe::{
-    self, Outbound, SUBSCRIBE_CHANNEL_CAPACITY, SUBSCRIBE_STREAMS_MAX, Start, Subscription,
-    heartbeat_period,
+    self, Outbound, SUBSCRIBE_CHANNEL_CAPACITY, SUBSCRIBE_STREAMS_MAX, Start, StreamSession,
+    Subscription, heartbeat_period,
 };
 use super::{
     Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, ITEM_CHANGED_KIND, JOB_CHANGED_KIND,
     MERGE_REFUSED_KIND, PULL_CHANGED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog, is_v7,
     parse_hyphenated,
 };
+use crate::auth_service::SessionCheck;
 
 /// The most events one `ListWatchEvents` page returns; a larger `limit` is capped to it
 /// (watch.proto, `ListWatchEventsRequest.limit`).
@@ -66,12 +68,17 @@ const PRODUCED_KINDS: &[&str] = &[
 /// The watch service's RPCs, `Subscribe`, `ListWatchEvents`, `GetWatchEvent` and
 /// `GetServerInfo`, over the store `S` with the retention bounds it reports. At most
 /// [`SUBSCRIBE_STREAMS_MAX`] `Subscribe` streams are open at once.
+///
+/// With [`WatchService::with_sessions`], every RPC calls the session check first, and each
+/// open `Subscribe` stream checks its session again while it is open.
 #[derive(Debug)]
 pub struct WatchService<S> {
     store: Arc<S>,
     retention: Retention,
     head: watch::Receiver<Option<Cursor>>,
     streams: Arc<Semaphore>,
+    /// The session check and the longest interval between two checks of an open stream.
+    sessions: Option<(SessionCheck, Duration)>,
 }
 
 impl<S> WatchService<S> {
@@ -89,7 +96,47 @@ impl<S> WatchService<S> {
             retention,
             head,
             streams: Arc::new(Semaphore::new(SUBSCRIBE_STREAMS_MAX)),
+            sessions: None,
         }
+    }
+
+    /// The service requiring a session on every RPC through `check`. A refused session is
+    /// `UNAUTHENTICATED`, before the request is read. An open `Subscribe` stream checks its
+    /// session again at most every `recheck_max`, sooner as
+    /// [`SESSION_RECHECK_INTERVAL`](super::SESSION_RECHECK_INTERVAL) describes, and ends with
+    /// the check's status when the check refuses it or fails.
+    #[must_use]
+    pub fn with_sessions(mut self, check: SessionCheck, recheck_max: Duration) -> Self {
+        self.sessions = Some((check, recheck_max));
+        self
+    }
+
+    /// Checks the session of a request with `metadata`, when the service requires one.
+    async fn authenticate(&self, metadata: &MetadataMap) -> Result<(), Status> {
+        if let Some((check, _)) = &self.sessions {
+            check.authenticate(metadata).await?;
+        }
+        Ok(())
+    }
+
+    /// The session a `Subscribe` stream with `metadata` keeps checking, checked now; `None`
+    /// when the service requires no session.
+    async fn stream_session(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Result<Option<StreamSession>, Status> {
+        let Some((check, recheck_max)) = &self.sessions else {
+            return Ok(None);
+        };
+        let hash = SessionCheck::token_hash(metadata)?;
+        let caller = check.keep_alive(&hash).await?;
+        Ok(Some(StreamSession {
+            check: check.clone(),
+            hash,
+            absolute_expiry: caller.session.absolute_expiry,
+            idle_limit: caller.session.idle_limit,
+            recheck_max: *recheck_max,
+        }))
     }
 }
 
@@ -169,8 +216,9 @@ fn page_size(limit: u32) -> usize {
 impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchService<S> {
     async fn get_server_info(
         &self,
-        _: Request<GetServerInfoRequest>,
+        request: Request<GetServerInfoRequest>,
     ) -> Result<Response<GetServerInfoResponse>, Status> {
+        self.authenticate(request.metadata()).await?;
         let oldest = self.store.oldest().await.map_err(unavailable)?;
         let oldest = oldest.map(|cursor| cursor.to_string()).unwrap_or_default();
         Ok(Response::new(GetServerInfoResponse {
@@ -188,6 +236,8 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         &self,
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        // Before the filter is read or a slot taken, so callers without a session use none.
+        let session = self.stream_session(request.metadata()).await?;
         let request = request.into_inner();
         let filter = requested_filter(request.filter)?;
         // An empty `after` and an unknown `start_at` read as unset, which is `START_AT_NOW`.
@@ -218,6 +268,7 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
             include_payload: request.include_payload,
             period,
             head: self.head.clone(),
+            session,
         };
         tokio::spawn(subscribe::run(subscription, tx, status_tx, permit));
         Ok(Response::new(Box::pin(Outbound::new(messages, status))))
@@ -227,6 +278,7 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         &self,
         request: Request<ListWatchEventsRequest>,
     ) -> Result<Response<ListWatchEventsResponse>, Status> {
+        self.authenticate(request.metadata()).await?;
         let request = request.into_inner();
         let filter = requested_filter(request.filter)?;
         let after = if request.after.is_empty() {
@@ -274,6 +326,7 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         &self,
         request: Request<GetWatchEventRequest>,
     ) -> Result<Response<GetWatchEventResponse>, Status> {
+        self.authenticate(request.metadata()).await?;
         let id = requested_id(&request.into_inner().id)?;
         let page = self
             .store

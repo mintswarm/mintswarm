@@ -5,18 +5,25 @@
 //! The task reads batches after the stream's position and sends them into a bounded channel, so
 //! a slow client stops it reading and never slows ingest. Once caught up, it waits on the head
 //! watch that ingest advances after each committed append.
+//!
+//! A stream opened with a session ([`StreamSession`]) checks it again with
+//! [`SessionCheck::keep_alive`] at the interval [`recheck_after`] gives, which writes its
+//! `last_seen`, and ends with the check's status when the check refuses it or fails.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use mintswarm_domain::auth::TokenHash;
 use mintswarm_proto::watch::v1::{Mark, MarkKind, SubscribeResponse, subscribe_response};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::{Instant, Sleep};
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
+
+use crate::auth_service::SessionCheck;
 
 use super::service::{event_cursor, gap_mark, later, unavailable};
 use super::{Cursor, Filter, WatchLog};
@@ -37,6 +44,13 @@ pub const HEARTBEAT_DEFAULT_SECONDS: u32 = 30;
 /// `SubscribeRequest.heartbeat_seconds`).
 pub const HEARTBEAT_MIN_SECONDS: u32 = 5;
 
+/// The longest a stream opened with a session goes before it checks the session again: a
+/// revoked or no longer admitted session's stream ends within it.
+pub const SESSION_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The shortest interval between two checks of a stream's session.
+const SESSION_RECHECK_FLOOR: Duration = Duration::from_millis(100);
+
 /// The most events one read of the log returns.
 const SUBSCRIBE_BATCH_SIZE: usize = 100;
 
@@ -51,6 +65,60 @@ pub(super) fn heartbeat_period(seconds: u32) -> Duration {
         seconds.max(HEARTBEAT_MIN_SECONDS)
     };
     Duration::from_secs(u64::from(seconds))
+}
+
+/// How long a stream waits before it checks its session again: the earliest of `recheck_max`,
+/// half the session's `idle_limit` (at least [`SESSION_RECHECK_FLOOR`]) and `until_expiry`, the
+/// time left to the session's absolute expiry.
+///
+/// Every idle limit the settings accept is a whole number of seconds above zero, so the result
+/// stays strictly below it, and the check's `last_seen` write keeps the session from idling out.
+pub(super) fn recheck_after(
+    recheck_max: Duration,
+    idle_limit: Duration,
+    until_expiry: Duration,
+) -> Duration {
+    recheck_max
+        .min((idle_limit / 2).max(SESSION_RECHECK_FLOOR))
+        .min(until_expiry)
+}
+
+/// The session a stream was opened with, which it checks again while it is open.
+pub(super) struct StreamSession {
+    /// The check the stream calls.
+    pub(super) check: SessionCheck,
+    /// The hash of the session's token; the stream never keeps the token.
+    pub(super) hash: TokenHash,
+    /// The session's absolute expiry, as the opening check found it.
+    pub(super) absolute_expiry: SystemTime,
+    /// The session's idle limit, as the opening check found it.
+    pub(super) idle_limit: Duration,
+    /// The longest interval between two checks.
+    pub(super) recheck_max: Duration,
+}
+
+impl StreamSession {
+    /// The time to wait before the next check, measured from the check's clock.
+    fn next_check(&self) -> Duration {
+        let until_expiry = self
+            .absolute_expiry
+            .duration_since(self.check.now())
+            .unwrap_or(Duration::ZERO);
+        recheck_after(self.recheck_max, self.idle_limit, until_expiry)
+    }
+
+    /// Checks the session again and restarts `sleep` for the next check.
+    async fn recheck(&mut self, sleep: Pin<&mut Sleep>) -> Result<(), End> {
+        let caller = self
+            .check
+            .keep_alive(&self.hash)
+            .await
+            .map_err(End::Failed)?;
+        self.absolute_expiry = caller.session.absolute_expiry;
+        self.idle_limit = caller.session.idle_limit;
+        sleep.reset(Instant::now() + self.next_check());
+        Ok(())
+    }
 }
 
 /// Where a stream starts.
@@ -74,6 +142,9 @@ pub(super) struct Subscription<S> {
     pub(super) period: Duration,
     /// The head watch, advanced by ingest after each committed append.
     pub(super) head: watch::Receiver<Option<Cursor>>,
+    /// The session the stream was opened with, which it checks again; `None` when the service
+    /// checks no session.
+    pub(super) session: Option<StreamSession>,
 }
 
 /// Why a stream's task ended.
@@ -151,11 +222,15 @@ async fn serve<S: WatchLog>(
         include_payload,
         period,
         mut head,
+        mut session,
     } = subscription;
     let failed = |error| End::Failed(unavailable(error));
 
     let sleep = tokio::time::sleep(period);
     tokio::pin!(sleep);
+    // Never polled without a session.
+    let recheck = tokio::time::sleep(session.as_ref().map_or(period, StreamSession::next_check));
+    tokio::pin!(recheck);
     let mut caught_up = false;
     // `None` with `Oldest`, after a gap on an empty store, and with `Now` on an empty store.
     // Such a stream has handed the client no cursor, so the next read starts at the oldest
@@ -180,6 +255,12 @@ async fn serve<S: WatchLog>(
     };
 
     loop {
+        // A stream busy catching up is checked here, between batches.
+        if let Some(session) = session.as_mut()
+            && recheck.is_elapsed()
+        {
+            session.recheck(recheck.as_mut()).await?;
+        }
         // Marked seen before the head and the batch are read, so an append that lands after
         // these reads wakes the wait below.
         head.borrow_and_update();
@@ -237,6 +318,11 @@ async fn serve<S: WatchLog>(
                 () = &mut sleep => {
                     let mark = position_mark(MarkKind::Heartbeat, position);
                     send(tx, sleep.as_mut(), period, mark).await?;
+                }
+                () = &mut recheck, if session.is_some() => {
+                    if let Some(session) = session.as_mut() {
+                        session.recheck(recheck.as_mut()).await?;
+                    }
                 }
             }
         }
@@ -302,5 +388,45 @@ impl Stream for Outbound {
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: Duration = Duration::from_secs(30);
+    const FAR: Duration = Duration::from_secs(86_400);
+
+    #[test]
+    fn recheck_after_stays_strictly_below_the_idle_limit() {
+        for seconds in [1, 2, 60] {
+            let idle_limit = Duration::from_secs(seconds);
+            assert!(recheck_after(MAX, idle_limit, FAR) < idle_limit);
+        }
+        assert_eq!(
+            recheck_after(MAX, Duration::from_secs(1), FAR),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn recheck_after_is_capped_by_the_maximum_and_the_expiry() {
+        let idle_limit = Duration::from_secs(3600);
+        assert_eq!(recheck_after(MAX, idle_limit, FAR), MAX);
+        let soon = Duration::from_secs(3);
+        assert_eq!(recheck_after(MAX, idle_limit, soon), soon);
+        assert_eq!(
+            recheck_after(MAX, idle_limit, Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn recheck_after_has_a_floor_for_half_the_idle_limit() {
+        assert_eq!(
+            recheck_after(MAX, Duration::from_millis(50), FAR),
+            SESSION_RECHECK_FLOOR
+        );
     }
 }

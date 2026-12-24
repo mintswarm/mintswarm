@@ -216,6 +216,11 @@ impl LoginProviders {
             .collect()
     }
 
+    /// Whether no provider is served.
+    pub fn is_empty(&self) -> bool {
+        self.served.is_empty()
+    }
+
     /// The served provider `id`, if there is one.
     pub fn get(&self, id: &ProviderId) -> Option<&ServedProvider> {
         self.served.get(id).map(|entry| &entry.provider)
