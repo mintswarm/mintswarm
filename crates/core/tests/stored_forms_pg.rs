@@ -20,7 +20,7 @@ use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_proto::job::assignment::ProbeSummary;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    AffinityGraces, AssignSettings, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
 use mintswarm_proto::prost_types::Timestamp;
@@ -263,6 +263,7 @@ async fn a_stored_capabilities_value_reads() {
             assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
             liveness: LEASE,
             retries: RetrySettings::default(),
+            affinity_grace: AffinityGraces::default(),
         })
         .await
         .expect("the queue answers");

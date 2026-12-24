@@ -100,9 +100,9 @@ terms:
     aliases: ["approval steer"]
     definition: >-
       A person's direction on work: a comment that gives or relays the maintainer's direction on
-      an issue or PR, or a message sent to a stage run. A bot comment counts as a steer only
-      when it carries the line <!-- mintswarm: steer -->. An approval steer also names the head
-      commit that was approved.
+      an issue or PR, the text of a person's answer that a human call outputs as its steer, or a
+      message sent to a stage run. A bot comment counts as a steer only when it carries the line
+      <!-- mintswarm: steer -->. An approval steer also names the head commit that was approved.
     kind: "project"
     see: ["Q&A record", "steer queue"]
     refs: [".mintswarm/dogfood/github/README.md"]
@@ -3649,3 +3649,30 @@ terms:
     kind: "project"
     see: ["SecretStore", "control plane"]
     refs: ["docs/architecture/repository-layout.md"]
+
+  - term: "cancelled interaction"
+    definition: >-
+      An interaction job that the cancel path leaves when it ends a run as stopped, naming the
+      resources it could not undo. A person answers it with resume or drop, and it outlives its
+      run.
+    kind: "project"
+    see: ["interaction job", "cancel path", "held interaction"]
+    refs: ["docs/architecture/pipeline-engine.md#the-cancel-path"]
+
+  - term: "answerable interaction"
+    definition: >-
+      An open interaction that is neither held nor blocked by another job, such as a human call
+      whose before hooks have all finished. Only an answerable interaction takes a person's
+      answer.
+    kind: "project"
+    see: ["interaction job", "held interaction", "human call"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+
+  - term: "subject digest"
+    aliases: ["subject_sha256"]
+    definition: >-
+      The sha256 of the canonical JSON of an interaction record's subject, what the person was
+      shown. An answer may give it, and one that gives another is refused as stale.
+    kind: "project"
+    see: ["interaction job"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]

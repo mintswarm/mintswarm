@@ -9,6 +9,9 @@
 //! event bigger than the byte window goes out alone. A frame holds at most [`BATCH_EVENTS`]
 //! events and [`BATCH_BYTES`] bytes, and never more than `max_message_bytes`.
 //!
+//! For tests only, a seq armed with `Link::skip_seq_once` is left out of the frame that would
+//! carry it, once, and the cursor moves past it, so only the plane's `Resend` sends it.
+//!
 //! It stops when its generation's stream is dropped, which closes its signal channel, or when the
 //! stream's request side is gone, which closes its event lane. A sender that cannot read the store,
 //! when it starts or for its next frame, stops too, and ends its generation as lost, dropping its
@@ -277,9 +280,17 @@ impl Sender {
         .await?;
         let mut rows = Vec::new();
         let mut batch = 0;
+        #[cfg(test)]
+        let mut skipped = false;
         for event in &page {
             if event.seq != self.cursor {
                 break;
+            }
+            #[cfg(test)]
+            if self.shared.take_skip(event.seq) {
+                self.cursor += 1;
+                skipped = true;
+                continue;
             }
             let size = event_size(event.seq, event.payload.len());
             let alone = self.window.events.is_empty() && rows.is_empty();
@@ -300,6 +311,11 @@ impl Sender {
         }
         if rows.is_empty() {
             self.drained = !self.full;
+            // The rows after a skipped seq may be stored already: read again.
+            #[cfg(test)]
+            if skipped {
+                self.drained = false;
+            }
             return Ok(None);
         }
         let frame = EventFrame::new(rows);
@@ -307,5 +323,22 @@ impl Sender {
             self.window.push(seq, size);
         }
         Ok(Some(frame))
+    }
+}
+
+#[cfg(test)]
+impl Shared {
+    /// Takes the armed skip when it is `seq`.
+    fn take_skip(&self, seq: u64) -> bool {
+        let mut skip = self
+            .skip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *skip == Some(seq) {
+            *skip = None;
+            true
+        } else {
+            false
+        }
     }
 }

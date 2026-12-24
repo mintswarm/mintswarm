@@ -34,7 +34,9 @@
 //! open warnings, the field drift and GitHub outages the Control API lists.
 //! [`action_endpoints`] is the action endpoint table: for each `ActionKind`, the `permissions()`
 //! function its endpoint needs, whether the endpoint accepts a user token (R11), and whether a
-//! person is ever offered it.
+//! person is ever offered it. [`ext`] holds the extension traits, `Tenancy`, `AuthProvider` and
+//! `SecretStore`, with their self-hosted implementations: one tenant, and the encrypted,
+//! versioned SecretStore in Postgres, written in the caller's transaction.
 
 pub mod action_endpoints;
 mod api_write;
@@ -49,6 +51,7 @@ pub mod control;
 )]
 mod engine_writer;
 pub mod executor;
+pub mod ext;
 pub mod field_maps;
 pub mod file_tickets;
 pub mod github_status;

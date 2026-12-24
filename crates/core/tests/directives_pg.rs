@@ -49,8 +49,9 @@ use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::job::interaction::RecordedJob;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, Completed, ContinueFor, Edge, EdgeEnd, Fenced, Holder, JobQueue, LoggedOutcome,
-    NewEdge, NewJob, NewJobScope, NewWorkItem, OfferTake, RetrySettings, Successors, TakeFilter,
+    AffinityGraces, AssignSettings, Completed, ContinueFor, Edge, EdgeEnd, Fenced, Holder,
+    JobQueue, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, OfferTake, RetrySettings,
+    Successors, TakeFilter,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, WorkItemKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
@@ -167,6 +168,7 @@ async fn assign(queue: &PgJobQueue) -> Vec<JobId> {
             assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
             liveness: LEASE,
             retries: settings(),
+            affinity_grace: AffinityGraces::default(),
         })
         .await
         .expect("the queue answers")
@@ -724,6 +726,7 @@ async fn assign_with_runners(queue: &PgJobQueue) -> (Vec<(JobId, String)>, Vec<J
             assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
             liveness: LEASE,
             retries: settings(),
+            affinity_grace: AffinityGraces::default(),
         })
         .await
         .expect("the queue answers");

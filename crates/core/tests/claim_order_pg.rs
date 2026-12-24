@@ -23,7 +23,8 @@ use mintswarm_domain::priority::{Priority, STRIDE_SCALE};
 use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AssignSettings, Holder, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings, TakeFilter,
+    AffinityGraces, AssignSettings, Holder, JobQueue, NewJob, NewJobScope, NewWorkItem,
+    RetrySettings, TakeFilter,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
 use mintswarm_proto::runner::v1::{Heartbeat, Hello, RunnerMode, RunnerState};
@@ -300,6 +301,7 @@ fn assign_settings() -> AssignSettings {
         assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
         liveness: LEASE,
         retries: RetrySettings::default(),
+        affinity_grace: AffinityGraces::default(),
     }
 }
 

@@ -266,6 +266,7 @@ pub const HOMES: &[Home] = &[
     row("pipeline.reviewers", S),
     row("pipeline.retries", S),
     row("pipeline.deadmission_grace_seconds", S),
+    row("pipeline.affinity_grace", S),
     row("components.<name>.reviewers", S),
     row("pipeline.design.store", S),
     row("pipeline.plan.approval", S),

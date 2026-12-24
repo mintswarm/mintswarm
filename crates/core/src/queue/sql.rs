@@ -7,7 +7,7 @@
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
 //! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at`, `last_seen`, `opened_at`,
-//! `closed_at` or `deadline_at`, it reads the Postgres clock:
+//! `closed_at`, `deadline_at` or `home_away_since`, it reads the Postgres clock:
 //!
 //! - in a locking transaction, the one reading [`CLOCK`] takes right after the lock is granted
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
@@ -182,10 +182,10 @@ macro_rules! item_started {
     };
 }
 
-/// The columns the claim order classes an assigner candidate by, after its `capacity` blocker
-/// and its home runner:
+/// The columns the claim order classes an assigner candidate by, after its `capacity` blocker,
+/// its home runner, its run, its stamp and whether its grace has passed:
 /// none for `plain`, and for `classed` its `phase2_ready_at` and whether its work item has
-/// started its phase 2, `$6` the phase-2 kinds and `$7` the implement kind.
+/// started its phase 2, `$9` the phase-2 kinds and `$10` the implement kind.
 macro_rules! class_columns {
     (plain) => {
         ""
@@ -193,7 +193,7 @@ macro_rules! class_columns {
     (classed) => {
         concat!(
             ", j.phase2_ready_at, ",
-            item_started!("j.work_item_id", "$6", "$7")
+            item_started!("j.work_item_id", "$9", "$10")
         )
     };
 }
@@ -215,10 +215,64 @@ macro_rules! runner_fits_as_sql_sees {
     };
 }
 
-/// The runner jobs an assigner pass handles, at the clock, with the job aliased `j`, its work
-/// item `w`, its assigned runner's presence row `r` and the active run it is bound to `h`: `$1`
-/// the default `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and maxima, `$4` the
-/// liveness window and `$5` the assignment timeout, both in seconds.
+/// Whether the home runner of the run `h` that the job `j` of the work item `w` is bound to is
+/// present as far as SQL sees, at the clock, `$4` the liveness window in seconds: its runners
+/// row is live, `online` and a worker of the job's project. Neither its throttle nor its budget
+/// counts, so a home held back only by them is present. A home with no runners row, a pruned
+/// one included, is not.
+macro_rules! home_present {
+    ($clock:ident) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM mintswarm.runners r WHERE r.runner_id = h.home_runner AND ",
+            runner_live!($clock, "$4"),
+            " AND r.state = 'online' AND r.mode = 'worker' \
+             AND r.project_id = coalesce(j.project_id, w.project_id))"
+        )
+    };
+}
+
+/// Whether the job `j` is stamped and its project's affinity grace has passed since the stamp,
+/// at the clock: the stamp is before the clock less the grace, `g.seconds` for a project that
+/// sets its own and `$8` the default, in seconds.
+macro_rules! past_grace {
+    ($clock:ident) => {
+        concat!(
+            "(j.home_away_since IS NOT NULL AND j.home_away_since < ",
+            at_clock!($clock),
+            " + make_interval(secs => -coalesce(g.seconds, $8::double precision)))"
+        )
+    };
+}
+
+/// The common table expressions of the assigner's statements: `overrides`, the per-kind
+/// overrides of `max_attempts` from `$2` and `$3`, and `graces`, the affinity grace of each
+/// project that sets its own, from `$6` and `$7` in seconds.
+macro_rules! assign_with {
+    () => {
+        "WITH overrides(kind, max_attempts) AS (\
+         SELECT * FROM unnest($2::text[], $3::bigint[])), \
+         graces(project, seconds) AS (\
+         SELECT * FROM unnest($6::text[], $7::double precision[])) "
+    };
+}
+
+/// The tables the assigner's statements read a job `j` with: its work item `w`, its kind's
+/// override `o`, its assigned runner's presence row `r`, the active run it is bound to `h` and
+/// its project's grace `g`.
+macro_rules! assign_joins {
+    () => {
+        " FROM mintswarm.jobs j \
+         LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
+         LEFT JOIN overrides o ON o.kind = j.kind \
+         LEFT JOIN mintswarm.runners r ON r.runner_id = j.assigned_runner \
+         LEFT JOIN mintswarm.pipeline_runs h ON h.run_id = j.bound_run AND h.status = 'active' \
+         LEFT JOIN graces g ON g.project = coalesce(j.project_id, w.project_id)"
+    };
+}
+
+/// Whether the job `j`, read through `assign_joins!`, is a runner job an assigner pass handles,
+/// at the clock: `$1` the default `max_attempts`, `$4` the liveness window and `$5` the
+/// assignment timeout, both in seconds, and `$8` the default affinity grace.
 ///
 /// A job is a runner job, `open` or `failed`, past `not_before`, not refused, not exhausted,
 /// in a work item that is not paused, and blocked by nothing but its own `capacity` edge, as
@@ -226,26 +280,14 @@ macro_rules! runner_fits_as_sql_sees {
 /// a run that is not active or has no home, counts when it is unassigned or has a `capacity`
 /// blocker, when its runner is not live, when its runner is live but does not fit as far as SQL
 /// sees (state, mode, project, throttle, budget), or when it is stale. A job whose run's home
-/// stands counts when it has a `capacity` blocker, which the pass deletes, or when it is not
-/// assigned to the home and the home fits as far as SQL sees.
-macro_rules! assign_candidates_from {
-    ($clock:ident, $columns:ident) => {
+/// stands counts when it has a `capacity` blocker, when it is not assigned to the home and the
+/// home fits as far as SQL sees, when it is unstamped and its home is not `home_present!`, when
+/// it is stamped and its home is `home_present!`, when it is stamped and its grace has passed,
+/// or when it is assigned to the home and stale.
+macro_rules! assign_selects {
+    ($clock:ident) => {
         concat!(
-            "WITH overrides(kind, max_attempts) AS (\
-             SELECT * FROM unnest($2::text[], $3::bigint[])) \
-             SELECT ",
-            job_columns!(),
-            ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue), ",
-            assignment_stale!($clock),
-            ", (SELECT min(b.blocker_id) FROM mintswarm.job_blocks b \
-             WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY'), h.home_runner",
-            class_columns!($columns),
-            " FROM mintswarm.jobs j \
-             LEFT JOIN mintswarm.work_items w ON w.id = j.work_item_id \
-             LEFT JOIN overrides o ON o.kind = j.kind \
-             LEFT JOIN mintswarm.runners r ON r.runner_id = j.assigned_runner \
-             LEFT JOIN mintswarm.pipeline_runs h ON h.run_id = j.bound_run AND h.status = 'active' \
-             WHERE j.executor = 'EXECUTOR_RUNNER' \
+            "j.executor = 'EXECUTOR_RUNNER' \
              AND j.status IN ('JOB_STATUS_OPEN', 'JOB_STATUS_FAILED') \
              AND j.not_before <= ",
             at_clock!($clock),
@@ -273,7 +315,61 @@ macro_rules! assign_candidates_from {
              OR (j.assigned_runner IS DISTINCT FROM h.home_runner \
              AND EXISTS (SELECT 1 FROM mintswarm.runners r WHERE r.runner_id = h.home_runner AND ",
             runner_fits_as_sql_sees!($clock, "$4", "coalesce(j.project_id, w.project_id)"),
-            ")))))"
+            ")) OR (j.home_away_since IS NULL AND NOT ",
+            home_present!($clock),
+            ") OR (j.home_away_since IS NOT NULL AND ",
+            home_present!($clock),
+            ") OR ",
+            past_grace!($clock),
+            " OR (j.assigned_runner = h.home_runner AND ",
+            assignment_stale!($clock),
+            "))))"
+        )
+    };
+}
+
+/// The runner jobs an assigner pass handles, at the clock, as `assign_selects!` selects them,
+/// with the job aliased `j` and the tables of `assign_joins!`: `$1` the default `max_attempts`,
+/// `$2` and `$3` the per-kind overrides' kinds and maxima, `$4` the liveness window and `$5`
+/// the assignment timeout, both in seconds, and `$6`, `$7` and `$8` the projects that set their
+/// own affinity grace, their graces and the default one, in seconds.
+macro_rules! assign_candidates_from {
+    ($clock:ident, $columns:ident) => {
+        concat!(
+            assign_with!(),
+            "SELECT ",
+            job_columns!(),
+            ", coalesce(j.project_id, w.project_id), coalesce(j.issue, w.issue), ",
+            assignment_stale!($clock),
+            ", (SELECT min(b.blocker_id) FROM mintswarm.job_blocks b \
+             WHERE b.blocked_id = j.id AND b.reason = 'BLOCK_REASON_CAPACITY'), h.home_runner, \
+             CASE WHEN h.home_runner IS NOT NULL THEN h.run_id::text END, \
+             j.home_away_since IS NOT NULL, ",
+            past_grace!($clock),
+            class_columns!($columns),
+            assign_joins!(),
+            " WHERE ",
+            assign_selects!($clock)
+        )
+    };
+}
+
+/// The stamped jobs an assigner pass sweeps, at the clock, with the parameters of
+/// `assign_candidates_from!`: those the candidate selection does not select whose run has no
+/// standing home, or whose home is `home_present!`. Each gives its id, its project, its
+/// requirements, the home runner of the active run it is bound to, and whether it has none.
+macro_rules! sweep_targets_from {
+    ($clock:ident) => {
+        concat!(
+            assign_with!(),
+            "SELECT j.id, coalesce(j.project_id, w.project_id), j.requirements::text, \
+             h.home_runner, h.home_runner IS NULL",
+            assign_joins!(),
+            " WHERE j.home_away_since IS NOT NULL AND (h.home_runner IS NULL OR ",
+            home_present!($clock),
+            ") AND NOT coalesce((",
+            assign_selects!($clock),
+            "), false)"
         )
     };
 }
@@ -1066,22 +1162,44 @@ pub(super) const RUNNER_ROW: &str = concat!(
 );
 
 /// The lock-free probe of the assigner pass: whether any runner job counts, as
-/// `assign_candidates_from!` selects them, at `statement_timestamp()`.
+/// `assign_candidates_from!` selects them, or any stamped job is swept, as
+/// `sweep_targets_from!` selects them, at `statement_timestamp()`.
 pub(super) const ANY_TO_ASSIGN: &str = concat!(
     "SELECT EXISTS (",
     assign_candidates_from!(statement, plain),
+    ") OR EXISTS (",
+    sweep_targets_from!(statement),
     ")"
 );
 
 /// The runner jobs an assigner pass handles, at the kept clock, as `assign_candidates_from!`
 /// selects them: the job columns, then the job's project, its number, whether its assignment is
-/// stale, its `capacity` blocker, the home runner of the active run it is bound to, its
-/// `phase2_ready_at` and whether its work item has started its phase 2, `$6` the phase-2 kinds and `$7` the implement kind. The rows go by priority and
-/// then age in the open list; the pass puts them in the claim order itself.
+/// stale, its `capacity` blocker, the home runner of the active run it is bound to, that run
+/// while it has a home, whether the job is stamped, whether its grace has passed, its
+/// `phase2_ready_at` and whether its work item has started its phase 2, `$9` the phase-2 kinds
+/// and `$10` the implement kind. The rows go by priority and then age in the open list; the pass
+/// puts them in the claim order itself.
 pub(super) const ASSIGN_CANDIDATES: &str = concat!(
     assign_candidates_from!(kept, classed),
     " ORDER BY j.priority DESC, j.open_since, j.id"
 );
+
+/// The stamped jobs an assigner pass sweeps, at the kept clock, as `sweep_targets_from!` selects
+/// them, by id.
+pub(super) const SWEEP_TARGETS: &str = concat!(sweep_targets_from!(kept), " ORDER BY j.id");
+
+/// Stamps each of the jobs `$1` that holds no stamp at the kept clock: the pass found its home
+/// away.
+pub(super) const STAMP_HOME_AWAY: &str = concat!(
+    "UPDATE mintswarm.jobs SET home_away_since = ",
+    clock!(),
+    " WHERE id = ANY($1::bigint[]) AND home_away_since IS NULL"
+);
+
+/// Clears the stamps of the jobs `$1`: their home is back, their run has no standing home, or a
+/// failover restarts their wait.
+pub(super) const UNSTAMP_HOME_AWAY: &str =
+    "UPDATE mintswarm.jobs SET home_away_since = NULL WHERE id = ANY($1::bigint[])";
 
 /// The live runners of project `$2` at the kept clock, `$1` the liveness window in seconds: each
 /// one's id, project, mode, state, free and total workers, load, kept workers and capabilities,
@@ -1169,7 +1287,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261216201304_ticket_drafts` the ticket drafts, and as `20261216152253_run_revision_facts`
 /// adds the facts of a revision the review log reads and `20261219165617_interaction_records` the
 /// interactions' records and `20261220101921_pin_policy` the pins' policy and
-/// `20261223122944_job_bound_run` the run a job is bound to, is in place: the
+/// `20261223122944_job_bound_run` the run a job is bound to and
+/// `20261223175542_job_home_away` the stamp of a bound job whose home is away, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ` and
@@ -1178,7 +1297,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
 /// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
 /// `interaction_outcomes` tables, the `policy_sha256` column of `work_item_pins`, the
-/// `bound_run` column of `jobs`, the
+/// `bound_run` and `home_away_since` columns of `jobs`, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1232,6 +1351,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
          AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'bound_run' \
+         AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.jobs') AND attname = 'home_away_since' \
          AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_status_check' AND conrelid = to_regclass('mintswarm.jobs') \
@@ -1601,6 +1723,9 @@ pub(super) const ALL: &[&str] = &[
     ANY_TO_ASSIGN,
     NEXT_PLANE_DUE,
     ASSIGN_CANDIDATES,
+    SWEEP_TARGETS,
+    STAMP_HOME_AWAY,
+    UNSTAMP_HOME_AWAY,
     LIVE_RUNNERS,
     PENDING_ASSIGNMENTS,
     RUNNER_STATS,
@@ -1648,6 +1773,7 @@ mod tests {
         "opened_at",
         "closed_at",
         "deadline_at",
+        "home_away_since",
     ];
 
     /// The reading a locking transaction keeps, as `clock!()` expands.
@@ -2280,6 +2406,7 @@ mod tests {
             "'mintswarm.work_item_pins'",
             "'policy_sha256'",
             "'bound_run'",
+            "'home_away_since'",
             "'jobs_status_check'",
             "'%JOB_STATUS_OPEN%'",
             "'mintswarm_migrations.ledger'",

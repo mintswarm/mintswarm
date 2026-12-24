@@ -24,7 +24,9 @@ use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::priority::ShareState;
 use mintswarm_domain::queue::{Retries, RetryDecision};
-use mintswarm_proto::job::assignment::{self, Candidate, RunnerPresence, StatsTable, capacity_key};
+use mintswarm_proto::job::assignment::{
+    self, Candidate, HomeLoss, RunnerPresence, StatsTable, Swept, capacity_key,
+};
 use mintswarm_proto::job::claim_order::{
     self, ClaimCandidate, PHASE_TWO_KINDS, classify, level_of,
 };
@@ -1845,7 +1847,8 @@ pub(super) async fn log_ended_in(
 }
 
 /// The parameters of the assigner's candidate statements: the default `max_attempts`, the
-/// per-kind overrides' kinds and maxima, the liveness window, the assignment timeout, and the
+/// per-kind overrides' kinds and maxima, the liveness window, the assignment timeout, the
+/// projects that set their own affinity grace with their graces and the default one, and the
 /// phase-2 and implement kinds the claim order classes candidates by.
 struct AssignParams {
     default: i64,
@@ -1853,6 +1856,9 @@ struct AssignParams {
     maxima: Vec<i64>,
     liveness: f64,
     timeout: f64,
+    grace_projects: Vec<String>,
+    graces: Vec<f64>,
+    grace: f64,
     phase_two: Vec<String>,
     implement: String,
 }
@@ -1861,15 +1867,38 @@ impl AssignParams {
     fn new(settings: &AssignSettings) -> Result<Self, PgJobQueueError> {
         let (kinds, maxima, default) = overrides(&settings.retries)?;
         let (phase_two, implement) = claim_kinds()?;
+        let (grace_projects, graces) = settings
+            .affinity_grace
+            .projects
+            .iter()
+            .map(|(project, grace)| (project.0.clone(), seconds(*grace)))
+            .unzip();
         Ok(Self {
             default,
             kinds,
             maxima,
             liveness: seconds(settings.liveness),
             timeout: seconds(settings.assignment_timeout),
+            grace_projects,
+            graces,
+            grace: seconds(settings.affinity_grace.default),
             phase_two,
             implement,
         })
+    }
+
+    /// The parameters of [`sql::ANY_TO_ASSIGN`] and [`sql::SWEEP_TARGETS`], `$1` to `$8`.
+    fn selection(&self) -> [&(dyn tokio_postgres::types::ToSql + Sync); 8] {
+        [
+            &self.default,
+            &self.kinds,
+            &self.maxima,
+            &self.liveness,
+            &self.timeout,
+            &self.grace_projects,
+            &self.graces,
+            &self.grace,
+        ]
     }
 }
 
@@ -1887,6 +1916,9 @@ async fn candidates_in(
             &params.maxima,
             &params.liveness,
             &params.timeout,
+            &params.grace_projects,
+            &params.graces,
+            &params.grace,
             &params.phase_two,
             &params.implement,
         ],
@@ -1903,19 +1935,70 @@ async fn candidates_in(
             stale: get(row, rows::JOB_COLUMNS + 2)?,
             capacity: get::<Option<i64>>(row, rows::JOB_COLUMNS + 3)?.map(job_id),
             home: get::<Option<String>>(row, rows::JOB_COLUMNS + 4)?.map(RunnerId),
+            run: get::<Option<String>>(row, rows::JOB_COLUMNS + 5)?
+                .map(mintswarm_domain::ids::RunId),
+            stamped: get(row, rows::JOB_COLUMNS + 6)?,
+            past_grace: get(row, rows::JOB_COLUMNS + 7)?,
         };
-        let started: bool = get(row, rows::JOB_COLUMNS + 6)?;
+        let started: bool = get(row, rows::JOB_COLUMNS + 9)?;
         let claim = ClaimCandidate {
             job: candidate.job.id.clone(),
             project: candidate.project.clone(),
             class: classify(candidate.job.kind, started),
             level: level_of(candidate.job.priority),
             open_since: candidate.job.open_since,
-            phase2_ready_at: get(row, rows::JOB_COLUMNS + 5)?,
+            phase2_ready_at: get(row, rows::JOB_COLUMNS + 8)?,
         };
         Ok((candidate, claim))
     })
     .collect()
+}
+
+/// A stamped job the sweep of an assigner pass gives, read in the open transaction: the job as
+/// [`assignment::unstamp_swept`] judges it, or `None` in place of its home when its run has no
+/// standing home.
+struct SweepTarget {
+    job: JobId,
+    project: Option<ProjectId>,
+    requirements: Value,
+    home: Option<RunnerId>,
+}
+
+/// The sweep targets of an assigner pass, read in the open transaction ([`sql::SWEEP_TARGETS`]).
+async fn sweep_targets_in(
+    tx: &LockedTx,
+    params: &AssignParams,
+) -> Result<Vec<SweepTarget>, PgJobQueueError> {
+    tx.query(sql::SWEEP_TARGETS, &params.selection())
+        .await?
+        .iter()
+        .map(|row| {
+            let homeless: bool = get(row, 4)?;
+            Ok(SweepTarget {
+                job: job_id(get(row, 0)?),
+                project: get::<Option<String>>(row, 1)?.map(ProjectId),
+                requirements: rows::json(&get::<String>(row, 2)?, "requirements")?,
+                home: if homeless {
+                    None
+                } else {
+                    get::<Option<String>>(row, 3)?.map(RunnerId)
+                },
+            })
+        })
+        .collect()
+}
+
+/// The live runners of `project`, read in the open transaction under the liveness window.
+async fn live_runners_in(
+    tx: &LockedTx,
+    params: &AssignParams,
+    project: &ProjectId,
+) -> Result<Vec<RunnerPresence>, PgJobQueueError> {
+    tx.query(sql::LIVE_RUNNERS, &[&params.liveness, &project.0])
+        .await?
+        .iter()
+        .map(rows::presence)
+        .collect()
 }
 
 /// One project's candidates of an assigner pass in its claim order: ranked with
@@ -1945,10 +2028,11 @@ async fn project_ranked(
 }
 
 /// One assigner pass in the open transaction: the `phase2_ready_at` stamps of every project,
-/// the read of the candidates, then one decision per project. The candidates are split by
-/// project at once, and each project's are ranked and decided on their own, against that
-/// project's live runners and pending assignments, with [`assign_project`], so no list holds
-/// two projects. The pass charges no stride schedule.
+/// the read of the candidates and of the sweep's targets, then one decision per project. The
+/// candidates and the targets are split by project at once, and each project's are ranked and
+/// decided on their own, against that project's live runners and pending assignments, with
+/// [`assign_project`], so no list holds two projects. A target whose run has no standing home
+/// loses its stamp outright. The pass charges no stride schedule.
 async fn assign_in(
     tx: &LockedTx,
     params: &AssignParams,
@@ -1966,60 +2050,116 @@ async fn assign_in(
     )
     .await?;
     let read = candidates_in(tx, params).await?;
-    if read.is_empty() {
+    let targets = sweep_targets_in(tx, params).await?;
+    if read.is_empty() && targets.is_empty() {
         return Ok(Assigned::default());
     }
     let now = kept_clock(tx).await?;
-    let mut by_project: BTreeMap<Option<ProjectId>, Vec<(Candidate, ClaimCandidate)>> =
-        BTreeMap::new();
+    let mut by_project: BTreeMap<Option<ProjectId>, ProjectRead> = BTreeMap::new();
     for (candidate, claim) in read {
         by_project
             .entry(candidate.project.clone())
             .or_default()
+            .candidates
             .push((candidate, claim));
     }
+    let mut homeless = Vec::new();
+    for target in targets {
+        match target.home {
+            None => homeless.push(target.job),
+            Some(home) => by_project
+                .entry(target.project.clone())
+                .or_default()
+                .swept
+                .push(Swept {
+                    job: target.job,
+                    project: target.project,
+                    requirements: target.requirements,
+                    home,
+                }),
+        }
+    }
     let mut assigned = Assigned::default();
+    if !homeless.is_empty() {
+        unstamp_in(tx, &homeless).await?;
+        assigned.home_unstamped.extend(homeless);
+    }
     for (project, read) in by_project {
         let decided = assign_project(tx, params, project.as_ref(), read, priority, now).await?;
         assigned.assigned.extend(decided.assigned);
         assigned.capacity_raised.extend(decided.capacity_raised);
         assigned.capacity_deleted.extend(decided.capacity_deleted);
+        assigned.home_stamped.extend(decided.home_stamped);
+        assigned.home_unstamped.extend(decided.home_unstamped);
     }
     Ok(assigned)
 }
 
-/// The decision and the writes of an assigner pass for the candidates `read` of one `project`,
-/// in the open transaction at the kept clock `now`. The candidates are ranked in the project's
-/// claim order and decided against the project's live runners, their pending assignments and
-/// their statistics. Candidates with no project are decided in the order read, against no
-/// runner, since every registered runner has one.
+/// What an assigner pass read for one project: its candidates, each with how the claim order
+/// reads it, and its swept stamped jobs whose home stands.
+#[derive(Default)]
+struct ProjectRead {
+    candidates: Vec<(Candidate, ClaimCandidate)>,
+    swept: Vec<Swept>,
+}
+
+/// Clears the stamps of `jobs` in the open transaction.
+async fn unstamp_in(tx: &LockedTx, jobs: &[JobId]) -> Result<(), PgJobQueueError> {
+    let keys = jobs.iter().map(job_key).collect::<Result<Vec<_>, _>>()?;
+    tx.execute(sql::UNSTAMP_HOME_AWAY, &[&keys]).await?;
+    Ok(())
+}
+
+/// The decision and the writes of an assigner pass for what it read of one `project`, in the
+/// open transaction at the kept clock `now`. The candidates are ranked in the project's claim
+/// order and decided against the project's live runners, their pending assignments and their
+/// statistics, and the swept jobs whose home is back lose their stamp
+/// ([`assignment::unstamp_swept`]). Candidates with no project are decided in the order read,
+/// against no runner, since every registered runner has one.
 async fn assign_project(
     tx: &LockedTx,
     params: &AssignParams,
     project: Option<&ProjectId>,
-    read: Vec<(Candidate, ClaimCandidate)>,
+    read: ProjectRead,
     priority: &BTreeMap<ProjectId, PrioritySettings>,
     now: SystemTime,
 ) -> Result<Assigned, PgJobQueueError> {
     let Some(project) = project else {
-        let candidates: Vec<Candidate> = read.into_iter().map(|(candidate, _)| candidate).collect();
+        let candidates: Vec<Candidate> = read
+            .candidates
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect();
+        let swept = assignment::unstamp_swept(&read.swept, &[]);
         return decide_and_write(
             tx,
             &candidates,
             &[],
             &BTreeMap::new(),
             &StatsTable::default(),
+            swept,
         )
         .await;
     };
     let settings = priority.get(project).cloned().unwrap_or_default();
-    let candidates = project_ranked(tx, project, read, &settings, now).await?;
-    let runners = tx
-        .query(sql::LIVE_RUNNERS, &[&params.liveness, &project.0])
-        .await?
-        .iter()
-        .map(rows::presence)
-        .collect::<Result<Vec<_>, _>>()?;
+    let candidates = if read.candidates.is_empty() {
+        Vec::new()
+    } else {
+        project_ranked(tx, project, read.candidates, &settings, now).await?
+    };
+    let runners = live_runners_in(tx, params, project).await?;
+    let swept = assignment::unstamp_swept(&read.swept, &runners);
+    if candidates.is_empty() {
+        return decide_and_write(
+            tx,
+            &[],
+            &runners,
+            &BTreeMap::new(),
+            &StatsTable::default(),
+            swept,
+        )
+        .await;
+    }
     let pending = tx
         .query(
             sql::PENDING_ASSIGNMENTS,
@@ -2045,23 +2185,38 @@ async fn assign_project(
         .iter()
         .map(rows::stats)
         .collect::<Result<_, _>>()?;
-    decide_and_write(tx, &candidates, &runners, &pending, &stats).await
+    decide_and_write(tx, &candidates, &runners, &pending, &stats, swept).await
 }
 
 /// Runs [`assignment::decide`] over one project's `candidates`, in claim order, with its live
 /// `runners`, their `pending` assignments and their `stats`, and writes the decision in the open
-/// transaction: the deleted `capacity` jobs, the assignments with their `reassigned` rows, and
-/// the raised `capacity` jobs.
+/// transaction: the deleted `capacity` jobs, the assignments with their `reassigned` rows, the
+/// raised `capacity` jobs, the stamps, and the cleared stamps, those of the `swept` jobs among
+/// them.
 async fn decide_and_write(
     tx: &LockedTx,
     candidates: &[Candidate],
     runners: &[RunnerPresence],
     pending: &BTreeMap<RunnerId, u32>,
     stats: &StatsTable,
+    swept: Vec<JobId>,
 ) -> Result<Assigned, PgJobQueueError> {
     let decision = assignment::decide(candidates, runners, pending, stats);
-    if decision.is_empty() {
+    if decision.is_empty() && swept.is_empty() {
         return Ok(Assigned::default());
+    }
+    if !decision.stamp.is_empty() {
+        let keys = decision
+            .stamp
+            .iter()
+            .map(job_key)
+            .collect::<Result<Vec<_>, _>>()?;
+        tx.execute(sql::STAMP_HOME_AWAY, &[&keys]).await?;
+    }
+    let mut unstamped = decision.unstamp.clone();
+    unstamped.extend(swept);
+    if !unstamped.is_empty() {
+        unstamp_in(tx, &unstamped).await?;
     }
     let candidate = |job: &JobId| candidates.iter().find(|c| &c.job.id == job);
     let deleted = decision
@@ -2139,7 +2294,67 @@ async fn decide_and_write(
         assigned: decision.assign,
         capacity_raised: raised,
         capacity_deleted: decision.delete,
+        home_stamped: decision.stamp,
+        home_unstamped: unstamped,
     })
+}
+
+impl PgJobQueue {
+    /// The runs that have lost their home runner under `settings`: a read, in a locked
+    /// transaction that is rolled back. It reads the assigner's candidates, keeps the bound ones
+    /// whose affinity grace has passed, ranks each project's in its claim order, and gives
+    /// [`assignment::lost_homes`] of them against the project's live runners: at most one entry
+    /// per run, its first job in claim order, whose home is away while another live runner fits
+    /// it. Each entry goes to the engine writer as its `Finish::HomeLost`. Only tests call it
+    /// until #1253, which calls it from the live plane.
+    pub async fn lost_homes(
+        &self,
+        settings: &AssignSettings,
+    ) -> Result<Vec<HomeLoss>, PgJobQueueError> {
+        let params = AssignParams::new(settings)?;
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        let losses = self.lost_homes_in(&tx, &params).await;
+        tx.rollback().await?;
+        losses
+    }
+
+    /// [`PgJobQueue::lost_homes`] in the open transaction.
+    async fn lost_homes_in(
+        &self,
+        tx: &LockedTx,
+        params: &AssignParams,
+    ) -> Result<Vec<HomeLoss>, PgJobQueueError> {
+        let now = kept_clock(tx).await?;
+        let mut by_project: BTreeMap<ProjectId, Vec<(Candidate, ClaimCandidate)>> = BTreeMap::new();
+        for (candidate, claim) in candidates_in(tx, params).await? {
+            if candidate.home.is_none() || !candidate.past_grace {
+                continue;
+            }
+            if let Some(project) = candidate.project.clone() {
+                by_project
+                    .entry(project)
+                    .or_default()
+                    .push((candidate, claim));
+            }
+        }
+        let mut losses = Vec::new();
+        for (project, read) in by_project {
+            let settings = self.priority.get(&project).cloned().unwrap_or_default();
+            let ranked = project_ranked(tx, &project, read, &settings, now).await?;
+            let runners = live_runners_in(tx, params, &project).await?;
+            losses.extend(assignment::lost_homes(&ranked, &runners));
+        }
+        Ok(losses)
+    }
+
+    /// Clears the stamps of the bound jobs `jobs` in the open transaction, so their wait for a
+    /// home starts afresh: the failover plan's `home_waits`, which the engine writer applies.
+    pub(crate) async fn restart_home_waits_in(
+        tx: &LockedTx,
+        jobs: &[JobId],
+    ) -> Result<(), PgJobQueueError> {
+        unstamp_in(tx, jobs).await
+    }
 }
 
 #[cfg(feature = "pg-tests")]
@@ -2150,16 +2365,7 @@ impl PgJobQueue {
         let params = AssignParams::new(settings)?;
         let object = self.pool.get().await.map_err(PgJobQueueError::Pool)?;
         let row = object
-            .query_one(
-                sql::ANY_TO_ASSIGN,
-                &[
-                    &params.default,
-                    &params.kinds,
-                    &params.maxima,
-                    &params.liveness,
-                    &params.timeout,
-                ],
-            )
+            .query_one(sql::ANY_TO_ASSIGN, &params.selection())
             .await
             .map_err(pg)?;
         get(&row, 0)
@@ -2197,6 +2403,26 @@ impl PgJobQueue {
         Ok(candidates?
             .into_iter()
             .map(|(candidate, _)| candidate)
+            .collect())
+    }
+}
+
+#[cfg(feature = "pg-tests")]
+impl PgJobQueue {
+    /// The stamped jobs the assigner's sweep gives under `settings`, each with whether its run has
+    /// no standing home, read in a locked transaction that is rolled back, for the parity tests.
+    #[doc(hidden)]
+    pub async fn assign_sweep_targets(
+        &self,
+        settings: &AssignSettings,
+    ) -> Result<Vec<(JobId, bool)>, PgJobQueueError> {
+        let params = AssignParams::new(settings)?;
+        let tx = LockedTx::begin(&self.pool, &self.bounds).await?;
+        let targets = sweep_targets_in(&tx, &params).await;
+        tx.rollback().await?;
+        Ok(targets?
+            .into_iter()
+            .map(|target| (target.job, target.home.is_none()))
             .collect())
     }
 }
@@ -2541,16 +2767,7 @@ impl JobQueue for PgJobQueue {
                 .await
                 .map_err(pg)?;
             let row = client
-                .query_one(
-                    &statement,
-                    &[
-                        &params.default,
-                        &params.kinds,
-                        &params.maxima,
-                        &params.liveness,
-                        &params.timeout,
-                    ],
-                )
+                .query_one(&statement, &params.selection())
                 .await
                 .map_err(pg)?;
             if !get::<bool>(&row, 0)? {

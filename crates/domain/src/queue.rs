@@ -1,6 +1,6 @@
 //! The retry rule of a queued job: the resolved retry settings of one job kind, [`Retries`],
-//! what they decide after a counted failure, and the defaults `pipeline.retries` and
-//! `queue.assignment_timeout` fall back to.
+//! what they decide after a counted failure, and the defaults `pipeline.retries`,
+//! `queue.assignment_timeout` and `pipeline.affinity_grace` fall back to.
 //!
 //! They stay here because `mintswarm-config` resolves [`Retries`] and sits below
 //! `mintswarm-proto`. The queue model itself, the queued job and its rules, the retry settings of
@@ -97,6 +97,10 @@ pub enum RetryDecision {
 /// `queue.assignment_timeout` when absent: how long an assigned runner has to claim a job
 /// before the assigner pass may move it to another runner.
 pub const DEFAULT_ASSIGNMENT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `pipeline.affinity_grace` when absent: how long a bound job waits for its run's home runner,
+/// once the assigner finds the home away, before the run may be reported as having lost it.
+pub const DEFAULT_AFFINITY_GRACE: Duration = Duration::from_secs(15 * 60);
 
 #[cfg(test)]
 mod tests {

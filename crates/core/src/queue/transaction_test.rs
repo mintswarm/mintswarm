@@ -24,9 +24,9 @@ use mintswarm_proto::job::interaction::{
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::EscalationPayload;
 use mintswarm_proto::job::queue::{
-    AssignSettings, AttemptFailure, CheckpointRef, Coalesced, ContinueFor, Edge, EdgeEnd, Fenced,
-    Holder, Job, JobQueue, LoggedOutcome, NewEdge, NewJob, NewJobScope, NewWorkItem, OfferTake,
-    RetrySettings, Successors, SuspendedJob, TakeFilter, Taken,
+    AffinityGraces, AssignSettings, AttemptFailure, CheckpointRef, Coalesced, ContinueFor, Edge,
+    EdgeEnd, Fenced, Holder, Job, JobQueue, LoggedOutcome, NewEdge, NewJob, NewJobScope,
+    NewWorkItem, OfferTake, RetrySettings, Successors, SuspendedJob, TakeFilter, Taken,
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{
@@ -958,6 +958,7 @@ async fn deleting_takes_the_capacity_job() {
             assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
             liveness: LEASE,
             retries: settings(),
+            affinity_grace: AffinityGraces::default(),
         })
         .await
         .expect("the queue answers")
@@ -1485,6 +1486,7 @@ async fn a_capacity_job_goes_without_an_outcome() {
         assignment_timeout: DEFAULT_ASSIGNMENT_TIMEOUT,
         liveness: LEASE,
         retries: settings(),
+        affinity_grace: AffinityGraces::default(),
     };
     let pass = queue.assign(settings_of_pass.clone()).await;
     assert_eq!(pass.expect("the queue answers").capacity_raised.len(), 2);

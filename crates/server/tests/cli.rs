@@ -48,6 +48,14 @@ const OVERRIDES: [&str; 6] = [
     "MINTSWARM_DATABASE_PASSWORD_FILE",
 ];
 
+/// The SecretStore key the `serve` runs below are given in [`SECRET_STORE_KEY_ENV`]: the base64
+/// of 32 bytes.
+const SECRET_STORE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+/// The variable that gives the SecretStore's key, and its `_FILE` form.
+const SECRET_STORE_KEY_ENV: &str = "MINTSWARM_SECRET_STORE_KEY";
+const SECRET_STORE_KEY_FILE_ENV: &str = "MINTSWARM_SECRET_STORE_KEY_FILE";
+
 /// A command for the binary run in `dir`, with none of the overrides set.
 fn in_dir(dir: &std::path::Path) -> Command {
     let mut command = Command::new(BIN);
@@ -106,6 +114,8 @@ fn serve_waiting_for_the_database_stops_on_sigterm() {
         .arg("serve")
         .args(["--api-listen", "127.0.0.1:0"])
         .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
+        .env(SECRET_STORE_KEY_ENV, SECRET_STORE_KEY)
+        .env_remove(SECRET_STORE_KEY_FILE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -169,8 +179,8 @@ fn serve_with_every_webhook_url_logs_no_webhook_warning() {
 const SECRET: &str = "it's a secret to everybody";
 
 /// A `serve` command run in `dir` that reads no real configuration: `HOME` is `dir`, the App
-/// config variables and the overrides are removed, the secret is set, and `--read-timeout 1`
-/// keeps a stop within seconds.
+/// config variables and the overrides are removed, the webhook secret and the SecretStore key
+/// are set, and `--read-timeout 1` keeps a stop within seconds.
 fn isolated_serve(dir: &std::path::Path) -> Command {
     let mut command = in_dir(dir);
     command
@@ -178,6 +188,8 @@ fn isolated_serve(dir: &std::path::Path) -> Command {
         .env_remove("MSW_KEEPER_CONFIG")
         .env_remove("MSW_APP_CONFIG")
         .env("MSW_WEBHOOK_SECRET", SECRET)
+        .env(SECRET_STORE_KEY_ENV, SECRET_STORE_KEY)
+        .env_remove(SECRET_STORE_KEY_FILE_ENV)
         .args(["serve", "--read-timeout", "1"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -550,6 +562,40 @@ fn serve_with_a_log_in_a_missing_directory_fails_before_listening() {
     assert!(!log.exists(), "no log is created");
 }
 
+#[test]
+fn serve_refuses_to_start_when_the_secret_store_key_cannot_be_read() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let port = free_port();
+    write_config(dir.path(), &format!("127.0.0.1:{port}"));
+    let mut child = isolated_serve(dir.path())
+        .env_remove(SECRET_STORE_KEY_ENV)
+        .args(["--api-listen", "127.0.0.1:0"])
+        .spawn()
+        .expect("mintswarm-server starts");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
+    assert_eq!(code(status), Some(FAILURE), "{text}");
+    let (warnings, rest) = support::split_warnings(&text);
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning["target"] == "mintswarm_github::key_store"),
+        "{text}"
+    );
+    assert_eq!(rest.len(), 1, "{text}");
+    assert!(
+        rest[0].starts_with("mintswarm-server serve: ") && rest[0].contains("secret_store.key"),
+        "{text}"
+    );
+    assert!(!text.contains("listening on"), "{text}");
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "nothing listens on {port}"
+    );
+}
+
 /// Runs `serve` in a fresh directory with a loopback `listen`, the secret set and `args`, and
 /// gives its exit code and stderr, once it exits within [`HANG_GUARD`].
 fn serve_with(args: &[&str]) -> (Option<i32>, String) {
@@ -559,6 +605,8 @@ fn serve_with(args: &[&str]) -> (Option<i32>, String) {
         .arg("serve")
         .args(args)
         .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
+        .env(SECRET_STORE_KEY_ENV, SECRET_STORE_KEY)
+        .env_remove(SECRET_STORE_KEY_FILE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
