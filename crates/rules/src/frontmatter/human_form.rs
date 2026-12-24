@@ -678,7 +678,7 @@ fn ticket_refs_form(refs: &TicketRefsData) -> String {
     out
 }
 
-/// The form of a `steer`.
+/// The form of a `steer`; its `Link` paragraph only when it has a url.
 fn steer_form(steer: &SteerData) -> String {
     let mut out = format!(
         "**Steer:** {} by {}, via {}\n\n",
@@ -690,7 +690,10 @@ fn steer_form(steer: &SteerData) -> String {
     if let Some(edited_at) = &steer.edited_at {
         out.push_str(&format!(", edited {}", span(edited_at)));
     }
-    out.push_str(&format!("\n\n**Link:** {}\n\n", inert(&steer.url)));
+    match &steer.url {
+        Some(url) => out.push_str(&format!("\n\n**Link:** {}\n\n", inert(url))),
+        None => out.push_str("\n\n"),
+    }
     out.push_str(&fenced("text", &steer.text));
     out
 }
@@ -702,6 +705,7 @@ const fn steer_source(source: SteerSource) -> &'static str {
         SteerSource::PrComment => "pr_comment",
         SteerSource::Review => "review",
         SteerSource::ReviewComment => "review_comment",
+        SteerSource::Answer => "answer",
     }
 }
 

@@ -1483,6 +1483,27 @@ fn a_steer_never_edited_renders_without_an_edit_time() {
 }
 
 #[test]
+fn an_answer_given_in_mintswarm_renders_without_a_link() {
+    assert_eq!(
+        data_form(
+            ArtefactKind::Steer,
+            json!({
+                "text": "Split the reader.",
+                "kind": "answer",
+                "author": "a-person",
+                "time": "2026-12-05T07:55:41Z",
+                "via": "account",
+            }),
+        ),
+        "**Steer:** answer by a-person, via account\n\n\
+         **Given:** `2026-12-05T07:55:41Z`\n\n\
+         ```text\n\
+         Split the reader.\n\
+         ```\n"
+    );
+}
+
+#[test]
 fn a_review_result_renders_its_verdict_and_finding_bullets() {
     assert_eq!(
         data_form(

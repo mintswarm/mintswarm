@@ -354,8 +354,8 @@ pub(crate) fn program_key(
     Ok(key)
 }
 
-/// The call at `place` in `frame`.
-fn placed<'p>(
+/// The call at `place` in `frame`; the answer reads a human call's action through it.
+pub(super) fn placed<'p>(
     program: &'p CompiledProgram,
     state: &RunState,
     plan: &Plan,

@@ -334,15 +334,35 @@ An interaction job is deleted when it ends, as every job is, so what the person 
 
 **How an answer is decided.** An `Answer` holds the name of what the person chose, the answer, the person by identity, tracker login or both, their client, and a source URL. `answer` reads the interaction's record and how its job stands under the queue's lock, and the pure function `interaction::answerable` in [`crates/domain/src/interaction.rs`](../../crates/domain/src/interaction.rs) decides before anything is written. It checks, in this order, and refuses with an `AnswerRefusal`:
 
-| Found | The answer gets |
-| --- | --- |
-| No interaction has the id, or the id is not a UUID | `NotFound` |
-| It has ended as `answered` | `AlreadyAnswered`, with when, by whom and from which client |
-| It has ended otherwise | `Ended`, with the ending, its reason and the time |
-| It is held: its job is `JOB_STATUS_CANCELLED` | `Held`, named `INTERACTION_HELD` |
-| A job still blocks its job | `Blocked`: it is not answerable yet |
+| Found | The answer gets | Name |
+| --- | --- | --- |
+| No interaction has the id, or the id is not a UUID | `NotFound` | none |
+| It has ended as `answered` | `AlreadyAnswered`, with when, by whom and from which client | `ALREADY_RESOLVED` |
+| It has ended as `deadline` or `observed` | `Ended`, with the ending, its reason and the time | `ALREADY_RESOLVED` |
+| It has ended as `withdrawn` or `closed` | `Ended`, with the ending, its reason and the time | `INTERACTION_WITHDRAWN` |
+| It is held: its job is `JOB_STATUS_CANCELLED` | `Held` | `INTERACTION_HELD` |
+| A job still blocks its job | `Blocked`: it is not answerable yet | `NOT_ANSWERABLE` |
+
+`AnswerRefusal::name` gives each refusal's stable name, which the surfaces show.
 
 An accepted answer deletes the interaction and re-opens nothing else. The job that a question set or a permission request suspended is then ready, once nothing else blocks it. The job behind an escalation stays exhausted, and the item behind a `cancelled` interaction stays stopped. The caller of `answer_in` re-opens the job, or resumes or drops the item, in the same transaction.
+
+**How an answer ends by an outcome.** Planned for human calls until [#1253](https://github.com/mintswarm/mintswarm/issues/1253) makes the engine live: only tests call it until then. `EngineWriter::answer_in` in [`crates/core/src/engine_writer/answer.rs`](../../crates/core/src/engine_writer/answer.rs) ends a human call or an escalation of the work item's active run by an outcome, in the caller's `LockedTx`, and `EngineWriter::answer` does so in one of its own. A caller that runs `answer_in` in its own transaction rolls back when it gives `Ending::Rollback`, as a refused answer, a work item without an active run and a closing run do. It reads the record with `answerable_in`, refusing as the table above says, loads the item's active run once, finds a human call's action in the pinned program, and runs the pure `interaction::outcome::decide` in [`crates/domain/src/interaction/outcome.rs`](../../crates/domain/src/interaction/outcome.rs). The answer then goes to the [engine writer](pipeline-engine.md#the-engine-writer) as a `Finish::Answer`, which writes the outcome row, the end of the job and the step's plan in the same transaction. An interaction of another kind, such as a question set, is not answered by an outcome: the writer's error `NoOutcomes` rolls the transaction back.
+
+- **What is offered.** A human call offers the outcomes of its action in the pinned program, an escalation `continue`, `steer` and `cancel`, the answers the engine takes, and a `cancelled` interaction `resume` and `drop`.
+- **The subject digest.** An answer may give the `subject_sha256` the person was shown, the SHA-256 of the canonical JSON of the record's `subject`, and is checked against it when it does.
+- **The text.** The outcome row keeps it as `{"text": …}`, and `null` without it; text that is empty or only white space counts as none. A human call takes text exactly when its action declares an output named `steer`: the text becomes that output, a steer document of kind `answer` put in the blob store under its sha256. A review on the tracker is given by its URL, which the outcome row keeps as its source URL; at a human call its body is only recorded, since the next stage reads the review on the tracker, and a review without a body is taken too.
+
+`decide` checks, in this order, and refuses with these `AnswerRefusal`s:
+
+1. a given subject digest other than the record's: `StaleSubject`, named `STALE_SUBJECT`;
+2. an outcome the interaction does not offer: `NotOffered`, with the outcomes it offers, named `OUTCOME_NOT_OFFERED`;
+3. an escalation's `steer`, with or without text: `TextNotTaken`, named `TEXT_NOT_TAKEN`, which explains that the text would reach no stage and that the outcome is nothing without it, so it cannot be given until messages are delivered;
+4. a review at a human call passes the text rules;
+5. other text where the target takes none: `TextNotTaken`, named `TEXT_NOT_TAKEN`, which explains that the text would reach no stage and that the outcome can be given without it;
+6. no text for an outcome that does not approve, on an action that declares `approves` and takes text: `TextRequired`, named `TEXT_REQUIRED`.
+
+A `cancelled` interaction is decided like the others and then gets the writer's answer: it outlives its run, so the writer answers that there is no active run, and nothing is written. [#812](https://github.com/mintswarm/mintswarm/issues/812) adds `resume` and `drop` at that arm, in the same transaction as the outcome row.
 
 **The job-log rows.** A locked transaction gives each change of an interaction with a record a [job-log row](job-log.md#subjects), so that [`plane.job_changed`](control-api.md#the-watch-stream) tells clients to read their list again. The operations report the changes to the `LockedTx`, and its `finish` appends them together, so a rollback leaves none:
 

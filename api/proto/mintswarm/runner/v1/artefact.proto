@@ -1068,6 +1068,8 @@ enum SteerSource {
   STEER_SOURCE_REVIEW = 3;
   // A comment in a pull request review.
   STEER_SOURCE_REVIEW_COMMENT = 4;
+  // An answer given in mintswarm.
+  STEER_SOURCE_ANSWER = 5;
 }
 
 // Why an item counts as a steer.
@@ -1093,8 +1095,8 @@ message SteerData {
   string time = 4 [(string_rule) = STRING_RULE_LINE];
   // When it was last edited; left out when it never was.
   optional string edited_at = 5 [(string_rule) = STRING_RULE_LINE];
-  // Its URL.
-  string url = 6 [(string_rule) = STRING_RULE_LINE];
+  // Its URL; left out for an answer given in mintswarm, which has none.
+  optional string url = 6 [(string_rule) = STRING_RULE_LINE];
   // Why it counts as a steer.
   SteerVia via = 7;
 }
