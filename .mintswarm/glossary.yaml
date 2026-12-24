@@ -3793,3 +3793,40 @@ terms:
     see: ["question set"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
     symbols: ["QuestionOption"]
+
+  - term: "RepoRole cache"
+    definition: >-
+      The control plane's short-lived record, in its database, of a GitHub user's role on a
+      served repository, keyed by repository and GitHub user id, read with the keeper's limited
+      installation token on a miss, and invalidated per entry when the plane learns of a role
+      change.
+    kind: "project"
+    see: ["login admission", "served repository", "installation token"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["RepoRoleCache", "RoleReader"]
+
+  - term: "served repository"
+    aliases: ["served repositories"]
+    definition: >-
+      A repository the control plane serves: one listed under the repositories of any of its
+      projects, compared ignoring ASCII case.
+    kind: "project"
+    see: ["config repository", "project"]
+    refs: ["docs/architecture/authentication.md#the-installation-settings"]
+
+  - term: "device flow"
+    definition: >-
+      The OAuth 2.0 device authorisation grant, in which a client shows a user code that the
+      person enters at the authorisation server's verification page while the client polls for
+      the token.
+    kind: "domain"
+    see: ["envoy", "user token"]
+    refs: ["docs/architecture/authentication.md#github-user-tokens"]
+
+  - term: "device login"
+    definition: >-
+      The plane's record of one device-flow login in progress, from BeginLogin until the login
+      is granted, refused or expires.
+    kind: "project"
+    see: ["device flow", "login provider"]
+    refs: ["docs/architecture/authentication.md"]
