@@ -3742,3 +3742,24 @@ terms:
     not: ["action record"]
     refs: ["crates/domain/src/auth.rs"]
     symbols: ["ActionRecord", "ActionId"]
+
+  - term: "static login token"
+    aliases: ["login token"]
+    definition: >-
+      The credential a token login provider admits: a named token, unique in the installation,
+      that the plane keeps only as its SHA-256 with an expiry, and that a host command creates,
+      revokes or removes; its name is the login binding's subject, and its sessions are not
+      interactive.
+    kind: "project"
+    see: ["login provider", "login binding", "mintswarm session"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "session check"
+    definition: >-
+      The per-request check of a gRPC call's Bearer session token: it finds the mintswarm
+      session by the token's hash, checks its session limits, its identity and its login
+      provider's per-request admission, and writes last_seen at most once a minute; a missing or
+      invalid session is UNAUTHENTICATED, and a session lacking a right is PERMISSION_DENIED.
+    kind: "project"
+    see: ["mintswarm session", "session limits", "login provider"]
+    refs: ["docs/architecture/authentication.md"]
