@@ -22,7 +22,8 @@ import "mintswarm/common/v1/secret.proto";
 // `ListProviders` and the login RPCs (`BeginLogin`, `PollDeviceLogin` and
 // `CompleteLogin`) returns `UNAUTHENTICATED` for an unknown, expired, revoked
 // or no longer admitted session (§8.1). Every RPC returns `UNAVAILABLE` when
-// the server is shutting down or its database is unreachable.
+// the server is shutting down or its database is unreachable, or when a login
+// provider's own service, such as GitHub, cannot be reached.
 service AuthService {
   // Lists the login providers the plane offers. Needs no session.
   //
@@ -35,14 +36,17 @@ service AuthService {
   // device challenge, or a sign that credentials are expected.
   //
   // Errors: `INVALID_ARGUMENT` for an unknown provider, or for a
-  // `client_kind` of `web` or unspecified (§7.1).
+  // `client_kind` of `web` or unspecified (§7.1); `FAILED_PRECONDITION` for a
+  // provider whose own settings refuse the login.
   rpc BeginLogin(BeginLoginRequest) returns (BeginLoginResponse);
 
   // Polls a device-flow login with its handle: pending, or the session.
   //
   // Errors: `NOT_FOUND` for an unknown or expired handle;
   // `PERMISSION_DENIED` when the person denied the authorisation or failed
-  // admission (§6).
+  // admission (§6); `FAILED_PRECONDITION` for a provider whose own settings
+  // refuse the login. An `UNAVAILABLE` after the person authorised the login
+  // means the handle is spent, and a new login is needed.
   rpc PollDeviceLogin(PollDeviceLoginRequest) returns (PollDeviceLoginResponse);
 
   // Completes a login with a provider's credentials: a static token, or the
