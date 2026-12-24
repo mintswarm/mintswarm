@@ -56,9 +56,8 @@ use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
-use super::observed::{self, ObserveError, Reviewed};
+use super::observed::{self, ObserveError, Reviewed, ReviewedCalls};
 use super::{TrackerReads, failure};
-use crate::engine_writer::ReviewedCalls;
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::postgres::PgTrackedItems;
 use crate::item_dag::{Mark, PullWrite, TrackedItems, TrackedItemsError};
@@ -338,7 +337,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
                 .await
                 .map_err(|error| match error {
                     ObserveError::Read(error) => failure(&error),
-                    ObserveError::Writer(error) => {
+                    ObserveError::Calls(error) => {
                         tracing::warn!(target: "reconcile_pull", repository = key.repository(),
                             number = key.number().0, %error, "the observed review was not written");
                         AttemptFailure::failed()

@@ -45,7 +45,7 @@
 //! be raised for it.
 
 pub mod github;
-mod observed;
+pub(crate) mod observed;
 #[cfg(test)]
 mod observed_test;
 pub mod pull;

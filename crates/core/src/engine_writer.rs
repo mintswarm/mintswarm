@@ -30,8 +30,8 @@
 //! Every write of a plan also coalesces a `reconcile_pull` for the pull request of each
 //! `approve_pr` call it makes answerable, freed of its last `before` hook or opened with none, so
 //! that `reconcile_pull` finds a review given while the call was blocked ([`observed`]). The same
-//! module gives `reconcile_pull` the open `approve_pr` call of a pull request, through
-//! [`ReviewedCalls`].
+//! module gives `reconcile_pull` the open `approve_pr` call of a pull request and ends it, as the
+//! handler's `ReviewedCalls`.
 //!
 //! [`EngineWriter::enter`] ends a work item's leased `pin` with what `engine::entry` gives, in one
 //! locked transaction of its own ([`enter`]): it admits the run and writes its root frame and first
@@ -89,9 +89,6 @@ use mintswarm_proto::job::queue::{
 use mintswarm_proto::job::v1::InteractionKind;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
-
-pub(crate) use self::answer::GivenAnswer;
-pub(crate) use self::observed::{OpenCall, ReviewedCalls};
 
 use self::apply::{Applied, Authority, EndOf, Target, apply};
 use self::convert::{CallPayload, ConvertError, is_call};

@@ -16,26 +16,27 @@
 //!   reviews by people anchored at that head cover every group. The latest counted approval is
 //!   the one recorded.
 //!
-//! [`observe`] asks the engine writer for the open call first, and makes no other read when
-//! there is none.
+//! [`observe`] asks [`ReviewedCalls`] for the open call first, and makes no other read when there
+//! is none. [`ReviewedCalls`] is the handler's port to the engine: the engine writer implements
+//! it, and until #1253 wires it in only the tests give the handler one.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::{ActionTrust, People};
+use mintswarm_domain::CandidateData;
 use mintswarm_domain::approval::{self, ApprovalGroup};
 use mintswarm_domain::codeowners;
-use mintswarm_domain::ids::RevId;
-use mintswarm_domain::interaction::{Answerer, InteractionEnding};
+use mintswarm_domain::ids::{InteractionId, PrNumber, RevId};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::item_dag::pull::PullKey;
-use mintswarm_domain::ownership::Client;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{Login, RepoRole, Review, is_bot};
 use mintswarm_rules::approver::{self, Approver};
 
 use super::pull::PullReads;
-use crate::engine_writer::{GivenAnswer, OpenCall, ReviewedCalls, WriterError, Written};
 use crate::keeper::checks::deciding;
 use crate::watch::AdmissionSettings;
 
@@ -43,6 +44,50 @@ use crate::watch::AdmissionSettings;
 pub(crate) const APPROVE: &str = "approve";
 /// The outcome `change_request` of an `approve_pr` call.
 pub(crate) const CHANGE_REQUEST: &str = "change_request";
+
+/// Why a call of [`ReviewedCalls`] failed.
+pub(crate) type CallError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A future of [`ReviewedCalls`], boxed so that the trait is object safe.
+pub(crate) type Boxed<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>;
+
+/// The open, answerable `approve_pr` call of a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenCall {
+    /// Its interaction.
+    pub(crate) interaction: InteractionId,
+    /// When it opened.
+    pub(crate) opened_at: SystemTime,
+    /// The candidate it was planned with.
+    pub(crate) candidate: CandidateData,
+}
+
+/// The review that ends an `approve_pr` call, as the call's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewAnswer {
+    /// The call's interaction.
+    pub(crate) interaction: InteractionId,
+    /// [`APPROVE`] or [`CHANGE_REQUEST`].
+    pub(crate) outcome: &'static str,
+    /// The review's body, when it is not blank.
+    pub(crate) text: Option<String>,
+    /// The review's URL.
+    pub(crate) review_url: String,
+    /// The review's author, who answers through the client `tracker`.
+    pub(crate) login: String,
+}
+
+/// What `reconcile_pull` asks of the engine: the open `approve_pr` call of a pull request, and
+/// the answer that ends it with the ending `observed`.
+pub(crate) trait ReviewedCalls: Send + Sync {
+    /// The answerable `approve_pr` call of the active run of `item` whose candidate is the pull
+    /// request `number`; `None` when there is none, or it is not answerable.
+    fn open_call<'a>(&'a self, item: &'a ItemKey, number: PrNumber) -> Boxed<'a, Option<OpenCall>>;
+
+    /// Ends the call `answer` answers, and gives what it did, for the run's usage: the outcome
+    /// when it committed, and otherwise the refusal's name or why nothing was written.
+    fn answer(&self, answer: ReviewAnswer) -> Boxed<'_, String>;
+}
 
 /// What the reviews decide for an `approve_pr` call: the outcome's name and the review recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,13 +217,13 @@ pub(crate) struct Reviewed<'a> {
 pub(crate) enum ObserveError<E> {
     /// A tracker read failed.
     Read(E),
-    /// The engine writer failed.
-    Writer(WriterError),
+    /// The engine failed.
+    Calls(CallError),
 }
 
 /// Ends the open `approve_pr` call of `reviewed`'s pull request, if the reviews decide it, with
 /// `calls` and the tracker reads `reads` under `settings`; gives what it did, for the run's
-/// usage: `none`, the outcome, or the name of what the writer gave instead.
+/// usage: `none`, or what [`ReviewedCalls::answer`] gives.
 ///
 /// It asks `calls` for the call first and reads nothing more without one. Otherwise it reads the
 /// CODEOWNERS file at the candidate's base, the changed files and the role of each review author
@@ -200,7 +245,7 @@ pub(crate) async fn observe<R: PullReads>(
     let call = calls
         .open_call(item, key.number().clone())
         .await
-        .map_err(ObserveError::Writer)?;
+        .map_err(ObserveError::Calls)?;
     let Some(OpenCall {
         interaction,
         opened_at,
@@ -242,24 +287,12 @@ pub(crate) async fn observe<R: PullReads>(
         return Ok("none".to_owned());
     };
     let body = observed.review.body.trim();
-    let given = GivenAnswer {
+    let answer = ReviewAnswer {
         interaction,
-        outcome: observed.outcome.to_owned(),
+        outcome: observed.outcome,
         text: (!body.is_empty()).then(|| observed.review.body.clone()),
-        review_url: Some(observed.review.url.clone()),
-        subject_sha256: None,
-        answerer: Answerer::Login {
-            login: observed.review.author.0.clone(),
-            client: Client::Tracker,
-        },
-        ending: InteractionEnding::Observed,
+        review_url: observed.review.url.clone(),
+        login: observed.review.author.0.clone(),
     };
-    let written = calls.answer(given).await.map_err(ObserveError::Writer)?;
-    Ok(match written {
-        Written::Committed { .. } => observed.outcome.to_owned(),
-        Written::Refused(refusal) => refusal.name().unwrap_or("NOT_FOUND").to_owned(),
-        Written::NoActiveRun => "no_active_run".to_owned(),
-        Written::Closing => "closing".to_owned(),
-        Written::OutputFailed(_) => "output_failed".to_owned(),
-    })
+    calls.answer(answer).await.map_err(ObserveError::Calls)
 }

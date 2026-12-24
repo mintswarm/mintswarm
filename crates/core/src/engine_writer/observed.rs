@@ -6,21 +6,21 @@
 //! pull request. `review_cap` names the same tracker action but declares no `approves`, so it is
 //! never one.
 //!
-//! - [`ReviewedCalls`] is what `reconcile_pull` asks: [`ReviewedCalls::open_call`] finds the
+//! - The writer is `reconcile_pull`'s [`ReviewedCalls`]: [`ReviewedCalls::open_call`] finds the
 //!   answerable `approve_pr` call of a work item for a pull request number, in a locked
-//!   transaction that ends quietly, and [`ReviewedCalls::answer`] is [`EngineWriter::answer`].
+//!   transaction that ends quietly, and [`ReviewedCalls::answer`] ends it through
+//!   [`EngineWriter::answer`] with the ending `observed`, by the review's author through the
+//!   client `tracker`.
 //! - `plan_observed_in` runs in every write of a plan, once it is applied: for each `approve_pr`
 //!   call the write made answerable, by freeing its last `before` hook or by opening it with
 //!   none, it coalesces one `reconcile_pull` for each pull row linked to the item with the
 //!   candidate's number, so a review given while the call was blocked is found.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::time::SystemTime;
-
 use mintswarm_domain::engine::{BoundInput, FrameRef, Plan};
-use mintswarm_domain::ids::{InteractionId, IssueNumber, PrNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
+use mintswarm_domain::interaction::{Answerer, InteractionEnding};
 use mintswarm_domain::item_dag::ItemKey;
+use mintswarm_domain::ownership::Client;
 use mintswarm_domain::pipeline::load::CompiledProgram;
 use mintswarm_domain::pipeline::{ActionImpl, ParamValue};
 use mintswarm_domain::{ArtefactKind, CandidateData};
@@ -31,11 +31,13 @@ use mintswarm_proto::job::queue::Job;
 use mintswarm_proto::job::v1::InteractionKind;
 use mintswarm_rules::frontmatter::read_data_document;
 
+use super::answer::GivenAnswer;
 use super::convert::{CallPayload, frame_id};
 use super::load::Loaded;
 use super::resolve::{data_kind, placed};
-use super::{EngineWriter, GivenAnswer, WriterError, Written};
+use super::{EngineWriter, WriterError, Written};
 use crate::blob::BlobStore;
+use crate::executor::reconcile::observed::{Boxed, OpenCall, ReviewAnswer, ReviewedCalls};
 use crate::executor::reconcile::pull::reconcile_pull_job;
 use crate::item_dag::postgres::PgTrackedItems;
 use crate::queue::{LockedTx, PgJobQueue};
@@ -43,31 +45,6 @@ use crate::runs;
 
 /// The tracker action an `approve_pr` call's `who` names.
 const APPROVE_PR: &str = "approve_pr";
-
-/// A future of the writer, boxed so that [`ReviewedCalls`] is object safe.
-pub(crate) type Boxed<'a, T> = Pin<Box<dyn Future<Output = Result<T, WriterError>> + Send + 'a>>;
-
-/// The open, answerable `approve_pr` call of a pull request.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OpenCall {
-    /// Its interaction.
-    pub(crate) interaction: InteractionId,
-    /// When it opened.
-    pub(crate) opened_at: SystemTime,
-    /// The candidate it was planned with.
-    pub(crate) candidate: CandidateData,
-}
-
-/// What `reconcile_pull` asks of the engine: the open `approve_pr` call of a pull request, and
-/// the answer that ends it.
-pub(crate) trait ReviewedCalls: Send + Sync {
-    /// The answerable `approve_pr` call of the active run of `item` whose candidate is the pull
-    /// request `number`; `None` when there is none, or it is not answerable.
-    fn open_call<'a>(&'a self, item: &'a ItemKey, number: PrNumber) -> Boxed<'a, Option<OpenCall>>;
-
-    /// Ends the call `given` answers, as [`EngineWriter::answer`] does.
-    fn answer(&self, given: GivenAnswer) -> Boxed<'_, Written>;
-}
 
 impl<B: BlobStore> ReviewedCalls for EngineWriter<B> {
     fn open_call<'a>(&'a self, item: &'a ItemKey, number: PrNumber) -> Boxed<'a, Option<OpenCall>> {
@@ -81,13 +58,35 @@ impl<B: BlobStore> ReviewedCalls for EngineWriter<B> {
                     tx.commit_quiet().await?;
                     Ok(call)
                 }
-                Err(error) => tx.finish(Err(error)).await,
+                Err(error) => Ok(tx.finish(Err(error)).await?),
             }
         })
     }
 
-    fn answer(&self, given: GivenAnswer) -> Boxed<'_, Written> {
-        Box::pin(EngineWriter::answer(self, given))
+    fn answer(&self, answer: ReviewAnswer) -> Boxed<'_, String> {
+        Box::pin(async move {
+            let outcome = answer.outcome;
+            let given = GivenAnswer {
+                interaction: answer.interaction,
+                outcome: outcome.to_owned(),
+                text: answer.text,
+                review_url: Some(answer.review_url),
+                subject_sha256: None,
+                answerer: Answerer::Login {
+                    login: answer.login,
+                    client: Client::Tracker,
+                },
+                ending: InteractionEnding::Observed,
+            };
+            let written = EngineWriter::answer(self, given).await?;
+            Ok(match written {
+                Written::Committed { .. } => outcome.to_owned(),
+                Written::Refused(refusal) => refusal.name().unwrap_or("NOT_FOUND").to_owned(),
+                Written::NoActiveRun => "no_active_run".to_owned(),
+                Written::Closing => "closing".to_owned(),
+                Written::OutputFailed(_) => "output_failed".to_owned(),
+            })
+        })
     }
 }
 
