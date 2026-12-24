@@ -1,8 +1,9 @@
 //! `mintswarm-server login-tokens` against a migrated database: a created token is printed once
 //! as base64url of 32 bytes and stored only as its SHA-256, listed without its value or hash,
-//! refused for a taken name and for a provider that is not a token provider, and revoked and
-//! removed by name; and the printed token logs in through the plane's `AuthService`, whose
-//! session the next request after `revoke` or `remove` finds UNAUTHENTICATED.
+//! refused for a taken name, for a provider that is not a token provider and for an expiry past
+//! the maximum, and revoked and removed by name; and the printed token logs in through the
+//! plane's `AuthService`, whose session the next request after `revoke` or `remove` finds
+//! UNAUTHENTICATED.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -20,7 +21,9 @@ use mintswarm_proto::auth::v1::auth_service_server::AuthService;
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::{ClientKind, CompleteLoginRequest, GetSessionRequest};
 use mintswarm_proto::common::v1::Secret;
-use mintswarm_server::login_tokens::{DEFAULT_EXPIRES_IN_DAYS, FAILED, REFUSED, Request, run};
+use mintswarm_server::login_tokens::{
+    DEFAULT_EXPIRES_IN_DAYS, FAILED, MAX_EXPIRES_IN_DAYS, REFUSED, Request, run,
+};
 use tokio_postgres::{Client, NoTls};
 use tonic::Code;
 
@@ -195,6 +198,33 @@ async fn create_refuses_a_taken_name_and_a_provider_that_is_not_a_token_provider
         .expect("the table counts")
         .get(0);
     assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn create_takes_the_maximum_expiry_and_refuses_one_day_more() {
+    let (db, admin) = setup().await;
+    let at_most = |name: &str, expires_in_days: u32| Request::Create {
+        provider: "token".to_owned(),
+        name: name.to_owned(),
+        expires_in_days,
+    };
+    let longest = login_tokens(&db, at_most("longest", MAX_EXPIRES_IN_DAYS)).await;
+    assert_eq!(longest.code, 0, "{}", longest.stderr);
+    let lasts: bool = admin
+        .query_one(
+            "SELECT expires_at - created_at = interval '36500 days' \
+             FROM mintswarm.login_tokens WHERE name = 'longest'",
+            &[],
+        )
+        .await
+        .expect("the token is stored")
+        .get(0);
+    assert!(lasts, "the token lasts the maximum");
+    for days in [0, MAX_EXPIRES_IN_DAYS + 1, u32::MAX] {
+        let refused = login_tokens(&db, at_most("past", days)).await;
+        assert_eq!(refused.code, REFUSED, "{days}");
+        assert!(refused.stdout.is_empty());
+    }
 }
 
 #[tokio::test]

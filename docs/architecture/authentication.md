@@ -268,7 +268,7 @@ At every request the session check admits a token provider's session only while 
 
 `mintswarm-server login-tokens` manages the static login tokens on the database of the settings at `--config`:
 
-- `login-tokens create --provider ID --name NAME [--expires-in DAYS]` creates a token for the token provider `ID` of the settings, lasting `DAYS` whole days, 90 by default, and prints it alone on stdout, once; only its SHA-256 is stored.
+- `login-tokens create --provider ID --name NAME [--expires-in DAYS]` creates a token for the token provider `ID` of the settings, lasting `DAYS` whole days, from 1 to 36500 and 90 by default, and prints it alone on stdout, once; only its SHA-256 is stored.
 - `login-tokens revoke NAME` revokes the token, keeping an earlier revocation, and `login-tokens remove NAME` removes it.
 - `login-tokens list` prints each token's name, provider, creation, expiry and state (`active`, `revoked` or `expired`), tab separated, never a token or a hash.
 

@@ -37,6 +37,9 @@ pub const FAILED: u8 = 1;
 /// How many days a new token lasts when `--expires-in` is not given.
 pub const DEFAULT_EXPIRES_IN_DAYS: u32 = 90;
 
+/// The most days `--expires-in` takes: 100 years, well inside Postgres's `timestamptz` range.
+pub const MAX_EXPIRES_IN_DAYS: u32 = 36_500;
+
 /// One day.
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -49,7 +52,7 @@ pub enum Request {
         provider: String,
         /// The token's name.
         name: String,
-        /// How many whole days the token lasts, above 0.
+        /// How many whole days the token lasts, above 0 and at most [`MAX_EXPIRES_IN_DAYS`].
         expires_in_days: u32,
     },
     /// `login-tokens revoke`.
@@ -83,7 +86,7 @@ impl Request {
 enum LoginTokensError {
     #[error("the token name must not be empty")]
     EmptyName,
-    #[error("--expires-in must be a whole number of days above 0")]
+    #[error("--expires-in must be a whole number of days from 1 to {MAX_EXPIRES_IN_DAYS}")]
     Expiry,
     #[error("the settings name no provider {0:?}")]
     UnknownProvider(String),
@@ -187,7 +190,7 @@ fn check_create(
     if name.is_empty() {
         return Err(LoginTokensError::EmptyName);
     }
-    if days == 0 {
+    if days == 0 || days > MAX_EXPIRES_IN_DAYS {
         return Err(LoginTokensError::Expiry);
     }
     match providers.get(&ProviderId(provider.to_owned())) {

@@ -443,12 +443,13 @@ struct LoginTokensCreateArgs {
     /// The token's name, unique across the installation
     #[arg(long, value_name = "NAME")]
     name: String,
-    /// How many whole days the token lasts
+    /// How many whole days the token lasts, from 1 to 36500
     #[arg(
         long,
         value_name = "DAYS",
         default_value_t = login_tokens::DEFAULT_EXPIRES_IN_DAYS,
-        value_parser = RangedU64ValueParser::<u32>::new().range(1..=u64::from(u32::MAX)),
+        value_parser = RangedU64ValueParser::<u32>::new()
+            .range(1..=u64::from(login_tokens::MAX_EXPIRES_IN_DAYS)),
     )]
     expires_in: u32,
     /// The plane's settings file, whose database and providers are used
@@ -2325,13 +2326,35 @@ impl Stop {
 mod tests {
     use std::process::ExitCode;
 
-    use super::{Cli, MainError, exit_code};
-    use clap::CommandFactory;
+    use super::{Cli, MainError, exit_code, login_tokens};
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory, Parser};
     use mintswarm_server::webhooks::ServeError;
 
     #[test]
     fn command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn login_tokens_create_takes_at_most_the_maximum_expiry() {
+        let args = |days: &str| {
+            Cli::try_parse_from([
+                "mintswarm-server",
+                "login-tokens",
+                "create",
+                "--provider",
+                "token",
+                "--name",
+                "ci",
+                "--expires-in",
+                days,
+            ])
+        };
+        assert!(args("36500").is_ok());
+        let refused = args("36501").expect_err("past the maximum is refused");
+        assert_eq!(refused.kind(), ErrorKind::ValueValidation);
+        assert_eq!(refused.exit_code(), i32::from(login_tokens::REFUSED));
     }
 
     #[test]

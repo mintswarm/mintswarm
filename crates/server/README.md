@@ -667,7 +667,7 @@ mintswarm-server login-tokens list [--config PATH]
 The four subcommands manage the static login tokens a token login provider signs in with, in the plane's `login_tokens` table; see [the token login provider](../../docs/architecture/authentication.md#the-token-login-provider). They send nothing to GitHub, and a running `serve` sees each change at its next request, without a restart.
 
 - `--config PATH`: the plane's settings, `mintswarm.yaml` in the current directory by default. The whole file must load; `database` is used, and `create` also reads `providers`.
-- `create` makes a token of 256 random bits for provider `ID`, which must be a `token` provider of the settings, named `NAME`, unique across the installation and not empty, lasting `DAYS` whole days, 1 or more, 90 by default. It prints the token as base64url without padding, alone on its line, once: only its SHA-256 is stored, so a token that is lost is removed and created again.
+- `create` makes a token of 256 random bits for provider `ID`, which must be a `token` provider of the settings, named `NAME`, unique across the installation and not empty, lasting `DAYS` whole days, from 1 to 36500, 90 by default; a `DAYS` outside that range is a bad argument, refused with exit 2. It prints the token as base64url without padding, alone on its line, once: only its SHA-256 is stored, so a token that is lost is removed and created again.
 - `revoke` revokes token `NAME`, keeping an earlier revocation, and `remove` removes it. Either ends the token's sessions at their next request.
 - `list` prints one tab-separated line per token, by name: its name, provider, creation, expiry and state, `active`, `revoked` or `expired`, with times in UTC RFC 3339. It never prints a token or a hash.
 
