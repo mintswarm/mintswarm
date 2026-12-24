@@ -18,6 +18,15 @@
 //! Nothing is written for an answer that is refused, a run that is closing or an item without an
 //! active run: the transaction rolls back. Every error rolls it back too.
 //!
+//! The body is two parts, so that a caller loads the run once: `active_in` finds the active run
+//! and its fence, reads its program and loads it (steps 1 to 3), and `step_in` turns the input
+//! into the step's and writes its plan (steps 3 to 6).
+//!
+//! [`EngineWriter::answer`] and [`EngineWriter::answer_in`] ([`answer`]) end a human call or an
+//! escalation by an outcome a person gives: they decide it with
+//! `mintswarm_domain::interaction::outcome::decide` and write it as a [`Finish::Answer`] on the
+//! run they loaded, in the writer's own locked transaction or in the caller's.
+//!
 //! [`EngineWriter::enter`] ends a work item's leased `pin` with what `engine::entry` gives, in one
 //! locked transaction of its own ([`enter`]): it admits the run and writes its root frame and first
 //! jobs, writes an escalation, or deletes the item's `prepare` and `release`, and re-pins an item
@@ -27,6 +36,9 @@
 //! Only tests call the writer until #1253: the assigner and the executors would pick up the jobs
 //! it inserts.
 
+mod answer;
+#[cfg(all(test, feature = "pg-tests"))]
+mod answer_test;
 mod apply;
 mod convert;
 #[cfg(test)]
@@ -226,6 +238,10 @@ pub(crate) enum WriterError {
     /// A run the write reads is not stored.
     #[error("the run {0:?} is not stored")]
     UnknownRun(crate::runs::RunId),
+    /// An answer by an outcome was given to an interaction of a kind that takes none, such as a
+    /// question set's: another path answers it.
+    #[error("an interaction of the kind {0:?} is not answered by an outcome")]
+    NoOutcomes(InteractionKind),
 }
 
 impl From<PgJobQueueError> for WriterError {
@@ -264,8 +280,10 @@ impl TxFailure for WriterError {
     }
 }
 
-/// What a write's body asks of its transaction.
-enum Ending {
+/// What a write's body asks of its transaction. A caller that runs a body in its own transaction
+/// rolls it back on [`Ending::Rollback`].
+#[derive(Debug, PartialEq)]
+pub(crate) enum Ending {
     /// Commit, and give this.
     Commit(Written),
     /// Roll back, and give this.
@@ -343,7 +361,8 @@ impl<B: BlobStore> EngineWriter<B> {
         self.programs.lock().ok()?.get(sha256).cloned()
     }
 
-    /// The body of [`EngineWriter::write`] in `tx`.
+    /// The body of [`EngineWriter::write`] in `tx`: [`EngineWriter::active_in`], then
+    /// [`EngineWriter::step_in`].
     async fn write_in(
         &self,
         tx: &LockedTx,
@@ -351,12 +370,50 @@ impl<B: BlobStore> EngineWriter<B> {
         issue: &IssueNumber,
         finish: Finish,
     ) -> Result<Ending, WriterError> {
-        let Some((run, fence)) = PgRuns::active_run_in(tx, project, issue).await? else {
+        let Some(active) = self.active_in(tx, project, issue).await? else {
             return Ok(Ending::Rollback(Written::NoActiveRun));
+        };
+        self.step_in(tx, active, project, issue, finish).await
+    }
+
+    /// The active run of the work item of `project` and `issue` in `tx`, with its fence, its
+    /// program and its loaded state; `None` when the item has no active run.
+    async fn active_in(
+        &self,
+        tx: &LockedTx,
+        project: &ProjectId,
+        issue: &IssueNumber,
+    ) -> Result<Option<Active>, WriterError> {
+        let Some((run, fence)) = PgRuns::active_run_in(tx, project, issue).await? else {
+            return Ok(None);
         };
         let program = self.program(&run.run.program_sha256).await?;
         let item = PgJobQueue::item_jobs_in(tx, project, issue).await?;
-        let mut loaded = load_in(tx, &run, item, project, issue).await?;
+        let loaded = load_in(tx, &run, item, project, issue).await?;
+        Ok(Some(Active {
+            run,
+            fence,
+            program,
+            loaded,
+        }))
+    }
+
+    /// Turns `finish` into the step's input for the `active` run, calls the step and writes its
+    /// plan in `tx`.
+    async fn step_in(
+        &self,
+        tx: &LockedTx,
+        active: Active,
+        project: &ProjectId,
+        issue: &IssueNumber,
+        finish: Finish,
+    ) -> Result<Ending, WriterError> {
+        let Active {
+            run,
+            fence,
+            program,
+            mut loaded,
+        } = active;
         let input = match self.input(tx, &loaded, (project, issue), finish).await? {
             Ok(input) => input,
             Err(written) => return Ok(Ending::Rollback(written)),
@@ -810,6 +867,18 @@ struct Scope<'a> {
     authority: Authority<'a>,
     project: &'a ProjectId,
     issue: &'a IssueNumber,
+}
+
+/// A work item's active run, as a write loads it once.
+struct Active {
+    /// The run's row.
+    run: crate::runs::RunRow,
+    /// Its fence.
+    fence: crate::runs::RunFence,
+    /// Its compiled program.
+    program: Arc<CompiledProgram>,
+    /// Its loaded state.
+    loaded: Loaded,
 }
 
 /// The step's input, with what the resolver and the apply phase need of it.
