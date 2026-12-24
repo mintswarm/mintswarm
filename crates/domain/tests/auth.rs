@@ -8,8 +8,9 @@ use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
     ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, DEFAULT_ADMIN_WINDOW,
     GitHubLink, HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken,
-    LoginTokenRefusal, ONE_TIME_LIFETIME, OneTimeRefusal, OwnershipChanges, PreSession, PreSessionPurpose, SecretRef, Session,
-    SessionInvalid, SessionLimits, TokenHash, absolute_expiry,
+    LoginTokenRefusal, ONE_TIME_LIFETIME, OneTimeRefusal, OwnershipChanges, PreSession,
+    PreSessionPurpose, SecretRef, Session, SessionInvalid, SessionLimits, TokenHash,
+    absolute_expiry,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
