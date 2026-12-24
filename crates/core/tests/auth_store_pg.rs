@@ -27,8 +27,8 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
     ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, GitHubLink,
-    GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken, OneTimeRefusal,
-    PreSession, PreSessionPurpose, SecretRef, Session, TokenHash,
+    GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken,
+    OneTimeRefusal, PreSession, PreSessionPurpose, SecretRef, Session, TokenHash,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
@@ -1301,8 +1301,16 @@ async fn device_logins_are_deleted_one_by_one_and_once_expired() {
             .await
             .expect("the device login is stored");
     }
-    assert!(device_logins::delete(&tx, &three.handle_hash).await.unwrap());
-    assert!(!device_logins::delete(&tx, &three.handle_hash).await.unwrap());
+    assert!(
+        device_logins::delete(&tx, &three.handle_hash)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !device_logins::delete(&tx, &three.handle_hash)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         device_logins::delete_expired(&tx, at(1_800_000_900))
             .await
@@ -1327,19 +1335,43 @@ async fn repo_roles_are_fresh_by_their_read_time_and_invalidated_one_by_one() {
     let octocat = GitHubUserId(583_231);
     let hubot = GitHubUserId(583_232);
     let tx = begin(&pool).await;
-    repo_roles::upsert(&tx, "Acme/Widgets", &octocat, RepoRole::Write, at(1_800_000_000))
-        .await
-        .unwrap();
-    repo_roles::upsert(&tx, "acme/gadgets", &octocat, RepoRole::Triage, at(1_800_000_000))
-        .await
-        .unwrap();
-    repo_roles::upsert(&tx, "acme/widgets", &hubot, RepoRole::Admin, at(1_800_000_000))
-        .await
-        .unwrap();
+    repo_roles::upsert(
+        &tx,
+        "Acme/Widgets",
+        &octocat,
+        RepoRole::Write,
+        at(1_800_000_000),
+    )
+    .await
+    .unwrap();
+    repo_roles::upsert(
+        &tx,
+        "acme/gadgets",
+        &octocat,
+        RepoRole::Triage,
+        at(1_800_000_000),
+    )
+    .await
+    .unwrap();
+    repo_roles::upsert(
+        &tx,
+        "acme/widgets",
+        &hubot,
+        RepoRole::Admin,
+        at(1_800_000_000),
+    )
+    .await
+    .unwrap();
     // An upsert replaces the role and its read time.
-    repo_roles::upsert(&tx, "acme/gadgets", &octocat, RepoRole::NoAccess, at(1_800_000_030))
-        .await
-        .unwrap();
+    repo_roles::upsert(
+        &tx,
+        "acme/gadgets",
+        &octocat,
+        RepoRole::NoAccess,
+        at(1_800_000_030),
+    )
+    .await
+    .unwrap();
     tx.commit().await.expect("the transaction commits");
 
     let served = vec!["ACME/widgets".to_owned(), "acme/gadgets".to_owned()];

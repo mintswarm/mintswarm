@@ -156,7 +156,10 @@ fn session(row: &Row) -> Result<Session, AuthStoreError> {
 /// The github admission facts of `row`, from its last three columns.
 fn github_facts(row: &Row) -> Result<Option<GitHubSessionFacts>, AuthStoreError> {
     let organisation: Option<String> = row.get(18);
-    match (row.get::<_, Option<i64>>(16), row.get::<_, Option<String>>(17)) {
+    match (
+        row.get::<_, Option<i64>>(16),
+        row.get::<_, Option<String>>(17),
+    ) {
         (Some(user), Some(login)) => Ok(Some(GitHubSessionFacts {
             user: GitHubUserId(user),
             login,
