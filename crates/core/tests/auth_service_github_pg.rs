@@ -804,3 +804,60 @@ async fn begin_login_names_the_sign_in_apps_own_settings() {
     }
     assert_eq!(world.count("device_logins").await, 0);
 }
+
+#[tokio::test]
+async fn of_two_concurrent_polls_only_one_reaches_github() {
+    let world = setup(admission(&["acme"], &[], None)).await;
+    let challenge = world.begin(&world.service).await;
+    let handle = challenge
+        .handle
+        .expect("the challenge carries its handle")
+        .value;
+
+    // Pending: one poll goes to GitHub, the other is pending without a request.
+    world.clock.advance(INTERVAL);
+    world.github.reply(200, PENDING);
+    let (one, two) = tokio::join!(
+        world.poll(&world.service, &handle),
+        world.poll(&world.service, &handle)
+    );
+    for polled in [one, two] {
+        assert!(matches!(polled, Ok(PollResult::Pending(_))), "{polled:?}");
+    }
+    let polls = |world: &World| {
+        world
+            .sent()
+            .iter()
+            .filter(|sent| *sent == "POST /login/oauth/access_token")
+            .count()
+    };
+    assert_eq!(polls(&world), 1);
+
+    // Granted: the winner opens the session; the other call neither polls nor deletes it.
+    world.clock.advance(INTERVAL);
+    world.github.reply(200, user_token::ACCESS_TOKEN);
+    world.github.reply(200, user_token::USER);
+    world.github.reply(200, cla::ORG_MEMBERSHIP_ACTIVE);
+    let (one, two) = tokio::join!(
+        world.poll(&world.service, &handle),
+        world.poll(&world.service, &handle)
+    );
+    let granted = [&one, &two]
+        .iter()
+        .filter(|polled| matches!(polled, Ok(PollResult::Session(_))))
+        .count();
+    assert_eq!(granted, 1, "{one:?} {two:?}");
+    for polled in [&one, &two] {
+        assert!(
+            matches!(polled, Ok(PollResult::Session(_) | PollResult::Pending(_))),
+            "{polled:?}"
+        );
+    }
+    assert_eq!(polls(&world), 2);
+    assert_eq!(world.count("sessions").await, 1);
+    assert_eq!(world.count("device_logins").await, 0);
+
+    // A later poll of the spent handle is not found.
+    world.clock.advance(INTERVAL);
+    assert_code(world.poll(&world.service, &handle).await, Code::NotFound);
+}

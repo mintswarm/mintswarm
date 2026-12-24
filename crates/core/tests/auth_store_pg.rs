@@ -1436,3 +1436,52 @@ async fn repo_roles_are_fresh_by_their_read_time_and_invalidated_one_by_one() {
     ));
     tx.rollback().await.expect("the transaction rolls back");
 }
+
+#[tokio::test]
+async fn a_due_poll_is_claimed_once() {
+    let (_db, pool, _admin) = setup().await;
+    let stored = device_login(b"handle one", at(1_800_000_005));
+    let tx = begin(&pool).await;
+    device_logins::insert(&tx, &stored)
+        .await
+        .expect("the device login is stored");
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    assert_eq!(
+        device_logins::claim_poll(&tx, &stored.handle_hash, at(1_800_000_004))
+            .await
+            .unwrap(),
+        None,
+        "a poll before it is due is not claimed"
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+
+    let first = begin(&pool).await;
+    let second = begin(&pool).await;
+    let claimed = device_logins::claim_poll(&first, &stored.handle_hash, at(1_800_000_005))
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed,
+        Some(device_logins::DeviceLogin {
+            next_poll_at: at(1_800_000_010),
+            ..stored.clone()
+        })
+    );
+    let racing = tokio::spawn(async move {
+        let claimed =
+            device_logins::claim_poll(&second, &TokenHash::of(b"handle one"), at(1_800_000_005))
+                .await
+                .unwrap();
+        second.commit().await.expect("the transaction commits");
+        claimed
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    first.commit().await.expect("the transaction commits");
+    assert_eq!(
+        racing.await.unwrap(),
+        None,
+        "the second claim waits for the first and then finds the poll not due"
+    );
+}

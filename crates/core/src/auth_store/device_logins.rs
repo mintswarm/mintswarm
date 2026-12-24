@@ -3,8 +3,10 @@
 //!
 //! A device login is found by the SHA-256 of the handle its client polls with, which is never
 //! stored. GitHub's device code is held only sealed, with the nonce it was sealed under; the key
-//! is derived from the handle, so the row alone never reveals the code. [`consume`] deletes the
-//! row and returns it in one statement, so of two concurrent consumes only one finds it.
+//! is derived from the handle, so the row alone never reveals the code. [`claim_poll`] takes the
+//! next poll in one statement, so of two concurrent polls only one goes to GitHub, and
+//! [`consume`] deletes the row and returns it in one statement, so of two concurrent consumes
+//! only one finds it.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -87,6 +89,15 @@ const FIND: &str = concat!(
 const SET_POLL: &str = "UPDATE mintswarm.device_logins \
      SET next_poll_at = $2::timestamptz, interval_us = $3::bigint WHERE handle_hash = $1::bytea";
 
+/// Moves the next poll of device login `$1` to one interval after `$2`, when it is due at `$2`,
+/// returning the login with its new next poll.
+const CLAIM_POLL: &str = concat!(
+    "UPDATE mintswarm.device_logins \
+     SET next_poll_at = $2::timestamptz + interval_us * interval '1 microsecond' \
+     WHERE handle_hash = $1::bytea AND next_poll_at <= $2::timestamptz RETURNING ",
+    columns!()
+);
+
 /// Deletes device login `$1`, returning it.
 const CONSUME: &str = concat!(
     "DELETE FROM mintswarm.device_logins WHERE handle_hash = $1::bytea RETURNING ",
@@ -144,6 +155,21 @@ pub async fn set_poll(
         .execute(SET_POLL, &[&hash.0.as_slice(), &next_poll_at, &interval])
         .await?
         == 1)
+}
+
+/// Claims the poll of the device login of `hash` due at `now`: its next poll moves to one
+/// interval after `now`, and it is given with that next poll. `None` when there is no such login or
+/// its next poll is not due, so of two concurrent claims only one gets it.
+pub async fn claim_poll(
+    tx: &PgTx,
+    hash: &TokenHash,
+    now: SystemTime,
+) -> Result<Option<DeviceLogin>, AuthStoreError> {
+    let row = tx
+        .limited()
+        .query_opt(CLAIM_POLL, &[&hash.0.as_slice(), &now])
+        .await?;
+    row.map(|row| device_login(&row)).transpose()
 }
 
 /// Deletes the device login of `hash` and gives it, or `None` when there is none: of two

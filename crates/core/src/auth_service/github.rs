@@ -7,7 +7,10 @@
 //!   XChaCha20-Poly1305 under a key derived from the handle with HKDF-SHA256, the handle's hash
 //!   as associated data, so the database alone never reveals it.
 //! - **Poll.** [`GitHubProvider::poll`] polls GitHub at most once per call, never before the
-//!   stored next poll, and honours `slow_down`. Before a grant the device login is kept while
+//!   stored next poll, and honours `slow_down`. A call first claims the due poll in one statement
+//!   ([`device_logins::claim_poll`]), so of concurrent calls only one goes to GitHub and the others
+//!   are pending; once GitHub grants, the next poll moves to the device code's expiry, so no other
+//!   call polls the spent code and deletes the device login this call opens its session with. Before a grant the device login is kept while
 //!   the flow is pending or the poll itself failed. Once GitHub has granted, the device code is
 //!   spent, so the device login is deleted whatever happens next; on success the caller deletes
 //!   it in the transaction that opens the session.
@@ -316,9 +319,11 @@ impl GitHubProvider {
             self.forget(&stored.handle_hash).await;
             return Err(DevicePollError::NotFound);
         }
-        if now < stored.next_poll_at {
+        // Only the call that claims the due poll goes to GitHub; any other is pending.
+        let Some(claimed) = self.claim(&stored.handle_hash, now).await? else {
             return Ok(DevicePollOutcome::Pending);
-        }
+        };
+        let stored = &claimed;
         let Some(code) = unseal(handle, stored) else {
             self.forget(&stored.handle_hash).await;
             return Err(DevicePollError::NotFound);
@@ -334,16 +339,19 @@ impl GitHubProvider {
         let polled = self.login.users.poll_device(&device).await;
         drop(device);
         let tokens = match polled {
-            Ok(DevicePoll::Pending) => {
-                self.next_poll(stored, now, stored.interval).await?;
-                return Ok(DevicePollOutcome::Pending);
-            }
+            // The claim already moved the next poll one interval on.
+            Ok(DevicePoll::Pending) => return Ok(DevicePollOutcome::Pending),
             Ok(DevicePoll::SlowDown { interval }) => {
                 let interval = interval.unwrap_or(stored.interval + SLOW_DOWN_STEP);
                 self.next_poll(stored, now, interval).await?;
                 return Ok(DevicePollOutcome::Pending);
             }
-            Ok(DevicePoll::Granted(tokens)) => tokens,
+            Ok(DevicePoll::Granted(tokens)) => {
+                // GitHub has spent the device code: no other call polls it again, so none can
+                // delete the device login this call opens its session with.
+                self.hold(stored).await?;
+                tokens
+            }
             Err(UserTokenError::DeviceExpired | UserTokenError::IncorrectDeviceCode) => {
                 self.forget(&stored.handle_hash).await;
                 return Err(DevicePollError::NotFound);
@@ -383,6 +391,35 @@ impl GitHubProvider {
         }
     }
 
+    /// Claims the poll of the device login of `hash` due at `now`, or `None` when it is not due
+    /// or another call has claimed it.
+    async fn claim(
+        &self,
+        hash: &TokenHash,
+        now: SystemTime,
+    ) -> Result<Option<DeviceLogin>, DevicePollError> {
+        let unavailable =
+            || DevicePollError::Login(AuthError::Unavailable(DATABASE_FAILED.to_owned()));
+        let tx = PgTx::begin(&self.pool).await.map_err(|_| unavailable())?;
+        match device_logins::claim_poll(&tx, hash, now).await {
+            Ok(claimed) => {
+                tx.commit().await.map_err(|_| unavailable())?;
+                Ok(claimed)
+            }
+            Err(_) => {
+                let _ = tx.rollback().await;
+                Err(unavailable())
+            }
+        }
+    }
+
+    /// Moves the next poll of `stored` to its expiry, once GitHub has granted, so no other call
+    /// claims a poll of it.
+    async fn hold(&self, stored: &DeviceLogin) -> Result<(), DevicePollError> {
+        self.set_next_poll(stored, stored.expires_at, stored.interval)
+            .await
+    }
+
     /// Sets the next poll of `stored` to `interval` after `now`.
     async fn next_poll(
         &self,
@@ -390,10 +427,20 @@ impl GitHubProvider {
         now: SystemTime,
         interval: Duration,
     ) -> Result<(), DevicePollError> {
+        self.set_next_poll(stored, now + interval, interval).await
+    }
+
+    /// Sets the next poll of `stored` to `at`, with `interval`.
+    async fn set_next_poll(
+        &self,
+        stored: &DeviceLogin,
+        at: SystemTime,
+        interval: Duration,
+    ) -> Result<(), DevicePollError> {
         let unavailable =
             || DevicePollError::Login(AuthError::Unavailable(DATABASE_FAILED.to_owned()));
         let tx = PgTx::begin(&self.pool).await.map_err(|_| unavailable())?;
-        match device_logins::set_poll(&tx, &stored.handle_hash, now + interval, interval).await {
+        match device_logins::set_poll(&tx, &stored.handle_hash, at, interval).await {
             Ok(_) => tx.commit().await.map_err(|_| unavailable()),
             Err(_) => {
                 let _ = tx.rollback().await;
