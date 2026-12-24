@@ -44,6 +44,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+# For the Unicode NFC that `check::stage`'s `normalise_label` applies to option labels.
+unicode-normalization = { workspace = true }
 # `sync` only, for the `Notify` of `PlaneLink::directive_notify`. Behind `fakes`, the fakes
 # add `rt`, `net`, `time` and `macros`: the fake plane binds its loopback listener, signals
 # its shutdown, and runs each `Connect` session as a task whose `select!` loop sleeps until
