@@ -132,7 +132,7 @@ use mintswarm_core::watch::{
     keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
-use mintswarm_domain::ids::{ProjectId, ProviderId};
+use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::time::format_rfc3339_utc;
@@ -1130,7 +1130,12 @@ impl GitHubLoginSetup {
 struct NoRoles;
 
 impl RoleReader for NoRoles {
-    fn read_role<'a>(&'a self, _repository: &'a str, _login: &'a Login) -> RoleRead<'a> {
+    fn read_role<'a>(
+        &'a self,
+        _repository: &'a str,
+        _login: &'a Login,
+        _user: &'a GitHubUserId,
+    ) -> RoleRead<'a> {
         Box::pin(async { Err(RoleReadError::NotServed) })
     }
 }

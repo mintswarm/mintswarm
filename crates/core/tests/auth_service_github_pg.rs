@@ -115,7 +115,12 @@ impl FakeReader {
 }
 
 impl RoleReader for FakeReader {
-    fn read_role<'a>(&'a self, _repository: &'a str, _login: &'a Login) -> RoleRead<'a> {
+    fn read_role<'a>(
+        &'a self,
+        _repository: &'a str,
+        _login: &'a Login,
+        _user: &'a GitHubUserId,
+    ) -> RoleRead<'a> {
         Box::pin(async move {
             self.reads.fetch_add(1, Ordering::SeqCst);
             (*self.role.lock().expect("the reader is not poisoned")).ok_or(RoleReadError::NotServed)

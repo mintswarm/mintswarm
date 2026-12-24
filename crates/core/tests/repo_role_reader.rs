@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use mintswarm_core::auth_service::repo_roles::{KeeperRoleReader, RoleReadError, RoleReader};
+use mintswarm_domain::ids::GitHubUserId;
 use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{Clock, RetryPolicy, SecretBytes, TokenClient};
@@ -82,15 +83,27 @@ fn script_mint(github: &Responder) {
     );
 }
 
-/// A permission reply with `permission` and `role_name`.
-fn permission(permission: &str, role_name: &str) -> String {
+/// The GitHub numeric user id of `octocat`.
+const OCTOCAT_ID: i64 = 583_231;
+
+/// A permission reply with `permission` and `role_name` about the user `id`.
+fn permission_of(permission: &str, role_name: &str, id: i64) -> String {
     format!(
-        r#"{{"permission": "{permission}", "role_name": "{role_name}", "user": {{"login": "octocat"}}}}"#
+        r#"{{"permission": "{permission}", "role_name": "{role_name}", "user": {{"login": "octocat", "id": {id}}}}}"#
     )
+}
+
+/// A permission reply with `permission` and `role_name` about `octocat`.
+fn permission(permission: &str, role_name: &str) -> String {
+    permission_of(permission, role_name, OCTOCAT_ID)
 }
 
 fn octocat() -> Login {
     Login("octocat".to_owned())
+}
+
+fn octocat_id() -> GitHubUserId {
+    GitHubUserId(OCTOCAT_ID)
 }
 
 #[tokio::test]
@@ -100,7 +113,10 @@ async fn the_keepers_token_asks_only_for_metadata_read() {
     github.reply(200, permission("write", "write"));
     let reader = reader(&github);
     assert_eq!(reader.served(), vec!["acme/widgets".to_owned()]);
-    let role = reader.read_role("acme/widgets", &octocat()).await.unwrap();
+    let role = reader
+        .read_role("acme/widgets", &octocat(), &octocat_id())
+        .await
+        .unwrap();
     assert_eq!(role, RepoRole::Write);
 
     let requests = github.requests();
@@ -145,7 +161,32 @@ async fn permission_replies_map_to_their_roles_and_a_404_to_no_access() {
         RepoRole::NoAccess,
         RepoRole::NoAccess,
     ] {
-        let role = reader.read_role("ACME/widgets", &octocat()).await.unwrap();
+        let role = reader
+            .read_role("ACME/widgets", &octocat(), &octocat_id())
+            .await
+            .unwrap();
+        assert_eq!(role, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_login_that_names_another_user_now_gives_no_access() {
+    let github = Responder::start().await;
+    script_mint(&github);
+    // The old login now belongs to another account, which can write.
+    github.reply(200, permission_of("write", "write", 9_000_001));
+    // A reply that names no user id is not taken as the session's user either.
+    github.reply(
+        200,
+        r#"{"permission": "admin", "role_name": "admin", "user": {"login": "octocat"}}"#,
+    );
+    github.reply(200, permission("write", "write"));
+    let reader = reader(&github);
+    for expected in [RepoRole::NoAccess, RepoRole::NoAccess, RepoRole::Write] {
+        let role = reader
+            .read_role("acme/widgets", &octocat(), &octocat_id())
+            .await
+            .unwrap();
         assert_eq!(role, expected);
     }
 }
@@ -160,7 +201,7 @@ async fn a_403_is_an_error_and_shows_no_token() {
     );
     let reader = reader(&github);
     let error = reader
-        .read_role("acme/widgets", &octocat())
+        .read_role("acme/widgets", &octocat(), &octocat_id())
         .await
         .expect_err("a 403 is no role");
     assert!(matches!(error, RoleReadError::Read(_)), "{error:?}");
@@ -173,7 +214,7 @@ async fn a_repository_not_served_is_refused_before_any_request() {
     let github = Responder::start().await;
     let reader = reader(&github);
     let error = reader
-        .read_role("acme/gadgets", &octocat())
+        .read_role("acme/gadgets", &octocat(), &octocat_id())
         .await
         .expect_err("not served");
     assert!(matches!(error, RoleReadError::NotServed), "{error:?}");

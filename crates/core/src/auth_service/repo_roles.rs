@@ -51,10 +51,16 @@ pub enum RoleReadError {
 /// A role read's future.
 pub type RoleRead<'a> = Pin<Box<dyn Future<Output = Result<RepoRole, RoleReadError>> + Send + 'a>>;
 
-/// Reads a login's role on a served repository.
+/// Reads a GitHub user's role on a served repository.
 pub trait RoleReader: Send + Sync {
-    /// The role of `login` on `repository`, `owner/name`.
-    fn read_role<'a>(&'a self, repository: &'a str, login: &'a Login) -> RoleRead<'a>;
+    /// The role of the GitHub user `user`, whose login was `login`, on `repository`,
+    /// `owner/name`. A login that names another account now gives that user no access.
+    fn read_role<'a>(
+        &'a self,
+        repository: &'a str,
+        login: &'a Login,
+        user: &'a GitHubUserId,
+    ) -> RoleRead<'a>;
 }
 
 /// The plane's [`RoleReader`]: the keeper's limited token client, minting metadata read only,
@@ -133,7 +139,15 @@ impl KeeperRoleReader {
 }
 
 impl RoleReader for KeeperRoleReader {
-    fn read_role<'a>(&'a self, repository: &'a str, login: &'a Login) -> RoleRead<'a> {
+    /// Reads `collaborators/{login}/permission`, and gives [`RepoRole::NoAccess`] unless the
+    /// reply names `user` by its numeric id: a login GitHub freed after a rename may name
+    /// another account now, whose role is not `user`'s.
+    fn read_role<'a>(
+        &'a self,
+        repository: &'a str,
+        login: &'a Login,
+        user: &'a GitHubUserId,
+    ) -> RoleRead<'a> {
         Box::pin(async move {
             let (owner, name, reads) = self
                 .reads
@@ -144,10 +158,14 @@ impl RoleReader for KeeperRoleReader {
                 .token(owner, name, &Self::permissions())
                 .await
                 .map_err(RoleReadError::Token)?;
-            reads
-                .read_permission(&token, login)
+            let (role, named) = reads
+                .read_permission_of(&token, login)
                 .await
-                .map_err(RoleReadError::Read)
+                .map_err(RoleReadError::Read)?;
+            let same_user = named
+                .and_then(|named| i64::try_from(named).ok())
+                .is_some_and(|named| named == user.0);
+            Ok(if same_user { role } else { RepoRole::NoAccess })
         })
     }
 }
@@ -274,7 +292,7 @@ impl RepoRoleCache {
         let mut failed = None;
         let mut admitted = false;
         for repository in missing {
-            match self.reader.read_role(repository, login).await {
+            match self.reader.read_role(repository, login, user).await {
                 Ok(role) => {
                     read.push((repository.clone(), role, (self.clock)()));
                     if meets(role, threshold) {
