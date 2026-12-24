@@ -1,6 +1,6 @@
 # Authentication
 
-Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, the settings that name the installation's Apps by role and give the key source of the plane's store of secrets (`secret_store`) and that store in `crates/core`, the installation settings (`installation`: the public origin, each App's webhook URL and the config repository), the login providers, bootstrap operators and session limits, the plane's auth records and their store in `crates/core`, and how to forward GitHub webhooks to a local plane. Planned: the services and RPCs of the plane side behind the contracts, built on those records, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
+Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, the settings that name the installation's Apps by role and give the key source of the plane's store of secrets (`secret_store`) and that store in `crates/core`, the installation settings (`installation`: the public origin, each App's webhook URL and the config repository), the login providers, bootstrap operators and session limits, the plane's auth records and their store in `crates/core`, the `AuthService` login and session RPCs the plane serves on those records, with the session check and the token login provider, the login-token host commands, and how to forward GitHub webhooks to a local plane. Planned: the link RPCs, the other services behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
 
 ## Packages
 
@@ -217,11 +217,11 @@ When the public origin is a loopback address and an App role has no webhook URL,
 - `token:<name>`: a token's non-empty name;
 - `oidc:<issuer>#<subject>`: an `http` or `https` issuer and a non-empty subject, split at the first `#`.
 
-Any other entry is refused at load at its index, such as `bootstrap_operators[1]`. An unknown key in any of these sections is refused at its own path, as everywhere else in `mintswarm.yaml`. Only the start-up warning reads them yet. Planned: the sessions and the token provider ([#658](https://github.com/mintswarm/mintswarm/issues/658)), the github provider ([#660](https://github.com/mintswarm/mintswarm/issues/660)), and the sign-in flows built on `public_origin` ([#661](https://github.com/mintswarm/mintswarm/issues/661), [#662](https://github.com/mintswarm/mintswarm/issues/662)).
+Any other entry is refused at load at its index, such as `bootstrap_operators[1]`. An unknown key in any of these sections is refused at its own path, as everywhere else in `mintswarm.yaml`. The start-up warning reads them, and the session check and the token login provider read `providers` too ([Sessions and the session check](#sessions-and-the-session-check)). Planned: the github provider ([#660](https://github.com/mintswarm/mintswarm/issues/660)), and the sign-in flows built on `public_origin` ([#661](https://github.com/mintswarm/mintswarm/issues/661), [#662](https://github.com/mintswarm/mintswarm/issues/662)).
 
 ## The plane's auth records
 
-The plane keeps its auth records in eight tables of schema `mintswarm`, from the migration `auth_records`, and reads and writes them through `core::auth_store` in `crates/core`:
+The plane keeps its auth records in nine tables of schema `mintswarm`, eight from the migration `auth_records` and `login_tokens` from the migration `login_tokens`, and reads and writes them through `core::auth_store` in `crates/core`:
 
 | Table | Holds |
 | --- | --- |
@@ -233,19 +233,48 @@ The plane keeps its auth records in eight tables of schema `mintswarm`, from the
 | `accepted_states` | the accepted ownership state of one branch of a project's repository |
 | `github_links` | an identity's link to a GitHub account, with the reference of its token entry |
 | `user_actions` | one GitHub write the plane makes as a person, distinct from the Control API's `actions` |
+| `login_tokens` | a static login token of a token login provider, by its name |
 
-A session, a pre-session and a host confirmation hold their token, key or code only as its SHA-256, never the value itself, and a session is found by that hash. The tables hold these uniqueness rules, and a write that breaks one is refused as `AuthStoreError::Conflict`, naming its rule:
+A session, a static login token, a pre-session and a host confirmation hold their token, key or code only as its SHA-256, never the value itself, and a session and a static login token are found by that hash. The tables hold these uniqueness rules, and a write that breaks one is refused as `AuthStoreError::Conflict`, naming its rule:
 
 - one login binding per provider and subject;
 - at most one GitHub link per identity;
 - a GitHub user id linked to at most one identity within a tenant;
-- one session per token hash.
+- one session per token hash;
+- one static login token per name, across the installation, and one per token hash.
 
 Only `github_links` carries a tenant, which the caller passes in from its `Tenancy`, so the GitHub user rule holds per tenant.
 
 A session's client kind, a link's state and a user action's action kind are stored as their auth.v1 value names, as text with no constraint on the names. The store checks each name on write and on read, and a name that is not one of its enum's, or its `unspecified` value, is refused as `AuthStoreError::UnknownName`, naming the column.
 
 `links::lock` takes a link's row with `SELECT … FOR UPDATE` and waits for it at most `LINK_LOCK_WAIT`, 5 seconds, which a compile-time assertion keeps at or below the `PgTx` lock wait. A wait that runs out fails as `AuthStoreError::LockTimeout`. Once the lock is held, the transaction's own lock wait applies again. Every store call runs in the caller's `PgTx`, so a link and its entry in the store of secrets commit or roll back together. After a conflict or a lock timeout the transaction is aborted, and the caller rolls it back.
+
+## Sessions and the session check
+
+`AuthService` is served on the API listener, beside the Control API, by `core::auth_service` in `crates/core`, over the job queue's pool. It serves the token-kind entries of `providers`; an entry of another kind is not served yet, so `ListProviders` leaves it out and a login with it is an unknown provider. `ListProviders` also answers over HTTP JSON at `GET /v1/auth/providers`.
+
+- **Login.** `BeginLogin` with a token provider answers `credentials`. `PollDeviceLogin` answers `NOT_FOUND`, since no served provider issues a device-flow handle. `CompleteLogin` finds or creates the login binding of the subject the provider verified and its identity, refuses a disabled identity with `PERMISSION_DENIED`, and opens a session: its token is 256 random bits as base64url without padding, returned once as a `Secret` in the `SessionGrant` and stored only as its SHA-256. The session takes the provider's `session_limits`, and its absolute expiry is the earlier of its creation plus the absolute limit and the expiry of the credential it was opened with. A token provider's sessions have `interactive` false.
+- **The session check.** Every other RPC first calls the session check, `SessionCheck::authenticate`. It reads `authorization: Bearer <token>` as a sensitive value, hashes the token and, in one transaction, finds the session by that hash, checks that it is not revoked, not idle for its idle limit and not past its absolute expiry, that its identity exists and is not disabled, and that its login provider still serves and admits it. A missing or malformed header, an unknown session and each of those refusals is `UNAUTHENTICATED`, with a fixed message that never shows the token; a database failure is `UNAVAILABLE`. It writes the session's `last_seen` only when the stored one is 60 seconds old or older (`LAST_SEEN_DEBOUNCE`), so most requests only read. `SessionCheck::authorise` adds a right the RPC requires of its caller, `PERMISSION_DENIED` when the caller lacks it.
+- **Sessions.** `GetSession` returns the caller's session. `ListSessions` lists the caller identity's sessions that are still valid, newest first, with `current` on the caller's own, and never a token. `RevokeSession` revokes one of them, which makes its next request `UNAUTHENTICATED`, and answers `NOT_FOUND` for an unknown session or another identity's. `Logout` revokes the caller's own session.
+- **Links.** `BeginLink`, `PollDeviceLink`, `CompleteLink`, `Unlink` and `GetLink` call the session check, then answer `UNIMPLEMENTED` for now: serving the GitHub link is planned.
+
+The HTTP JSON routes forward no `authorization` header yet, so `GetSession`, `ListSessions`, `RevokeSession`, `Unlink` and `GetLink` answer `UNAUTHENTICATED` there; over gRPC they take the Bearer metadata.
+
+## The token login provider
+
+A token login provider signs in with a static login token: a named token, unique across the installation, that the plane keeps in `login_tokens` only as its SHA-256, with its provider, creation, expiry and revocation. It implements the login provider trait of `core::ext`: `BeginLogin` answers `credentials`, and `CompleteLogin` takes only the `token` case, any other being `INVALID_ARGUMENT`. A token that is unknown for that provider, revoked or expired is `UNAUTHENTICATED`. The subject it verifies is the token's name, which the login binding records, and the session's absolute expiry is capped at the token's expiry.
+
+At every request the session check admits a token provider's session only while the token its identity is bound to still exists, is not revoked, has not expired, and was not created after the session. So revoking, removing or letting a token expire ends its sessions at their next request, with no restart, and a token created again under a removed one's name does not revive the earlier token's sessions.
+
+## The login-token host commands
+
+`mintswarm-server login-tokens` manages the static login tokens on the database of the settings at `--config`:
+
+- `login-tokens create --provider ID --name NAME [--expires-in DAYS]` creates a token for the token provider `ID` of the settings, lasting `DAYS` whole days, from 1 to 36500 and 90 by default, and prints it alone on stdout, once; only its SHA-256 is stored.
+- `login-tokens revoke NAME` revokes the token, keeping an earlier revocation, and `login-tokens remove NAME` removes it.
+- `login-tokens list` prints each token's name, provider, creation, expiry and state (`active`, `revoked` or `expired`), tab separated, never a token or a hash.
+
+Each exits 0 when done, 2 for a bad argument, settings that do not load or a provider that is not a token provider, and 1 for a database failure, an unknown name or a name already taken. A `bootstrap_operators` entry `token:<name>` names one token, since names are unique across the installation.
 
 ## Forwarding GitHub webhooks to a local plane
 

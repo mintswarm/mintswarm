@@ -24,6 +24,18 @@ const FIND_BY_TOKEN_HASH: &str = "SELECT id, token_hash, identity, provider, cli
      admin_window_at, admin_purpose, admitted_at, interactive \
      FROM mintswarm.sessions WHERE token_hash = $1::bytea";
 
+/// Session `$1`, every column in order.
+const FIND: &str = "SELECT id, token_hash, identity, provider, client_kind, host, \
+     created_at, last_seen, idle_limit_us, absolute_expiry, revoked_at, login_fresh_at, \
+     admin_window_at, admin_purpose, admitted_at, interactive \
+     FROM mintswarm.sessions WHERE id = $1::text";
+
+/// The sessions of identity `$1`, newest first, every column in order.
+const LIST_FOR_IDENTITY: &str = "SELECT id, token_hash, identity, provider, client_kind, host, \
+     created_at, last_seen, idle_limit_us, absolute_expiry, revoked_at, login_fresh_at, \
+     admin_window_at, admin_purpose, admitted_at, interactive \
+     FROM mintswarm.sessions WHERE identity = $1::text ORDER BY created_at DESC, id DESC";
+
 /// Sets session `$1`'s `last_seen` to `$2`.
 const TOUCH: &str = "UPDATE mintswarm.sessions SET last_seen = $2::timestamptz WHERE id = $1::text";
 
@@ -74,6 +86,25 @@ pub async fn find_by_token_hash(
         .query_opt(FIND_BY_TOKEN_HASH, &[&hash.0.as_slice()])
         .await?;
     row.map(|row| session(&row)).transpose()
+}
+
+/// The session `id`, if there is one. Its client kind is checked as it is read.
+pub async fn find(tx: &PgTx, id: &SessionId) -> Result<Option<Session>, AuthStoreError> {
+    let row = tx.limited().query_opt(FIND, &[&id.0]).await?;
+    row.map(|row| session(&row)).transpose()
+}
+
+/// The sessions of `identity`, newest first, revoked and expired ones included. Each client kind
+/// is checked as it is read.
+pub async fn list_for_identity(
+    tx: &PgTx,
+    identity: &IdentityId,
+) -> Result<Vec<Session>, AuthStoreError> {
+    let rows = tx
+        .limited()
+        .query(LIST_FOR_IDENTITY, &[&identity.0])
+        .await?;
+    rows.iter().map(session).collect()
 }
 
 /// Sets session `id`'s `last_seen` to `at`; false when there is no such session.

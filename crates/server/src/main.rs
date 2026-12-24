@@ -28,6 +28,7 @@ use mintswarm_server::cla;
 use mintswarm_server::comment;
 use mintswarm_server::label;
 use mintswarm_server::land;
+use mintswarm_server::login_tokens;
 use mintswarm_server::pr;
 use mintswarm_server::reclassify;
 use mintswarm_server::request_review;
@@ -133,6 +134,9 @@ enum Command {
     /// Move the plane's CLA records between its database and the files `tool cla check` reads
     /// and prints
     Cla(ClaArgs),
+    /// Create, revoke, remove or list the static login tokens of the plane's token login
+    /// providers
+    LoginTokens(LoginTokensArgs),
     /// Run one of the plane's jobs or built-ins for one subject, as the plane runs it
     Tool(ToolArgs),
     /// Apply the msw-state rule once to each issue given: plan each issue's pair on the plane's
@@ -436,6 +440,77 @@ struct LandArgs {
     /// Seconds between reads of a pull request whose mergeability GitHub has not worked out
     #[arg(long, value_name = "SECONDS", default_value_t = 3.0)]
     retry_delay: f64,
+}
+
+/// The `login-tokens` options.
+#[derive(Debug, Args)]
+struct LoginTokensArgs {
+    #[command(subcommand)]
+    action: LoginTokensAction,
+}
+
+/// The `login-tokens` subcommands.
+#[derive(Debug, Subcommand)]
+enum LoginTokensAction {
+    /// Create a static login token for a token provider of the settings and print it alone on
+    /// stdout, once; only its SHA-256 is stored. Exit 0 with the token, 2 for a bad argument,
+    /// settings that do not load or a provider that is not a token provider, 1 for a database
+    /// failure or a name already taken
+    Create(LoginTokensCreateArgs),
+    /// Revoke the static login token NAME, which ends its sessions at their next request: exit 0
+    /// when done, 2 for a bad argument or settings that do not load, 1 for a database failure or
+    /// an unknown name
+    Revoke(LoginTokensNameArgs),
+    /// Remove the static login token NAME, which ends its sessions at their next request: exit 0
+    /// when done, 2 for a bad argument or settings that do not load, 1 for a database failure or
+    /// an unknown name
+    Remove(LoginTokensNameArgs),
+    /// Print each static login token's name, provider, creation, expiry and state, tab
+    /// separated, never a token or a hash: exit 0 with them, 2 for a bad argument or settings
+    /// that do not load, 1 for a database failure
+    List(LoginTokensListArgs),
+}
+
+/// The `login-tokens create` options.
+#[derive(Debug, Args)]
+struct LoginTokensCreateArgs {
+    /// The token provider the token signs in through, by its id in the settings
+    #[arg(long, value_name = "ID")]
+    provider: String,
+    /// The token's name, unique across the installation
+    #[arg(long, value_name = "NAME")]
+    name: String,
+    /// How many whole days the token lasts, from 1 to 36500
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value_t = login_tokens::DEFAULT_EXPIRES_IN_DAYS,
+        value_parser = RangedU64ValueParser::<u32>::new()
+            .range(1..=u64::from(login_tokens::MAX_EXPIRES_IN_DAYS)),
+    )]
+    expires_in: u32,
+    /// The plane's settings file, whose database and providers are used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+}
+
+/// The `login-tokens revoke` and `login-tokens remove` options.
+#[derive(Debug, Args)]
+struct LoginTokensNameArgs {
+    /// The token's name
+    #[arg(value_name = "NAME")]
+    name: String,
+    /// The plane's settings file, whose database is used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+}
+
+/// The `login-tokens list` options.
+#[derive(Debug, Args)]
+struct LoginTokensListArgs {
+    /// The plane's settings file, whose database is used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
 }
 
 /// The `cla` options.
@@ -1313,6 +1388,7 @@ fn main() -> ExitCode {
         }) => run_project_setup_landing(args),
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
         Command::Cla(ClaArgs { action }) => run_cla(action),
+        Command::LoginTokens(LoginTokensArgs { action }) => run_login_tokens(action),
         Command::Tool(ToolArgs {
             action: ToolAction::FileTickets(args),
         }) => run_file_tickets(args),
@@ -1503,6 +1579,56 @@ fn run_secret_set(args: SecretSetArgs) -> ExitCode {
         &config.secret_store,
         &Tools::default(),
         KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs a `login-tokens` subcommand on the database and the providers of the settings at
+/// `--config`: exit 0 when done, with the token on stdout for `create` and the tokens for
+/// `list`, or one line on stderr and exit 2 for a refusal before the database is reached, 1 for
+/// anything else.
+fn run_login_tokens(action: LoginTokensAction) -> ExitCode {
+    let (config, request) = match action {
+        LoginTokensAction::Create(args) => (
+            args.config,
+            login_tokens::Request::Create {
+                provider: args.provider,
+                name: args.name,
+                expires_in_days: args.expires_in,
+            },
+        ),
+        LoginTokensAction::Revoke(args) => (
+            args.config,
+            login_tokens::Request::Revoke { name: args.name },
+        ),
+        LoginTokensAction::Remove(args) => (
+            args.config,
+            login_tokens::Request::Remove { name: args.name },
+        ),
+        LoginTokensAction::List(args) => (args.config, login_tokens::Request::List),
+    };
+    let name = request.name();
+    let loaded = load_config(&config).and_then(|config| {
+        let database = plane::database_config(&config.database)?;
+        Ok((config.providers, database))
+    });
+    let (providers, database) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("mintswarm-server {name}: {error}");
+            return ExitCode::from(login_tokens::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server {name}: cannot start the runtime");
+        return ExitCode::from(login_tokens::REFUSED);
+    };
+    let code = runtime.block_on(login_tokens::run(
+        &request,
+        &providers,
+        &database,
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),
     ));
@@ -2274,13 +2400,35 @@ impl Stop {
 mod tests {
     use std::process::ExitCode;
 
-    use super::{Cli, MainError, exit_code};
-    use clap::CommandFactory;
+    use super::{Cli, MainError, exit_code, login_tokens};
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory, Parser};
     use mintswarm_server::webhooks::ServeError;
 
     #[test]
     fn command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn login_tokens_create_takes_at_most_the_maximum_expiry() {
+        let args = |days: &str| {
+            Cli::try_parse_from([
+                "mintswarm-server",
+                "login-tokens",
+                "create",
+                "--provider",
+                "token",
+                "--name",
+                "ci",
+                "--expires-in",
+                days,
+            ])
+        };
+        assert!(args("36500").is_ok());
+        let refused = args("36501").expect_err("past the maximum is refused");
+        assert_eq!(refused.kind(), ErrorKind::ValueValidation);
+        assert_eq!(refused.exit_code(), i32::from(login_tokens::REFUSED));
     }
 
     #[test]

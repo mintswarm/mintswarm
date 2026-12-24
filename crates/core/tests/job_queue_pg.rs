@@ -2604,6 +2604,10 @@ const AUTH_RECORDS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261224090506_auth_records.up.sql");
 const AUTH_RECORDS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261224090506_auth_records.down.sql");
+const LOGIN_TOKENS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261224104421_login_tokens.up.sql");
+const LOGIN_TOKENS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261224104421_login_tokens.down.sql");
 
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
@@ -2728,6 +2732,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        LOGIN_TOKENS_DOWN,
+        "the login tokens' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         AUTH_RECORDS_DOWN,
@@ -3000,6 +3010,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     run_migration(&admin, JOB_BOUND_RUN_UP, "the job bound run's up migration").await;
     run_migration(&admin, JOB_HOME_AWAY_UP, "the job home away's up migration").await;
     run_migration(&admin, AUTH_RECORDS_UP, "the auth records' up migration").await;
+    run_migration(&admin, LOGIN_TOKENS_UP, "the login tokens' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3544,6 +3555,27 @@ async fn schema_ready_needs_the_ticket_drafts_table() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_login_tokens_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        LOGIN_TOKENS_DOWN,
+        "the login tokens' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, LOGIN_TOKENS_UP, "the login tokens' up migration").await;
     queue
         .schema_ready()
         .await

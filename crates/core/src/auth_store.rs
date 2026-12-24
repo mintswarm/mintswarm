@@ -1,17 +1,19 @@
 //! The store of the plane's auth records (design #634 §5): identities and their login bindings,
 //! sessions, pre-sessions, host confirmations, accepted ownership states, GitHub links and user
-//! action records, in the tables of migration `auth_records`.
+//! action records, in the tables of migration `auth_records`, and the token login provider's
+//! static login tokens, in the table of migration `login_tokens` ([`login_tokens`]).
 //!
 //! - **Transactions.** Every function runs in the caller's [`PgTx`](crate::ext::PgTx), under
 //!   its answer limit, so a GitHub link, its token entry in the SecretStore and the rows written
 //!   beside them commit or roll back together.
 //! - **Uniqueness.** One login binding per provider and subject, at most one link per identity,
-//!   a GitHub user id linked to at most one identity per tenant, and one session per token
-//!   hash. A write that breaks one is [`AuthStoreError::Conflict`] naming its rule.
+//!   a GitHub user id linked to at most one identity per tenant, one session per token hash,
+//!   and one static login token per name and per token hash. A write that breaks one is
+//!   [`AuthStoreError::Conflict`] naming its rule.
 //! - **Tenant.** Only `github_links` carries a tenant, which the caller passes in from its
 //!   [`Tenancy`](crate::ext::Tenancy).
-//! - **Hashes.** A session token, a pre-session's key and a host confirmation's code are held
-//!   only as their SHA-256 ([`TokenHash`]), never as the value.
+//! - **Hashes.** A session token, a static login token, a pre-session's key and a host
+//!   confirmation's code are held only as their SHA-256 ([`TokenHash`]), never as the value.
 //! - **auth.v1 names.** The client kind, the link state and the action kind are stored as their
 //!   auth.v1 value names and parsed with the generated `from_str_name` on write and on read. A
 //!   name that is not one, or the `*_UNSPECIFIED` name, is [`AuthStoreError::UnknownName`].
@@ -40,6 +42,7 @@ pub mod identities;
 pub mod links;
 #[cfg(all(test, feature = "pg-tests"))]
 mod links_test;
+pub mod login_tokens;
 mod names;
 #[cfg(test)]
 mod names_test;
@@ -70,6 +73,10 @@ pub enum Uniqueness {
     LinkGitHubUser,
     /// One session per token hash.
     SessionToken,
+    /// One static login token per name, across the installation.
+    LoginTokenName,
+    /// One static login token per token hash.
+    LoginTokenHash,
 }
 
 impl Uniqueness {
@@ -80,6 +87,8 @@ impl Uniqueness {
             "github_links_pkey" => Some(Self::LinkIdentity),
             "github_links_tenant_github_user_key" => Some(Self::LinkGitHubUser),
             "sessions_token_hash_key" => Some(Self::SessionToken),
+            "login_tokens_pkey" => Some(Self::LoginTokenName),
+            "login_tokens_token_hash_key" => Some(Self::LoginTokenHash),
             _ => None,
         }
     }
@@ -92,6 +101,8 @@ impl std::fmt::Display for Uniqueness {
             Self::LinkIdentity => "at most one GitHub link per identity",
             Self::LinkGitHubUser => "one identity per GitHub user id in a tenant",
             Self::SessionToken => "one session per token hash",
+            Self::LoginTokenName => "one login token per name",
+            Self::LoginTokenHash => "one login token per token hash",
         })
     }
 }

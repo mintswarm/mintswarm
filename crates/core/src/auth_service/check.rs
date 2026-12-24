@@ -1,0 +1,241 @@
+//! The session check: the per-request check of a gRPC call's Bearer session token, which every
+//! guarded handler calls first.
+//!
+//! [`SessionCheck::authenticate`] reads `authorization: Bearer <token>`, hashes the token and, in
+//! one [`PgTx`], finds the session by that hash, checks its session limits
+//! ([`Session::validity`]), its identity, which must exist and not be disabled, and its login
+//! provider's per-request admission ([`LoginProviders::admit`]). It writes `last_seen` only when
+//! the stored one is [`LAST_SEEN_DEBOUNCE`] old or older, then commits. A missing or malformed
+//! header, an unknown session, a session no longer valid, a disabled identity, a provider no
+//! longer served and a refused admission are all `UNAUTHENTICATED`, each with a fixed message;
+//! a database failure is `UNAVAILABLE`.
+//!
+//! [`SessionCheck::authorise`] adds a [`Right`] the caller must hold, `PERMISSION_DENIED` when
+//! it does not.
+//!
+//! No token reaches a log, a `Debug` output or a `Status`.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use deadpool_postgres::Pool;
+use mintswarm_domain::auth::{Identity, Session, TokenHash};
+use tonic::Status;
+use tonic::metadata::MetadataMap;
+
+use super::providers::{AdmitError, LoginProviders};
+use crate::auth_store::{AuthStoreError, identities, sessions};
+use crate::ext::PgTx;
+
+/// How old the stored `last_seen` must be before a request writes it again: 60 seconds, so most
+/// requests only read.
+pub const LAST_SEEN_DEBOUNCE: Duration = Duration::from_secs(60);
+
+/// The clock the session check, the login RPCs and the token login provider read; tests inject
+/// their own.
+pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// The system clock, read to the whole microsecond, the precision the auth records keep.
+pub fn system_clock() -> Clock {
+    Arc::new(|| micros(SystemTime::now()))
+}
+
+/// `at` with its sub-microsecond part dropped.
+fn micros(at: SystemTime) -> SystemTime {
+    match at.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(since) => {
+            SystemTime::UNIX_EPOCH
+                + Duration::from_micros(u64::try_from(since.as_micros()).unwrap_or(u64::MAX))
+        }
+        Err(_) => at,
+    }
+}
+
+/// The caller of a guarded RPC: its session, as the check found it, and its identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The caller's session; its `last_seen` is the one the check left stored.
+    pub session: Session,
+    /// The session's identity, which is not disabled.
+    pub identity: Identity,
+}
+
+/// A right an RPC requires of its caller.
+pub trait Right {
+    /// Whether `caller` holds the right.
+    fn held_by(&self, caller: &Caller) -> bool;
+}
+
+/// Why a request's session is refused; each case has its fixed message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    NoHeader,
+    Malformed,
+    Unknown,
+    Invalid,
+    Disabled,
+    NotServed,
+    NotAdmitted,
+}
+
+impl Refusal {
+    fn status(self) -> Status {
+        Status::unauthenticated(match self {
+            Self::NoHeader => "the call carries no session",
+            Self::Malformed => "the authorization metadata is not a Bearer session token",
+            Self::Unknown => "the session is not known",
+            Self::Invalid => "the session is revoked or expired",
+            Self::Disabled => "the session's identity is disabled",
+            Self::NotServed => "the session's login provider is not served",
+            Self::NotAdmitted => "the session's login provider no longer admits it",
+        })
+    }
+}
+
+/// The `UNAVAILABLE` status of a failed database call; it names no record.
+pub(super) fn database_unavailable() -> Status {
+    Status::unavailable("the plane's database failed")
+}
+
+/// The status of a failed auth store call: `UNAVAILABLE` for a failed transaction, `INTERNAL`
+/// for a record the store cannot read.
+pub(super) fn store_status(error: &AuthStoreError) -> Status {
+    match error {
+        AuthStoreError::Tx(_) | AuthStoreError::LockTimeout => database_unavailable(),
+        AuthStoreError::UnknownName { .. }
+        | AuthStoreError::Conflict(_)
+        | AuthStoreError::Unrepresentable { .. }
+        | AuthStoreError::Corrupt { .. } => Status::internal("an auth record is unreadable"),
+    }
+}
+
+/// The session check, over the plane's database and the served login providers.
+#[derive(Clone)]
+pub struct SessionCheck {
+    pool: Pool,
+    providers: Arc<LoginProviders>,
+    clock: Clock,
+}
+
+impl fmt::Debug for SessionCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCheck")
+            .field("providers", &self.providers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionCheck {
+    /// The check over `pool`, admitting through `providers` and reading time from `clock`.
+    pub fn new(pool: Pool, providers: Arc<LoginProviders>, clock: Clock) -> Self {
+        Self {
+            pool,
+            providers,
+            clock,
+        }
+    }
+
+    /// The caller of a request with `metadata`.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for a missing, malformed, unknown, invalid or no longer admitted
+    /// session, and for a disabled identity; `UNAVAILABLE` when the database fails.
+    pub async fn authenticate(&self, metadata: &MetadataMap) -> Result<Caller, Status> {
+        let hash = bearer_hash(metadata).map_err(Refusal::status)?;
+        let now = (self.clock)();
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|_| database_unavailable())?;
+        match self.check(&tx, &hash, now).await {
+            Ok(Ok(caller)) => {
+                tx.commit().await.map_err(|_| database_unavailable())?;
+                Ok(caller)
+            }
+            Ok(Err(refusal)) => {
+                // Nothing was written; a failed rollback closes the connection.
+                let _ = tx.rollback().await;
+                Err(refusal.status())
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(store_status(&error))
+            }
+        }
+    }
+
+    /// The caller of a request with `metadata`, which must hold `right`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionCheck::authenticate`], and `PERMISSION_DENIED` when the caller lacks `right`.
+    pub async fn authorise(
+        &self,
+        metadata: &MetadataMap,
+        right: &impl Right,
+    ) -> Result<Caller, Status> {
+        let caller = self.authenticate(metadata).await?;
+        if right.held_by(&caller) {
+            Ok(caller)
+        } else {
+            Err(Status::permission_denied(
+                "the session lacks the right this call needs",
+            ))
+        }
+    }
+
+    /// The session of `hash` and its identity at `now`, read in `tx`, with `last_seen` written
+    /// when it is [`LAST_SEEN_DEBOUNCE`] old or older.
+    async fn check(
+        &self,
+        tx: &PgTx,
+        hash: &TokenHash,
+        now: SystemTime,
+    ) -> Result<Result<Caller, Refusal>, AuthStoreError> {
+        let Some(mut session) = sessions::find_by_token_hash(tx, hash).await? else {
+            return Ok(Err(Refusal::Unknown));
+        };
+        if session.validity(now).is_err() {
+            return Ok(Err(Refusal::Invalid));
+        }
+        let identity = match identities::find(tx, &session.identity).await? {
+            Some(identity) if !identity.disabled => identity,
+            _ => return Ok(Err(Refusal::Disabled)),
+        };
+        match self.providers.admit(tx, &session, now).await {
+            Ok(()) => {}
+            Err(AdmitError::NotServed) => return Ok(Err(Refusal::NotServed)),
+            Err(AdmitError::NoToken | AdmitError::Token(_)) => {
+                return Ok(Err(Refusal::NotAdmitted));
+            }
+            Err(AdmitError::Store(error)) => return Err(error),
+        }
+        let since = now
+            .duration_since(session.last_seen)
+            .unwrap_or(Duration::ZERO);
+        if since >= LAST_SEEN_DEBOUNCE {
+            sessions::touch(tx, &session.id, now).await?;
+            session.last_seen = now;
+        }
+        Ok(Ok(Caller { session, identity }))
+    }
+}
+
+/// The hash of the Bearer session token of `metadata`'s `authorization`.
+fn bearer_hash(metadata: &MetadataMap) -> Result<TokenHash, Refusal> {
+    let mut value = metadata
+        .get("authorization")
+        .ok_or(Refusal::NoHeader)?
+        .clone();
+    value.set_sensitive(true);
+    let text = value.to_str().map_err(|_| Refusal::Malformed)?;
+    let (scheme, token) = text.split_once(' ').ok_or(Refusal::Malformed)?;
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || token.is_empty()
+        || token.contains(|c: char| c.is_ascii_whitespace())
+    {
+        return Err(Refusal::Malformed);
+    }
+    Ok(TokenHash::of(token.as_bytes()))
+}

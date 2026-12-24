@@ -7,9 +7,10 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
     ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, DEFAULT_ADMIN_WINDOW,
-    GitHubLink, HostConfirmation, Identity, LinkStateName, LoginBinding, ONE_TIME_LIFETIME,
-    OneTimeRefusal, OwnershipChanges, PreSession, PreSessionPurpose, SecretRef, Session,
-    SessionInvalid, SessionLimits, TokenHash, absolute_expiry,
+    GitHubLink, HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken,
+    LoginTokenRefusal, ONE_TIME_LIFETIME, OneTimeRefusal, OwnershipChanges, PreSession,
+    PreSessionPurpose, SecretRef, Session, SessionInvalid, SessionLimits, TokenHash,
+    absolute_expiry,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
@@ -360,4 +361,63 @@ fn admin_window_purpose() {
     session.admin_purpose = Some(purpose("a"));
     assert!(session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &purpose("a")));
     assert!(!session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &purpose("b")));
+}
+
+fn login_token() -> LoginToken {
+    LoginToken {
+        name: "ci".to_owned(),
+        provider: ProviderId("token".to_owned()),
+        token_hash: TokenHash::of(b"static token"),
+        created_at: t0(),
+        expires_at: t0() + 90 * DAY,
+        revoked_at: None,
+    }
+}
+
+#[test]
+fn login_token_round_trips_and_redacts_its_hash() {
+    let token = login_token();
+    round_trip(&token);
+    let debug = format!("{token:?}");
+    assert!(debug.contains("TokenHash([redacted])"));
+    assert!(!debug.contains("static token"));
+}
+
+#[test]
+fn login_token_admits_its_sessions_until_expiry() {
+    let token = login_token();
+    assert_eq!(token.admits(t0(), t0()), Ok(()));
+    assert_eq!(token.admits(t0() + HOUR, t0() + 90 * DAY - MINUTE), Ok(()));
+    assert_eq!(
+        token.admits(t0(), t0() + 90 * DAY),
+        Err(LoginTokenRefusal::Expired)
+    );
+}
+
+#[test]
+fn login_token_refuses_sessions_older_than_itself() {
+    let token = login_token();
+    assert_eq!(
+        token.admits(t0() - Duration::from_micros(1), t0()),
+        Err(LoginTokenRefusal::Newer)
+    );
+    assert_eq!(token.admits(t0(), t0() + MINUTE), Ok(()));
+}
+
+#[test]
+fn login_token_refusal_order() {
+    let revoked = LoginToken {
+        revoked_at: Some(t0() + HOUR),
+        ..login_token()
+    };
+    assert_eq!(
+        revoked.admits(t0() - HOUR, t0() + 90 * DAY),
+        Err(LoginTokenRefusal::Revoked)
+    );
+    assert_eq!(
+        login_token().admits(t0() - HOUR, t0() + 90 * DAY),
+        Err(LoginTokenRefusal::Expired)
+    );
+    let error: &dyn std::error::Error = &LoginTokenRefusal::Newer;
+    assert!(!error.to_string().is_empty());
 }

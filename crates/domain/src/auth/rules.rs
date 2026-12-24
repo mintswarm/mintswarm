@@ -1,5 +1,5 @@
-//! The session limits, the one-time lifetime of pre-sessions and host confirmations, and the
-//! admin window rule.
+//! The session limits, the one-time lifetime of pre-sessions and host confirmations, the admin
+//! window rule, and the per-request admission of a static login token's sessions.
 //!
 //! Every rule takes `now` and its limits, so the server config can set them per provider.
 //! Elapsed time saturates at zero when `now` is earlier than the stored instant, so a clock
@@ -8,7 +8,7 @@
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use super::{AdminPurpose, HostConfirmation, PreSession, Session};
+use super::{AdminPurpose, HostConfirmation, LoginToken, PreSession, Session};
 
 /// How long a session may stay unused by default: 24 hours.
 pub const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -201,6 +201,61 @@ impl HostConfirmation {
         }
         if now >= self.expires_at {
             return Err(OneTimeRefusal::Expired);
+        }
+        Ok(())
+    }
+}
+
+/// Why a static login token no longer admits a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginTokenRefusal {
+    /// The token was revoked.
+    Revoked,
+    /// The token reached its expiry.
+    Expired,
+    /// The token was created after the session, so the session belongs to an earlier token of
+    /// the same name.
+    Newer,
+}
+
+impl fmt::Display for LoginTokenRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Revoked => "login token revoked",
+            Self::Expired => "login token expired",
+            Self::Newer => "login token created after the session",
+        })
+    }
+}
+
+impl std::error::Error for LoginTokenRefusal {}
+
+impl LoginToken {
+    /// Whether the token admits, at `now`, a session created at `session_created_at`. The checks
+    /// run in this order and the first that matches is returned:
+    ///
+    /// 1. [`LoginTokenRefusal::Revoked`] when `revoked_at` is set;
+    /// 2. [`LoginTokenRefusal::Expired`] when `now` is at or after `expires_at`;
+    /// 3. [`LoginTokenRefusal::Newer`] when `created_at` is after `session_created_at`, so a
+    ///    token removed and created again under the same name does not revive the sessions of
+    ///    the earlier one.
+    ///
+    /// # Errors
+    ///
+    /// The first [`LoginTokenRefusal`] that matches.
+    pub fn admits(
+        &self,
+        session_created_at: SystemTime,
+        now: SystemTime,
+    ) -> Result<(), LoginTokenRefusal> {
+        if self.revoked_at.is_some() {
+            return Err(LoginTokenRefusal::Revoked);
+        }
+        if now >= self.expires_at {
+            return Err(LoginTokenRefusal::Expired);
+        }
+        if self.created_at > session_created_at {
+            return Err(LoginTokenRefusal::Newer);
         }
         Ok(())
     }

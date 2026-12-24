@@ -4,8 +4,9 @@
 //! listen address. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
-//! Control API's `ObserveService`, `ControlService` and `IntakeService`, all over gRPC, and the
-//! Control API and the watch's `Subscribe` over HTTP JSON too, through `mintswarm_transcode`.
+//! Control API's `ObserveService`, `ControlService` and `IntakeService` and the
+//! `mintswarm.auth.v1.AuthService`, all over gRPC, and the Control API, the watch's `Subscribe`
+//! and the `AuthService`'s annotated routes over HTTP JSON too, through `mintswarm_transcode`.
 //! Only after that does it start the plane under its leader lock. So every instance, standby or
 //! leader, receives from its start, and ingests and serves the API once the stores open;
 //! Postgres coordinates them.
@@ -79,8 +80,9 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use mintswarm_config::{GithubStatusSettings, PlaneConfig, QueueSettings, Trust};
+use mintswarm_config::{GithubStatusSettings, PlaneConfig, ProviderSettings, QueueSettings, Trust};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
+use mintswarm_core::auth_service::AuthServiceImpl;
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
@@ -119,7 +121,7 @@ use mintswarm_core::watch::{
     keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
-use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::ids::{ProjectId, ProviderId};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::time::format_rfc3339_utc;
@@ -129,6 +131,7 @@ use mintswarm_github::{
     AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
     TokenClient, TokenError, Tools, app_jwt, plane_installation_permissions, read_key,
 };
+use mintswarm_proto::auth::v1::auth_service_server::AuthServiceServer;
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
@@ -1032,7 +1035,8 @@ pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitH
     .with_liveness(Timings::default().lease)
 }
 
-/// The Control API's services the API listener serves beside the watch.
+/// The Control API's services and the `mintswarm.auth.v1.AuthService` the API listener serves
+/// beside the watch.
 #[derive(Debug, Clone)]
 pub struct ApiServices {
     /// The reads.
@@ -1042,6 +1046,9 @@ pub struct ApiServices {
     /// The ticket drafts, the ticket search and the ticket submits, filed through the keeper's
     /// filers.
     pub intake: IntakeService,
+    /// The login providers, the login RPCs and the session RPCs, each guarded RPC behind the
+    /// session check.
+    pub auth: AuthServiceImpl,
 }
 
 /// The Control API's services over `queue`'s pool: [`observe_service`]; the `ControlService`
@@ -1049,14 +1056,17 @@ pub struct ApiServices {
 /// granting and renewing a console session's leases for [`control::session_lease`], and naming
 /// URLs on `git`; and the `IntakeService` over the same queue, checking ticket drafts against
 /// the settings of `admission`, searching the tickets of the work-item DAG, with URLs on `git`,
-/// and filing submitted tickets through `filers`.
+/// and filing submitted tickets through `filers`; and the `mintswarm.auth.v1.AuthService` over
+/// the same queue's pool, serving the token login providers of `providers`.
 pub fn api_services(
     queue: PgJobQueue,
     admission: ProjectAdmission,
     git: GitHost,
     filers: KeeperFilers,
+    providers: &BTreeMap<ProviderId, ProviderSettings>,
 ) -> ApiServices {
     ApiServices {
+        auth: AuthServiceImpl::new(queue.pool().clone(), providers),
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
         intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
         control: ControlService::new(
@@ -1073,7 +1083,9 @@ pub fn api_services(
 /// `ObserveService`, `ControlService` and `IntakeService` over gRPC and over HTTP JSON at their
 /// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client`
 /// header as metadata and answers only web pages of the listener's own origin and of the allowed
-/// ones.
+/// ones. With them it also answers `AuthService` over gRPC: `ListProviders` and the login RPCs
+/// answer without a session and the others need one, and `ListProviders` also answers over HTTP
+/// JSON at `GET /v1/auth/providers`.
 pub struct ApiListener {
     listener: TcpListener,
     origins: Vec<AllowedOrigin>,
@@ -1147,7 +1159,8 @@ async fn serve_api<S: WatchLog + 'static>(
         routes = routes
             .add_service(ObserveServiceServer::new(services.observe))
             .add_service(ControlServiceServer::new(services.control))
-            .add_service(IntakeServiceServer::new(services.intake));
+            .add_service(IntakeServiceServer::new(services.intake))
+            .add_service(AuthServiceServer::new(services.auth));
     }
     let pool = mintswarm_proto::descriptor_pool()
         .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
@@ -2187,7 +2200,8 @@ async fn serve_plane(
     let services = {
         let admission = admission.clone();
         let git = config.github.git.clone();
-        async move { api_services(open_reads.await, admission, git, filers) }
+        let providers = config.providers.clone();
+        async move { api_services(open_reads.await, admission, git, filers, &providers) }
     };
     let mut host = tokio::spawn(host_when_open(
         open,
