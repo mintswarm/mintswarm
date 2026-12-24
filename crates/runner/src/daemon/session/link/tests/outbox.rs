@@ -702,3 +702,48 @@ async fn a_sender_that_cannot_read_the_store_ends_its_generation() {
     let _sent = accept(&link, 1, limits(100, 1024 * 1024), 0);
     wait_until(&link, ended_lost).await;
 }
+
+#[tokio::test]
+async fn a_skipped_seq_is_left_out_and_a_resend_sends_it() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(
+        &tmp.path().join("runner"),
+        SystemClock,
+        OutboxMode::Suppressed,
+    )
+    .unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let log = super::harness::Log::default();
+    let link = Link::new(
+        LinkSettings {
+            plane_address: "http://127.0.0.1:9".to_owned(),
+            call_timeout: Duration::from_secs(1),
+            push_guard: Duration::from_secs(40),
+            store: Some(Arc::clone(&store)),
+            tokens: None,
+            blobs: None,
+        },
+        None,
+        log.shared(),
+    );
+    report_all(&link, numbered(1..=3)).await;
+    let mut sent = accept(&link, 1, limits(100, 1024 * 1024), 0);
+    assert_eq!(seqs_of(&mut sent, 3).await, [1, 2, 3]);
+
+    link.skip_seq_once(4);
+    report_all(&link, numbered(4..=5)).await;
+    assert_eq!(seqs_of(&mut sent, 1).await, [5], "seq 4 is left out");
+    assert!(no_frame(&mut sent).await);
+
+    dispatch(
+        &link,
+        1,
+        connect_response::Body::Resend(wire::Resend { from: 4 }),
+    );
+    assert_eq!(next_frame(&mut sent).await, stored_frame(&store, 4, 5));
+    assert!(
+        log.text().contains("the plane asks to resend from seq 4"),
+        "{}",
+        log.text()
+    );
+}

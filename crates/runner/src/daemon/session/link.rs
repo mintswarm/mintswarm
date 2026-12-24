@@ -136,7 +136,15 @@
 //! first: the lease may be lost. Unfenced requests are never guarded.
 //!
 //! The log names only states, the plane's URL, counts, request ids and error classes: never a
-//! token or another secret value.
+//! token or another secret value. Every `Resend` is logged with its seq before the sender acts on
+//! it.
+//!
+//! # Test seams
+//!
+//! Two seams are compiled only for tests, never into a release binary: each stream counts the
+//! `HeartbeatAck`s its reader read while it was current, and [`Link::skip_seq_once`] makes the
+//! sender leave one seq out of its next frame, as a runner that skips a seq would, until the
+//! plane's `Resend` asks for it.
 
 mod blobs;
 mod codec;
@@ -338,6 +346,9 @@ struct Stream {
     pending: Pending,
     /// Its reader task.
     reader: Option<JoinHandle<()>>,
+    /// The `HeartbeatAck`s its reader read while it was current: a test seam.
+    #[cfg(test)]
+    heartbeat_acks: u64,
 }
 
 /// The link's state behind its mutex, never held across an `.await`.
@@ -402,6 +413,9 @@ struct Shared {
     appended: watch::Sender<u64>,
     /// The uploader of the blobs the outbox's events name.
     uploads: blobs::Uploads,
+    /// The seq the sender leaves out of its next frame once: a test seam.
+    #[cfg(test)]
+    skip: Mutex<Option<u64>>,
 }
 
 /// The runner's link with the plane; see the module docs.
@@ -440,6 +454,8 @@ impl Link {
                 fallback_epoch: Uuid::now_v7().to_string(),
                 appended,
                 uploads: blobs::Uploads::default(),
+                #[cfg(test)]
+                skip: Mutex::new(None),
             }),
         }
     }
@@ -753,6 +769,17 @@ impl Link {
     pub(super) fn send_capabilities(&self, update: wire::CapabilitiesUpdate) {
         self.shared
             .send(connect_request::Body::Capabilities(update));
+    }
+
+    /// Makes the sender leave `seq` out of its next frame, once, as a runner that skips a seq
+    /// would: a test seam, compiled only for tests.
+    #[cfg(test)]
+    pub(super) fn skip_seq_once(&self, seq: u64) {
+        *self
+            .shared
+            .skip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(seq);
     }
 
     /// Closes the link: the current generation ends as lost, its stream is dropped, its waiting
@@ -1124,6 +1151,8 @@ impl Shared {
                 presented: token.map(|token| token.secret().clone()),
                 pending: Pending::default(),
                 reader: Some(reader),
+                #[cfg(test)]
+                heartbeat_acks: 0,
             });
         }
         match tokio::time::timeout(call_timeout, acked).await {
@@ -1234,7 +1263,11 @@ impl Shared {
             }
             Body::HeartbeatAck(_) => {
                 let mut state = self.lock();
-                if state.stream_of(number).is_some() {
+                if let Some(_stream) = state.stream_of(number) {
+                    #[cfg(test)]
+                    {
+                        _stream.heartbeat_acks += 1;
+                    }
                     let now = Instant::now();
                     state.confirmed = Some(now);
                     state.last_heartbeat_ack = Some(now);
@@ -1287,6 +1320,10 @@ impl Shared {
                 None
             }
             Body::Resend(resend) => {
+                self.log(format_args!(
+                    "the plane asks to resend from seq {}",
+                    resend.from
+                ));
                 self.signal(number, Signal::Resend(resend.from));
                 None
             }
