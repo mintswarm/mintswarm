@@ -2599,6 +2599,12 @@ const JOB_HOME_AWAY_UP: &str =
 const JOB_HOME_AWAY_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261223175542_job_home_away.down.sql");
 
+/// The migration that adds the auth records' tables.
+const AUTH_RECORDS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261224090506_auth_records.up.sql");
+const AUTH_RECORDS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261224090506_auth_records.down.sql");
+
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
 const UNDO_PIPELINE_RUNS: &str = include_str!("../operations/undo_pipeline_runs.sql");
@@ -2722,6 +2728,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        AUTH_RECORDS_DOWN,
+        "the auth records' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         JOB_HOME_AWAY_DOWN,
@@ -2987,6 +2999,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     run_migration(&admin, SECRET_STORE_UP, "the SecretStore's up migration").await;
     run_migration(&admin, JOB_BOUND_RUN_UP, "the job bound run's up migration").await;
     run_migration(&admin, JOB_HOME_AWAY_UP, "the job home away's up migration").await;
+    run_migration(&admin, AUTH_RECORDS_UP, "the auth records' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
