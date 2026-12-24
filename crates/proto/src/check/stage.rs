@@ -462,7 +462,9 @@ fn status_rule(status: StageStatus, questions: &[Question]) -> Vec<QuestionViola
 ///    `""x""` reads as `"x"`;
 /// 4. trimmed again;
 /// 5. every run of white space read as one ASCII space;
-/// 6. each character lower-cased with [`char::to_lowercase`].
+/// 6. each character lower-cased with [`char::to_lowercase`], Unicode's simple
+///    lowercase mapping rather than full case folding, so `Straße` and
+///    `STRASSE` stay apart.
 pub fn normalise_label(label: &str) -> String {
     let composed: String = label.nfc().collect();
     let trimmed = composed.trim();

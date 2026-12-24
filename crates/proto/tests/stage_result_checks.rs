@@ -776,6 +776,20 @@ fn label_clash() {
 }
 
 #[test]
+fn labels_are_lower_cased_not_case_folded() {
+    let q = with_options(
+        QuestionShape::One,
+        vec![labelled("a", "Straße"), labelled("b", "STRASSE")],
+    );
+    let accepted = result(StageStatus::NeedsInput, vec![q.clone()]).receive();
+    assert!(accepted.is_ok(), "{accepted:?}");
+    assert_eq!(named(&q, "strasse"), Some("b"));
+    assert_eq!(named(&q, "STRASSE"), Some("b"));
+    assert_eq!(named(&q, "straße"), Some("a"));
+    assert_eq!(normalise_label("STRASSE"), "strasse");
+}
+
+#[test]
 fn label_clash_on_yes_no() {
     let q = with_options(
         QuestionShape::YesNo,
