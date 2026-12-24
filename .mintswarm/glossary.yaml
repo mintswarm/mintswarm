@@ -3783,3 +3783,13 @@ terms:
     see: ["SecretStore"]
     refs: ["crates/core/src/ext/secret_store.rs"]
     symbols: ["SecretRef", "SecretEntry"]
+
+  - term: "option label"
+    definition: >-
+      The name a question option carries, by which a person or a reply names that option, never
+      its id. It is non-empty, holds no semicolon and no line break, and is unique within its
+      question after normalisation.
+    kind: "project"
+    see: ["question set"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
+    symbols: ["QuestionOption"]
