@@ -90,7 +90,7 @@ pub(super) fn collect(facts: &Facts<'_>) -> Collected {
 
 /// The index of each reviewer's deciding review: their latest submitted one in a deciding
 /// state, by `submitted_at`, the later in host order on a tie.
-pub(in crate::keeper) fn deciding(reviews: &[Review]) -> Vec<usize> {
+pub(crate) fn deciding(reviews: &[Review]) -> Vec<usize> {
     let mut latest: Vec<usize> = Vec::new();
     for (index, review) in reviews.iter().enumerate() {
         let Some(at) = review.submitted_at.as_deref() else {

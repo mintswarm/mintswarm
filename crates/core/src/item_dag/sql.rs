@@ -457,6 +457,12 @@ pub(super) const PULLS_OF_ITEMS: &str = concat!(
      ORDER BY repository COLLATE \"C\", number"
 );
 
+/// The repository and number of each pull row of project `$1` linked to issue `$2` whose number
+/// is `$3`, by repository in byte order.
+pub(super) const PULLS_LINKED_TO_ITEM: &str = "SELECT repository, number \
+     FROM mintswarm.item_dag_pulls WHERE project_id = $1 AND item_issue = $2 AND number = $3 \
+     ORDER BY repository COLLATE \"C\"";
+
 /// A page of the pull rows of project `$1`, newest `updated_at` first, rows without one last,
 /// then by repository in byte order and number; at most `$11`. The filters are `$2`
 /// repositories, `$3` phases, `$4` the linked issue in the tracker repository `$12`, `$5`
@@ -529,6 +535,7 @@ const ALL: &[&str] = &[
     OUTGOING_OF,
     INCOMING_OF,
     PULLS_OF_ITEMS,
+    PULLS_LINKED_TO_ITEM,
     PULLS_PAGE,
     PULL_ONE,
     NODES_OF,

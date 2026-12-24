@@ -307,6 +307,19 @@ impl PgJobQueue {
         })
     }
 
+    /// The record of the interaction of `job`, with its outcome; `None` for a job that is gone
+    /// or has no record.
+    pub(crate) async fn interaction_of_job_in(
+        tx: &LockedTx,
+        job: &JobId,
+    ) -> Result<Option<InteractionRecord>, PgJobQueueError> {
+        let Ok(key) = job_key(job) else {
+            return Ok(None);
+        };
+        let row = tx.query_opt(sql::INTERACTION_OF_JOB, &[&key]).await?;
+        row.map_or(Ok(None), |row| rows::interaction(&row, 0))
+    }
+
     /// Releases the lease of `fence` and keeps its job open, with its attempts, last executor,
     /// assigned runner, payload and `rerun`, and logs the attempt as suspended with `usage`. It
     /// writes no edge: whoever opens the interaction the job waits for writes it, and a job that
