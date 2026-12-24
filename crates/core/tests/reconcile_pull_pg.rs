@@ -527,6 +527,15 @@ impl PullReads for Limited {
         Err(LimitedError)
     }
 
+    async fn read_branch_head(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        _branch: BranchName,
+    ) -> Result<RevId, LimitedError> {
+        Err(LimitedError)
+    }
+
     async fn read_codeowners(
         &self,
         _repository: &str,

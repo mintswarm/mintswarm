@@ -24,8 +24,8 @@
 //!    linked to an item, [`observed::observe`] ends the item's open `approve_pr` call for the
 //!    pull request when its reviews decide it, through the engine writer in a locked transaction
 //!    of its own, with the ending `observed`. Without an open call it reads nothing more;
-//!    otherwise it reads the CODEOWNERS file at the candidate's base, the changed files and each
-//!    reviewer's role. The run's usage names what it did under `observed`: `none`, the outcome,
+//!    otherwise it reads the head of the pull request's base branch, the CODEOWNERS file at that
+//!    commit, the changed files and each reviewer's role. The run's usage names what it did under `observed`: `none`, the outcome,
 //!    or the writer's refusal. A failed read fails the attempt as in step 2, and a failed answer
 //!    fails it, with the pull row committed; the retry runs the job again, which ends the call
 //!    once.
@@ -39,7 +39,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::hosting::CodeOwnersFile;
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{self, PullFacts, PullKey, PullRow, pull_diff};
 use mintswarm_domain::item_dag::{Depth, ItemKey};
@@ -48,6 +48,7 @@ use mintswarm_domain::tracker::{
     ChangedFile, CodeOwners, Collaborators, Login, PullDetail, RepoRole, RequestedReviewers,
     Review, Reviews,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Job, JobScope, NewJob, NewJobScope, ServiceScope,
@@ -97,6 +98,14 @@ pub trait PullReads: Send + Sync {
         pr: PrNumber,
     ) -> impl Future<Output = Result<RequestedReviewers, Self::Error>> + Send;
 
+    /// The commit at the head of `branch`, as [`RepoReads::branch_head`] reads it.
+    fn read_branch_head(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        branch: BranchName,
+    ) -> impl Future<Output = Result<RevId, Self::Error>> + Send;
+
     /// The CODEOWNERS file in force at the full commit id `rev`, as
     /// [`CodeOwners::read_codeowners`] reads it.
     fn read_codeowners(
@@ -125,8 +134,8 @@ pub trait PullReads: Send + Sync {
 
 impl<T> PullReads for TrackerReads<T>
 where
-    T: Reviews + CodeOwners + Collaborators,
-    T::Error: ReadFailure,
+    T: Reviews + CodeOwners + Collaborators + RepoReads,
+    T::Error: ReadFailure + From<RepoReadError>,
 {
     type Error = T::Error;
 
@@ -155,6 +164,15 @@ where
         pr: PrNumber,
     ) -> Result<RequestedReviewers, T::Error> {
         self.tracker.read_requested_reviewers(pr).await
+    }
+
+    async fn read_branch_head(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        branch: BranchName,
+    ) -> Result<RevId, T::Error> {
+        Ok(self.tracker.branch_head(&branch).await?)
     }
 
     async fn read_codeowners(
@@ -218,10 +236,12 @@ impl<R> Clone for ReconcilePull<R> {
 
 /// What the reads outside the lock found.
 enum Read {
-    /// The pull request's facts, with its head and its reviews as read.
+    /// The pull request's facts, with its base branch, its head and its reviews as read.
     Facts {
         /// The facts the row is written from.
         facts: Box<PullFacts>,
+        /// The pull request's base branch.
+        base: BranchName,
         /// The pull request's head.
         head: RevId,
         /// Its reviews, in host order.
@@ -310,7 +330,12 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
         };
         let read = self.read(&key, &settings).await?;
         let observed_reads = match &read {
-            Read::Facts { head, reviews, .. } => Some((head.clone(), reviews.clone())),
+            Read::Facts {
+                base,
+                head,
+                reviews,
+                ..
+            } => Some((base.clone(), head.clone(), reviews.clone())),
             Read::Gone => None,
         };
         let tx = self
@@ -324,12 +349,13 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             .await
             .map_err(|_| AttemptFailure::failed())?;
         let mut usage = json!({ "pull": written.outcome });
-        if let (Some(calls), Some(item), Some((head, reviews))) =
+        if let (Some(calls), Some(item), Some((base, head, reviews))) =
             (calls, &written.item, &observed_reads)
         {
             let reviewed = Reviewed {
                 key: &key,
                 item,
+                base,
                 head,
                 reviews,
             };
@@ -387,6 +413,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             .ok_or_else(AttemptFailure::failed)?;
         Ok(Read::Facts {
             facts: Box::new(facts),
+            base: detail.base,
             head: detail.head,
             reviews,
         })

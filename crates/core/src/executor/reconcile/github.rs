@@ -10,19 +10,20 @@
 //! without its comments. The pull reads use the same clients, one per code repository, and so
 //! does the sweep's [`PullListing`], which lists a code repository's open or closed pull
 //! requests. The reads of an open `approve_pr` call's reviewers use them too: the changed files and
-//! each reviewer's role with the read-only token, and the CODEOWNERS file with one that may also
-//! read the repository's contents.
+//! each reviewer's role with the read-only token, the head of the base branch with the repository
+//! reads' token, and the CODEOWNERS file with one that may also read the repository's contents.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mintswarm_domain::field::FieldError;
-use mintswarm_domain::hosting::CodeOwnersFile;
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     ChangedFile, Dependency, Direction, Issue, LabelSetters, Login, ParentIssue, PullDetail,
     RepoRole, RequestedReviewers, Review,
 };
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
     FieldClient, GitHubReads, GitHubRepoReads, PullState, PullSummary, ReadError, Token, TokenError,
 };
@@ -237,6 +238,28 @@ impl<T: InstallationTokens> PullReads for GitHubReconcileReads<T> {
     ) -> Result<RequestedReviewers, GitHubTrackerError> {
         let (client, token) = self.client(repository, settings).await?;
         Ok(client.read_requested_reviewers(&token, pr).await?)
+    }
+
+    /// An invalid branch name is refused as [`RepoReadError::InvalidBranch`] before a token is
+    /// minted.
+    async fn read_branch_head(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        branch: BranchName,
+    ) -> Result<RevId, GitHubTrackerError> {
+        if !BranchName::is_valid(&branch.0) {
+            return Err(RepoReadError::InvalidBranch.into());
+        }
+        let (client, _) = self
+            .clients(repository, settings)
+            .map_err(ReadError::Transport)?;
+        let (owner, repo) = split(repository);
+        let token = self
+            .tokens
+            .token(owner, repo, &GitHubRepoReads::permissions())
+            .await?;
+        Ok(client.repo_reads(&token).branch_head(&branch).await?)
     }
 
     async fn read_codeowners(

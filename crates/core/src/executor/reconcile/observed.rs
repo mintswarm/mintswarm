@@ -34,6 +34,7 @@ use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{Login, RepoRole, Review, is_bot};
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::approver::{self, Approver};
 
 use super::pull::PullReads;
@@ -200,12 +201,15 @@ pub(crate) fn decide<'a>(
     })
 }
 
-/// The pull row [`observe`] runs for: its key, its linked item, its head and its reviews.
+/// The pull row [`observe`] runs for: its key, its linked item, its base branch, its head and
+/// its reviews.
 pub(crate) struct Reviewed<'a> {
     /// The pull row's key.
     pub(crate) key: &'a PullKey,
     /// The item the row is linked to.
     pub(crate) item: &'a ItemKey,
+    /// The pull request's base branch.
+    pub(crate) base: &'a BranchName,
     /// The pull request's head.
     pub(crate) head: &'a RevId,
     /// Its reviews, in host order.
@@ -226,8 +230,8 @@ pub(crate) enum ObserveError<E> {
 /// usage: `none`, or what [`ReviewedCalls::answer`] gives.
 ///
 /// It asks `calls` for the call first and reads nothing more without one. Otherwise it reads the
-/// CODEOWNERS file at the candidate's base, the changed files and the role of each review author
-/// who is not a bot, builds the approval groups, and on a decision answers the call as
+/// head of the pull request's base branch and the CODEOWNERS file at that commit, as the keeper
+/// merges by, the changed files and the role of each review author who is not a bot, builds the approval groups, and on a decision answers the call as
 /// `observed`, by the review's author through the client `tracker`, with the review's body as
 /// the text when it is not blank and the review's URL.
 pub(crate) async fn observe<R: PullReads>(
@@ -239,6 +243,7 @@ pub(crate) async fn observe<R: PullReads>(
     let Reviewed {
         key,
         item,
+        base,
         head,
         reviews,
     } = reviewed;
@@ -255,8 +260,12 @@ pub(crate) async fn observe<R: PullReads>(
         return Ok("none".to_owned());
     };
     let repository = key.repository();
+    let base_rev = reads
+        .read_branch_head(repository, settings, base.clone())
+        .await
+        .map_err(ObserveError::Read)?;
     let owners = reads
-        .read_codeowners(repository, settings, RevId(candidate.base.clone()))
+        .read_codeowners(repository, settings, base_rev)
         .await
         .map_err(ObserveError::Read)?
         .map(|file| codeowners::parse(&file.text).rules)

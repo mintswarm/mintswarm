@@ -46,8 +46,13 @@ const HEAD: &str = "1111111111111111111111111111111111111111";
 const BASE: &str = "2222222222222222222222222222222222222222";
 /// Another commit.
 const OTHER: &str = "3333333333333333333333333333333333333333";
-/// `ann` owns `src/`, `bob` owns `docs/`.
+/// The head of the base branch, `master`, ahead of the candidate's base.
+const TIP: &str = "4444444444444444444444444444444444444444";
+/// The CODEOWNERS file at [`TIP`]: `ann` owns `src/`, `bob` owns `docs/`.
 const CODEOWNERS: &str = "/src/ @ann\n/docs/ @bob\n";
+/// The CODEOWNERS file at the candidate's base, which the keeper does not merge by: `bob` owns
+/// `src/`.
+const BASE_CODEOWNERS: &str = "/src/ @bob\n";
 /// A time before any call opens.
 const EARLIER: &str = "2001-01-01T00:00:00Z";
 /// A time after every call opens.
@@ -232,15 +237,17 @@ fn changed(paths: &[&str]) -> Vec<ChangedFile> {
 /// The tracker reads, counting the reads only an open call makes.
 struct Counting {
     reads: TrackerReads<FakeTracker>,
+    heads: AtomicUsize,
     codeowners: AtomicUsize,
     changed: AtomicUsize,
     permissions: AtomicUsize,
 }
 
 impl Counting {
-    /// How many CODEOWNERS, changed-file and permission reads were made.
+    /// How many branch-head, CODEOWNERS, changed-file and permission reads were made.
     fn extra(&self) -> usize {
-        self.codeowners.load(Ordering::SeqCst)
+        self.heads.load(Ordering::SeqCst)
+            + self.codeowners.load(Ordering::SeqCst)
             + self.changed.load(Ordering::SeqCst)
             + self.permissions.load(Ordering::SeqCst)
     }
@@ -275,6 +282,18 @@ impl PullReads for Counting {
     ) -> Result<RequestedReviewers, Self::Error> {
         self.reads
             .read_requested_reviewers(repository, settings, pr)
+            .await
+    }
+
+    async fn read_branch_head(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        branch: BranchName,
+    ) -> Result<RevId, Self::Error> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        self.reads
+            .read_branch_head(repository, settings, branch)
             .await
     }
 
@@ -347,13 +366,16 @@ impl Observing {
         tx.commit().await.expect("the transaction commits");
         let tracker = Arc::new(FakeTracker::new(login("mintswarm-dev-bee[bot]")));
         tracker.add_pull(pull_at(HEAD));
-        tracker.put_file(&RevId(BASE.to_owned()), "CODEOWNERS", CODEOWNERS);
+        tracker.set_branch_head(&BranchName("master".to_owned()), RevId(TIP.to_owned()));
+        tracker.put_file(&RevId(TIP.to_owned()), "CODEOWNERS", CODEOWNERS);
+        tracker.put_file(&RevId(BASE.to_owned()), "CODEOWNERS", BASE_CODEOWNERS);
         tracker.set_changed_files(&PrNumber(PR), changed(&["src/a.rs"]));
         for name in ["ann", "bob", "cid"] {
             tracker.set_role(login(name), RepoRole::Write);
         }
         let reads = Arc::new(Counting {
             reads: TrackerReads::new(Arc::clone(&tracker)),
+            heads: AtomicUsize::new(0),
             codeowners: AtomicUsize::new(0),
             changed: AtomicUsize::new(0),
             permissions: AtomicUsize::new(0),
@@ -608,6 +630,28 @@ async fn an_approval_leaving_a_group_open_leaves_the_call_open() {
     observing.reviews(vec![review(1, "ann", "APPROVED", HEAD, LATER)]);
     let done = observing.reconcile().await.expect("the run succeeds");
     stays_open(&observing, &done).await;
+}
+
+#[tokio::test]
+async fn the_codeowners_file_at_the_base_branch_head_decides() {
+    let observing = Observing::at_call(OPENED).await;
+    observing.reviews(vec![review(1, "bob", "APPROVED", HEAD, LATER)]);
+    let stale = observing.reconcile().await.expect("the run succeeds");
+    stays_open(&observing, &stale).await;
+
+    let moved = "5555555555555555555555555555555555555555";
+    observing
+        .tracker
+        .put_file(&RevId(moved.to_owned()), "CODEOWNERS", BASE_CODEOWNERS);
+    observing
+        .tracker
+        .set_branch_head(&BranchName("master".to_owned()), RevId(moved.to_owned()));
+    let done = observing.reconcile().await.expect("the run succeeds");
+
+    assert_eq!(done.usage["observed"], "approve");
+    let outcomes = observing.outcomes().await;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].3, "bob");
 }
 
 #[tokio::test]
