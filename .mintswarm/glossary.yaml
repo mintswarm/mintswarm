@@ -3772,3 +3772,14 @@ terms:
     kind: "project"
     refs: ["crates/domain/src/landing_kinds.rs"]
     symbols: ["CandidateData"]
+
+  - term: "secret entry"
+    aliases: ["SecretStore entry"]
+    definition: >-
+      A named, versioned value in the SecretStore, such as an App's private key or a GitHub
+      link's refresh token; each write adds a version, a read gives the newest, and settings
+      point at it by its name.
+    kind: "project"
+    see: ["SecretStore"]
+    refs: ["crates/core/src/ext/secret_store.rs"]
+    symbols: ["SecretRef", "SecretEntry"]
