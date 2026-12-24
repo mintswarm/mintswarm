@@ -29,7 +29,8 @@ use crate::runs::DocumentFacts;
 /// `edit`.
 const HEAD: &str = "version: 1\nagents:\n  coder: {}\n  editor: { capabilities: [edit] }\nartefacts:\n  plan: { frontmatter: { builtin: plan_data } }\n";
 
-/// The program `definitions` compiles to, after [`HEAD`], with `approve` as a tracker action.
+/// The program `definitions` compiles to, after [`HEAD`], with `approve` and `approve_pr` as
+/// tracker actions.
 pub(super) fn program(definitions: &str) -> CompiledProgram {
     let text = format!("{HEAD}{definitions}");
     let path = "pipelines/p.yaml".to_owned();
@@ -46,7 +47,7 @@ pub(super) fn program(definitions: &str) -> CompiledProgram {
     };
     compile(
         input,
-        &LoadContext::default().with_tracker_actions(["approve"]),
+        &LoadContext::default().with_tracker_actions(["approve", "approve_pr"]),
     )
     .unwrap_or_else(|errors| panic!("the program compiles: {errors:#?}"))
 }
