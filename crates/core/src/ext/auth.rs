@@ -8,6 +8,7 @@
 //! credential.
 
 use std::future::Future;
+use std::time::SystemTime;
 
 use mintswarm_domain::ids::ProviderId;
 use mintswarm_proto::auth::v1::{BeginLoginRequest, CompleteLoginRequest, begin_login_response};
@@ -20,6 +21,9 @@ pub struct VerifiedSubject {
     pub subject: String,
     /// The name to show for the person, which a new identity takes.
     pub display_name: String,
+    /// The verified credential's own expiry, such as a static login token's, when it has one.
+    /// The plane caps the absolute expiry of the session it opens at this time.
+    pub expires_at: Option<SystemTime>,
 }
 
 /// Why a provider did not begin or complete a login. No case carries a credential.
