@@ -24,6 +24,7 @@ mintswarm-github = { path = "../github" }
 mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
 prost = { workspace = true }
+ring = { workspace = true }
 rustix = { workspace = true, features = ["process"], optional = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -42,5 +43,6 @@ mintswarm-config = { path = "../config", features = ["test-fixtures"] }
 mintswarm-github = { path = "../github", features = ["test-fixtures"] }
 mintswarm-rules = { path = "../rules", features = ["test-fixtures"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "test-util"] }
 tower = { workspace = true }

@@ -11,7 +11,7 @@ mintswarm-server serve --config mintswarm.yaml
 `--config` defaults to `mintswarm.yaml` in the current directory; `mintswarm-server serve --help` lists the other options and their defaults. On start, `serve`:
 
 1. loads the settings and refuses a `development_runner` project with no code repository, a zero retention bound, and two projects that name one repository, in any role, with an error naming both, then builds the client of GitHub's status page with the `github_status` settings;
-2. loads the webhook secret, as `webhooks` does (see [The webhook secret](#the-webhook-secret)), and with `--log` opens the delivery log, as `webhooks` does: in append mode, created if absent, in a directory that must exist;
+2. loads the webhook secret, as `webhooks` does (see [The webhook secret](#the-webhook-secret)), then opens the SecretStore from `secret_store`, before it connects or binds anything, and exits 1 with one line naming `secret_store.key` when the key cannot be read or is not the base64 of 32 bytes, and with `--log` opens the delivery log, as `webhooks` does: in append mode, created if absent, in a directory that must exist;
 3. binds `listen` and `--api-listen`, and prints `mintswarm-server serve: listening on http://<addr>` and `mintswarm-server serve: serving the API on http://<addr>` on stderr, and with `--log` `mintswarm-server serve: appending deliveries to <path>`; with `development_runner` set, it also binds its `listen`, prints `mintswarm-server serve: serving the development RunnerService on http://<addr>` and serves it there (see [The development runner](#the-development-runner)), and without it binds nothing more;
 4. starts receiving webhooks on `listen`, and waits for the watch log's tables, trying every second, then ingests and prunes, and once the job queue's tables exist too, serves the watch and the Control API on `--api-listen` (see [Webhooks and the watch](#webhooks-and-the-watch));
 5. takes the leader lock, a Postgres session advisory lock held on a connection of its own;
@@ -177,7 +177,7 @@ apps:                           # optional: the installation's GitHub Apps by ro
     id: 103
     client_secret: envoy-client # optional, sign-in only: the SecretStore entry holding its client secret
                                 # private_key is refused here: the sign-in App holds no private key
-secret_store:                   # required: the settings the SecretStore is opened with, checked at load and not read yet
+secret_store:                   # required: the settings serve opens the SecretStore with, at start
   key:                          # required unless MINTSWARM_SECRET_STORE_KEY gives the key: the key-store entry holding the store's key
     store: file                 # required: keychain, secret-service, pass, systemd-creds or file
     service: mintswarm-secret-store   # required: [A-Za-z0-9][A-Za-z0-9._-]*
@@ -209,7 +209,7 @@ bootstrap_operators:            # optional: who may administer the plane before 
 
 `installation`, `providers` and `bootstrap_operators` are checked when the file loads, each refusing an unknown key at its own path; only the webhook warning under [Warnings](#warnings) reads them yet. [The installation settings](../../docs/architecture/authentication.md#the-installation-settings) and [login providers, bootstrap operators and session limits](../../docs/architecture/authentication.md#login-providers-bootstrap-operators-and-session-limits) describe them, and [forwarding GitHub webhooks to a local plane](../../docs/architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane) sets the webhook URLs up for a local plane.
 
-`apps` and `secret_store` are checked when the file loads and nothing reads them yet: minting from the App entries and opening the store from `secret_store` are planned. [App roles and the secret_store settings](../../docs/architecture/authentication.md#app-roles-and-the-secret_store-settings) describes them.
+`apps` and `secret_store` are checked when the file loads. `serve` opens the SecretStore from `secret_store` at start, and exits 1 when its key cannot be read; nothing reads `apps` yet, and minting from the App entries is planned. The key, whether in the entry or in `MINTSWARM_SECRET_STORE_KEY`, is the base64 of exactly 32 random bytes, such as `head -c 32 /dev/urandom | base64` makes. [App roles and the secret_store settings](../../docs/architecture/authentication.md#app-roles-and-the-secret_store-settings) describes them.
 
 `github.api` is the base every REST client of the plane uses: the keeper's trust reads, `reconcile` reads and `pin` host, and the development runner's bee mints. `github.git` is the host of every remote the plane derives, `https://<git>/<owner/name>.git`, and the host the runner registry reads runners' remotes on. It is checked when the file loads: DNS labels of ASCII letters, digits and inner hyphens, 1 to 63 bytes each and at most 253 in all, separated by dots, with an optional port from 1 to 65535 written without a leading zero; anything else, such as `https://git.example.test`, `git.example.test/x`, `user@git.example.test` or `git.example.test:0`, is refused with an error at `github.git`. It is kept and compared in ASCII lower case, with a `:443` port dropped. `ca_file` is the runner's key alone, and refused here. See [GitHub host settings](../../docs/architecture/runner-protocol.md#github-host-settings).
 
@@ -260,6 +260,7 @@ It reads these on the host at run time; none is copied into the repository or an
 Set `~/.config/mintswarm/compose/` up once:
 
 - `keeper-app.json` and `bee-app.json`: copies of the keeper's and the bee's App configs that name the `file` key store, such as `jq '.key_store = "file"' ~/.config/mintswarm/keeper-app.json > ~/.config/mintswarm/compose/keeper-app.json`. Compose sets neither `MSW_KEEPER_CONFIG` nor `MSW_APP_CONFIG`, so `serve` reads them at their default paths: the keeper's for the trust read, the bee's for the development runner, the pipeline pull request rule and intake trust.
+- `keys/mintswarm-secret-store@plane`: the SecretStore's key, which `secret_store.key` below names: the base64 of 32 random bytes, made with `head -c 32 /dev/urandom | base64 > keys/mintswarm-secret-store@plane`, `600` in the `700` `keys` directory, both owned by `MSW_UID`. Without it `serve` exits 1 at start, naming `secret_store.key`.
 - `keys/<keychain_service>@<client_id>`: each App's private key, PEM, named by its App config's `keychain_service` and `client_id`, written with `.mintswarm/dogfood/github/key-store.sh get <keychain_service> <client_id> > keys/<keychain_service>@<client_id>`.
 - `serve.yaml`, the settings, with no `listen` or `database`, which compose sets, and with `secret_store.key`, unless `MINTSWARM_SECRET_STORE_KEY` or its `_FILE` form is set in `serve`'s environment:
 

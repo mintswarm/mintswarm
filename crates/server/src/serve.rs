@@ -15,6 +15,11 @@
 //! sender by the project its repository routes to, and drops and reports a delivery from a
 //! repository no project names.
 //!
+//! Right after it loads the webhook secret, before anything connects or binds, `serve` opens the
+//! SecretStore from the settings' `secret_store` with [`PgSecretStore::open`] and holds it while
+//! it runs. A key that cannot be read, or is not the base64 of 32 bytes, stops it
+//! ([`ServeError::SecretStore`]).
+//!
 //! Before anything connects or binds, `serve` loads the keeper App with [`load_keeper`]: its
 //! config, found as `MSW_KEEPER_CONFIG` names it, and its private key, read once from the key
 //! store the config names, checked by signing an App JWT and then held in the process's memory
@@ -87,6 +92,7 @@ use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull};
 use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
+use mintswarm_core::ext::{OpenError, PgSecretStore};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
@@ -185,6 +191,10 @@ pub enum ServeError {
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
+    /// The SecretStore could not be opened: its key cannot be read, or is not the base64 of 32
+    /// bytes.
+    #[error("the SecretStore cannot be opened from secret_store.key: {}", chain(.0))]
+    SecretStore(OpenError),
     /// The delivery log could not be opened.
     #[error(transparent)]
     DeliveryLog(webhooks::LogError),
@@ -1859,7 +1869,8 @@ fn start_state_sync(
 /// two projects name, loads the keeper with [`load_keeper`] when there are projects, refusing to
 /// start with [`ServeError::Keeper`] when it cannot and [`needs_keeper`] holds, builds the client
 /// of GitHub's status page from `config.github_status`,
-/// loads the webhook secret, opens the delivery log when one is set, binds the listen address
+/// loads the webhook secret, opens the SecretStore from `config.secret_store`, failing with
+/// [`ServeError::SecretStore`] when its key cannot be read, opens the delivery log when one is set, binds the listen address
 /// and the API listener's and, when [`development_listen`] gives one, the development runner's,
 /// printing one line on stderr for each address bound, serves the development `RunnerService`
 /// there, serves [`routes`] on the listen address, spawns the host task, which waits for the
@@ -1946,6 +1957,14 @@ async fn serve_plane(
     let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
         .await
         .map_err(ServeError::Secret)?;
+    // The link store takes it; nothing reads it yet. Held until `serve_plane` returns.
+    let _secret_store = PgSecretStore::open(
+        &config.secret_store,
+        &Tools::default(),
+        KeyStoreEnv::from_process(),
+    )
+    .await
+    .map_err(ServeError::SecretStore)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
@@ -2899,7 +2918,12 @@ projects:
             .port();
         let config = mintswarm_config::load_plane_config(
             &format!("listen: 127.0.0.1:{port}\ndatabase:\n  url: postgres://127.0.0.1:1/m\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n"),
-            |_| None,
+            // The SecretStore's key, the base64 of 32 bytes, so serve opens its store without
+            // reading the process's own home.
+            |var| {
+                (var == mintswarm_config::SECRET_STORE_KEY_ENV)
+                    .then(|| "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into())
+            },
         )
         .expect("the config loads");
         let settings = ServeSettings {

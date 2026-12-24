@@ -2581,6 +2581,12 @@ const EFFECT_KIND_UP: &str =
 const EFFECT_KIND_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261220143505_effect_service_kind.down.sql");
 
+/// The migration that adds the SecretStore's versioned entries, `secret_versions`.
+const SECRET_STORE_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261223071137_secret_store.up.sql");
+const SECRET_STORE_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261223071137_secret_store.down.sql");
+
 /// The migration that adds the pipeline run a job is bound to.
 const JOB_BOUND_RUN_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261223122944_job_bound_run.up.sql");
@@ -2714,6 +2720,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         JOB_BOUND_RUN_DOWN,
         "the job bound run's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        SECRET_STORE_DOWN,
+        "the SecretStore's down migration",
     )
     .await;
     run_migration(
@@ -2960,6 +2972,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the effect service kind's up migration",
     )
     .await;
+    run_migration(&admin, SECRET_STORE_UP, "the SecretStore's up migration").await;
     run_migration(&admin, JOB_BOUND_RUN_UP, "the job bound run's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
