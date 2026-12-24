@@ -1,6 +1,6 @@
 # Authentication
 
-Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, the settings that name the installation's Apps by role and give the key source of the plane's store of secrets (`secret_store`) and that store in `crates/core`, the installation settings (`installation`: the public origin, each App's webhook URL and the config repository), the login providers, bootstrap operators and session limits, and how to forward GitHub webhooks to a local plane. Planned: the plane side behind the contracts, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
+Logging in to the control plane, its sessions and the GitHub link are defined as contracts in two proto packages. This document describes those contracts as the protos define them, the GitHub write calls in `crates/github` that a person's actions use, the installation permissions of each operation family and the plane's limit on them, the per-action endpoint table in `crates/core`, the envoy's user-token client in `crates/github`, `UserTokenClient`, the settings that name the installation's Apps by role and give the key source of the plane's store of secrets (`secret_store`) and that store in `crates/core`, the installation settings (`installation`: the public origin, each App's webhook URL and the config repository), the login providers, bootstrap operators and session limits, the plane's auth records and their store in `crates/core`, and how to forward GitHub webhooks to a local plane. Planned: the services and RPCs of the plane side behind the contracts, built on those records, and the path that makes those calls as a person (`act-write-path`). The reasoning is in the [authentication design on #634](https://github.com/mintswarm/mintswarm/issues/634/artifacts/3), whose sections the proto comments cite as "§n". Enum values are written in lowercase without their prefix: `open_on_github` stands for `AVAILABILITY_STATE_OPEN_ON_GITHUB`.
 
 ## Packages
 
@@ -216,6 +216,34 @@ When the public origin is a loopback address and an App role has no webhook URL,
 - `oidc:<issuer>#<subject>`: an `http` or `https` issuer and a non-empty subject, split at the first `#`.
 
 Any other entry is refused at load at its index, such as `bootstrap_operators[1]`. An unknown key in any of these sections is refused at its own path, as everywhere else in `mintswarm.yaml`. Only the start-up warning reads them yet. Planned: the sessions and the token provider ([#658](https://github.com/mintswarm/mintswarm/issues/658)), the github provider ([#660](https://github.com/mintswarm/mintswarm/issues/660)), and the sign-in flows built on `public_origin` ([#661](https://github.com/mintswarm/mintswarm/issues/661), [#662](https://github.com/mintswarm/mintswarm/issues/662)).
+
+## The plane's auth records
+
+The plane keeps its auth records in eight tables of schema `mintswarm`, from the migration `auth_records`, and reads and writes them through `core::auth_store` in `crates/core`:
+
+| Table | Holds |
+| --- | --- |
+| `identities` | a person's identity in the plane |
+| `login_bindings` | a login provider's subject bound to an identity |
+| `sessions` | a signed-in session of an identity |
+| `pre_sessions` | the server-side state of one browser flow, single-use and short-lived |
+| `host_confirmations` | a one-time code a host operator confirms an administration action with |
+| `accepted_states` | the accepted ownership state of one branch of a project's repository |
+| `github_links` | an identity's link to a GitHub account, with the reference of its token entry |
+| `user_actions` | one GitHub write the plane makes as a person, distinct from the Control API's `actions` |
+
+A session, a pre-session and a host confirmation hold their token, key or code only as its SHA-256, never the value itself, and a session is found by that hash. The tables hold these uniqueness rules, and a write that breaks one is refused as `AuthStoreError::Conflict`, naming its rule:
+
+- one login binding per provider and subject;
+- at most one GitHub link per identity;
+- a GitHub user id linked to at most one identity within a tenant;
+- one session per token hash.
+
+Only `github_links` carries a tenant, which the caller passes in from its `Tenancy`, so the GitHub user rule holds per tenant.
+
+A session's client kind, a link's state and a user action's action kind are stored as their auth.v1 value names, as text with no constraint on the names. The store checks each name on write and on read, and a name that is not one of its enum's, or its `unspecified` value, is refused as `AuthStoreError::UnknownName`, naming the column.
+
+`links::lock` takes a link's row with `SELECT … FOR UPDATE` and waits for it at most `LINK_LOCK_WAIT`, 5 seconds, which a compile-time assertion keeps at or below the `PgTx` lock wait. A wait that runs out fails as `AuthStoreError::LockTimeout`. Once the lock is held, the transaction's own lock wait applies again. Every store call runs in the caller's `PgTx`, so a link and its entry in the store of secrets commit or roll back together. After a conflict or a lock timeout the transaction is aborted, and the caller rolls it back.
 
 ## Forwarding GitHub webhooks to a local plane
 

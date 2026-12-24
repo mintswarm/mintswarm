@@ -1,0 +1,950 @@
+//! The auth records' store in its caller's `PgTx`: the uniqueness rules of bindings, links and
+//! session token hashes, a session found by its token's hash with the token never stored, the
+//! auth.v1 names refused on write and on read and every value round-tripped, the link row lock's
+//! bounded wait, the single use of pre-sessions and host confirmations, accepted states, and no
+//! pre-session flow value in any error or `Debug` output.
+//!
+//! Runs only with `--features pg-tests` and a local Postgres or container image.
+
+#![cfg(all(test, feature = "pg-tests"))]
+
+use std::time::{Duration, Instant, SystemTime};
+
+use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::auth_store::{
+    AuthStoreError, Consumed, LINK_LOCK_WAIT, Uniqueness, accepted, actions, bindings,
+    host_confirmations, identities, links, pre_sessions, sessions,
+};
+use mintswarm_core::ext::{PgTx, SingleTenant, TenantId};
+use mintswarm_core::migrations;
+use mintswarm_core::queue::LOCK_WAIT_DEFAULT;
+use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_domain::auth::{
+    AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
+    ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, GitHubLink,
+    HostConfirmation, Identity, LinkStateName, LoginBinding, OneTimeRefusal, PreSession,
+    PreSessionPurpose, SecretRef, Session, TokenHash,
+};
+use mintswarm_domain::ids::{
+    ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
+};
+use mintswarm_proto::auth::v1::{ActionKind, ClientKind, LinkState};
+use tokio_postgres::{Client, NoTls};
+
+/// The project the accepted states belong to.
+const PROJECT: &str = "auth-project";
+
+/// A 40-byte session token that no column may hold.
+const TOKEN: &[u8; 40] = b"session-token-marker-0123456789-abcdefgh";
+
+/// The pre-session flow values that no error or `Debug` output may show.
+const STATE: &str = "state-marker-5b1f0c";
+const VERIFIER: &str = "verifier-marker-9d2e47";
+const NONCE: &str = "nonce-marker-3a8c61";
+
+/// A pool on `db`. A checkout waits at most 5 seconds, so a lost permit fails instead of
+/// hanging.
+fn pool_on(db: &TestDatabase) -> Pool {
+    Pool::builder(Manager::new(db.config().clone(), NoTls))
+        .max_size(4)
+        .wait_timeout(Some(Duration::from_secs(5)))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+/// A fresh database with the embedded tree applied and a project, a pool on it and a plain
+/// connection for checks.
+async fn setup() -> (TestDatabase, Pool, Client) {
+    let db = pg::migrated_database(migrations::embedded())
+        .await
+        .expect("the embedded tree applies")
+        .0;
+    let (admin, connection) = db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version, decision_tracker) \
+             VALUES ('{PROJECT}', '{PROJECT}', 1, 1, 'issues'); \
+             INSERT INTO mintswarm.project_trackers \
+             (project_id, tracker_key, kind, locator, role, mapping) \
+             VALUES ('{PROJECT}', 'issues', 'github', 'O/R', 'tracking', 'default');"
+        ))
+        .await
+        .expect("the test database answers");
+    let pool = pool_on(&db);
+    (db, pool, admin)
+}
+
+/// `secs` whole seconds after the epoch, which `timestamptz` keeps exactly.
+fn at(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+/// The time the records are made at.
+fn now() -> SystemTime {
+    at(1_800_000_000)
+}
+
+fn tenant(name: &str) -> TenantId {
+    TenantId(name.to_owned())
+}
+
+fn default_tenant() -> TenantId {
+    tenant(SingleTenant::TENANT)
+}
+
+fn identity(id: &str) -> Identity {
+    Identity {
+        id: IdentityId(id.to_owned()),
+        display_name: format!("person {id}"),
+        created_at: now(),
+        disabled: false,
+    }
+}
+
+fn session(id: &str, identity: &str, token: &[u8], client_kind: &str) -> Session {
+    Session {
+        id: SessionId(id.to_owned()),
+        token_hash: TokenHash::of(token),
+        identity: IdentityId(identity.to_owned()),
+        provider: ProviderId("github".to_owned()),
+        client_kind: ClientKindName(client_kind.to_owned()),
+        host: Some("laptop".to_owned()),
+        created_at: now(),
+        last_seen: at(1_800_000_060),
+        idle_limit: Duration::from_secs(24 * 60 * 60),
+        absolute_expiry: at(1_801_000_000),
+        revoked_at: None,
+        login_fresh_at: Some(now()),
+        admin_window_at: Some(at(1_800_000_030)),
+        admin_purpose: Some(AdminPurpose("settings".to_owned())),
+        admitted_at: Some(now()),
+        interactive: true,
+    }
+}
+
+fn link(identity: &str, github_user: i64, state: &str) -> GitHubLink {
+    GitHubLink {
+        identity: IdentityId(identity.to_owned()),
+        github_user: GitHubUserId(github_user),
+        login: format!("user{github_user}"),
+        app_id: 42,
+        token_ref: SecretRef(format!("github-link/{identity}")),
+        authorised_at: now(),
+        state: LinkStateName(state.to_owned()),
+    }
+}
+
+fn action(id: &str, identity: &str, session: &str, action_kind: &str) -> ActionRecord {
+    ActionRecord {
+        id: ActionId(id.to_owned()),
+        identity: IdentityId(identity.to_owned()),
+        session: SessionId(session.to_owned()),
+        github_user: GitHubUserId(7),
+        action_kind: ActionKindName(action_kind.to_owned()),
+        target: ActionTarget("O/R#12".to_owned()),
+        requested_at: now(),
+        outcome: ActionOutcome::Started,
+        github_object_id: None,
+        echo_delivery_id: None,
+    }
+}
+
+fn pre_session(key: &[u8]) -> PreSession {
+    PreSession {
+        cookie_hash: TokenHash::of(key),
+        purpose: PreSessionPurpose::Login,
+        state: Some(STATE.to_owned()),
+        pkce_verifier: Some(VERIFIER.to_owned()),
+        nonce: Some(NONCE.to_owned()),
+        return_to: Some("/projects".to_owned()),
+        session: None,
+        created_at: now(),
+        used_at: None,
+    }
+}
+
+fn confirmation(code: &[u8], session: &str) -> HostConfirmation {
+    HostConfirmation {
+        code_hash: TokenHash::of(code),
+        session: SessionId(session.to_owned()),
+        purpose: AdminPurpose("settings".to_owned()),
+        created_at: now(),
+        expires_at: HostConfirmation::expiry_for(now()),
+        used_at: None,
+    }
+}
+
+async fn begin(pool: &Pool) -> PgTx {
+    PgTx::begin(pool).await.expect("a transaction begins")
+}
+
+/// Stores `ids` as identities, committed.
+async fn seed_identities(pool: &Pool, ids: &[&str]) {
+    let tx = begin(pool).await;
+    for id in ids {
+        identities::insert(&tx, &identity(id))
+            .await
+            .expect("the identity is stored");
+    }
+    tx.commit().await.expect("the transaction commits");
+}
+
+/// Stores identity `identity` with session `id` of token `token`, committed.
+async fn seed_session(pool: &Pool, identity: &str, id: &str, token: &[u8]) {
+    seed_identities(pool, &[identity]).await;
+    let tx = begin(pool).await;
+    sessions::insert(&tx, &session(id, identity, token, "CLIENT_KIND_WEB"))
+        .await
+        .expect("the session is stored");
+    tx.commit().await.expect("the transaction commits");
+}
+
+/// The rows of `table`.
+async fn count(admin: &Client, table: &str) -> i64 {
+    admin
+        .query_one(&format!("SELECT count(*) FROM mintswarm.{table}"), &[])
+        .await
+        .expect("the table counts its rows")
+        .get(0)
+}
+
+/// Asserts that `result` is [`AuthStoreError::Conflict`] with `rule`.
+fn assert_conflict<T: std::fmt::Debug>(result: Result<T, AuthStoreError>, rule: Uniqueness) {
+    match result {
+        Err(AuthStoreError::Conflict(got)) => assert_eq!(got, rule),
+        other => panic!("expected a conflict of {rule:?}, got {other:?}"),
+    }
+}
+
+/// Asserts that `result` is [`AuthStoreError::UnknownName`] for `column` and `name`.
+fn assert_unknown<T: std::fmt::Debug>(result: Result<T, AuthStoreError>, column: &str, name: &str) {
+    match result {
+        Err(AuthStoreError::UnknownName {
+            column: got_column,
+            name: got_name,
+        }) => {
+            assert_eq!(got_column, column);
+            assert_eq!(got_name, name);
+        }
+        other => panic!("expected UnknownName for {column} {name:?}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_second_binding_with_the_same_provider_and_subject_is_refused() {
+    let (_db, pool, admin) = setup().await;
+    seed_identities(&pool, &["identity-1", "identity-2"]).await;
+    let binding = |provider: &str, identity: &str| LoginBinding {
+        provider: ProviderId(provider.to_owned()),
+        subject: "12345".to_owned(),
+        identity: IdentityId(identity.to_owned()),
+    };
+    let tx = begin(&pool).await;
+    bindings::insert(&tx, &binding("github", "identity-1"))
+        .await
+        .expect("the first binding is stored");
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    assert_conflict(
+        bindings::insert(&tx, &binding("github", "identity-2")).await,
+        Uniqueness::Binding,
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+
+    let tx = begin(&pool).await;
+    bindings::insert(&tx, &binding("token", "identity-2"))
+        .await
+        .expect("the same subject under another provider is stored");
+    let found = bindings::find(&tx, &ProviderId("github".to_owned()), "12345")
+        .await
+        .unwrap();
+    assert_eq!(found, Some(binding("github", "identity-1")));
+    tx.commit().await.expect("the transaction commits");
+    assert_eq!(count(&admin, "login_bindings").await, 2);
+}
+
+#[tokio::test]
+async fn a_second_link_for_an_identity_is_refused() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1"]).await;
+    let tx = begin(&pool).await;
+    links::insert(
+        &tx,
+        &default_tenant(),
+        &link("identity-1", 7, "LINK_STATE_ACTIVE"),
+    )
+    .await
+    .expect("the first link is stored");
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    assert_conflict(
+        links::insert(
+            &tx,
+            &default_tenant(),
+            &link("identity-1", 8, "LINK_STATE_ACTIVE"),
+        )
+        .await,
+        Uniqueness::LinkIdentity,
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn a_github_user_linked_to_a_second_identity_in_a_tenant_is_refused() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1", "identity-2"]).await;
+    let tx = begin(&pool).await;
+    links::insert(
+        &tx,
+        &default_tenant(),
+        &link("identity-1", 7, "LINK_STATE_ACTIVE"),
+    )
+    .await
+    .expect("the first link is stored");
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    assert_conflict(
+        links::insert(
+            &tx,
+            &default_tenant(),
+            &link("identity-2", 7, "LINK_STATE_ACTIVE"),
+        )
+        .await,
+        Uniqueness::LinkGitHubUser,
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+
+    let tx = begin(&pool).await;
+    links::insert(
+        &tx,
+        &tenant("other"),
+        &link("identity-2", 7, "LINK_STATE_ACTIVE"),
+    )
+    .await
+    .expect("the same GitHub user is linked in another tenant");
+    let found = links::find_by_github_user(&tx, &default_tenant(), GitHubUserId(7))
+        .await
+        .unwrap();
+    assert_eq!(found, Some(link("identity-1", 7, "LINK_STATE_ACTIVE")));
+    let found = links::find_by_github_user(&tx, &tenant("other"), GitHubUserId(7))
+        .await
+        .unwrap();
+    assert_eq!(found, Some(link("identity-2", 7, "LINK_STATE_ACTIVE")));
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn a_session_is_found_by_the_hash_of_its_token_and_the_token_is_never_stored() {
+    let (_db, pool, admin) = setup().await;
+    seed_identities(&pool, &["identity-1"]).await;
+    let stored = session("session-1", "identity-1", TOKEN, "CLIENT_KIND_CLI");
+    let tx = begin(&pool).await;
+    sessions::insert(&tx, &stored)
+        .await
+        .expect("the session is stored");
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    let found = sessions::find_by_token_hash(&tx, &TokenHash::of(TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(found, Some(stored));
+    let other = sessions::find_by_token_hash(&tx, &TokenHash::of(b"another token"))
+        .await
+        .unwrap();
+    assert_eq!(other, None);
+    tx.rollback().await.expect("the transaction rolls back");
+
+    let token_text = std::str::from_utf8(TOKEN).unwrap();
+    let rows = admin
+        .query(
+            "SELECT row_to_json(s)::text, position($1::bytea IN s.token_hash), \
+             s.token_hash = sha256($1::bytea) FROM mintswarm.sessions s",
+            &[&TOKEN.as_slice()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let json: String = rows[0].get(0);
+    assert!(!json.contains(token_text), "{json}");
+    assert_eq!(rows[0].get::<_, i32>(1), 0);
+    assert!(
+        rows[0].get::<_, bool>(2),
+        "token_hash is the token's SHA-256"
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_session_token_hash_is_a_conflict() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let tx = begin(&pool).await;
+    assert_conflict(
+        sessions::insert(
+            &tx,
+            &session("session-2", "identity-1", TOKEN, "CLIENT_KIND_WEB"),
+        )
+        .await,
+        Uniqueness::SessionToken,
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn a_session_is_touched_and_revoked() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let id = SessionId("session-1".to_owned());
+    let tx = begin(&pool).await;
+    assert!(sessions::touch(&tx, &id, at(1_800_000_500)).await.unwrap());
+    assert!(sessions::revoke(&tx, &id, at(1_800_000_600)).await.unwrap());
+    assert!(sessions::revoke(&tx, &id, at(1_800_000_700)).await.unwrap());
+    let missing = SessionId("session-2".to_owned());
+    assert!(!sessions::touch(&tx, &missing, now()).await.unwrap());
+    let found = sessions::find_by_token_hash(&tx, &TokenHash::of(TOKEN))
+        .await
+        .unwrap()
+        .expect("the session is found");
+    assert_eq!(found.last_seen, at(1_800_000_500));
+    assert_eq!(found.revoked_at, Some(at(1_800_000_600)));
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn an_unknown_enum_name_is_refused_on_write() {
+    let (_db, pool, admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    for name in ["NOT_A_NAME", "CLIENT_KIND_UNSPECIFIED"] {
+        let tx = begin(&pool).await;
+        assert_unknown(
+            sessions::insert(&tx, &session("session-2", "identity-1", b"token-2", name)).await,
+            "sessions.client_kind",
+            name,
+        );
+        tx.rollback().await.expect("the transaction rolls back");
+    }
+    for name in ["NOT_A_NAME", "LINK_STATE_UNSPECIFIED"] {
+        let tx = begin(&pool).await;
+        assert_unknown(
+            links::insert(&tx, &default_tenant(), &link("identity-1", 7, name)).await,
+            "github_links.state",
+            name,
+        );
+        tx.rollback().await.expect("the transaction rolls back");
+    }
+    for name in ["NOT_A_NAME", "ACTION_KIND_UNSPECIFIED"] {
+        let tx = begin(&pool).await;
+        assert_unknown(
+            actions::insert(&tx, &action("action-1", "identity-1", "session-1", name)).await,
+            "user_actions.action_kind",
+            name,
+        );
+        tx.rollback().await.expect("the transaction rolls back");
+    }
+
+    // An update checks the state as well.
+    let tx = begin(&pool).await;
+    links::insert(
+        &tx,
+        &default_tenant(),
+        &link("identity-1", 7, "LINK_STATE_ACTIVE"),
+    )
+    .await
+    .unwrap();
+    assert_unknown(
+        links::update(&tx, &link("identity-1", 7, "LINK_STATE_UNSPECIFIED")).await,
+        "github_links.state",
+        "LINK_STATE_UNSPECIFIED",
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+
+    assert_eq!(count(&admin, "sessions").await, 1);
+    assert_eq!(count(&admin, "github_links").await, 0);
+    assert_eq!(count(&admin, "user_actions").await, 0);
+}
+
+#[tokio::test]
+async fn an_unknown_enum_name_is_refused_on_read() {
+    let (_db, pool, admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.sessions (id, token_hash, identity, provider, client_kind, \
+             created_at, last_seen, idle_limit_us, absolute_expiry, interactive) \
+             VALUES ('session-2', sha256('token-2'::bytea), 'identity-1', 'github', \
+             'CLIENT_KIND_PHONE', now(), now(), 1000000, now(), true)",
+            &[],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO mintswarm.github_links (identity, tenant, github_user, login, app_id, \
+             token_ref, authorised_at, state) \
+             VALUES ('identity-1', 'default', 7, 'user7', 42, 'ref', now(), \
+             'LINK_STATE_UNSPECIFIED')",
+            &[],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO mintswarm.user_actions (id, identity, session, github_user, \
+             action_kind, target, requested_at, outcome) \
+             VALUES ('action-1', 'identity-1', 'session-1', 7, 'ACTION_KIND_FLY', 'O/R#1', \
+             now(), 'started')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let tx = begin(&pool).await;
+    assert_unknown(
+        sessions::find_by_token_hash(&tx, &TokenHash::of(b"token-2")).await,
+        "sessions.client_kind",
+        "CLIENT_KIND_PHONE",
+    );
+    let identity = IdentityId("identity-1".to_owned());
+    assert_unknown(
+        links::find(&tx, &identity).await,
+        "github_links.state",
+        "LINK_STATE_UNSPECIFIED",
+    );
+    assert_unknown(
+        links::find_by_github_user(&tx, &default_tenant(), GitHubUserId(7)).await,
+        "github_links.state",
+        "LINK_STATE_UNSPECIFIED",
+    );
+    assert_unknown(
+        links::lock(&tx, &identity).await,
+        "github_links.state",
+        "LINK_STATE_UNSPECIFIED",
+    );
+    assert_unknown(
+        actions::find(&tx, &ActionId("action-1".to_owned())).await,
+        "user_actions.action_kind",
+        "ACTION_KIND_FLY",
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn every_enum_value_round_trips_through_the_store() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-0", "session-0", TOKEN).await;
+    let tx = begin(&pool).await;
+
+    let mut client_kinds = 0;
+    for value in (1..).map_while(|n| ClientKind::try_from(n).ok()) {
+        let name = value.as_str_name();
+        let id = format!("session-{name}");
+        let stored = session(&id, "identity-0", name.as_bytes(), name);
+        sessions::insert(&tx, &stored).await.unwrap();
+        let found = sessions::find_by_token_hash(&tx, &stored.token_hash)
+            .await
+            .unwrap();
+        assert_eq!(found, Some(stored), "{name}");
+        client_kinds += 1;
+    }
+    assert_eq!(client_kinds, 3);
+
+    let mut link_states = 0;
+    for (value, github_user) in (1..).map_while(|n| LinkState::try_from(n).ok()).zip(100..) {
+        let name = value.as_str_name();
+        let id = format!("identity-{name}");
+        identities::insert(&tx, &identity(&id)).await.unwrap();
+        let stored = link(&id, github_user, name);
+        links::insert(&tx, &default_tenant(), &stored)
+            .await
+            .unwrap();
+        let found = links::find(&tx, &stored.identity).await.unwrap();
+        assert_eq!(found, Some(stored), "{name}");
+        link_states += 1;
+    }
+    assert_eq!(link_states, 3);
+
+    let mut action_kinds = 0;
+    for value in (1..).map_while(|n| ActionKind::try_from(n).ok()) {
+        let name = value.as_str_name();
+        let stored = action(&format!("action-{name}"), "identity-0", "session-0", name);
+        actions::insert(&tx, &stored).await.unwrap();
+        let found = actions::find(&tx, &stored.id).await.unwrap();
+        assert_eq!(found, Some(stored), "{name}");
+        action_kinds += 1;
+    }
+    assert_eq!(action_kinds, 18);
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn a_link_and_an_action_record_update_and_a_link_deletes() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let tx = begin(&pool).await;
+    links::insert(
+        &tx,
+        &default_tenant(),
+        &link("identity-1", 7, "LINK_STATE_ACTIVE"),
+    )
+    .await
+    .unwrap();
+    let mut changed = link("identity-1", 7, "LINK_STATE_REFRESH_FAILED");
+    changed.login = "renamed".to_owned();
+    changed.authorised_at = at(1_800_001_000);
+    assert!(links::update(&tx, &changed).await.unwrap());
+    assert_eq!(
+        links::find(&tx, &changed.identity).await.unwrap(),
+        Some(changed.clone())
+    );
+    assert!(links::delete(&tx, &changed.identity).await.unwrap());
+    assert!(!links::delete(&tx, &changed.identity).await.unwrap());
+    assert!(!links::update(&tx, &changed).await.unwrap());
+    assert_eq!(links::find(&tx, &changed.identity).await.unwrap(), None);
+
+    let mut record = action("action-1", "identity-1", "session-1", "ACTION_KIND_COMMENT");
+    actions::insert(&tx, &record).await.unwrap();
+    record.outcome = ActionOutcome::Done;
+    record.github_object_id = Some("IC_kwDO".to_owned());
+    record.echo_delivery_id = Some("delivery-1".to_owned());
+    assert!(actions::update(&tx, &record).await.unwrap());
+    assert_eq!(
+        actions::find(&tx, &record.id).await.unwrap(),
+        Some(record.clone())
+    );
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn an_app_id_above_the_bigint_range_is_unrepresentable() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1"]).await;
+    let mut too_large = link("identity-1", 7, "LINK_STATE_ACTIVE");
+    too_large.app_id = u64::MAX;
+    let tx = begin(&pool).await;
+    assert!(matches!(
+        links::insert(&tx, &default_tenant(), &too_large).await,
+        Err(AuthStoreError::Unrepresentable { .. })
+    ));
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn the_link_lock_waits_at_most_link_lock_wait_and_then_fails_as_a_lock_timeout() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1"]).await;
+    let tx = begin(&pool).await;
+    links::insert(
+        &tx,
+        &default_tenant(),
+        &link("identity-1", 7, "LINK_STATE_ACTIVE"),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.expect("the transaction commits");
+    let identity = IdentityId("identity-1".to_owned());
+
+    let holder = begin(&pool).await;
+    let held = links::lock(&holder, &identity).await.unwrap();
+    assert_eq!(held, Some(link("identity-1", 7, "LINK_STATE_ACTIVE")));
+
+    let waiter = begin(&pool).await;
+    let started = Instant::now();
+    let waited = links::lock(&waiter, &identity).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(waited, Err(AuthStoreError::LockTimeout)),
+        "{waited:?}"
+    );
+    assert!(
+        elapsed >= LINK_LOCK_WAIT - Duration::from_millis(100),
+        "{elapsed:?}"
+    );
+    assert!(
+        elapsed <= LINK_LOCK_WAIT + Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    assert!(elapsed < LOCK_WAIT_DEFAULT, "{elapsed:?}");
+    let error = waited.unwrap_err();
+    assert!(!error.may_have_committed());
+    waiter
+        .rollback()
+        .await
+        .expect("the session survives a lock timeout and rolls back");
+    holder.rollback().await.expect("the holder rolls back");
+}
+
+#[tokio::test]
+async fn consume_takes_a_one_time_record_once_and_then_refuses_it() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let stored = pre_session(b"pre-session key");
+    let code = confirmation(b"123456", "session-1");
+    let tx = begin(&pool).await;
+    pre_sessions::insert(&tx, &stored).await.unwrap();
+    host_confirmations::insert(&tx, &code).await.unwrap();
+    tx.commit().await.expect("the transaction commits");
+
+    let used = at(1_800_000_100);
+    let tx = begin(&pool).await;
+    let taken = pre_sessions::consume(&tx, &stored.cookie_hash, used)
+        .await
+        .unwrap();
+    assert_eq!(
+        taken,
+        Consumed::Taken(PreSession {
+            used_at: Some(used),
+            ..stored.clone()
+        })
+    );
+    let taken = host_confirmations::consume(&tx, &code.code_hash, used)
+        .await
+        .unwrap();
+    assert_eq!(
+        taken,
+        Consumed::Taken(HostConfirmation {
+            used_at: Some(used),
+            ..code.clone()
+        })
+    );
+    tx.commit().await.expect("the transaction commits");
+
+    let later = at(1_800_000_200);
+    let tx = begin(&pool).await;
+    assert_eq!(
+        pre_sessions::consume(&tx, &stored.cookie_hash, later)
+            .await
+            .unwrap(),
+        Consumed::Refused(OneTimeRefusal::Used)
+    );
+    assert_eq!(
+        host_confirmations::consume(&tx, &code.code_hash, later)
+            .await
+            .unwrap(),
+        Consumed::Refused(OneTimeRefusal::Used)
+    );
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn consume_refuses_an_expired_one_time_record() {
+    let (_db, pool, admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let stored = pre_session(b"pre-session key");
+    let code = confirmation(b"123456", "session-1");
+    let tx = begin(&pool).await;
+    pre_sessions::insert(&tx, &stored).await.unwrap();
+    host_confirmations::insert(&tx, &code).await.unwrap();
+    tx.commit().await.expect("the transaction commits");
+
+    let expired = code.expires_at;
+    let tx = begin(&pool).await;
+    assert_eq!(
+        pre_sessions::consume(&tx, &stored.cookie_hash, expired)
+            .await
+            .unwrap(),
+        Consumed::Refused(OneTimeRefusal::Expired)
+    );
+    assert_eq!(
+        host_confirmations::consume(&tx, &code.code_hash, expired)
+            .await
+            .unwrap(),
+        Consumed::Refused(OneTimeRefusal::Expired)
+    );
+    tx.commit().await.expect("the transaction commits");
+    let unused: i64 = admin
+        .query_one(
+            "SELECT (SELECT count(*) FROM mintswarm.pre_sessions WHERE used_at IS NULL) \
+             + (SELECT count(*) FROM mintswarm.host_confirmations WHERE used_at IS NULL)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(unused, 2);
+}
+
+#[tokio::test]
+async fn consume_of_an_unknown_hash_is_missing() {
+    let (_db, pool, _admin) = setup().await;
+    let tx = begin(&pool).await;
+    let hash = TokenHash::of(b"never stored");
+    assert_eq!(
+        pre_sessions::consume(&tx, &hash, now()).await.unwrap(),
+        Consumed::Missing
+    );
+    assert_eq!(
+        host_confirmations::consume(&tx, &hash, now())
+            .await
+            .unwrap(),
+        Consumed::Missing
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn a_concurrent_second_consume_does_not_succeed() {
+    let (_db, pool, admin) = setup().await;
+    let stored = pre_session(b"pre-session key");
+    let tx = begin(&pool).await;
+    pre_sessions::insert(&tx, &stored).await.unwrap();
+    tx.commit().await.expect("the transaction commits");
+
+    let used = at(1_800_000_100);
+    let first = begin(&pool).await;
+    assert!(matches!(
+        pre_sessions::consume(&first, &stored.cookie_hash, used)
+            .await
+            .unwrap(),
+        Consumed::Taken(_)
+    ));
+    let second = begin(&pool).await;
+    let waiting = async {
+        let consumed = pre_sessions::consume(&second, &stored.cookie_hash, used)
+            .await
+            .unwrap();
+        second.rollback().await.expect("the transaction rolls back");
+        consumed
+    };
+    let releasing = async {
+        // Commit the first use only once the second waits for its row lock.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let waits: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waits > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the second consume never waited");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        first.commit().await.expect("the first use commits");
+    };
+    let (consumed, ()) = tokio::join!(waiting, releasing);
+    assert_eq!(consumed, Consumed::Refused(OneTimeRefusal::Used));
+}
+
+#[tokio::test]
+async fn an_accepted_state_upserts_and_round_trips_for_both_origins() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1"]).await;
+    let onboarding = AcceptedState {
+        project: ProjectId(PROJECT.to_owned()),
+        branch: AcceptedBranch::Default,
+        commit: RevId("a".repeat(40)),
+        origin: AcceptanceOrigin::Onboarding {
+            operator: "root".to_owned(),
+        },
+        policy: AcceptancePolicy {
+            changes: mintswarm_domain::auth::OwnershipChanges::Github,
+            bypass_by_owner: false,
+        },
+        drift: None,
+    };
+    let accepted_owners = AcceptedState {
+        branch: AcceptedBranch::Settings,
+        origin: AcceptanceOrigin::AcceptOwners {
+            by: IdentityId("identity-1".to_owned()),
+        },
+        policy: AcceptancePolicy {
+            changes: mintswarm_domain::auth::OwnershipChanges::Reviewed,
+            bypass_by_owner: true,
+        },
+        drift: Some(RevId("b".repeat(40))),
+        ..onboarding.clone()
+    };
+    let project = ProjectId(PROJECT.to_owned());
+    let tx = begin(&pool).await;
+    for state in [&onboarding, &accepted_owners] {
+        accepted::upsert(&tx, state).await.unwrap();
+        assert_eq!(
+            accepted::find(&tx, &project, state.branch).await.unwrap(),
+            Some(state.clone())
+        );
+    }
+    let replaced = AcceptedState {
+        commit: RevId("c".repeat(40)),
+        origin: AcceptanceOrigin::AcceptOwners {
+            by: IdentityId("identity-1".to_owned()),
+        },
+        drift: Some(RevId("d".repeat(40))),
+        ..onboarding.clone()
+    };
+    accepted::upsert(&tx, &replaced).await.unwrap();
+    assert_eq!(
+        accepted::find(&tx, &project, AcceptedBranch::Default)
+            .await
+            .unwrap(),
+        Some(replaced)
+    );
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn no_error_or_debug_output_of_the_pre_session_functions_shows_its_flow_values() {
+    let (_db, pool, _admin) = setup().await;
+    let stored = pre_session(b"pre-session key");
+    let tx = begin(&pool).await;
+    pre_sessions::insert(&tx, &stored).await.unwrap();
+    tx.commit().await.expect("the transaction commits");
+
+    let mut outputs = vec![format!("{stored:?}")];
+    let mut errors = Vec::new();
+    // A second pre-session of the same key.
+    let tx = begin(&pool).await;
+    errors.push(pre_sessions::insert(&tx, &stored).await.unwrap_err());
+    // A statement of an aborted transaction.
+    errors.push(
+        pre_sessions::consume(&tx, &stored.cookie_hash, now())
+            .await
+            .unwrap_err(),
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+    // A pre-session of a session that does not exist.
+    let tx = begin(&pool).await;
+    let orphan = PreSession {
+        cookie_hash: TokenHash::of(b"another key"),
+        session: Some(SessionId("no-such-session".to_owned())),
+        ..stored.clone()
+    };
+    errors.push(pre_sessions::insert(&tx, &orphan).await.unwrap_err());
+    tx.rollback().await.expect("the transaction rolls back");
+
+    let tx = begin(&pool).await;
+    let taken = pre_sessions::consume(&tx, &stored.cookie_hash, now())
+        .await
+        .unwrap();
+    assert!(matches!(taken, Consumed::Taken(_)));
+    outputs.push(format!("{taken:?}"));
+    tx.rollback().await.expect("the transaction rolls back");
+
+    for error in &errors {
+        outputs.push(format!("{error:?}"));
+        let mut source: Option<&dyn std::error::Error> = Some(error);
+        while let Some(current) = source {
+            outputs.push(current.to_string());
+            source = current.source();
+        }
+    }
+    for output in &outputs {
+        for secret in [STATE, VERIFIER, NONCE] {
+            assert!(!output.contains(secret), "{output}");
+        }
+    }
+}
