@@ -229,6 +229,23 @@ impl RepoRoleCache {
         repo_roles::fresh_for_user(tx, user, &self.served, since).await
     }
 
+    /// The entries of `user` still fresh at `now`, read in a transaction of the cache's own.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthStoreError`] when the read fails.
+    pub async fn fresh(
+        &self,
+        user: &GitHubUserId,
+        now: SystemTime,
+    ) -> Result<Vec<(String, RepoRole)>, AuthStoreError> {
+        let tx = PgTx::begin(&self.pool).await.map_err(AuthStoreError::Tx)?;
+        let cached = self.cached(&tx, user, now).await;
+        // A read-only transaction: a failed rollback closes the connection, and nothing is lost.
+        let _ = tx.rollback().await;
+        cached
+    }
+
     /// The served repositories without a fresh entry among `cached`.
     pub fn missing(&self, cached: &[(String, RepoRole)]) -> Vec<String> {
         self.served

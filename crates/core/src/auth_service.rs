@@ -4,8 +4,14 @@
 //!
 //! - **Without a session.** `ListProviders` lists the served providers. `BeginLogin` refuses a
 //!   `client_kind` of `web` or unspecified and an unknown provider with `INVALID_ARGUMENT`, and
-//!   otherwise delegates to the provider. `PollDeviceLogin` is `NOT_FOUND`, since no served
-//!   provider issues a device-flow handle. `CompleteLogin` refuses a bad client kind, an unknown
+//!   otherwise delegates to the provider; a github provider starts its device flow, and answers
+//!   `FAILED_PRECONDITION` when the sign-in App's own settings refuse it, naming the setting, and
+//!   `UNAVAILABLE` when GitHub cannot be reached. `PollDeviceLogin` finds the github device login
+//!   of its handle and polls GitHub at most once: `NOT_FOUND` for an unknown, expired or spent
+//!   handle, `pending` while the flow is pending, `PERMISSION_DENIED` when the person declines or
+//!   admission refuses, `FAILED_PRECONDITION` for the App's own settings, `UNAVAILABLE` when
+//!   GitHub fails, after a grant with a new login needed, and otherwise the session, opened in
+//!   the transaction that deletes the device login. `CompleteLogin` refuses a bad client kind, an unknown
 //!   provider and the wrong credentials case with `INVALID_ARGUMENT`; refused credentials are
 //!   `UNAUTHENTICATED` and a refused login `PERMISSION_DENIED`. It then finds or creates the
 //!   login binding and its identity, refuses a disabled identity with `PERMISSION_DENIED`, mints
@@ -20,10 +26,12 @@
 //! - **Links.** `BeginLink`, `PollDeviceLink`, `CompleteLink`, `Unlink` and `GetLink` call the
 //!   session check, then answer `UNIMPLEMENTED`: the GitHub link is not served yet.
 //!
-//! The session check is in `auth_service/check.rs`, and the served login providers and the
-//! token login provider in `auth_service/providers.rs`.
+//! The session check is in `auth_service/check.rs`, the served login providers and the token
+//! login provider in `auth_service/providers.rs`, the github login provider in
+//! `auth_service/github.rs`, and the RepoRole cache in `auth_service/repo_roles.rs`.
 
 mod check;
+mod github;
 mod providers;
 pub mod repo_roles;
 
@@ -36,18 +44,18 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Pool;
 use mintswarm_config::ProviderSettings;
 use mintswarm_domain::auth::{
-    ClientKindName, Identity, LoginBinding, Session, TokenHash, absolute_expiry,
+    ClientKindName, GitHubSessionFacts, Identity, LoginBinding, Session, TokenHash, absolute_expiry,
 };
 use mintswarm_domain::ids::{IdentityId, ProviderId, SessionId};
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
 use mintswarm_proto::auth::v1::{
     BeginLinkRequest, BeginLinkResponse, BeginLoginRequest, BeginLoginResponse, ClientKind,
     CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
-    GetLinkRequest, GetLinkResponse, GetSessionRequest, GetSessionResponse, ListProvidersRequest,
-    ListProvidersResponse, ListSessionsRequest, ListSessionsResponse, LogoutRequest,
-    LogoutResponse, PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest,
-    PollDeviceLoginResponse, RevokeSessionRequest, RevokeSessionResponse, SessionGrant,
-    UnlinkRequest, UnlinkResponse,
+    DevicePending, GetLinkRequest, GetLinkResponse, GetSessionRequest, GetSessionResponse,
+    ListProvidersRequest, ListProvidersResponse, ListSessionsRequest, ListSessionsResponse,
+    LogoutRequest, LogoutResponse, PollDeviceLinkRequest, PollDeviceLinkResponse,
+    PollDeviceLoginRequest, PollDeviceLoginResponse, RevokeSessionRequest, RevokeSessionResponse,
+    SessionGrant, UnlinkRequest, UnlinkResponse, poll_device_login_response,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types;
@@ -56,9 +64,12 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
-pub use providers::{AdmitError, LoginProviders, ServedProvider, TokenProvider};
+pub use github::{AdmittedLogin, DevicePollError, DevicePollOutcome, GitHubLogin, GitHubProvider};
+pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 
-use crate::auth_store::{AuthStoreError, Uniqueness, bindings, identities, sessions};
+use crate::auth_store::{
+    AuthStoreError, Uniqueness, bindings, device_logins, identities, sessions,
+};
 use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
 use check::{database_unavailable, store_status};
 
@@ -81,18 +92,35 @@ impl std::fmt::Debug for AuthServiceImpl {
 }
 
 impl AuthServiceImpl {
-    /// The service over `pool`, serving the providers of `settings` on the system clock.
+    /// The service over `pool`, serving the token providers of `settings` on the system clock.
     pub fn new(pool: Pool, settings: &BTreeMap<ProviderId, ProviderSettings>) -> Self {
         Self::with_clock(pool, settings, system_clock())
     }
 
-    /// The service over `pool`, serving the providers of `settings`, reading time from `clock`.
+    /// The service over `pool`, serving the token providers of `settings`, reading time from
+    /// `clock`.
     pub fn with_clock(
         pool: Pool,
         settings: &BTreeMap<ProviderId, ProviderSettings>,
         clock: Clock,
     ) -> Self {
-        let providers = Arc::new(LoginProviders::new(settings, &pool, &clock));
+        Self::serving(pool, settings, None, clock)
+    }
+
+    /// The service over `pool`, serving the providers of `settings`, the github ones reading
+    /// GitHub with `github` and left out without it, reading time from `clock`.
+    pub fn serving(
+        pool: Pool,
+        settings: &BTreeMap<ProviderId, ProviderSettings>,
+        github: Option<GitHubLogin>,
+        clock: Clock,
+    ) -> Self {
+        let providers = Arc::new(LoginProviders::new(
+            settings,
+            &pool,
+            &clock,
+            github.as_ref(),
+        ));
         Self {
             check: SessionCheck::new(pool.clone(), providers.clone(), clock.clone()),
             pool,
@@ -115,17 +143,24 @@ impl AuthServiceImpl {
             .ok_or_else(|| Status::invalid_argument("the login provider is not known"))
     }
 
-    /// Opens a session of `subject` with `provider` for `request`, finding or creating its
-    /// login binding and identity, and gives its grant.
+    /// Opens a session of `subject` with `provider` for `login`, finding or creating its login
+    /// binding and identity, and gives its grant. With a device login's handle hash, it deletes
+    /// that device login in the same transaction, and a device login already gone is
+    /// `NOT_FOUND`.
     async fn open_session(
         &self,
         provider: &ServedProvider,
-        request: &CompleteLoginRequest,
-        subject: &VerifiedSubject,
+        login: OpenedLogin<'_>,
     ) -> Result<SessionGrant, Status> {
+        let OpenedLogin {
+            client_kind,
+            host,
+            subject,
+            github,
+            device,
+        } = login;
         let provider_id = provider.id().clone();
         let limits = self.providers.limits(&provider_id).unwrap_or_default();
-        let client_kind = client_kind_name(request.client_kind)?;
         let token = mint_token(&self.random)
             .map_err(|_| Status::internal("no random session token could be made"))?;
         // One retry: a concurrent first login may create the binding first.
@@ -134,6 +169,19 @@ impl AuthServiceImpl {
             let tx = PgTx::begin(&self.pool)
                 .await
                 .map_err(|_| database_unavailable())?;
+            if let Some(hash) = device {
+                match device_logins::consume(&tx, hash).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let _ = tx.rollback().await;
+                        return Err(device_not_found());
+                    }
+                    Err(error) => {
+                        let _ = tx.rollback().await;
+                        return Err(store_status(&error));
+                    }
+                }
+            }
             let identity = match bound_identity(&tx, &provider_id, subject, now).await {
                 Ok(identity) => identity,
                 Err(AuthStoreError::Conflict(Uniqueness::Binding)) if attempt == 0 => {
@@ -156,7 +204,7 @@ impl AuthServiceImpl {
                 identity: identity.id,
                 provider: provider_id.clone(),
                 client_kind: client_kind.clone(),
-                host: Some(request.host.clone()).filter(|host| !host.is_empty()),
+                host: Some(host.to_owned()).filter(|host| !host.is_empty()),
                 created_at: now,
                 last_seen: now,
                 idle_limit: limits.idle,
@@ -167,7 +215,7 @@ impl AuthServiceImpl {
                 admin_purpose: None,
                 admitted_at: Some(now),
                 interactive,
-                github: None,
+                github: github.clone(),
             };
             if let Err(error) = sessions::insert(&tx, &session).await {
                 let _ = tx.rollback().await;
@@ -185,6 +233,21 @@ impl AuthServiceImpl {
             "the login binding changed during the login; try again",
         ))
     }
+}
+
+/// What a session is opened for: the login's client kind, host and verified subject, a github
+/// session's admission facts, and the device login's handle hash for a device-flow login.
+struct OpenedLogin<'a> {
+    client_kind: ClientKindName,
+    host: &'a str,
+    subject: &'a VerifiedSubject,
+    github: Option<GitHubSessionFacts>,
+    device: Option<&'a TokenHash>,
+}
+
+/// The `NOT_FOUND` status of a device-flow handle that is unknown, expired or spent.
+fn device_not_found() -> Status {
+    Status::not_found("the device-flow handle is not known or has expired")
 }
 
 /// No random token could be made: the system's random source failed.
@@ -300,6 +363,16 @@ fn login_refused(error: &AuthError) -> Status {
         }
         AuthError::Refused(_) => Status::permission_denied("the login provider refuses the login"),
         AuthError::Unavailable(_) => Status::unavailable("the login provider is unavailable"),
+        AuthError::Misconfigured(message) => Status::failed_precondition(message.clone()),
+    }
+}
+
+/// The status of a device-flow poll's failure. An `UNAVAILABLE` after GitHub granted says that
+/// a new login is needed.
+fn poll_refused(error: &AuthError) -> Status {
+    match error {
+        AuthError::Unavailable(message) => Status::unavailable(message.clone()),
+        other => login_refused(other),
     }
 }
 
@@ -351,11 +424,64 @@ impl AuthService for AuthServiceImpl {
 
     async fn poll_device_login(
         &self,
-        _request: Request<PollDeviceLoginRequest>,
+        request: Request<PollDeviceLoginRequest>,
     ) -> Result<Response<PollDeviceLoginResponse>, Status> {
-        Err(Status::not_found(
-            "the device-flow handle is not known or has expired",
-        ))
+        let handle = request
+            .into_inner()
+            .handle
+            .map(|handle| handle.value)
+            .unwrap_or_default();
+        if handle.is_empty() {
+            return Err(device_not_found());
+        }
+        let hash = TokenHash::of(handle.as_bytes());
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|_| database_unavailable())?;
+        let found = device_logins::find(&tx, &hash).await;
+        // A read-only transaction: a failed rollback closes the connection, and nothing is lost.
+        let _ = tx.rollback().await;
+        let stored = found
+            .map_err(|error| store_status(&error))?
+            .ok_or_else(device_not_found)?;
+        let Some(provider @ ServedProvider::GitHub(github)) = self.providers.get(&stored.provider)
+        else {
+            return Err(device_not_found());
+        };
+        let (admitted, handle_hash) = match github.poll(&stored, &handle).await {
+            Ok(DevicePollOutcome::Pending) => {
+                return Ok(Response::new(PollDeviceLoginResponse {
+                    result: Some(poll_device_login_response::Result::Pending(
+                        DevicePending {},
+                    )),
+                }));
+            }
+            Ok(DevicePollOutcome::Granted {
+                admitted,
+                handle_hash,
+            }) => (admitted, handle_hash),
+            Err(DevicePollError::NotFound) => return Err(device_not_found()),
+            Err(DevicePollError::Login(error)) => return Err(poll_refused(&error)),
+        };
+        let opened = self
+            .open_session(
+                provider,
+                OpenedLogin {
+                    client_kind: stored.client_kind.clone(),
+                    host: stored.host.as_deref().unwrap_or_default(),
+                    subject: &admitted.subject,
+                    github: Some(admitted.facts.clone()),
+                    device: Some(&handle_hash),
+                },
+            )
+            .await;
+        if opened.is_err() {
+            // GitHub has spent the device code, so the device login goes whatever happened.
+            github.forget_device_login(&handle_hash).await;
+        }
+        Ok(Response::new(PollDeviceLoginResponse {
+            result: Some(poll_device_login_response::Result::Session(opened?)),
+        }))
     }
 
     async fn complete_login(
@@ -376,7 +502,18 @@ impl AuthService for AuthServiceImpl {
             .complete(&request)
             .await
             .map_err(|error| login_refused(&error))?;
-        let grant = self.open_session(provider, &request, &subject).await?;
+        let grant = self
+            .open_session(
+                provider,
+                OpenedLogin {
+                    client_kind: client_kind_name(request.client_kind)?,
+                    host: &request.host,
+                    subject: &subject,
+                    github: None,
+                    device: None,
+                },
+            )
+            .await?;
         Ok(Response::new(CompleteLoginResponse {
             session: Some(grant),
         }))

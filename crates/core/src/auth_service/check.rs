@@ -1,14 +1,17 @@
 //! The session check: the per-request check of a gRPC call's Bearer session token, which every
 //! guarded handler calls first.
 //!
-//! [`SessionCheck::authenticate`] reads `authorization: Bearer <token>`, hashes the token and, in
-//! one [`PgTx`], finds the session by that hash, checks its session limits
-//! ([`Session::validity`]), its identity, which must exist and not be disabled, and its login
-//! provider's per-request admission ([`LoginProviders::admit`]). It writes `last_seen` only when
-//! the stored one is [`LAST_SEEN_DEBOUNCE`] old or older, then commits. A missing or malformed
-//! header, an unknown session, a session no longer valid, a disabled identity, a provider no
-//! longer served and a refused admission are all `UNAUTHENTICATED`, each with a fixed message;
-//! a database failure is `UNAVAILABLE`.
+//! [`SessionCheck::authenticate`] reads `authorization: Bearer <token>` and hashes the token. In
+//! a first [`PgTx`] it finds the session by that hash, checks its session limits
+//! ([`Session::validity`]), its identity, which must exist and not be disabled, and the database
+//! part of its login provider's per-request admission ([`LoginProviders::admit`]), then rolls
+//! back, since it wrote nothing. When only a role read could admit a github session, the role is
+//! read after that transaction has ended ([`LoginProviders::admit_remote`]), so no GitHub call
+//! holds a connection. Last, when the stored `last_seen` is [`LAST_SEEN_DEBOUNCE`] old or older,
+//! a second, short transaction writes it. A missing or malformed header, an unknown session, a
+//! session no longer valid, a disabled identity, a provider no longer served and a refused
+//! admission are all `UNAUTHENTICATED`, each with a fixed message; a database failure, and a
+//! failed role read that leaves the session as it is, are `UNAVAILABLE`.
 //!
 //! [`SessionCheck::authorise`] adds a [`Right`] the caller must hold, `PERMISSION_DENIED` when
 //! it does not.
@@ -24,7 +27,7 @@ use mintswarm_domain::auth::{Identity, Session, TokenHash};
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 
-use super::providers::{AdmitError, LoginProviders};
+use super::providers::{Admission, AdmitError, LoginProviders};
 use crate::auth_store::{AuthStoreError, identities, sessions};
 use crate::ext::PgTx;
 
@@ -141,23 +144,54 @@ impl SessionCheck {
     /// # Errors
     ///
     /// `UNAUTHENTICATED` for a missing, malformed, unknown, invalid or no longer admitted
-    /// session, and for a disabled identity; `UNAVAILABLE` when the database fails.
+    /// session, and for a disabled identity; `UNAVAILABLE` when the database fails, or when the
+    /// role read that alone could admit the session fails.
     pub async fn authenticate(&self, metadata: &MetadataMap) -> Result<Caller, Status> {
         let hash = bearer_hash(metadata).map_err(Refusal::status)?;
         let now = (self.clock)();
         let tx = PgTx::begin(&self.pool)
             .await
             .map_err(|_| database_unavailable())?;
-        match self.check(&tx, &hash, now).await {
-            Ok(Ok(caller)) => {
-                tx.commit().await.map_err(|_| database_unavailable())?;
-                Ok(caller)
+        let checked = self.check(&tx, &hash, now).await;
+        // Nothing was written; a failed rollback closes the connection.
+        let _ = tx.rollback().await;
+        let (mut caller, admission) = match checked {
+            Ok(Ok(checked)) => checked,
+            Ok(Err(refusal)) => return Err(refusal.status()),
+            Err(error) => return Err(store_status(&error)),
+        };
+        if let Admission::NeedsRoleRead { missing } = admission {
+            match self.providers.admit_remote(&caller.session, &missing).await {
+                Ok(()) => {}
+                Err(AdmitError::RoleUnavailable) => {
+                    return Err(Status::unavailable(
+                        "the session's role on the served repositories could not be read",
+                    ));
+                }
+                Err(AdmitError::Store(error)) => return Err(store_status(&error)),
+                Err(AdmitError::NotServed) => return Err(Refusal::NotServed.status()),
+                Err(AdmitError::NotAdmitted | AdmitError::NoToken | AdmitError::Token(_)) => {
+                    return Err(Refusal::NotAdmitted.status());
+                }
             }
-            Ok(Err(refusal)) => {
-                // Nothing was written; a failed rollback closes the connection.
-                let _ = tx.rollback().await;
-                Err(refusal.status())
-            }
+        }
+        let since = now
+            .duration_since(caller.session.last_seen)
+            .unwrap_or(Duration::ZERO);
+        if since >= LAST_SEEN_DEBOUNCE {
+            self.touch(&caller.session, now).await?;
+            caller.session.last_seen = now;
+        }
+        Ok(caller)
+    }
+
+    /// Writes `session`'s `last_seen` as `now`, in a transaction of its own.
+    async fn touch(&self, session: &Session, now: SystemTime) -> Result<(), Status> {
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|_| database_unavailable())?;
+        match sessions::touch(&tx, &session.id, now).await {
+            Ok(_) => tx.commit().await.map_err(|_| database_unavailable()),
             Err(error) => {
                 let _ = tx.rollback().await;
                 Err(store_status(&error))
@@ -185,15 +219,15 @@ impl SessionCheck {
         }
     }
 
-    /// The session of `hash` and its identity at `now`, read in `tx`, with `last_seen` written
-    /// when it is [`LAST_SEEN_DEBOUNCE`] old or older.
+    /// The session of `hash` and its identity at `now`, read in `tx`, with what the database
+    /// part of its admission found.
     async fn check(
         &self,
         tx: &PgTx,
         hash: &TokenHash,
         now: SystemTime,
-    ) -> Result<Result<Caller, Refusal>, AuthStoreError> {
-        let Some(mut session) = sessions::find_by_token_hash(tx, hash).await? else {
+    ) -> Result<Result<(Caller, Admission), Refusal>, AuthStoreError> {
+        let Some(session) = sessions::find_by_token_hash(tx, hash).await? else {
             return Ok(Err(Refusal::Unknown));
         };
         if session.validity(now).is_err() {
@@ -203,22 +237,20 @@ impl SessionCheck {
             Some(identity) if !identity.disabled => identity,
             _ => return Ok(Err(Refusal::Disabled)),
         };
-        match self.providers.admit(tx, &session, now).await {
-            Ok(()) => {}
+        let admission = match self.providers.admit(tx, &session, now).await {
+            Ok(admission) => admission,
             Err(AdmitError::NotServed) => return Ok(Err(Refusal::NotServed)),
-            Err(AdmitError::NoToken | AdmitError::Token(_)) => {
+            Err(
+                AdmitError::NoToken
+                | AdmitError::Token(_)
+                | AdmitError::NotAdmitted
+                | AdmitError::RoleUnavailable,
+            ) => {
                 return Ok(Err(Refusal::NotAdmitted));
             }
             Err(AdmitError::Store(error)) => return Err(error),
-        }
-        let since = now
-            .duration_since(session.last_seen)
-            .unwrap_or(Duration::ZERO);
-        if since >= LAST_SEEN_DEBOUNCE {
-            sessions::touch(tx, &session.id, now).await?;
-            session.last_seen = now;
-        }
-        Ok(Ok(Caller { session, identity }))
+        };
+        Ok(Ok((Caller { session, identity }, admission)))
     }
 }
 
