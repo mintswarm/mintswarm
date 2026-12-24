@@ -4,7 +4,9 @@
 //! bounded wait, the single use of pre-sessions and host confirmations, accepted states, and no
 //! pre-session flow value in any error or `Debug` output; the static login tokens, unique by
 //! name and hash, revoked and removed, found through an identity's binding, with the token never
-//! stored; and the sessions of one identity, newest first.
+//! stored; the sessions of one identity, newest first, and a github session's admission facts;
+//! the device logins, consumed once, with their sealed code redacted; and the RepoRole cache's
+//! entries, fresh by their read time and invalidated one by one.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -15,7 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::auth_store::{
     AuthStoreError, Consumed, LINK_LOCK_WAIT, Uniqueness, accepted, actions, bindings,
-    host_confirmations, identities, links, login_tokens, pre_sessions, sessions,
+    device_logins, host_confirmations, identities, links, login_tokens, pre_sessions, repo_roles,
+    sessions,
 };
 use mintswarm_core::ext::{PgTx, SingleTenant, TenantId};
 use mintswarm_core::migrations;
@@ -24,12 +27,13 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
     ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, GitHubLink,
-    HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken, OneTimeRefusal,
+    GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken, OneTimeRefusal,
     PreSession, PreSessionPurpose, SecretRef, Session, TokenHash,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
 };
+use mintswarm_domain::tracker::RepoRole;
 use mintswarm_proto::auth::v1::{ActionKind, ClientKind, LinkState};
 use tokio_postgres::{Client, NoTls};
 
@@ -128,6 +132,7 @@ fn session(id: &str, identity: &str, token: &[u8], client_kind: &str) -> Session
         admin_purpose: Some(AdminPurpose("settings".to_owned())),
         admitted_at: Some(now()),
         interactive: true,
+        github: None,
     }
 }
 
@@ -1154,5 +1159,248 @@ async fn a_session_is_found_by_id_and_listed_for_its_identity_newest_first() {
             .unwrap(),
         vec![newer, older]
     );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn a_github_sessions_admission_facts_round_trip() {
+    let (_db, pool, admin) = setup().await;
+    seed_identities(&pool, &["identity-1"]).await;
+    let by_organisation = Session {
+        github: Some(GitHubSessionFacts {
+            user: GitHubUserId(583_231),
+            login: "octocat".to_owned(),
+            organisation: Some("acme".to_owned()),
+        }),
+        ..session("session-1", "identity-1", b"token one", "CLIENT_KIND_CLI")
+    };
+    let by_login = Session {
+        github: Some(GitHubSessionFacts {
+            user: GitHubUserId(583_232),
+            login: "hubot".to_owned(),
+            organisation: None,
+        }),
+        ..session("session-2", "identity-1", b"token two", "CLIENT_KIND_CLI")
+    };
+    let tx = begin(&pool).await;
+    for stored in [&by_organisation, &by_login] {
+        sessions::insert(&tx, stored)
+            .await
+            .expect("the session is stored");
+    }
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    for stored in [&by_organisation, &by_login] {
+        assert_eq!(
+            sessions::find(&tx, &stored.id).await.unwrap().as_ref(),
+            Some(stored)
+        );
+    }
+    tx.rollback().await.expect("the transaction rolls back");
+
+    let refused = admin
+        .execute(
+            "UPDATE mintswarm.sessions SET github_login = NULL WHERE id = 'session-1'",
+            &[],
+        )
+        .await;
+    assert!(refused.is_err(), "a user without a login is refused");
+}
+
+/// A device login of handle `handle`, polled next at `next_poll_at`.
+fn device_login(handle: &[u8], next_poll_at: SystemTime) -> device_logins::DeviceLogin {
+    device_logins::DeviceLogin {
+        handle_hash: TokenHash::of(handle),
+        provider: ProviderId("github".to_owned()),
+        client_kind: ClientKindName("CLIENT_KIND_CLI".to_owned()),
+        host: Some("laptop".to_owned()),
+        sealed_code: b"sealed-device-code-marker".to_vec(),
+        nonce: [7; device_logins::NONCE_LEN],
+        interval: Duration::from_secs(5),
+        next_poll_at,
+        expires_at: at(1_800_000_900),
+        created_at: now(),
+    }
+}
+
+#[tokio::test]
+async fn a_device_login_round_trips_is_polled_and_consumed_once() {
+    let (_db, pool, admin) = setup().await;
+    let stored = device_login(b"handle one", at(1_800_000_005));
+    let tx = begin(&pool).await;
+    device_logins::insert(&tx, &stored)
+        .await
+        .expect("the device login is stored");
+    tx.commit().await.expect("the transaction commits");
+
+    let debug = format!("{stored:?}");
+    assert!(!debug.contains("sealed-device-code-marker"), "{debug}");
+    assert!(!debug.contains("115, 101, 97, 108"), "{debug}");
+
+    let tx = begin(&pool).await;
+    assert_eq!(
+        device_logins::find(&tx, &stored.handle_hash).await.unwrap(),
+        Some(stored.clone())
+    );
+    assert_eq!(
+        device_logins::find(&tx, &TokenHash::of(b"another handle"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        device_logins::set_poll(
+            &tx,
+            &stored.handle_hash,
+            at(1_800_000_020),
+            Duration::from_secs(10)
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.expect("the transaction commits");
+
+    let polled = device_logins::DeviceLogin {
+        next_poll_at: at(1_800_000_020),
+        interval: Duration::from_secs(10),
+        ..stored.clone()
+    };
+    let first = begin(&pool).await;
+    let second = begin(&pool).await;
+    assert_eq!(
+        device_logins::consume(&first, &stored.handle_hash)
+            .await
+            .unwrap(),
+        Some(polled)
+    );
+    first.commit().await.expect("the transaction commits");
+    assert_eq!(
+        device_logins::consume(&second, &stored.handle_hash)
+            .await
+            .unwrap(),
+        None,
+        "a second consume finds nothing"
+    );
+    second.commit().await.expect("the transaction commits");
+    assert_eq!(count(&admin, "device_logins").await, 0);
+}
+
+#[tokio::test]
+async fn device_logins_are_deleted_one_by_one_and_once_expired() {
+    let (_db, pool, admin) = setup().await;
+    let tx = begin(&pool).await;
+    let one = device_login(b"handle one", now());
+    let two = device_logins::DeviceLogin {
+        expires_at: at(1_800_002_000),
+        ..device_login(b"handle two", now())
+    };
+    let three = device_login(b"handle three", now());
+    for stored in [&one, &two, &three] {
+        device_logins::insert(&tx, stored)
+            .await
+            .expect("the device login is stored");
+    }
+    assert!(device_logins::delete(&tx, &three.handle_hash).await.unwrap());
+    assert!(!device_logins::delete(&tx, &three.handle_hash).await.unwrap());
+    assert_eq!(
+        device_logins::delete_expired(&tx, at(1_800_000_900))
+            .await
+            .unwrap(),
+        1
+    );
+    tx.commit().await.expect("the transaction commits");
+    assert_eq!(count(&admin, "device_logins").await, 1);
+    let tx = begin(&pool).await;
+    assert!(
+        device_logins::find(&tx, &two.handle_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn repo_roles_are_fresh_by_their_read_time_and_invalidated_one_by_one() {
+    let (_db, pool, admin) = setup().await;
+    let octocat = GitHubUserId(583_231);
+    let hubot = GitHubUserId(583_232);
+    let tx = begin(&pool).await;
+    repo_roles::upsert(&tx, "Acme/Widgets", &octocat, RepoRole::Write, at(1_800_000_000))
+        .await
+        .unwrap();
+    repo_roles::upsert(&tx, "acme/gadgets", &octocat, RepoRole::Triage, at(1_800_000_000))
+        .await
+        .unwrap();
+    repo_roles::upsert(&tx, "acme/widgets", &hubot, RepoRole::Admin, at(1_800_000_000))
+        .await
+        .unwrap();
+    // An upsert replaces the role and its read time.
+    repo_roles::upsert(&tx, "acme/gadgets", &octocat, RepoRole::NoAccess, at(1_800_000_030))
+        .await
+        .unwrap();
+    tx.commit().await.expect("the transaction commits");
+
+    let served = vec!["ACME/widgets".to_owned(), "acme/gadgets".to_owned()];
+    let tx = begin(&pool).await;
+    assert_eq!(
+        repo_roles::fresh_for_user(&tx, &octocat, &served, at(1_799_999_999))
+            .await
+            .unwrap(),
+        vec![
+            ("acme/gadgets".to_owned(), RepoRole::NoAccess),
+            ("acme/widgets".to_owned(), RepoRole::Write),
+        ]
+    );
+    assert_eq!(
+        repo_roles::fresh_for_user(&tx, &octocat, &served, at(1_800_000_000))
+            .await
+            .unwrap(),
+        vec![("acme/gadgets".to_owned(), RepoRole::NoAccess)],
+        "an entry read at the bound is not fresh"
+    );
+    assert!(
+        repo_roles::invalidate(&tx, "Acme/Widgets", &octocat)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo_roles::invalidate(&tx, "acme/widgets", &octocat)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    assert_eq!(
+        repo_roles::fresh_for_user(&tx, &octocat, &served, at(1_799_999_999))
+            .await
+            .unwrap(),
+        vec![("acme/gadgets".to_owned(), RepoRole::NoAccess)]
+    );
+    assert_eq!(
+        repo_roles::fresh_for_user(&tx, &hubot, &served, at(1_799_999_999))
+            .await
+            .unwrap(),
+        vec![("acme/widgets".to_owned(), RepoRole::Admin)],
+        "another user's entry stays"
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+
+    admin
+        .execute(
+            "UPDATE mintswarm.repo_roles SET role = 'owner' WHERE github_user = 583232",
+            &[],
+        )
+        .await
+        .unwrap();
+    let tx = begin(&pool).await;
+    assert!(matches!(
+        repo_roles::fresh_for_user(&tx, &hubot, &served, at(1_799_999_999)).await,
+        Err(AuthStoreError::Corrupt {
+            column: "repo_roles.role"
+        })
+    ));
     tx.rollback().await.expect("the transaction rolls back");
 }

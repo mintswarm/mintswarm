@@ -1,7 +1,9 @@
 //! The store of the plane's auth records (design #634 §5): identities and their login bindings,
 //! sessions, pre-sessions, host confirmations, accepted ownership states, GitHub links and user
-//! action records, in the tables of migration `auth_records`, and the token login provider's
-//! static login tokens, in the table of migration `login_tokens` ([`login_tokens`]).
+//! action records, in the tables of migration `auth_records`, the token login provider's
+//! static login tokens, in the table of migration `login_tokens` ([`login_tokens`]), and the
+//! github login provider's device logins ([`device_logins`]) and the RepoRole cache's entries
+//! ([`repo_roles`]), in the tables of migration `github_login`.
 //!
 //! - **Transactions.** Every function runs in the caller's [`PgTx`](crate::ext::PgTx), under
 //!   its answer limit, so a GitHub link, its token entry in the SecretStore and the rows written
@@ -12,8 +14,9 @@
 //!   [`AuthStoreError::Conflict`] naming its rule.
 //! - **Tenant.** Only `github_links` carries a tenant, which the caller passes in from its
 //!   [`Tenancy`](crate::ext::Tenancy).
-//! - **Hashes.** A session token, a static login token, a pre-session's key and a host
-//!   confirmation's code are held only as their SHA-256 ([`TokenHash`]), never as the value.
+//! - **Hashes.** A session token, a static login token, a pre-session's key, a host
+//!   confirmation's code and a device login's handle are held only as their SHA-256
+//!   ([`TokenHash`]), never as the value.
 //! - **auth.v1 names.** The client kind, the link state and the action kind are stored as their
 //!   auth.v1 value names and parsed with the generated `from_str_name` on write and on read. A
 //!   name that is not one, or the `*_UNSPECIFIED` name, is [`AuthStoreError::UnknownName`].
@@ -38,6 +41,7 @@ use crate::queue::LOCK_WAIT_DEFAULT;
 
 pub mod accepted;
 pub mod actions;
+pub mod device_logins;
 pub mod identities;
 pub mod links;
 #[cfg(all(test, feature = "pg-tests"))]
@@ -47,6 +51,7 @@ mod names;
 #[cfg(test)]
 mod names_test;
 mod one_time;
+pub mod repo_roles;
 pub mod sessions;
 
 pub use identities::bindings;

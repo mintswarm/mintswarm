@@ -1,9 +1,13 @@
-//! Sessions, in `sessions`: found by the SHA-256 of their token, which is never stored.
+//! Sessions, in `sessions`: found by the SHA-256 of their token, which is never stored. A
+//! github session also keeps its admission facts: the GitHub user id and login, set together,
+//! and the organisation that admitted it, if one did.
 
 use std::time::SystemTime;
 
-use mintswarm_domain::auth::{AdminPurpose, ClientKindName, Session, TokenHash};
-use mintswarm_domain::ids::{IdentityId, ProviderId, SessionId};
+use mintswarm_domain::auth::{
+    AdminPurpose, ClientKindName, GitHubSessionFacts, Session, TokenHash,
+};
+use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId, SessionId};
 use tokio_postgres::Row;
 
 use super::names;
@@ -13,28 +17,30 @@ use crate::ext::PgTx;
 /// Adds a session, every column in order.
 const INSERT: &str = "INSERT INTO mintswarm.sessions (id, token_hash, identity, provider, \
      client_kind, host, created_at, last_seen, idle_limit_us, absolute_expiry, revoked_at, \
-     login_fresh_at, admin_window_at, admin_purpose, admitted_at, interactive) \
+     login_fresh_at, admin_window_at, admin_purpose, admitted_at, interactive, github_user, \
+     github_login, admitted_organisation) \
      VALUES ($1::text, $2::bytea, $3::text, $4::text, $5::text, $6::text, $7::timestamptz, \
      $8::timestamptz, $9::bigint, $10::timestamptz, $11::timestamptz, $12::timestamptz, \
-     $13::timestamptz, $14::text, $15::timestamptz, $16::boolean)";
+     $13::timestamptz, $14::text, $15::timestamptz, $16::boolean, $17::bigint, $18::text, \
+     $19::text)";
 
 /// The session whose token hash is `$1`, every column in order.
 const FIND_BY_TOKEN_HASH: &str = "SELECT id, token_hash, identity, provider, client_kind, host, \
      created_at, last_seen, idle_limit_us, absolute_expiry, revoked_at, login_fresh_at, \
-     admin_window_at, admin_purpose, admitted_at, interactive \
-     FROM mintswarm.sessions WHERE token_hash = $1::bytea";
+     admin_window_at, admin_purpose, admitted_at, interactive, github_user, github_login, \
+     admitted_organisation FROM mintswarm.sessions WHERE token_hash = $1::bytea";
 
 /// Session `$1`, every column in order.
 const FIND: &str = "SELECT id, token_hash, identity, provider, client_kind, host, \
      created_at, last_seen, idle_limit_us, absolute_expiry, revoked_at, login_fresh_at, \
-     admin_window_at, admin_purpose, admitted_at, interactive \
-     FROM mintswarm.sessions WHERE id = $1::text";
+     admin_window_at, admin_purpose, admitted_at, interactive, github_user, github_login, \
+     admitted_organisation FROM mintswarm.sessions WHERE id = $1::text";
 
 /// The sessions of identity `$1`, newest first, every column in order.
 const LIST_FOR_IDENTITY: &str = "SELECT id, token_hash, identity, provider, client_kind, host, \
      created_at, last_seen, idle_limit_us, absolute_expiry, revoked_at, login_fresh_at, \
-     admin_window_at, admin_purpose, admitted_at, interactive \
-     FROM mintswarm.sessions WHERE identity = $1::text ORDER BY created_at DESC, id DESC";
+     admin_window_at, admin_purpose, admitted_at, interactive, github_user, github_login, \
+     admitted_organisation FROM mintswarm.sessions WHERE identity = $1::text ORDER BY created_at DESC, id DESC";
 
 /// Sets session `$1`'s `last_seen` to `$2`.
 const TOUCH: &str = "UPDATE mintswarm.sessions SET last_seen = $2::timestamptz WHERE id = $1::text";
@@ -49,6 +55,7 @@ const REVOKE: &str = "UPDATE mintswarm.sessions \
 pub async fn insert(tx: &PgTx, session: &Session) -> Result<(), AuthStoreError> {
     names::client_kind(&session.client_kind.0)?;
     let idle_limit = micros(session.idle_limit, "Session::idle_limit")?;
+    let facts = session.github.as_ref();
     tx.limited()
         .execute(
             INSERT,
@@ -69,6 +76,9 @@ pub async fn insert(tx: &PgTx, session: &Session) -> Result<(), AuthStoreError> 
                 &session.admin_purpose.as_ref().map(|purpose| &purpose.0),
                 &session.admitted_at,
                 &session.interactive,
+                &facts.map(|facts| facts.user.0),
+                &facts.map(|facts| &facts.login),
+                &facts.and_then(|facts| facts.organisation.as_ref()),
             ],
         )
         .await?;
@@ -139,5 +149,22 @@ fn session(row: &Row) -> Result<Session, AuthStoreError> {
         admin_purpose: row.get::<_, Option<String>>(13).map(AdminPurpose),
         admitted_at: row.get(14),
         interactive: row.get(15),
+        github: github_facts(row)?,
     })
+}
+
+/// The github admission facts of `row`, from its last three columns.
+fn github_facts(row: &Row) -> Result<Option<GitHubSessionFacts>, AuthStoreError> {
+    let organisation: Option<String> = row.get(18);
+    match (row.get::<_, Option<i64>>(16), row.get::<_, Option<String>>(17)) {
+        (Some(user), Some(login)) => Ok(Some(GitHubSessionFacts {
+            user: GitHubUserId(user),
+            login,
+            organisation,
+        })),
+        (None, None) if organisation.is_none() => Ok(None),
+        _ => Err(AuthStoreError::Corrupt {
+            column: "sessions.github_user",
+        }),
+    }
 }

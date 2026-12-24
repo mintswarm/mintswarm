@@ -166,6 +166,7 @@ impl AuthServiceImpl {
                 admin_purpose: None,
                 admitted_at: Some(now),
                 interactive,
+                github: None,
             };
             if let Err(error) = sessions::insert(&tx, &session).await {
                 let _ = tx.rollback().await;
