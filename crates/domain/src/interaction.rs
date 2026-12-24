@@ -2,13 +2,17 @@
 //!
 //! Every interaction but a `capacity` one has a permanent record. It is open while its job is in
 //! the queue, and the transaction that deletes the job writes its [`InteractionEnding`].
-//! [`answerable`] decides whether a person's answer may end it.
+//! [`answerable`] decides whether a person's answer may end it, and [`outcome::decide`] whether
+//! the answer's outcome and text fit what it asks.
+
+pub mod outcome;
 
 use std::time::SystemTime;
 
 use crate::engine::DeletionReason;
 use crate::ids::IdentityId;
 use crate::ownership::Client;
+use crate::pipeline::Outcome;
 
 /// How an interaction ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -226,16 +230,63 @@ pub enum AnswerRefusal {
         /// When.
         at: SystemTime,
     },
+    /// The answer gives a subject digest other than the one of what the person was shown.
+    StaleSubject,
+    /// The interaction does not offer the outcome.
+    NotOffered {
+        /// The outcomes it offers, in its order.
+        offered: Vec<Outcome>,
+    },
+    /// The answer gives text that would reach no stage.
+    TextNotTaken {
+        /// Whether the outcome can be given without the text; false for an escalation's
+        /// `steer`, which is nothing without it.
+        without_text: bool,
+    },
+    /// The outcome needs text, and the answer gives none.
+    TextRequired,
 }
 
 impl AnswerRefusal {
-    /// The refusal's stable name, or `None` for a refusal that has none.
+    /// The refusal's stable name, or `None` for a refusal that has none. An interaction that
+    /// ended at its deadline or was observed is as resolved as an answered one.
     pub const fn name(&self) -> Option<&'static str> {
         match self {
+            Self::NotFound => None,
             Self::Held => Some("INTERACTION_HELD"),
-            Self::NotFound | Self::Blocked | Self::AlreadyAnswered { .. } | Self::Ended { .. } => {
-                None
+            Self::Blocked => Some("NOT_ANSWERABLE"),
+            Self::AlreadyAnswered { .. }
+            | Self::Ended {
+                ending:
+                    InteractionEnding::Answered
+                    | InteractionEnding::Deadline
+                    | InteractionEnding::Observed,
+                ..
+            } => Some("ALREADY_RESOLVED"),
+            Self::Ended {
+                ending: InteractionEnding::Withdrawn | InteractionEnding::Closed,
+                ..
+            } => Some("INTERACTION_WITHDRAWN"),
+            Self::StaleSubject => Some("STALE_SUBJECT"),
+            Self::NotOffered { .. } => Some("OUTCOME_NOT_OFFERED"),
+            Self::TextNotTaken { .. } => Some("TEXT_NOT_TAKEN"),
+            Self::TextRequired => Some("TEXT_REQUIRED"),
+        }
+    }
+
+    /// What the refusal tells the person beyond its name, or `None` when its name says it all.
+    pub const fn explanation(&self) -> Option<&'static str> {
+        match self {
+            Self::TextNotTaken { without_text: true } => {
+                Some("The text would reach no stage. The outcome can be given without it.")
             }
+            Self::TextNotTaken {
+                without_text: false,
+            } => Some(
+                "The text would reach no stage, and the outcome is nothing without it, so it \
+                 cannot be given until messages are delivered.",
+            ),
+            _ => None,
         }
     }
 }

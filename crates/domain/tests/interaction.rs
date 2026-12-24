@@ -136,27 +136,67 @@ fn an_answer_is_told_of_any_other_ending() {
 }
 
 #[test]
-fn only_held_has_a_name() {
-    assert_eq!(AnswerRefusal::Held.name(), Some("INTERACTION_HELD"));
+fn every_refusal_but_not_found_has_a_name() {
     let answered = AnswerRefusal::AlreadyAnswered {
         at: at(),
         identity: None,
         login: None,
         client: None,
     };
-    let withdrawn = AnswerRefusal::Ended {
-        ending: InteractionEnding::Withdrawn,
+    let ended = |ending| AnswerRefusal::Ended {
+        ending,
         reason: None,
         at: at(),
     };
-    for refusal in [
-        AnswerRefusal::NotFound,
-        AnswerRefusal::Blocked,
-        answered,
-        withdrawn,
+    for (refusal, name) in [
+        (AnswerRefusal::Held, "INTERACTION_HELD"),
+        (AnswerRefusal::Blocked, "NOT_ANSWERABLE"),
+        (answered, "ALREADY_RESOLVED"),
+        (ended(InteractionEnding::Answered), "ALREADY_RESOLVED"),
+        (ended(InteractionEnding::Deadline), "ALREADY_RESOLVED"),
+        (ended(InteractionEnding::Observed), "ALREADY_RESOLVED"),
+        (ended(InteractionEnding::Withdrawn), "INTERACTION_WITHDRAWN"),
+        (ended(InteractionEnding::Closed), "INTERACTION_WITHDRAWN"),
+        (AnswerRefusal::StaleSubject, "STALE_SUBJECT"),
+        (
+            AnswerRefusal::NotOffered {
+                offered: Vec::new(),
+            },
+            "OUTCOME_NOT_OFFERED",
+        ),
+        (
+            AnswerRefusal::TextNotTaken { without_text: true },
+            "TEXT_NOT_TAKEN",
+        ),
+        (
+            AnswerRefusal::TextNotTaken {
+                without_text: false,
+            },
+            "TEXT_NOT_TAKEN",
+        ),
+        (AnswerRefusal::TextRequired, "TEXT_REQUIRED"),
     ] {
-        assert_eq!(refusal.name(), None, "{refusal:?}");
+        assert_eq!(refusal.name(), Some(name), "{refusal:?}");
     }
+    assert_eq!(AnswerRefusal::NotFound.name(), None);
+}
+
+#[test]
+fn text_not_taken_says_whether_the_outcome_needs_the_text() {
+    let without = AnswerRefusal::TextNotTaken { without_text: true }
+        .explanation()
+        .expect("an explanation");
+    assert!(without.contains("reach no stage"), "{without}");
+    assert!(without.contains("can be given without it"), "{without}");
+    let needed = AnswerRefusal::TextNotTaken {
+        without_text: false,
+    }
+    .explanation()
+    .expect("an explanation");
+    assert!(needed.contains("reach no stage"), "{needed}");
+    assert!(needed.contains("nothing without it"), "{needed}");
+    assert_eq!(AnswerRefusal::TextRequired.explanation(), None);
+    assert_eq!(AnswerRefusal::Blocked.explanation(), None);
 }
 
 #[test]
