@@ -7,6 +7,7 @@ use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::v1::{InteractionKind, JobKind};
 use serde_json::json;
 
+use mintswarm_domain::interaction::InteractionEnding;
 use mintswarm_domain::pipeline::StatusKey;
 
 use super::harness_test::{Script, World};
@@ -144,6 +145,7 @@ async fn drive(outcomes: &[&str], rebuild: bool) -> Vec<String> {
         .write(Finish::Answer {
             interaction,
             answer: super::harness_test::answer("resume"),
+            ending: InteractionEnding::Answered,
             outputs: Vec::new(),
         })
         .await;

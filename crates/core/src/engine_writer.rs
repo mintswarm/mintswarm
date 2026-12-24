@@ -69,7 +69,7 @@ use mintswarm_domain::engine::{
     Planned, StepError, due, step,
 };
 use mintswarm_domain::ids::{Fence, InteractionId, IssueNumber, JobId, ProjectId, ResourceId};
-use mintswarm_domain::interaction::AnswerRefusal;
+use mintswarm_domain::interaction::{AnswerRefusal, InteractionEnding};
 use mintswarm_domain::pipeline::load::{CompiledProgram, Sha256};
 use mintswarm_domain::pipeline::{Name, Outcome, StatusKey};
 use mintswarm_domain::queue::RetryDecision;
@@ -129,6 +129,8 @@ pub(crate) enum Finish {
         interaction: InteractionId,
         /// The answer.
         answer: Answer,
+        /// How the interaction ends: `answered` or `observed`.
+        ending: InteractionEnding,
         /// What a human call's answer produced, each output with its sha256.
         outputs: Vec<(Name, Sha256)>,
     },
@@ -751,6 +753,7 @@ impl<B: BlobStore> EngineWriter<B> {
             Finish::Answer {
                 interaction,
                 answer,
+                ending,
                 outputs,
             } => {
                 let record = match PgJobQueue::answerable_in(tx, &interaction).await? {
@@ -794,6 +797,7 @@ impl<B: BlobStore> EngineWriter<B> {
                             end: EndOf::Answer {
                                 interaction,
                                 answer,
+                                ending,
                             },
                         }));
                     }
@@ -824,6 +828,7 @@ impl<B: BlobStore> EngineWriter<B> {
                     end: EndOf::Answer {
                         interaction,
                         answer,
+                        ending,
                     },
                 }
             }

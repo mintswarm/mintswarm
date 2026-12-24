@@ -2107,7 +2107,16 @@ async fn answer_with_successor(
     id: &InteractionId,
 ) -> Result<AnsweredWait, PgJobQueueError> {
     let jobs = vec![plane_job().into()];
-    match PgJobQueue::answer_in(tx, id, answer(), jobs, Vec::new()).await? {
+    match PgJobQueue::answer_in(
+        tx,
+        id,
+        answer(),
+        InteractionEnding::Answered,
+        jobs,
+        Vec::new(),
+    )
+    .await?
+    {
         Answered::Accepted(wait) => Ok(wait),
         Answered::Refused(refusal) => panic!("not answered: {refusal:?}"),
     }
@@ -2152,6 +2161,68 @@ async fn an_answer_commits_or_rolls_back_whole() {
     }
 }
 
+/// A human call answered with the ending `observed`, as a review seen on the tracker ends it,
+/// keeps that ending and the answer's parts in its outcome row.
+#[tokio::test]
+async fn an_answer_ends_as_the_ending_given() {
+    let (_db, queue, admin) = setup().await;
+    let job = insert(&queue, interaction(InteractionKind::HumanCall)).await;
+    let id = interaction_of(&admin, &job).await;
+    let review = Answer {
+        source_url: Some("https://example.test/pull/1#pullrequestreview-1".to_owned()),
+        ..answer()
+    };
+
+    let answered = run(&queue, async |tx| {
+        let ending = InteractionEnding::Observed;
+        PgJobQueue::answer_in(tx, &id, review, ending, Vec::new(), Vec::new()).await
+    })
+    .await
+    .expect("the answer commits");
+
+    assert!(matches!(answered, Answered::Accepted(_)), "{answered:?}");
+    assert_eq!(read(&queue, &job).await, None);
+    assert_eq!(outcomes(&admin).await, [(job, "observed".to_owned(), None)]);
+    let (_, outcome) = queue
+        .interaction(&id)
+        .await
+        .expect("the queue answers")
+        .expect("the record stays")
+        .ended
+        .expect("it has ended");
+    assert_eq!(outcome.login.as_deref(), Some("ann"));
+    assert_eq!(outcome.client, Some(PersonClient::Tracker));
+    assert_eq!(
+        outcome.source_url.as_deref(),
+        Some("https://example.test/pull/1#pullrequestreview-1")
+    );
+    check_records_match(&admin).await;
+}
+
+/// An answer given any ending other than `answered` or `observed` is refused before it writes.
+#[tokio::test]
+async fn an_answer_refuses_another_ending() {
+    let (_db, queue, admin) = setup().await;
+    let job = insert(&queue, interaction(InteractionKind::HumanCall)).await;
+    let id = interaction_of(&admin, &job).await;
+    let before = world(&admin).await;
+
+    for ending in [
+        InteractionEnding::Deadline,
+        InteractionEnding::Closed,
+        InteractionEnding::Withdrawn,
+    ] {
+        let refused = run(&queue, async |tx| {
+            PgJobQueue::answer_in(tx, &id, answer(), ending, Vec::new(), Vec::new()).await
+        })
+        .await;
+
+        assert_eq!(refusal(refused), JobRefusal::AnswerEnding(ending));
+        assert_eq!(world(&admin).await, before, "{ending:?}");
+    }
+    assert!(read(&queue, &job).await.is_some());
+}
+
 /// An answered escalation leaves its exhausted job exhausted, and an answered `cancelled`
 /// interaction its cancelled job cancelled. Only the caller's own re-opening brings a job back.
 #[tokio::test]
@@ -2175,7 +2246,15 @@ async fn an_answer_reopens_nothing_behind_an_escalation() {
 
         run(&queue, async |tx| {
             let (jobs, edges) = (Vec::new(), Vec::new());
-            let answered = PgJobQueue::answer_in(tx, &escalation, answer(), jobs, edges).await?;
+            let answered = PgJobQueue::answer_in(
+                tx,
+                &escalation,
+                answer(),
+                InteractionEnding::Answered,
+                jobs,
+                edges,
+            )
+            .await?;
             assert!(matches!(answered, Answered::Accepted(_)), "{answered:?}");
             if reopens {
                 PgJobQueue::reopen_in(tx, &id, Attempts::Reset).await?;

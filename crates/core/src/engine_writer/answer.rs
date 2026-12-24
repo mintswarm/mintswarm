@@ -18,8 +18,8 @@
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::engine::{FrameRef, Plan};
 use mintswarm_domain::ids::InteractionId;
-use mintswarm_domain::interaction::Answerer;
 use mintswarm_domain::interaction::outcome::{Asked, Given, STEER_OUTPUT, decide};
+use mintswarm_domain::interaction::{Answerer, InteractionEnding};
 use mintswarm_domain::pipeline::Name;
 use mintswarm_domain::pipeline::load::Sha256;
 use mintswarm_domain::records::SteerVia;
@@ -50,6 +50,9 @@ pub(crate) struct GivenAnswer {
     pub(crate) subject_sha256: Option<String>,
     /// Who answers, and where.
     pub(crate) answerer: Answerer,
+    /// How the interaction ends: `answered` for an answer through a surface, `observed` for one
+    /// the plane saw on the tracker.
+    pub(crate) ending: InteractionEnding,
 }
 
 impl<B: BlobStore> EngineWriter<B> {
@@ -152,6 +155,7 @@ impl<B: BlobStore> EngineWriter<B> {
         let finish = Finish::Answer {
             interaction: given.interaction,
             answer,
+            ending: given.ending,
             outputs,
         };
         self.step_in(tx, active, &project, &issue, finish).await
