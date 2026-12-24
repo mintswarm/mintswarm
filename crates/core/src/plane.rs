@@ -13,7 +13,8 @@
 //!
 //! [`open_watch_log`] opens the watch log on every instance, leader or standby, once the leader
 //! has applied its migration, and [`open_job_queue`] opens the job queue the same way, for the
-//! instance's plane executor.
+//! instance's plane executor. [`open_pool`] gives a pool of one connection for a command's
+//! short transactions.
 
 use std::future::Future;
 use std::time::Duration;
@@ -64,6 +65,10 @@ const QUEUE_POOL_SIZE: usize = 8;
 
 /// How long a job queue call waits for a pooled connection.
 const QUEUE_POOL_WAIT: Duration = Duration::from_secs(10);
+
+/// The most connections the pool of [`open_pool`] holds: a command's transactions run one at a
+/// time.
+const TX_POOL_SIZE: usize = 1;
 
 /// How often the plane polls and checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,6 +455,20 @@ pub fn open_job_queue(
         .build()
         .map_err(|_| StartError::Pool)?;
     Ok(wait_for_schema(PgJobQueue::new(pool), interval, report))
+}
+
+/// A pool of one connection to the database of `config`, for a command's short
+/// [`PgTx`](crate::ext::PgTx) transactions, such as `mintswarm-server secret set`'s write. It
+/// does not connect: the first [`PgTx::begin`](crate::ext::PgTx::begin) does, waiting at most 10
+/// seconds for the connection. Fails only when the pool cannot be built.
+pub fn open_pool(config: &Config) -> Result<Pool, StartError> {
+    Pool::builder(Manager::new(config.clone(), NoTls))
+        .max_size(TX_POOL_SIZE)
+        .wait_timeout(Some(QUEUE_POOL_WAIT))
+        .create_timeout(Some(QUEUE_POOL_WAIT))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(|_| StartError::Pool)
 }
 
 /// Gives `queue` once [`PgJobQueue::schema_ready`] succeeds, trying every `interval` and calling

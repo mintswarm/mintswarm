@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::builder::RangedU64ValueParser;
+use clap::builder::{NonEmptyStringValueParser, RangedU64ValueParser};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use mintswarm_config::{PlaneConfig, load_plane_config};
 use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_core::watch::{Retention, WatchError};
 use mintswarm_core::{migrations, plane};
+use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::process_log;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{
@@ -31,6 +32,7 @@ use mintswarm_server::pr;
 use mintswarm_server::reclassify;
 use mintswarm_server::request_review;
 use mintswarm_server::review;
+use mintswarm_server::secret;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
 use mintswarm_server::setup_landing;
@@ -152,6 +154,41 @@ enum Command {
     /// for a database failure. `approvals commands <context>` prints the Commands section of a
     /// package of that context instead
     Approvals(ApprovalsArgs),
+    /// Work on the SecretStore's entries
+    Secret(SecretArgs),
+}
+
+/// The `secret` options.
+#[derive(Debug, Args)]
+struct SecretArgs {
+    #[command(subcommand)]
+    action: SecretAction,
+}
+
+/// The `secret` subcommands.
+#[derive(Debug, Subcommand)]
+enum SecretAction {
+    /// Write a file's bytes, unchanged, as a new version of entry NAME in the SecretStore, opened
+    /// from the settings' secret_store as serve opens it, in a transaction of its own, and print
+    /// `set <name> version <uuid>`, never the value: exit 0 when written, 2 for a bad argument,
+    /// unusable settings, a file that cannot be read or is empty, or a secret_store.key that
+    /// cannot be read or is not the base64 of 32 bytes, all before the database is reached, 1
+    /// for a database failure
+    Set(SecretSetArgs),
+}
+
+/// The `secret set` options.
+#[derive(Debug, Args)]
+struct SecretSetArgs {
+    /// The entry's name, such as the name an `apps` entry's private_key gives
+    #[arg(value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    name: String,
+    /// The file whose bytes are the value, written unchanged
+    #[arg(long, value_name = "PATH")]
+    from_file: PathBuf,
+    /// The plane's settings file, of which the database and secret_store are used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
 }
 
 /// The `approvals` options: planning arguments, or the `commands` subcommand.
@@ -1231,6 +1268,9 @@ fn main() -> ExitCode {
     match Cli::parse().command {
         Command::StateSync(args) => run_state_sync(args),
         Command::Approvals(args) => run_approvals(args),
+        Command::Secret(SecretArgs {
+            action: SecretAction::Set(args),
+        }) => run_secret_set(args),
         Command::Serve(args) => exit_code("serve", run_serve(&args)),
         Command::Migrate(args) => run_migrate(args),
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
@@ -1429,6 +1469,40 @@ fn run_cla(action: ClaAction) -> ExitCode {
     let code = runtime.block_on(cla::run(
         &request,
         &database,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `secret set` with the settings at `args.config` and the process's key-store
+/// environment: exit 0, 1 or 2 as the subcommand's help says.
+fn run_secret_set(args: SecretSetArgs) -> ExitCode {
+    let loaded = load_config(&args.config).and_then(|config| {
+        let database = plane::database_config(&config.database)?;
+        Ok((config, database))
+    });
+    let (config, database) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("mintswarm-server secret set: {error}");
+            return ExitCode::from(secret::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server secret set: cannot start the runtime");
+        return ExitCode::from(secret::FAILED);
+    };
+    let request = secret::SetRequest {
+        name: SecretRef(args.name),
+        from_file: args.from_file,
+    };
+    let code = runtime.block_on(secret::set(
+        &request,
+        &database,
+        &config.secret_store,
+        &Tools::default(),
+        KeyStoreEnv::from_process(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),
     ));
