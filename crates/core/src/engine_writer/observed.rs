@@ -139,7 +139,9 @@ impl<B: BlobStore> EngineWriter<B> {
     }
 
     /// The candidate of the human call `payload` placed at `frame`, when its action is an
-    /// `approve_pr` call's; `None` otherwise.
+    /// `approve_pr` call's; `None` otherwise, and when its candidate is not stored or does not
+    /// read, so that such a call fails no write and is ended by no review. A blob store that
+    /// fails is an error.
     async fn approve_pr_candidate(
         &self,
         program: &CompiledProgram,
@@ -174,20 +176,14 @@ impl<B: BlobStore> EngineWriter<B> {
                 .blobs
                 .get(&bound.sha256.0)
                 .await
-                .map_err(|error| WriterError::Blobs(error.to_string()))?
-                .ok_or_else(|| {
-                    WriterError::Document(format!("no blob is stored under {}", bound.sha256.0))
-                })?;
-            let text = String::from_utf8(bytes).map_err(|_| {
-                WriterError::Document(format!("the blob {} is not UTF-8", bound.sha256.0))
-            })?;
-            return match read_data_document(data, form, &text) {
-                Ok(DataFrontmatter::Candidate(candidate)) => Ok(Some(candidate)),
-                Ok(_) | Err(_) => Err(WriterError::Document(format!(
-                    "the blob {} does not read as a candidate",
-                    bound.sha256.0
-                ))),
-            };
+                .map_err(|error| WriterError::Blobs(error.to_string()))?;
+            let text = bytes.and_then(|bytes| String::from_utf8(bytes).ok());
+            return Ok(
+                match text.map(|text| read_data_document(data, form, &text)) {
+                    Some(Ok(DataFrontmatter::Candidate(candidate))) => Some(candidate),
+                    _ => None,
+                },
+            );
         }
         Ok(None)
     }
