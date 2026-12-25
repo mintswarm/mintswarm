@@ -1180,3 +1180,116 @@ fn check_run_takes_no_actions_option() {
         "a usage error, not the command's own refusal: {stderr}"
     );
 }
+
+/// A `secret set` command run in `dir`, with `dir` as its home and none of the overrides or the
+/// key-store configs set.
+fn secret_set(dir: &std::path::Path) -> Command {
+    let mut command = in_dir(dir);
+    command
+        .env("HOME", dir)
+        .env_remove("MSW_KEEPER_CONFIG")
+        .env_remove("MSW_APP_CONFIG")
+        .env_remove(SECRET_STORE_KEY_FILE_ENV)
+        .args(["secret", "set"])
+        .stdin(Stdio::null());
+    command
+}
+
+/// A marker that the value files below hold, which no output may show.
+const VALUE_MARKER: &str = "secret-set-value-marker-0123456789";
+
+#[test]
+fn secret_set_refuses_an_unreadable_file() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    write_config(dir.path(), "127.0.0.1:0");
+    let missing = dir.path().join("no-such-key.pem");
+    let output = secret_set(dir.path())
+        .env(SECRET_STORE_KEY_ENV, SECRET_STORE_KEY)
+        .arg("bee-private-key")
+        .arg("--from-file")
+        .arg(&missing)
+        .output()
+        .expect("secret set runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code(output.status), Some(USAGE), "{stderr}");
+    assert!(output.stdout.is_empty(), "nothing on stdout");
+    let (_, rest) = support::split_warnings(&stderr);
+    assert!(
+        rest.iter()
+            .any(|line| line.starts_with("mintswarm-server secret set: ")
+                && line.contains(&missing.display().to_string())),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn secret_set_refuses_an_unreadable_store_key() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    write_config(dir.path(), "127.0.0.1:0");
+    let value = dir.path().join("key.pem");
+    std::fs::write(&value, VALUE_MARKER).expect("the value file is written");
+    let output = secret_set(dir.path())
+        .env_remove(SECRET_STORE_KEY_ENV)
+        .arg("bee-private-key")
+        .arg("--from-file")
+        .arg(&value)
+        .output()
+        .expect("secret set runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(code(output.status), Some(USAGE), "{stderr}");
+    let (warnings, rest) = support::split_warnings(&stderr);
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning["target"] == "mintswarm_github::key_store"),
+        "{stderr}"
+    );
+    assert_eq!(rest.len(), 1, "{stderr}");
+    assert!(
+        rest[0].starts_with("mintswarm-server secret set: ")
+            && rest[0].contains("secret_store.key"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(VALUE_MARKER), "{stderr}");
+    assert!(!stdout.contains(VALUE_MARKER), "{stdout}");
+}
+
+#[test]
+fn secret_set_refuses_an_empty_name_before_reading_anything() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    write_config(dir.path(), "127.0.0.1:0");
+    let value = dir.path().join("key.pem");
+    std::fs::write(&value, VALUE_MARKER).expect("the value file is written");
+    let run = |name: &str| {
+        secret_set(dir.path())
+            .env(SECRET_STORE_KEY_ENV, SECRET_STORE_KEY)
+            .arg(name)
+            .arg("--from-file")
+            .arg(&value)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("secret set starts")
+    };
+
+    let mut empty = run("");
+    let status = wait_bounded(&mut empty, HANG_GUARD).expect("secret set exits without hanging");
+    let output = empty.wait_with_output().expect("the output reads");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code(status), Some(USAGE), "{stderr}");
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| line.starts_with("mintswarm-server secret set: ")),
+        "a usage error, not the command's own refusal: {stderr}"
+    );
+
+    // The same command with a name gets as far as the database nothing serves.
+    let mut named = run("bee-private-key");
+    let status = wait_bounded(&mut named, HANG_GUARD).expect("secret set exits without hanging");
+    let output = named.wait_with_output().expect("the output reads");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code(status), Some(FAILURE), "{stderr}");
+    assert!(!stderr.contains(VALUE_MARKER), "{stderr}");
+}
