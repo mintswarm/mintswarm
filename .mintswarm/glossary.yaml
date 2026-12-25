@@ -3830,3 +3830,14 @@ terms:
     kind: "project"
     see: ["device flow", "login provider"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "changes bundle"
+    definition: >-
+      The git bundle of a job branch from the job's base to the commit a push sends, under
+      refs/heads/<branch> and less the base, whose sha256 a push credential intention binds and
+      from which the control plane tells what the push changes.
+    kind: "project"
+    see: ["credential intention"]
+    refs: ["crates/runner/src/exec/git/push.rs", "docs/architecture/runner-protocol.md"]
+    symbols: ["changes_bundle_sha256", "ChangesBundle"]
+    replaces: ["diff bundle"]
