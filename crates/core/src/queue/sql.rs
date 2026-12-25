@@ -1280,7 +1280,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
 /// `20261205134030_assign_reason_names` migrations create it, and as
 /// `20261212105750_reconcile_pull_kind`, `20261213020659_priority_reads` and
-/// `20261220143505_effect_service_kind` widen it and
+/// `20261220143505_effect_service_kind` and `20261224211437_review_request_service_kind` widen it
+/// and
 /// `20261214195034_actions` and `20261216104722_job_log_follower` add the Control API's action
 /// records and the job-log follower's checkpoint beside it and
 /// `20261216115108_runner_account_nickname` the runners' account nickname, and
@@ -1293,8 +1294,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `login_tokens` table, which the API listener's `AuthService` reads, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
-/// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ` and
-/// `JOB_KIND_EFFECT` beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
+/// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
+/// `JOB_KIND_EFFECT` and `INTERACTION_KIND_REVIEW_REQUEST` beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
 /// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
@@ -1323,6 +1324,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%JOB_KIND_EFFECT%') \
+     AND EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
+         AND pg_get_constraintdef(oid) LIKE '%INTERACTION_KIND_REVIEW_REQUEST%') \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'mode' \
          AND NOT attisdropped) \
@@ -2401,6 +2405,7 @@ mod tests {
             "'%JOB_KIND_RECONCILE_PULL%'",
             "'%JOB_KIND_PRIORITY_READ%'",
             "'%JOB_KIND_EFFECT%'",
+            "'%INTERACTION_KIND_REVIEW_REQUEST%'",
             "'mode'",
             "'refused_at'",
             "'mintswarm.registration_tokens'",
