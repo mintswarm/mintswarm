@@ -364,6 +364,7 @@ async fn the_interactions_of_one_request_share_its_row() {
             subject: json!({ "question": question }),
             assigned_logins: vec!["Ann".to_owned()],
             deadline: Some(Duration::from_secs(90)),
+            pull: None,
         };
         interaction(1, kind, record)
     };

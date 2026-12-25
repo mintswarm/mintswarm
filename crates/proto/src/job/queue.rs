@@ -73,8 +73,8 @@ pub enum JobScope {
     /// The work item the job belongs to.
     Item(WorkItemId),
     /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `reconcile_pull`,
-    /// `priority_read` or `effect` service job's project and number
-    /// ([`Kind::may_lack_work_item`]).
+    /// `priority_read` or `effect` service job's project and number, or a review request
+    /// interaction job's project and its pull request's number ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
     /// A plane-wide service job, such as `prune_attempts`, with neither a work item nor a
     /// project ([`Kind::plane_wide`]).
@@ -477,8 +477,8 @@ pub enum NewJobScope {
     /// The work item, inserted when its project and number have none yet.
     Item(NewWorkItem),
     /// An `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `reconcile_pull`,
-    /// `priority_read` or `effect` service job's project and number
-    /// ([`Kind::may_lack_work_item`]).
+    /// `priority_read` or `effect` service job's project and number, or a review request
+    /// interaction job's project and its pull request's number ([`Kind::may_lack_work_item`]).
     Service(ServiceScope),
     /// A plane-wide service job, with neither a work item nor a project ([`Kind::plane_wide`]).
     Plane,
