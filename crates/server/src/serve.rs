@@ -116,9 +116,9 @@ use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
     GitHubTrustSource, Ingest, IngestError, JOB_LOG_TICK, JobLogFollower, JobLogReport,
-    KeeperConfigError, PgWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
-    TrustReport, TrustSource, WatchLog, WatchService, appender, bee_configs, follow_head,
-    keeper_config, prune_periodically, trust_loop,
+    KeeperConfigError, PgWatchLog, ProjectAdmission, ProjectSenders, Retention,
+    SESSION_RECHECK_INTERVAL, Senders, TrustReport, TrustSource, WatchLog, WatchService, appender,
+    bee_configs, follow_head, keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{ProjectId, ProviderId};
@@ -1085,7 +1085,11 @@ pub fn api_services(
 /// header as metadata and answers only web pages of the listener's own origin and of the allowed
 /// ones. With them it also answers `AuthService` over gRPC: `ListProviders` and the login RPCs
 /// answer without a session and the others need one, and `ListProviders` also answers over HTTP
-/// JSON at `GET /v1/auth/providers`.
+/// JSON at `GET /v1/auth/providers`. While at least one login provider is served, every watch
+/// RPC needs a session too, and an open `Subscribe` stream checks its session again at most
+/// every [`SESSION_RECHECK_INTERVAL`]; the HTTP JSON routes forward no `authorization`, so their
+/// `Subscribe` is then `UNAUTHENTICATED`. The watch alone, and a plane serving no provider,
+/// answer the watch without a session.
 pub struct ApiListener {
     listener: TcpListener,
     origins: Vec<AllowedOrigin>,
@@ -1136,7 +1140,8 @@ impl ApiListener {
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
-/// any, while racing `stop`, then builds the routes once and serves them through the
+/// any, while racing `stop`, gives the watch the auth service's session check when at least one
+/// login provider is served, then builds the routes once and serves them through the
 /// transcoder, with the Control API's descriptors and identity, forwarding the
 /// `x-mintswarm-client` header and allowing the listener's origins. Fails with [`ServeError::Watch`] when the transcoder cannot be
 /// built or the listener fails.
@@ -1150,18 +1155,25 @@ async fn serve_api<S: WatchLog + 'static>(
         source: Some(source),
     };
     tokio::pin!(stop);
-    let mut routes = Routes::new(WatchServiceServer::new(watch));
-    if let Some(services) = api.services {
+    let routes = if let Some(services) = api.services {
         let services = tokio::select! {
             services = services => services,
             () = &mut stop => return Ok(()),
         };
-        routes = routes
+        let check = services.auth.session_check();
+        let watch = if check.serves_providers() {
+            watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL)
+        } else {
+            watch
+        };
+        Routes::new(WatchServiceServer::new(watch))
             .add_service(ObserveServiceServer::new(services.observe))
             .add_service(ControlServiceServer::new(services.control))
             .add_service(IntakeServiceServer::new(services.intake))
-            .add_service(AuthServiceServer::new(services.auth));
-    }
+            .add_service(AuthServiceServer::new(services.auth))
+    } else {
+        Routes::new(WatchServiceServer::new(watch))
+    };
     let pool = mintswarm_proto::descriptor_pool()
         .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
         .clone();
