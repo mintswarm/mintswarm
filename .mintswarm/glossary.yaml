@@ -50,9 +50,9 @@ terms:
     definition: >-
       One unit of work on the control plane's job queue, run by an executor: a stage run, a gate
       run, a landing step, a plane task such as a replan, or a wait for a person. It belongs to
-      one work item, except a service job that carries a project instead and a plane-wide
-      service job, which has neither. A stage job has its inputs under .mintswarm/job/inputs and
-      its outputs under .mintswarm/job/outputs.
+      one work item, except a service job and a review request interaction job, which carry a
+      project instead, and a plane-wide service job, which has neither. A stage job has its
+      inputs under .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
     kind: "project"
     see: ["stage", "work item", "job DAG", "job queue", "executor", "service job"]
     symbols: ["Job", "JobKind", "JobStatus", "JobScope"]
@@ -3830,3 +3830,15 @@ terms:
     kind: "project"
     see: ["device flow", "login provider"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "review request"
+    definition: >-
+      An interaction job with no work item that mirrors GitHub's request for one person's or one
+      team's review of a pull request. reconcile_pull opens it while the pull request is open
+      and not a draft, and ends it once GitHub no longer lists the request, as observed with the
+      verdict of the newest review by the reviewer, or a member of the team, that was not known
+      when it opened, or as withdrawn.
+    kind: "project"
+    see: ["interaction job", "interaction ending"]
+    refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
+    symbols: ["InteractionKind"]
