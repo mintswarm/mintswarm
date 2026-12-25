@@ -46,7 +46,7 @@ use mintswarm_domain::item_dag::{Depth, ItemKey};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::tracker::{
     ChangedFile, CodeOwners, Collaborators, Login, PullDetail, RepoRole, RequestedReviewers,
-    Review, Reviews,
+    Review, Reviews, Teams,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
@@ -130,11 +130,20 @@ pub trait PullReads: Send + Sync {
         settings: &AdmissionSettings,
         login: Login,
     ) -> impl Future<Output = Result<RepoRole, Self::Error>> + Send;
+
+    /// Every member of the repository owner's team `slug`, bots included, as
+    /// [`Teams::read_team_members`] reads it.
+    fn read_team_members(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        slug: &str,
+    ) -> impl Future<Output = Result<Vec<Login>, Self::Error>> + Send;
 }
 
 impl<T> PullReads for TrackerReads<T>
 where
-    T: Reviews + CodeOwners + Collaborators + RepoReads,
+    T: Reviews + CodeOwners + Collaborators + RepoReads + Teams,
     T::Error: ReadFailure + From<RepoReadError>,
 {
     type Error = T::Error;
@@ -200,6 +209,15 @@ where
         login: Login,
     ) -> Result<RepoRole, T::Error> {
         self.tracker.read_permission(login).await
+    }
+
+    async fn read_team_members(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        slug: &str,
+    ) -> Result<Vec<Login>, T::Error> {
+        self.tracker.read_team_members(slug).await
     }
 }
 

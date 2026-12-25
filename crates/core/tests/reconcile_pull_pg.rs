@@ -562,6 +562,15 @@ impl PullReads for Limited {
     ) -> Result<RepoRole, LimitedError> {
         Err(LimitedError)
     }
+
+    async fn read_team_members(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        _slug: &str,
+    ) -> Result<Vec<Login>, LimitedError> {
+        Err(LimitedError)
+    }
 }
 
 #[tokio::test]

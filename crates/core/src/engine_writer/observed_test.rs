@@ -330,6 +330,17 @@ impl PullReads for Counting {
             .read_permission(repository, settings, login)
             .await
     }
+
+    async fn read_team_members(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        slug: &str,
+    ) -> Result<Vec<Login>, Self::Error> {
+        self.reads
+            .read_team_members(repository, settings, slug)
+            .await
+    }
 }
 
 /// The writer's world, with the item's full row, the fake tracker and the handler.
