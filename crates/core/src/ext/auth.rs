@@ -39,6 +39,10 @@ pub enum AuthError {
     /// The provider, or the service behind it, cannot be reached or did not answer.
     #[error("the login provider is unavailable: {0}")]
     Unavailable(String),
+    /// The provider's own settings refuse the login, such as a GitHub App without device flow
+    /// enabled, or a client id GitHub does not accept; the message names the setting.
+    #[error("the login provider's settings refuse the login: {0}")]
+    Misconfigured(String),
 }
 
 /// A login provider: how a person signs in to the control plane.

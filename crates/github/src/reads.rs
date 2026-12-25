@@ -648,6 +648,17 @@ impl GitHubReads {
         token: &Token,
         login: &Login,
     ) -> Result<RepoRole, ReadError> {
+        Ok(self.read_permission_of(token, login).await?.0)
+    }
+
+    /// `login`'s role on the repository, as [`GitHubReads::read_permission`] reads it, with the
+    /// numeric id of the user the reply names (`user.id`), or `None` when it names none, as for
+    /// a 404: the id tells which account holds `login` now.
+    pub async fn read_permission_of(
+        &self,
+        token: &Token,
+        login: &Login,
+    ) -> Result<(RepoRole, Option<u64>), ReadError> {
         let path = format!(
             "{}/collaborators/{}/permission",
             self.repo_path(),
@@ -655,29 +666,41 @@ impl GitHubReads {
         );
         let body = match self.get(token, &path).await {
             Ok(body) => body,
-            Err(ReadError::NotFound { .. }) => return Ok(RepoRole::NoAccess),
+            Err(ReadError::NotFound { .. }) => return Ok((RepoRole::NoAccess, None)),
             Err(error) => return Err(error),
         };
-        let role = match body.get("role_name").and_then(Value::as_str) {
-            Some("admin") => Some(RepoRole::Admin),
-            Some("maintain") => Some(RepoRole::Maintain),
-            Some("write") => Some(RepoRole::Write),
-            Some("triage") => Some(RepoRole::Triage),
-            Some("read") => Some(RepoRole::Read),
-            _ => None,
-        };
-        if let Some(role) = role {
-            return Ok(role);
-        }
-        match body.get("permission").and_then(Value::as_str) {
-            Some("admin") => Ok(RepoRole::Admin),
-            Some("write") => Ok(RepoRole::Write),
-            Some("read") => Ok(RepoRole::Read),
-            Some("none") => Ok(RepoRole::NoAccess),
-            _ => Err(unexpected(&format!("GET {path}"))),
-        }
+        let user = body
+            .get("user")
+            .and_then(|user| user.get("id"))
+            .and_then(Value::as_u64);
+        Ok((role_of_permission(&body, &path)?, user))
     }
+}
 
+/// The role a collaborator permission reply `body` of `path` names: its `role_name` when it is
+/// one of the five built-in roles, and otherwise its `permission`.
+fn role_of_permission(body: &Value, path: &str) -> Result<RepoRole, ReadError> {
+    let role = match body.get("role_name").and_then(Value::as_str) {
+        Some("admin") => Some(RepoRole::Admin),
+        Some("maintain") => Some(RepoRole::Maintain),
+        Some("write") => Some(RepoRole::Write),
+        Some("triage") => Some(RepoRole::Triage),
+        Some("read") => Some(RepoRole::Read),
+        _ => None,
+    };
+    if let Some(role) = role {
+        return Ok(role);
+    }
+    match body.get("permission").and_then(Value::as_str) {
+        Some("admin") => Ok(RepoRole::Admin),
+        Some("write") => Ok(RepoRole::Write),
+        Some("read") => Ok(RepoRole::Read),
+        Some("none") => Ok(RepoRole::NoAccess),
+        _ => Err(unexpected(&format!("GET {path}"))),
+    }
+}
+
+impl GitHubReads {
     /// The `/parent` reply for `issue` as GitHub sent it, parsed, or `None` for a top-level
     /// issue, which GitHub answers with a 404.
     pub async fn read_parent_reply(

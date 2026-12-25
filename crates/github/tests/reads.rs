@@ -898,6 +898,30 @@ async fn read_permission_maps_every_role() {
 }
 
 #[tokio::test]
+async fn read_permission_of_names_the_user_the_reply_is_about() {
+    let responder = Responder::start().await;
+    let mut body: serde_json::Value = serde_json::from_str(PERMISSION).unwrap();
+    body["user"]["id"] = 583_231.into();
+    responder.reply(200, body.to_string());
+    responder.reply(200, PERMISSION);
+    responder.reply(404, PERMISSION_NONE);
+    let client = client(&responder);
+    assert_eq!(
+        client.read_permission_of(&token(), &zmij()).await,
+        Ok((RepoRole::Admin, Some(583_231)))
+    );
+    assert_eq!(
+        client.read_permission_of(&token(), &zmij()).await,
+        Ok((RepoRole::Admin, None)),
+        "a reply without the user's id names no user"
+    );
+    assert_eq!(
+        client.read_permission_of(&token(), &zmij()).await,
+        Ok((RepoRole::NoAccess, None))
+    );
+}
+
+#[tokio::test]
 async fn read_permission_falls_back_to_the_permission_field() {
     let responder = Responder::start().await;
     let cases = [

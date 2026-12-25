@@ -56,6 +56,7 @@ apps:
   sign-in:
     slug: acme
     id: 103
+    client_id: Iv23liAcme
     client_secret: envoy-client
     webhook_secret: hooks
 secret_store:
@@ -1410,6 +1411,7 @@ fn full_document_loads_the_apps_and_the_secret_store() {
                 id: 101,
                 private_key: sref("bee-key"),
                 client_secret: None,
+                client_id: None,
                 webhook_secret: sref("hooks"),
             },
         ),
@@ -1420,6 +1422,7 @@ fn full_document_loads_the_apps_and_the_secret_store() {
                 id: 102,
                 private_key: sref("keeper-key"),
                 client_secret: None,
+                client_id: None,
                 webhook_secret: None,
             },
         ),
@@ -1430,6 +1433,7 @@ fn full_document_loads_the_apps_and_the_secret_store() {
                 id: 103,
                 private_key: None,
                 client_secret: sref("envoy-client"),
+                client_id: Some("Iv23liAcme".to_owned()),
                 webhook_secret: sref("hooks"),
             },
         ),
@@ -1557,6 +1561,39 @@ fn app_entry_values_are_checked() {
     }
     schema_error_at(load(&format!("{MINIMAL}apps: []\n")), "apps");
     schema_error_at(load(&with_apps("  bee: acme-bee\n")), "apps.bee");
+}
+
+#[test]
+fn client_id_is_taken_only_on_the_sign_in_app() {
+    let mut keys = app_keys(AppRole::SignIn);
+    keys.push(("client_id", "Iv23liAcme"));
+    let config = load(&with_apps(&app_entry(AppRole::SignIn, &keys))).expect("loads");
+    assert_eq!(
+        config.apps[&AppRole::SignIn].client_id.as_deref(),
+        Some("Iv23liAcme")
+    );
+    let without = load(&with_apps(&app_entry(
+        AppRole::SignIn,
+        &app_keys(AppRole::SignIn),
+    )))
+    .expect("loads");
+    assert_eq!(without.apps[&AppRole::SignIn].client_id, None);
+
+    for role in [AppRole::Bee, AppRole::Keeper] {
+        let mut keys = app_keys(role);
+        keys.push(("client_id", "Iv23liAcme"));
+        let path = format!("apps.{}.client_id", role.as_str());
+        let error = schema_error_at(load(&with_apps(&app_entry(role, &keys))), &path);
+        assert_eq!(error.message(), "unknown key", "{error}");
+    }
+    for value in ["''", "[]", "7"] {
+        let mut keys = app_keys(AppRole::SignIn);
+        keys.push(("client_id", value));
+        schema_error_at(
+            load(&with_apps(&app_entry(AppRole::SignIn, &keys))),
+            "apps.sign-in.client_id",
+        );
+    }
 }
 
 #[test]

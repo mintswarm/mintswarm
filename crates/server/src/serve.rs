@@ -21,6 +21,9 @@
 //! it runs. A key that cannot be read, or is not the base64 of 32 bytes, stops it
 //! ([`ServeError::SecretStore`]).
 //!
+//! Before anything connects or binds, `serve` refuses a github login provider when the settings
+//! give no `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]).
+//!
 //! Before anything connects or binds, `serve` loads the keeper App with [`load_keeper`]: its
 //! config, found as `MSW_KEEPER_CONFIG` names it, and its private key, read once from the key
 //! store the config names, checked by signing an App JWT and then held in the process's memory
@@ -28,7 +31,10 @@
 //! cannot be loaded, it does not start ([`ServeError::Keeper`]); with no such project it starts
 //! without the keeper. The one keeper token client serves everything the plane reads and
 //! writes as the keeper, the tickets `IntakeService` files in each project's tracked repository
-//! included. [`spawn_trust`] starts one trust loop per project, which reads the
+//! included. Right after the keeper, [`github_login`] builds what the github login providers read
+//! GitHub with: the sign-in App's user-token client on `github.web` and `github.api`, and the
+//! RepoRole cache's reader, the keeper's token client over every project's code repositories, so
+//! that role reads mint within the plane permission set, metadata read only. [`spawn_trust`] starts one trust loop per project, which reads the
 //! project's trusted authors from its first code repository's work branch through the keeper
 //! App; until a project's read succeeds, its senders are SELF-only. [`spawn_executor`] waits for
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
@@ -80,9 +86,14 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use mintswarm_config::{GithubStatusSettings, PlaneConfig, ProviderSettings, QueueSettings, Trust};
+use mintswarm_config::{
+    GithubStatusSettings, PlaneConfig, ProviderKind, ProviderSettings, QueueSettings, Trust,
+};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
-use mintswarm_core::auth_service::AuthServiceImpl;
+use mintswarm_core::auth_service::repo_roles::{
+    KeeperRoleReader, RoleRead, RoleReadError, RoleReader,
+};
+use mintswarm_core::auth_service::{AuthServiceImpl, GitHubLogin, system_clock};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
@@ -121,15 +132,16 @@ use mintswarm_core::watch::{
     bee_configs, follow_head, keeper_config, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
-use mintswarm_domain::ids::{ProjectId, ProviderId};
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
+use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
-    TokenClient, TokenError, Tools, app_jwt, plane_installation_permissions, read_key,
+    TokenClient, TokenError, Tools, UserTokenClient, app_jwt, plane_installation_permissions,
+    read_key,
 };
 use mintswarm_proto::auth::v1::auth_service_server::AuthServiceServer;
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
@@ -191,6 +203,10 @@ pub enum ServeError {
         chain(.0)
     )]
     Keeper(KeeperError),
+    /// A github login provider cannot be served: the sign-in App has no
+    /// `apps.sign-in.client_id`, or a GitHub client cannot be built.
+    #[error(transparent)]
+    GitHubLogin(GitHubLoginError),
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
@@ -1051,22 +1067,144 @@ pub struct ApiServices {
     pub auth: AuthServiceImpl,
 }
 
+/// Why `serve` cannot serve its github login providers.
+#[derive(Debug, thiserror::Error)]
+pub enum GitHubLoginError {
+    /// A provider is of kind github, and the sign-in App has no client id to start its device
+    /// flow with.
+    #[error(
+        "a github login provider needs apps.sign-in.client_id, the sign-in App's client id, which \
+         mintswarm.yaml does not set"
+    )]
+    NoClientId,
+    /// The user-token client or the role reads cannot be built.
+    #[error("cannot build the github login provider's GitHub clients")]
+    Client(#[source] ClientError),
+}
+
+/// What the github login providers read GitHub with, built before anything connects: the
+/// sign-in App's user-token client and the RepoRole cache's reader with its served
+/// repositories. [`GitHubLoginSetup::on`] puts the cache on the API listener's pool.
+#[derive(Clone)]
+pub struct GitHubLoginSetup {
+    users: Arc<UserTokenClient>,
+    reader: Arc<dyn RoleReader>,
+    served: Vec<String>,
+}
+
+impl std::fmt::Debug for GitHubLoginSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubLoginSetup")
+            .field("users", &self.users)
+            .field("served", &self.served)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GitHubLoginSetup {
+    /// The sign-in App's user-token client.
+    pub fn users(&self) -> &UserTokenClient {
+        &self.users
+    }
+
+    /// The served repositories the role rule reads, in ASCII lower case; none without the
+    /// keeper.
+    pub fn served(&self) -> &[String] {
+        &self.served
+    }
+
+    /// The github login over `queue`'s pool, on the system clock.
+    pub fn on(self, queue: &PgJobQueue) -> GitHubLogin {
+        GitHubLogin::new(
+            self.users,
+            self.reader,
+            self.served,
+            queue.pool().clone(),
+            system_clock(),
+        )
+    }
+}
+
+/// The role reader of a plane without the keeper: it serves no repository, so the role rule
+/// admits no one.
+struct NoRoles;
+
+impl RoleReader for NoRoles {
+    fn read_role<'a>(
+        &'a self,
+        _repository: &'a str,
+        _login: &'a Login,
+        _user: &'a GitHubUserId,
+    ) -> RoleRead<'a> {
+        Box::pin(async { Err(RoleReadError::NotServed) })
+    }
+}
+
+/// What the github login providers of `config` read GitHub with, or `None` when no provider is
+/// of kind github: a [`UserTokenClient`] of `apps.sign-in.client_id` on `config.github.web` and
+/// `config.github.api`, and a [`KeeperRoleReader`] over `keeper_tokens`, the keeper's limited
+/// token client, for every project's code repositories. Without the keeper it serves no
+/// repository, so the role rule admits no one. It sends no request.
+///
+/// # Errors
+///
+/// [`ServeError::GitHubLogin`] when a provider is of kind github and the sign-in App has no
+/// `client_id`, or a client cannot be built.
+pub fn github_login(
+    config: &PlaneConfig,
+    keeper_tokens: Option<&Arc<TokenClient>>,
+) -> Result<Option<GitHubLoginSetup>, ServeError> {
+    let serves_github = config
+        .providers
+        .values()
+        .any(|provider| matches!(provider.kind, ProviderKind::GitHub(_)));
+    if !serves_github {
+        return Ok(None);
+    }
+    let client_id = config
+        .apps
+        .get(&AppRole::SignIn)
+        .and_then(|app| app.client_id.as_deref())
+        .ok_or(ServeError::GitHubLogin(GitHubLoginError::NoClientId))?;
+    let failed = |error| ServeError::GitHubLogin(GitHubLoginError::Client(error));
+    let users =
+        UserTokenClient::new(&config.github.web, &config.github.api, client_id).map_err(failed)?;
+    let (reader, served): (Arc<dyn RoleReader>, Vec<String>) = match keeper_tokens {
+        Some(tokens) => {
+            let repositories = config.projects.iter().flat_map(code_repositories);
+            let reader =
+                KeeperRoleReader::new(&config.github.api, Arc::clone(tokens), repositories)
+                    .map_err(failed)?;
+            let served = reader.served();
+            (Arc::new(reader), served)
+        }
+        None => (Arc::new(NoRoles), Vec::new()),
+    };
+    Ok(Some(GitHubLoginSetup {
+        users: Arc::new(users),
+        reader,
+        served,
+    }))
+}
+
 /// The Control API's services over `queue`'s pool: [`observe_service`]; the `ControlService`
 /// over the same queue, failing released jobs under the executor's default retry settings,
 /// granting and renewing a console session's leases for [`control::session_lease`], and naming
 /// URLs on `git`; and the `IntakeService` over the same queue, checking ticket drafts against
 /// the settings of `admission`, searching the tickets of the work-item DAG, with URLs on `git`,
 /// and filing submitted tickets through `filers`; and the `mintswarm.auth.v1.AuthService` over
-/// the same queue's pool, serving the token login providers of `providers`.
+/// the same queue's pool, serving the token login providers of `providers`, and its github ones
+/// when `github` is given.
 pub fn api_services(
     queue: PgJobQueue,
     admission: ProjectAdmission,
     git: GitHost,
     filers: KeeperFilers,
     providers: &BTreeMap<ProviderId, ProviderSettings>,
+    github: Option<GitHubLogin>,
 ) -> ApiServices {
     ApiServices {
-        auth: AuthServiceImpl::new(queue.pool().clone(), providers),
+        auth: AuthServiceImpl::serving(queue.pool().clone(), providers, github, system_clock()),
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
         intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
         control: ControlService::new(
@@ -1898,7 +2036,9 @@ fn start_state_sync(
 /// In order, it checks the development runner setting with [`check_development_runner`] before
 /// anything connects, builds the [`ProjectRoutes`] of `config.projects`, refusing a repository
 /// two projects name, loads the keeper with [`load_keeper`] when there are projects, refusing to
-/// start with [`ServeError::Keeper`] when it cannot and [`needs_keeper`] holds, builds the client
+/// start with [`ServeError::Keeper`] when it cannot and [`needs_keeper`] holds, builds the github
+/// login providers' clients with [`github_login`], refusing to start with
+/// [`ServeError::GitHubLogin`] when a github provider has no `apps.sign-in.client_id`, builds the client
 /// of GitHub's status page from `config.github_status`,
 /// loads the webhook secret, opens the SecretStore from `config.secret_store`, failing with
 /// [`ServeError::SecretStore`] when its key cannot be read, opens the delivery log when one is set, binds the listen address
@@ -1982,6 +2122,7 @@ async fn serve_plane(
             Err(_) => None,
         }
     };
+    let github = github_login(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
@@ -2213,7 +2354,11 @@ async fn serve_plane(
         let admission = admission.clone();
         let git = config.github.git.clone();
         let providers = config.providers.clone();
-        async move { api_services(open_reads.await, admission, git, filers, &providers) }
+        async move {
+            let queue = open_reads.await;
+            let github = github.map(|github| github.on(&queue));
+            api_services(queue, admission, git, filers, &providers, github)
+        }
     };
     let mut host = tokio::spawn(host_when_open(
         open,

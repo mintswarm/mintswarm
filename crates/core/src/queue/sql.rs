@@ -1290,7 +1290,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261223122944_job_bound_run` the run a job is bound to and
 /// `20261223175542_job_home_away` the stamp of a bound job whose home is away, and
 /// `20261224090506_auth_records` the `sessions` table and `20261224104421_login_tokens` the
-/// `login_tokens` table, which the API listener's `AuthService` reads, is in place: the
+/// `login_tokens` table and `20261224195319_github_login` the `repo_roles` table, which the API
+/// listener's `AuthService` reads, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ` and
@@ -1299,7 +1300,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
 /// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
 /// `interaction_outcomes` tables, the `policy_sha256` column of `work_item_pins`, the
-/// `bound_run` and `home_away_since` columns of `jobs`, the `sessions` and `login_tokens` tables, the
+/// `bound_run` and `home_away_since` columns of `jobs`, the `sessions`, `login_tokens` and
+/// `repo_roles` tables, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1347,6 +1349,7 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.interaction_outcomes') IS NOT NULL \
      AND to_regclass('mintswarm.sessions') IS NOT NULL \
      AND to_regclass('mintswarm.login_tokens') IS NOT NULL \
+     AND to_regclass('mintswarm.repo_roles') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.run_revisions') AND attname = 'revision_id' \
          AND NOT attisdropped) \
@@ -2417,6 +2420,7 @@ mod tests {
             "'mintswarm.interaction_outcomes'",
             "'mintswarm.sessions'",
             "'mintswarm.login_tokens'",
+            "'mintswarm.repo_roles'",
             "'mintswarm.run_revisions'",
             "'revision_id'",
             "'mintswarm.work_item_pins'",
