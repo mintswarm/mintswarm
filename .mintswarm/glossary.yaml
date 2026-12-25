@@ -50,9 +50,9 @@ terms:
     definition: >-
       One unit of work on the control plane's job queue, run by an executor: a stage run, a gate
       run, a landing step, a plane task such as a replan, or a wait for a person. It belongs to
-      one work item, except a service job that carries a project instead and a plane-wide
-      service job, which has neither. A stage job has its inputs under .mintswarm/job/inputs and
-      its outputs under .mintswarm/job/outputs.
+      one work item, except a service job and a review request interaction job, which carry a
+      project instead, and a plane-wide service job, which has neither. A stage job has its
+      inputs under .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
     kind: "project"
     see: ["stage", "work item", "job DAG", "job queue", "executor", "service job"]
     symbols: ["Job", "JobKind", "JobStatus", "JobScope"]
@@ -3763,3 +3763,82 @@ terms:
     kind: "project"
     see: ["mintswarm session", "session limits", "login provider"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "landing candidate"
+    aliases: ["candidate"]
+    definition: >-
+      What landing_floor outputs as what may merge: a pull request's number with its head, its
+      base, its diff with the diff's sha256, and the plan revision it implements.
+    kind: "project"
+    refs: ["crates/domain/src/landing_kinds.rs"]
+    symbols: ["CandidateData"]
+
+  - term: "secret entry"
+    aliases: ["SecretStore entry"]
+    definition: >-
+      A named, versioned value in the SecretStore, such as an App's private key or a GitHub
+      link's refresh token; each write adds a version, a read gives the newest, and settings
+      point at it by its name.
+    kind: "project"
+    see: ["SecretStore"]
+    refs: ["crates/core/src/ext/secret_store.rs"]
+    symbols: ["SecretRef", "SecretEntry"]
+
+  - term: "option label"
+    definition: >-
+      The name a question option carries, by which a person or a reply names that option, never
+      its id. It is non-empty, holds no semicolon and no line break, and is unique within its
+      question after normalisation.
+    kind: "project"
+    see: ["question set"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
+    symbols: ["QuestionOption"]
+
+  - term: "RepoRole cache"
+    definition: >-
+      The control plane's short-lived record, in its database, of a GitHub user's role on a
+      served repository, keyed by repository and GitHub user id, read with the keeper's limited
+      installation token on a miss, and invalidated per entry when the plane learns of a role
+      change.
+    kind: "project"
+    see: ["login admission", "served repository", "installation token"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["RepoRoleCache", "RoleReader"]
+
+  - term: "served repository"
+    aliases: ["served repositories"]
+    definition: >-
+      A repository the control plane serves: one listed under the repositories of any of its
+      projects, compared ignoring ASCII case.
+    kind: "project"
+    see: ["config repository", "project"]
+    refs: ["docs/architecture/authentication.md#the-installation-settings"]
+
+  - term: "device flow"
+    definition: >-
+      The OAuth 2.0 device authorisation grant, in which a client shows a user code that the
+      person enters at the authorisation server's verification page while the client polls for
+      the token.
+    kind: "domain"
+    see: ["envoy", "user token"]
+    refs: ["docs/architecture/authentication.md#github-user-tokens"]
+
+  - term: "device login"
+    definition: >-
+      The plane's record of one device-flow login in progress, from BeginLogin until the login
+      is granted, refused or expires.
+    kind: "project"
+    see: ["device flow", "login provider"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "review request"
+    definition: >-
+      An interaction job with no work item that mirrors GitHub's request for one person's or one
+      team's review of a pull request. reconcile_pull opens it while the pull request is open
+      and not a draft, and ends it once GitHub no longer lists the request, as observed with the
+      verdict of the newest review by the reviewer, or a member of the team, that was not known
+      when it opened, or as withdrawn.
+    kind: "project"
+    see: ["interaction job", "interaction ending"]
+    refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
+    symbols: ["InteractionKind"]

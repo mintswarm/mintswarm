@@ -1103,6 +1103,27 @@ impl<'a> PgTrackedItems<'a> {
         }
     }
 
+    /// The keys of the pull rows of `project` linked to `issue` whose number is `number`, by
+    /// repository in byte order.
+    #[cfg_attr(
+        not(all(test, feature = "pg-tests")),
+        expect(dead_code, reason = "only the tests call the writer until #1253 lands")
+    )]
+    pub(crate) async fn linked_pulls(
+        &self,
+        project: &ProjectId,
+        issue: &IssueNumber,
+        number: PrNumber,
+    ) -> Result<Vec<PullKey>, TrackedItemsError> {
+        let issue = number_bigint("issue", issue.0)?;
+        let number = number_bigint("pull", number.0)?;
+        let rows = self
+            .tx
+            .query(sql::PULLS_LINKED_TO_ITEM, &[&project.0, &issue, &number])
+            .await?;
+        Ok(pull_keys(project, rows)?.into_iter().collect())
+    }
+
     async fn delete_pull_in(&self, key: &PullKey) -> Result<bool, TrackedItemsError> {
         let (project, repository, number) = pull_at(key)?;
         let rows = self

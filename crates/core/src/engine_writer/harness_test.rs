@@ -23,7 +23,7 @@ use mintswarm_domain::ids::{
     AttemptId, Fence, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RevId, RunnerId,
     WorkItemId,
 };
-use mintswarm_domain::interaction::Answerer;
+use mintswarm_domain::interaction::{Answerer, InteractionEnding};
 use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::pipeline::load::{CompiledProgram, Sha256};
 use mintswarm_domain::pipeline::{Name, Outcome, StatusKey};
@@ -676,6 +676,7 @@ impl World {
         self.write(Finish::Answer {
             interaction,
             answer: answer(outcome),
+            ending: InteractionEnding::Answered,
             outputs,
         })
         .await

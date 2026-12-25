@@ -458,6 +458,9 @@ pub enum FakeTrackerError {
     /// is left of the pause. Nothing was posted.
     #[error("check run posts are paused")]
     CheckPostPaused { wait: Duration },
+    /// A repository read failed, as [`RepoReads`] says why.
+    #[error("the repository read failed: {0}")]
+    RepoRead(#[from] RepoReadError),
 }
 
 impl ReadFailure for FakeTrackerError {
@@ -479,6 +482,7 @@ impl ReadFailure for FakeTrackerError {
     fn may_clear(&self) -> bool {
         match self {
             Self::CheckPostFailed { for_good } => !for_good,
+            Self::RepoRead(error) => error.may_clear(),
             Self::Unreadable { .. }
             | Self::MergeLost { .. }
             | Self::CallFailed(_)

@@ -28,11 +28,14 @@ use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_core::tracker::{ReadFailure, ReadFailureKind};
 use mintswarm_core::watch::{AdmissionSettings, PULL_CHANGED_KIND, ProjectAdmission};
 use mintswarm_domain::engine::DeletionReason;
+use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::RowWrite;
 use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullState};
-use mintswarm_domain::tracker::{Kinds, Login, PullDetail, RequestedReviewers, Review};
+use mintswarm_domain::tracker::{
+    ChangedFile, Kinds, Login, PullDetail, RepoRole, RequestedReviewers, Review,
+};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -521,6 +524,42 @@ impl PullReads for Limited {
         _settings: &AdmissionSettings,
         _pr: PrNumber,
     ) -> Result<RequestedReviewers, LimitedError> {
+        Err(LimitedError)
+    }
+
+    async fn read_branch_head(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        _branch: BranchName,
+    ) -> Result<RevId, LimitedError> {
+        Err(LimitedError)
+    }
+
+    async fn read_codeowners(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        _rev: RevId,
+    ) -> Result<Option<CodeOwnersFile>, LimitedError> {
+        Err(LimitedError)
+    }
+
+    async fn read_changed_files(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        _pr: PrNumber,
+    ) -> Result<Vec<ChangedFile>, LimitedError> {
+        Err(LimitedError)
+    }
+
+    async fn read_permission(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        _login: Login,
+    ) -> Result<RepoRole, LimitedError> {
         Err(LimitedError)
     }
 }

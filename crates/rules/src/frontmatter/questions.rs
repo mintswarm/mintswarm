@@ -81,7 +81,7 @@
 //! - its id is not `q<n>` for the n-th question;
 //! - its text holds ` → `;
 //! - an option id that is not one or more lower-case ASCII letters;
-//! - an empty label, consequence or given trade-off;
+//! - an empty consequence or given trade-off;
 //! - a label holding `: `, or beginning with `(`, lower-case ASCII letters and `)`;
 //! - a consequence holding `; `;
 //! - an option field holding ` · `;
@@ -158,7 +158,7 @@ pub enum QuestionRule {
     ArrowInQuestion,
     /// The option id is not one or more lower-case ASCII letters.
     OptionId { option: String },
-    /// The option's label, consequence or given trade-off is empty.
+    /// The option's consequence or given trade-off is empty.
     EmptyOptionField { option: String },
     /// The option's label holds `: `.
     LabelColon { option: String },
@@ -476,9 +476,7 @@ fn check_option(option: &QuestionOption) -> Result<(), QuestionRule> {
         return Err(QuestionRule::OptionId { option: id() });
     }
     let trade_off = option.trade_off.as_deref();
-    if option.label.trim().is_empty()
-        || option.consequence.trim().is_empty()
-        || trade_off.is_some_and(|text| text.trim().is_empty())
+    if option.consequence.trim().is_empty() || trade_off.is_some_and(|text| text.trim().is_empty())
     {
         return Err(QuestionRule::EmptyOptionField { option: id() });
     }

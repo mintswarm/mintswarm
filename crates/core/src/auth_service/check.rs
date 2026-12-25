@@ -13,6 +13,10 @@
 //! admission are all `UNAUTHENTICATED`, each with a fixed message; a database failure, and a
 //! failed role read that leaves the session as it is, are `UNAVAILABLE`.
 //!
+//! [`SessionCheck::keep_alive`] runs the same check for the token hash an open stream keeps
+//! ([`SessionCheck::token_hash`]), and writes `last_seen` every time, so the stream counts as
+//! activity whatever its session's idle limit.
+//!
 //! [`SessionCheck::authorise`] adds a [`Right`] the caller must hold, `PERMISSION_DENIED` when
 //! it does not.
 //!
@@ -113,6 +117,15 @@ pub(super) fn store_status(error: &AuthStoreError) -> Status {
     }
 }
 
+/// When a check writes the session's `last_seen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Touch {
+    /// Only when the stored one is [`LAST_SEEN_DEBOUNCE`] old or older.
+    Debounced,
+    /// Every time.
+    Always,
+}
+
 /// The session check, over the plane's database and the served login providers.
 #[derive(Clone)]
 pub struct SessionCheck {
@@ -139,6 +152,25 @@ impl SessionCheck {
         }
     }
 
+    /// Whether the plane serves at least one login provider.
+    pub fn serves_providers(&self) -> bool {
+        !self.providers.is_empty()
+    }
+
+    /// The time on the check's clock.
+    pub fn now(&self) -> SystemTime {
+        (self.clock)()
+    }
+
+    /// The hash of the Bearer session token of `metadata`'s `authorization`.
+    ///
+    /// # Errors
+    ///
+    /// `UNAUTHENTICATED` for a missing or malformed header.
+    pub fn token_hash(metadata: &MetadataMap) -> Result<TokenHash, Status> {
+        bearer_hash(metadata).map_err(Refusal::status)
+    }
+
     /// The caller of a request with `metadata`.
     ///
     /// # Errors
@@ -147,12 +179,28 @@ impl SessionCheck {
     /// session, and for a disabled identity; `UNAVAILABLE` when the database fails, or when the
     /// role read that alone could admit the session fails.
     pub async fn authenticate(&self, metadata: &MetadataMap) -> Result<Caller, Status> {
-        let hash = bearer_hash(metadata).map_err(Refusal::status)?;
+        let hash = Self::token_hash(metadata)?;
+        self.run(&hash, Touch::Debounced).await
+    }
+
+    /// The caller of the session of `hash`, checked again for an open stream, with its
+    /// `last_seen` written every time.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionCheck::authenticate`], except for the header, which was read before.
+    pub async fn keep_alive(&self, hash: &TokenHash) -> Result<Caller, Status> {
+        self.run(hash, Touch::Always).await
+    }
+
+    /// The check of the session of `hash`: the database part in one transaction, any role read
+    /// after it, and `last_seen` written as `touch` says, in a second transaction.
+    async fn run(&self, hash: &TokenHash, touch: Touch) -> Result<Caller, Status> {
         let now = (self.clock)();
         let tx = PgTx::begin(&self.pool)
             .await
             .map_err(|_| database_unavailable())?;
-        let checked = self.check(&tx, &hash, now).await;
+        let checked = self.check(&tx, hash, now).await;
         // Nothing was written; a failed rollback closes the connection.
         let _ = tx.rollback().await;
         let (mut caller, admission) = match checked {
@@ -178,7 +226,7 @@ impl SessionCheck {
         let since = now
             .duration_since(caller.session.last_seen)
             .unwrap_or(Duration::ZERO);
-        if since >= LAST_SEEN_DEBOUNCE {
+        if touch == Touch::Always || since >= LAST_SEEN_DEBOUNCE {
             self.touch(&caller.session, now).await?;
             caller.session.last_seen = now;
         }

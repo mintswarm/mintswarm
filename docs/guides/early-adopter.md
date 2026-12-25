@@ -676,6 +676,45 @@ From the first pre-release after `v0.1.0-rc.1`, `serve.yaml` also needs `secret_
 
 Keep `listen`, `--api-listen` (from the first pre-release after `v0.1.0-rc.1`; see the note under the unit) and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
 
+### Load the Apps' keys into the SecretStore
+
+From the first pre-release after `v0.1.0-rc.1`, as with `secret_store`, add the bee's and the keeper's `apps` entries to `serve.yaml`, each naming the SecretStore entry its private key goes in:
+
+```yaml
+apps:
+  bee:
+    slug: acme-mintswarm-bee      # the bee's slug, `slug` in bee-app.json
+    id: 101                       # the bee's app id, `app_id` in bee-app.json
+    private_key: bee-private-key
+  keeper:
+    slug: acme-mintswarm-keeper   # `slug` in keeper-app.json
+    id: 102                       # `app_id` in keeper-app.json
+    private_key: keeper-private-key
+```
+
+`jq -r '.slug, .app_id' "$MSW_APP_CONFIG"` and `jq -r '.slug, .app_id' "$MSW_KEEPER_CONFIG"` print each App's values. Then, from your checkout with the environment file sourced, apply the migrations and load each key from your key store with `mintswarm-server secret set`, under the name its `private_key` gives:
+
+```sh
+MINTSWARM_DATABASE_PASSWORD_FILE=~/.config/mintswarm/acme/widgets/db-password \
+  mintswarm-server migrate --config ~/.config/mintswarm/acme/widgets/serve.yaml
+MINTSWARM_DATABASE_PASSWORD_FILE=~/.config/mintswarm/acme/widgets/db-password \
+  mintswarm-server secret set bee-private-key --config ~/.config/mintswarm/acme/widgets/serve.yaml \
+  --from-file <(MSW_KEY_STORE="$(jq -r .key_store "$MSW_APP_CONFIG")" .mintswarm/dogfood/github/key-store.sh get \
+    "$(jq -r .keychain_service "$MSW_APP_CONFIG")" "$(jq -r .client_id "$MSW_APP_CONFIG")")
+MINTSWARM_DATABASE_PASSWORD_FILE=~/.config/mintswarm/acme/widgets/db-password \
+  mintswarm-server secret set keeper-private-key --config ~/.config/mintswarm/acme/widgets/serve.yaml \
+  --from-file <(MSW_KEY_STORE="$(jq -r .key_store "$MSW_KEEPER_CONFIG")" .mintswarm/dogfood/github/key-store.sh get \
+    "$(jq -r .keychain_service "$MSW_KEEPER_CONFIG")" "$(jq -r .client_id "$MSW_KEEPER_CONFIG")")
+```
+
+- The process substitution, `<(…)`, needs bash or zsh. The key goes from the key store to `secret set` through a pipe and never touches the disk.
+- If you give the SecretStore's key through `MINTSWARM_SECRET_STORE_KEY` or its `_FILE` form in the unit, rather than `secret_store.key`, set the same variable for these commands too; otherwise `secret set` refuses, naming `secret_store.key`.
+- A `get` that fails gives an empty file, which `secret set` refuses with exit 2, writing nothing.
+- Each run prints `set <name> version <uuid>`, never the key. Running it again only adds a newer version, so a failed or repeated run is safe to retry.
+- Until serve reads these entries, which is planned ([#2329](https://github.com/mintswarm/mintswarm/issues/2329)), it still reads the keys from the key store through `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`.
+
+[Loading a secret with `secret set`](https://github.com/mintswarm/mintswarm/blob/master/crates/server/README.md#loading-a-secret-with-secret-set) in `crates/server/README.md` describes the command.
+
 ### The systemd user unit
 
 `serve` exits 1 when it loses its leader lock, so it runs under a supervisor that restarts it. Write `~/.config/systemd/user/mintswarm-serve.service`, with your key store in `--key-store` and your keeper's bot login, `<slug>[bot]`, in `--self-login`:

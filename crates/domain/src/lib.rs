@@ -10,6 +10,7 @@ pub mod artefact;
 pub mod assessment;
 pub mod assignees;
 pub mod auth;
+pub mod bundle;
 pub mod cla;
 pub mod codeowners;
 pub mod corpus;

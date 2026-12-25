@@ -20,18 +20,35 @@
 //!    transaction, taking the watch log's lock after the queue's; a write that only stamped the
 //!    row, a deletion and an absent row append nothing.
 //!
-//! It plans no job. A job that runs out of retries is re-opened [`PENDING_RETRY`] later.
+//! 4. **The reviews, after the write commits.** With the engine's [`ReviewedCalls`] and a row
+//!    linked to an item, [`observed::observe`] ends the item's open `approve_pr` call for the
+//!    pull request when its reviews decide it, through the engine writer in a locked transaction
+//!    of its own, with the ending `observed`. Without an open call it reads nothing more;
+//!    otherwise it reads the head of the pull request's base branch, the CODEOWNERS file at that
+//!    commit, the changed files and each reviewer's role. The run's usage names what it did under `observed`: `none`, the outcome,
+//!    or the writer's refusal. A failed read fails the attempt as in step 2, and a failed answer
+//!    fails it, with the pull row committed; the retry runs the job again, which ends the call
+//!    once.
+//!
+//! The handler plans no job itself: the answer's step plans the run's next jobs. A job that runs
+//! out of retries is re-opened [`PENDING_RETRY`] later. Until #1253 wires the engine writer in,
+//! [`ReconcilePull::new`] leaves the hook unset and step 4 does not run.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{self, PullFacts, PullKey, PullRow, pull_diff};
 use mintswarm_domain::item_dag::{Depth, ItemKey};
 use mintswarm_domain::queue::RetryClass;
-use mintswarm_domain::tracker::{PullDetail, RequestedReviewers, Review, Reviews};
+use mintswarm_domain::tracker::{
+    ChangedFile, CodeOwners, Collaborators, Login, PullDetail, RepoRole, RequestedReviewers,
+    Review, Reviews,
+};
+use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Job, JobScope, NewJob, NewJobScope, ServiceScope,
@@ -40,6 +57,7 @@ use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
+use super::observed::{self, ObserveError, Reviewed, ReviewedCalls};
 use super::{TrackerReads, failure};
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::postgres::PgTrackedItems;
@@ -79,12 +97,45 @@ pub trait PullReads: Send + Sync {
         settings: &AdmissionSettings,
         pr: PrNumber,
     ) -> impl Future<Output = Result<RequestedReviewers, Self::Error>> + Send;
+
+    /// The commit at the head of `branch`, as [`RepoReads::branch_head`] reads it.
+    fn read_branch_head(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        branch: BranchName,
+    ) -> impl Future<Output = Result<RevId, Self::Error>> + Send;
+
+    /// The CODEOWNERS file in force at the full commit id `rev`, as
+    /// [`CodeOwners::read_codeowners`] reads it.
+    fn read_codeowners(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        rev: RevId,
+    ) -> impl Future<Output = Result<Option<CodeOwnersFile>, Self::Error>> + Send;
+
+    /// Every file the pull request changes.
+    fn read_changed_files(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        pr: PrNumber,
+    ) -> impl Future<Output = Result<Vec<ChangedFile>, Self::Error>> + Send;
+
+    /// `login`'s role on the repository, as [`Collaborators::read_permission`] reads it.
+    fn read_permission(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        login: Login,
+    ) -> impl Future<Output = Result<RepoRole, Self::Error>> + Send;
 }
 
 impl<T> PullReads for TrackerReads<T>
 where
-    T: Reviews,
-    T::Error: ReadFailure,
+    T: Reviews + CodeOwners + Collaborators + RepoReads,
+    T::Error: ReadFailure + From<RepoReadError>,
 {
     type Error = T::Error;
 
@@ -114,6 +165,42 @@ where
     ) -> Result<RequestedReviewers, T::Error> {
         self.tracker.read_requested_reviewers(pr).await
     }
+
+    async fn read_branch_head(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        branch: BranchName,
+    ) -> Result<RevId, T::Error> {
+        Ok(self.tracker.branch_head(&branch).await?)
+    }
+
+    async fn read_codeowners(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        rev: RevId,
+    ) -> Result<Option<CodeOwnersFile>, T::Error> {
+        self.tracker.read_codeowners(rev).await
+    }
+
+    async fn read_changed_files(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        pr: PrNumber,
+    ) -> Result<Vec<ChangedFile>, T::Error> {
+        self.tracker.read_changed_files(pr).await
+    }
+
+    async fn read_permission(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        login: Login,
+    ) -> Result<RepoRole, T::Error> {
+        self.tracker.read_permission(login).await
+    }
 }
 
 /// The handler of `reconcile_pull`.
@@ -122,6 +209,8 @@ pub struct ReconcilePull<R> {
     reads: Arc<R>,
     admission: ProjectAdmission,
     repositories: Arc<HashMap<ProjectId, String>>,
+    /// The engine's open `approve_pr` calls, which the reviews may end; unset until #1253.
+    calls: Option<Arc<dyn ReviewedCalls>>,
 }
 
 impl<R> std::fmt::Debug for ReconcilePull<R> {
@@ -140,16 +229,34 @@ impl<R> Clone for ReconcilePull<R> {
             reads: Arc::clone(&self.reads),
             admission: self.admission.clone(),
             repositories: Arc::clone(&self.repositories),
+            calls: self.calls.clone(),
         }
     }
 }
 
 /// What the reads outside the lock found.
 enum Read {
-    /// The pull request's facts.
-    Facts(Box<PullFacts>),
+    /// The pull request's facts, with its base branch, its head and its reviews as read.
+    Facts {
+        /// The facts the row is written from.
+        facts: Box<PullFacts>,
+        /// The pull request's base branch.
+        base: BranchName,
+        /// The pull request's head.
+        head: RevId,
+        /// Its reviews, in host order.
+        reviews: Vec<Review>,
+    },
     /// The tracker does not find the pull request.
     Gone,
+}
+
+/// What the locked part of a run did, and the item the row is linked to after it.
+struct WriteOutcome {
+    /// `inserted`, `updated`, `unchanged`, `deleted` or `absent`.
+    outcome: &'static str,
+    /// The row's linked item; `None` for a deleted or absent row.
+    item: Option<ItemKey>,
 }
 
 impl<R: PullReads + 'static> ReconcilePull<R> {
@@ -172,11 +279,35 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             reads,
             admission,
             repositories: Arc::new(repositories),
+            calls: None,
         }
+    }
+
+    /// Runs the `reconcile_pull` job `job` with `calls` as the hook in place of the handler's
+    /// own: the tests' engine writer, until #1253 gives the handler one.
+    #[cfg_attr(
+        not(all(test, feature = "pg-tests")),
+        expect(dead_code, reason = "only the tests call the writer until #1253 lands")
+    )]
+    pub(crate) async fn run_observing(
+        &self,
+        job: &Job,
+        calls: &dyn ReviewedCalls,
+    ) -> Result<Done, AttemptFailure> {
+        self.reconcile_pull_with(job, Some(calls)).await
     }
 
     /// Runs the `reconcile_pull` job `job`; see the module documentation.
     async fn reconcile_pull(&self, job: &Job) -> Result<Done, AttemptFailure> {
+        self.reconcile_pull_with(job, self.calls.as_deref()).await
+    }
+
+    /// Runs the `reconcile_pull` job `job` with `calls` as the hook, if any.
+    async fn reconcile_pull_with(
+        &self,
+        job: &Job,
+        calls: Option<&dyn ReviewedCalls>,
+    ) -> Result<Done, AttemptFailure> {
         let JobScope::Service(ServiceScope {
             project,
             issue: Some(number),
@@ -198,18 +329,50 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             });
         };
         let read = self.read(&key, &settings).await?;
+        let observed_reads = match &read {
+            Read::Facts {
+                base,
+                head,
+                reviews,
+                ..
+            } => Some((base.clone(), head.clone(), reviews.clone())),
+            Read::Gone => None,
+        };
         let tx = self
             .queue
             .begin_locked()
             .await
             .map_err(|_| AttemptFailure::failed())?;
         let result = write(&mut PgTrackedItems::new(&tx), &key, own, read).await;
-        let outcome = tx
+        let written = tx
             .finish(result)
             .await
             .map_err(|_| AttemptFailure::failed())?;
+        let mut usage = json!({ "pull": written.outcome });
+        if let (Some(calls), Some(item), Some((base, head, reviews))) =
+            (calls, &written.item, &observed_reads)
+        {
+            let reviewed = Reviewed {
+                key: &key,
+                item,
+                base,
+                head,
+                reviews,
+            };
+            let observed = observed::observe(calls, self.reads.as_ref(), &settings, reviewed)
+                .await
+                .map_err(|error| match error {
+                    ObserveError::Read(error) => failure(&error),
+                    ObserveError::Calls(error) => {
+                        tracing::warn!(target: "reconcile_pull", repository = key.repository(),
+                            number = key.number().0, %error, "the observed review was not written");
+                        AttemptFailure::failed()
+                    }
+                })?;
+            usage["observed"] = Value::String(observed);
+        }
         Ok(Done {
-            usage: json!({ "pull": outcome }),
+            usage,
             ..Done::default()
         })
     }
@@ -248,28 +411,37 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
         };
         let facts = PullFacts::from_reads(&detail, &reviews, &requested)
             .ok_or_else(AttemptFailure::failed)?;
-        Ok(Read::Facts(Box::new(facts)))
+        Ok(Read::Facts {
+            facts: Box::new(facts),
+            base: detail.base,
+            head: detail.head,
+            reviews,
+        })
     }
 }
 
-/// The locked part of a run, in `items`: the pull row's write or deletion. Gives what it did:
-/// `inserted`, `updated`, `unchanged`, `deleted` or `absent`.
+/// The locked part of a run, in `items`: the pull row's write or deletion. Gives what it did,
+/// with the row's linked item.
 async fn write(
     items: &mut PgTrackedItems<'_>,
     key: &PullKey,
     own: &str,
     read: Read,
-) -> Result<&'static str, TrackedItemsError> {
+) -> Result<WriteOutcome, TrackedItemsError> {
     let stored = items.pull(key).await?;
     let facts = match read {
         Read::Gone => {
-            return Ok(if items.delete_pull(key).await? {
+            let outcome = if items.delete_pull(key).await? {
                 "deleted"
             } else {
                 "absent"
+            };
+            return Ok(WriteOutcome {
+                outcome,
+                item: None,
             });
         }
-        Read::Facts(facts) => *facts,
+        Read::Facts { facts, .. } => *facts,
     };
     let head_item = pull::item_of_branch(&facts.head_branch).map(IssueNumber);
     let mut item = None;
@@ -316,7 +488,10 @@ async fn write(
     items
         .append_events(changes.events(), SystemTime::now())
         .await?;
-    Ok(outcome)
+    Ok(WriteOutcome {
+        outcome,
+        item: linked,
+    })
 }
 
 /// The `reconcile_pull` job of `key` at `priority`: a plane service job of `key`'s project and

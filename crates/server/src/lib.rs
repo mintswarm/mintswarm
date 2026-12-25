@@ -28,7 +28,9 @@
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
 //! subcommands do. [`login_tokens`] creates, revokes, removes and lists the static login tokens
 //! of the plane's token login providers, which the `login-tokens create|revoke|remove|list`
-//! subcommands do. [`tool`] runs the plane's jobs and built-ins for one subject, as the keeper
+//! subcommands do. [`secret`] loads a file's bytes, such as an App's private key, into the
+//! SecretStore as a new version of one entry, which the `secret set` subcommand does. [`tool`]
+//! runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, `tool
 //! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
 //! close-issue` closes an issue a merged pull request delivered or another issue replaced, and
@@ -49,6 +51,7 @@ pub mod pr;
 pub mod reclassify;
 pub mod request_review;
 pub mod review;
+pub mod secret;
 pub mod serve;
 pub mod setup;
 mod setup_envoy;

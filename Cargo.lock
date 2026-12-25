@@ -1952,6 +1952,7 @@ dependencies = [
 name = "mintswarm-domain"
 version = "0.1.0-rc.1"
 dependencies = [
+ "flate2",
  "jsonschema",
  "jsonschema-regex",
  "prost-reflect",
@@ -1959,7 +1960,9 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.11.0",
+ "tempfile",
  "toml",
  "tracing",
  "yaml-rust2",
@@ -2019,6 +2022,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-types",
+ "unicode-normalization",
  "yaml-rust2",
 ]
 
