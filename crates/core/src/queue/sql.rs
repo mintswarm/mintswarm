@@ -556,17 +556,28 @@ pub(super) const INSERT_ASK: &str = concat!(
 /// Records interaction `$1`, opened at the plane's clock: project `$2`, issue `$3`, kind `$4`, its
 /// job `$5`, its run `$6`, call path `$7`, ask `$8` and question `$9`, each or NULL, the subject
 /// `$10` and the assigned logins `$11`. Its deadline is that clock plus `$12` seconds, or none
-/// when `$12` is NULL.
+/// when `$12` is NULL. A record with no work item has a NULL issue and names its pull request's
+/// repository `$13` and number `$14`, which are NULL otherwise.
 pub(super) const INSERT_INTERACTION: &str = concat!(
     "INSERT INTO mintswarm.interactions \
      (interaction_id, project_id, issue, kind, job_id, run_id, call_path, ask_id, question_id, \
-      subject, assigned_logins, deadline_at, opened_at) \
+      subject, assigned_logins, deadline_at, opened_at, repository, pull) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb, $11, ",
     clock!(),
     " + make_interval(secs => $12), ",
     clock!(),
-    ")"
+    ", $13, $14)"
 );
+
+/// The live jobs of kind `$4` of project `$1` whose records name the pull request `$3` of
+/// repository `$2`, in the order of their jobs: each job's id, its interaction's id and its
+/// subject as text.
+pub(super) const REVIEW_REQUESTS_OF_PULL: &str = "SELECT j.id, i.interaction_id, i.subject::text \
+     FROM mintswarm.interactions i \
+     JOIN mintswarm.jobs j ON j.id = i.job_id \
+     WHERE i.project_id = $1 AND i.repository = $2 AND i.pull = $3 AND i.kind = $4 \
+     AND j.kind = $4 \
+     ORDER BY j.id";
 
 /// Records how interaction `$1` ended, at the plane's clock: the ending `$2`, the outcome's name
 /// `$3`, the answer `$4`, the reason `$5`, the person's identity `$6` and login `$7`, the client
@@ -1752,6 +1763,7 @@ pub(super) const ALL: &[&str] = &[
     JOBS_PROJECT,
     JOBS_OF_PROJECT,
     INTERACTIONS_OF_PROJECT,
+    REVIEW_REQUESTS_OF_PULL,
     INTERACTION_ONE,
     INTERACTION_OF_JOB,
     INTERACTION_ASSIGNS,

@@ -65,6 +65,12 @@ pub(super) struct RecordWriter {
 impl RecordWriter {
     /// Writes `record` for the job `key` of `kind` in `scope`, in the open transaction, and plans
     /// its issue's assignment job when it assigns someone.
+    ///
+    /// A work item's record names no pull request, and is written with its project and issue. A
+    /// record with no work item, of a kind that [may lack one](Kind::may_lack_work_item), names
+    /// its pull request, whose number is the service scope's `issue`, and asks nothing: it is
+    /// written with its project, repository and pull, and no issue. Every other combination is
+    /// [`PgJobQueueError::KindScope`].
     pub(super) async fn write(
         &mut self,
         tx: &LockedTx,
@@ -73,13 +79,30 @@ impl RecordWriter {
         scope: &NewJobScope,
         record: &NewInteraction,
     ) -> Result<(), PgJobQueueError> {
-        let NewJobScope::Item(item) = scope else {
-            return Err(PgJobQueueError::KindScope(kind));
-        };
-        let issue = to_bigint(item.issue.0, "issue")?;
-        let ask = match &record.ask {
-            Some(ask) => Some(ask_in(tx, item, issue, ask).await?),
-            None => None,
+        let (project, issue, repository, pull, ask) = match (scope, &record.pull) {
+            (NewJobScope::Item(item), None) => {
+                let issue = to_bigint(item.issue.0, "issue")?;
+                let ask = match &record.ask {
+                    Some(ask) => Some(ask_in(tx, item, issue, ask).await?),
+                    None => None,
+                };
+                (&item.project, Some(issue), None, None, ask)
+            }
+            (NewJobScope::Service(service), Some(pull))
+                if kind.may_lack_work_item()
+                    && record.ask.is_none()
+                    && service.issue.as_ref().map(|issue| issue.0) == Some(pull.number.0) =>
+            {
+                let number = to_bigint(pull.number.0, "pull")?;
+                (
+                    &service.project,
+                    None,
+                    Some(pull.repository.as_str()),
+                    Some(number),
+                    None,
+                )
+            }
+            _ => return Err(PgJobQueueError::KindScope(kind)),
         };
         let run = record
             .run
@@ -99,7 +122,7 @@ impl RecordWriter {
             sql::INSERT_INTERACTION,
             &[
                 &id,
-                &item.project.0,
+                &project.0,
                 &issue,
                 &rows::kind_name(kind)?,
                 &key,
@@ -110,6 +133,8 @@ impl RecordWriter {
                 &json_text(&record.subject),
                 &record.assigned_logins,
                 &record.deadline.map(seconds),
+                &repository,
+                &pull,
             ],
         )
         .await?;
