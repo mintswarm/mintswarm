@@ -848,7 +848,13 @@ async fn a_pull_without_a_call_is_reconciled_as_before() {
         .run(taken.job)
         .await
         .expect("the run succeeds");
-    assert_eq!(plain.usage, json!({ "pull": "unchanged" }));
+    assert_eq!(
+        plain.usage,
+        json!({
+            "pull": "unchanged",
+            "review_requests": { "opened": 0, "observed": 0, "withdrawn": 0 },
+        })
+    );
 }
 
 #[tokio::test]
