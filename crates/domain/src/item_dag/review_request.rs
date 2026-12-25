@@ -16,7 +16,8 @@
 //!
 //! A pull request that is closed, merged, a draft or no longer found opens nothing and withdraws
 //! every open job. [`review_request_diff`] applies the rule; [`teams_to_read`] names the teams
-//! whose members it needs.
+//! whose members it needs. A team job that would end but whose members were not read stays
+//! open, and the diff names its team as unread, so the rest is written all the same.
 //!
 //! Everything here is pure: the caller reads the tracker and the store, and writes what
 //! [`review_request_diff`] gives.
@@ -189,24 +190,14 @@ pub struct NewRequest {
 }
 
 /// What [`review_request_diff`] gives: the jobs to open, in the order the host lists their
-/// reviewers, people first, and the open jobs to end, in the order given.
+/// reviewers, people first, the open jobs to end, in the order given, and the teams whose jobs
+/// would end but stay open, since their members were not given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewRequestDiff<J> {
     pub open: Vec<NewRequest>,
     pub endings: Vec<(J, RequestEnding)>,
+    pub unread: Vec<Reviewer>,
 }
-
-/// A team job that is ending, whose members were not given.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MissingMembers(pub Reviewer);
-
-impl std::fmt::Display for MissingMembers {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the members of team {} were not read", self.0.name())
-    }
-}
-
-impl std::error::Error for MissingMembers {}
 
 /// The repository's owner, from its `owner/name`.
 fn owner(pull: &PullKey) -> &str {
@@ -314,24 +305,25 @@ fn ending(subject: &ReviewRequestSubject, reviews: &[Review], members: &[Login])
 /// requested team, without an open job gets one, whose subject knows the person's own reviews,
 /// or every review for a team. Each open job whose reviewer is no longer requested ends as the
 /// module documentation says. A pull request that is closed, merged, a draft or gone opens
-/// nothing and withdraws every open job. A team job that ends without its members given is
-/// [`MissingMembers`].
+/// nothing and withdraws every open job. A team job that would end without its members given
+/// stays open, and its team is listed in [`ReviewRequestDiff::unread`].
 pub fn review_request_diff<J>(
     pull: &PullKey,
     facts: Option<&PullFacts>,
     reviews: &[Review],
     open: Vec<OpenRequest<J>>,
     members: &BTreeMap<String, Vec<Login>>,
-) -> Result<ReviewRequestDiff<J>, MissingMembers> {
+) -> ReviewRequestDiff<J> {
     let (Some(facts), None) = (facts, closed_reason(facts)) else {
         let reason = closed_reason(facts).unwrap_or(GONE);
-        return Ok(ReviewRequestDiff {
+        return ReviewRequestDiff {
             open: Vec::new(),
             endings: open
                 .into_iter()
                 .map(|request| (request.job, RequestEnding::Withdrawn { reason }))
                 .collect(),
-        });
+            unread: Vec::new(),
+        };
     };
     let requested = requested(pull, facts);
     let opened: BTreeSet<Reviewer> = open
@@ -357,6 +349,7 @@ pub fn review_request_diff<J>(
         })
         .collect();
     let mut endings = Vec::new();
+    let mut unread = Vec::new();
     for request in open {
         let reviewer = &request.subject.reviewer;
         if requested.contains(reviewer) {
@@ -364,13 +357,22 @@ pub fn review_request_diff<J>(
         }
         let members = match reviewer {
             Reviewer::Person(_) => &[][..],
-            Reviewer::Team(name) => members
-                .get(name)
-                .ok_or_else(|| MissingMembers(reviewer.clone()))?
-                .as_slice(),
+            Reviewer::Team(name) => match members.get(name) {
+                Some(members) => members.as_slice(),
+                None => {
+                    if !unread.contains(reviewer) {
+                        unread.push(reviewer.clone());
+                    }
+                    continue;
+                }
+            },
         };
         let ending = ending(&request.subject, reviews, members);
         endings.push((request.job, ending));
     }
-    Ok(ReviewRequestDiff { open: new, endings })
+    ReviewRequestDiff {
+        open: new,
+        endings,
+        unread,
+    }
 }

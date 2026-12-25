@@ -4,15 +4,20 @@
 //!
 //! - **Reads, outside any lock.** After the pull request's reads, the pull request's open review
 //!   request jobs are read without the lock, and the members of each team whose job is ending
-//!   ([`teams_to_read`]). Every failure of a members read, a team the host does not find
-//!   included, fails the attempt as retryable, or throttled for a rate limit, and never takes
-//!   the pull request for gone.
+//!   ([`teams_to_read`]). A members read that fails, a team the host does not find included,
+//!   leaves that team unread and never takes the pull request for gone; the reads stop at a rate
+//!   limit.
 //! - **Write, under the lock.** In the pull row's `LockedTx`, the open jobs are read again and
 //!   [`review_request_diff`] gives what to open and how to end the rest: each new job is
 //!   inserted with its record, which names the pull request and no work item, each verdict ends
 //!   its job as `observed` by the review's author through the tracker, and the rest are deleted
-//!   as `withdrawn` with their reason. A team job that ends without its members read, as when
-//!   another writer opened it after the lock-free read, rolls the whole write back.
+//!   as `withdrawn` with their reason. A team job that would end without its members read, as
+//!   when its read failed or another writer opened it after the lock-free read, stays open with
+//!   no outcome, and everything else is written all the same.
+//! - **After the commit.** A run that left a team unread fails as retryable, or throttled for a
+//!   rate limit, once the pull row, the other review requests and the `approve_pr` observation
+//!   are done, so the retry reads the team again and a team that stays unreadable holds back
+//!   nothing else.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -22,8 +27,7 @@ use mintswarm_domain::ids::{IssueNumber, JobId};
 use mintswarm_domain::interaction::{EndingRule, Extent, InteractionEnding};
 use mintswarm_domain::item_dag::pull::{PullFacts, PullKey};
 use mintswarm_domain::item_dag::review_request::{
-    MissingMembers, OpenRequest, RequestEnding, ReviewRequestSubject, review_request_diff,
-    teams_to_read,
+    OpenRequest, RequestEnding, ReviewRequestSubject, review_request_diff, teams_to_read,
 };
 use mintswarm_domain::ownership::Client;
 use mintswarm_domain::tracker::{Login, Review};
@@ -31,6 +35,7 @@ use mintswarm_proto::job::interaction::{InteractionPull, NewInteraction, Recorde
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AttemptFailure, NewJob, NewJobScope, ServiceScope};
 use mintswarm_proto::job::v1::{Executor, InteractionKind};
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
 use super::failure;
@@ -44,19 +49,22 @@ use crate::watch::AdmissionSettings;
 
 /// What the locked write of a `reconcile_pull` run reads and writes the review requests from:
 /// the pull request's facts, `None` when the tracker does not find it, its reviews in host
-/// order, and the members read of the teams whose jobs end, by team name.
+/// order, and the members read of the teams whose jobs end, by team name; a team whose read
+/// failed is not among them.
 pub(super) struct RequestInputs {
     pub(super) facts: Option<PullFacts>,
     pub(super) reviews: Vec<Review>,
     pub(super) members: BTreeMap<String, Vec<Login>>,
 }
 
-/// How many review request jobs a run opened, ended as observed and withdrew.
+/// How many review request jobs a run opened, ended as observed and withdrew, and how many
+/// teams' jobs it left open because their members were not read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct RequestCounts {
     pub(super) opened: usize,
     pub(super) observed: usize,
     pub(super) withdrawn: usize,
+    pub(super) unread: usize,
 }
 
 impl RequestCounts {
@@ -66,20 +74,19 @@ impl RequestCounts {
             "opened": self.opened,
             "observed": self.observed,
             "withdrawn": self.withdrawn,
+            "unread": self.unread,
         })
     }
 }
 
-/// Why the locked write of a `reconcile_pull` run failed: the pull row's write, the queue's, or
-/// a team job that ends without its members read. Each fails the run after rollback.
+/// Why the locked write of a `reconcile_pull` run failed: the pull row's write or the queue's.
+/// Each fails the run after rollback.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum PullWriteError {
     #[error(transparent)]
     Items(#[from] TrackedItemsError),
     #[error(transparent)]
     Queue(#[from] PgJobQueueError),
-    #[error(transparent)]
-    Members(#[from] MissingMembers),
 }
 
 impl From<TxError> for PullWriteError {
@@ -93,7 +100,6 @@ impl TxFailure for PullWriteError {
         match self {
             Self::Items(error) => error.keeps_session(),
             Self::Queue(error) => error.keeps_session(),
-            Self::Members(_) => true,
         }
     }
 }
@@ -125,26 +131,45 @@ pub(super) async fn read<R: PullReads>(
     settings: &AdmissionSettings,
     key: &PullKey,
     facts: Option<&PullFacts>,
-) -> Result<BTreeMap<String, Vec<Login>>, AttemptFailure> {
+) -> Result<TeamReads, AttemptFailure> {
     let open = queue
         .review_requests_of_pull(key.project(), key.repository(), key.number())
         .await
         .and_then(open_requests)
         .map_err(|_| AttemptFailure::failed())?;
-    let mut members = BTreeMap::new();
+    let mut teams = TeamReads::default();
     for team in teams_to_read(key, facts, &open) {
         let Some(slug) = team.slug() else {
             continue;
         };
-        // Every failure, a team the host does not find included, fails the attempt; it never
-        // takes the pull request for gone.
-        let read = reads
+        // A failure, a team the host does not find included, leaves the team unread and fails
+        // the attempt after the write; it never takes the pull request for gone.
+        match reads
             .read_team_members(key.repository(), settings, slug)
             .await
-            .map_err(|error| failure(&error))?;
-        members.insert(team.name().to_owned(), read);
+        {
+            Ok(read) => {
+                teams.members.insert(team.name().to_owned(), read);
+            }
+            Err(error) => {
+                let failed = failure(&error);
+                let throttled = failed.outcome == AttemptOutcomeKind::Throttled;
+                teams.failed.get_or_insert(failed);
+                if throttled {
+                    break;
+                }
+            }
+        }
     }
-    Ok(members)
+    Ok(teams)
+}
+
+/// What the members reads before the lock gave: the members of each team read, by team name,
+/// and the attempt's failure when a read failed, the first one's.
+#[derive(Debug, Default)]
+pub(super) struct TeamReads {
+    pub(super) members: BTreeMap<String, Vec<Login>>,
+    pub(super) failed: Option<AttemptFailure>,
 }
 
 /// The review request job of `key` for the subject `subject`, keyed `coalesce_key`, with its
@@ -211,9 +236,10 @@ pub(super) async fn write_in(
         &inputs.reviews,
         open,
         &inputs.members,
-    )?;
+    );
     let mut counts = RequestCounts {
         opened: diff.open.len(),
+        unread: diff.unread.len(),
         ..RequestCounts::default()
     };
     let jobs = diff

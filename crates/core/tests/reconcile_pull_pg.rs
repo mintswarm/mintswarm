@@ -834,7 +834,7 @@ async fn two_people_and_a_team_open_three_review_requests_once() {
         let done = fx.run(&key).await.expect("the run succeeds");
         assert_eq!(
             request_usage(&done),
-            serde_json::json!({"opened": 3, "observed": 0, "withdrawn": 0}),
+            serde_json::json!({"opened": 3, "observed": 0, "withdrawn": 0, "unread": 0}),
             "{branch}"
         );
         let jobs = fx.request_jobs().await;
@@ -877,7 +877,7 @@ async fn two_people_and_a_team_open_three_review_requests_once() {
         let again = fx.run(&key).await.expect("the second run succeeds");
         assert_eq!(
             request_usage(&again),
-            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 0})
+            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 0, "unread": 0})
         );
         assert_eq!(fx.request_jobs().await, jobs, "{branch}");
         assert_eq!(fx.request_records().await, records, "{branch}");
@@ -930,7 +930,7 @@ async fn each_verdict_ends_the_review_request_observed() {
         let done = fx.run(&key).await.expect("the ending run");
         assert_eq!(
             request_usage(&done),
-            serde_json::json!({"opened": 0, "observed": 1, "withdrawn": 0}),
+            serde_json::json!({"opened": 0, "observed": 1, "withdrawn": 0, "unread": 0}),
             "{state}"
         );
         assert_eq!(fx.request_jobs().await, [], "{state}");
@@ -974,7 +974,7 @@ async fn a_removed_request_without_a_new_review_is_withdrawn() {
     let done = fx.run(&key).await.expect("the removing run");
     assert_eq!(
         request_usage(&done),
-        serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 1})
+        serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 1, "unread": 0})
     );
     assert_eq!(fx.request_jobs().await, []);
     let record = fx.record_of("ada").await;
@@ -1103,7 +1103,7 @@ async fn closing_merging_or_drafting_withdraws_open_review_requests() {
         .expect("the withdrawing run");
         assert_eq!(
             request_usage(&done),
-            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 2}),
+            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 2, "unread": 0}),
             "{reason}"
         );
         assert_eq!(fx.request_jobs().await, [], "{reason}");
@@ -1116,7 +1116,7 @@ async fn closing_merging_or_drafting_withdraws_open_review_requests() {
 }
 
 #[tokio::test]
-async fn unreadable_team_members_fail_retryable_and_end_no_job() {
+async fn unreadable_team_members_fail_retryable_and_leave_the_team_job_open() {
     for kind in [ReadFailureKind::Other, ReadFailureKind::NotFound] {
         let fx = Fixture::new().await;
         let pr = PrNumber(50);
@@ -1127,7 +1127,7 @@ async fn unreadable_team_members_fail_retryable_and_end_no_job() {
         fx.run(&key).await.expect("the opening run");
         let jobs = fx.request_jobs().await;
         assert_eq!(jobs.len(), 2);
-        let stored = fx.stored(&key).await;
+        let team_job = jobs[1].id;
 
         fx.tracker.fail_team_members(TEAM, kind);
         fx.tracker
@@ -1142,18 +1142,32 @@ async fn unreadable_team_members_fail_retryable_and_end_no_job() {
             .expect_err("an unreadable team fails the run");
         assert_eq!(failed.class, RetryClass::Retryable, "{kind:?}");
         assert_eq!(failed.outcome, AttemptOutcomeKind::Failed, "{kind:?}");
-        assert_eq!(fx.request_jobs().await, jobs, "{kind:?}");
-        assert!(
-            fx.request_records()
-                .await
-                .iter()
-                .all(|record| record.ending.is_none()),
-            "{kind:?}"
+        // The team's job stays open with no outcome; the rest is written all the same, and a
+        // team the host does not find is never a pull request that is gone.
+        let left = fx.request_jobs().await;
+        assert_eq!(left.len(), 1, "{kind:?}: {left:?}");
+        assert_eq!(left[0].id, team_job, "{kind:?}");
+        assert_eq!(fx.record_of(TEAM_NAME).await.ending, None, "{kind:?}");
+        let person = fx.record_of("ada").await;
+        assert_eq!(person.ending.as_deref(), Some("withdrawn"), "{kind:?}");
+        assert_eq!(
+            person.reason.as_deref(),
+            Some("the review request was removed")
         );
         assert_eq!(
-            fx.stored(&key).await,
-            stored,
-            "the pull row is kept as stored"
+            fx.stored(&key).await.row.facts.title,
+            "Retitled",
+            "the pull row is written"
         );
+
+        // Once the members read again, the team's job ends and the run succeeds.
+        fx.tracker.set_team_members(TEAM, vec![login("grace")]);
+        let done = fx.run(&key).await.expect("the readable run");
+        assert_eq!(
+            request_usage(&done),
+            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 1, "unread": 0}),
+            "{kind:?}"
+        );
+        assert_eq!(fx.request_jobs().await, [], "{kind:?}");
     }
 }

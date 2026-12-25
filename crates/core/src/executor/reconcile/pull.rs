@@ -12,9 +12,9 @@
 //!    pull request the tracker does not find is deleted below. A rate limit fails the attempt as
 //!    `ATTEMPT_OUTCOME_KIND_THROTTLED`, with the host's wait; any other error, or facts the
 //!    rules cannot read, fail it. Then the pull request's open review request jobs, and the
-//!    members of each team whose job ends (`review_requests.rs`); any failure of a members read,
-//!    a team the tracker does not find included, fails the attempt as retryable, or throttled for
-//!    a rate limit, and never takes the pull request for gone.
+//!    members of each team whose job ends (`review_requests.rs`); a members read that fails, a
+//!    team the tracker does not find included, leaves that team unread and is never taken for a
+//!    pull request that is gone.
 //! 3. **Write, under the lock.** One `LockedTx` of the job queue: it reads the stored pull row
 //!    and the node row of the head branch's item in the project's tracker repository, links the
 //!    row when that node row is full, applies [`pull_diff`] and writes the row by version, or
@@ -24,9 +24,10 @@
 //!    row, a deletion and an absent row append nothing. In the same transaction it opens the pull
 //!    request's review request jobs and ends those whose request the tracker no longer lists, or
 //!    all of them for a pull request that is closed, merged, a draft or gone
-//!    (`review_requests.rs`). A failure of either, or a team job that ends without its members
-//!    read, rolls both back and fails the attempt. The run's usage counts the review requests
-//!    `opened`, `observed` and `withdrawn` under `review_requests`.
+//!    (`review_requests.rs`). A failure of either rolls both back and fails the attempt. A team
+//!    job that would end without its members read stays open with no outcome, and the rest is
+//!    written. The run's usage counts the review requests `opened`, `observed`, `withdrawn` and
+//!    the teams left `unread` under `review_requests`.
 //!
 //! 4. **The reviews, after the write commits.** With the engine's [`ReviewedCalls`] and a row
 //!    linked to an item, [`observed::observe`] ends the item's open `approve_pr` call for the
@@ -37,6 +38,9 @@
 //!    or the writer's refusal. A failed read fails the attempt as in step 2, and a failed answer
 //!    fails it, with the pull row committed; the retry runs the job again, which ends the call
 //!    once.
+//! 5. **An unread team, last.** A run that left a team's job open because its members were not
+//!    read fails as retryable, or throttled for a rate limit, after everything above is done, so
+//!    the retry reads the team again and a team that stays unreadable holds back nothing else.
 //!
 //! The handler plans no `replan` and no job of the run: it opens and ends the pull request's
 //! review request jobs in the locked write, while the answer's step still plans the run's next
@@ -371,7 +375,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             ),
             Read::Gone => (None, None, Vec::new()),
         };
-        let members = review_requests::read(
+        let teams = review_requests::read(
             &self.queue,
             self.reads.as_ref(),
             &settings,
@@ -382,7 +386,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
         let inputs = RequestInputs {
             facts,
             reviews,
-            members,
+            members: teams.members,
         };
         let tx = self
             .queue
@@ -395,13 +399,10 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             Ok::<_, PullWriteError>((written, requests))
         }
         .await;
-        let (written, requests) = tx.finish(result).await.map_err(|error| {
-            if let PullWriteError::Members(missing) = &error {
-                tracing::warn!(target: "reconcile_pull", repository = key.repository(),
-                    number = key.number().0, %missing, "a review request's team was not read");
-            }
-            AttemptFailure::failed()
-        })?;
+        let (written, requests) = tx
+            .finish(result)
+            .await
+            .map_err(|_| AttemptFailure::failed())?;
         let mut usage = json!({ "pull": written.outcome, "review_requests": requests.usage() });
         if let (Some(calls), Some(item), Some((base, head, reviews))) =
             (calls, &written.item, &observed_reads)
@@ -424,6 +425,12 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
                     }
                 })?;
             usage["observed"] = Value::String(observed);
+        }
+        if requests.unread > 0 {
+            tracing::warn!(target: "reconcile_pull", repository = key.repository(),
+                number = key.number().0, unread = requests.unread,
+                "a review request's team was not read; its job stays open");
+            return Err(teams.failed.unwrap_or_else(AttemptFailure::failed));
         }
         Ok(Done {
             usage,

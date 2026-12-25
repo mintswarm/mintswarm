@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use mintswarm_domain::ids::{PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{PullFacts, PullKey, PullState, RequestedReviewer};
 use mintswarm_domain::item_dag::review_request::{
-    CLOSED, DRAFT, GONE, MERGED, MissingMembers, OpenRequest, REMOVED, RequestEnding,
-    ReviewRequestDiff, ReviewRequestSubject, Reviewer, Verdict, review_request_diff,
-    review_request_key, teams_to_read,
+    CLOSED, DRAFT, GONE, MERGED, OpenRequest, REMOVED, RequestEnding, ReviewRequestDiff,
+    ReviewRequestSubject, Reviewer, Verdict, review_request_diff, review_request_key,
+    teams_to_read,
 };
 use mintswarm_domain::tracker::{Login, Review};
 use serde_json::json;
@@ -77,14 +77,16 @@ fn members(team: &str, logins: &[&str]) -> BTreeMap<String, Vec<Login>> {
     )])
 }
 
-/// The diff of `facts` with `reviews` and the `open` jobs, which must not be missing members.
+/// The diff of `facts` with `reviews` and the `open` jobs, which leaves no team unread.
 fn diff(
     facts: Option<&PullFacts>,
     reviews: &[Review],
     open: Vec<OpenRequest<u32>>,
     members: &BTreeMap<String, Vec<Login>>,
 ) -> ReviewRequestDiff<u32> {
-    review_request_diff(&key(), facts, reviews, open, members).unwrap()
+    let diff = review_request_diff(&key(), facts, reviews, open, members);
+    assert!(diff.unread.is_empty(), "{:?}", diff.unread);
+    diff
 }
 
 /// The verdict a diff's one ending gives, with the review's id.
@@ -328,20 +330,24 @@ fn closed_merged_draft_and_gone_withdraw_everything() {
 }
 
 #[test]
-fn a_missing_team_gives_missing_members() {
-    let facts = facts(&[], &["other"]);
+fn a_team_whose_members_are_missing_stays_open_and_the_rest_ends() {
+    let facts = facts(&[("grace", false)], &["other"]);
     let open = vec![
         open(1, Reviewer::team("acme", "core"), &[]),
         open(2, Reviewer::team("acme", "other"), &[]),
+        open(3, Reviewer::person("ada"), &[]),
     ];
     assert_eq!(
         teams_to_read(&key(), Some(&facts), &open),
         [Reviewer::team("acme", "core")]
     );
+    let diff = review_request_diff(&key(), Some(&facts), &[], open, &no_members());
+    assert_eq!(diff.unread, [Reviewer::team("acme", "core")]);
     assert_eq!(
-        review_request_diff(&key(), Some(&facts), &[], open, &no_members()),
-        Err(MissingMembers(Reviewer::team("acme", "core")))
+        diff.endings,
+        [(3, RequestEnding::Withdrawn { reason: REMOVED })]
     );
+    assert_eq!(diff.open.len(), 1);
 }
 
 #[test]
