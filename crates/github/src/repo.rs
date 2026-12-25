@@ -18,6 +18,13 @@
 //! answer, the directory's tree is read again without recursion, and its subtrees after it, three
 //! levels deep; a directory that goes deeper, or a truncated answer in this walk, is refused as
 //! [`RepoReadError::TooLarge`], so a listing is never cut short.
+//!
+//! The same reads are a changes bundle's
+//! [`ObjectSource`](mintswarm_domain::bundle::ObjectSource): a commit's tree id from
+//! `git/commits`, and a tree's raw bytes rebuilt from the entries of `git/trees`, refused unless
+//! they hash to the tree's id.
+
+mod objects;
 
 use std::future::Future;
 
