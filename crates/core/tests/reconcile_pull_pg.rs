@@ -1,7 +1,8 @@
 //! The `reconcile_pull` handler against Postgres: the pull row it writes from a [`FakeTracker`],
 //! its link to the full row its head branch names, its stamps, its deletion of a pull request
-//! the tracker does not find, a rate-limited read, the re-opening of an exhausted job, and the
-//! `plane.pull_changed` event a write that raised the row's version appends.
+//! the tracker does not find, a rate-limited read, the re-opening of an exhausted job, the
+//! `plane.pull_changed` event a write that raised the row's version appends, and the review
+//! request jobs it opens and ends.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -33,6 +34,7 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::RowWrite;
 use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullState};
+use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::tracker::{
     ChangedFile, Kinds, Login, PullDetail, RepoRole, RequestedReviewers, Review,
 };
@@ -695,4 +697,463 @@ async fn an_unchanged_or_deleted_pull_appends_no_event() {
     assert_eq!(fx.pull_row(&key).await, None);
     fx.run_with(&handler, &key).await.expect("the absent run");
     assert_eq!(fx.events().await.len(), 1, "a deletion appends nothing");
+}
+
+/// The team a review is requested from in these tests, and its name as a review request keeps
+/// it: the code repository's owner and the slug.
+const TEAM: &str = "core";
+const TEAM_NAME: &str = "o/core";
+
+fn requested(users: &[&str], teams: &[&str], bots: &[&str]) -> RequestedReviewers {
+    RequestedReviewers {
+        users: users.iter().map(|user| login(user)).collect(),
+        teams: teams.iter().map(|team| (*team).to_owned()).collect(),
+        bots: bots.iter().map(|bot| login(bot)).collect(),
+    }
+}
+
+/// A submitted review with a URL and a body.
+fn verdict_review(id: u64, author: &str, state: &str) -> Review {
+    Review {
+        url: format!("https://github.com/{CODE}/pull/50#pullrequestreview-{id}"),
+        body: format!("review {id}"),
+        ..review(id, author, state)
+    }
+}
+
+/// One review request job, as the queue holds it.
+#[derive(Debug, PartialEq, Eq)]
+struct RequestJob {
+    id: i64,
+    key: String,
+    no_work_item: bool,
+}
+
+/// One review request record, with its ending once its job is gone.
+#[derive(Debug, PartialEq)]
+struct RequestRecord {
+    id: String,
+    job: i64,
+    issue: Option<i64>,
+    repository: Option<String>,
+    pull: Option<i64>,
+    subject: Value,
+    ending: Option<String>,
+    outcome: Option<String>,
+    reason: Option<String>,
+    login: Option<String>,
+    client: Option<String>,
+    source_url: Option<String>,
+    answer: Option<Value>,
+}
+
+impl Fixture {
+    /// The review request jobs, in order.
+    async fn request_jobs(&self) -> Vec<RequestJob> {
+        self.admin
+            .query(
+                "SELECT id, coalesce_key, work_item_id IS NULL FROM mintswarm.jobs \
+                 WHERE kind = 'INTERACTION_KIND_REVIEW_REQUEST' ORDER BY id",
+                &[],
+            )
+            .await
+            .expect("the test store answers")
+            .iter()
+            .map(|row| RequestJob {
+                id: row.get(0),
+                key: row.get(1),
+                no_work_item: row.get(2),
+            })
+            .collect()
+    }
+
+    /// The review request records, in the order of their jobs.
+    async fn request_records(&self) -> Vec<RequestRecord> {
+        self.admin
+            .query(
+                "SELECT i.interaction_id::text, i.job_id, i.issue, i.repository, i.pull, \
+                 i.subject::text, o.ending, o.outcome, o.reason, o.login, o.client, \
+                 o.source_url, o.answer::text \
+                 FROM mintswarm.interactions i \
+                 LEFT JOIN mintswarm.interaction_outcomes o \
+                 ON o.interaction_id = i.interaction_id \
+                 WHERE i.kind = 'INTERACTION_KIND_REVIEW_REQUEST' ORDER BY i.job_id",
+                &[],
+            )
+            .await
+            .expect("the test store answers")
+            .iter()
+            .map(|row| RequestRecord {
+                id: row.get(0),
+                job: row.get(1),
+                issue: row.get(2),
+                repository: row.get(3),
+                pull: row.get(4),
+                subject: serde_json::from_str(row.get(5)).expect("a stored subject is JSON"),
+                ending: row.get(6),
+                outcome: row.get(7),
+                reason: row.get(8),
+                login: row.get(9),
+                client: row.get(10),
+                source_url: row.get(11),
+                answer: row
+                    .get::<_, Option<&str>>(12)
+                    .map(|answer| serde_json::from_str(answer).expect("a stored answer is JSON")),
+            })
+            .collect()
+    }
+
+    /// The one record of `reviewer`'s review request opened last.
+    async fn record_of(&self, reviewer: &str) -> RequestRecord {
+        let mut records = self.request_records().await;
+        let index = records
+            .iter()
+            .rposition(|record| record.subject["reviewer"] == reviewer)
+            .unwrap_or_else(|| panic!("a record of {reviewer}"));
+        records.swap_remove(index)
+    }
+}
+
+/// The review requests usage of a run.
+fn request_usage(done: &Done) -> Value {
+    done.usage["review_requests"].clone()
+}
+
+#[tokio::test]
+async fn two_people_and_a_team_open_three_review_requests_once() {
+    for branch in ["desing/frontend", "feat/12-x"] {
+        let fx = Fixture::new().await;
+        fx.full(12).await;
+        let pr = PrNumber(50);
+        fx.tracker.add_pull(pull(50, branch));
+        fx.tracker
+            .set_reviews(&pr, vec![verdict_review(1, "Ada", "COMMENTED")]);
+        fx.tracker
+            .set_requested_reviewers(&pr, requested(&["Ada", "grace"], &[TEAM], &[]));
+        let key = pull_key(CODE, 50);
+        let done = fx.run(&key).await.expect("the run succeeds");
+        assert_eq!(
+            request_usage(&done),
+            serde_json::json!({"opened": 3, "observed": 0, "withdrawn": 0}),
+            "{branch}"
+        );
+        let jobs = fx.request_jobs().await;
+        let keys: Vec<&str> = jobs.iter().map(|job| job.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "review_request:o/code#50:ada",
+                "review_request:o/code#50:grace",
+                "review_request:o/code#50:o/core",
+            ],
+            "{branch}"
+        );
+        assert!(
+            jobs.iter().all(|job| job.no_work_item),
+            "{branch}: {jobs:?}"
+        );
+        let records = fx.request_records().await;
+        assert_eq!(records.len(), 3, "{branch}");
+        for (record, job) in records.iter().zip(&jobs) {
+            assert_eq!(record.job, job.id);
+            assert_eq!(record.issue, None);
+            assert_eq!(record.repository.as_deref(), Some(CODE));
+            assert_eq!(record.pull, Some(50));
+            assert_eq!(record.ending, None);
+        }
+        assert_eq!(
+            records[0].subject,
+            serde_json::json!({"reviewer": "ada", "known_reviews": [1]})
+        );
+        assert_eq!(
+            records[1].subject,
+            serde_json::json!({"reviewer": "grace", "known_reviews": []})
+        );
+        assert_eq!(
+            records[2].subject,
+            serde_json::json!({"reviewer": TEAM_NAME, "known_reviews": [1]})
+        );
+
+        let again = fx.run(&key).await.expect("the second run succeeds");
+        assert_eq!(
+            request_usage(&again),
+            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 0})
+        );
+        assert_eq!(fx.request_jobs().await, jobs, "{branch}");
+        assert_eq!(fx.request_records().await, records, "{branch}");
+    }
+}
+
+#[tokio::test]
+async fn a_bot_request_opens_no_review_request() {
+    let fx = Fixture::new().await;
+    let pr = PrNumber(50);
+    fx.tracker.add_pull(pull(50, "feat/12-x"));
+    fx.tracker
+        .set_requested_reviewers(&pr, requested(&[BEE], &[], &[BEE]));
+    fx.run(&pull_key(CODE, 50)).await.expect("the run succeeds");
+    assert_eq!(fx.request_jobs().await, []);
+    assert_eq!(fx.request_records().await, []);
+}
+
+#[tokio::test]
+async fn each_verdict_ends_the_review_request_observed() {
+    for (state, outcome) in [
+        ("APPROVED", "approved"),
+        ("CHANGES_REQUESTED", "changes_requested"),
+        ("COMMENTED", "commented"),
+    ] {
+        let fx = Fixture::new().await;
+        let pr = PrNumber(50);
+        let key = pull_key(CODE, 50);
+        fx.tracker.add_pull(pull(50, "feat/12-x"));
+        fx.tracker
+            .set_requested_reviewers(&pr, requested(&["ada"], &[], &[]));
+        fx.run(&key).await.expect("the opening run");
+        let [job] = fx.request_jobs().await.try_into().expect("one job");
+
+        // A review while the request is still listed keeps the job open.
+        fx.tracker
+            .set_reviews(&pr, vec![verdict_review(1, "ada", "COMMENTED")]);
+        fx.run(&key).await.expect("the listed run");
+        assert_eq!(fx.request_jobs().await, [job], "{state}");
+
+        fx.tracker
+            .set_requested_reviewers(&pr, requested(&[], &[], &[]));
+        fx.tracker.set_reviews(
+            &pr,
+            vec![
+                verdict_review(1, "ada", "COMMENTED"),
+                verdict_review(2, "Ada", state),
+            ],
+        );
+        let done = fx.run(&key).await.expect("the ending run");
+        assert_eq!(
+            request_usage(&done),
+            serde_json::json!({"opened": 0, "observed": 1, "withdrawn": 0}),
+            "{state}"
+        );
+        assert_eq!(fx.request_jobs().await, [], "{state}");
+        let record = fx.record_of("ada").await;
+        assert_eq!(record.ending.as_deref(), Some("observed"), "{state}");
+        assert_eq!(record.outcome.as_deref(), Some(outcome), "{state}");
+        assert_eq!(record.login.as_deref(), Some("Ada"), "{state}");
+        assert_eq!(record.client.as_deref(), Some("tracker"), "{state}");
+        assert_eq!(
+            record.source_url.as_deref(),
+            Some("https://github.com/o/code/pull/50#pullrequestreview-2"),
+            "{state}"
+        );
+        assert_eq!(
+            record.answer,
+            Some(serde_json::json!({"text": "review 2"})),
+            "{state}"
+        );
+        assert_eq!(record.reason, None, "{state}");
+    }
+}
+
+#[tokio::test]
+async fn a_removed_request_without_a_new_review_is_withdrawn() {
+    let fx = Fixture::new().await;
+    let pr = PrNumber(50);
+    let key = pull_key(CODE, 50);
+    fx.tracker.add_pull(pull(50, "feat/12-x"));
+    fx.tracker
+        .set_reviews(&pr, vec![verdict_review(1, "ada", "APPROVED")]);
+    fx.tracker
+        .set_requested_reviewers(&pr, requested(&["ada"], &[], &[]));
+    fx.run(&key).await.expect("the opening run");
+    assert_eq!(
+        fx.record_of("ada").await.subject,
+        serde_json::json!({"reviewer": "ada", "known_reviews": [1]})
+    );
+
+    fx.tracker
+        .set_requested_reviewers(&pr, requested(&[], &[], &[]));
+    let done = fx.run(&key).await.expect("the removing run");
+    assert_eq!(
+        request_usage(&done),
+        serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 1})
+    );
+    assert_eq!(fx.request_jobs().await, []);
+    let record = fx.record_of("ada").await;
+    assert_eq!(record.ending.as_deref(), Some("withdrawn"));
+    assert_eq!(
+        record.reason.as_deref(),
+        Some("the review request was removed")
+    );
+    assert_eq!(record.outcome, None);
+}
+
+#[tokio::test]
+async fn a_new_request_after_a_review_opens_a_new_job_and_record() {
+    let fx = Fixture::new().await;
+    let pr = PrNumber(50);
+    let key = pull_key(CODE, 50);
+    fx.tracker.add_pull(pull(50, "feat/12-x"));
+    fx.tracker
+        .set_requested_reviewers(&pr, requested(&["ada"], &[], &[]));
+    fx.run(&key).await.expect("the opening run");
+    let [first] = fx.request_jobs().await.try_into().expect("one job");
+    fx.tracker
+        .set_requested_reviewers(&pr, requested(&[], &[], &[]));
+    fx.tracker
+        .set_reviews(&pr, vec![verdict_review(7, "ada", "APPROVED")]);
+    fx.run(&key).await.expect("the ending run");
+    let ended = fx.record_of("ada").await;
+    assert_eq!(ended.outcome.as_deref(), Some("approved"));
+
+    fx.tracker
+        .set_requested_reviewers(&pr, requested(&["ada"], &[], &[]));
+    fx.run(&key).await.expect("the re-requesting run");
+    let [second] = fx.request_jobs().await.try_into().expect("one job");
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.key, first.key);
+    let records = fx.request_records().await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0], ended, "the first record keeps its outcome");
+    assert_ne!(records[1].id, ended.id);
+    assert_eq!(records[1].job, second.id);
+    assert_eq!(
+        records[1].subject,
+        serde_json::json!({"reviewer": "ada", "known_reviews": [7]})
+    );
+    assert_eq!(records[1].ending, None);
+}
+
+#[tokio::test]
+async fn a_team_member_s_review_ends_the_team_job_and_an_outsider_s_does_not() {
+    for (author, ending, outcome) in [
+        ("linus", "withdrawn", None),
+        ("Grace", "observed", Some("changes_requested")),
+    ] {
+        let fx = Fixture::new().await;
+        let pr = PrNumber(50);
+        let key = pull_key(CODE, 50);
+        fx.tracker.add_pull(pull(50, "feat/12-x"));
+        fx.tracker
+            .set_requested_reviewers(&pr, requested(&[], &[TEAM], &[]));
+        fx.run(&key).await.expect("the opening run");
+        assert_eq!(
+            fx.tracker.team_member_reads(),
+            0,
+            "no members are read to open"
+        );
+        fx.tracker
+            .set_team_members(TEAM, vec![login("grace"), login("helper[bot]")]);
+        fx.tracker
+            .set_requested_reviewers(&pr, requested(&[], &[], &[]));
+        fx.tracker
+            .set_reviews(&pr, vec![verdict_review(3, author, "CHANGES_REQUESTED")]);
+        fx.run(&key).await.expect("the ending run");
+        assert_eq!(fx.tracker.team_member_reads(), 1);
+        assert_eq!(fx.request_jobs().await, [], "{author}");
+        let record = fx.record_of(TEAM_NAME).await;
+        assert_eq!(record.ending.as_deref(), Some(ending), "{author}");
+        assert_eq!(record.outcome.as_deref(), outcome, "{author}");
+        if outcome.is_some() {
+            assert_eq!(record.login.as_deref(), Some("Grace"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn closing_merging_or_drafting_withdraws_open_review_requests() {
+    let closed = PullDetail {
+        state: "closed".to_owned(),
+        closed_at: Some("2027-01-16T09:00:00Z".to_owned()),
+        ..pull(50, "feat/12-x")
+    };
+    let merged = PullDetail {
+        state: "closed".to_owned(),
+        merged: true,
+        merged_at: Some("2027-01-16T09:00:00Z".to_owned()),
+        closed_at: Some("2027-01-16T09:00:00Z".to_owned()),
+        ..pull(50, "feat/12-x")
+    };
+    let draft = PullDetail {
+        draft: true,
+        ..pull(50, "feat/12-x")
+    };
+    for (detail, reason) in [
+        (Some(closed), "the pull request was closed"),
+        (Some(merged), "the pull request was merged"),
+        (Some(draft), "the pull request is a draft"),
+        (None, "the tracker no longer finds the pull request"),
+    ] {
+        let fx = Fixture::new().await;
+        let pr = PrNumber(50);
+        let key = pull_key(CODE, 50);
+        fx.tracker.add_pull(pull(50, "feat/12-x"));
+        fx.tracker
+            .set_requested_reviewers(&pr, requested(&["ada"], &[TEAM], &[]));
+        fx.run(&key).await.expect("the opening run");
+        assert_eq!(fx.request_jobs().await.len(), 2, "{reason}");
+        let done = match detail {
+            Some(detail) => {
+                fx.tracker.add_pull(detail);
+                fx.run(&key).await
+            }
+            None => {
+                let empty = Arc::new(FakeTracker::new(login(BEE)));
+                fx.run_with(&fx.handler_on(&empty), &key).await
+            }
+        }
+        .expect("the withdrawing run");
+        assert_eq!(
+            request_usage(&done),
+            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 2}),
+            "{reason}"
+        );
+        assert_eq!(fx.request_jobs().await, [], "{reason}");
+        assert_eq!(fx.tracker.team_member_reads(), 0, "{reason}");
+        for record in fx.request_records().await {
+            assert_eq!(record.ending.as_deref(), Some("withdrawn"), "{reason}");
+            assert_eq!(record.reason.as_deref(), Some(reason));
+        }
+    }
+}
+
+#[tokio::test]
+async fn unreadable_team_members_fail_retryable_and_end_no_job() {
+    for kind in [ReadFailureKind::Other, ReadFailureKind::NotFound] {
+        let fx = Fixture::new().await;
+        let pr = PrNumber(50);
+        let key = pull_key(CODE, 50);
+        fx.tracker.add_pull(pull(50, "feat/12-x"));
+        fx.tracker
+            .set_requested_reviewers(&pr, requested(&["ada"], &[TEAM], &[]));
+        fx.run(&key).await.expect("the opening run");
+        let jobs = fx.request_jobs().await;
+        assert_eq!(jobs.len(), 2);
+        let stored = fx.stored(&key).await;
+
+        fx.tracker.fail_team_members(TEAM, kind);
+        fx.tracker
+            .set_requested_reviewers(&pr, requested(&[], &[], &[]));
+        fx.tracker.add_pull(PullDetail {
+            title: "Retitled".to_owned(),
+            ..pull(50, "feat/12-x")
+        });
+        let failed = fx
+            .run(&key)
+            .await
+            .expect_err("an unreadable team fails the run");
+        assert_eq!(failed.class, RetryClass::Retryable, "{kind:?}");
+        assert_eq!(failed.outcome, AttemptOutcomeKind::Failed, "{kind:?}");
+        assert_eq!(fx.request_jobs().await, jobs, "{kind:?}");
+        assert!(
+            fx.request_records()
+                .await
+                .iter()
+                .all(|record| record.ending.is_none()),
+            "{kind:?}"
+        );
+        assert_eq!(
+            fx.stored(&key).await,
+            stored,
+            "the pull row is kept as stored"
+        );
+    }
 }

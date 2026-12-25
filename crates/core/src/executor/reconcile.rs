@@ -49,6 +49,7 @@ pub(crate) mod observed;
 #[cfg(test)]
 mod observed_test;
 pub mod pull;
+mod review_requests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;

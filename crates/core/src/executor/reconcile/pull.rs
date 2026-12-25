@@ -11,14 +11,22 @@
 //! 2. **Reads, outside any lock.** The pull request, its reviews and its requested reviewers. A
 //!    pull request the tracker does not find is deleted below. A rate limit fails the attempt as
 //!    `ATTEMPT_OUTCOME_KIND_THROTTLED`, with the host's wait; any other error, or facts the
-//!    rules cannot read, fail it.
+//!    rules cannot read, fail it. Then the pull request's open review request jobs, and the
+//!    members of each team whose job ends (`review_requests.rs`); any failure of a members read,
+//!    a team the tracker does not find included, fails the attempt as retryable, or throttled for
+//!    a rate limit, and never takes the pull request for gone.
 //! 3. **Write, under the lock.** One `LockedTx` of the job queue: it reads the stored pull row
 //!    and the node row of the head branch's item in the project's tracker repository, links the
 //!    row when that node row is full, applies [`pull_diff`] and writes the row by version, or
 //!    deletes it. A write that raised the row's version, or inserted it, appends one
 //!    `plane.pull_changed` naming the row's linked item to the watch log in the same
 //!    transaction, taking the watch log's lock after the queue's; a write that only stamped the
-//!    row, a deletion and an absent row append nothing.
+//!    row, a deletion and an absent row append nothing. In the same transaction it opens the pull
+//!    request's review request jobs and ends those whose request the tracker no longer lists, or
+//!    all of them for a pull request that is closed, merged, a draft or gone
+//!    (`review_requests.rs`). A failure of either, or a team job that ends without its members
+//!    read, rolls both back and fails the attempt. The run's usage counts the review requests
+//!    `opened`, `observed` and `withdrawn` under `review_requests`.
 //!
 //! 4. **The reviews, after the write commits.** With the engine's [`ReviewedCalls`] and a row
 //!    linked to an item, [`observed::observe`] ends the item's open `approve_pr` call for the
@@ -30,7 +38,9 @@
 //!    fails it, with the pull row committed; the retry runs the job again, which ends the call
 //!    once.
 //!
-//! The handler plans no job itself: the answer's step plans the run's next jobs. A job that runs
+//! The handler plans no `replan` and no job of the run: it opens and ends the pull request's
+//! review request jobs in the locked write, while the answer's step still plans the run's next
+//! jobs. A job that runs
 //! out of retries is re-opened [`PENDING_RETRY`] later. Until #1253 wires the engine writer in,
 //! [`ReconcilePull::new`] leaves the hook unset and step 4 does not run.
 
@@ -58,6 +68,7 @@ use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
 use super::observed::{self, ObserveError, Reviewed, ReviewedCalls};
+use super::review_requests::{self, PullWriteError, RequestInputs};
 use super::{TrackerReads, failure};
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::postgres::PgTrackedItems;
@@ -347,26 +358,51 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             });
         };
         let read = self.read(&key, &settings).await?;
-        let observed_reads = match &read {
+        let (observed_reads, facts, reviews) = match &read {
             Read::Facts {
+                facts,
                 base,
                 head,
                 reviews,
-                ..
-            } => Some((base.clone(), head.clone(), reviews.clone())),
-            Read::Gone => None,
+            } => (
+                Some((base.clone(), head.clone(), reviews.clone())),
+                Some(facts.as_ref().clone()),
+                reviews.clone(),
+            ),
+            Read::Gone => (None, None, Vec::new()),
+        };
+        let members = review_requests::read(
+            &self.queue,
+            self.reads.as_ref(),
+            &settings,
+            &key,
+            facts.as_ref(),
+        )
+        .await?;
+        let inputs = RequestInputs {
+            facts,
+            reviews,
+            members,
         };
         let tx = self
             .queue
             .begin_locked()
             .await
             .map_err(|_| AttemptFailure::failed())?;
-        let result = write(&mut PgTrackedItems::new(&tx), &key, own, read).await;
-        let written = tx
-            .finish(result)
-            .await
-            .map_err(|_| AttemptFailure::failed())?;
-        let mut usage = json!({ "pull": written.outcome });
+        let result = async {
+            let written = write(&mut PgTrackedItems::new(&tx), &key, own, read).await?;
+            let requests = review_requests::write_in(&tx, &key, inputs).await?;
+            Ok::<_, PullWriteError>((written, requests))
+        }
+        .await;
+        let (written, requests) = tx.finish(result).await.map_err(|error| {
+            if let PullWriteError::Members(missing) = &error {
+                tracing::warn!(target: "reconcile_pull", repository = key.repository(),
+                    number = key.number().0, %missing, "a review request's team was not read");
+            }
+            AttemptFailure::failed()
+        })?;
+        let mut usage = json!({ "pull": written.outcome, "review_requests": requests.usage() });
         if let (Some(calls), Some(item), Some((base, head, reviews))) =
             (calls, &written.item, &observed_reads)
         {
