@@ -673,6 +673,9 @@ async fn a_record_with_no_work_item_needs_its_pull_request_and_asks_nothing() {
     assert!(record_ids(&admin).await.is_empty());
 }
 
+/// A record's pull, its ending and reason, and whether its job is still there.
+type Ended = (Option<i64>, Option<String>, Option<String>, bool);
+
 #[tokio::test]
 async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull_requests_jobs() {
     let (_db, queue, admin) = setup().await;
@@ -695,7 +698,7 @@ async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull
         )
         .await
         .expect("the test database answers");
-    let rows: Vec<(Option<i64>, Option<String>, Option<String>, bool)> = rows
+    let rows: Vec<Ended> = rows
         .iter()
         .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
         .collect();
