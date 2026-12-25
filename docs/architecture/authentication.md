@@ -120,7 +120,7 @@ The calls of the settings-branch write and of both admin families are planned, i
 
 ### The plane permission set
 
-`plane_installation_permissions()` is the union of the `permissions()` of every client the control plane's installation tokens serve: `GitHubReads`, `GitHubRepoReads`, `CommentClient`, `IssueWrites`, `FieldClient`, `StatusClient`, `MergeClient`, `PullWrites`, `ReviewWrites`, `CheckRunWrites`, `LabelWrites` and `SettingsWrites`. It is contents, pull requests, issues and checks write, and statuses and metadata read, and it never holds administration.
+`plane_installation_permissions()` is the union of the `permissions()` of every client the control plane's installation tokens serve: `GitHubReads`, its team member read `GitHubReads::team_permissions`, `GitHubRepoReads`, `CommentClient`, `IssueWrites`, `FieldClient`, `StatusClient`, `MergeClient`, `PullWrites`, `ReviewWrites`, `CheckRunWrites`, `LabelWrites` and `SettingsWrites`. It is contents, pull requests, issues and checks write, and statuses, metadata and organisation members read, and it never holds administration. The members read serves `reconcile_pull`'s read of a requested team's members ([item-dag.md](item-dag.md#pull-request-reconciliation)).
 
 `serve` builds the keeper's token client limited to that set, with `TokenClient::with_limit`. A token asking for any permission outside the set, or above its level, is refused as `TokenError::OutsideLimit` before the token cache or any request. The plane's tracker, its keeper module and the keeper's filing (`KeeperFilers`, which `IntakeService`'s submit files through on that client) all mint within it. The bee's token client and the keeper's client behind `mintswarm-server token` are built without a limit.
 
