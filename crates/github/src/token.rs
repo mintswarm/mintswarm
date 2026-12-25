@@ -197,9 +197,11 @@ impl Permissions {
 /// The `permissions()` of every client the plane's installation tokens serve, the keeper's
 /// token client in the control plane: the reads, the record and comment writes, the issue
 /// fields and statuses, the merge, pull request and review writes, the check runs, the labels,
-/// and the settings-branch write of #630's settings-change flow.
-const PLANE_CLIENTS: [fn() -> Permissions; 12] = [
+/// the settings-branch write of #630's settings-change flow, and the team member read of the
+/// review request jobs.
+const PLANE_CLIENTS: [fn() -> Permissions; 13] = [
     crate::reads::GitHubReads::permissions,
+    crate::reads::GitHubReads::team_permissions,
     crate::repo::GitHubRepoReads::permissions,
     crate::comments::CommentClient::permissions,
     crate::writes::IssueWrites::permissions,
@@ -1059,7 +1061,7 @@ mod tests {
         assert_eq!(
             plane_installation_permissions(),
             Permissions::write(["checks", "contents", "issues", "pull_requests"])
-                .and(Permissions::read(["metadata", "statuses"]))
+                .and(Permissions::read(["members", "metadata", "statuses"]))
         );
     }
 
