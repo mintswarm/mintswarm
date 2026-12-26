@@ -24,6 +24,19 @@
 //! make a `GET` run without reading its answer: an RPC bound to `GET` must
 //! never change anything.
 //!
+//! With a [session cookie](Transcoder::session_cookie), a request that passed
+//! those steps is judged once more, on HTTP JSON only: a gRPC or gRPC-Web
+//! request, and one with its own `authorization` header, pass unchanged. When
+//! the request's `Cookie` headers carry the named cookie exactly once (a
+//! cookie sent twice counts as absent), a method other than `GET`, `HEAD` or
+//! `OPTIONS` without the CSRF header is answered 403 with the `ErrorInfo`
+//! reason `CSRF_HEADER_MISSING`, and any other gets
+//! `authorization: Bearer <the cookie's value>`, which reaches the service
+//! when `authorization` is among the
+//! [forwarded headers](Transcoder::forwarded_headers). A foreign page cannot
+//! set the CSRF header without a CORS preflight, which only allowed origins
+//! pass.
+//!
 //! This crate is the only code that names the transcoding library,
 //! structured-proxy in embedded mode: no public item here names one of its
 //! types.
@@ -56,8 +69,11 @@ use tonic::service::Routes;
 
 use crate::origins::OriginRule;
 pub use crate::origins::{AllowedOrigin, InvalidOrigin};
+pub use crate::session_cookie::only_cookie;
+use crate::session_cookie::{Gate, SessionCookie};
 
 mod origins;
+mod session_cookie;
 
 /// Where the library mounts its forward-auth endpoint, which comes with the
 /// decision hook and cannot be left out. `#` ends the path of a request
@@ -117,6 +133,8 @@ pub struct Transcoder {
     forwarded_headers: Vec<String>,
     /// The origins whose pages may call, beside the service's own.
     allowed_origins: Vec<AllowedOrigin>,
+    /// The session cookie's name and the CSRF header's, when the session-cookie step runs.
+    session_cookie: Option<(String, String)>,
 }
 
 impl Transcoder {
@@ -128,6 +146,7 @@ impl Transcoder {
             info,
             forwarded_headers: Vec::new(),
             allowed_origins: Vec::new(),
+            session_cookie: None,
         }
     }
 
@@ -147,13 +166,28 @@ impl Transcoder {
         self
     }
 
+    /// Turns the session cookie `cookie_name` of an HTTP JSON request into
+    /// `authorization` metadata, after the origin rule, and requires the
+    /// header `csrf_header` on a state-changing request that carries it, as
+    /// the crate docs describe. Replaces any earlier cookie.
+    #[must_use]
+    pub fn session_cookie(
+        mut self,
+        cookie_name: impl Into<String>,
+        csrf_header: impl Into<String>,
+    ) -> Self {
+        self.session_cookie = Some((cookie_name.into(), csrf_header.into()));
+        self
+    }
+
     /// The service answering `routes` over gRPC and their annotated RPCs over
     /// HTTP JSON, with [`OPENAPI_PATH`] and [`HEALTH_PATHS`].
     ///
     /// # Errors
     ///
     /// [`Error::Build`] when the library refuses the descriptors or the
-    /// configuration, or the OpenAPI document cannot be configured.
+    /// configuration, the OpenAPI document cannot be configured, or the CSRF
+    /// header is not a header name.
     pub fn service(self, routes: Routes) -> Result<TranscodeService, Error> {
         let document = openapi(&self.pool, &self.info, &[] as &[&str])?;
         let body = serde_json::to_string_pretty(&document).map_err(build_error)?;
@@ -163,11 +197,22 @@ impl Transcoder {
         config.service.name = self.info.title;
         config.metrics.enabled = false;
         let rule = Arc::new(OriginRule::new(self.allowed_origins));
+        let cookie = match self.session_cookie {
+            Some((name, csrf)) => Some(SessionCookie::new(
+                name,
+                http::HeaderName::try_from(csrf).map_err(build_error)?,
+            )),
+            None => None,
+        };
+        let gate = Arc::new(Gate {
+            origins: rule.clone(),
+            cookie,
+        });
         let service = ProxyServer::from_config(config)
             .with_descriptors(self.pool)
             .with_forwarded_headers(self.forwarded_headers)
             .with_extra_routes([route])
-            .with_auth_decider(rule.clone())
+            .with_auth_decider(gate)
             .with_auth_decider_scope(ScopeConfig::traffic([Traffic::All]))
             .with_verify_path(UNREACHABLE_PATH)
             // Always set: without it and with no listed origin the library

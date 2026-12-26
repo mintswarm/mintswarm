@@ -1,5 +1,5 @@
-//! The envoy's user tokens: [`UserTokenClient`] starts and polls GitHub's device flow, exchanges
-//! an authorisation code, refreshes a token pair, reads the person behind a token and their own
+//! The envoy's user tokens: [`UserTokenClient`] starts and polls GitHub's device flow, builds the
+//! authorise URL of a redirect, exchanges an authorisation code, refreshes a token pair, reads the person behind a token and their own
 //! membership of an organisation, and revokes the envoy's grant on unlink.
 //!
 //! The OAuth form posts go to GitHub's web host ([`GITHUB_WEB`]) and the grant revocation to its
@@ -41,6 +41,8 @@ pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`UserTokens::access_expires_at`], which is `None` then, rather than the token's own expiry.
 pub const NEVER_EXPIRES: u64 = u64::MAX;
 
+/// The authorise page on the web host, which a redirect flow sends the browser to.
+const AUTHORIZE_PATH: &str = "/login/oauth/authorize";
 /// The device-code endpoint on the web host.
 const DEVICE_CODE_PATH: &str = "/login/device/code";
 /// The token endpoint on the web host: device polls, code exchanges and refreshes.
@@ -344,6 +346,41 @@ impl UserTokenClient {
     /// The App's client id.
     pub fn client_id(&self) -> &str {
         &self.client_id
+    }
+
+    /// Whether the client holds the App's client secret, which the code exchange needs.
+    #[must_use]
+    pub fn has_client_secret(&self) -> bool {
+        self.client_secret.is_some()
+    }
+
+    /// The authorise URL a redirect flow sends the browser to: `<web>/login/oauth/authorize`
+    /// with the client id, `redirect_uri`, `state`, and the Proof Key for Code Exchange
+    /// `code_challenge` with `code_challenge_method=S256`, each percent-encoded as a query pair.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InvalidName`] when the client's web base is not a URL.
+    pub fn authorise_url(
+        &self,
+        redirect_uri: &str,
+        state: &str,
+        code_challenge: &str,
+    ) -> Result<String, ClientError> {
+        let mut url =
+            reqwest::Url::parse(&format!("{}{AUTHORIZE_PATH}", self.web_base)).map_err(|_| {
+                ClientError::InvalidName {
+                    what: "web base",
+                    value: self.web_base.clone(),
+                }
+            })?;
+        url.query_pairs_mut()
+            .append_pair("client_id", &self.client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("state", state)
+            .append_pair("code_challenge", code_challenge)
+            .append_pair("code_challenge_method", "S256");
+        Ok(url.into())
     }
 
     /// How long a refresh may take before it fails as [`UserTokenError::Timeout`].

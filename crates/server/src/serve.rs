@@ -1,7 +1,8 @@
 //! `mintswarm-server serve`: the control plane's process.
 //!
 //! It loads the webhook secret, binds both sockets and serves [`routes`], the health routes and the webhook receiver, on the
-//! listen address. It then spawns the host task, which opens the watch log, ingests the
+//! listen address, with the HTTP edge's `/auth/` routes ([`crate::auth_edge`]) beside them,
+//! which answer `503` until the API services resolve. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
 //! Control API's `ObserveService`, `ControlService` and `IntakeService` and the
@@ -22,7 +23,11 @@
 //! ([`ServeError::SecretStore`]).
 //!
 //! Before anything connects or binds, `serve` refuses a github login provider when the settings
-//! give no `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]).
+//! give no `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]). When a github provider is
+//! served, it logs [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
+//! at start, beside the webhook warning. Once the API services resolve, it reads
+//! `apps.sign-in.client_secret` from the SecretStore for the edge's redirect flow; without one,
+//! or when the read fails, with one warning line, the edge uses the web device fallback.
 //!
 //! Before anything connects or binds, `serve` loads the keeper App with [`load_keeper`]: its
 //! config, found as `MSW_KEEPER_CONFIG` names it, and its private key, read once from the key
@@ -93,6 +98,7 @@ use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveE
 use mintswarm_core::auth_service::repo_roles::{
     KeeperRoleReader, RoleRead, RoleReadError, RoleReader,
 };
+use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{AuthServiceImpl, GitHubLogin, system_clock};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
@@ -105,7 +111,7 @@ use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull};
 use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
-use mintswarm_core::ext::{OpenError, PgSecretStore};
+use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
@@ -159,6 +165,7 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tonic::service::Routes;
 
+use crate::auth_edge::{self, Edge};
 use crate::control_api;
 use crate::state_sync::{
     DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
@@ -1216,21 +1223,88 @@ pub fn api_services(
     }
 }
 
+/// Where the sign-in App's client secret is kept, and the client it completes: what the edge's
+/// redirect flow exchanges its codes with.
+struct SignInSecret {
+    web: String,
+    api: String,
+    client_id: Option<String>,
+    secret: Option<mintswarm_domain::auth::SecretRef>,
+}
+
+impl SignInSecret {
+    /// The sign-in App's settings in `config`.
+    fn of(config: &PlaneConfig) -> Self {
+        let app = config.apps.get(&AppRole::SignIn);
+        Self {
+            web: config.github.web.clone(),
+            api: config.github.api.clone(),
+            client_id: app.and_then(|app| app.client_id.clone()),
+            secret: app.and_then(|app| app.client_secret.clone()),
+        }
+    }
+
+    /// The sign-in App's user-token client with its client secret, read from `store` on
+    /// `queue`'s pool, or `None`, so the edge falls back to the device flow, when no
+    /// `apps.sign-in.client_secret` is set or its entry is empty; a read that fails also logs one
+    /// warning line.
+    async fn code_client(
+        &self,
+        store: &PgSecretStore,
+        queue: &PgJobQueue,
+    ) -> Option<Arc<UserTokenClient>> {
+        let (Some(client_id), Some(secret)) = (&self.client_id, &self.secret) else {
+            return None;
+        };
+        let read = match PgTx::begin(queue.pool()).await {
+            Ok(tx) => {
+                let read = store.read(&tx, secret).await.map_err(|error| chain(&error));
+                // Read only: a failed rollback closes the connection, and nothing is lost.
+                let _ = tx.rollback().await;
+                read
+            }
+            Err(error) => Err(chain(&error)),
+        };
+        let value = match read {
+            Ok(Some(entry)) if !entry.value.is_empty() => entry.value,
+            Ok(_) => return None,
+            Err(error) => {
+                tracing::warn!(
+                    "apps.sign-in.client_secret cannot be read, so web sign-in uses the device flow: {error}"
+                );
+                return None;
+            }
+        };
+        match UserTokenClient::new(&self.web, &self.api, client_id) {
+            Ok(client) => Some(Arc::new(client.with_client_secret(value))),
+            Err(error) => {
+                tracing::warn!(
+                    "the sign-in App's client cannot be built, so web sign-in uses the device flow: {}",
+                    chain(&error)
+                );
+                None
+            }
+        }
+    }
+}
+
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
 /// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
 /// `ObserveService`, `ControlService` and `IntakeService` over gRPC and over HTTP JSON at their
-/// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client`
-/// header as metadata and answers only web pages of the listener's own origin and of the allowed
-/// ones. With them it also answers `AuthService` over gRPC: `ListProviders` and the login RPCs
-/// answer without a session and the others need one, and `ListProviders` also answers over HTTP
-/// JSON at `GET /v1/auth/providers`. While at least one login provider is served, every watch
-/// RPC needs a session too, and an open `Subscribe` stream checks its session again at most
-/// every [`SESSION_RECHECK_INTERVAL`]; the HTTP JSON routes forward no `authorization`, so their
-/// `Subscribe` is then `UNAUTHENTICATED`. The watch alone, and a plane serving no provider,
-/// answer the watch without a session.
+/// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client` and
+/// `authorization` headers as metadata and answers only web pages of the listener's own origin
+/// and of the allowed ones. With them it also answers `AuthService` over gRPC: `ListProviders`
+/// and the login RPCs answer without a session and the others need one, and its six annotated
+/// RPCs also answer over HTTP JSON. While at least one login provider is served, every watch RPC
+/// needs a session too, and an open `Subscribe` stream checks its session again at most every
+/// [`SESSION_RECHECK_INTERVAL`]. With [`ApiListener::with_session_cookie`], an HTTP JSON request
+/// that carries the session cookie and no `authorization` gets the cookie's token as its
+/// `authorization`, and a state-changing one needs the CSRF header. The watch alone, and a
+/// plane serving no provider, answer the watch without a session.
 pub struct ApiListener {
     listener: TcpListener,
     origins: Vec<AllowedOrigin>,
+    session_cookie: Option<&'static str>,
     services: Option<Pin<Box<dyn Future<Output = ApiServices> + Send>>>,
 }
 
@@ -1239,6 +1313,7 @@ impl std::fmt::Debug for ApiListener {
         f.debug_struct("ApiListener")
             .field("listener", &self.listener)
             .field("origins", &self.origins)
+            .field("session_cookie", &self.session_cookie)
             .field("services", &self.services.is_some())
             .finish()
     }
@@ -1250,6 +1325,7 @@ impl ApiListener {
         Self {
             listener,
             origins: Vec::new(),
+            session_cookie: None,
             services: None,
         }
     }
@@ -1264,6 +1340,7 @@ impl ApiListener {
         Self {
             listener,
             origins: Vec::new(),
+            session_cookie: None,
             services: Some(Box::pin(services)),
         }
     }
@@ -1275,13 +1352,22 @@ impl ApiListener {
         self.origins = origins;
         self
     }
+
+    /// Turns the session cookie `name` of an HTTP JSON request into its `authorization`, with
+    /// the CSRF header [`CSRF_HEADER`] required on a state-changing request that carries it.
+    #[must_use]
+    pub fn with_session_cookie(mut self, name: &'static str) -> Self {
+        self.session_cookie = Some(name);
+        self
+    }
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
 /// any, while racing `stop`, gives the watch the auth service's session check when at least one
 /// login provider is served, then builds the routes once and serves them through the
 /// transcoder, with the Control API's descriptors and identity, forwarding the
-/// `x-mintswarm-client` header and allowing the listener's origins. Fails with [`ServeError::Watch`] when the transcoder cannot be
+/// `x-mintswarm-client` and `authorization` headers, allowing the listener's origins and
+/// reading its session cookie, if any. Fails with [`ServeError::Watch`] when the transcoder cannot be
 /// built or the listener fails.
 async fn serve_api<S: WatchLog + 'static>(
     api: ApiListener,
@@ -1315,13 +1401,16 @@ async fn serve_api<S: WatchLog + 'static>(
     let pool = mintswarm_proto::descriptor_pool()
         .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
         .clone();
-    let service = Transcoder::new(pool, control_api::info())
-        .forwarded_headers([CLIENT_HEADER])
-        .allowed_origins(api.origins)
-        .service(routes)
-        .map_err(|error| {
-            api_failed("the API listener's transcoder does not build", error.into())
-        })?;
+    let transcoder = Transcoder::new(pool, control_api::info())
+        .forwarded_headers([CLIENT_HEADER, "authorization"])
+        .allowed_origins(api.origins);
+    let transcoder = match api.session_cookie {
+        Some(name) => transcoder.session_cookie(name, CSRF_HEADER),
+        None => transcoder,
+    };
+    let service = transcoder.service(routes).map_err(|error| {
+        api_failed("the API listener's transcoder does not build", error.into())
+    })?;
     service
         .serve(api.listener, stop)
         .await
@@ -2129,8 +2218,8 @@ async fn serve_plane(
     let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
         .await
         .map_err(ServeError::Secret)?;
-    // The link store takes it; nothing reads it yet. Held until `serve_plane` returns.
-    let _secret_store = PgSecretStore::open(
+    // The edge reads the sign-in App's client secret from it once the API services resolve.
+    let secret_store = PgSecretStore::open(
         &config.secret_store,
         &Tools::default(),
         KeyStoreEnv::from_process(),
@@ -2188,6 +2277,11 @@ async fn serve_plane(
     if let Some(warning) = config.installation.webhook_warning() {
         tracing::warn!("{warning}");
     }
+    if github.is_some()
+        && let Some(warning) = config.installation.insecure_origin_warning()
+    {
+        tracing::warn!("{warning}");
+    }
     if let Some(log) = &log {
         eprintln!(
             "mintswarm-server serve: appending deliveries to {}",
@@ -2222,12 +2316,21 @@ async fn serve_plane(
     };
     let (readiness_tx, readiness) = watch::channel(Readiness::default());
     let (shutdown, shutdown_rx) = oneshot::channel::<()>();
+    let names = CookieNames::of(&config.installation);
+    let edge = Edge::pending(
+        &config.installation.public_origin,
+        &settings.api_origins,
+        names,
+    );
     let mut server = tokio::spawn(
-        axum::serve(listener, routes(readiness, receiver.clone()))
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .into_future(),
+        axum::serve(
+            listener,
+            routes(readiness, receiver.clone()).merge(auth_edge::router(edge.clone())),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .into_future(),
     );
     let self_logins = settings.self_logins.clone();
     let senders = ProjectSenders::new(
@@ -2354,17 +2457,27 @@ async fn serve_plane(
         let admission = admission.clone();
         let git = config.github.git.clone();
         let providers = config.providers.clone();
+        let installation = config.installation.clone();
+        let sign_in = SignInSecret::of(&config);
         async move {
             let queue = open_reads.await;
+            let code_client = match &github {
+                Some(_) => sign_in.code_client(&secret_store, &queue).await,
+                None => None,
+            };
             let github = github.map(|github| github.on(&queue));
-            api_services(queue, admission, git, filers, &providers, github)
+            let services = api_services(queue, admission, git, filers, &providers, github);
+            edge.serve(services.auth.web_sign_in(installation, code_client));
+            services
         }
     };
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
         deliveries,
-        ApiListener::with_api(api_listener, services).with_origins(settings.api_origins),
+        ApiListener::with_api(api_listener, services)
+            .with_origins(settings.api_origins)
+            .with_session_cookie(names.session),
         settings.retention,
         Some(relay),
         write_report,

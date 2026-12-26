@@ -19,7 +19,8 @@ mod rules;
 
 pub use rules::{
     DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT, LoginTokenRefusal,
-    ONE_TIME_LIFETIME, OneTimeRefusal, SessionInvalid, SessionLimits, absolute_expiry,
+    ONE_TIME_LIFETIME, OneTimeRefusal, RETURN_TO_MAX_LEN, ReturnTo, ReturnToRefusal,
+    SessionInvalid, SessionLimits, absolute_expiry,
 };
 
 macro_rules! name {
@@ -114,7 +115,7 @@ pub enum PreSessionPurpose {
     DeviceFallback,
 }
 
-/// The server-side state of one browser flow, single-use with a lifetime of
+/// The server-side state of one browser flow of a login provider, single-use with a lifetime of
 /// [`ONE_TIME_LIFETIME`].
 ///
 /// Its serde form is for storage only; it is never logged, and its `Debug` output redacts
@@ -123,6 +124,8 @@ pub enum PreSessionPurpose {
 pub struct PreSession {
     /// The hash of the pre-session cookie's random value.
     pub cookie_hash: TokenHash,
+    /// The login provider whose flow it is, whose admission its callback applies.
+    pub provider: ProviderId,
     pub purpose: PreSessionPurpose,
     /// The OAuth `state`; absent on the web device fallback, which has no redirect.
     pub state: Option<String>,
@@ -130,7 +133,7 @@ pub struct PreSession {
     pub pkce_verifier: Option<String>,
     /// The OIDC `nonce`; present only for an OIDC provider.
     pub nonce: Option<String>,
-    /// The validated `return_to`; absent when the flow names none.
+    /// The validated `return_to` (see [`ReturnTo`]); absent when the flow names none.
     pub return_to: Option<String>,
     /// The session the flow belongs to; present for link and fresh sign-in only.
     pub session: Option<SessionId>,
@@ -144,6 +147,7 @@ impl fmt::Debug for PreSession {
         let redacted = |value: &Option<String>| value.as_ref().map(|_| "[redacted]");
         f.debug_struct("PreSession")
             .field("cookie_hash", &self.cookie_hash)
+            .field("provider", &self.provider)
             .field("purpose", &self.purpose)
             .field("state", &redacted(&self.state))
             .field("pkce_verifier", &redacted(&self.pkce_verifier))

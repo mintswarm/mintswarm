@@ -3,7 +3,8 @@
 //! action records, in the tables of migration `auth_records`, the token login provider's
 //! static login tokens, in the table of migration `login_tokens` ([`login_tokens`]), and the
 //! github login provider's device logins ([`device_logins`]) and the RepoRole cache's entries
-//! ([`repo_roles`]), in the tables of migration `github_login`.
+//! ([`repo_roles`]), in the tables of migration `github_login`. Migration `pre_session_provider`
+//! adds a pre-session's login provider and a web device login's user code and verification URL.
 //!
 //! - **Transactions.** Every function runs in the caller's [`PgTx`](crate::ext::PgTx), under
 //!   its answer limit, so a GitHub link, its token entry in the SecretStore and the rows written
