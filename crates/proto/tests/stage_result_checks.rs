@@ -519,7 +519,7 @@ fn confidence_range_on_an_option() {
         "questions[0].options",
         QuestionViolation::ConfidenceRange {
             id: id(),
-            option: Some("a".to_owned()),
+            option: Some("a".into()),
             value: 101,
         },
         "q1: option \"a\" is rated 101, above 100",
@@ -556,8 +556,8 @@ fn selection_outranked_at_an_equal_rating() {
         "questions[0].recommendation.choice",
         QuestionViolation::SelectionOutranked {
             id: id(),
-            chosen: "a".to_owned(),
-            left_out: "b".to_owned(),
+            chosen: "a".into(),
+            left_out: "b".into(),
         },
         "q1: chosen option \"a\" is rated at or below option \"b\", which is left out",
     );
@@ -579,8 +579,8 @@ fn selection_outranked_at_a_lower_rating() {
         "questions[0].recommendation.choice",
         QuestionViolation::SelectionOutranked {
             id: id(),
-            chosen: "c".to_owned(),
-            left_out: "d".to_owned(),
+            chosen: "c".into(),
+            left_out: "d".into(),
         },
         "q1: chosen option \"c\" is rated at or below option \"d\", which is left out",
     );

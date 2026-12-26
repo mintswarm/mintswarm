@@ -97,8 +97,8 @@ pub enum QuestionViolation {
         /// The question's id.
         id: String,
         /// The rated option's id, or `None` for the recommendation's
-        /// confidence.
-        option: Option<String>,
+        /// confidence; boxed, as `SelectionOutranked`'s ids are.
+        option: Option<Box<str>>,
         /// The rating or confidence as written.
         value: u32,
     },
@@ -137,10 +137,11 @@ pub enum QuestionViolation {
     SelectionOutranked {
         /// The question's id.
         id: String,
-        /// The id of the lowest-rated chosen option.
-        chosen: String,
-        /// The id of the highest-rated option left out.
-        left_out: String,
+        /// The id of the lowest-rated chosen option, boxed to keep the violation, and so every
+        /// receive error, small.
+        chosen: Box<str>,
+        /// The id of the highest-rated option left out, boxed as `chosen` is.
+        left_out: Box<str>,
     },
     /// Two or more questions share this id.
     DuplicateId {
@@ -775,7 +776,7 @@ fn question_violations(
                 "options",
                 QuestionViolation::ConfidenceRange {
                     id: id(),
-                    option: Some(option.id.clone()),
+                    option: Some(option.id.as_str().into()),
                     value,
                 },
             ));
@@ -850,8 +851,8 @@ fn question_violations(
                 "recommendation.choice",
                 QuestionViolation::SelectionOutranked {
                     id: id(),
-                    chosen: chosen.id.clone(),
-                    left_out: left_out.id.clone(),
+                    chosen: chosen.id.as_str().into(),
+                    left_out: left_out.id.as_str().into(),
                 },
             ));
         }
