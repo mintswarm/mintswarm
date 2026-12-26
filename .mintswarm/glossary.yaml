@@ -2206,8 +2206,9 @@ terms:
     definition: >-
       A shell permission rule a person adds by answering a permission request: an exact command
       or the raw command's digest for allow or reject, or the narrowed matcher for allow
-      similar. It applies to the asking agent in every later attempt and job of that work item,
-      and ends when the item closes.
+      similar, and for a reject the person's message. It applies to the asking agent in every
+      later attempt and job of that work item, until a person revokes it, the item's pins are
+      cleared or the item closes.
     kind: "project"
     see: ["permission request", "work item", "matcher"]
     not: ["permission grant"]
@@ -3872,3 +3873,25 @@ terms:
     kind: "project"
     see: ["option rating", "question set"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto"]
+
+  - term: "raw allow"
+    definition: >-
+      An allow item rule that matches one raw shell command by the sha256 of its unredacted
+      text. Allowing a command gives one when the command is not one simple command without
+      redirections, unquoted glob words or redactions. Under a ceiling shell deny it is offered
+      only when the command is not redacted, can be parsed as bash and zsh both read it, has no
+      assignment, reaches only commands on a short list of commands that never run others or
+      evaluate text, and none of those commands' words, a word known only at run time standing
+      for any words, can begin with the deny's words.
+    kind: "project"
+    see: ["item rule", "permission request", "ceiling"]
+    refs: ["docs/architecture/permissions.md#permission-requests"]
+
+  - term: "allow similar"
+    definition: >-
+      The answer to a permission request that allows the command and others like it, through a
+      prefix item rule narrowed from the harness's suggestion. It is offered only for one simple
+      command without redirections, unquoted glob words or redactions.
+    kind: "project"
+    see: ["item rule", "permission request", "matcher"]
+    refs: ["docs/architecture/permissions.md#permission-requests"]
