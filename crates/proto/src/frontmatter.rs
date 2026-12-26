@@ -1090,23 +1090,26 @@ mod tests {
             "why": "It decides.",
             "shape": "one",
             "options": [
-                { "id": "a", "label": "A", "consequence": "One" },
-                { "id": "b", "label": "B", "consequence": "Two" }
+                { "id": "a", "label": "A", "consequence": "One", "recommended": 70, "selected": true },
+                { "id": "b", "label": "B", "consequence": "Two", "recommended": 30 }
             ],
-            "recommendation": { "choice": ["a"], "reason": "Simpler" },
+            "recommendation": { "reason": "Simpler" },
             "references": [{ "kind": "url", "target": "https://example.com" }]
         });
         let mut value = minimal();
         value["questions"] = json!([question.clone()]);
         read(value).expect("a known question reads");
 
-        let cases: [(&str, Mutation); 4] = [
+        let cases: [(&str, Mutation); 5] = [
             ("$.questions[0].extra", |q| q["extra"] = json!(1)),
             ("$.questions[0].options[1].extra", |q| {
                 q["options"][1]["extra"] = json!(1);
             }),
             ("$.questions[0].recommendation.extra", |q| {
                 q["recommendation"]["extra"] = json!(1);
+            }),
+            ("$.questions[0].recommendation.choice", |q| {
+                q["recommendation"]["choice"] = json!(["a"]);
             }),
             ("$.questions[0].references[0].extra", |q| {
                 q["references"][0]["extra"] = json!(1);
@@ -1122,6 +1125,33 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn an_absent_or_null_selected_reads_as_not_selected() {
+        let mut value = minimal();
+        value["questions"] = json!([{
+            "id": "q1",
+            "kind": "assumption",
+            "question": "Which?",
+            "why": "It decides.",
+            "shape": "one",
+            "options": [
+                { "id": "a", "label": "A", "consequence": "One", "recommended": 70, "selected": true },
+                { "id": "b", "label": "B", "consequence": "Two", "recommended": 20 },
+                { "id": "c", "label": "C", "consequence": "Three", "recommended": 10, "selected": null }
+            ],
+            "recommendation": { "reason": "Simpler" },
+        }]);
+        let frontmatter = read(value).expect("the question reads");
+        let question = &frontmatter.header.questions[0];
+        let selected: Vec<Option<bool>> = question.options.iter().map(|o| o.selected).collect();
+        assert_eq!(selected, [Some(true), None, None]);
+        let ids: Vec<&str> = crate::check::selection(question)
+            .into_iter()
+            .map(|o| o.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a"]);
     }
 
     #[test]
@@ -1143,8 +1173,11 @@ mod tests {
             "question": "Which?",
             "why": "It decides.",
             "shape": "yes_no",
-            "options": null,
-            "recommendation": { "choice": ["yes"], "answer": null, "reason": "Simpler" },
+            "options": [
+                { "id": "yes", "label": "Yes", "consequence": "Simpler", "trade_off": null, "recommended": 70, "selected": true },
+                { "id": "no", "label": "No", "consequence": "Harder", "recommended": 30, "selected": null }
+            ],
+            "recommendation": { "answer": null, "reason": "Simpler" },
             "references": [{ "kind": "url", "target": "https://example.com", "lines": null }]
         });
         let mut value = minimal();
@@ -1191,7 +1224,11 @@ mod tests {
             "question": "Which?",
             "why": "It decides.",
             "shape": "yes_no",
-            "recommendation": { "choice": ["yes"], "reason": "Simpler" },
+            "options": [
+                { "id": "yes", "label": "Yes", "consequence": "Simpler", "recommended": 70, "selected": true },
+                { "id": "no", "label": "No", "consequence": "Harder", "recommended": 30 }
+            ],
+            "recommendation": { "reason": "Simpler" },
         }]);
         assert_eq!(
             read(value),

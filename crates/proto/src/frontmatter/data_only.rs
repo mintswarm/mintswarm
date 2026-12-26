@@ -451,10 +451,10 @@ mod tests {
             "why": "It decides where the arms go.",
             "shape": "one",
             "options": [
-                { "id": "a", "label": "Domain", "consequence": "one place" },
-                { "id": "b", "label": "Runner", "consequence": "no domain change", "trade_off": "far" },
+                { "id": "a", "label": "Domain", "consequence": "one place", "recommended": 80, "selected": true },
+                { "id": "b", "label": "Runner", "consequence": "no domain change", "trade_off": "far", "recommended": 20 },
             ],
-            "recommendation": { "choice": ["a"], "reason": "The types live in domain." },
+            "recommendation": { "reason": "The types live in domain." },
         })
     }
 
@@ -472,18 +472,19 @@ mod tests {
                     label: "Domain".to_owned(),
                     consequence: "one place".to_owned(),
                     trade_off: None,
-                    recommended: None,
+                    recommended: Some(80),
+                    selected: Some(true),
                 },
                 QuestionOption {
                     id: "b".to_owned(),
                     label: "Runner".to_owned(),
                     consequence: "no domain change".to_owned(),
                     trade_off: Some("far".to_owned()),
-                    recommended: None,
+                    recommended: Some(20),
+                    selected: None,
                 },
             ],
             recommendation: Some(QuestionRecommendation {
-                choice: vec!["a".to_owned()],
                 answer: None,
                 reason: "The types live in domain.".to_owned(),
                 confidence: None,
