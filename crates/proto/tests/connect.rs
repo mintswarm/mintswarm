@@ -24,14 +24,15 @@ use mintswarm_proto::runner::v1::{
     FetchBinding, GateCommand, GatesParameters, GoAway, GoAwayReason, Goodbye, GoodbyeReason,
     Harness, HeadPushed, HeadRecorded, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted,
     HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputRef, KeepRoundKind,
-    KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary,
-    MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork, OpenPullRequestBinding,
-    PermissionChangeDelete, PermissionChangeFile, PermissionChangeParameters, PlaneAttemptState,
-    PlaneHeldAttempt, ProbeResult, ProjectRepository, PushBinding, PushParameters, Reauthenticate,
-    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
-    StepJob, StepKind, SuspendReason, Telemetry, assignment, claim_result, connect_request,
-    connect_response, credential_request, credential_response, credential_target, directive,
-    hello_ack, lease_state, permission_change_file, probe_result, step_job, usage,
+    KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary, LocationRole,
+    LocationTarget, MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork,
+    OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
+    PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult,
+    ProjectRepository, PushBinding, PushParameters, Reauthenticate, Reauthenticated, Resend,
+    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StepJob, StepKind,
+    SuspendReason, Telemetry, assignment, claim_result, connect_request, connect_response,
+    credential_request, credential_response, credential_target, directive, hello_ack, lease_state,
+    permission_change_file, probe_result, step_job, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -387,7 +388,18 @@ fn credential_requests() -> Vec<CredentialRequest> {
         fence: None,
         binding: Some(binding.clone()),
     });
-    fenced.chain(unfenced).collect()
+    let locations =
+        [LocationRole::Definitions, LocationRole::Settings].map(|role| CredentialRequest {
+            request_id: "cred-3".to_owned(),
+            target: Some(CredentialTarget {
+                place: Some(credential_target::Place::Location(LocationTarget {
+                    role: role.into(),
+                })),
+            }),
+            fence: Some(fence.clone()),
+            binding: Some(credential_request::Binding::Fetch(FetchBinding {})),
+        });
+    fenced.chain(unfenced).chain(locations).collect()
 }
 
 /// A credential response of each result, the credential first.
@@ -1037,8 +1049,33 @@ fn credential_request_shape_in_the_descriptor() {
         .collect();
     assert_eq!(
         places,
-        [(1, "repo_key".to_owned()), (2, "memory_store".to_owned())]
+        [
+            (1, "repo_key".to_owned()),
+            (2, "memory_store".to_owned()),
+            (3, "location".to_owned()),
+        ]
     );
+    assert_eq!(
+        enum_values("mintswarm.runner.v1.LocationRole"),
+        [
+            "LOCATION_ROLE_UNSPECIFIED",
+            "LOCATION_ROLE_DEFINITIONS",
+            "LOCATION_ROLE_SETTINGS",
+        ]
+    );
+    let roles: Vec<i32> = pool()
+        .get_enum_by_name("mintswarm.runner.v1.LocationRole")
+        .expect("LocationRole is defined")
+        .values()
+        .map(|value| value.number())
+        .collect();
+    assert_eq!(roles, [0, 1, 2]);
+    let location = message("LocationTarget");
+    let fields: Vec<(u32, String)> = location
+        .fields()
+        .map(|field| (field.number(), field.name().to_owned()))
+        .collect();
+    assert_eq!(fields, [(1, "role".to_owned())]);
     for name in ["HelloAccepted", "RegisterResponse"] {
         let field = message(name)
             .get_field_by_name("memory_store")
@@ -1698,6 +1735,17 @@ fn credential_messages_carry_the_design_fields() {
         unfenced.target.and_then(|target| target.place),
         Some(credential_target::Place::MemoryStore(MemoryStoreTarget {}))
     ));
+    let roles: Vec<LocationRole> = requests
+        .filter_map(
+            |request| match request.target.and_then(|target| target.place) {
+                Some(credential_target::Place::Location(LocationTarget { role })) => {
+                    Some(LocationRole::try_from(role).expect("a known role"))
+                }
+                _ => None,
+            },
+        )
+        .collect();
+    assert_eq!(roles, [LocationRole::Definitions, LocationRole::Settings]);
 
     let mut responses = credential_responses().into_iter();
     let CredentialResponse { request_id, result } = responses.next().expect("a credential");

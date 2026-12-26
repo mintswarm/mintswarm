@@ -872,11 +872,32 @@ message CredentialTarget {
     string repo_key = 1;
     // The project's memory store.
     MemoryStoreTarget memory_store = 2;
+    // A location of the project, by its role in the project record.
+    LocationTarget location = 3;
   }
 }
 
 // The project's memory store as a credential target; it has no fields.
 message MemoryStoreTarget {}
+
+// A location of the project as a credential target, named by its role in the
+// project record. The plane resolves it to the location's own host,
+// repository and installation, whether or not that repository is a code
+// repository.
+message LocationTarget {
+  // Which location.
+  LocationRole role = 1;
+}
+
+// The role of a location in the project record.
+enum LocationRole {
+  // Not set; never sent.
+  LOCATION_ROLE_UNSPECIFIED = 0;
+  // The project's definitions location.
+  LOCATION_ROLE_DEFINITIONS = 1;
+  // The project's settings location.
+  LOCATION_ROLE_SETTINGS = 2;
+}
 
 // The fence of the attempt a credential is for (design §7.4).
 message CredentialFence {
@@ -892,11 +913,11 @@ message CredentialFence {
 message FetchBinding {}
 
 // The push intention: one branch, one commit and the changes bundle the
-// runner put (design §9.5). With a fence, on a code repository, the plane
-// checks the bundle against `branch` and `commit` and refuses `not_bound`
-// otherwise, and grants `workflows: write` only when `.github/workflows/` at
-// `commit` differs from the bundle's prerequisites or from
-// `expected_remote_head`. Without a fence, for the memory store, and in
+// runner put (design §9.5). With a fence, on a code repository or a location,
+// the plane checks the bundle against `branch` and `commit` and refuses
+// `not_bound` otherwise, and grants `workflows: write` only when
+// `.github/workflows/` at `commit` differs from the bundle's prerequisites or
+// from `expected_remote_head`. Without a fence, for the memory store, and in
 // development mode, no bundle is read and the push gets `contents: write`
 // only.
 message PushBinding {
