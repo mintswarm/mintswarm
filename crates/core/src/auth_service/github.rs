@@ -547,6 +547,7 @@ impl GitHubProvider {
             interval: Some(prost_types::Duration::try_from(device.interval).unwrap_or_default()),
             expires_at: Some(prost_types::Timestamp::from(expires_at)),
             handle: Some(Secret { value: handle }),
+            description: request_description(client_kind, &request.host, now),
         }))
     }
 }
@@ -581,6 +582,33 @@ fn misconfigured(error: &UserTokenError) -> AuthError {
             _ => CLIENT_REFUSED,
         }
         .to_owned(),
+    )
+}
+
+/// The longest requesting host, in characters, that a request description names.
+const MAX_DESCRIBED_HOST: usize = 255;
+
+/// The plane's description of a device-flow login request by a `kind` client on `host`, started
+/// `at`. Control characters are dropped from the host and it is cut at [`MAX_DESCRIBED_HOST`]
+/// characters, so the description stays one bounded line; an empty host reads as an unnamed host.
+fn request_description(kind: ClientKind, host: &str, at: SystemTime) -> String {
+    let client = match kind {
+        ClientKind::Cli => "the mintswarm CLI",
+        _ => "the console MCP",
+    };
+    let host: String = host
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DESCRIBED_HOST)
+        .collect();
+    let host = if host.is_empty() {
+        "an unnamed host".to_owned()
+    } else {
+        format!("host {host}")
+    };
+    format!(
+        "mintswarm login from {client} on {host}, started {}",
+        mintswarm_domain::time::format_rfc3339_utc(at)
     )
 }
 
@@ -635,4 +663,62 @@ fn unseal(handle: &str, stored: &DeviceLogin) -> Option<String> {
         )
         .ok()?;
     String::from_utf8(code).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2027-01-15T08:00:00Z.
+    fn start() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+
+    #[test]
+    fn describes_a_console_mcp_login() {
+        assert_eq!(
+            request_description(ClientKind::ConsoleMcp, "laptop", start()),
+            "mintswarm login from the console MCP on host laptop, started 2027-01-15T08:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn describes_a_cli_login() {
+        assert_eq!(
+            request_description(ClientKind::Cli, "laptop", start()),
+            "mintswarm login from the mintswarm CLI on host laptop, started 2027-01-15T08:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn an_empty_host_reads_as_unnamed() {
+        assert_eq!(
+            request_description(ClientKind::Cli, "", start()),
+            "mintswarm login from the mintswarm CLI on an unnamed host, started 2027-01-15T08:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn a_line_break_in_the_host_is_dropped() {
+        let described = request_description(ClientKind::Cli, "lap\r\ntop\u{7}", start());
+        assert!(described.contains("on host laptop,"), "{described}");
+        assert!(!described.chars().any(char::is_control), "{described}");
+    }
+
+    #[test]
+    fn a_long_host_is_cut() {
+        let long = "h".repeat(MAX_DESCRIBED_HOST + 40);
+        let described = request_description(ClientKind::ConsoleMcp, &long, start());
+        let kept = "h".repeat(MAX_DESCRIBED_HOST);
+        assert!(
+            described.contains(&format!("on host {kept},")),
+            "{described}"
+        );
+    }
+
+    #[test]
+    fn a_host_made_only_of_control_characters_reads_as_unnamed() {
+        let described = request_description(ClientKind::Cli, "\n\t", start());
+        assert!(described.contains("on an unnamed host,"), "{described}");
+    }
 }

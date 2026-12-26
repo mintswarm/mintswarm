@@ -167,6 +167,12 @@ message DeviceChallenge {
   google.protobuf.Timestamp expires_at = 4;
   // The flow handle the client polls with, held by that client only.
   mintswarm.common.v1.Secret handle = 5;
+  // The plane's description of the request, naming its client kind,
+  // requesting host and start time, which the client shows the person
+  // beside the user code and verification URL. A `BeginLink` challenge
+  // carries none until links are served, and neither does a provider that
+  // sets none.
+  string description = 6;
 }
 
 // The provider expects credentials, sent with `CompleteLogin`.
@@ -245,8 +251,8 @@ message BeginLoginRequest {
   string provider = 1;
   // The client kind the session serves: `cli` or `console_mcp`.
   ClientKind client_kind = 2;
-  // The requesting host's name, shown in the device-flow description and
-  // the session list.
+  // The requesting host's name, shown in the device challenge's
+  // `description` and the session list.
   string host = 3;
 }
 
