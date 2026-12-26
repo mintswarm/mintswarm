@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   configDirectory,
   createTokenStore,
@@ -53,7 +53,7 @@ function expectNoLeak(at: Fixture, token: string, thrown: readonly string[] = []
   }
 }
 
-describe("the token store", () => {
+describe("the token store", { timeout: 30_000 }, () => {
   it("configDirectory takes an absolute XDG_CONFIG_HOME, else the home's .config", () => {
     expect(configDirectory("/x/config", "/home/me")).toBe("/x/config");
     expect(configDirectory("", "/home/me")).toBe(join("/home/me", ".config"));
@@ -106,7 +106,7 @@ describe("the token store", () => {
   });
 
   it("a tool past its limit is killed: its read is no entry and its write lands in the file", async () => {
-    const at = fixture("darwin", 1500);
+    const at = fixture("darwin", 3000);
     at.fakes.sleep(true);
     const started = Date.now();
     expect(await at.store.read(ORIGIN)).toBeUndefined();
@@ -131,7 +131,7 @@ describe("the token store", () => {
   });
 
   it("reads the file first: a timed-out write of B after a keychain write of A reads back B", async () => {
-    const at = fixture("darwin", 1500);
+    const at = fixture("darwin", 3000);
     await at.store.write(ORIGIN, TOKEN_A);
     at.fakes.sleep(true);
     await at.store.write(ORIGIN, TOKEN_B);
@@ -223,15 +223,48 @@ describe("the token store", () => {
     expect(thrown).not.toContain(TOKEN_A);
   });
 
-  it("a tokens file that is not JSON is refused without quoting it", async () => {
+  it("a tokens file that is not JSON counts as empty, with one line that does not quote it", async () => {
     const at = fixture("aix");
     await at.store.write(ORIGIN, TOKEN_A);
     writeFileSync(at.file, `{"${ORIGIN}": "${TOKEN_A}"`);
-    const thrown = await at.store.read(ORIGIN).then(
-      () => "",
-      (error: unknown) => (error instanceof Error ? error.message : String(error)),
-    );
-    expect(thrown).toContain(at.file);
-    expect(thrown).not.toContain(TOKEN_A);
+    expect(await at.store.read(ORIGIN)).toBeUndefined();
+    expect(at.warned).toHaveLength(1);
+    expect(at.warned[0]).toContain(at.file);
+    await at.store.write(ORIGIN, TOKEN_B);
+    expect(fileEntries(at.file)).toEqual({ [ORIGIN]: TOKEN_B });
+    expectNoLeak(at, TOKEN_A);
+  });
+
+  it("a corrupt tokens file neither fails a keychain write nor hides the keychain's entry", async () => {
+    const at = fixture("darwin");
+    at.fakes.fail(true);
+    await at.store.write(ORIGIN, TOKEN_A);
+    at.fakes.fail(false);
+    writeFileSync(at.file, "{");
+    await at.store.write(ORIGIN, TOKEN_B);
+    expect(at.fakes.entry(ORIGIN)).toBe(TOKEN_B);
+    expect(await at.store.read(ORIGIN)).toBe(TOKEN_B);
+    await at.store.removeIf(ORIGIN, TOKEN_B);
+    expect(at.fakes.entry(ORIGIN)).toBeUndefined();
+    expect(at.warned.slice(1).every((line) => line.includes(at.file))).toBe(true);
+    expectNoLeak(at, TOKEN_A);
+    expectNoLeak(at, TOKEN_B);
+  });
+
+  it("runs one operation at a time: a write waits for a removal's held lookup", async () => {
+    const at = fixture("darwin");
+    await at.store.write(ORIGIN, TOKEN_A);
+    at.fakes.holdLookups();
+    const removal = at.store.removeIf(ORIGIN, TOKEN_A);
+    await vi.waitFor(() => {
+      expect(at.fakes.heldLookup()).toBe(true);
+    });
+    const write = at.store.write(ORIGIN, TOKEN_B);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(at.fakes.entry(ORIGIN)).toBe(TOKEN_A);
+    at.fakes.releaseLookups();
+    await removal;
+    await write;
+    expect(at.fakes.entry(ORIGIN)).toBe(TOKEN_B);
   });
 });

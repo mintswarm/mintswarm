@@ -180,9 +180,13 @@ export class LoginTool {
       return failedResult("the console MCP signs in only with the device flow");
     }
     const challenge = start.value;
+    const handle = challenge.handle?.value ?? "";
+    if (handle === "") {
+      return failedResult("the plane began a login without a handle; call login again");
+    }
     const flow: HeldFlow = {
       provider,
-      handle: challenge.handle?.value ?? "",
+      handle,
       expiresAtMs: challenge.expiresAt === undefined ? undefined : timestampMs(challenge.expiresAt),
       challenge: challengeJson(challenge),
     };

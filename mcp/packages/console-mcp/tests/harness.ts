@@ -152,6 +152,7 @@ function fakeToolPrelude(state: string): string {
     'cat > "$call.stdin"',
     "key_of() { printf '%s' \"$1\" | od -An -tx1 | tr -d ' \\n'; }",
     'if [ -e "$state/sleep" ]; then exec sleep 30; fi',
+    'hold() { if [ -e "$state/hold-lookup" ]; then : > "$state/held"; while [ -e "$state/hold-lookup" ]; do sleep 0.05; done; fi; }',
     'if [ -e "$state/fail" ]; then exit 1; fi',
     "",
   ].join("\n");
@@ -177,7 +178,7 @@ done
 entry="$state/entries/$(key_of "$account")"
 case "$cmd" in
   add-generic-password) printf '%s' "$secret" > "$entry" ;;
-  find-generic-password) [ -e "$entry" ] || exit 44; cat "$entry"; printf '\\n' ;;
+  find-generic-password) [ -e "$entry" ] || exit 44; out=$(cat "$entry"); hold; printf '%s\\n' "$out" ;;
   delete-generic-password) [ -e "$entry" ] || exit 44; rm "$entry" ;;
   *) exit 2 ;;
 esac
@@ -198,7 +199,7 @@ done
 entry="$state/entries/$(key_of "$origin")"
 case "$cmd" in
   store) cp "$call.stdin" "$entry" ;;
-  lookup) [ -e "$entry" ] || exit 1; cat "$entry"; printf '\\n' ;;
+  lookup) [ -e "$entry" ] || exit 1; out=$(cat "$entry"); hold; printf '%s\\n' "$out" ;;
   clear) rm -f "$entry" ;;
   *) exit 2 ;;
 esac
@@ -213,7 +214,8 @@ export interface ToolCall {
 /**
  * Fake `security` and `secret-tool` in `bin`, keeping their entries and the record of each call
  * under `state`. A `sleep` file in `state` makes every call sleep, and a `fail` file every call
- * exit 1, each after it is recorded.
+ * exit 1, each after it is recorded. A `hold-lookup` file holds a lookup after it has read its
+ * entry and before it prints it, until the file is removed.
  */
 export class FakeKeychain {
   constructor(
@@ -240,6 +242,21 @@ export class FakeKeychain {
   /** Makes every later call exit 1, or stops that. */
   fail(on: boolean): void {
     this.toggle("fail", on);
+  }
+
+  /** Holds every later lookup after it reads its entry, until `releaseLookups`. */
+  holdLookups(): void {
+    this.toggle("hold-lookup", true);
+  }
+
+  /** Whether a lookup has been held since `holdLookups`. */
+  heldLookup(): boolean {
+    return existsSync(join(this.state, "held"));
+  }
+
+  /** Lets the held lookups print what they read. */
+  releaseLookups(): void {
+    this.toggle("hold-lookup", false);
   }
 
   /** The recorded calls, in no particular order. */
@@ -346,6 +363,8 @@ export interface SessionOptions {
   readonly identity?: ProcessIdentity | undefined;
   readonly limits?: Limits | null;
   readonly scheduler?: ManualScheduler;
+  /** The token store under the recorder; the root's file-only store unless set. */
+  readonly store?: TokenStore;
   /** Whether to await `leases.start()`; true unless set. */
   readonly start?: boolean;
 }
@@ -353,7 +372,7 @@ export interface SessionOptions {
 /** Starts a console MCP through `startConsole` on the fake, with an injected identity. */
 export async function startSession(options: SessionOptions): Promise<Session> {
   const scheduler = options.scheduler ?? new ManualScheduler();
-  const store = new RecordingStore(fileStore(options.root));
+  const store = new RecordingStore(options.store ?? fileStore(options.root));
   const signIn = new SignIn({ store, origin: options.fake.url.origin, warn: warnLine });
   const composed = startConsole({
     root: options.root,

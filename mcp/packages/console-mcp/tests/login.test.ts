@@ -11,7 +11,16 @@ import {
 } from "@gen/mintswarm/auth/v1/auth_pb";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeObserve, planeError, type Answer } from "./fake-observe.js";
-import { fileStore, startSession, temporaryRoot, type Session } from "./harness.js";
+import { join } from "node:path";
+import { createTokenStore } from "../src/token-store.js";
+import {
+  FakeKeychain,
+  fileStore,
+  startSession,
+  temporaryRoot,
+  warnLine,
+  type Session,
+} from "./harness.js";
 
 /** The line an `UNAUTHENTICATED` result ends with. */
 const HINT = "log in again with the login tool";
@@ -95,7 +104,7 @@ function held(): { answer: Promise<Answer>; give: (answer: Answer) => void } {
   return { answer, give };
 }
 
-describe("the login tool", () => {
+describe("the login tool", { timeout: 30_000 }, () => {
   const fake = new FakeObserve();
   const sessions: Session[] = [];
   const results: string[] = [];
@@ -103,8 +112,13 @@ describe("the login tool", () => {
   let spy: { mockRestore(): void } | undefined;
 
   /** A session on `root`, or a fresh root, whose calls' texts are kept for the leak check. */
-  async function session(root: string = temporaryRoot()): Promise<Session> {
-    const started = await startSession({ fake, root });
+  async function session(
+    root: string = temporaryRoot(),
+    store?: Parameters<typeof startSession>[0]["store"],
+  ): Promise<Session> {
+    const started = await startSession(
+      store === undefined ? { fake, root } : { fake, root, store },
+    );
     sessions.push(started);
     const call = started.call.bind(started);
     return {
@@ -473,6 +487,56 @@ describe("the login tool", () => {
     expect(on.store.reads).toBe(reads);
     expect(on.store.writes).toBe(writes);
     expect(on.signIn.token()).toBe(granted);
+  });
+
+  it("refuses a device challenge without a handle and holds no flow", async () => {
+    const on = await session();
+    fake.queue("listProviders", providers("github"));
+    fake.queue("beginLogin", challenge("", on.scheduler.time));
+    expect(await on.call("login")).toEqual({
+      isError: true,
+      text: "the plane began a login without a handle; call login again",
+    });
+    fake.queue("listProviders", providers("github"));
+    fake.queue("beginLogin", challenge(secret("handle"), on.scheduler.time));
+    expect(JSON.parse((await on.call("login")).text)).toMatchObject({ state: "started" });
+    expect(fake.callsOf("pollDeviceLogin")).toHaveLength(0);
+  });
+
+  it("a refusal's keychain removal never deletes a grant that lands during its lookup", async () => {
+    const root = temporaryRoot();
+    const fakes = new FakeKeychain(join(root, "bin"), join(root, "keychain"));
+    const store = createTokenStore({
+      platform: process.platform === "linux" ? "linux" : "darwin",
+      path: fakes.bin,
+      configDir: join(root, "config"),
+      warn: warnLine,
+    });
+    const on = await session(root, store);
+    const old = secret("token");
+    const granted = secret("token");
+    await login(on, old);
+    expect(fakes.entry(fake.url.origin)).toBe(old);
+    fakes.holdLookups();
+    fake.queue("listWatchEvents", expired());
+    const refused = on.call("tail_events", {});
+    await vi.waitFor(() => {
+      expect(fakes.heldLookup()).toBe(true);
+    });
+    fake.queue("listProviders", providers("github"));
+    fake.queue("beginLogin", challenge(secret("handle"), on.scheduler.time));
+    await on.call("login");
+    fake.queue("pollDeviceLogin", grant(granted));
+    const poll = on.call("login");
+    await vi.waitFor(() => {
+      expect(fake.callsOf("pollDeviceLogin")).toHaveLength(1);
+    });
+    fakes.releaseLookups();
+    await refused;
+    expect(JSON.parse((await poll).text)).toMatchObject({ state: "signed_in", kept: true });
+    expect(on.signIn.token()).toBe(granted);
+    expect(fakes.entry(fake.url.origin)).toBe(granted);
+    expect(await store.read(fake.url.origin)).toBe(granted);
   });
 
   it("no tool result or stderr line holds a token or a handle", () => {

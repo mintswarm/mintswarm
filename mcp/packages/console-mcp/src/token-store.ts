@@ -16,7 +16,7 @@ import { delimiter, isAbsolute, join } from "node:path";
  * puts a token in an error message, a `warn` line or a child's argv.
  */
 export interface TokenStore {
-  /** The token stored for `origin`, or undefined when none is; throws when the file cannot be read. */
+  /** The token stored for `origin`, or undefined when none is. */
   read(origin: string): Promise<string | undefined>;
   /** Stores `token` for `origin`; throws, naming the file and never the token, when it cannot. */
   write(origin: string, token: string): Promise<void>;
@@ -251,7 +251,12 @@ class TokensFile {
 /**
  * The token store of `options`: the platform's keychain when its tool is on the given `path` and
  * answers in time, else the 0600 tokens file. Reads try the file first, and a keychain write
- * removes the origin's file entry, so a file entry is always this store's latest write.
+ * removes the origin's file entry, so a file entry is always this store's latest write. A tokens
+ * file that cannot be read or parsed is one `warn` line and counts as empty, so reads go on to the
+ * keychain and the next file write replaces it.
+ *
+ * The store's operations run one at a time in this process, so a removal's lookup and delete never
+ * interleave with a write.
  *
  * The keychain lookup and delete, and the file's read-modify-write, are not atomic across
  * processes: another console MCP's write that lands inside a removal or a file update can be lost,
@@ -285,57 +290,86 @@ export function createTokenStore(options: TokenStoreOptions): TokenStore {
     return token === "" ? undefined : token;
   };
 
-  /** Removes `origin` from the file's entries, if it is there. */
+  /** The file's entries, or none after one `warn` line when it cannot be read or parsed. */
+  const entries = (): Entries => {
+    try {
+      return file.entries();
+    } catch (error) {
+      options.warn(
+        `console-mcp: ${error instanceof Error ? error.message : "the tokens file failed"}, so it counts as empty`,
+      );
+      return {};
+    }
+  };
+
+  /** Removes `origin` from the file's entries, if it is there; a failure is one `warn` line. */
   const forget = (origin: string): void => {
-    const entries = file.entries();
-    if (Object.hasOwn(entries, origin)) {
-      file.save(without(entries, origin));
+    const held = entries();
+    if (Object.hasOwn(held, origin)) {
+      try {
+        file.save(without(held, origin));
+      } catch (error) {
+        options.warn(
+          `console-mcp: ${error instanceof Error ? error.message : "the tokens file failed"}, so its entry stays`,
+        );
+      }
+    }
+  };
+
+  /** The tail of this process's store operations, each run once the one before has settled. */
+  let tail: Promise<unknown> = Promise.resolve();
+  const serial = <T>(operation: () => Promise<T>): Promise<T> => {
+    const next = tail.then(operation, operation);
+    tail = next.catch(() => undefined);
+    return next;
+  };
+
+  const read = async (origin: string): Promise<string | undefined> => {
+    const held = entries();
+    if (Object.hasOwn(held, origin)) {
+      return held[origin];
+    }
+    return lookup(origin);
+  };
+
+  const write = async (origin: string, token: string): Promise<void> => {
+    const tool = keychain();
+    if (tool !== undefined && BASE64URL.test(token)) {
+      const { args, input } = tool.keychain.store(origin, token);
+      const outcome = await run(tool.file, args, input, timeoutMs);
+      if (outcome.kind === "ok") {
+        forget(origin);
+        return;
+      }
+      options.warn(
+        `console-mcp: ${tool.keychain.name} did not take the session token (${outcome.kind === "timeout" ? "timed out" : "failed"}), so it goes to ${file.path}`,
+      );
+    } else if (platform !== undefined) {
+      options.warn(
+        tool === undefined
+          ? `console-mcp: ${platform.tool} is not on PATH, so the session token goes to ${file.path}`
+          : `console-mcp: the session token is not base64url, so it goes to ${file.path}, not ${platform.keychain.name}`,
+      );
+    }
+    file.save({ ...entries(), [origin]: token });
+  };
+
+  const removeIf = async (origin: string, token: string): Promise<void> => {
+    if (entries()[origin] === token) {
+      forget(origin);
+    }
+    const tool = keychain();
+    if (tool !== undefined && (await lookup(origin)) === token) {
+      const outcome = await run(tool.file, tool.keychain.remove(origin), "", timeoutMs);
+      if (outcome.kind !== "ok") {
+        options.warn(`console-mcp: ${tool.keychain.name} did not remove a refused session token`);
+      }
     }
   };
 
   return {
-    async read(origin) {
-      const entries = file.entries();
-      if (Object.hasOwn(entries, origin)) {
-        return entries[origin];
-      }
-      return lookup(origin);
-    },
-
-    async write(origin, token) {
-      const tool = keychain();
-      if (tool !== undefined && BASE64URL.test(token)) {
-        const { args, input } = tool.keychain.store(origin, token);
-        const outcome = await run(tool.file, args, input, timeoutMs);
-        if (outcome.kind === "ok") {
-          forget(origin);
-          return;
-        }
-        options.warn(
-          `console-mcp: ${tool.keychain.name} did not take the session token (${outcome.kind === "timeout" ? "timed out" : "failed"}), so it goes to ${file.path}`,
-        );
-      } else if (platform !== undefined) {
-        options.warn(
-          tool === undefined
-            ? `console-mcp: ${platform.tool} is not on PATH, so the session token goes to ${file.path}`
-            : `console-mcp: the session token is not base64url, so it goes to ${file.path}, not ${platform.keychain.name}`,
-        );
-      }
-      file.save({ ...file.entries(), [origin]: token });
-    },
-
-    async removeIf(origin, token) {
-      const entries = file.entries();
-      if (entries[origin] === token) {
-        file.save(without(entries, origin));
-      }
-      const tool = keychain();
-      if (tool !== undefined && (await lookup(origin)) === token) {
-        const outcome = await run(tool.file, tool.keychain.remove(origin), "", timeoutMs);
-        if (outcome.kind !== "ok") {
-          options.warn(`console-mcp: ${tool.keychain.name} did not remove a refused session token`);
-        }
-      }
-    },
+    read: (origin) => serial(() => read(origin)),
+    write: (origin, token) => serial(() => write(origin, token)),
+    removeIf: (origin, token) => serial(() => removeIf(origin, token)),
   };
 }
