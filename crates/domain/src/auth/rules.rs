@@ -283,6 +283,9 @@ pub enum ReturnToRefusal {
     Backslash,
     /// It holds an ASCII control or whitespace character.
     Control,
+    /// It holds a character outside ASCII, which no `Location` header can carry as it is; a
+    /// client percent-encodes it.
+    NotAscii,
     /// Its path part holds `://`, an authority.
     Authority,
     /// Its path part holds `:`, a scheme.
@@ -299,6 +302,7 @@ impl fmt::Display for ReturnToRefusal {
             Self::NetworkPath => "return_to must not start with //",
             Self::Backslash => "return_to must not hold a backslash",
             Self::Control => "return_to must not hold a control or whitespace character",
+            Self::NotAscii => "return_to must be ASCII, with any other character percent-encoded",
             Self::Authority => "return_to must not name an authority",
             Self::Scheme => "return_to must not name a scheme",
             Self::TooLong => "return_to is too long",
@@ -318,10 +322,13 @@ impl ReturnTo {
     /// 4. [`ReturnToRefusal::NetworkPath`] when it starts with `//`;
     /// 5. [`ReturnToRefusal::Backslash`] for any `\`;
     /// 6. [`ReturnToRefusal::Control`] for any ASCII control or whitespace character;
-    /// 7. [`ReturnToRefusal::Authority`] when the path part, before the first `?` or `#`,
+    /// 7. [`ReturnToRefusal::NotAscii`] for any character outside ASCII;
+    /// 8. [`ReturnToRefusal::Authority`] when the path part, before the first `?` or `#`,
     ///    holds `://`, and [`ReturnToRefusal::Scheme`] when it holds any other `:`.
     ///
-    /// A query or fragment may hold a URL, such as `/search?q=http://x`.
+    /// A query or fragment may hold a URL, such as `/search?q=http://x`. A value that passes is
+    /// printable ASCII, so it is a valid `Location` path as it stands, and a percent-encoding in
+    /// it, such as `%C3%A9` or `%26`, is kept as written.
     ///
     /// # Errors
     ///
@@ -347,6 +354,9 @@ impl ReturnTo {
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
             return Err(ReturnToRefusal::Control);
+        }
+        if !value.is_ascii() {
+            return Err(ReturnToRefusal::NotAscii);
         }
         let path = value.split(['?', '#']).next().unwrap_or_default();
         if path.contains("://") {

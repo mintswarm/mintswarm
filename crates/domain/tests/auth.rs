@@ -444,6 +444,8 @@ fn return_to_accepts_paths_on_the_own_origin() {
         "/items/1#comments",
         "/search?q=http://x",
         "/a?b=c:d#e:f",
+        "/caf%C3%A9",
+        "/search?q=a%26b",
     ] {
         let parsed = ReturnTo::parse(value).unwrap_or_else(|e| panic!("{value}: {e}"));
         assert_eq!(parsed.as_str(), value);
@@ -469,6 +471,8 @@ fn return_to_refuses_other_origins() {
         ("/a b", ReturnToRefusal::Control),
         ("/a\nb", ReturnToRefusal::Control),
         ("/a?q=\u{7f}", ReturnToRefusal::Control),
+        ("/café", ReturnToRefusal::NotAscii),
+        ("/a?q=\u{a0}", ReturnToRefusal::NotAscii),
         ("/a://evil", ReturnToRefusal::Authority),
         ("/javascript:alert(1)", ReturnToRefusal::Scheme),
         ("/a:b?c", ReturnToRefusal::Scheme),
