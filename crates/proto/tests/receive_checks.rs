@@ -403,6 +403,7 @@ fn prefix_allow() -> ItemRule {
         kind: ItemRuleKind::Prefix.into(),
         target: Some(item_rule::Target::Matcher("cargo test".to_owned())),
         effect: ItemRuleEffect::Allow.into(),
+        message: None,
     }
 }
 
@@ -412,6 +413,7 @@ fn exact_rule(effect: ItemRuleEffect) -> ItemRule {
         kind: ItemRuleKind::Exact.into(),
         target: Some(item_rule::Target::Matcher("make check".to_owned())),
         effect: effect.into(),
+        message: None,
     }
 }
 
@@ -421,6 +423,7 @@ fn raw_deny() -> ItemRule {
         kind: ItemRuleKind::Raw.into(),
         target: Some(item_rule::Target::Digest(sha())),
         effect: ItemRuleEffect::Deny.into(),
+        message: None,
     }
 }
 
@@ -1013,7 +1016,7 @@ fn every_response() -> Vec<ConnectResponse> {
                 request_id: "p1".to_owned(),
                 result: Some(permission_acknowledgement::Result::JobOpened(
                     PermissionJobOpened {
-                        job_id: "j9".to_owned(),
+                        interaction_id: "0194c1a2-0000-7000-8000-000000000009".to_owned(),
                     },
                 )),
             },
@@ -3263,7 +3266,7 @@ fn a_permission_acknowledgement_is_an_answer_or_job_opened() {
     )));
     accepted(acknowledgement(Some(
         permission_acknowledgement::Result::JobOpened(PermissionJobOpened {
-            job_id: "j9".to_owned(),
+            interaction_id: "0194c1a2-0000-7000-8000-000000000009".to_owned(),
         }),
     )));
     refused(
@@ -3278,7 +3281,7 @@ fn a_permission_acknowledgement_is_an_answer_or_job_opened() {
         )))
         .receive(),
         RESPONSE,
-        "body.permission_acknowledgement.result.job_opened.job_id",
+        "body.permission_acknowledgement.result.job_opened.interaction_id",
         Rule::EmptyId,
     );
     refused(
@@ -3485,6 +3488,26 @@ fn a_stage_job_needs_its_policy_and_well_formed_item_rules() {
         }),
         "item_rules[0].target.digest",
         Rule::MalformedSha256,
+    );
+    accepted(stage(with_rule(ItemRule {
+        message: Some("use the gates instead".to_owned()),
+        ..raw_deny()
+    })));
+    refuses(
+        with_rule(ItemRule {
+            message: Some("go ahead".to_owned()),
+            ..prefix_allow()
+        }),
+        "item_rules[0].message",
+        Rule::Exclusive,
+    );
+    refuses(
+        with_rule(ItemRule {
+            message: Some(String::new()),
+            ..raw_deny()
+        }),
+        "item_rules[0].message",
+        Rule::Missing,
     );
 }
 

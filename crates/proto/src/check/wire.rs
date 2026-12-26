@@ -263,9 +263,9 @@ fn permission_answer(at: &At<'_>, m: &PermissionAnswer) -> Checked {
     Ok(())
 }
 
-/// An item rule: a known kind and effect, and the target case its kind
-/// takes: a matcher for `prefix` and `exact`, a sha256 digest for `raw`.
-/// Returns the kind and the effect.
+/// An item rule: a known kind and effect, the target case its kind takes: a
+/// matcher for `prefix` and `exact`, a sha256 digest for `raw`, and a message
+/// only on a deny. Returns the kind and the effect.
 fn item_rule(at: &At<'_>, m: &ItemRule) -> Result<(ItemRuleKind, ItemRuleEffect), ReceiveError> {
     use item_rule::Target;
     let kind = at.required::<ItemRuleKind>("kind", m.kind)?;
@@ -279,6 +279,12 @@ fn item_rule(at: &At<'_>, m: &ItemRule) -> Result<(ItemRuleKind, ItemRuleEffect)
         (ItemRuleKind::Raw, Target::Digest(digest)) => target_at.sha256("digest", digest)?,
         (_, Target::Matcher(_)) => return Err(target_at.fail("matcher", Rule::CaseMismatch)),
         (_, Target::Digest(_)) => return Err(target_at.fail("digest", Rule::CaseMismatch)),
+    }
+    if let Some(message) = &m.message {
+        if effect != ItemRuleEffect::Deny {
+            return Err(at.fail("message", Rule::Exclusive));
+        }
+        at.text("message", message)?;
     }
     Ok((kind, effect))
 }
@@ -636,7 +642,9 @@ fn permission_acknowledgement(at: &At<'_>, m: &PermissionAcknowledgement) -> Che
     at.id("request_id", &m.request_id)?;
     match at.present("result", &m.result)? {
         Result::Answer(answer) => permission_answer(&at.child("result.answer"), answer),
-        Result::JobOpened(opened) => at.child("result.job_opened").id("job_id", &opened.job_id),
+        Result::JobOpened(opened) => at
+            .child("result.job_opened")
+            .id("interaction_id", &opened.interaction_id),
     }
 }
 
