@@ -117,7 +117,7 @@ pub use presence::{PresenceWritten, StoredPresence};
 pub use review_requests::OpenReviewRequest;
 pub(crate) use rows::{capabilities_json, holder_text};
 pub(crate) use sql::tracker_repository;
-pub(crate) use transaction::{Attempts, ItemJobs};
+pub(crate) use transaction::{Attempts, HeldJob, ItemJobs};
 
 /// The transaction-level advisory lock of the job queue: `b"mswmjobq"`, distinct from the
 /// leader, migration and watch-log locks.

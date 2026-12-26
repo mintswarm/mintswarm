@@ -178,6 +178,8 @@ pub struct ItemRule {
     pub effect: Effect,
     /// What it matches.
     pub target: ItemRuleTarget,
+    /// The person's message for the agent; set only on a deny.
+    pub message: Option<String>,
 }
 
 /// What an item rule matches.

@@ -172,6 +172,7 @@ fn stage_assignment() -> Assignment {
                 kind: ItemRuleKind::Exact.into(),
                 target: Some(item_rule::Target::Matcher("make check".to_owned())),
                 effect: ItemRuleEffect::Allow.into(),
+                message: None,
             }],
         })),
         lease: Some(Lease {
@@ -343,6 +344,7 @@ fn permission_answer() -> PermissionAnswer {
             kind: ItemRuleKind::Prefix.into(),
             target: Some(item_rule::Target::Matcher("cargo test".to_owned())),
             effect: ItemRuleEffect::Allow.into(),
+            message: None,
         }),
     }
 }
@@ -592,7 +594,7 @@ fn response_bodies() -> Vec<connect_response::Body> {
             request_id: "permission-1".to_owned(),
             result: Some(permission_acknowledgement::Result::JobOpened(
                 PermissionJobOpened {
-                    job_id: "job-8".to_owned(),
+                    interaction_id: "0194c1a2-0000-7000-8000-000000000008".to_owned(),
                 },
             )),
         }),
@@ -1997,7 +1999,10 @@ fn permission_messages_carry_the_contract_fields() {
         oneof_cases(&format!("{JOB}.PermissionAcknowledgement"), "result"),
         ["answer", "job_opened"]
     );
-    assert_eq!(fields_of(&format!("{JOB}.PermissionJobOpened")), ["job_id"]);
+    assert_eq!(
+        fields_of(&format!("{JOB}.PermissionJobOpened")),
+        ["interaction_id"]
+    );
     assert_eq!(
         fields_of(&format!("{JOB}.PermissionAnswered")),
         [
@@ -2009,10 +2014,11 @@ fn permission_messages_carry_the_contract_fields() {
         ]
     );
 
-    // The item rule: its kind, its matcher or digest, and its effect.
+    // The item rule: its kind, its matcher or digest, its effect and a
+    // deny's message.
     assert_eq!(
         fields_of(&format!("{JOB}.ItemRule")),
-        ["kind", "matcher", "digest", "effect"]
+        ["kind", "matcher", "digest", "effect", "message"]
     );
     assert_eq!(
         oneof_cases(&format!("{JOB}.ItemRule"), "target"),

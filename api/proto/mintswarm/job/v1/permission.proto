@@ -152,9 +152,9 @@ enum ItemRuleEffect {
   ITEM_RULE_EFFECT_DENY = 2;
 }
 
-// An item rule: an answer kept for one work item and one agent, until the
-// item closes (design §10). Its capability is always `shell`, so it names
-// none.
+// An item rule: an answer kept for one work item and one agent, until a
+// person revokes it, the item's pins are cleared or the item closes (design
+// §10). Its capability is always `shell`, so it names none.
 message ItemRule {
   // The rule's kind.
   ItemRuleKind kind = 1;
@@ -169,10 +169,13 @@ message ItemRule {
 
   // The rule's effect.
   ItemRuleEffect effect = 4;
+  // The person's message for the agent; set only on a deny.
+  optional string message = 5;
 }
 
 // The plane's acknowledgement of a permission request: an immediate answer
-// from an item rule, or the interaction job it opened (design §9, §10).
+// from an item rule, or the interaction it opened for a person to answer
+// (design §9, §10).
 message PermissionAcknowledgement {
   // The request's `request_id`.
   string request_id = 1;
@@ -182,16 +185,16 @@ message PermissionAcknowledgement {
     // An item rule added since the attempt's assignment matched: the
     // attempt goes on with this answer.
     PermissionAnswer answer = 2;
-    // The plane opened an interaction job: the runner suspends the attempt,
-    // or a kept worker waits for the later answer.
+    // The plane opened an interaction: the runner suspends the attempt, or a
+    // kept worker waits for the later answer.
     PermissionJobOpened job_opened = 3;
   }
 }
 
-// The interaction job the plane opened for a permission request.
+// The interaction the plane opened for a permission request.
 message PermissionJobOpened {
-  // The interaction job's id.
-  string job_id = 1;
+  // The interaction's id, a UUID.
+  string interaction_id = 1;
 }
 
 // The later answer to a permission request, sent to a kept worker that holds

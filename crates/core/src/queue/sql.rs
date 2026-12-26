@@ -1305,7 +1305,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `login_tokens` table and `20261224195319_github_login` the `repo_roles` table and
 /// `20261226113121_pre_session_provider` the `provider` column of `pre_sessions` and the
 /// `user_code` column of `device_logins`, which the API listener's `AuthService` and the HTTP
-/// edge read, is in place: the
+/// edge read, and `20261226113634_item_permission_rules` the `item_permission_rules` table, is
+/// in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
@@ -1316,7 +1317,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `interaction_outcomes` tables, the `policy_sha256` column of `work_item_pins`, the
 /// `bound_run` and `home_away_since` columns of `jobs`, the `sessions`, `login_tokens` and
 /// `repo_roles` tables, the `provider` column of `pre_sessions`, the `user_code` column of
-/// `device_logins`, the
+/// `device_logins`, the `item_permission_rules` table, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1368,6 +1369,7 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.sessions') IS NOT NULL \
      AND to_regclass('mintswarm.login_tokens') IS NOT NULL \
      AND to_regclass('mintswarm.repo_roles') IS NOT NULL \
+     AND to_regclass('mintswarm.item_permission_rules') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.pre_sessions') AND attname = 'provider' \
          AND NOT attisdropped) \
