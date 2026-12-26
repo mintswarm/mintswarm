@@ -14,8 +14,12 @@
 use std::collections::HashMap;
 
 use mintswarm_domain::engine::DeletionReason;
+use std::time::SystemTime;
+
 use mintswarm_domain::ids::Fence;
-use mintswarm_domain::ids::{AttemptId, InteractionId, IssueNumber, JobId, ProjectId, RunId};
+use mintswarm_domain::ids::{
+    AttemptId, InteractionId, IssueNumber, JobId, ProjectId, RunId, RunnerId, WorkItemId,
+};
 use mintswarm_domain::interaction::{
     AnswerRefusal, EndingRule, Extent, FoundInteraction, InteractionEnding, RecordedEnding,
     answerable,
@@ -23,7 +27,9 @@ use mintswarm_domain::interaction::{
 use mintswarm_proto::job::interaction::{Answer, Answered, EndedInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::EscalationPayload;
-use mintswarm_proto::job::queue::{CheckpointRef, Edge, Job, LoggedOutcome, NewEdge, SuspendedJob};
+use mintswarm_proto::job::queue::{
+    CheckpointRef, Edge, Holder, Job, JobScope, LoggedOutcome, NewEdge, SuspendedJob,
+};
 use mintswarm_proto::job::v1::{JobKind, JobStatus};
 use serde_json::Value;
 use uuid::Uuid;
@@ -77,6 +83,21 @@ pub(crate) struct AnsweredWait {
     pub(crate) successors: Vec<JobId>,
     /// The interactions that blocked the ended one and went with it, as withdrawn.
     pub(crate) withdrawn: Vec<EndedInteraction>,
+}
+
+/// A leased job of a work item, as [`PgJobQueue::held_by_in`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeldJob {
+    /// The job, with its payload and lease.
+    pub(crate) job: Job,
+    /// Its work item.
+    pub(crate) item: WorkItemId,
+    /// The work item's project.
+    pub(crate) project: ProjectId,
+    /// The work item's number.
+    pub(crate) issue: IssueNumber,
+    /// When the current lease was granted: the attempt's assignment.
+    pub(crate) granted_at: SystemTime,
 }
 
 /// What decides whether an operation takes a job.
@@ -338,6 +359,62 @@ impl PgJobQueue {
             job: job_id(job.key),
             waiting: get(&row, 0)?,
         })
+    }
+
+    /// The leased job of a work item that `fence` names when `runner` holds its lease; `None`
+    /// when the fence is not current, another holder has it, or the job has no work item.
+    pub(crate) async fn held_by_in(
+        tx: &LockedTx,
+        fence: &Fence,
+        runner: &RunnerId,
+    ) -> Result<Option<HeldJob>, PgJobQueueError> {
+        let Ok(epoch) = i64::try_from(fence.lease_epoch.0) else {
+            return Ok(None);
+        };
+        let Some(row) = tx
+            .query_opt(sql::FENCED_JOB, &[&fence.attempt.0, &epoch])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let job = rows::job(&row)?;
+        let holds = job
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.holder == Holder::Runner(runner.clone()));
+        let JobScope::Item(item) = job.scope.clone() else {
+            return Ok(None);
+        };
+        if !holds {
+            return Ok(None);
+        }
+        let granted_at = rows::granted_at(&row)?
+            .ok_or_else(|| PgJobQueueError::OutOfRange("a lease has no grant time".to_owned()))?;
+        let project: Option<String> = get(&row, rows::JOB_COLUMNS)?;
+        let issue: Option<i64> = get(&row, rows::JOB_COLUMNS + 1)?;
+        let (Some(project), Some(issue)) = (project, issue) else {
+            return Ok(None);
+        };
+        let issue = u64::try_from(issue)
+            .map_err(|_| PgJobQueueError::OutOfRange(format!("issue {issue}")))?;
+        Ok(Some(HeldJob {
+            job,
+            item,
+            project: ProjectId(project),
+            issue: IssueNumber(issue),
+            granted_at,
+        }))
+    }
+
+    /// Locks the row of `runner` `FOR SHARE`, as a take does, and gives whether it is revoked;
+    /// `None` for a runner that is not registered. A revocation therefore commits either before
+    /// the caller's transaction reads the row or after it ends.
+    pub(crate) async fn share_runner_in(
+        tx: &LockedTx,
+        runner: &RunnerId,
+    ) -> Result<Option<bool>, PgJobQueueError> {
+        let row = tx.query_opt(sql::SHARE_RUNNER, &[&runner.0]).await?;
+        row.map(|row| get(&row, 0)).transpose()
     }
 
     /// Keeps `checkpoint` as the one of `job`, left by `attempt`, in place of any earlier one.
