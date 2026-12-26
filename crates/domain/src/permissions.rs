@@ -56,6 +56,7 @@ mod decide;
 mod glob;
 mod lexer;
 mod matcher;
+pub mod parse;
 mod policy;
 mod rule;
 mod shell;
@@ -73,6 +74,7 @@ pub use lexer::{
     Redirection, RedirectionOperator, ShellCommands, SimpleCommand, Unclassified, Word, lex,
 };
 pub use matcher::{BadMatcher, Matcher};
+pub use parse::{ParseRefusal, Script, parse};
 pub use policy::{AgentPolicy, AllowConflict, DenyRule, Policy, PolicyRule};
 pub use rule::{CeilingFile, Effect, GrantFile, Rule, RuleSource, UnreadableFile};
 pub use shell::ShellMatcher;
