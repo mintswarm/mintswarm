@@ -166,6 +166,7 @@ fn item(effect: Effect, text: &str, exact: bool) -> ItemRule {
     ItemRule {
         effect,
         target: ItemRuleTarget::Matcher(matcher),
+        message: None,
     }
 }
 
@@ -173,6 +174,7 @@ fn raw(effect: Effect, command: &str) -> ItemRule {
     ItemRule {
         effect,
         target: ItemRuleTarget::Raw(CommandDigest::of(command)),
+        message: None,
     }
 }
 
