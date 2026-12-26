@@ -14,30 +14,53 @@ use super::{AgentPolicy, AskedCommand, AskedText, Matcher, PolicyRule, RuleSourc
 /// evaluates no text as code or as an expression with side effects, and reads no file that names
 /// a program to run, in its GNU, BSD and macOS forms and in the builtin a default bash or zsh has.
 /// What a listed command writes is not judged: each can write a file through a redirection.
+#[rustfmt::skip]
 pub const RAW_ALLOW_COMMANDS: &[&str] = &[
     // Prints a path's last part.
-    "basename", // Copies files or its input to its output.
-    "cat",      // Compares two files byte by byte.
-    "cmp",      // Compares two sorted files line by line.
-    "comm",     // Prints selected fields or characters of lines.
-    "cut",      // Prints or sets the clock; its format is text, never code.
-    "date",     // Prints a path's directory part.
-    "dirname",  // Prints its arguments.
-    "echo",     // Fails, doing nothing.
-    "false",    // Searches files for a pattern; its patterns match, never run.
-    "grep",     // Prints the first lines of files.
-    "head",     // Lists directory entries.
-    "ls",       // Numbers lines.
-    "nl",       // Dumps files in octal and other forms.
-    "od",       // Prints the working directory.
-    "pwd",      // Prints a resolved path.
-    "realpath", // Reverses the characters of each line.
-    "rev",      // Prints file status.
-    "stat",     // Prints lines in reverse order.
-    "tac",      // Prints the last lines of files.
-    "tail",     // Translates or deletes characters.
-    "tr",       // Folds repeated adjacent lines.
-    "uniq",     // Counts lines, words and bytes.
+    "basename",
+    // Copies files or its input to its output.
+    "cat",
+    // Compares two files byte by byte.
+    "cmp",
+    // Compares two sorted files line by line.
+    "comm",
+    // Prints selected fields or characters of lines.
+    "cut",
+    // Prints or sets the clock; its format is text, never code.
+    "date",
+    // Prints a path's directory part.
+    "dirname",
+    // Prints its arguments.
+    "echo",
+    // Fails, doing nothing.
+    "false",
+    // Searches files for a pattern; its patterns match, never run.
+    "grep",
+    // Prints the first lines of files.
+    "head",
+    // Lists directory entries.
+    "ls",
+    // Numbers lines.
+    "nl",
+    // Dumps files in octal and other forms.
+    "od",
+    // Prints the working directory.
+    "pwd",
+    // Prints a resolved path.
+    "realpath",
+    // Reverses the characters of each line.
+    "rev",
+    // Prints file status.
+    "stat",
+    // Prints lines in reverse order.
+    "tac",
+    // Prints the last lines of files.
+    "tail",
+    // Translates or deletes characters.
+    "tr",
+    // Folds repeated adjacent lines.
+    "uniq",
+    // Counts lines, words and bytes.
     "wc",
 ];
 
