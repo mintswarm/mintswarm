@@ -1,5 +1,5 @@
 //! The credential handler with the authenticated push check, `BundleBinding`: a fenced push to a
-//! code repository is bound to the changes bundle its attempt put, and gets `workflows: write`
+//! code repository or a location is bound to the changes bundle its attempt put, and gets `workflows: write`
 //! only when `.github/workflows/` differs from the bundle's prerequisites or, under a lease, from
 //! the branch's old head. The bundles are made by `git bundle create`, as the runner makes them,
 //! and the hosted repository is the fake GitHub or a scripted one. No bee or keeper token reaches
@@ -31,8 +31,8 @@ use mintswarm_github::{
 };
 use mintswarm_proto::runner::v1::{
     Credential, CredentialDenialReason, CredentialFence, CredentialRequest, CredentialTarget,
-    FetchBinding, MemoryStoreTarget, OpenPullRequestBinding, PushBinding, credential_request,
-    credential_response, credential_target,
+    FetchBinding, LocationRole, LocationTarget, MemoryStoreTarget, OpenPullRequestBinding,
+    PushBinding, credential_request, credential_response, credential_target,
 };
 use mintswarm_rules::binding::digest;
 use tempfile::TempDir;
@@ -43,6 +43,7 @@ use tracing::{Event, Metadata, Subscriber};
 const PROJECT: &str = "widgets";
 const CODE: &str = "acme/widgets";
 const STORE: &str = "acme/memories";
+const DEFINITIONS: &str = "acme/definitions";
 const BEE: i64 = 4242;
 const KEEPER: i64 = 4343;
 const BEE_APP: u64 = 1;
@@ -215,8 +216,9 @@ fn installation(id: i64, role: AppRole) -> Installation {
     }
 }
 
-/// The project: its code repository `acme/widgets` and its memory store `acme/memories`, both on
-/// the bee's installation, beside the keeper's.
+/// The project: its code repository `acme/widgets`, its memory store `acme/memories` and its
+/// definitions location on `acme/definitions`, all on the bee's installation, beside the
+/// keeper's.
 fn project() -> ProjectRecord {
     let mut parts = parts(PROJECT, &[(CODE, "main")], CODE);
     parts.installations = vec![
@@ -226,6 +228,8 @@ fn project() -> ProjectRecord {
     parts.repositories[0].installation_id = Some(InstallationId(BEE));
     parts.memories.repository = STORE.to_owned();
     parts.memories.installation_id = Some(InstallationId(BEE));
+    parts.definitions.repository = DEFINITIONS.to_owned();
+    parts.definitions.installation_id = Some(InstallationId(BEE));
     ProjectRecord::new(parts).unwrap()
 }
 
@@ -352,6 +356,18 @@ fn memory_store() -> CredentialTarget {
     }
 }
 
+/// A location target whose role is the raw wire value `role`.
+fn location(role: i32) -> CredentialTarget {
+    CredentialTarget {
+        place: Some(credential_target::Place::Location(LocationTarget { role })),
+    }
+}
+
+/// The project's definitions location.
+fn definitions() -> CredentialTarget {
+    location(LocationRole::Definitions.into())
+}
+
 fn push(commit: &str, old_head: Option<&str>, sha256: &str) -> credential_request::Binding {
     credential_request::Binding::Push(PushBinding {
         branch: BRANCH.to_owned(),
@@ -376,7 +392,17 @@ fn request(
 
 /// A fenced push of `commit` to the code repository.
 fn fenced_push(commit: &str, old_head: Option<&str>, sha256: &str) -> CredentialRequest {
-    request(code(), Some(fence(ATTEMPT)), push(commit, old_head, sha256))
+    fenced_push_to(code(), commit, old_head, sha256)
+}
+
+/// A fenced push of `commit` to `target`.
+fn fenced_push_to(
+    target: CredentialTarget,
+    commit: &str,
+    old_head: Option<&str>,
+    sha256: &str,
+) -> CredentialRequest {
+    request(target, Some(fence(ATTEMPT)), push(commit, old_head, sha256))
 }
 
 fn granted(result: Option<credential_response::Result>) -> Credential {
@@ -478,14 +504,20 @@ impl Git {
     }
 }
 
-/// The fake GitHub serving `acme/widgets`, with the bee's and the keeper's Apps installed.
+/// The fake GitHub serving one repository, with the bee's and the keeper's Apps installed.
 struct Fake {
     github: FakeGitHub,
     _dir: TempDir,
 }
 
 impl Fake {
+    /// The fake serving the code repository `acme/widgets`.
     fn start() -> Self {
+        Self::start_on(CODE)
+    }
+
+    /// The fake serving `repository`.
+    fn start_on(repository: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let grant = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
             pairs
@@ -503,7 +535,7 @@ impl Fake {
                 permissions,
             }),
         };
-        let github = FakeGitHub::builder(dir.path(), CODE)
+        let github = FakeGitHub::builder(dir.path(), repository)
             .app(app(
                 BEE_APP,
                 "mintswarm-dev-bee",
@@ -545,7 +577,12 @@ struct Change {
 }
 
 fn change(files: &[(&str, &str)]) -> Change {
-    let fake = Fake::start();
+    change_on(CODE, files)
+}
+
+/// [`change`] on a fake GitHub serving `repository`.
+fn change_on(repository: &str, files: &[(&str, &str)]) -> Change {
+    let fake = Fake::start_on(repository);
     let git = Git::new();
     let base = git.commit(
         &[
@@ -861,11 +898,16 @@ fn script_token(github: &Responder, token: &str, repository: &str, granted: &str
 
 /// Scripts the keeper's installation lookup and its read token's mint.
 fn script_keeper(github: &Responder) {
+    script_keeper_on(github, CODE);
+}
+
+/// [`script_keeper`] for `repository`.
+fn script_keeper_on(github: &Responder, repository: &str) {
     github.reply(200, format!(r#"{{"id": {KEEPER}}}"#));
     script_token(
         github,
         KEEPER_SECRET,
-        CODE,
+        repository,
         r#"{"contents": "read", "metadata": "read"}"#,
     );
 }
@@ -874,6 +916,13 @@ fn script_keeper(github: &Responder) {
 /// the old head is the only object read. Its records and blobs hold the bundle, and the tree of
 /// its commit comes last.
 async fn leased_without_prerequisites() -> (CredentialRequest, Records, Blobs, String) {
+    leased_without_prerequisites_to(code()).await
+}
+
+/// [`leased_without_prerequisites`], pushed to `target`.
+async fn leased_without_prerequisites_to(
+    target: CredentialTarget,
+) -> (CredentialRequest, Records, Blobs, String) {
     let git = Git::new();
     let commit = git.commit(&[("README.md", "one\n")], "first");
     let records = Records::default();
@@ -881,7 +930,7 @@ async fn leased_without_prerequisites() -> (CredentialRequest, Records, Blobs, S
     let sha256 = blobs.keep(&git.bundle(BRANCH, &commit, None)).await;
     records.put(&sha256);
     let tree = git.run(&["rev-parse", "HEAD^{tree}"]);
-    let request = fenced_push(&commit, Some(UNKNOWN), &sha256);
+    let request = fenced_push_to(target, &commit, Some(UNKNOWN), &sha256);
     (request, records, blobs, tree)
 }
 
@@ -1014,6 +1063,184 @@ async fn no_bee_or_keeper_token_reaches_a_log_a_span_or_a_denial() {
         }
         assert!(!text.contains("NeverLogged"), "{text}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A push to a location.
+
+/// How a case fills the records for a bundle's sha256.
+type Fill = fn(&Records, &str);
+
+#[tokio::test]
+async fn a_fenced_push_to_a_location_without_its_bound_bundle_is_refused_not_bound() {
+    capture();
+    let change = change_on(DEFINITIONS, &[("README.md", "two\n")]);
+    let base = change.fake.base();
+    let bytes = change
+        .git
+        .bundle(BRANCH, &change.commit, Some(&change.base));
+    let tokens = bee(&base);
+    let cases: [(&str, Fill); 2] = [
+        ("no record", |_, _| {}),
+        ("another attempt's record", |records, sha| {
+            records.0.insert(&project_id(), sha, "attempt-2");
+        }),
+    ];
+    for (case, record) in cases {
+        let records = Records::default();
+        let blobs = Blobs::default();
+        let sha256 = blobs.keep(&bytes).await;
+        record(&records, &sha256);
+        let check = binding(keeper(&base), &base, &records, &blobs);
+        let response = answer(
+            &project(),
+            &fenced_push_to(definitions(), &change.commit, None, &sha256),
+            &tokens,
+            &check,
+        )
+        .await;
+        let (reason, _) = refused(response.result);
+        assert_eq!(reason, CredentialDenialReason::NotBound, "{case}");
+    }
+    assert_eq!(change.fake.github.minted(), 0, "neither App minted a token");
+}
+
+/// The answer to a fenced push to the definitions location, on a fake GitHub serving it, of a
+/// job commit writing `files` over a base with a workflow; and the fake.
+async fn location_push(files: &[(&str, &str)]) -> (Credential, Change) {
+    let change = change_on(DEFINITIONS, files);
+    let base = change.fake.base();
+    let records = Records::default();
+    let blobs = Blobs::default();
+    let sha256 = blobs
+        .keep(
+            &change
+                .git
+                .bundle(BRANCH, &change.commit, Some(&change.base)),
+        )
+        .await;
+    records.put(&sha256);
+    let check = binding(keeper(&base), &base, &records, &blobs);
+    let response = answer(
+        &project(),
+        &fenced_push_to(definitions(), &change.commit, None, &sha256),
+        &bee(&base),
+        &check,
+    )
+    .await;
+    (granted(response.result), change)
+}
+
+#[tokio::test]
+async fn a_location_push_changing_workflows_gets_workflows_write() {
+    capture();
+    let (credential, change) =
+        location_push(&[(".github/workflows/ci.yml", "on: pull_request\n")]).await;
+    assert_eq!(
+        credential.permissions,
+        permissions(&["contents: write", "workflows: write"])
+    );
+    // The keeper's read token and the bee's push token.
+    assert_eq!(change.fake.github.minted(), 2);
+}
+
+#[tokio::test]
+async fn a_location_push_leaving_workflows_gets_contents_write_only() {
+    capture();
+    let (credential, _change) =
+        location_push(&[("README.md", "two\n"), ("docs/guide.md", "guide\n")]).await;
+    assert_eq!(credential.permissions, permissions(&["contents: write"]));
+}
+
+#[tokio::test]
+async fn the_old_head_of_a_location_is_read_with_a_keeper_token_for_the_location_only() {
+    capture();
+    let (request, records, blobs, tree) = leased_without_prerequisites_to(definitions()).await;
+    let keeper_github = Responder::start().await;
+    let bee_github = Responder::start().await;
+    script_keeper_on(&keeper_github, DEFINITIONS);
+    keeper_github.reply(200, old_head_reply(&tree));
+    script_token(
+        &bee_github,
+        BEE_SECRET,
+        DEFINITIONS,
+        r#"{"contents": "write"}"#,
+    );
+    let check = binding(
+        keeper(&keeper_github.base),
+        &keeper_github.base,
+        &records,
+        &blobs,
+    );
+    let response = answer(&project(), &request, &bee(&bee_github.base), &check).await;
+    let credential = granted(response.result);
+    assert_eq!(credential.permissions, permissions(&["contents: write"]));
+
+    let asked = keeper_github.requests();
+    let sent: Vec<String> = asked
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.path))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "GET /repos/acme/definitions/installation".to_owned(),
+            format!("POST /app/installations/{KEEPER}/access_tokens"),
+            format!("GET /repos/acme/definitions/git/commits/{UNKNOWN}"),
+        ]
+    );
+    let body: serde_json::Value = serde_json::from_str(&asked[1].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "repositories": ["definitions"],
+            "permissions": {"contents": "read", "metadata": "read"},
+        })
+    );
+    let minted = bee_github.requests();
+    assert_eq!(minted.len(), 1);
+    assert_eq!(
+        minted[0].path,
+        format!("/app/installations/{BEE}/access_tokens")
+    );
+    let body: serde_json::Value = serde_json::from_str(&minted[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"repositories": ["definitions"], "permissions": {"contents": "write"}})
+    );
+}
+
+#[tokio::test]
+async fn a_location_naming_no_role_is_refused_unknown_target() {
+    capture();
+    let keeper_github = Responder::start().await;
+    let bee_github = Responder::start().await;
+    let records = Records::default();
+    let blobs = Blobs::default();
+    let check = binding(
+        keeper(&keeper_github.base),
+        &keeper_github.base,
+        &records,
+        &blobs,
+    );
+    let tokens = bee(&bee_github.base);
+    for role in [0, 9] {
+        let response = answer(
+            &project(),
+            &request(
+                location(role),
+                Some(fence(ATTEMPT)),
+                credential_request::Binding::Fetch(FetchBinding {}),
+            ),
+            &tokens,
+            &check,
+        )
+        .await;
+        let (reason, _) = refused(response.result);
+        assert_eq!(reason, CredentialDenialReason::UnknownTarget, "{role}");
+    }
+    assert!(keeper_github.requests().is_empty());
+    assert!(bee_github.requests().is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

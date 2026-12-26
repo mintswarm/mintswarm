@@ -15,9 +15,10 @@ use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::{
     Assignment, AttemptStarted, Claim, ClaimResult, CommitParameters, CredentialDenialReason,
     CredentialFence, CredentialRequest, CredentialResponse, CredentialTarget, FetchBinding,
-    GateCommand, GatesParameters, Hello, MemoryStoreTarget, OpenPullRequestBinding,
-    PlaneAttemptState, PushBinding, StepJob, StepKind, assignment, claim_result, connect_request,
-    credential_request, credential_response, credential_target, runner_event, step_job,
+    GateCommand, GatesParameters, Hello, LocationRole, LocationTarget, MemoryStoreTarget,
+    OpenPullRequestBinding, PlaneAttemptState, PushBinding, StepJob, StepKind, assignment,
+    claim_result, connect_request, credential_request, credential_response, credential_target,
+    runner_event, step_job,
 };
 
 use super::super::memory_store;
@@ -139,6 +140,15 @@ fn repo() -> CredentialTarget {
 fn memory() -> CredentialTarget {
     CredentialTarget {
         place: Some(credential_target::Place::MemoryStore(MemoryStoreTarget {})),
+    }
+}
+
+/// The project's location of `role`.
+fn location(role: LocationRole) -> CredentialTarget {
+    CredentialTarget {
+        place: Some(credential_target::Place::Location(LocationTarget {
+            role: role.into(),
+        })),
     }
 }
 
@@ -526,6 +536,27 @@ async fn fetch_at_the_current_lease_is_granted() {
 }
 
 #[tokio::test]
+async fn fenced_definitions_location_fetch_is_minted_under_the_lease() {
+    let (fake, mut stream) = declaring(&[]).await;
+    fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
+    let fence = CredentialFence {
+        job_id: JOB.to_owned(),
+        attempt_id: ATTEMPT.to_owned(),
+        lease_epoch: 1,
+    };
+
+    stream.send(unfenced_or(
+        "fetch-1",
+        location(LocationRole::Definitions),
+        Some(fence),
+        credential_request::Binding::Fetch(FetchBinding {}),
+    ));
+
+    let hour = Timestamp::from(fake.running.now() + Duration::from_secs(60 * 60));
+    granted(&mut stream, "fetch-1", hour, "contents: read").await;
+}
+
+#[tokio::test]
 async fn fenced_open_pull_request_is_granted_at_once() {
     let (fake, mut stream) = declaring(&[]).await;
     fake.running.assign(&fake.runner_id, JOB, ATTEMPT, 1);
@@ -551,7 +582,12 @@ async fn unfenced_request_is_minted_at_once_by_intention() {
         ("push-1", push_binding(), "contents: write"),
         ("pr-1", open_pull_request_binding(), "pull_requests: write"),
     ] {
-        for target in [repo(), memory()] {
+        for target in [
+            repo(),
+            memory(),
+            location(LocationRole::Definitions),
+            location(LocationRole::Settings),
+        ] {
             stream.send(unfenced_or(id, target, None, binding.clone()));
             granted(&mut stream, id, hour, permission).await;
         }

@@ -1,6 +1,6 @@
-//! The authenticated push check: a fenced push to a code repository is bound to the changes
-//! bundle the fenced attempt put, and is found to change `.github/workflows/` or not from that
-//! bundle and, under a lease, from the branch's old head on the hosted repository.
+//! The authenticated push check: a fenced push to a code repository or a location is bound to
+//! the changes bundle the fenced attempt put, and is found to change `.github/workflows/` or not
+//! from that bundle and, under a lease, from the branch's old head on the hosted repository.
 //!
 //! [`BundleBinding`] looks up the `bundle` record of the project that the fence's attempt put
 //! under the push's `changes_bundle_sha256` ([`BundleRecords`]), reads its bytes from the
@@ -199,8 +199,8 @@ impl<R: BundleRecords, B: BlobStore> BundleBinding<R, B> {
         self
     }
 
-    /// Whether the push `push` under `fence`, to the code repository `owner/name` of project
-    /// `project`, changes `.github/workflows/`, or why it is refused.
+    /// Whether the push `push` under `fence`, to the code repository or location repository
+    /// `owner/name` of project `project`, changes `.github/workflows/`, or why it is refused.
     async fn check(
         &self,
         project: &ProjectId,

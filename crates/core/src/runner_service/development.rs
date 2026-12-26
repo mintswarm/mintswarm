@@ -56,9 +56,10 @@ pub const CLAIM_WAIT_SECONDS: u32 = 30;
 /// How far after now a `Reauthenticate` is answered to expire: ten years.
 pub const REAUTHENTICATED_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
-/// The development service's push check: a fenced push to a code repository reads no bundle and
-/// is found to change nothing, so it is minted as an unfenced push is, `contents: write` and
-/// never `workflows`. Only this module can build one, so no other service can choose it.
+/// The development service's push check: a fenced push to a code repository or a location reads
+/// no bundle and is found to change nothing, so it is minted as an unfenced push is,
+/// `contents: write` and never `workflows`. Only this module can build one, so no other service
+/// can choose it.
 ///
 /// Code outside the module can name it and call it through [`PushCheck`]:
 ///
