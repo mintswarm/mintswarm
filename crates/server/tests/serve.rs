@@ -15,17 +15,18 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::load_plane_config;
+use mintswarm_core::app_keys::AppKeyError;
 use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::plane::Readiness;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::record;
 use mintswarm_core::tracker::github::GitHubTracker;
 use mintswarm_core::watch::{
-    AppendOutcome, BEE_CONFIG_VAR, Cursor, Filter, KEEPER_CONFIG_VAR, MemoryWatchLog, Page,
-    ProjectAdmission, ProjectSenders, Pruned, Retention, Senders, StoreFailure, WEBHOOK_KIND,
-    WatchLog,
+    AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned,
+    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog,
 };
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::auth::SecretRef;
+use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{LabelWrites, Permissions, TokenClient, TokenError};
@@ -36,9 +37,9 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    ApiListener, GitHubLoginError, Keeper, KeeperError, Lost, Report, ServeError, ServeSettings,
-    check_development_runner, development_listen, github_login, host, host_when_open, load_keeper,
-    needs_keeper, router, routes, run, spawn_trust,
+    ApiListener, GitHubLoginError, Keeper, Lost, Report, ServeError, ServeSettings,
+    check_development_runner, check_github_login, development_listen, github_login, host,
+    host_when_open, load_keeper, needs_keeper, router, routes, run, spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -187,14 +188,22 @@ fn github_login_is_none_without_a_github_provider() {
 #[test]
 fn a_github_provider_without_the_sign_in_client_id_is_refused_naming_it() {
     let config = widgets_config(GITHUB_PROVIDER);
-    let error = github_login(&config, None).expect_err("no client id");
-    assert!(
-        matches!(error, ServeError::GitHubLogin(GitHubLoginError::NoClientId)),
-        "{error:?}"
-    );
-    assert!(
-        error.to_string().contains("apps.sign-in.client_id"),
-        "{error}"
+    let checked = check_github_login(&config).expect_err("no client id");
+    let built = github_login(&config, None).expect_err("no client id");
+    for error in [checked, built] {
+        assert!(
+            matches!(error, ServeError::GitHubLogin(GitHubLoginError::NoClientId)),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("apps.sign-in.client_id"),
+            "{error}"
+        );
+    }
+    let with_app = widgets_config(&format!("{GITHUB_PROVIDER}{SIGN_IN_APP}"));
+    assert_eq!(
+        check_github_login(&with_app).expect("a client id"),
+        Some("Iv23liAcme")
     );
 }
 
@@ -686,162 +695,117 @@ fn closed_api_base() -> String {
     format!("http://{addr}")
 }
 
-/// `load_keeper` on `api_base` over `home`, with only the variables `vars` set.
-async fn load_with(
-    api_base: &str,
-    home: &support::Home,
-    vars: &[(&str, &std::path::Path)],
-) -> Result<Keeper, KeeperError> {
-    let vars: Vec<(String, std::ffi::OsString)> = vars
-        .iter()
-        .map(|(name, path)| ((*name).to_owned(), path.as_os_str().to_owned()))
-        .collect();
+/// The `apps` of settings with the project [`WIDGETS`] and [`support::apps_yaml`] of `bee`.
+fn apps(bee: bool) -> std::collections::BTreeMap<AppRole, mintswarm_config::AppSettings> {
+    widgets_config(&support::apps_yaml(bee)).apps
+}
+
+/// `load_keeper` on `api_base` over the `apps` of `bee`, with the keeper's entry holding the
+/// fixture key.
+fn load_with(api_base: &str, bee: bool) -> Result<Keeper, AppKeyError> {
     load_keeper(
         api_base,
-        move |name| {
-            vars.iter()
-                .find(|(var, _)| var == name)
-                .map(|(_, value)| value.clone())
-        },
-        home.key_env(),
-        &home.tools,
+        &apps(bee),
+        Ok(support::secret_entry(support::private_key())),
     )
-    .await
 }
 
-#[tokio::test]
-async fn a_keeper_config_that_is_the_bees_or_absent_is_refused_as_config() {
-    let home = support::Home::new();
-    let bee = home.config("bee-app.json");
-    let same_slug = home.put_config("keeper.json", 9, support::BEE_SLUG, "Iv23liSameSlug");
-    let absent = home.config("absent.json");
+/// The claims of the App JWT a `Bearer` header `authorization` carries.
+fn jwt_claims(authorization: &str) -> serde_json::Value {
+    let jwt = authorization
+        .strip_prefix("Bearer ")
+        .expect("a bearer header");
+    let payload = jwt.split('.').nth(1).expect("a JWT payload");
+    serde_json::from_slice(&base64url(payload)).expect("JSON claims")
+}
+
+/// The bytes of the unpadded base64url `text`.
+fn base64url(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bytes = Vec::new();
+    let (mut bits, mut held) = (0u32, 0u32);
+    for c in text.bytes() {
+        let value = ALPHABET
+            .iter()
+            .position(|&a| a == c)
+            .expect("a base64url character");
+        bits = (bits << 6) | u32::try_from(value).expect("under 64");
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push(u8::try_from((bits >> held) & 0xff).expect("a byte"));
+        }
+    }
+    bytes
+}
+
+#[test]
+fn without_apps_keeper_the_keeper_is_absent() {
+    let error = load_keeper(
+        &closed_api_base(),
+        &widgets_config("").apps,
+        Ok(support::secret_entry(support::private_key())),
+    )
+    .expect_err("no apps.keeper");
+    assert!(
+        matches!(
+            error,
+            AppKeyError::Absent {
+                role: AppRole::Keeper
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("apps.keeper"), "{error}");
+}
+
+#[test]
+fn an_entry_with_no_version_is_passed_through() {
+    let error = load_keeper(
+        &closed_api_base(),
+        &apps(false),
+        Err(AppKeyError::NoVersion {
+            role: AppRole::Keeper,
+            entry: SecretRef(support::KEEPER_ENTRY.to_owned()),
+        }),
+    )
+    .expect_err("no version");
+    assert!(
+        matches!(&error, AppKeyError::NoVersion { entry, .. } if entry.0 == support::KEEPER_ENTRY),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_keeper_key_that_is_not_an_rsa_pem_is_key_check_and_not_echoed() {
+    let error = load_keeper(
+        &closed_api_base(),
+        &apps(false),
+        Ok(support::secret_entry(b"not a private key")),
+    )
+    .expect_err("a key that does not sign is refused");
+    assert!(
+        matches!(&error, AppKeyError::KeyCheck { entry, .. } if entry.0 == support::KEEPER_ENTRY),
+        "{error:?}"
+    );
+    assert!(!format!("{error} {error:?}").contains("not a private key"));
+}
+
+#[test]
+fn the_keepers_bees_are_the_apps_bee_slug_and_none_without_it() {
     let api = closed_api_base();
-
-    let error = load_with(
-        &api,
-        &home,
-        &[(KEEPER_CONFIG_VAR, &bee), (BEE_CONFIG_VAR, &bee)],
-    )
-    .await
-    .expect_err("the bee's path is refused");
-    assert!(
-        matches!(
-            error,
-            KeeperError::Config(mintswarm_core::watch::KeeperConfigError::BeePath { .. })
-        ),
-        "{error:?}"
-    );
-    let error = load_with(
-        &api,
-        &home,
-        &[(KEEPER_CONFIG_VAR, &same_slug), (BEE_CONFIG_VAR, &bee)],
-    )
-    .await
-    .expect_err("the bee's slug is refused");
-    assert!(
-        matches!(
-            error,
-            KeeperError::Config(mintswarm_core::watch::KeeperConfigError::BeeSlug { .. })
-        ),
-        "{error:?}"
-    );
-    let error = load_with(&api, &home, &[(KEEPER_CONFIG_VAR, &absent)])
-        .await
-        .expect_err("an absent config is refused");
-    assert!(
-        matches!(
-            error,
-            KeeperError::Config(mintswarm_core::watch::KeeperConfigError::Load { .. })
-        ),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_keeper_key_missing_from_its_store_is_key_read() {
-    let home = support::Home::new();
-    home.put_config(
-        "keeper-app.json",
-        support::KEEPER_APP_ID,
-        support::KEEPER_SLUG,
-        support::KEEPER_CLIENT,
-    );
-    let error = load_with(&closed_api_base(), &home, &[])
-        .await
-        .expect_err("a missing key is refused");
-    assert!(matches!(error, KeeperError::KeyRead(_)), "{error:?}");
-}
-
-#[tokio::test]
-async fn a_keeper_key_that_is_not_an_rsa_pem_is_key_check() {
-    let home = support::Home::new();
-    home.put_config(
-        "keeper-app.json",
-        support::KEEPER_APP_ID,
-        support::KEEPER_SLUG,
-        support::KEEPER_CLIENT,
-    );
-    home.put_key(
-        support::KEEPER_SLUG,
-        support::KEEPER_CLIENT,
-        b"not a private key",
-    );
-    let error = load_with(&closed_api_base(), &home, &[])
-        .await
-        .expect_err("a key that does not sign is refused");
-    assert!(matches!(error, KeeperError::KeyCheck(_)), "{error:?}");
-    // The key is never echoed.
-    assert!(!format!("{error:?}").contains("not a private key"));
-}
-
-#[cfg(not(target_os = "macos"))]
-#[tokio::test]
-async fn a_keeper_config_without_a_key_store_is_key_store_off_macos() {
-    let home = support::Home::new();
-    let config = serde_json::json!({
-        "app_id": support::KEEPER_APP_ID,
-        "slug": support::KEEPER_SLUG,
-        "client_id": support::KEEPER_CLIENT,
-        "keychain_service": support::KEEPER_SLUG,
-    });
-    std::fs::write(home.config("keeper-app.json"), config.to_string())
-        .expect("the keeper config is written");
-    let error = load_with(&closed_api_base(), &home, &[])
-        .await
-        .expect_err("a config without a key store is refused");
-    assert!(
-        matches!(
-            error,
-            KeeperError::KeyStore(mintswarm_github::ConfigError::NoKeyStore)
-        ),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn the_keeper_carries_the_bee_login_of_a_bee_config_and_none_without_one() {
-    // A new home holds the bee's config at its default path.
-    let home = support::Home::new();
-    home.put_keeper();
-    let api = closed_api_base();
-    let keeper = load_with(&api, &home, &[]).await.expect("the keeper loads");
-    assert_eq!(keeper.app_id, support::KEEPER_APP_ID);
+    let keeper = load_with(&api, true).expect("the keeper loads");
     assert_eq!(keeper.bees, [Login(format!("{}[bot]", support::BEE_SLUG))]);
-
-    std::fs::remove_file(home.config("bee-app.json")).expect("the bee config is removed");
-    let keeper = load_with(&api, &home, &[]).await.expect("the keeper loads");
+    let keeper = load_with(&api, false).expect("the keeper loads");
     assert!(keeper.bees.is_empty(), "{:?}", keeper.bees);
 }
 
 #[tokio::test]
 async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_project() {
-    let home = support::Home::new();
-    home.put_keeper();
     let server = Responder::start().await;
-    let keeper = load_with(&server.base, &home, &[])
-        .await
-        .expect("the keeper loads");
+    let keeper = load_with(&server.base, false).expect("the keeper loads");
     assert_eq!(keeper.bot, Login("mintswarm-dev-keeper[bot]".to_owned()));
+    assert_eq!(keeper.app_id, support::KEEPER_APP_ID);
     assert!(server.requests().is_empty(), "loading sends no request");
 
     let projects = [project("widgets"), project("gadgets")];
@@ -869,13 +833,9 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
 }
 
 #[tokio::test]
-async fn the_loaded_keeper_mints_only_within_the_plane_permission_set() {
-    let home = support::Home::new();
-    home.put_keeper();
+async fn the_loaded_keeper_mints_only_within_the_plane_permission_set_as_its_app_id() {
     let server = Responder::start().await;
-    let keeper = load_with(&server.base, &home, &[])
-        .await
-        .expect("the keeper loads");
+    let keeper = load_with(&server.base, false).expect("the keeper loads");
 
     let error = keeper
         .tokens
@@ -912,7 +872,13 @@ async fn the_loaded_keeper_mints_only_within_the_plane_permission_set() {
             "{permissions:?}: {error:?}"
         );
     }
-    assert_eq!(server.requests().len(), sets.len());
+    let requests = server.requests();
+    assert_eq!(requests.len(), sets.len());
+    let claims = jwt_claims(requests[0].header("authorization").expect("a bearer"));
+    assert_eq!(
+        claims["iss"],
+        serde_json::Value::from(support::KEEPER_APP_ID.to_string())
+    );
 }
 
 #[test]
@@ -1143,12 +1109,10 @@ mod pg_tests {
     /// How long `serve` may take to report ready.
     const READY_WITHIN: Duration = Duration::from_secs(30);
 
-    /// A `serve` child, killed when dropped, the thread that collects its stderr, and the home
-    /// it runs in, kept until the child is killed.
+    /// A `serve` child, killed when dropped, and the thread that collects its stderr.
     struct Serving {
         child: Child,
         stderr: Option<std::thread::JoinHandle<String>>,
-        _home: Option<super::support::Home>,
     }
 
     impl Serving {
@@ -1167,7 +1131,6 @@ mod pg_tests {
             Self {
                 child,
                 stderr: Some(stderr),
-                _home: None,
             }
         }
 
@@ -1182,6 +1145,21 @@ mod pg_tests {
             let _ = self.child.kill();
             let _ = self.child.wait();
             self.stderr()
+        }
+
+        /// The exit status and stderr once the child exits within [`READY_WITHIN`].
+        async fn exit(&mut self) -> (ExitStatus, String) {
+            let started = Instant::now();
+            loop {
+                if let Some(exited) = self.exited() {
+                    return exited;
+                }
+                if started.elapsed() >= READY_WITHIN {
+                    let stderr = self.kill();
+                    panic!("serve did not exit within {READY_WITHIN:?}; stderr:\n{stderr}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
 
         /// All the child's stderr, once it has exited.
@@ -1200,13 +1178,83 @@ mod pg_tests {
         }
     }
 
-    /// A home in `dir`, a system temporary directory outside any git work tree, as the binary's
-    /// real `git` needs for the `file` key store, with the bee's and the keeper's App configs and
-    /// their keys, each 0600 in a 0700 `keys/`.
-    fn keeper_home(dir: &tempfile::TempDir) -> super::support::Home {
-        let home = super::support::Home::new_in(dir.path());
-        home.put_keeper();
-        home
+    /// Another SecretStore key, which the entries `serve` reads were not written under.
+    const OTHER_STORE_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+    /// A SecretStore entry's name and value, as a test loads it.
+    type Entry = (&'static str, &'static [u8]);
+
+    /// A value that is not a key, which no output may show.
+    const MARKER: &[u8] = b"not-a-pem-key-marker-0123456789";
+
+    /// Migrates `db` and writes each `(entry, value)` of `entries` as a SecretStore entry under
+    /// the store key `store_key`, as `mintswarm-server secret set` does.
+    async fn load_keys_under(db: &pg::TestDatabase, store_key: &str, entries: &[Entry]) {
+        use mintswarm_config::{KeySource, Secret, SecretStoreSettings};
+        use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore};
+        use mintswarm_domain::auth::SecretRef;
+
+        mintswarm_core::plane::migrate(db.config())
+            .await
+            .expect("the test database is migrated");
+        let settings = SecretStoreSettings {
+            key: KeySource::Given(Secret::new(store_key)),
+        };
+        let store = PgSecretStore::open(
+            &settings,
+            &mintswarm_github::Tools::default(),
+            Err(mintswarm_github::KeyStoreError::NoHome),
+        )
+        .await
+        .expect("a given key opens the store");
+        let pool = mintswarm_core::plane::open_pool(db.config()).expect("a pool");
+        for (name, value) in entries {
+            let tx = PgTx::begin(&pool).await.expect("a transaction begins");
+            store
+                .write(&tx, &SecretRef((*name).to_owned()), value)
+                .await
+                .expect("the entry is written");
+            tx.commit().await.expect("the write commits");
+        }
+    }
+
+    /// [`load_keys_under`] the store key `serve` is given.
+    async fn load_keys(db: &pg::TestDatabase, entries: &[Entry]) {
+        load_keys_under(db, SECRET_STORE_KEY, entries).await;
+    }
+
+    /// The keeper's entry, holding the fixture key.
+    fn keeper_key() -> Entry {
+        (super::support::KEEPER_ENTRY, super::support::private_key())
+    }
+
+    /// The bee's entry, holding the fixture key.
+    fn bee_key() -> Entry {
+        (super::support::BEE_ENTRY, super::support::private_key())
+    }
+
+    /// A `serve` command in `dir`, which can read no App key but the SecretStore's:
+    /// its `HOME` is an empty directory, with no App configs and no key store, and
+    /// `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG` name files that do not exist.
+    fn serve_command(dir: &tempfile::TempDir) -> Command {
+        let home = dir.path().join("empty-home");
+        std::fs::create_dir_all(&home).expect("the empty home is created");
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(dir.path())
+            .arg("serve")
+            .env("HOME", &home)
+            .env("MSW_APP_CONFIG", home.join("absent-bee.json"))
+            .env("MSW_KEEPER_CONFIG", home.join("absent-keeper.json"))
+            .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
+            .env("MINTSWARM_SECRET_STORE_KEY", SECRET_STORE_KEY)
+            .env_remove("MINTSWARM_SECRET_STORE_KEY_FILE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        for name in OVERRIDES {
+            command.env_remove(name);
+        }
+        command
     }
 
     /// A loopback port nothing listens on.
@@ -1276,7 +1324,7 @@ github:
   api: http://127.0.0.1:1
 installation:
   config_repository: acme/widgets
-projects:
+{apps}projects:
   - project_id: widgets
     repositories:
       - repo_key: acme--widgets
@@ -1302,25 +1350,15 @@ projects:
 ",
             url = connection_string(db.config()).replace('"', "\\\""),
             closed = free_port(),
+            apps = super::support::apps_yaml(false),
         );
         let config = dir.path().join("mintswarm.yaml");
         std::fs::write(&config, text).expect("the settings are written");
-        let home = keeper_home(&dir);
-        let mut command = Command::new(BIN);
+        load_keys(&db, &[keeper_key()]).await;
+        let mut command = serve_command(&dir);
         command
-            .current_dir(dir.path())
-            .args(["serve", "--api-listen", "127.0.0.1:0", "--config"])
-            .arg(&config)
-            .env("HOME", home.path())
-            .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
-            .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
-            .env("MINTSWARM_SECRET_STORE_KEY", SECRET_STORE_KEY)
-            .env_remove("MINTSWARM_SECRET_STORE_KEY_FILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-        for name in OVERRIDES {
-            command.env_remove(name);
-        }
+            .args(["--api-listen", "127.0.0.1:0", "--config"])
+            .arg(&config);
         let mut serving = Serving::spawn(&mut command);
 
         let started = Instant::now();
@@ -1368,14 +1406,35 @@ projects:
     /// The origin [`spawn_serve`] allows.
     const UI_ORIGIN: &str = "http://localhost:5173";
 
-    /// Writes a `mintswarm.yaml` for the test database `db` listening on `listen`, with the
-    /// project `widgets` and `extra` appended, and spawns `serve` on it in `dir`, its API
-    /// listener on `api`, allowing [`UI_ORIGIN`].
-    fn spawn_serve(
+    /// Loads the keeper's entry into `db` and spawns `serve` on it as [`spawn_serve_with`] does,
+    /// with `apps` naming the keeper only.
+    async fn spawn_serve(
         db: &pg::TestDatabase,
         dir: &tempfile::TempDir,
         listen: SocketAddr,
         api: SocketAddr,
+        extra: &str,
+    ) -> Serving {
+        load_keys(db, &[keeper_key()]).await;
+        spawn_serve_with(
+            db,
+            dir,
+            listen,
+            api,
+            &super::support::apps_yaml(false),
+            extra,
+        )
+    }
+
+    /// Writes a `mintswarm.yaml` for the test database `db` listening on `listen`, with `apps`,
+    /// the project `widgets` and `extra` appended, and spawns `serve` on it in `dir` with
+    /// [`serve_command`], its API listener on `api`, allowing [`UI_ORIGIN`]. It loads no entry.
+    fn spawn_serve_with(
+        db: &pg::TestDatabase,
+        dir: &tempfile::TempDir,
+        listen: SocketAddr,
+        api: SocketAddr,
+        apps: &str,
         extra: &str,
     ) -> Serving {
         let text = format!(
@@ -1391,37 +1450,22 @@ github_status:
   endpoint: http://127.0.0.1:{closed}/components.json
 github:
   api: http://127.0.0.1:1
-{projects}{extra}",
+{apps}{projects}{extra}",
             url = connection_string(db.config()).replace('"', "\\\""),
             closed = free_port(),
             projects = super::WIDGETS,
         );
         let config = dir.path().join("mintswarm.yaml");
         std::fs::write(&config, text).expect("the settings are written");
-        let home = keeper_home(dir);
-        let mut command = Command::new(BIN);
+        let mut command = serve_command(dir);
         command
-            .current_dir(dir.path())
-            .arg("serve")
             .arg("--api-listen")
             .arg(api.to_string())
             .arg("--api-origin")
             .arg(UI_ORIGIN)
             .arg("--config")
-            .arg(&config)
-            .env("HOME", home.path())
-            .env("MSW_APP_CONFIG", dir.path().join("absent-bee.json"))
-            .env("MSW_WEBHOOK_SECRET", "it's a secret to everybody")
-            .env("MINTSWARM_SECRET_STORE_KEY", SECRET_STORE_KEY)
-            .env_remove("MINTSWARM_SECRET_STORE_KEY_FILE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-        for name in OVERRIDES {
-            command.env_remove(name);
-        }
-        let mut serving = Serving::spawn(&mut command);
-        serving._home = Some(home);
-        serving
+            .arg(&config);
+        Serving::spawn(&mut command)
     }
 
     /// Waits until `serve` on `listen` answers `/readyz` with `200`.
@@ -1456,7 +1500,7 @@ github:
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        let mut serving = spawn_serve(&db, &dir, listen, api, "").await;
         wait_ready(&mut serving, listen).await;
         let stderr = serving.kill();
         assert!(!stderr.contains("development RunnerService"), "{stderr}");
@@ -1483,7 +1527,7 @@ github:
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        let mut serving = spawn_serve(&db, &dir, listen, api, "").await;
         wait_ready(&mut serving, listen).await;
 
         let channel = Endpoint::from_shared(format!("http://{api}"))
@@ -1560,7 +1604,7 @@ github:
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        let mut serving = spawn_serve(&db, &dir, listen, api, "").await;
         wait_ready(&mut serving, listen).await;
 
         let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
@@ -1668,7 +1712,7 @@ github:
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        let mut serving = spawn_serve(&db, &dir, listen, api, "").await;
         wait_ready(&mut serving, listen).await;
         let queue =
             mintswarm_core::plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
@@ -1847,7 +1891,7 @@ github:
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        let mut serving = spawn_serve(&db, &dir, listen, api, "").await;
         wait_ready(&mut serving, listen).await;
         let (client, connection) = db
             .config()
@@ -1872,7 +1916,7 @@ github:
             std::slice::from_ref(&first),
             "nothing follows the job log while serve is down"
         );
-        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        let mut serving = spawn_serve(&db, &dir, listen, api, "").await;
         wait_ready(&mut serving, listen).await;
         assert_eq!(
             wait_job_changes(&client, JOB, 2).await,
@@ -1904,7 +1948,8 @@ github:
             listen,
             api,
             &format!("development_runner:\n  listen: {runner}\n  project_id: widgets\n"),
-        );
+        )
+        .await;
         wait_ready(&mut serving, listen).await;
         let channel = Endpoint::from_shared(format!("http://{runner}"))
             .expect("a URL")
@@ -1961,7 +2006,7 @@ github:
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let mut serving = spawn_serve(&db, &dir, listen, api, "");
+        let mut serving = spawn_serve(&db, &dir, listen, api, "").await;
         wait_ready(&mut serving, listen).await;
         let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
         tokio::spawn(connection);
@@ -2016,5 +2061,253 @@ github:
                 .all(|line| line["wait_ms"].as_u64().is_some_and(|ms| ms >= 1_000)),
             "{stderr}"
         );
+    }
+
+    /// The JSON lines of `stderr`.
+    fn json_lines(stderr: &str) -> Vec<serde_json::Value> {
+        stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect()
+    }
+
+    /// The `development_runner` line of `serve`: its runner settings for the project `widgets`
+    /// on `runner`.
+    fn development_runner(runner: SocketAddr) -> String {
+        format!("development_runner:\n  listen: {runner}\n  project_id: widgets\n")
+    }
+
+    #[tokio::test]
+    async fn serve_with_a_project_starts_with_the_keeper_entry_apps_names() {
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let mut serving = spawn_serve(&db, &dir, listen, api, "").await;
+        wait_ready(&mut serving, listen).await;
+        assert_eq!(status(listen, "/readyz").await, Some(200));
+        let stderr = serving.kill();
+        assert!(stderr.contains("listening on http://"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn serve_listens_on_any_address() {
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let any_port = || {
+            let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("a free port");
+            listener.local_addr().expect("bound").port()
+        };
+        let (listen, api, runner) = (any_port(), any_port(), any_port());
+        load_keys(&db, &[keeper_key(), bee_key()]).await;
+        let mut serving = spawn_serve_with(
+            &db,
+            &dir,
+            SocketAddr::from(([0, 0, 0, 0], listen)),
+            SocketAddr::from(([0, 0, 0, 0], api)),
+            &super::support::apps_yaml(true),
+            &format!(
+                "installation:\n  public_origin: https://plane.example.test\n{}",
+                development_runner(SocketAddr::from(([0, 0, 0, 0], runner)))
+            ),
+        );
+        wait_ready(&mut serving, SocketAddr::from(([127, 0, 0, 1], listen))).await;
+        for port in [listen, api, runner] {
+            assert!(
+                TcpStream::connect(("127.0.0.1", port)).await.is_ok(),
+                "something listens on {port}"
+            );
+        }
+        let stderr = serving.kill();
+        for line in [
+            format!("listening on http://0.0.0.0:{listen}"),
+            format!("serving the API on http://0.0.0.0:{api}"),
+            format!("serving the development RunnerService on http://0.0.0.0:{runner}"),
+        ] {
+            assert!(stderr.contains(&line), "{line}: {stderr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_with_a_project_refuses_to_start_without_a_usable_keeper_entry() {
+        let pem: &[u8] = super::support::private_key();
+        let cases: [(&str, &str, Vec<Entry>); 3] = [
+            ("no version", SECRET_STORE_KEY, Vec::new()),
+            (
+                "a value that is not PEM",
+                SECRET_STORE_KEY,
+                vec![(super::support::KEEPER_ENTRY, MARKER)],
+            ),
+            (
+                "an entry under another store key",
+                OTHER_STORE_KEY,
+                vec![(super::support::KEEPER_ENTRY, pem)],
+            ),
+        ];
+        for (case, store_key, entries) in cases {
+            let db = pg::database().await.expect("a test database");
+            let dir = tempfile::TempDir::new().expect("a temporary directory");
+            let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+            let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+            load_keys_under(&db, store_key, &entries).await;
+            let mut serving = spawn_serve_with(
+                &db,
+                &dir,
+                listen,
+                api,
+                &super::support::apps_yaml(false),
+                "",
+            );
+            let (status, stderr) = serving.exit().await;
+            assert_eq!(status.code(), Some(1), "{case}: {stderr}");
+            let (warnings, rest) = super::support::split_warnings(&stderr);
+            assert!(warnings.is_empty(), "{case}: {stderr}");
+            assert_eq!(rest.len(), 1, "{case}: {stderr}");
+            assert!(
+                rest[0].starts_with("mintswarm-server serve: ")
+                    && rest[0].contains("so serve needs the keeper App")
+                    && rest[0].contains(super::support::KEEPER_ENTRY)
+                    && rest[0].contains("apps.keeper"),
+                "{case}: {stderr}"
+            );
+            assert!(!stderr.contains("listening on"), "{case}: {stderr}");
+            assert!(
+                !stderr.contains(std::str::from_utf8(MARKER).expect("UTF-8")),
+                "{case}: {stderr}"
+            );
+            assert!(
+                TcpStream::connect(listen).await.is_err(),
+                "{case}: nothing listens on {listen}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_with_development_runner_and_no_usable_bee_entry_starts_and_reports_tokens_unavailable()
+     {
+        let cases: [(&str, bool, Vec<Entry>); 3] = [
+            ("apps.bee absent", false, vec![keeper_key()]),
+            ("a bee entry with no version", true, vec![keeper_key()]),
+            (
+                "a value that is not PEM beside a good keeper key",
+                true,
+                vec![keeper_key(), (super::support::BEE_ENTRY, MARKER)],
+            ),
+        ];
+        for (case, bee, entries) in cases {
+            let db = pg::database().await.expect("a test database");
+            let dir = tempfile::TempDir::new().expect("a temporary directory");
+            let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+            let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+            let runner = SocketAddr::from(([127, 0, 0, 1], free_port()));
+            load_keys(&db, &entries).await;
+            let mut serving = spawn_serve_with(
+                &db,
+                &dir,
+                listen,
+                api,
+                &super::support::apps_yaml(bee),
+                &development_runner(runner),
+            );
+            wait_ready(&mut serving, listen).await;
+            assert!(
+                TcpStream::connect(runner).await.is_ok(),
+                "{case}: the runner listener is bound"
+            );
+            let stderr = serving.kill();
+            let unavailable: Vec<serde_json::Value> = json_lines(&stderr)
+                .into_iter()
+                .filter(|line| line["development_runner"] == "tokens_unavailable")
+                .collect();
+            assert_eq!(unavailable.len(), 1, "{case}: {stderr}");
+            assert!(
+                unavailable[0]["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("apps.bee")),
+                "{case}: {stderr}"
+            );
+            assert!(
+                !stderr.contains(std::str::from_utf8(MARKER).expect("UTF-8")),
+                "{case}: {stderr}"
+            );
+        }
+    }
+
+    /// Every row of every table in `db`'s own schemas as JSON text, one row a line, with
+    /// `secret_versions` read without its `ciphertext`.
+    async fn every_row(client: &tokio_postgres::Client) -> String {
+        let tables = client
+            .query(
+                "SELECT table_schema, table_name FROM information_schema.tables \
+                 WHERE table_type = 'BASE TABLE' \
+                 AND table_schema NOT IN ('pg_catalog', 'information_schema') \
+                 ORDER BY 1, 2",
+                &[],
+            )
+            .await
+            .expect("the tables are listed");
+        let mut text = String::new();
+        let mut scanned_secrets = false;
+        for table in &tables {
+            let (schema, name): (String, String) = (table.get(0), table.get(1));
+            let from = if schema == "mintswarm" && name == "secret_versions" {
+                scanned_secrets = true;
+                "(SELECT name, version, nonce FROM mintswarm.secret_versions)".to_owned()
+            } else {
+                format!("\"{schema}\".\"{name}\"")
+            };
+            let rows = client
+                .query(&format!("SELECT row_to_json(t)::text FROM {from} t"), &[])
+                .await
+                .unwrap_or_else(|error| panic!("{schema}.{name} reads: {error}"));
+            for row in rows {
+                text.push_str(&row.get::<_, String>(0));
+                text.push('\n');
+            }
+        }
+        assert!(scanned_secrets, "the secret_versions table is scanned");
+        text
+    }
+
+    #[tokio::test]
+    async fn no_key_bytes_leave_the_secret_store() {
+        use super::support::{assert_no_leak, pem_body, private_key, windows};
+        use mintswarm_proto::runner::v1::RegisterRequest;
+        use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
+        use tonic::transport::Endpoint;
+
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let runner = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        load_keys(&db, &[keeper_key(), bee_key()]).await;
+        let mut serving = spawn_serve_with(
+            &db,
+            &dir,
+            listen,
+            api,
+            &super::support::apps_yaml(true),
+            &development_runner(runner),
+        );
+        wait_ready(&mut serving, listen).await;
+        let channel = Endpoint::from_shared(format!("http://{runner}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the development RunnerService accepts connections");
+        RunnerServiceClient::new(channel)
+            .register(RegisterRequest::default())
+            .await
+            .expect("an empty Register is answered");
+        let stderr = serving.kill();
+        assert!(!stderr.contains("tokens_unavailable"), "{stderr}");
+
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        let rows = every_row(&client).await;
+        let needles = windows(&pem_body(private_key()));
+        assert_no_leak("the tables", &rows, &needles);
+        assert_no_leak("stderr", &stderr, &needles);
     }
 }
