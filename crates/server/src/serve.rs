@@ -28,7 +28,7 @@
 //! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
 //! `apps.keeper.private_key` names when [`needs_keeper`] holds, and the one
 //! `apps.bee.private_key` names when the settings hold `development_runner`, in one transaction
-//! on a pool of its own. While the database cannot be reached it waits, with a `store`
+//! on a pool of its own. While the database cannot be reached it waits, with a `watch_log`
 //! `waiting_to_open` line whenever the failure's class changes, and a stop during the wait ends
 //! it with nothing bound. With neither entry to read it neither connects nor waits.
 //! [`load_keeper`] builds the keeper from its entry: the key, checked by signing an App JWT and
