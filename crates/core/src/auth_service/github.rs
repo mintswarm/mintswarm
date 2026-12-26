@@ -6,6 +6,9 @@
 //!   login, found by the SHA-256 of a fresh 256-bit handle. GitHub's device code is sealed with
 //!   XChaCha20-Poly1305 under a key derived from the handle with HKDF-SHA256, the handle's hash
 //!   as associated data, so the database alone never reveals it.
+//! - **Web device fallback.** [`GitHubProvider::begin_web_device`] starts the device flow for
+//!   the HTTP edge with the pre-session cookie's value as the handle and the `web` client kind,
+//!   and the device login keeps the user code and verification URL the edge's poll route shows.
 //! - **Poll.** [`GitHubProvider::poll`] polls GitHub at most once per call, never before the
 //!   stored next poll, and honours `slow_down`. A call first claims the due poll in one statement
 //!   ([`device_logins::claim_poll`]), so of concurrent calls only one goes to GitHub and the others
@@ -49,7 +52,7 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use super::check::Clock;
 use super::mint_token;
 use super::repo_roles::{RefreshError, RepoRoleCache, RoleReader, meets};
-use crate::auth_store::device_logins::{self, DeviceLogin, NONCE_LEN};
+use crate::auth_store::device_logins::{self, DeviceLogin, DeviceShown, NONCE_LEN};
 use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
 
 /// The message of a login the plane's database could not serve.
@@ -488,6 +491,40 @@ impl GitHubProvider {
             .ok_or_else(|| {
                 AuthError::Refused("the device flow serves cli and console_mcp only".to_owned())
             })?;
+        let handle = mint_token(&self.random)
+            .map_err(|_| AuthError::Unavailable("no random handle could be made".to_owned()))?;
+        let host = Some(request.host.clone()).filter(|host| !host.is_empty());
+        let started = self.start_device_login(&handle, client_kind, host).await?;
+        Ok(begin_login_response::Start::Device(DeviceChallenge {
+            user_code: started.user_code,
+            verification_url: started.verification_uri,
+            interval: Some(prost_types::Duration::try_from(started.interval).unwrap_or_default()),
+            expires_at: Some(prost_types::Timestamp::from(started.expires_at)),
+            handle: Some(Secret { value: handle }),
+        }))
+    }
+
+    /// Starts the device flow of the HTTP edge's web device fallback, with `handle`, the
+    /// pre-session cookie's value, as the device login's handle and the `web` client kind. The
+    /// device login keeps what the person enters, which the edge's poll route shows.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Misconfigured`] for the App's own settings, and [`AuthError::Unavailable`]
+    /// when GitHub or the database fails.
+    pub async fn begin_web_device(&self, handle: &str) -> Result<DeviceStarted, AuthError> {
+        self.start_device_login(handle, ClientKind::Web, None).await
+    }
+
+    /// Sweeps the expired device logins, starts GitHub's device flow and stores its device
+    /// login under the hash of `handle`, for `client_kind` and `host`; a `web` one keeps what it
+    /// shows the person.
+    async fn start_device_login(
+        &self,
+        handle: &str,
+        client_kind: ClientKind,
+        host: Option<String>,
+    ) -> Result<DeviceStarted, AuthError> {
         let unavailable = |_| AuthError::Unavailable(DATABASE_FAILED.to_owned());
         let now = (self.clock)();
         let tx = PgTx::begin(&self.pool).await.map_err(unavailable)?;
@@ -513,25 +550,28 @@ impl GitHubProvider {
                     AuthError::Unavailable(GITHUB_UNAVAILABLE.to_owned())
                 }
             })?;
-        let handle = mint_token(&self.random)
-            .map_err(|_| AuthError::Unavailable("no random handle could be made".to_owned()))?;
         let handle_hash = TokenHash::of(handle.as_bytes());
-        let (sealed_code, nonce) = seal(&self.random, &handle, &handle_hash, &device.device_code)
+        let (sealed_code, nonce) = seal(&self.random, handle, &handle_hash, &device.device_code)
             .ok_or_else(|| {
-            AuthError::Unavailable("the device code could not be sealed".to_owned())
-        })?;
+                AuthError::Unavailable("the device code could not be sealed".to_owned())
+            })?;
         let expires_at = SystemTime::UNIX_EPOCH + Duration::from_secs(device.expires_at);
+        let shown = DeviceShown {
+            user_code: device.user_code.clone(),
+            verification_uri: device.verification_uri.clone(),
+        };
         let stored = DeviceLogin {
             handle_hash,
             provider: self.id.clone(),
             client_kind: ClientKindName(client_kind.as_str_name().to_owned()),
-            host: Some(request.host.clone()).filter(|host| !host.is_empty()),
+            host,
             sealed_code,
             nonce,
             interval: device.interval,
             next_poll_at: now + device.interval,
             expires_at,
             created_at: now,
+            shown: (client_kind == ClientKind::Web).then_some(shown),
         };
         let tx = PgTx::begin(&self.pool).await.map_err(unavailable)?;
         match device_logins::insert(&tx, &stored).await {
@@ -541,14 +581,26 @@ impl GitHubProvider {
                 return Err(AuthError::Unavailable(DATABASE_FAILED.to_owned()));
             }
         }
-        Ok(begin_login_response::Start::Device(DeviceChallenge {
+        Ok(DeviceStarted {
             user_code: device.user_code,
-            verification_url: device.verification_uri,
-            interval: Some(prost_types::Duration::try_from(device.interval).unwrap_or_default()),
-            expires_at: Some(prost_types::Timestamp::from(expires_at)),
-            handle: Some(Secret { value: handle }),
-        }))
+            verification_uri: device.verification_uri,
+            interval: device.interval,
+            expires_at,
+        })
     }
+}
+
+/// What a started device login asks the person to do, and until when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceStarted {
+    /// The user code the person enters.
+    pub user_code: String,
+    /// The page the person enters it on.
+    pub verification_uri: String,
+    /// The least time between two polls.
+    pub interval: Duration,
+    /// When GitHub's device code expires.
+    pub expires_at: SystemTime,
 }
 
 impl AuthProvider for GitHubProvider {

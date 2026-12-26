@@ -11,7 +11,9 @@
 //!   handle, `pending` while the flow is pending, `PERMISSION_DENIED` when the person declines or
 //!   admission refuses, `FAILED_PRECONDITION` for the App's own settings, `UNAVAILABLE` when
 //!   GitHub fails, after a grant with a new login needed, and otherwise the session, opened in
-//!   the transaction that deletes the device login. `CompleteLogin` refuses a bad client kind, an unknown
+//!   the transaction that deletes the device login. A device login of the `web` client kind,
+//!   which the HTTP edge's web device fallback starts, is `NOT_FOUND` here: only the edge's poll
+//!   route completes one. `CompleteLogin` refuses a bad client kind, an unknown
 //!   provider and the wrong credentials case with `INVALID_ARGUMENT`; refused credentials are
 //!   `UNAUTHENTICATED` and a refused login `PERMISSION_DENIED`. It then finds or creates the
 //!   login binding and its identity, refuses a disabled identity with `PERMISSION_DENIED`, mints
@@ -28,12 +30,14 @@
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
 //! login provider in `auth_service/providers.rs`, the github login provider in
-//! `auth_service/github.rs`, and the RepoRole cache in `auth_service/repo_roles.rs`.
+//! `auth_service/github.rs`, the RepoRole cache in `auth_service/repo_roles.rs`, and the HTTP
+//! edge's web sign-in flows in `auth_service/web.rs` ([`web::WebSignIn`]).
 
 mod check;
 mod github;
 mod providers;
 pub mod repo_roles;
+pub mod web;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -44,7 +48,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Pool;
 use mintswarm_config::ProviderSettings;
 use mintswarm_domain::auth::{
-    ClientKindName, GitHubSessionFacts, Identity, LoginBinding, Session, TokenHash, absolute_expiry,
+    ClientKindName, GitHubSessionFacts, Identity, LoginBinding, PreSessionPurpose, Session,
+    TokenHash, absolute_expiry,
 };
 use mintswarm_domain::ids::{IdentityId, ProviderId, SessionId};
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
@@ -64,11 +69,14 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
-pub use github::{AdmittedLogin, DevicePollError, DevicePollOutcome, GitHubLogin, GitHubProvider};
+pub use github::{
+    AdmittedLogin, DevicePollError, DevicePollOutcome, DeviceStarted, GitHubLogin, GitHubProvider,
+};
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 
 use crate::auth_store::{
-    AuthStoreError, Uniqueness, bindings, device_logins, identities, sessions,
+    AuthStoreError, Consumed, Uniqueness, bindings, device_logins, identities, pre_sessions,
+    sessions,
 };
 use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
 use check::{database_unavailable, store_status};
@@ -146,6 +154,8 @@ impl AuthServiceImpl {
     /// Opens a session of `subject` with `provider` for `login`, finding or creating its login
     /// binding and identity, and gives its grant. With a device login's handle hash, it deletes
     /// that device login in the same transaction, and a device login already gone is
+    /// `NOT_FOUND`. With a pre-session's key hash, it uses that device-fallback pre-session in
+    /// the same transaction too, and one that is gone, used, expired or of another purpose is
     /// `NOT_FOUND`.
     async fn open_session(
         &self,
@@ -158,6 +168,7 @@ impl AuthServiceImpl {
             subject,
             github,
             device,
+            pre_session,
         } = login;
         let provider_id = provider.id().clone();
         let limits = self.providers.limits(&provider_id).unwrap_or_default();
@@ -169,6 +180,20 @@ impl AuthServiceImpl {
             let tx = PgTx::begin(&self.pool)
                 .await
                 .map_err(|_| database_unavailable())?;
+            if let Some(hash) = pre_session {
+                match pre_sessions::consume(&tx, hash, now).await {
+                    Ok(Consumed::Taken(taken))
+                        if taken.purpose == PreSessionPurpose::DeviceFallback => {}
+                    Ok(_) => {
+                        let _ = tx.rollback().await;
+                        return Err(device_not_found());
+                    }
+                    Err(error) => {
+                        let _ = tx.rollback().await;
+                        return Err(store_status(&error));
+                    }
+                }
+            }
             if let Some(hash) = device {
                 match device_logins::consume(&tx, hash).await {
                     Ok(Some(_)) => {}
@@ -236,13 +261,15 @@ impl AuthServiceImpl {
 }
 
 /// What a session is opened for: the login's client kind, host and verified subject, a github
-/// session's admission facts, and the device login's handle hash for a device-flow login.
+/// session's admission facts, the device login's handle hash for a device-flow login, and the
+/// pre-session's key hash for the web device fallback.
 struct OpenedLogin<'a> {
     client_kind: ClientKindName,
     host: &'a str,
     subject: &'a VerifiedSubject,
     github: Option<GitHubSessionFacts>,
     device: Option<&'a TokenHash>,
+    pre_session: Option<&'a TokenHash>,
 }
 
 /// The `NOT_FOUND` status of a device-flow handle that is unknown, expired or spent.
@@ -444,6 +471,10 @@ impl AuthService for AuthServiceImpl {
         let stored = found
             .map_err(|error| store_status(&error))?
             .ok_or_else(device_not_found)?;
+        // Only the HTTP edge's poll route completes a web device login.
+        if stored.client_kind.0 == ClientKind::Web.as_str_name() {
+            return Err(device_not_found());
+        }
         let Some(provider @ ServedProvider::GitHub(github)) = self.providers.get(&stored.provider)
         else {
             return Err(device_not_found());
@@ -472,6 +503,7 @@ impl AuthService for AuthServiceImpl {
                     subject: &admitted.subject,
                     github: Some(admitted.facts.clone()),
                     device: Some(&handle_hash),
+                    pre_session: None,
                 },
             )
             .await;
@@ -511,6 +543,7 @@ impl AuthService for AuthServiceImpl {
                     subject: &subject,
                     github: None,
                     device: None,
+                    pre_session: None,
                 },
             )
             .await?;
