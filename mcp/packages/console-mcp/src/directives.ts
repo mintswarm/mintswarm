@@ -18,7 +18,14 @@ import {
 import { DirectiveSchema, type Directive } from "@gen/mintswarm/control/v1/resources_pb";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { errorLine, failedResult, isUnavailable, refusalOf, type Refusal } from "./errors.js";
+import {
+  errorLine,
+  failedResult,
+  isUnavailable,
+  LOGIN_HINT,
+  refusalOf,
+  type Refusal,
+} from "./errors.js";
 import { requestId, type Fence } from "./identity.js";
 import type { HoldLimitRelease, LeaseState, Leases } from "./leases.js";
 import type { Clients } from "./plane.js";
@@ -65,11 +72,16 @@ function refused(value: JsonValue): CallToolResult {
   return failedResult(JSON.stringify(value));
 }
 
-/** `refusal` as JSON, with the reason left out when it has none. */
+/**
+ * `refusal` as JSON, with the reason left out when it has none, and a `hint` to log in again when
+ * the plane refused the session.
+ */
 function refusalJson(refusal: Refusal): JsonObject {
-  return refusal.reason === undefined
-    ? { code: refusal.code, message: refusal.message }
-    : { code: refusal.code, reason: refusal.reason, message: refusal.message };
+  const json: JsonObject =
+    refusal.reason === undefined
+      ? { code: refusal.code, message: refusal.message }
+      : { code: refusal.code, reason: refusal.reason, message: refusal.message };
+  return refusal.code === "UNAUTHENTICATED" ? { ...json, hint: LOGIN_HINT } : json;
 }
 
 /** `directive` as proto JSON with proto field names. */

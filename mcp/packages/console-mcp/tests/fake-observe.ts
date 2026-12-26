@@ -4,17 +4,21 @@ import { create, type DescMessage, type Message, type MessageShape } from "@bufb
 import { Code, ConnectError, type ConnectRouter } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
 import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
+import { AuthService } from "@gen/mintswarm/auth/v1/auth_pb";
 import { ControlService } from "@gen/mintswarm/control/v1/control_pb";
 import { IntakeService } from "@gen/mintswarm/control/v1/intake_pb";
 import { ObserveService } from "@gen/mintswarm/control/v1/observe_pb";
 import { WatchService } from "@gen/mintswarm/watch/v1/watch_pb";
 
-/** The name of a method of one of the fake's four services, such as `listProjects`. */
+/** The name of a method of one of the fake's services, such as `listProjects`. */
 export type Method =
   | keyof typeof ObserveService.method
   | keyof typeof ControlService.method
   | keyof typeof IntakeService.method
-  | keyof typeof WatchService.method;
+  | keyof typeof WatchService.method
+  | "listProviders"
+  | "beginLogin"
+  | "pollDeviceLogin";
 
 /** A scripted answer to one method: a value, or an error the fake answers with. */
 export type Answer = { readonly value: Message } | { readonly error: ConnectError };
@@ -28,6 +32,8 @@ export interface RecordedCall {
   readonly request: Message;
   /** The call's `x-mintswarm-client` header, or null when it had none. */
   readonly client: string | null;
+  /** The call's `authorization` header, or null when it had none. */
+  readonly authorization: string | null;
 }
 
 /** A Control API error as the plane sends it: a code, and an `ErrorInfo` with its reason. */
@@ -38,10 +44,11 @@ export function planeError(code: Code, reason: string, message: string): Connect
 }
 
 /**
- * A scripted plane, `ObserveService`, `ControlService`, `IntakeService` and `WatchService` on one
- * loopback port, served with `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method
+ * A scripted plane, `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the
+ * login RPCs of `AuthService` (`ListProviders`, `BeginLogin` and `PollDeviceLogin`) on one loopback
+ * port, served with `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method
  * with the next answer queued for it, else its standing answer, else an empty response, and records
- * every call with its request and client header.
+ * every call with its request, client header and authorization header.
  */
 export class FakeObserve {
   /** The calls received since the last `reset`. */
@@ -203,6 +210,15 @@ export class FakeObserve {
           control.releaseDirective.output,
         ),
     });
+    const auth = AuthService.method;
+    router.service(AuthService, {
+      listProviders: (request, context) =>
+        this.answer("listProviders", request, context.requestHeader, auth.listProviders.output),
+      beginLogin: (request, context) =>
+        this.answer("beginLogin", request, context.requestHeader, auth.beginLogin.output),
+      pollDeviceLogin: (request, context) =>
+        this.answer("pollDeviceLogin", request, context.requestHeader, auth.pollDeviceLogin.output),
+    });
     const intake = IntakeService.method;
     router.service(IntakeService, {
       draftTicket: (request, context) =>
@@ -226,7 +242,12 @@ export class FakeObserve {
     header: Headers,
     output: D,
   ): Promise<MessageShape<D>> {
-    this.calls.push({ method, request, client: header.get("x-mintswarm-client") });
+    this.calls.push({
+      method,
+      request,
+      client: header.get("x-mintswarm-client"),
+      authorization: header.get("authorization"),
+    });
     const scripted = this.queues.get(method)?.shift() ?? this.answers.get(method);
     if (scripted === undefined) {
       return create(output);

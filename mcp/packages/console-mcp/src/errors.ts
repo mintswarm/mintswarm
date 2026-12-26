@@ -71,13 +71,18 @@ export function refusalOf(error: unknown): Refusal {
     : { code, reason: found, message: connectError.rawMessage };
 }
 
+/** What a result says when the plane refused the call's session: an `UNAUTHENTICATED` failure. */
+export const LOGIN_HINT = "log in again with the login tool";
+
 /**
  * The line for a thrown value: `CODE: REASON: message` for a status the plane sent, with the
- * reason left out when it carries none, and `CODE: message` for a failure of the call itself.
+ * reason left out when it carries none, and `CODE: message` for a failure of the call itself. An
+ * `UNAUTHENTICATED` line ends with `; ` and `LOGIN_HINT`.
  */
 function thrownLine(error: unknown): string {
   const { code, reason: found, message } = refusalOf(error);
-  return found === undefined ? `${code}: ${message}` : `${code}: ${found}: ${message}`;
+  const line = found === undefined ? `${code}: ${message}` : `${code}: ${found}: ${message}`;
+  return ConnectError.from(error).code === Code.Unauthenticated ? `${line}; ${LOGIN_HINT}` : line;
 }
 
 /** A failed result: one `isError` text block. */
