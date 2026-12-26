@@ -4749,7 +4749,7 @@ def test_package_data(tmp: Path):
         ("one option", question("assumption", "one", {"reason": "r"}, stores, ["b"]), "Two"),
         ("several options", question("assumption", "several", {"reason": "r"}, stores, ["a", "c"]), "One; Three"),
         ("a yes or no", question("assumption", "yes_no", {"reason": "r"}, yes_no, ["no"]), "No"),
-        ("an open answer", question("recommended", "open", {"answer": "Ten.", "reason": "r"}), "Ten."),
+        ("an open answer", question("recommended", "open", {"answer": "Ten.", "confidence": 60, "reason": "r"}), "Ten."),
         ("no recommendation", question("must_decide", "one", None, stores), None),
     ):  # fmt: skip
         data = case.data(questions=[asked])
