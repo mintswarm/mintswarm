@@ -149,9 +149,12 @@ async fn setup() -> Plane {
         {
             let reports = Arc::clone(&reports);
             move |report: &LinkReport<'_>| {
-                if let LinkReport::NoPolicy { job } = report {
-                    reports.lock().expect("unpoisoned").push(job.0.clone());
-                }
+                let line = match report {
+                    LinkReport::NoPolicy { job } => format!("no policy {}", job.0),
+                    LinkReport::PolicyUnread { job, .. } => format!("unread {}", job.0),
+                    _ => return,
+                };
+                reports.lock().expect("unpoisoned").push(line);
             }
         },
     );
@@ -734,9 +737,45 @@ async fn an_item_without_a_policy_fails_the_take() {
     assert!(plane.claim().await.is_empty());
     assert_eq!(
         *plane.reports.lock().expect("unpoisoned"),
-        std::slice::from_ref(&job.0)
+        [format!("no policy {}", job.0)]
     );
     let key: i64 = job.0.parse().expect("a decimal id");
+    let status: String = plane
+        .admin
+        .query_one("SELECT status FROM mintswarm.jobs WHERE id = $1", &[&key])
+        .await
+        .expect("the test database answers")
+        .get(0);
+    assert_ne!(status, "JOB_STATUS_LEASED", "the attempt failed");
+}
+
+/// A stored rule that does not read fails only its own job's attempt: a job of another item taken
+/// in the same claim is still assigned.
+#[tokio::test]
+async fn an_unreadable_rule_fails_only_its_job() {
+    let (plane, stage, _) = one_job(&[]).await;
+    let asked = plane.opens(&request(&stage, &["git", "status"])).await;
+    let answered = plane.answer(&asked, PersonAnswer::Allow).await;
+    plane
+        .admin
+        .execute(
+            "UPDATE mintswarm.item_permission_rules SET matcher = 'git $(x)' WHERE rule_id = $1",
+            &[&answered.rule_id],
+        )
+        .await
+        .expect("the test database answers");
+    let (broken, _) = plane.stage_job(1, PLAN).await;
+    let (_, other) = plane.stage_job(2, PLAN).await;
+    pin_policy(&plane.admin, other, &policy(&[PLAN], &[])).await;
+
+    let claimed = plane.claim().await;
+    assert_eq!(claimed.len(), 1, "{claimed:?}");
+    assert_eq!(claimed[0].issue, 2);
+    assert_eq!(
+        *plane.reports.lock().expect("unpoisoned"),
+        [format!("unread {}", broken.0)]
+    );
+    let key: i64 = broken.0.parse().expect("a decimal id");
     let status: String = plane
         .admin
         .query_one("SELECT status FROM mintswarm.jobs WHERE id = $1", &[&key])

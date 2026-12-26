@@ -237,6 +237,14 @@ pub enum LinkReport<'a> {
         /// The job.
         job: &'a JobId,
     },
+    /// A claimed stage job's pinned policy or item rules could not be read, so its attempt
+    /// failed and the take went on with the other jobs.
+    PolicyUnread {
+        /// The job.
+        job: &'a JobId,
+        /// Why.
+        error: String,
+    },
     /// Failing an undecodable job's attempt failed.
     FailFailed {
         /// The job.
@@ -581,13 +589,22 @@ impl RunnerLink {
         for taken in taken {
             let work = match work_from_payload(&taken.job, &taken.fence) {
                 Ok(Work::Stage(mut stage)) => {
-                    match self.stage_policy(&taken.job.scope, &stage.stage).await? {
-                        Some((sha256, rules)) => {
+                    match self.stage_policy(&taken.job.scope, &stage.stage).await {
+                        Ok(Some((sha256, rules))) => {
                             stage.policy_sha256 = sha256;
                             stage.item_rules = rules;
                             Ok(Work::Stage(stage))
                         }
-                        None => {
+                        Err(error) => {
+                            let error = error.to_string();
+                            (self.report)(&LinkReport::PolicyUnread {
+                                job: &taken.job.id,
+                                error: error.clone(),
+                            });
+                            self.fail_taken(&taken, json!({ "error": error })).await;
+                            continue;
+                        }
+                        Ok(None) => {
                             (self.report)(&LinkReport::NoPolicy { job: &taken.job.id });
                             self.fail_taken(&taken, json!({ "error": "no pinned policy" }))
                                 .await;
