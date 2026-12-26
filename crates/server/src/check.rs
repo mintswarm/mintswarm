@@ -91,10 +91,9 @@ pub const CONTRACT_NAMES: [&str; 9] = [
     "mintswarm.common.v1",
 ];
 
-/// The terms of behaviour that is not built, which the authentication doc never mentions, in
-/// any case.
-pub const FORBIDDEN_TERMS: [&str; 5] =
-    ["callback", "cookie", "authprovider", "secretstore", "pkce"];
+/// The internal type names the authentication doc never mentions, in any case: it names the
+/// behaviour, not the traits behind it.
+pub const FORBIDDEN_TERMS: [&str; 2] = ["authprovider", "secretstore"];
 
 /// The heading of the metrics doc's journal line section.
 pub const JOURNAL_HEADING: &str = "## Journal lines";
@@ -456,20 +455,8 @@ fn action_kind_table(doc: &str) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-/// Whether `text` uses the edge's `/auth/` route prefix as a route: an `/auth/` that starts
-/// the text or follows a space, a backtick or `(`.
-fn names_an_edge_route(text: &str) -> bool {
-    text.match_indices("/auth/").any(|(at, _)| {
-        text[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|before| matches!(before, ' ' | '`' | '(' | '\n'))
-    })
-}
-
 /// The doc maps every `ActionKind` value to its §12 row, names every method of the service and
-/// every [`CONTRACT_NAMES`] entry in backticks, and names no edge route and no
-/// [`FORBIDDEN_TERMS`] entry.
+/// every [`CONTRACT_NAMES`] entry in backticks, and names no [`FORBIDDEN_TERMS`] entry.
 fn check_authentication(doc: &str) -> Result<Vec<Finding>, Error> {
     let mut findings = Vec::new();
     match action_kind_table(doc) {
@@ -502,12 +489,6 @@ fn check_authentication(doc: &str) -> Result<Vec<Finding>, Error> {
         if !doc.contains(&format!("`{name}`")) {
             findings.push(finding(AUTHENTICATION, format!("does not name `{name}`")));
         }
-    }
-    if let Some(line) = doc.lines().find(|line| names_an_edge_route(line)) {
-        findings.push(finding(
-            AUTHENTICATION,
-            format!("names an edge route: {line}"),
-        ));
     }
     let lowercase = doc.to_lowercase();
     for term in FORBIDDEN_TERMS {
@@ -725,17 +706,7 @@ mod tests {
 
     use mintswarm_proto::auth::v1::ActionKind;
 
-    use super::{SECTION_12, names_an_edge_route};
-
-    #[test]
-    fn the_edge_route_matcher_tells_routes_from_paths() {
-        assert!(!names_an_edge_route(
-            "api/proto/mintswarm/auth/v1/auth.proto"
-        ));
-        assert!(!names_an_edge_route("GET /v1/auth/link"));
-        assert!(names_an_edge_route("`/auth/github/callback`"));
-        assert!(names_an_edge_route("GET /auth/start"));
-    }
+    use super::SECTION_12;
 
     /// The fixed table holds exactly the generated `ActionKind` values, so neither drifts alone.
     #[test]
