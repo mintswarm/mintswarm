@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use mintswarm_domain::ids::{AttemptId, InteractionId, JobId, RunId};
+use mintswarm_domain::ids::{AttemptId, InteractionId, JobId, PrNumber, RunId};
 use mintswarm_domain::interaction::{AnswerRefusal, Answerer, AskKind};
 use serde_json::Value;
 
@@ -18,6 +18,9 @@ use crate::job::v1::InteractionKind;
 /// scope, and the ids and times from the store.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewInteraction {
+    /// The pull request of a record with no work item, such as a review request's; set exactly
+    /// when the job's scope has no work item.
+    pub pull: Option<InteractionPull>,
     /// The run that waits or asked, if any.
     pub run: Option<RunId>,
     /// Its call in that run.
@@ -33,6 +36,15 @@ pub struct NewInteraction {
     /// How long after the store's own clock reads at insert its wait ends; `None` for no
     /// deadline. A store never takes an absolute time from its caller.
     pub deadline: Option<Duration>,
+}
+
+/// The pull request a record with no work item belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteractionPull {
+    /// Its repository, `owner/name`.
+    pub repository: String,
+    /// Its number.
+    pub number: PrNumber,
 }
 
 /// One request an attempt made of a person. Every interaction of the request names it, and a store

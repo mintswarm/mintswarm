@@ -1268,6 +1268,16 @@ pub trait ReviewRequests: TrackerBase {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
+/// Reading the teams of the repository's owner.
+pub trait Teams: TrackerBase {
+    /// Every member of the repository owner's team `slug`, as the host lists them, bots
+    /// included.
+    fn read_team_members(
+        &self,
+        slug: &str,
+    ) -> impl Future<Output = Result<Vec<Login>, Self::Error>> + Send;
+}
+
 /// An event of a pull request's timeline that says whose review was requested, submitted or
 /// dismissed.
 #[derive(Clone, Debug, PartialEq, Eq)]

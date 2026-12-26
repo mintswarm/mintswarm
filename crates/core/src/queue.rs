@@ -44,7 +44,9 @@
 //!   record in `mintswarm.interactions`, written with the job by the one insert, and an outcome in
 //!   `mintswarm.interaction_outcomes`, written by the one deletion (`interactions.rs`), so a record
 //!   has an outcome exactly when its job is gone. Both writes plan the issue's one assignment job
-//!   (`assignees.rs`) in the same transaction when the interaction assigns someone.
+//!   (`assignees.rs`) in the same transaction when the interaction assigns someone. A review
+//!   request's record has no work item: it names its pull request's repository and number, and
+//!   `review_requests.rs` reads the live ones of a pull request.
 //! - **Presence without the lock.** The runner presence writes and reads (`presence.rs`) are
 //!   single statements on registered runners' rows that take no lock, since presence is not
 //!   queue state. They stamp
@@ -72,6 +74,7 @@ mod limited_test;
 mod locked;
 mod postgres;
 mod presence;
+mod review_requests;
 mod rows;
 #[cfg(all(test, feature = "pg-tests"))]
 mod single_test;
@@ -111,6 +114,7 @@ pub use locked::{LockReport, LockWait};
 pub(crate) use postgres::{ChargedJob, EndedJob};
 pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
+pub use review_requests::OpenReviewRequest;
 pub(crate) use rows::{capabilities_json, holder_text};
 pub(crate) use sql::tracker_repository;
 pub(crate) use transaction::{Attempts, ItemJobs};

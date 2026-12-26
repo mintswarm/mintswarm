@@ -11,14 +11,24 @@
 //! 2. **Reads, outside any lock.** The pull request, its reviews and its requested reviewers. A
 //!    pull request the tracker does not find is deleted below. A rate limit fails the attempt as
 //!    `ATTEMPT_OUTCOME_KIND_THROTTLED`, with the host's wait; any other error, or facts the
-//!    rules cannot read, fail it.
+//!    rules cannot read, fail it. Then the pull request's open review request jobs, and the
+//!    members of each team whose job ends (`review_requests.rs`); a members read that fails, a
+//!    team the tracker does not find included, leaves that team unread and is never taken for a
+//!    pull request that is gone.
 //! 3. **Write, under the lock.** One `LockedTx` of the job queue: it reads the stored pull row
 //!    and the node row of the head branch's item in the project's tracker repository, links the
 //!    row when that node row is full, applies [`pull_diff`] and writes the row by version, or
 //!    deletes it. A write that raised the row's version, or inserted it, appends one
 //!    `plane.pull_changed` naming the row's linked item to the watch log in the same
 //!    transaction, taking the watch log's lock after the queue's; a write that only stamped the
-//!    row, a deletion and an absent row append nothing.
+//!    row, a deletion and an absent row append nothing. In the same transaction it opens the pull
+//!    request's review request jobs and ends those whose request the tracker no longer lists, or
+//!    all of them for a pull request that is closed, merged, a draft or gone
+//!    (`review_requests.rs`). A failure of either rolls both back and fails the attempt. A team
+//!    job that would end without its members read stays open with no outcome, and the rest is
+//!    written. The run's usage counts the review requests `opened`, `observed` and `withdrawn`
+//!    under `review_requests`; a run that left a team unread fails (step 5), so it reports those
+//!    counts in its warning instead.
 //!
 //! 4. **The reviews, after the write commits.** With the engine's [`ReviewedCalls`] and a row
 //!    linked to an item, [`observed::observe`] ends the item's open `approve_pr` call for the
@@ -29,8 +39,17 @@
 //!    or the writer's refusal. A failed read fails the attempt as in step 2, and a failed answer
 //!    fails it, with the pull row committed; the retry runs the job again, which ends the call
 //!    once.
+//! 5. **An unread team, last.** A run that left a team's job open because its members were not
+//!    read logs a warning with the counts and the number of teams left unread, and fails as
+//!    retryable, or throttled for a rate limit, after everything above is done. Until the team
+//!    reads again, or the pull request closes, merges or becomes a draft, every run fails so:
+//!    later deliveries for the pull request merge into the failed `reconcile_pull` job and run on
+//!    its retry schedule, re-opened [`PENDING_RETRY`] later once its retries run out, though each
+//!    run still writes the pull row and the other review requests.
 //!
-//! The handler plans no job itself: the answer's step plans the run's next jobs. A job that runs
+//! The handler plans no `replan` and no job of the run: it opens and ends the pull request's
+//! review request jobs in the locked write, while the answer's step still plans the run's next
+//! jobs. A job that runs
 //! out of retries is re-opened [`PENDING_RETRY`] later. Until #1253 wires the engine writer in,
 //! [`ReconcilePull::new`] leaves the hook unset and step 4 does not run.
 
@@ -46,7 +65,7 @@ use mintswarm_domain::item_dag::{Depth, ItemKey};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::tracker::{
     ChangedFile, CodeOwners, Collaborators, Login, PullDetail, RepoRole, RequestedReviewers,
-    Review, Reviews,
+    Review, Reviews, Teams,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::kind::Kind;
@@ -58,6 +77,7 @@ use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
 use super::observed::{self, ObserveError, Reviewed, ReviewedCalls};
+use super::review_requests::{self, PullWriteError, RequestInputs};
 use super::{TrackerReads, failure};
 use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::postgres::PgTrackedItems;
@@ -130,11 +150,20 @@ pub trait PullReads: Send + Sync {
         settings: &AdmissionSettings,
         login: Login,
     ) -> impl Future<Output = Result<RepoRole, Self::Error>> + Send;
+
+    /// Every member of the repository owner's team `slug`, bots included, as
+    /// [`Teams::read_team_members`] reads it.
+    fn read_team_members(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        slug: &str,
+    ) -> impl Future<Output = Result<Vec<Login>, Self::Error>> + Send;
 }
 
 impl<T> PullReads for TrackerReads<T>
 where
-    T: Reviews + CodeOwners + Collaborators + RepoReads,
+    T: Reviews + CodeOwners + Collaborators + RepoReads + Teams,
     T::Error: ReadFailure + From<RepoReadError>,
 {
     type Error = T::Error;
@@ -200,6 +229,15 @@ where
         login: Login,
     ) -> Result<RepoRole, T::Error> {
         self.tracker.read_permission(login).await
+    }
+
+    async fn read_team_members(
+        &self,
+        _repository: &str,
+        _settings: &AdmissionSettings,
+        slug: &str,
+    ) -> Result<Vec<Login>, T::Error> {
+        self.tracker.read_team_members(slug).await
     }
 }
 
@@ -329,26 +367,48 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             });
         };
         let read = self.read(&key, &settings).await?;
-        let observed_reads = match &read {
+        let (observed_reads, facts, reviews) = match &read {
             Read::Facts {
+                facts,
                 base,
                 head,
                 reviews,
-                ..
-            } => Some((base.clone(), head.clone(), reviews.clone())),
-            Read::Gone => None,
+            } => (
+                Some((base.clone(), head.clone(), reviews.clone())),
+                Some(facts.as_ref().clone()),
+                reviews.clone(),
+            ),
+            Read::Gone => (None, None, Vec::new()),
+        };
+        let teams = review_requests::read(
+            &self.queue,
+            self.reads.as_ref(),
+            &settings,
+            &key,
+            facts.as_ref(),
+        )
+        .await?;
+        let inputs = RequestInputs {
+            facts,
+            reviews,
+            members: teams.members,
         };
         let tx = self
             .queue
             .begin_locked()
             .await
             .map_err(|_| AttemptFailure::failed())?;
-        let result = write(&mut PgTrackedItems::new(&tx), &key, own, read).await;
-        let written = tx
+        let result = async {
+            let written = write(&mut PgTrackedItems::new(&tx), &key, own, read).await?;
+            let requests = review_requests::write_in(&tx, &key, inputs).await?;
+            Ok::<_, PullWriteError>((written, requests))
+        }
+        .await;
+        let (written, requests) = tx
             .finish(result)
             .await
             .map_err(|_| AttemptFailure::failed())?;
-        let mut usage = json!({ "pull": written.outcome });
+        let mut usage = json!({ "pull": written.outcome, "review_requests": requests.usage() });
         if let (Some(calls), Some(item), Some((base, head, reviews))) =
             (calls, &written.item, &observed_reads)
         {
@@ -370,6 +430,13 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
                     }
                 })?;
             usage["observed"] = Value::String(observed);
+        }
+        if requests.unread > 0 {
+            tracing::warn!(target: "reconcile_pull", repository = key.repository(),
+                number = key.number().0, unread = requests.unread,
+                review_requests = %requests.usage(),
+                "a review request's team was not read; its job stays open");
+            return Err(teams.failed.unwrap_or_else(AttemptFailure::failed));
         }
         Ok(Done {
             usage,

@@ -1,6 +1,7 @@
 //! The `reconcile` handler's GitHub reads against a scripted local server: the issue read without
 //! its comments, and the organisation issue fields read by name from `issue-field-values`,
-//! revalidated with `If-None-Match`, with read-only tokens.
+//! revalidated with `If-None-Match`, with read-only tokens, and `reconcile_pull`'s read of a
+//! team's members with a token for the team read.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -11,6 +12,7 @@ use std::time::Duration;
 use mintswarm_config::{ActionTable, Eligibility, Trust};
 use mintswarm_core::executor::reconcile::ReconcileReads;
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
+use mintswarm_core::executor::reconcile::pull::PullReads;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::AdmissionSettings;
 use mintswarm_domain::field::{FieldError, FieldFinding};
@@ -234,4 +236,31 @@ async fn a_refusal_without_rate_limit_headers_is_a_field_finding() {
         matches!(error, FieldError::Field(FieldFinding::FieldMissing)),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn a_team_s_members_are_read_with_the_team_read_s_token() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        r#"[{"login": "ada", "id": 1, "type": "User"}, {"login": "helper[bot]", "id": 2, "type": "Bot"}]"#,
+    );
+    let tokens = Arc::new(RecordingTokens::default());
+    let members = reads(&responder, &tokens)
+        .read_team_members(REPO, &settings(), "core")
+        .await
+        .unwrap();
+    assert_eq!(
+        members,
+        [Login("ada".to_owned()), Login("helper[bot]".to_owned())]
+    );
+    let owner = REPO.split_once('/').unwrap().0;
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(
+        requests[0].path,
+        format!("/orgs/{owner}/teams/core/members?per_page=100&page=1")
+    );
+    assert_eq!(tokens.asked(), [GitHubReads::team_permissions()]);
 }

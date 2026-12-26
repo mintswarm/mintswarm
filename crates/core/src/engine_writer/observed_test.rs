@@ -330,6 +330,17 @@ impl PullReads for Counting {
             .read_permission(repository, settings, login)
             .await
     }
+
+    async fn read_team_members(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        slug: &str,
+    ) -> Result<Vec<Login>, Self::Error> {
+        self.reads
+            .read_team_members(repository, settings, slug)
+            .await
+    }
 }
 
 /// The writer's world, with the item's full row, the fake tracker and the handler.
@@ -837,7 +848,13 @@ async fn a_pull_without_a_call_is_reconciled_as_before() {
         .run(taken.job)
         .await
         .expect("the run succeeds");
-    assert_eq!(plain.usage, json!({ "pull": "unchanged" }));
+    assert_eq!(
+        plain.usage,
+        json!({
+            "pull": "unchanged",
+            "review_requests": { "opened": 0, "observed": 0, "withdrawn": 0 },
+        })
+    );
 }
 
 #[tokio::test]

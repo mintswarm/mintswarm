@@ -1335,6 +1335,28 @@ async fn only_service_kinds_may_lack_a_work_item() {
             "{kind}"
         );
     }
+
+    // Of the interactions, a review request alone may carry a project and no work item.
+    for kind in specified::<InteractionKind>() {
+        let raw = admin
+            .execute(
+                "INSERT INTO mintswarm.jobs (project_id, issue, kind, executor) \
+                 VALUES ($1, 7, $2, 'EXECUTOR_INTERACTIVE')",
+                &[&PROJECT, &kind.as_str_name()],
+            )
+            .await;
+        if Kind::Interaction(kind).may_lack_work_item() {
+            assert_eq!(raw.as_ref().ok(), Some(&1), "{kind:?}: {raw:?}");
+            continue;
+        }
+        let raw = raw.expect_err("an interaction of this kind needs a work item");
+        assert_eq!(raw.code(), Some(&SqlState::CHECK_VIOLATION), "{kind:?}");
+        assert_eq!(
+            raw.as_db_error().and_then(DbError::constraint),
+            Some("jobs_service_kind"),
+            "{kind:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2581,6 +2603,15 @@ const EFFECT_KIND_UP: &str =
 const EFFECT_KIND_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261220143505_effect_service_kind.down.sql");
 
+/// The migration that admits a review request interaction without a work item among the kinds
+/// of `jobs_service_kind`.
+const REVIEW_REQUEST_KIND_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261224211437_review_request_service_kind.up.sql"
+);
+const REVIEW_REQUEST_KIND_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261224211437_review_request_service_kind.down.sql"
+);
+
 /// The migration that adds the SecretStore's versioned entries, `secret_versions`.
 const SECRET_STORE_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261223071137_secret_store.up.sql");
@@ -2737,6 +2768,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_DOWN,
+        "the review request service kind's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         GITHUB_LOGIN_DOWN,
@@ -3023,6 +3060,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     run_migration(&admin, AUTH_RECORDS_UP, "the auth records' up migration").await;
     run_migration(&admin, LOGIN_TOKENS_UP, "the login tokens' up migration").await;
     run_migration(&admin, GITHUB_LOGIN_UP, "the github login's up migration").await;
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_UP,
+        "the review request service kind's up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3647,6 +3690,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
     queue.schema_ready().await.expect("the schema is ready");
     run_migration(
         &admin,
+        REVIEW_REQUEST_KIND_DOWN,
+        "the review request service kind's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         RECONCILE_PULL_DOWN,
         "the pull request reconcile kind's down migration",
     )
@@ -3673,6 +3722,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
         "the effect service kind's up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_UP,
+        "the review request service kind's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -3683,6 +3738,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
 async fn schema_ready_needs_the_priority_read_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_DOWN,
+        "the review request service kind's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         PRIORITY_READS_DOWN,
@@ -3705,6 +3766,12 @@ async fn schema_ready_needs_the_priority_read_kind() {
         "the effect service kind's up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_UP,
+        "the review request service kind's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -3715,6 +3782,12 @@ async fn schema_ready_needs_the_priority_read_kind() {
 async fn schema_ready_needs_the_effect_service_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_DOWN,
+        "the review request service kind's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         EFFECT_KIND_DOWN,
@@ -3729,6 +3802,38 @@ async fn schema_ready_needs_the_effect_service_kind() {
         &admin,
         EFFECT_KIND_UP,
         "the effect service kind's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_UP,
+        "the review request service kind's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_review_request_service_kind() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_DOWN,
+        "the review request service kind's down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        REVIEW_REQUEST_KIND_UP,
+        "the review request service kind's up migration",
     )
     .await;
     queue
@@ -4623,6 +4728,14 @@ async fn job_names_constraints_refuse_old_names() {
         assert!(!services.contains(&old), "{services}");
         assert!(!scope.contains(&old), "{scope}");
     }
+    for kind in specified::<InteractionKind>() {
+        let name = kind.as_str_name();
+        assert_eq!(
+            services.contains(&quoted(name)),
+            Kind::Interaction(kind).may_lack_work_item(),
+            "{services}"
+        );
+    }
     let service = "INSERT INTO mintswarm.jobs (project_id, issue, kind, executor) \
                    VALUES ($1, 1, $2, $3)";
     let refused = admin
@@ -5430,8 +5543,14 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
     for round in 0..2 {
         // The later migrations are reverted first and applied again last, in version order: the
         // job kind names' re-adds the CHECKs the registry's adds, over the generated names, and
-        // the pull request reconcile kind's, the priority reads' and the effect service kind's
-        // re-add `jobs_service_kind` with their kinds.
+        // the pull request reconcile kind's, the priority reads', the effect service kind's and
+        // the review request service kind's re-add `jobs_service_kind` with their kinds.
+        run_migration(
+            &admin,
+            REVIEW_REQUEST_KIND_DOWN,
+            "the review request service kind's down migration",
+        )
+        .await;
         run_migration(
             &admin,
             EFFECT_KIND_DOWN,
@@ -5510,6 +5629,12 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
             &admin,
             EFFECT_KIND_UP,
             "the effect service kind's up migration",
+        )
+        .await;
+        run_migration(
+            &admin,
+            REVIEW_REQUEST_KIND_UP,
+            "the review request service kind's up migration",
         )
         .await;
         assert_eq!(catalog_by_name(&admin).await, before, "round {round}");
