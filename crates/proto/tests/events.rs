@@ -107,18 +107,21 @@ fn bodies() -> Vec<runner_event::Body> {
                         label: "Yes".to_owned(),
                         consequence: "Matches the design.".to_owned(),
                         trade_off: None,
+                        recommended: None,
                     },
                     QuestionOption {
                         id: "no".to_owned(),
                         label: "No".to_owned(),
                         consequence: "Uses a shared message.".to_owned(),
                         trade_off: Some("Departs from the design.".to_owned()),
+                        recommended: None,
                     },
                 ],
                 recommendation: Some(QuestionRecommendation {
                     choice: vec!["yes".to_owned()],
                     answer: None,
                     reason: "The design lists the fields inline.".to_owned(),
+                    confidence: None,
                 }),
                 references: vec![QuestionReference {
                     kind: QuestionReferenceKind::Design.into(),
@@ -600,11 +603,13 @@ fn stage_result_parses_proto_field_names() {
                 "label": "proto",
                 "consequence": "The wire types and the parser live together.",
                 "trade_off": "A larger crate.",
+                "recommended": 90,
             }],
             "recommendation": {
                 "choice": ["a"],
                 "answer": "proto",
                 "reason": "It holds the protos.",
+                "confidence": 80,
             },
             "references": [{
                 "kind": "QUESTION_REFERENCE_KIND_FILE",

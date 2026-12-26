@@ -24,6 +24,7 @@ fn option(id: &str) -> QuestionOption {
         label: id.to_owned(),
         consequence: "it follows".to_owned(),
         trade_off: None,
+        recommended: None,
     }
 }
 
@@ -39,6 +40,7 @@ fn recommend(choice: &[&str]) -> Option<QuestionRecommendation> {
         choice: choice.iter().map(|&c| c.to_owned()).collect(),
         answer: None,
         reason: "it fits".to_owned(),
+        confidence: None,
     })
 }
 
@@ -116,6 +118,7 @@ fn a_valid_result_is_accepted_unchanged() {
         choice: Vec::new(),
         answer: Some("result_block".to_owned()),
         reason: "it reads well".to_owned(),
+        confidence: None,
     });
     open.references = vec![QuestionReference {
         kind: QuestionReferenceKind::File.into(),
