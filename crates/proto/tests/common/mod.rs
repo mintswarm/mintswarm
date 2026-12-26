@@ -26,11 +26,13 @@ pub fn full_stage_result() -> StageResult {
                 label: "proto".to_owned(),
                 consequence: "The wire types and the parser live together.".to_owned(),
                 trade_off: Some("A larger crate.".to_owned()),
+                recommended: Some(90),
             }],
             recommendation: Some(QuestionRecommendation {
                 choice: vec!["a".to_owned()],
                 answer: Some("proto".to_owned()),
                 reason: "It holds the protos.".to_owned(),
+                confidence: Some(80),
             }),
             references: vec![QuestionReference {
                 kind: QuestionReferenceKind::File.into(),

@@ -7,8 +7,8 @@
 #![cfg(test)]
 
 use mintswarm_proto::check::{
-    QuestionViolation, Receive, ReceiveError, Rule, normalise_label, option_named, stage_header,
-    stage_question, stage_questions,
+    QuestionViolation, Receive, ReceiveError, Rule, confidence, normalise_label, option_named,
+    selection, stage_header, stage_question, stage_questions,
 };
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
@@ -24,6 +24,7 @@ fn option(id: &str) -> QuestionOption {
         label: id.to_owned(),
         consequence: "it follows".to_owned(),
         trade_off: None,
+        recommended: None,
     }
 }
 
@@ -39,6 +40,7 @@ fn recommend(choice: &[&str]) -> Option<QuestionRecommendation> {
         choice: choice.iter().map(|&c| c.to_owned()).collect(),
         answer: None,
         reason: "it fits".to_owned(),
+        confidence: None,
     })
 }
 
@@ -116,6 +118,7 @@ fn a_valid_result_is_accepted_unchanged() {
         choice: Vec::new(),
         answer: Some("result_block".to_owned()),
         reason: "it reads well".to_owned(),
+        confidence: None,
     });
     open.references = vec![QuestionReference {
         kind: QuestionReferenceKind::File.into(),
@@ -458,7 +461,178 @@ fn answer_not_open() {
         complete(q),
         "questions[0].recommendation.answer",
         QuestionViolation::AnswerNotOpen { id: id() },
-        "q1: only an open question's recommendation has an answer",
+        "q1: only an open question's recommendation has an answer or a confidence",
+    );
+}
+
+#[test]
+fn confidence_not_open() {
+    let mut q = assumption("q1");
+    if let Some(r) = q.recommendation.as_mut() {
+        r.confidence = Some(70);
+    }
+    breaks(
+        complete(q),
+        "questions[0].recommendation.confidence",
+        QuestionViolation::AnswerNotOpen { id: id() },
+        "q1: only an open question's recommendation has an answer or a confidence",
+    );
+}
+
+/// `option(id)` rated `rating`.
+fn rated(id: &str, rating: u32) -> QuestionOption {
+    QuestionOption {
+        recommended: Some(rating),
+        ..option(id)
+    }
+}
+
+/// A valid `assumption` of shape `one` over `options`, choosing `a`.
+fn rated_assumption(options: Vec<QuestionOption>) -> Question {
+    Question {
+        options,
+        ..assumption("q1")
+    }
+}
+
+#[test]
+fn rated_options_are_accepted() {
+    let q = rated_assumption(vec![rated("a", 100), rated("b", 0)]);
+    let valid = complete(q);
+    assert_eq!(valid.clone().receive(), Ok(valid));
+}
+
+#[test]
+fn partly_rated() {
+    breaks(
+        complete(rated_assumption(vec![rated("a", 80), option("b")])),
+        "questions[0].options",
+        QuestionViolation::PartlyRated { id: id() },
+        "q1: rate every option or none",
+    );
+}
+
+#[test]
+fn confidence_range_on_an_option() {
+    breaks(
+        complete(rated_assumption(vec![rated("a", 101), rated("b", 20)])),
+        "questions[0].options",
+        QuestionViolation::ConfidenceRange {
+            id: id(),
+            option: Some("a".into()),
+            value: 101,
+        },
+        "q1: option \"a\" is rated 101, above 100",
+    );
+}
+
+#[test]
+fn confidence_range_on_an_open_answer() {
+    let mut q = must_decide("q1");
+    q.shape = QuestionShape::Open.into();
+    q.options = Vec::new();
+    q.recommendation = Some(QuestionRecommendation {
+        choice: Vec::new(),
+        answer: Some("result_block".to_owned()),
+        reason: "it reads well".to_owned(),
+        confidence: Some(101),
+    });
+    breaks(
+        result(StageStatus::NeedsInput, vec![q]),
+        "questions[0].recommendation.confidence",
+        QuestionViolation::ConfidenceRange {
+            id: id(),
+            option: None,
+            value: 101,
+        },
+        "q1: the confidence 101 is above 100",
+    );
+}
+
+#[test]
+fn selection_outranked_at_an_equal_rating() {
+    breaks(
+        complete(rated_assumption(vec![rated("a", 50), rated("b", 50)])),
+        "questions[0].recommendation.choice",
+        QuestionViolation::SelectionOutranked {
+            id: id(),
+            chosen: "a".into(),
+            left_out: "b".into(),
+        },
+        "q1: chosen option \"a\" is rated at or below option \"b\", which is left out",
+    );
+}
+
+#[test]
+fn selection_outranked_at_a_lower_rating() {
+    let mut q = rated_assumption(vec![
+        rated("a", 70),
+        rated("b", 20),
+        rated("c", 40),
+        rated("d", 60),
+        rated("e", 60),
+    ]);
+    q.shape = QuestionShape::Several.into();
+    q.recommendation = recommend(&["a", "c"]);
+    breaks(
+        complete(q),
+        "questions[0].recommendation.choice",
+        QuestionViolation::SelectionOutranked {
+            id: id(),
+            chosen: "c".into(),
+            left_out: "d".into(),
+        },
+        "q1: chosen option \"c\" is rated at or below option \"d\", which is left out",
+    );
+}
+
+#[test]
+fn selection_lists_the_chosen_options_in_listed_order() {
+    let mut several = rated_assumption(vec![option("a"), option("b"), option("c")]);
+    several.shape = QuestionShape::Several.into();
+    several.recommendation = recommend(&["c", "a"]);
+    let ids: Vec<&str> = selection(&several).iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["a", "c"]);
+
+    let mut yes_no = assumption("q1");
+    yes_no.shape = QuestionShape::YesNo.into();
+    yes_no.options = Vec::new();
+    yes_no.recommendation = recommend(&["yes"]);
+    assert!(selection(&yes_no).is_empty());
+
+    let mut open = must_decide("q1");
+    open.shape = QuestionShape::Open.into();
+    open.options = Vec::new();
+    open.recommendation = Some(QuestionRecommendation {
+        choice: Vec::new(),
+        answer: Some("x".to_owned()),
+        reason: "it fits".to_owned(),
+        confidence: Some(40),
+    });
+    assert!(selection(&open).is_empty());
+    assert!(selection(&must_decide("q1")).is_empty());
+}
+
+#[test]
+fn confidence_reads_the_rated_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/stage-results/rated.json");
+    let text = std::fs::read_to_string(path).expect("fixture reads");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("fixture is JSON");
+    let result: StageResult = json::deserialize(value).expect("fixture parses");
+    let got: Vec<Option<u32>> = result.questions.iter().map(confidence).collect();
+    assert_eq!(got, [Some(80), Some(60), Some(90), Some(65)]);
+}
+
+#[test]
+fn confidence_is_none_unrated_or_unchosen() {
+    assert_eq!(confidence(&assumption("q1")), None);
+    assert_eq!(
+        confidence(&Question {
+            recommendation: None,
+            ..rated_assumption(vec![rated("a", 80), rated("b", 20)])
+        }),
+        None
     );
 }
 

@@ -659,17 +659,221 @@ fn each_question_refusal_has_its_class() {
         )])),
         QuestionRule::ChosenNotFirst
     );
+}
+
+/// The `yes` and `no` options, rated `yes` and `no` when given.
+fn yes_no(ratings: Option<(u32, u32)>) -> Value {
+    let mut options = json!([
+        { "id": "yes", "label": "Yes", "consequence": "refuse" },
+        { "id": "no", "label": "No", "consequence": "accept" }
+    ]);
+    if let Some((yes, no)) = ratings {
+        options[0]["recommended"] = json!(yes);
+        options[1]["recommended"] = json!(no);
+    }
+    options
+}
+
+#[test]
+fn a_listed_yes_no_renders_like_other_options() {
     assert_eq!(
-        rule(&json!([question(
+        bullets(&json!([question(
             "must_decide",
             "yes_no",
-            json!({ "options": [
-                { "id": "yes", "label": "Yes", "consequence": "refuse" },
-                { "id": "no", "label": "No", "consequence": "accept" }
-            ] })
+            json!({ "options": yes_no(None) })
         )])),
-        QuestionRule::YesNoOptions
+        "- **Must decide:** Which way?\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Options: (yes) Yes: refuse · (no) No: accept\n\
+         \x20 - Shape: yes_no\n"
     );
+    assert_eq!(
+        bullets(&json!([question(
+            "must_decide",
+            "yes_no",
+            json!({
+                "options": yes_no(Some((30, 70))),
+                "recommendation": { "choice": ["no"], "reason": "Not now." }
+            })
+        )])),
+        "- **Must decide:** Which way?\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Options: (yes) Yes: refuse · (no) No: accept\n\
+         \x20 - Recommendation: (no) No\n\
+         \x20 - Confidence: 30% · 70%\n\
+         \x20 - Reason: Not now.\n\
+         \x20 - Shape: yes_no\n"
+    );
+    assert_eq!(
+        bullets(&json!([question(
+            "recommended",
+            "yes_no",
+            json!({
+                "options": yes_no(None),
+                "recommendation": { "choice": ["yes"], "reason": "Safe." }
+            })
+        )])),
+        "- **Recommended:** Which way? → (yes) Yes\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Options: (yes) Yes: refuse · (no) No: accept\n\
+         \x20 - Reason: Safe.\n\
+         \x20 - Shape: yes_no\n"
+    );
+    assert_eq!(
+        bullets(&json!([question(
+            "recommended",
+            "yes_no",
+            json!({
+                "options": yes_no(Some((80, 20))),
+                "recommendation": { "choice": ["yes"], "reason": "Safe." }
+            })
+        )])),
+        "- **Recommended:** Which way? → (yes) Yes\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Options: (yes) Yes: refuse · (no) No: accept\n\
+         \x20 - Confidence: 80% · 20%\n\
+         \x20 - Reason: Safe.\n\
+         \x20 - Shape: yes_no\n"
+    );
+    assert_eq!(
+        bullets(&json!([question(
+            "assumption",
+            "yes_no",
+            json!({
+                "options": yes_no(None),
+                "recommendation": { "choice": ["yes"], "reason": "Safe." }
+            })
+        )])),
+        "- **Assumption:** Which way? → (yes) Yes: refuse\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Alternatives: (no) No: accept\n\
+         \x20 - Reason: Safe.\n\
+         \x20 - Shape: yes_no\n"
+    );
+    assert_eq!(
+        bullets(&json!([question(
+            "assumption",
+            "yes_no",
+            json!({
+                "options": yes_no(Some((10, 90))),
+                "recommendation": { "choice": ["no"], "reason": "Not now." }
+            })
+        )])),
+        "- **Assumption:** Which way? → (no) No: accept\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Alternatives: (yes) Yes: refuse\n\
+         \x20 - Confidence: 90% · 10%\n\
+         \x20 - Reason: Not now.\n\
+         \x20 - Shape: yes_no\n"
+    );
+}
+
+/// `three()` rated `a`, `b` and `c` in turn.
+fn three_rated(a: u32, b: u32, c: u32) -> Value {
+    let mut options = three();
+    for (index, rating) in [a, b, c].into_iter().enumerate() {
+        options[index]["recommended"] = json!(rating);
+    }
+    options
+}
+
+#[test]
+fn a_saved_reply_shows_the_ratings_of_its_assumption() {
+    let document = r"---
+status: complete
+artefact: design
+reason: ''
+glossary: { terms: [], remove: [] }
+questions:
+  - id: q1
+    kind: assumption
+    question: Which crate holds the reader?
+    why: It decides the reviewers.
+    shape: one
+    options:
+      - { id: a, label: Domain, consequence: one place, recommended: 70 }
+      - { id: b, label: Rules, consequence: beside the renderer, recommended: 20 }
+      - { id: c, label: Runner, consequence: no library change, recommended: 10 }
+    recommendation: { choice: [a], reason: The types live in domain. }
+---
+# Design
+";
+    let saved = mintswarm_rules::output::capture(
+        &format!("````markdown\n{document}````\n"),
+        1,
+        ".mintswarm/job/outputs/design.md",
+    )
+    .expect("the reply is saved");
+    let read_back = read(&saved.document).expect("the saved document reads");
+    assert_eq!(
+        render(&read_back, "questions").expect("the questions render"),
+        "- **Assumption:** Which crate holds the reader? → (a) Domain: one place\n\
+         \x20 - Why: It decides the reviewers.\n\
+         \x20 - Alternatives: (b) Rules: beside the renderer · (c) Runner: no library change\n\
+         \x20 - Confidence: 70% · 20% · 10%\n\
+         \x20 - Reason: The types live in domain.\n"
+    );
+}
+
+#[test]
+fn a_rated_several_and_a_rated_open_show_their_confidence() {
+    assert_eq!(
+        bullets(&json!([question(
+            "recommended",
+            "several",
+            json!({
+                "options": three_rated(60, 10, 70),
+                "recommendation": { "choice": ["c", "a"], "reason": "Both." }
+            })
+        )])),
+        "- **Recommended:** Which way? → (a) (c) Domain · Runner\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Options: (a) Domain: one place · (b) Rules: beside the reader · (c) Runner: no library change\n\
+         \x20 - Confidence: 60% · 10% · 70%\n\
+         \x20 - Reason: Both.\n\
+         \x20 - Shape: several\n"
+    );
+    assert_eq!(
+        bullets(&json!([question(
+            "recommended",
+            "open",
+            json!({
+                "recommendation": { "answer": "Keep both", "reason": "Cheap.", "confidence": 65 }
+            })
+        )])),
+        "- **Recommended:** Which way? → Keep both\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Confidence: 65%\n\
+         \x20 - Reason: Cheap.\n"
+    );
+    assert_eq!(
+        bullets(&json!([question(
+            "must_decide",
+            "one",
+            json!({ "options": three_rated(50, 30, 20) })
+        )])),
+        "- **Must decide:** Which way?\n\
+         \x20 - Why: It decides the layout.\n\
+         \x20 - Options: (a) Domain: one place · (b) Rules: beside the reader · (c) Runner: no library change\n\
+         \x20 - Confidence: 50% · 30% · 20%\n"
+    );
+}
+
+#[test]
+fn an_unrated_question_has_no_confidence_line() {
+    let several = question(
+        "recommended",
+        "several",
+        json!({ "options": three(), "recommendation": { "choice": ["a", "c"], "reason": "Both." } }),
+    );
+    let mut open = question(
+        "recommended",
+        "open",
+        json!({ "recommendation": { "answer": "Keep both", "reason": "Cheap." } }),
+    );
+    open["id"] = json!("q2");
+    let rendered = bullets(&json!([several, open]));
+    assert!(!rendered.contains("Confidence:"), "{rendered}");
 }
 
 #[test]

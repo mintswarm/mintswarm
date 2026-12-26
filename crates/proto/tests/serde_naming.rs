@@ -8,8 +8,9 @@ use std::str::FromStr as _;
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::{
-    ArtefactKind, Assignment, GatesParameters, Harness, Hello, InputRef, ProbeResult, StageJob,
-    StageResult, StepJob, StepKind, VerdictData, assignment, probe_result, step_job, usage,
+    ArtefactKind, Assignment, GatesParameters, Harness, Hello, InputRef, ProbeResult,
+    QuestionOption, QuestionRecommendation, StageJob, StageResult, StepJob, StepKind, VerdictData,
+    assignment, probe_result, step_job, usage,
 };
 use mintswarm_proto::serde_naming::{
     Error, Read, enum_from_value, enum_to_value, from_value, to_text, to_value,
@@ -349,6 +350,30 @@ fn refuses_a_wrong_type_and_an_out_of_range_integer() {
     ));
 }
 
+/// A rating or a confidence of -1 is out of range and one of 2.5 has the wrong type.
+#[test]
+fn refuses_a_negative_or_fractional_rating() {
+    let option =
+        |value: Value| json!({"id": "a", "label": "A", "consequence": "c", "recommended": value});
+    assert!(matches!(
+        from_value::<QuestionOption>(&option(json!(-1)), Read::Strict),
+        Err(Error::Range { path }) if path == "recommended"
+    ));
+    assert!(matches!(
+        from_value::<QuestionOption>(&option(json!(2.5)), Read::Strict),
+        Err(Error::Type { path, .. }) if path == "recommended"
+    ));
+    let recommendation = |value: Value| json!({"choice": [], "reason": "r", "confidence": value});
+    assert!(matches!(
+        from_value::<QuestionRecommendation>(&recommendation(json!(-1)), Read::Strict),
+        Err(Error::Range { path }) if path == "confidence"
+    ));
+    assert!(matches!(
+        from_value::<QuestionRecommendation>(&recommendation(json!(2.5)), Read::Strict),
+        Err(Error::Type { path, .. }) if path == "confidence"
+    ));
+}
+
 #[test]
 fn writes_nan_as_null() {
     let limit = usage::Limit {
@@ -410,10 +435,27 @@ fn a_result_record_round_trips() {
             "why": "It decides the layout.",
             "shape": "one",
             "options": [
-                {"id": "a", "label": "Domain", "consequence": "One place.", "trade_off": null},
-                {"id": "b", "label": "Proto", "consequence": "Generated.", "trade_off": "More code."},
+                {
+                    "id": "a",
+                    "label": "Domain",
+                    "consequence": "One place.",
+                    "trade_off": null,
+                    "recommended": null,
+                },
+                {
+                    "id": "b",
+                    "label": "Proto",
+                    "consequence": "Generated.",
+                    "trade_off": "More code.",
+                    "recommended": null,
+                },
             ],
-            "recommendation": {"choice": ["a"], "answer": null, "reason": "Fewest sources."},
+            "recommendation": {
+                "choice": ["a"],
+                "answer": null,
+                "reason": "Fewest sources.",
+                "confidence": null,
+            },
             "references": [{"kind": "file", "target": "crates/proto/src/lib.rs", "lines": "40-72"}],
         }],
         "reason": "",
@@ -438,8 +480,19 @@ fn to_text_keeps_the_declaration_order() {
             "question": "Which reader?",
             "why": "It decides the layout.",
             "shape": "one",
-            "options": [{"id": "a", "label": "Domain", "consequence": "One place.", "trade_off": "Más."}],
-            "recommendation": {"choice": ["a"], "answer": null, "reason": "Fewest sources."},
+            "options": [{
+                "id": "a",
+                "label": "Domain",
+                "consequence": "One place.",
+                "trade_off": "Más.",
+                "recommended": null,
+            }],
+            "recommendation": {
+                "choice": ["a"],
+                "answer": null,
+                "reason": "Fewest sources.",
+                "confidence": null,
+            },
             "references": [{"kind": "file", "target": "crates/proto/src/lib.rs", "lines": null}],
         }],
         "reason": "",
@@ -457,8 +510,9 @@ fn to_text_keeps_the_declaration_order() {
          \"path\":\"out/review.md\",\"sha256\":\"{sha}\"}}],\"questions\":[{{\"id\":\"q1\",\
          \"kind\":\"must_decide\",\"question\":\"Which reader?\",\"why\":\"It decides the layout.\",\
          \"shape\":\"one\",\"options\":[{{\"id\":\"a\",\"label\":\"Domain\",\"consequence\":\
-         \"One place.\",\"trade_off\":\"Más.\"}}],\"recommendation\":{{\"choice\":[\"a\"],\
-         \"answer\":null,\"reason\":\"Fewest sources.\"}},\"references\":[{{\"kind\":\"file\",\
+         \"One place.\",\"trade_off\":\"Más.\",\"recommended\":null}}],\"recommendation\":\
+         {{\"choice\":[\"a\"],\"answer\":null,\"reason\":\"Fewest sources.\",\"confidence\":null}},\
+         \"references\":[{{\"kind\":\"file\",\
          \"target\":\"crates/proto/src/lib.rs\",\"lines\":null}}]}}],\"reason\":\"\",\"commit\":\
          \"feat: x\",\"pr_title\":null,\"round\":2}}"
     );

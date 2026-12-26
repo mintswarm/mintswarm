@@ -550,7 +550,8 @@ fn span_value_rules() {
 }
 
 /// The record the base saver wrote for a `needs_input` analysis with four questions, one an
-/// assumption and two `must_decide`, byte for byte, as `tests/output.rs` pins it.
+/// assumption and two `must_decide`, byte for byte, as `tests/output.rs` pinned it before the
+/// options gained `recommended` and the recommendation `confidence`; it still reads.
 const BASE_NEEDS_INPUT_RECORD: &str = r##"{
   "status": "needs_input",
   "artefact": "analysis",
