@@ -219,8 +219,8 @@ fn single_option_reply(status: &str, kind: &str) -> String {
     format!(
         "````markdown\n---\nstatus: {status}\nartefact: review\nquestions:\n  - id: q1\n    \
          kind: {kind}\n    question: Which reader?\n    why: It decides the layout.\n    \
-         shape: one\n    options:\n      - {{id: a, label: Domain, consequence: one place}}\n    \
-         recommendation: {{choice: [a], reason: Only one.}}\nreason: \"\"\nfindings: []\n---\n\
+         shape: one\n    options:\n      - {{id: a, label: Domain, consequence: one place, \
+         recommended: 80, selected: true}}\n    recommendation: {{reason: Only one.}}\nreason: \"\"\nfindings: []\n---\n\
          # Review\n\nAll good.\n````\n"
     )
 }

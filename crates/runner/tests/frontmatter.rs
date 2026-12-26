@@ -30,8 +30,10 @@ questions:
     question: Refuse a BOM?
     why: The reader needs one byte form.
     shape: yes_no
+    options:
+      - {id: 'yes', label: Refuse it, consequence: one byte form, recommended: 80, selected: true}
+      - {id: 'no', label: Accept it, consequence: two byte forms, recommended: 20}
     recommendation:
-      choice: [yes]
       reason: Savers write none.
 footprint:
   files: [crates/rules/src/frontmatter.rs, crates/rules/src/lib.rs]
@@ -196,20 +198,47 @@ fn render_questions_prints_the_bullets() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
-        "- **Assumption:** Refuse a BOM? → yes\n\
+        "- **Assumption:** Refuse a BOM? → (yes) Refuse it\n\
          \x20 - Why: The reader needs one byte form.\n\
-         \x20 - Alternatives: no\n\
+         \x20 - Options: (yes) Refuse it: one byte form · (no) Accept it: two byte forms\n\
+         \x20 - Confidence: 80% · 20%\n\
          \x20 - Reason: Savers write none.\n\
          \x20 - Shape: yes_no\n"
     );
 }
 
 #[test]
-fn a_single_option_assumption_reads_and_renders_without_alternatives() {
+fn a_rated_assumption_renders_its_selected_option_and_every_option() {
     let plan = PLAN.replace(
-        "    shape: yes_no\n    recommendation:\n      choice: [yes]\n",
-        "    shape: one\n    options:\n      - {id: a, label: Refuse it, consequence: one byte form}\n    \
-         recommendation:\n      choice: [a]\n",
+        "    shape: yes_no\n    options:\n      - {id: 'yes', label: Refuse it, consequence: one byte form, recommended: 80, selected: true}\n      - {id: 'no', label: Accept it, consequence: two byte forms, recommended: 20}\n",
+        "    shape: one\n    options:\n      \
+         - {id: a, label: Accept it, consequence: two byte forms, recommended: 15}\n      \
+         - {id: b, label: Refuse it, consequence: one byte form, recommended: 75, selected: true}\n      \
+         - {id: c, label: Strip it, consequence: a silent change, recommended: 10}\n",
+    );
+    assert_ne!(plan, PLAN, "the assumption is replaced");
+    let dir = Dir::new();
+    dir.write("plan.md", plan.as_bytes());
+    let output = dir.run(&["render", "plan.md", "--key", "questions"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let rendered = stdout(&output);
+    assert_eq!(
+        rendered,
+        "- **Assumption:** Refuse a BOM? → (b) Refuse it\n\
+         \x20 - Why: The reader needs one byte form.\n\
+         \x20 - Options: (a) Accept it: two byte forms · (b) Refuse it: one byte form · (c) Strip it: a silent change\n\
+         \x20 - Confidence: 15% · 75% · 10%\n\
+         \x20 - Reason: Savers write none.\n"
+    );
+    assert!(!rendered.contains("Alternatives:"), "{rendered}");
+}
+
+#[test]
+fn a_single_option_assumption_reads_and_renders_its_one_option() {
+    let plan = PLAN.replace(
+        "    shape: yes_no\n    options:\n      - {id: 'yes', label: Refuse it, consequence: one byte form, recommended: 80, selected: true}\n      - {id: 'no', label: Accept it, consequence: two byte forms, recommended: 20}\n",
+        "    shape: one\n    options:\n      \
+         - {id: a, label: Refuse it, consequence: one byte form, recommended: 80, selected: true}\n",
     );
     assert_ne!(plan, PLAN, "the assumption is replaced");
     let dir = Dir::new();
@@ -220,8 +249,10 @@ fn a_single_option_assumption_reads_and_renders_without_alternatives() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
-        "- **Assumption:** Refuse a BOM? → (a) Refuse it: one byte form\n\
+        "- **Assumption:** Refuse a BOM? → (a) Refuse it\n\
          \x20 - Why: The reader needs one byte form.\n\
+         \x20 - Options: (a) Refuse it: one byte form\n\
+         \x20 - Confidence: 80%\n\
          \x20 - Reason: Savers write none.\n"
     );
 }

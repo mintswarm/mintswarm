@@ -613,9 +613,9 @@ fn concurrent_writers_keep_lines_whole() {
     }
 }
 
-/// The record the base saver wrote for a `needs_input` analysis with four questions, one an
-/// assumption and two `must_decide`, byte for byte, as `crates/rules/tests/output.rs` pinned it before the
-/// options gained `recommended` and the recommendation `confidence`; it still reads.
+/// A record for a `needs_input` analysis with four questions, one an assumption and two
+/// `must_decide`, as an older saver wrote it, without the recommendation's `confidence` and
+/// without `selected` on the options it leaves out; it still reads.
 const BASE_NEEDS_INPUT_RECORD: &str = r##"{
   "status": "needs_input",
   "artefact": "analysis",
@@ -639,19 +639,19 @@ const BASE_NEEDS_INPUT_RECORD: &str = r##"{
           "id": "a",
           "label": "domain",
           "consequence": "Types and parser together.",
-          "trade_off": "A wider crate."
+          "trade_off": "A wider crate.",
+          "recommended": 80,
+          "selected": true
         },
         {
           "id": "b",
           "label": "runner",
           "consequence": "Only the runner parses.",
-          "trade_off": null
+          "trade_off": null,
+          "recommended": 20
         }
       ],
       "recommendation": {
-        "choice": [
-          "a"
-        ],
         "answer": null,
         "reason": "The types live in domain."
       },
@@ -696,7 +696,6 @@ const BASE_NEEDS_INPUT_RECORD: &str = r##"{
       "shape": "open",
       "options": [],
       "recommendation": {
-        "choice": [],
         "answer": "The frontmatter reader",
         "reason": "It reads the frontmatter."
       },
@@ -708,11 +707,24 @@ const BASE_NEEDS_INPUT_RECORD: &str = r##"{
       "question": "Does the record keep its keys?",
       "why": "Old rounds still read.",
       "shape": "yes_no",
-      "options": [],
+      "options": [
+        {
+          "id": "yes",
+          "label": "Kept",
+          "consequence": "Old rounds read.",
+          "trade_off": null,
+          "recommended": 90,
+          "selected": true
+        },
+        {
+          "id": "no",
+          "label": "Renamed",
+          "consequence": "Old rounds break.",
+          "trade_off": null,
+          "recommended": 10
+        }
+      ],
       "recommendation": {
-        "choice": [
-          "yes"
-        ],
         "answer": null,
         "reason": "Nothing else changes."
       },
