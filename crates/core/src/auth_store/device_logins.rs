@@ -7,6 +7,11 @@
 //! next poll in one statement, so of two concurrent polls only one goes to GitHub, and
 //! [`consume`] deletes the row and returns it in one statement, so of two concurrent consumes
 //! only one finds it.
+//!
+//! A device login the HTTP edge starts for the web device fallback also keeps what GitHub asked
+//! the person to enter, the user code and the verification URL ([`DeviceShown`]), which the edge's
+//! poll route shows the browser; columns `user_code` and `verification_uri` of migration
+//! `pre_session_provider`.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -44,6 +49,17 @@ pub struct DeviceLogin {
     /// When GitHub's device code expires.
     pub expires_at: SystemTime,
     pub created_at: SystemTime,
+    /// What the person enters at GitHub, kept for a web device login only.
+    pub shown: Option<DeviceShown>,
+}
+
+/// What GitHub asks the person of a device login to enter, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceShown {
+    /// The user code the person enters.
+    pub user_code: String,
+    /// The page the person enters it on.
+    pub verification_uri: String,
 }
 
 impl fmt::Debug for DeviceLogin {
@@ -58,6 +74,7 @@ impl fmt::Debug for DeviceLogin {
             .field("next_poll_at", &self.next_poll_at)
             .field("expires_at", &self.expires_at)
             .field("created_at", &self.created_at)
+            .field("shown", &self.shown)
             .finish_non_exhaustive()
     }
 }
@@ -66,7 +83,7 @@ impl fmt::Debug for DeviceLogin {
 macro_rules! columns {
     () => {
         "handle_hash, provider, client_kind, host, sealed_code, nonce, interval_us, \
-         next_poll_at, expires_at, created_at"
+         next_poll_at, expires_at, created_at, user_code, verification_uri"
     };
 }
 
@@ -75,7 +92,7 @@ const INSERT: &str = concat!(
     "INSERT INTO mintswarm.device_logins (",
     columns!(),
     ") VALUES ($1::bytea, $2::text, $3::text, $4::text, $5::bytea, $6::bytea, $7::bigint, \
-     $8::timestamptz, $9::timestamptz, $10::timestamptz)"
+     $8::timestamptz, $9::timestamptz, $10::timestamptz, $11::text, $12::text)"
 );
 
 /// The device login of handle hash `$1`.
@@ -129,6 +146,8 @@ pub async fn insert(tx: &PgTx, login: &DeviceLogin) -> Result<(), AuthStoreError
                 &login.next_poll_at,
                 &login.expires_at,
                 &login.created_at,
+                &login.shown.as_ref().map(|shown| &shown.user_code),
+                &login.shown.as_ref().map(|shown| &shown.verification_uri),
             ],
         )
         .await?;
@@ -212,5 +231,12 @@ fn device_login(row: &Row) -> Result<DeviceLogin, AuthStoreError> {
         next_poll_at: row.get(7),
         expires_at: row.get(8),
         created_at: row.get(9),
+        shown: match (row.get::<_, Option<String>>(10), row.get(11)) {
+            (Some(user_code), Some(verification_uri)) => Some(DeviceShown {
+                user_code,
+                verification_uri,
+            }),
+            _ => None,
+        },
     })
 }
