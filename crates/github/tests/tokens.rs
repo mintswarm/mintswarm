@@ -13,7 +13,7 @@ use std::time::Duration;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use mintswarm_domain::ids::InstallationId;
 use mintswarm_github::{
-    AppConfig, Clock, Permissions, RetryPolicy, TokenClient, TokenError,
+    AppConfig, Clock, Permissions, RetryPolicy, TokenClient, TokenError, Workflows,
     plane_installation_permissions,
 };
 use mintswarm_proto::runner::v1::credential_request::Binding;
@@ -839,55 +839,81 @@ async fn a_non_positive_installation_id_is_refused_before_any_request() {
 }
 
 #[tokio::test]
-async fn each_binding_maps_to_exactly_its_permission_and_never_workflows() {
+async fn for_binding_adds_workflows_write_to_a_push_only_when_it_changes_workflows() {
     let rev = |c: char| c.to_string().repeat(40);
+    let fetch = Binding::Fetch(FetchBinding {});
+    let push = Binding::Push(PushBinding {
+        branch: String::from("mintswarm/1389-token-mint"),
+        commit: rev('a'),
+        expected_remote_head: None,
+        changes_bundle_sha256: "0".repeat(64),
+    });
+    let open = Binding::OpenPullRequest(OpenPullRequestBinding {
+        head_branch: String::from("mintswarm/1389-token-mint"),
+        base_branch: String::from("master"),
+        head_commit: rev('b'),
+    });
     let cases = [
         (
-            Binding::Fetch(FetchBinding {}),
+            &fetch,
+            Workflows::Unchanged,
+            contents_read(),
             serde_json::json!({"contents": "read"}),
         ),
         (
-            Binding::Push(PushBinding {
-                branch: String::from("mintswarm/1389-token-mint"),
-                commit: rev('a'),
-                expected_remote_head: None,
-                changes_bundle_sha256: "0".repeat(64),
-            }),
+            &fetch,
+            Workflows::Changed,
+            contents_read(),
+            serde_json::json!({"contents": "read"}),
+        ),
+        (
+            &push,
+            Workflows::Unchanged,
+            contents_write(),
             serde_json::json!({"contents": "write"}),
         ),
         (
-            Binding::OpenPullRequest(OpenPullRequestBinding {
-                head_branch: String::from("mintswarm/1389-token-mint"),
-                base_branch: String::from("master"),
-                head_commit: rev('b'),
-            }),
+            &push,
+            Workflows::Changed,
+            Permissions::write(["contents", "workflows"]),
+            serde_json::json!({"contents": "write", "workflows": "write"}),
+        ),
+        (
+            &open,
+            Workflows::Unchanged,
+            Permissions::write(["pull_requests"]),
+            serde_json::json!({"pull_requests": "write"}),
+        ),
+        (
+            &open,
+            Workflows::Changed,
+            Permissions::write(["pull_requests"]),
             serde_json::json!({"pull_requests": "write"}),
         ),
     ];
-    assert_eq!(Permissions::for_binding(&cases[0].0), contents_read());
-    assert_eq!(Permissions::for_binding(&cases[1].0), contents_write());
-    assert_eq!(
-        Permissions::for_binding(&cases[2].0),
-        Permissions::write(["pull_requests"])
-    );
 
     let setup = setup().await;
-    for (index, (binding, expected)) in cases.iter().enumerate() {
+    for (index, (binding, workflows, permissions, expected)) in cases.iter().enumerate() {
+        assert_eq!(&Permissions::for_binding(binding, *workflows), permissions);
         script_installation_mint(&setup.server, TOKEN, Some(OURS));
+        // A fresh installation per case, so no case is answered from another's cached token.
         setup
             .client
             .token_for_installation(
-                &installation(4242),
+                &installation(4242 + i64::try_from(index).unwrap()),
                 "mintswarm",
                 "mintswarm",
-                &Permissions::for_binding(binding),
+                &Permissions::for_binding(binding, *workflows),
             )
             .await
             .unwrap();
         let requests = setup.server.requests();
         let body: serde_json::Value = serde_json::from_str(&requests[index].body).unwrap();
         assert_eq!(&body["permissions"], expected);
-        assert!(body["permissions"].get("workflows").is_none());
+        let granted = body["permissions"].get("workflows").is_some();
+        let pushes_a_change =
+            matches!(binding, Binding::Push(_)) && *workflows == Workflows::Changed;
+        assert_eq!(granted, pushes_a_change, "case {index}");
     }
 }
 

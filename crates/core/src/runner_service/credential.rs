@@ -5,7 +5,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use mintswarm_domain::project::{AppRole, ProjectRecord};
-use mintswarm_github::{Permissions, TokenClient};
+use mintswarm_github::{Permissions, TokenClient, Workflows};
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::runner::v1::credential_request::Binding;
 use mintswarm_proto::runner::v1::credential_target::Place;
@@ -171,7 +171,7 @@ async fn resolve_and_mint(
         }
     };
     let (owner, name) = repository.split_once('/').unwrap_or((repository, ""));
-    let permissions = Permissions::for_binding(binding);
+    let permissions = Permissions::for_binding(binding, Workflows::Unchanged);
     let token = client
         .token_for_installation(&installation.id, owner, name, &permissions)
         .await
