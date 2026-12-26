@@ -4,7 +4,8 @@
 //! the real `reconcile` and `reconcile_pull` handlers on a plane executor, which fill the
 //! work-item DAG from jobs the test enqueues itself. It then serves the API with `serve::host`
 //! and lists the items, gets one, and lists the open pull requests, over the generated tonic
-//! client and over HTTP JSON, through clients that hold nothing but the listener's address.
+//! client and over HTTP JSON, through clients that hold nothing but the listener's address,
+//! and, since no login provider is served, gets the watch's `GetServerInfo` without a session.
 //! A second test hosts a Postgres watch log on the same database, subscribes over gRPC until
 //! caught up, fills the DAG, and receives the `plane.item_changed` and `plane.pull_changed`
 //! events the handlers appended, through the head follower alone. A third hosts the Control
@@ -16,7 +17,7 @@
 //! draft over gRPC and over HTTP JSON, which is refused with its findings. A fifth hosts the
 //! same services with a token login provider and shows, over gRPC on the bound socket, that
 //! `AuthService`'s `ListProviders` answers without a session and its `GetSession` without one is
-//! `UNAUTHENTICATED`.
+//! `UNAUTHENTICATED`, as are the watch's `GetServerInfo`, `ListWatchEvents` and `Subscribe`.
 
 use std::process::{Command, Stdio};
 
@@ -110,7 +111,10 @@ mod pg_tests {
     };
     use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
     use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
-    use mintswarm_proto::watch::v1::{MarkKind, SubscribeRequest, WatchFilter, subscribe_response};
+    use mintswarm_proto::watch::v1::{
+        GetServerInfoRequest, ListWatchEventsRequest, MarkKind, SubscribeRequest, WatchFilter,
+        subscribe_response,
+    };
     use mintswarm_server::serve::{ApiListener, api_services, host};
     use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind};
     use prost_reflect::DynamicMessage;
@@ -521,6 +525,7 @@ mod pg_tests {
                 GitHost::default(),
                 no_filers(),
                 &BTreeMap::new(),
+                None,
             )
         };
         let hosted = tokio::spawn(host(
@@ -535,6 +540,16 @@ mod pg_tests {
 
         let (grpc_items, grpc_item, grpc_pulls) = over_grpc(addr).await;
         let (http_items, http_item, http_pulls) = over_http(addr).await;
+        // No login provider is served, so the watch needs no session.
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        WatchServiceClient::new(channel)
+            .get_server_info(GetServerInfoRequest {})
+            .await
+            .expect("GetServerInfo is answered without a session");
         receiver.close_queue();
         tokio::time::timeout(DEADLINE, hosted)
             .await
@@ -801,6 +816,7 @@ mod pg_tests {
                 GitHost::default(),
                 no_filers(),
                 &providers,
+                None,
             )
         };
         let hosted = tokio::spawn(host(
@@ -818,6 +834,7 @@ mod pg_tests {
             .connect()
             .await
             .expect("the API listener accepts connections");
+        let mut watch = WatchServiceClient::new(channel.clone());
         let mut client = AuthServiceClient::new(channel);
         let providers = client
             .list_providers(ListProvidersRequest {})
@@ -835,6 +852,19 @@ mod pg_tests {
             .await
             .expect_err("GetSession needs a session");
         assert_eq!(refused.code(), Code::Unauthenticated);
+        // A login provider is served, so every watch RPC needs a session too.
+        let refused = [
+            watch.get_server_info(GetServerInfoRequest {}).await.err(),
+            watch
+                .list_watch_events(ListWatchEventsRequest::default())
+                .await
+                .err(),
+            watch.subscribe(SubscribeRequest::default()).await.err(),
+        ];
+        for status in refused {
+            let status = status.expect("the watch RPC needs a session");
+            assert_eq!(status.code(), Code::Unauthenticated, "{status:?}");
+        }
 
         receiver.close_queue();
         tokio::time::timeout(DEADLINE, hosted)
@@ -863,6 +893,7 @@ mod pg_tests {
                 GitHost::default(),
                 no_filers(),
                 &BTreeMap::new(),
+                None,
             )
         };
         let hosted = tokio::spawn(host(
@@ -1020,6 +1051,7 @@ mod pg_tests {
                 GitHost::default(),
                 no_filers(),
                 &BTreeMap::new(),
+                None,
             )
         };
         let hosted = tokio::spawn(host(

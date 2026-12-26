@@ -16,16 +16,22 @@ workspace = true
 test-fixtures = []
 
 [dependencies]
+# Inflates the zlib streams of a changes bundle's pack, in `bundle`.
+flate2 = { workspace = true, features = ["zlib-rs"] }
 jsonschema = { workspace = true }
 jsonschema-regex = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+# The SHA-1 object ids and pack checksum of a changes bundle, in `bundle`.
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 # The subscriber that writes a process's log of warnings.
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Temporary repositories for the git-built bundle fixtures of `tests/bundle.rs`.
+tempfile = { workspace = true }
 toml = { workspace = true }
 yaml-rust2 = { workspace = true }
 

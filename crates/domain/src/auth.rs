@@ -274,6 +274,21 @@ pub struct Session {
     pub admitted_at: Option<SystemTime>,
     /// False for token-provider sessions.
     pub interactive: bool,
+    /// The admission facts of a github session, which per-request admission checks again;
+    /// `None` for a session of another provider kind.
+    pub github: Option<GitHubSessionFacts>,
+}
+
+/// What a github login provider admitted a session on, kept with the session so that each
+/// request can check admission again once the user token is gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubSessionFacts {
+    /// The GitHub numeric user id, the role reads' key.
+    pub user: GitHubUserId,
+    /// The GitHub login at the login, which the login list and the role reads use.
+    pub login: String,
+    /// The organisation whose membership admitted the session, when one did.
+    pub organisation: Option<String>,
 }
 
 /// The outcome of an action.

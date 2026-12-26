@@ -36,9 +36,9 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    ApiListener, Keeper, KeeperError, Lost, Report, ServeError, ServeSettings,
-    check_development_runner, development_listen, host, host_when_open, load_keeper, needs_keeper,
-    router, routes, run, spawn_trust,
+    ApiListener, GitHubLoginError, Keeper, KeeperError, Lost, Report, ServeError, ServeSettings,
+    check_development_runner, development_listen, github_login, host, host_when_open, load_keeper,
+    needs_keeper, router, routes, run, spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -150,6 +150,78 @@ fn widgets_config(extra: &str) -> mintswarm_config::PlaneConfig {
         |_| None,
     )
     .expect("the settings load")
+}
+
+/// A github provider entry, under `providers:`.
+const GITHUB_PROVIDER: &str = "providers:
+  github:
+    kind: github
+    admission:
+      organisations: [acme]
+";
+
+/// The sign-in App with a client id, under `apps:`.
+const SIGN_IN_APP: &str = "apps:
+  sign-in:
+    slug: acme
+    id: 103
+    client_id: Iv23liAcme
+";
+
+#[test]
+fn github_login_is_none_without_a_github_provider() {
+    let config = widgets_config("providers:\n  ci:\n    kind: token\n");
+    assert!(
+        github_login(&config, None)
+            .expect("nothing to refuse")
+            .is_none()
+    );
+    let with_app = widgets_config(SIGN_IN_APP);
+    assert!(
+        github_login(&with_app, None)
+            .expect("nothing to refuse")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_github_provider_without_the_sign_in_client_id_is_refused_naming_it() {
+    let config = widgets_config(GITHUB_PROVIDER);
+    let error = github_login(&config, None).expect_err("no client id");
+    assert!(
+        matches!(error, ServeError::GitHubLogin(GitHubLoginError::NoClientId)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("apps.sign-in.client_id"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_github_provider_with_the_sign_in_client_id_builds() {
+    let config = widgets_config(&format!("{GITHUB_PROVIDER}{SIGN_IN_APP}"));
+    let without_keeper = github_login(&config, None)
+        .expect("it builds")
+        .expect("a github provider is served");
+    assert_eq!(without_keeper.users().client_id(), "Iv23liAcme");
+    assert!(
+        without_keeper.served().is_empty(),
+        "without the keeper no role is read"
+    );
+    let tokens = Arc::new(
+        TokenClient::with_app_key(
+            "https://api.github.com",
+            102,
+            mintswarm_github::SecretBytes::new(b"never parsed here".to_vec()),
+            mintswarm_github::Clock::system(),
+        )
+        .expect("the client builds"),
+    );
+    let with_keeper = github_login(&config, Some(&tokens))
+        .expect("it builds")
+        .expect("a github provider is served");
+    assert_eq!(with_keeper.served(), ["acme/widgets".to_owned()]);
 }
 
 #[test]

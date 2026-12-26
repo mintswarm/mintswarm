@@ -2,10 +2,16 @@
 //! login provider, which admits the static login tokens of `login_tokens`.
 //!
 //! The login provider trait, [`AuthProvider`], cannot be a `dyn` object, so the served providers
-//! are the cases of [`ServedProvider`]. Only token-kind entries are served yet; a provider of
-//! another kind is left out, so it is not listed and a login with it is an unknown provider.
-//! Per-request admission, [`LoginProviders::admit`], is a method of the served set rather than of
-//! the trait.
+//! are the cases of [`ServedProvider`]. Token and github entries are served, the github ones only
+//! when the plane has a [`GitHubLogin`] to read GitHub with; an entry left out is not listed, and
+//! a login with it is an unknown provider.
+//!
+//! Per-request admission is a method of the served set rather than of the trait, in two parts.
+//! [`LoginProviders::admit`] is the database part, run in the session check's transaction: a
+//! token session's static login token must still admit it, and a github session is admitted by
+//! its organisation or its login still being listed, or by a fresh cached role that meets the
+//! provider's `role`. When only a role read could admit it, it asks for one, and
+//! [`LoginProviders::admit_remote`] reads the role after that transaction has ended.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,6 +26,8 @@ use mintswarm_proto::auth::v1::{
 };
 
 use super::check::Clock;
+use super::github::{GitHubLogin, GitHubProvider, listed};
+use super::repo_roles::{RefreshError, meets};
 use crate::auth_store::{AuthStoreError, login_tokens};
 use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
 
@@ -106,20 +114,26 @@ impl AuthProvider for TokenProvider {
 pub enum ServedProvider {
     /// A token login provider.
     Token(TokenProvider),
+    /// A github login provider.
+    GitHub(GitHubProvider),
 }
 
 impl ServedProvider {
-    /// Whether the provider takes `credentials` with `CompleteLogin`.
+    /// Whether the provider takes `credentials` with `CompleteLogin`: a github provider takes
+    /// none, since its logins complete by device flow.
     pub fn takes(&self, credentials: &Credentials) -> bool {
         match self {
             Self::Token(_) => matches!(credentials, Credentials::Token(_)),
+            Self::GitHub(_) => false,
         }
     }
 
-    /// Whether the sessions the provider opens are interactive: false for a token provider.
+    /// Whether the sessions the provider opens are interactive: false for a token provider, true
+    /// for a github one, whose person signs in at GitHub.
     pub fn interactive(&self) -> bool {
         match self {
             Self::Token(_) => false,
+            Self::GitHub(_) => true,
         }
     }
 }
@@ -128,6 +142,7 @@ impl AuthProvider for ServedProvider {
     fn id(&self) -> &ProviderId {
         match self {
             Self::Token(provider) => provider.id(),
+            Self::GitHub(provider) => provider.id(),
         }
     }
 
@@ -137,14 +152,28 @@ impl AuthProvider for ServedProvider {
     ) -> Result<begin_login_response::Start, AuthError> {
         match self {
             Self::Token(provider) => provider.begin(request).await,
+            Self::GitHub(provider) => provider.begin(request).await,
         }
     }
 
     async fn complete(&self, request: &CompleteLoginRequest) -> Result<VerifiedSubject, AuthError> {
         match self {
             Self::Token(provider) => provider.complete(request).await,
+            Self::GitHub(provider) => provider.complete(request).await,
         }
     }
+}
+
+/// What the database part of per-request admission found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// The session is admitted.
+    Admitted,
+    /// Only a role read of the served repositories in `missing` could admit the session.
+    NeedsRoleRead {
+        /// The served repositories without a fresh cached role.
+        missing: Vec<String>,
+    },
 }
 
 /// Why a session's login provider no longer admits it.
@@ -159,6 +188,12 @@ pub enum AdmitError {
     /// The session's static login token refuses it.
     #[error("the session's login token refuses it")]
     Token(#[source] LoginTokenRefusal),
+    /// No rule of the session's github provider admits it any more.
+    #[error("the session's github provider no longer admits it")]
+    NotAdmitted,
+    /// Only a role read could admit the session, and it failed; the session is not ended.
+    #[error("the session's role could not be read")]
+    RoleUnavailable,
     /// The auth store failed.
     #[error("the auth store failed")]
     Store(#[source] AuthStoreError),
@@ -179,27 +214,41 @@ pub struct LoginProviders {
 
 impl LoginProviders {
     /// The served providers of `settings`: each token-kind entry, reading `login_tokens` on
-    /// `pool` and judging time by `clock`. Entries of another kind are left out.
+    /// `pool`, and each github entry when `github` is given, reading GitHub with it, all judging
+    /// time by `clock`. Github entries are left out without `github`.
     pub fn new(
         settings: &BTreeMap<ProviderId, ProviderSettings>,
         pool: &Pool,
         clock: &Clock,
+        github: Option<&GitHubLogin>,
     ) -> Self {
         let served = settings
             .iter()
-            .filter_map(|(id, entry)| match entry.kind {
-                ProviderKind::Token => Some((
-                    id.clone(),
-                    Entry {
-                        provider: ServedProvider::Token(TokenProvider::new(
+            .filter_map(|(id, entry)| {
+                let provider = match (&entry.kind, github) {
+                    (ProviderKind::Token, _) => ServedProvider::Token(TokenProvider::new(
+                        id.clone(),
+                        pool.clone(),
+                        clock.clone(),
+                    )),
+                    (ProviderKind::GitHub(admission), Some(login)) => {
+                        ServedProvider::GitHub(GitHubProvider::new(
                             id.clone(),
+                            admission.clone(),
+                            login.clone(),
                             pool.clone(),
                             clock.clone(),
-                        )),
+                        ))
+                    }
+                    (ProviderKind::GitHub(_), None) => return None,
+                };
+                Some((
+                    id.clone(),
+                    Entry {
+                        provider,
                         limits: entry.session_limits,
                     },
-                )),
-                ProviderKind::GitHub(_) => None,
+                ))
             })
             .collect();
         Self { served }
@@ -214,6 +263,11 @@ impl LoginProviders {
                 display_name: id.0.clone(),
             })
             .collect()
+    }
+
+    /// Whether no provider is served.
+    pub fn is_empty(&self) -> bool {
+        self.served.is_empty()
     }
 
     /// The served provider `id`, if there is one.
@@ -231,9 +285,14 @@ impl LoginProviders {
         self.get(id).map(ServedProvider::interactive)
     }
 
-    /// Whether `session`'s provider still admits it at `now`, read in `tx`. For a token provider
-    /// the static login token its identity is bound to must still exist and admit it
-    /// ([`LoginToken::admits`](mintswarm_domain::auth::LoginToken::admits)).
+    /// Whether `session`'s provider still admits it at `now`, as far as the database tells,
+    /// read in `tx`. For a token provider the static login token its identity is bound to must
+    /// still exist and admit it
+    /// ([`LoginToken::admits`](mintswarm_domain::auth::LoginToken::admits)). A github session is
+    /// admitted while the organisation that admitted it is still listed, its login is still
+    /// listed, ignoring ASCII case, or a fresh cached role meets the provider's `role`; when the
+    /// provider has a `role` and some served repository has no fresh cached role, it needs a role
+    /// read ([`Admission::NeedsRoleRead`]), and otherwise it is not admitted.
     ///
     /// # Errors
     ///
@@ -243,7 +302,7 @@ impl LoginProviders {
         tx: &PgTx,
         session: &Session,
         now: std::time::SystemTime,
-    ) -> Result<(), AdmitError> {
+    ) -> Result<Admission, AdmitError> {
         match self.get(&session.provider) {
             None => Err(AdmitError::NotServed),
             Some(ServedProvider::Token(_)) => {
@@ -253,8 +312,69 @@ impl LoginProviders {
                     .ok_or(AdmitError::NoToken)?;
                 token
                     .admits(session.created_at, now)
-                    .map_err(AdmitError::Token)
+                    .map_err(AdmitError::Token)?;
+                Ok(Admission::Admitted)
             }
+            Some(ServedProvider::GitHub(provider)) => {
+                let facts = session.github.as_ref().ok_or(AdmitError::NotAdmitted)?;
+                let admission = provider.admission();
+                let by_organisation = facts
+                    .organisation
+                    .as_ref()
+                    .is_some_and(|organisation| listed(&admission.organisations, organisation));
+                if by_organisation || listed(&admission.logins, &facts.login) {
+                    return Ok(Admission::Admitted);
+                }
+                let Some(threshold) = admission.role else {
+                    return Err(AdmitError::NotAdmitted);
+                };
+                let roles = &provider.login().roles;
+                let cached = roles
+                    .cached(tx, &facts.user, now)
+                    .await
+                    .map_err(AdmitError::Store)?;
+                if cached.iter().any(|(_, role)| meets(*role, threshold)) {
+                    return Ok(Admission::Admitted);
+                }
+                let missing = roles.missing(&cached);
+                if missing.is_empty() {
+                    Err(AdmitError::NotAdmitted)
+                } else {
+                    Ok(Admission::NeedsRoleRead { missing })
+                }
+            }
+        }
+    }
+
+    /// Whether a role read of `missing` admits `session`, after [`LoginProviders::admit`] asked
+    /// for one: it reads outside any transaction, and stores what it read in the RepoRole cache.
+    ///
+    /// # Errors
+    ///
+    /// [`AdmitError::NotAdmitted`] when no role read meets the provider's `role`,
+    /// [`AdmitError::RoleUnavailable`] when a read failed and none admits, and
+    /// [`AdmitError::Store`] when the cache cannot be written.
+    pub async fn admit_remote(
+        &self,
+        session: &Session,
+        missing: &[String],
+    ) -> Result<(), AdmitError> {
+        let Some(ServedProvider::GitHub(provider)) = self.get(&session.provider) else {
+            return Err(AdmitError::NotServed);
+        };
+        let facts = session.github.as_ref().ok_or(AdmitError::NotAdmitted)?;
+        let threshold = provider.admission().role.ok_or(AdmitError::NotAdmitted)?;
+        let login = mintswarm_domain::tracker::Login(facts.login.clone());
+        match provider
+            .login()
+            .roles
+            .refresh(&facts.user, &login, missing, threshold)
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(AdmitError::NotAdmitted),
+            Err(RefreshError::Read(_)) => Err(AdmitError::RoleUnavailable),
+            Err(RefreshError::Store(error)) => Err(AdmitError::Store(error)),
         }
     }
 }

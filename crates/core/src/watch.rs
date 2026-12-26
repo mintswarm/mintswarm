@@ -40,7 +40,9 @@
 //!
 //! [`WatchService`] serves `Subscribe`, `ListWatchEvents`, `GetWatchEvent` and `GetServerInfo`
 //! over a store. `GetWatchEvent` reads one event by its id, as the event after the cursor just
-//! before it.
+//! before it. [`WatchService::with_sessions`] makes every RPC call the session check first, and
+//! an open `Subscribe` stream checks its session again at most every
+//! [`SESSION_RECHECK_INTERVAL`], ending with `UNAUTHENTICATED` when the check refuses it.
 //! `Subscribe` streams wake on a head watch, a `tokio::sync::watch` of the newest stored
 //! event's cursor. The head moves only forward: [`Ingest`] advances it after each committed
 //! append, and [`follow_head`] after each poll of the store, which picks up what other instances
@@ -92,8 +94,8 @@ pub use service::{
 };
 pub use store::{AppendOutcome, Gap, Page, Pruned, StoreFailure, WatchLog};
 pub use subscribe::{
-    HEARTBEAT_DEFAULT_SECONDS, HEARTBEAT_MIN_SECONDS, SUBSCRIBE_STREAMS_MAX,
-    SUBSCRIBE_UNREAD_TIMEOUT,
+    HEARTBEAT_DEFAULT_SECONDS, HEARTBEAT_MIN_SECONDS, SESSION_RECHECK_INTERVAL,
+    SUBSCRIBE_STREAMS_MAX, SUBSCRIBE_UNREAD_TIMEOUT,
 };
 pub use trust::{
     AdmissionLookup, AdmissionSettings, BEE_CONFIG_VAR, ComponentLabels, GitHubTrustSource,

@@ -7,11 +7,12 @@
 //! by their role, as [`APP_ROLE_SUFFIXES`] lists them, each with its SecretStore references
 //! (`apps`), and the settings the SecretStore is opened with, its key source among them
 //! (`secret_store`). Both are checked at load; `serve` opens the SecretStore from `secret_store`
-//! at start, and nothing reads `apps` yet. The installation settings (`installation`: the public
+//! at start, and reads the sign-in App's `client_id` from `apps` for the github login
+//! providers. The installation settings (`installation`: the public
 //! origin, each App role's webhook URL and the config repository), the login providers
 //! (`providers`) and the bootstrap operators (`bootstrap_operators`) are read by the
 //! `installation` module; the start-up webhook warning reads them, and the session check and the
-//! token login provider of `AuthService` read `providers`.
+//! token and github login providers of `AuthService` read `providers`.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password, and the SecretStore key a
@@ -150,7 +151,7 @@ pub struct PlaneConfig {
     /// `approvals`: the plane's approval settings, the defaults when absent.
     pub approvals: ApprovalsSettings,
     /// `apps`: the installation's GitHub Apps by role, empty when absent; a role may be absent.
-    /// Checked at load and not read yet.
+    /// `serve` reads the sign-in App's `client_id` for the github login providers.
     pub apps: BTreeMap<AppRole, AppSettings>,
     /// `secret_store`: the settings the SecretStore is opened with, which `serve` opens it from at
     /// start. Checked at load.
@@ -159,8 +160,8 @@ pub struct PlaneConfig {
     /// with the defaults and derived values filled in.
     pub installation: InstallationSettings,
     /// `providers`: the login providers by id, empty when absent. Checked at load; `serve`
-    /// serves the token-kind entries through `AuthService`, whose session check and token login
-    /// provider read them.
+    /// serves the token and github entries through `AuthService`, whose session check and login
+    /// providers read them, the github ones with the sign-in App's `client_id`.
     pub providers: BTreeMap<ProviderId, ProviderSettings>,
     /// `bootstrap_operators`: the people who may administer the plane before the config
     /// repository's owners do, in the file's order, empty when absent. Checked at load and not
@@ -181,6 +182,9 @@ pub struct AppSettings {
     /// `client_secret`: the entry holding the sign-in App's client secret; only the sign-in App
     /// has one.
     pub client_secret: Option<SecretRef>,
+    /// `client_id`: the sign-in App's OAuth client id, which its device flow starts with; only
+    /// the sign-in App has one.
+    pub client_id: Option<String>,
     /// `webhook_secret`: the entry holding the App's webhook secret, when it has one.
     pub webhook_secret: Option<SecretRef>,
 }
@@ -353,7 +357,8 @@ struct Override {
 /// An `apps` entry is a mapping of `slug` (a non-empty string) and `id` (a positive integer),
 /// both required, and SecretStore references, each a non-empty string: `private_key`, required
 /// for `bee` and `keeper` and refused for `sign-in`, `client_secret`, allowed only for
-/// `sign-in`, and `webhook_secret`, optional for every role. `secret_store.key` is a key-store
+/// `sign-in`, and `webhook_secret`, optional for every role. A `sign-in` entry may also hold
+/// `client_id`, the App's OAuth client id, a non-empty string. `secret_store.key` is a key-store
 /// entry, a mapping of `store` (one of the [`KeyStore`] names), `service` and `account` (names
 /// key stores accept), all required; it is required itself unless [`SECRET_STORE_KEY_ENV`] gives
 /// the key, which then wins over it. The file's `secret_store`, its `key` entry included, is
@@ -590,7 +595,7 @@ fn app(value: &Value, path: &Path, role: AppRole) -> Result<AppSettings, Error> 
         ));
     }
     let keys: &[&str] = if signs_in {
-        &["slug", "id", "client_secret", "webhook_secret"]
+        &["slug", "id", "client_id", "client_secret", "webhook_secret"]
     } else {
         &["slug", "id", "private_key", "webhook_secret"]
     };
@@ -611,6 +616,16 @@ fn app(value: &Value, path: &Path, role: AppRole) -> Result<AppSettings, Error> 
             &path.key("private_key"),
         )?)
     };
+    let client_id = match map.get("client_id") {
+        None => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(_) => {
+            return Err(Error::schema(
+                &path.key("client_id"),
+                "must be a non-empty string",
+            ));
+        }
+    };
     let optional = |key: &str| {
         map.get(key)
             .map(|value| secret_ref(value, &path.key(key)))
@@ -621,6 +636,7 @@ fn app(value: &Value, path: &Path, role: AppRole) -> Result<AppSettings, Error> 
         id,
         private_key,
         client_secret: optional("client_secret")?,
+        client_id,
         webhook_secret: optional("webhook_secret")?,
     })
 }
