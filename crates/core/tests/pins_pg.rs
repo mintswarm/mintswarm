@@ -76,6 +76,12 @@ const PROGRAM_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261214110018_pin_program.down.sql");
 const POLICY_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261220101921_pin_policy.up.sql");
+/// The item rules, which belong to the pins, so they go before [`DOWN`] and come back last.
+const ITEM_RULES_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
+const ITEM_RULES_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261226113634_item_permission_rules.down.sql"
+);
 
 /// The path of the pipeline document the program tests put.
 const PIPELINE: &str = ".mintswarm/pipelines/p.yaml";
@@ -1182,7 +1188,7 @@ async fn the_pins_migration_reverts_and_applies_again() {
         setup
             .admin
             .batch_execute(&format!(
-                "SET search_path TO mintswarm; BEGIN; {DOWN} COMMIT;"
+                "SET search_path TO mintswarm; BEGIN; {ITEM_RULES_DOWN} {DOWN} COMMIT;"
             ))
             .await
             .expect("the down migration applies");
@@ -1194,7 +1200,8 @@ async fn the_pins_migration_reverts_and_applies_again() {
         setup
             .admin
             .batch_execute(&format!(
-                "SET search_path TO mintswarm; BEGIN; {UP} {PROGRAM_UP} {POLICY_UP} COMMIT;"
+                "SET search_path TO mintswarm; BEGIN; {UP} {PROGRAM_UP} {POLICY_UP} \
+                 {ITEM_RULES_UP} COMMIT;"
             ))
             .await
             .expect("the up migration applies");
