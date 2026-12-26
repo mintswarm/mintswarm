@@ -6,6 +6,11 @@
 //!
 //! [`build_policy`] builds the [`Policy`] of a project's agents from their capabilities, the
 //! [`Ceiling`] and the grant files, and [`Policy::decide`] judges one tool call against it.
+//!
+//! A permission request's command is an [`AskedCommand`]. [`offers`] and [`answer_rule`] are the
+//! answer table: what a person is offered and the item rule each answer becomes. [`narrow`]
+//! checks an allow similar's narrowed prefix, and [`raw_allow_refusal`] is the raw-allow test,
+//! which reads an unclassified command with the shell [`parse`]r.
 //! Nothing here does I/O: the caller reads the documents and resolves the paths.
 
 /// Implements serde for a document type that derives it with `#[serde(remote = "Self")]`, so that
@@ -49,6 +54,7 @@ macro_rules! read_from_mapping {
     };
 }
 
+mod answer;
 mod build;
 mod call;
 mod ceiling;
@@ -56,11 +62,16 @@ mod decide;
 mod glob;
 mod lexer;
 mod matcher;
+mod narrow;
 pub mod parse;
 mod policy;
+mod raw_allow;
 mod rule;
 mod shell;
 
+pub use answer::{
+    AllowOffer, AnswerRefusal, AskedCommand, AskedText, Offers, PersonAnswer, answer_rule, offers,
+};
 pub use build::{BuildError, BuildProblem, DeclaredCapabilities, PolicyBuild, build_policy};
 pub use call::{
     CommandDigest, CommandReading, Harness, ItemRule, ItemRuleTarget, ResolvedPath, SearchUse,
@@ -74,8 +85,10 @@ pub use lexer::{
     Redirection, RedirectionOperator, ShellCommands, SimpleCommand, Unclassified, Word, lex,
 };
 pub use matcher::{BadMatcher, Matcher};
+pub use narrow::{NarrowRefusal, narrow};
 pub use parse::{ParseRefusal, Script, parse};
 pub use policy::{AgentPolicy, AllowConflict, DenyRule, Policy, PolicyRule};
+pub use raw_allow::{RAW_ALLOW_COMMANDS, raw_allow_refusal};
 pub use rule::{CeilingFile, Effect, GrantFile, Rule, RuleSource, UnreadableFile};
 pub use shell::ShellMatcher;
 
