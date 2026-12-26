@@ -1,7 +1,7 @@
 //! The credential handler: a runner's request for a credential for a target and an intention,
 //! answered from the project record with a bee installation token narrowed to the intention, or
-//! with the reason it is refused, and the push check a fenced push to a code repository goes
-//! through.
+//! with the reason it is refused, and the push check a fenced push to a code repository or a
+//! location goes through.
 
 use std::future::Future;
 use std::time::{Duration, UNIX_EPOCH};
@@ -14,7 +14,7 @@ use mintswarm_proto::runner::v1::credential_request::Binding;
 use mintswarm_proto::runner::v1::credential_target::Place;
 use mintswarm_proto::runner::v1::{
     Credential, CredentialDenialReason, CredentialFence, CredentialRequest, CredentialResponse,
-    Denied, PushBinding, credential_response,
+    Denied, LocationRole, PushBinding, credential_response,
 };
 use tracing::Instrument as _;
 
@@ -47,8 +47,8 @@ pub(super) mod sealed {
     pub trait Sealed {}
 }
 
-/// Whether a fenced push to a code repository changes `.github/workflows/`, or why it is
-/// refused. It is sealed: [`BundleBinding`](super::BundleBinding) is the authenticated check,
+/// Whether a fenced push to a code repository or a location changes `.github/workflows/`, or
+/// why it is refused. It is sealed: [`BundleBinding`](super::BundleBinding) is the authenticated check,
 /// and the development service's [`Unchecked`](super::development::Unchecked), which only that
 /// service can build, reads nothing.
 ///
@@ -96,8 +96,8 @@ pub(super) mod sealed {
 /// }
 /// ```
 pub trait PushCheck: sealed::Sealed + Send + Sync {
-    /// Whether the push `push` under `fence`, to the code repository `owner/name` of project
-    /// `project`, changes `.github/workflows/`, or why it is refused.
+    /// Whether the push `push` under `fence`, to the code repository or location repository
+    /// `owner/name` of project `project`, changes `.github/workflows/`, or why it is refused.
     fn workflows(
         &self,
         project: &ProjectId,
@@ -109,21 +109,25 @@ pub trait PushCheck: sealed::Sealed + Send + Sync {
 }
 
 /// The answer to the credential request `request`, under its own `request_id`, for the project
-/// `record`, minted with `tokens`, a fenced push to a code repository checked by `pushes`. The
-/// stream's receive check has already refused a request without a target, a place or an
-/// intention, or with a malformed repo key. The rules apply in this order:
+/// `record`, minted with `tokens`, a fenced push to a code repository or a location checked by
+/// `pushes`. The stream's receive check has already refused a request without a target, a place
+/// or an intention, with a malformed repo key, or with a location naming no known role. The
+/// rules apply in this order:
 ///
-/// 1. A `repo_key` the record does not name, or a request with no place or no intention, is
-///    refused with `UNKNOWN_TARGET`; a `repo_key` the record names
+/// 1. A `repo_key` the record does not name, a location naming no known role, or a request with
+///    no place or no intention, is refused with `UNKNOWN_TARGET`; a `repo_key` the record names
 ///    resolves to that code repository's host, repository and installation, as the memory store
-///    resolves to its own.
+///    resolves to its own and the definitions or settings location to its own, whether or not
+///    its repository is a code repository. A settings target always resolves, since the record
+///    always names a settings location, and a location's installation is always among the
+///    record's installations, since the record refuses one that is not.
 /// 2. A target that names no installation, or one that is not among the record's
 ///    installations on the target's host, is refused with `NO_INSTALLATION`.
 /// 3. An installation whose role is not `bee` (`keeper`, `sign-in` or none) is refused with
 ///    `POLICY`.
-/// 4. A push to a code repository with a fence goes through `pushes`, once the plane has a bee
-///    token client (rule 6), and `pushes` answers whether it changes `.github/workflows/` or
-///    refuses it with its reason. A push without a fence, every push to the memory store, a
+/// 4. A push to a code repository or a location with a fence goes through `pushes`, once the
+///    plane has a bee token client (rule 6), and `pushes` answers whether it changes
+///    `.github/workflows/` or refuses it with its reason. A push without a fence, every push to the memory store, a
 ///    fetch and an open pull request never reach it, and are found to change nothing.
 /// 5. Otherwise a token is minted from that installation for the target's repository only,
 ///    with [`Permissions::for_binding`] of the intention and that finding, so only a push found
@@ -134,10 +138,10 @@ pub trait PushCheck: sealed::Sealed + Send + Sync {
 /// 7. A granted credential carries the token, its expiry and the permissions GitHub granted.
 ///
 /// The request's fence is still trusted: the stale-fence refusal belongs to the authenticated
-/// credential service. A fenced push to a code repository goes through the push check, which in
-/// development mode reads no bundle. One `credential` span records the target, the intention and
-/// the outcome, `granted` or the refusal's reason, and nothing else; no token, request or reply
-/// is logged.
+/// credential service. A fenced push to a code repository or a location goes through the push
+/// check, which in development mode reads no bundle. One `credential` span records the target,
+/// the intention and the outcome, `granted` or the refusal's reason, and nothing else; no token,
+/// request or reply is logged.
 pub async fn answer<P: PushCheck>(
     record: &ProjectRecord,
     request: &CredentialRequest,
@@ -227,6 +231,23 @@ async fn resolve_and_mint<P: PushCheck>(
                 store.installation_id.as_ref(),
             )
         }
+        Place::Location(target) => {
+            let location = match LocationRole::try_from(target.role) {
+                Ok(LocationRole::Definitions) => record.definitions(),
+                Ok(LocationRole::Settings) => record.settings(),
+                Ok(LocationRole::Unspecified) | Err(_) => {
+                    return refuse(
+                        CredentialDenialReason::UnknownTarget,
+                        "the location target names no known role",
+                    );
+                }
+            };
+            (
+                location.host,
+                location.repository.as_str(),
+                location.installation_id.as_ref(),
+            )
+        }
     };
     let Some(installation_id) = installation_id else {
         return refuse(
@@ -261,7 +282,7 @@ async fn resolve_and_mint<P: PushCheck>(
     };
     let (owner, name) = repository.split_once('/').unwrap_or((repository, ""));
     let workflows = match (place, fence, binding) {
-        (Place::RepoKey(_), Some(fence), Binding::Push(push)) => {
+        (Place::RepoKey(_) | Place::Location(_), Some(fence), Binding::Push(push)) => {
             pushes
                 .workflows(record.id(), fence, push, owner, name)
                 .await?
@@ -290,12 +311,18 @@ async fn resolve_and_mint<P: PushCheck>(
     })
 }
 
-/// The target as the span names it: `memory_store`, `repo_key:<key>`, or `none` when the
-/// request names no place.
+/// The target as the span names it: `memory_store`, `repo_key:<key>`, `location:definitions`,
+/// `location:settings`, `location:unknown` for a location naming no known role, or `none` when
+/// the request names no place.
 fn target_name(place: Option<&Place>) -> String {
     match place {
         Some(Place::RepoKey(key)) => format!("repo_key:{key}"),
         Some(Place::MemoryStore(_)) => "memory_store".to_owned(),
+        Some(Place::Location(target)) => match LocationRole::try_from(target.role) {
+            Ok(LocationRole::Definitions) => "location:definitions".to_owned(),
+            Ok(LocationRole::Settings) => "location:settings".to_owned(),
+            Ok(LocationRole::Unspecified) | Err(_) => "location:unknown".to_owned(),
+        },
         None => "none".to_owned(),
     }
 }

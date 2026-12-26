@@ -33,9 +33,9 @@
 //! resolves the target in the project record, then the target's installation, which must have
 //! the bee role, and mints a token from that installation for the target's repository only,
 //! narrowed to the intention's permissions; see its doc for the order of its refusals. A fenced
-//! push to a code repository first goes through its [`PushCheck`]: [`BundleBinding`] binds it to
-//! the changes bundle its attempt put and finds whether it changes `.github/workflows/`, which
-//! alone grants `workflows: write`. The development service's
+//! push to a code repository or a location first goes through its [`PushCheck`]:
+//! [`BundleBinding`] binds it to the changes bundle its attempt put and finds whether it changes
+//! `.github/workflows/`, which alone grants `workflows: write`. The development service's
 //! [`Unchecked`](development::Unchecked) reads no bundle, so there such a push is minted as an
 //! unfenced push is, `contents: write` and never `workflows`.
 
