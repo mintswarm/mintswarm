@@ -1134,12 +1134,13 @@ async fn fenced_fetch_and_open_pull_request_are_minted_as_before_and_the_span_ho
     assert_eq!(blobs.reads(), 0);
     assert!(keeper_github.requests().is_empty());
 
-    // A bound push, whose whole-history bundle needs no read beyond the keeper's mint.
+    // A bound push whose whole-history bundle has no prerequisites and no lease: nothing to
+    // compare with, so the keeper mints nothing and GitHub is read for nothing. The keeper's
+    // GitHub has no reply scripted, so a mint would fail and refuse the push.
     let git = Git::new();
     let pushed = git.commit(&[("README.md", "one\n")], "first");
     let sha256 = blobs.keep(&git.bundle(BRANCH, &pushed, None)).await;
     records.put(&sha256);
-    script_keeper(&keeper_github);
     script_token(&bee_github, BEE_SECRET, CODE, r#"{"contents": "write"}"#);
     let response = answer(
         &project(),
@@ -1153,6 +1154,7 @@ async fn fenced_fetch_and_open_pull_request_are_minted_as_before_and_the_span_ho
         permissions(&["contents: write"])
     );
     assert_eq!(records.0.lookups(), 1);
+    assert!(keeper_github.requests().is_empty());
 
     // Other tests' credential spans may still be open, their outcome not yet recorded.
     let spans = capture.span_fields("credential");

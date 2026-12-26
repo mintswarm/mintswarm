@@ -5,10 +5,12 @@
 //! [`BundleBinding`] looks up the `bundle` record of the project that the fence's attempt put
 //! under the push's `changes_bundle_sha256` ([`BundleRecords`]), reads its bytes from the
 //! [`BlobStore`], and reads them as a [`ChangesBundle`], whose ref and commit must be the push's
-//! branch and commit. It then mints a keeper token for the target repository with
-//! [`GitHubRepoReads::permissions`] only, and compares `.github/workflows/` at the bundle's
-//! commit with each of the bundle's prerequisites, then with the push's `expected_remote_head`,
-//! reading the objects the bundle lacks from GitHub. The first difference ends the check.
+//! branch and commit. A bundle with no prerequisites, pushed with no `expected_remote_head`, has
+//! nothing to compare with and changes nothing, with no token minted. Otherwise the check mints
+//! a keeper token for the target repository with [`GitHubRepoReads::permissions`] only, and
+//! compares `.github/workflows/` at the bundle's commit with each of the bundle's prerequisites,
+//! then with the push's `expected_remote_head`, reading the objects the bundle lacks from
+//! GitHub. The first difference ends the check.
 //!
 //! Anything the check finds against the push, a mint the keeper cannot make and an object it
 //! cannot read included, refuses the push with `NOT_BOUND`; a records or blob store that fails to
@@ -248,6 +250,10 @@ impl<R: BundleRecords, B: BlobStore> BundleBinding<R, B> {
                 "the plane cannot name the workflows path".to_owned(),
             ));
         };
+        if bundle.prerequisites().is_empty() && push.expected_remote_head.is_none() {
+            // Nothing to compare with: no read, so no keeper token either.
+            return Ok(Workflows::Unchanged);
+        }
         let token = self
             .keeper
             .token(owner, name, &GitHubRepoReads::permissions())
