@@ -14,14 +14,15 @@
       "id": "q1",
       "kind": "QUESTION_KIND_RECOMMENDED",
       "question": "Which crate holds the accessors?",
-      "why": "Every reader of the chosen options imports them.",
+      "why": "Every reader of the selected options imports them.",
       "shape": "QUESTION_SHAPE_ONE",
       "options": [
         {
           "id": "a",
           "label": "proto",
           "consequence": "They sit beside the checks.",
-          "recommended": 80
+          "recommended": 80,
+          "selected": true
         },
         {
           "id": "b",
@@ -31,16 +32,13 @@
         }
       ],
       "recommendation": {
-        "choice": [
-          "a"
-        ],
         "reason": "The checks read them too."
       }
     },
     {
       "id": "q2",
       "kind": "QUESTION_KIND_RECOMMENDED",
-      "question": "Which readers move onto the chosen options?",
+      "question": "Which readers move onto the selected options?",
       "why": "Each one changes in the same PR.",
       "shape": "QUESTION_SHAPE_SEVERAL",
       "options": [
@@ -48,7 +46,8 @@
           "id": "a",
           "label": "The renderer",
           "consequence": "Its answers come from the options.",
-          "recommended": 60
+          "recommended": 60,
+          "selected": true
         },
         {
           "id": "b",
@@ -61,14 +60,11 @@
           "id": "c",
           "label": "The checks",
           "consequence": "The rating rule reads them.",
-          "recommended": 70
+          "recommended": 70,
+          "selected": true
         }
       ],
       "recommendation": {
-        "choice": [
-          "c",
-          "a"
-        ],
         "reason": "Both read the ratings."
       }
     },
@@ -83,7 +79,8 @@
           "id": "yes",
           "label": "Yes",
           "consequence": "The ratings show.",
-          "recommended": 90
+          "recommended": 90,
+          "selected": true
         },
         {
           "id": "no",
@@ -93,9 +90,6 @@
         }
       ],
       "recommendation": {
-        "choice": [
-          "yes"
-        ],
         "reason": "The ratings would otherwise be lost."
       }
     },

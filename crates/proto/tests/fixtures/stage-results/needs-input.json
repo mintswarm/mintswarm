@@ -35,10 +35,22 @@
       "question": "Are trailing comments allowed?",
       "why": "Changes the parser's grammar.",
       "shape": "QUESTION_SHAPE_YES_NO",
+      "options": [
+        {
+          "id": "yes",
+          "label": "Allowed",
+          "consequence": "Values may end in a comment.",
+          "recommended": 85,
+          "selected": true
+        },
+        {
+          "id": "no",
+          "label": "Rejected",
+          "consequence": "A comment is a violation.",
+          "recommended": 15
+        }
+      ],
       "recommendation": {
-        "choice": [
-          "yes"
-        ],
         "reason": "stages.md already uses them"
       }
     },
@@ -52,25 +64,26 @@
         {
           "id": "claude",
           "label": "Claude Code",
-          "consequence": "Records stream-json."
+          "consequence": "Records stream-json.",
+          "recommended": 90,
+          "selected": true
         },
         {
           "id": "codex",
           "label": "Codex",
           "consequence": "Records its event log.",
-          "tradeOff": "Its format changes often."
+          "tradeOff": "Its format changes often.",
+          "recommended": 55,
+          "selected": true
         },
         {
           "id": "none",
           "label": "Neither",
-          "consequence": "Tests use hand-written replies."
+          "consequence": "Tests use hand-written replies.",
+          "recommended": 5
         }
       ],
       "recommendation": {
-        "choice": [
-          "claude",
-          "codex"
-        ],
         "reason": "Both run stages today."
       },
       "references": [
@@ -89,7 +102,8 @@
       "shape": "QUESTION_SHAPE_OPEN",
       "recommendation": {
         "answer": "result_block",
-        "reason": "It matches the stage's wording."
+        "reason": "It matches the stage's wording.",
+        "confidence": 40
       }
     }
   ]
