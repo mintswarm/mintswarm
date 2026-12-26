@@ -46,10 +46,12 @@ use tonic::transport::server::TcpIncoming;
 
 use crate::watch::GRPC_KEEPALIVE;
 
+pub mod bundle_binding;
 pub mod credential;
 pub mod development;
 
-pub use credential::{BeeTokens, answer};
+pub use bundle_binding::{BundleBinding, BundleRecords, MemoryBundleRecords, PgBundleRecords};
+pub use credential::{BeeTokens, PushCheck, answer};
 pub use development::{DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, stopped};
 
 /// The remote of the repository `repository` (`owner/name`) on `host`, as the runner clones it:
