@@ -9,8 +9,8 @@ use mintswarm_domain::auth::{
     ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, DEFAULT_ADMIN_WINDOW,
     GitHubLink, GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding,
     LoginToken, LoginTokenRefusal, ONE_TIME_LIFETIME, OneTimeRefusal, OwnershipChanges, PreSession,
-    PreSessionPurpose, RETURN_TO_MAX_LEN, ReturnTo, ReturnToRefusal, SecretRef, Session, SessionInvalid, SessionLimits, TokenHash,
-    absolute_expiry,
+    PreSessionPurpose, RETURN_TO_MAX_LEN, ReturnTo, ReturnToRefusal, SecretRef, Session,
+    SessionInvalid, SessionLimits, TokenHash, absolute_expiry,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
