@@ -1,11 +1,14 @@
 //! The relaxed development `RunnerService`: one project, no registry, and no writes but the
 //! pushed heads runners report; see the parent module's "The development service".
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
+use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
+use mintswarm_github::Workflows;
 use mintswarm_proto::check::Receive as _;
 use mintswarm_proto::runner::v1::runner_service_server::RunnerService;
 use mintswarm_proto::runner::v1::{
@@ -16,6 +19,7 @@ use mintswarm_proto::runner::v1::{
     SessionTimings, StatBlobsRequest, StatBlobsResponse, claim_result, connect_request,
     connect_response, hello_ack,
 };
+use mintswarm_proto::runner::v1::{CredentialFence, PushBinding};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::watch;
 use tonic::codegen::tokio_stream::wrappers::UnboundedReceiverStream;
@@ -23,7 +27,7 @@ use tonic::codegen::tokio_stream::{self, StreamExt as _};
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
-use super::credential::{BeeTokens, answer};
+use super::credential::{BeeTokens, PushCheck, Refusal, answer, sealed};
 use super::{memory_store_location, project_repositories};
 use crate::blob::DEFAULT_MAX_BLOB_BYTES;
 use crate::keeper::shape::{HeadShape, HeadShapes};
@@ -52,6 +56,71 @@ pub const CLAIM_WAIT_SECONDS: u32 = 30;
 /// How far after now a `Reauthenticate` is answered to expire: ten years.
 pub const REAUTHENTICATED_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
+/// The development service's push check: a fenced push to a code repository reads no bundle and
+/// is found to change nothing, so it is minted as an unfenced push is, `contents: write` and
+/// never `workflows`. Only this module can build one, so no other service can choose it.
+///
+/// Code outside the module can name it and call it through [`PushCheck`]:
+///
+/// ```
+/// use mintswarm_core::runner_service::credential::{PushCheck, Refusal};
+/// use mintswarm_core::runner_service::development::Unchecked;
+/// use mintswarm_domain::ids::ProjectId;
+/// use mintswarm_github::Workflows;
+/// use mintswarm_proto::runner::v1::{CredentialFence, PushBinding};
+///
+/// async fn ask<P: PushCheck>(pushes: &P, push: &PushBinding) -> Result<Workflows, Refusal> {
+///     let project = ProjectId("acme".to_owned());
+///     pushes
+///         .workflows(&project, &CredentialFence::default(), push, "acme", "widgets")
+///         .await
+/// }
+///
+/// async fn ask_unchecked(pushes: &Unchecked, push: &PushBinding) -> Result<Workflows, Refusal> {
+///     ask(pushes, push).await
+/// }
+/// ```
+///
+/// but cannot build one:
+///
+/// ```compile_fail,E0423
+/// use mintswarm_core::runner_service::credential::{PushCheck, Refusal};
+/// use mintswarm_core::runner_service::development::Unchecked;
+/// use mintswarm_domain::ids::ProjectId;
+/// use mintswarm_github::Workflows;
+/// use mintswarm_proto::runner::v1::{CredentialFence, PushBinding};
+///
+/// async fn ask<P: PushCheck>(pushes: &P, push: &PushBinding) -> Result<Workflows, Refusal> {
+///     let project = ProjectId("acme".to_owned());
+///     pushes
+///         .workflows(&project, &CredentialFence::default(), push, "acme", "widgets")
+///         .await
+/// }
+///
+/// async fn ask_unchecked(pushes: &Unchecked, push: &PushBinding) -> Result<Workflows, Refusal> {
+///     ask(pushes, push).await
+/// }
+///
+/// let _ = Unchecked(());
+/// ```
+#[derive(Debug)]
+pub struct Unchecked(());
+
+impl sealed::Sealed for Unchecked {}
+
+impl PushCheck for Unchecked {
+    fn workflows(
+        &self,
+        _project: &ProjectId,
+        _fence: &CredentialFence,
+        _push: &PushBinding,
+        _owner: &str,
+        _name: &str,
+    ) -> impl Future<Output = Result<Workflows, Refusal>> + Send {
+        std::future::ready(Ok(Workflows::Unchanged))
+    }
+}
+
 /// The relaxed development `RunnerService` of one project; see the parent module's "The
 /// development service". It writes no runner row; the only writes are the reported pushed
 /// heads, to its [`HeadShapes`] store.
@@ -67,6 +136,7 @@ pub struct DevelopmentRunnerService(Arc<Inner>);
 struct Inner {
     record: ProjectRecord,
     tokens: BeeTokens,
+    pushes: Unchecked,
     repositories: Vec<ProjectRepository>,
     memory_store: MemoryStoreLocation,
     head_shapes: Arc<dyn HeadShapes>,
@@ -89,6 +159,7 @@ impl DevelopmentRunnerService {
         Self(Arc::new(Inner {
             record,
             tokens,
+            pushes: Unchecked(()),
             repositories,
             memory_store,
             head_shapes,
@@ -283,8 +354,9 @@ impl Session {
         let out = self.out.clone();
         let stop = stopped(inner.stop.clone());
         tokio::spawn(async move {
+            let answered = answer(&inner.record, &request, &inner.tokens, &inner.pushes);
             let response = tokio::select! {
-                response = answer(&inner.record, &request, &inner.tokens) => response,
+                response = answered => response,
                 () = stop => return,
             };
             let body = connect_response::Body::CredentialResponse(response);

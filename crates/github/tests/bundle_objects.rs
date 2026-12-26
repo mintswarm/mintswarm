@@ -1,6 +1,7 @@
 //! GitHub as a changes bundle's object source, against a scripted local server: a commit's tree
 //! id from `git/commits`, and a tree's raw bytes rebuilt from `git/trees` entries, checked
-//! against a tree `git mktree` builds.
+//! against a tree `git mktree` builds. The fake GitHub serves the same reads from its bare
+//! repository.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -10,12 +11,17 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use std::collections::BTreeMap;
+
 use mintswarm_domain::bundle::{ObjectId, ObjectSource};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::tracker::{IssueType, Login};
-use mintswarm_github::{GitHubReads, Kinds, RetryPolicy, Token};
+use mintswarm_github::test_fixtures::fake_github::{FakeApp, FakeGitHub, FakeInstallation};
+use mintswarm_github::{
+    Clock, GitHubReads, GitHubRepoReads, Kinds, RetryPolicy, Token, TokenClient,
+};
 use serde_json::{Value, json};
-use support::Responder;
+use support::{Fakes, Home, Responder, key_pair};
 
 const TOKEN: &str = "ghs_0bj3ctT0kenV4lue";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -261,4 +267,95 @@ async fn other_failures_are_errors() {
         source.commit_tree(&id(COMMIT)).await,
         Err(RepoReadError::Unexpected)
     );
+}
+
+#[tokio::test]
+async fn the_fake_serves_a_commits_tree_and_a_tree_that_hash_to_their_ids() {
+    const CLIENT_ID: &str = "Iv23liBundleObjects";
+    const SERVICE: &str = "mintswarm-dev-keeper";
+    let home = Home::new();
+    home.put_file_key(SERVICE, CLIENT_ID, &key_pair().private_pem);
+    let config = home.put_app_config(CLIENT_ID, SERVICE);
+    let fake_dir = support::temp_dir();
+    let permissions: BTreeMap<String, String> = [("contents", "read"), ("metadata", "read")]
+        .into_iter()
+        .map(|(name, level)| (name.to_owned(), level.to_owned()))
+        .collect();
+    let fake = FakeGitHub::builder(fake_dir.path(), "acme/widgets")
+        .app(FakeApp {
+            app_id: 1,
+            client_id: CLIENT_ID.to_owned(),
+            slug: SERVICE.to_owned(),
+            public_key_pem: Some(key_pair().public_pem.clone()),
+            installation: Some(FakeInstallation {
+                id: 4242,
+                permissions,
+            }),
+        })
+        .start()
+        .unwrap();
+
+    // A commit with a file and a directory, pushed into the fake's bare repository.
+    let work = support::temp_dir();
+    git(work.path(), &["init", "-q", "."], b"");
+    std::fs::create_dir_all(work.path().join(".github/workflows")).unwrap();
+    std::fs::write(work.path().join("README.md"), "readme\n").unwrap();
+    std::fs::write(work.path().join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+    git(work.path(), &["add", "README.md", ".github"], b"");
+    git(
+        work.path(),
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "-q",
+            "-m",
+            "first",
+        ],
+        b"",
+    );
+    let git_dir = fake.git_dir();
+    let target = git_dir.to_str().unwrap();
+    git(
+        work.path(),
+        &["push", "-q", target, "HEAD:refs/heads/main"],
+        b"",
+    );
+    let hex = |args: &[&str]| String::from_utf8(git(work.path(), args, b"")).unwrap();
+    let commit = id(hex(&["rev-parse", "HEAD"]).trim());
+    let tree = id(hex(&["rev-parse", "HEAD^{tree}"]).trim());
+    let raw = git(work.path(), &["cat-file", "tree", &tree.to_string()], b"");
+
+    let fakes = Fakes::new(false);
+    let token = TokenClient::new(
+        fake.api_base(),
+        config,
+        fakes.tools.clone(),
+        home.env.clone(),
+        Clock::system(),
+    )
+    .unwrap()
+    .token("acme", "widgets", &GitHubRepoReads::permissions())
+    .await
+    .unwrap();
+    let reads = GitHubReads::new(
+        &fake.api_base(),
+        "acme",
+        "widgets",
+        Kinds::issue_types([]),
+        Vec::new(),
+        Login(String::new()),
+    )
+    .unwrap();
+    let source = reads.repo_reads(&token);
+    assert_eq!(source.commit_tree(&commit).await, Ok(Some(tree)));
+    assert_eq!(source.tree(&tree).await, Ok(Some(raw)));
+    let unknown = id("0123456789abcdef0123456789abcdef01234567");
+    assert_eq!(source.commit_tree(&unknown).await, Ok(None));
+    assert_eq!(source.tree(&unknown).await, Ok(None));
+    // A commit's id is not a tree's, and a tree's is not a commit's.
+    assert_eq!(source.tree(&commit).await, Ok(None));
+    assert_eq!(source.commit_tree(&tree).await, Ok(None));
 }

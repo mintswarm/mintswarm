@@ -324,6 +324,57 @@ pub(super) async fn object_type(shared: &Shared, sha: &str) -> Option<String> {
     run(shared, &["cat-file", "-t", sha]).await
 }
 
+/// The tree of the commit `sha`, if the repository holds a commit with that id.
+pub(super) async fn commit_tree_id(shared: &Shared, sha: &str) -> Option<String> {
+    if object_type(shared, sha).await.as_deref() != Some("commit") {
+        return None;
+    }
+    rev_parse(shared, &format!("{sha}^{{tree}}")).await
+}
+
+/// An entry of a tree as `git ls-tree` lists it: mode (`040000` for a tree, as GitHub writes
+/// it), type, id and name.
+pub(super) struct TreeEntry {
+    pub(super) mode: String,
+    pub(super) kind: String,
+    pub(super) sha: String,
+    pub(super) name: String,
+}
+
+/// The entries of the tree `sha`, without recursion, if the repository holds a tree with that
+/// id.
+pub(super) async fn tree_entries(shared: &Shared, sha: &str) -> Option<Vec<TreeEntry>> {
+    if object_type(shared, sha).await.as_deref() != Some("tree") {
+        return None;
+    }
+    let output = shared
+        .git
+        .tokio_command()
+        .args(["ls-tree", "-z", "--end-of-options", sha])
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let listing = String::from_utf8(output.stdout).ok()?;
+    listing
+        .split('\0')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (head, name) = line.split_once('\t')?;
+            let mut fields = head.split(' ');
+            let (mode, kind, sha) = (fields.next()?, fields.next()?, fields.next()?);
+            Some(TreeEntry {
+                mode: mode.to_owned(),
+                kind: kind.to_owned(),
+                sha: sha.to_owned(),
+                name: name.to_owned(),
+            })
+        })
+        .collect()
+}
+
 /// A new commit of `tree` with `parents` and `message`, by a fixed author and committer.
 pub(super) async fn commit_tree(
     shared: &Shared,

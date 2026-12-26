@@ -256,7 +256,8 @@ pub use signature::{Verdict, WebhookSecret, parse_signature, verify};
 pub use status::{StatusClient, StatusError, StatusPass};
 pub use token::{
     Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, PermissionsError, REFRESH_MARGIN_SECS,
-    REQUEST_TIMEOUT, RepoInstallation, TokenClient, TokenError, plane_installation_permissions,
+    REQUEST_TIMEOUT, RepoInstallation, TokenClient, TokenError, Workflows,
+    plane_installation_permissions,
 };
 pub use user_token::{
     DeviceAuthorisation, DevicePoll, GITHUB_WEB, GitHubUser, GrantRevocation, NEVER_EXPIRES,

@@ -32,8 +32,8 @@ use mintswarm_proto::check::Receive;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, Claim, ConnectRequest, ConnectResponse,
-    CredentialDenialReason, CredentialRequest, CredentialTarget, FetchBinding, Goodbye,
-    GoodbyeReason, HeadPushed, Heartbeat, Hello, LoadSummary, MemoryStoreTarget,
+    CredentialDenialReason, CredentialFence, CredentialRequest, CredentialTarget, FetchBinding,
+    Goodbye, GoodbyeReason, HeadPushed, Heartbeat, Hello, LoadSummary, MemoryStoreTarget,
     OpenPullRequestBinding, PushBinding, RegisterRequest, RunnerMode, RunnerState,
     StatBlobsRequest, claim_result, connect_request, connect_response, credential_request,
     credential_response, credential_target, hello_ack,
@@ -772,6 +772,50 @@ async fn a_known_repo_key_is_granted_narrowed_to_the_code_repository_and_each_in
 }
 
 #[tokio::test]
+async fn a_fenced_push_to_a_code_repository_is_minted_contents_write_without_a_bundle() {
+    let github = Responder::start().await;
+    let mut running = start(project_with_code(BEE), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let token = "ghs_FencedPushValue0123456789abcdef";
+    script_grant_on(&github, CODE, token, ("contents", "write"));
+    // The bundle names no record and the plane holds no bytes: development mode reads neither.
+    stream.send(connect_request::Body::CredentialRequest(
+        CredentialRequest {
+            request_id: "fenced".to_owned(),
+            target: Some(repo_target(&repo_key(CODE))),
+            fence: Some(CredentialFence {
+                job_id: "job-1".to_owned(),
+                attempt_id: "attempt-1".to_owned(),
+                lease_epoch: 3,
+            }),
+            binding: Some(push()),
+        },
+    ));
+    let credential = match stream.next().await {
+        connect_response::Body::CredentialResponse(response) => {
+            assert_eq!(response.request_id, "fenced");
+            match response.result.expect("a result") {
+                credential_response::Result::Credential(credential) => credential,
+                credential_response::Result::Denied(denied) => panic!("refused: {denied:?}"),
+            }
+        }
+        other => panic!("not a CredentialResponse: {other:?}"),
+    };
+    assert_eq!(credential.token.expect("a token").value, token);
+    let requests = github.requests();
+    assert_eq!(requests.len(), 1, "only the bee's mint reaches GitHub");
+    assert_eq!(
+        requests[0].path,
+        format!("/app/installations/{BEE}/access_tokens")
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"repositories": ["widgets"], "permissions": {"contents": "write"}})
+    );
+}
+
+#[tokio::test]
 async fn a_repo_key_on_a_keeper_or_no_role_installation_is_refused_with_policy() {
     for code_installation in [KEEPER, UNROLED] {
         let github = Responder::start().await;
@@ -861,11 +905,17 @@ async fn a_granted_request_logs_no_token() {
         assert!(!line.contains(TOKEN), "{line}");
         assert!(!line.contains("L0ggedNeverSecret"), "{line}");
     }
-    for fields in capture.span_fields("credential") {
-        let mut fields = fields;
+    // Other tests' credential spans may still be open, their outcome not yet recorded.
+    let spans = capture.span_fields("credential");
+    for fields in &spans {
+        let mut fields = fields.clone();
         fields.sort();
-        assert_eq!(fields, ["intention", "outcome", "target"]);
+        assert!(
+            fields == ["intention", "outcome", "target"] || fields == ["intention", "target"],
+            "{fields:?}"
+        );
     }
+    assert!(spans.iter().any(|fields| fields.len() == 3), "{spans:?}");
     assert!(
         lines
             .iter()
