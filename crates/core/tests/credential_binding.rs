@@ -1068,6 +1068,9 @@ async fn no_bee_or_keeper_token_reaches_a_log_a_span_or_a_denial() {
 // ---------------------------------------------------------------------------------------------
 // A push to a location.
 
+/// How a case fills the records for a bundle's sha256.
+type Fill = fn(&Records, &str);
+
 #[tokio::test]
 async fn a_fenced_push_to_a_location_without_its_bound_bundle_is_refused_not_bound() {
     capture();
@@ -1077,7 +1080,7 @@ async fn a_fenced_push_to_a_location_without_its_bound_bundle_is_refused_not_bou
         .git
         .bundle(BRANCH, &change.commit, Some(&change.base));
     let tokens = bee(&base);
-    let cases: [(&str, fn(&Records, &str)); 2] = [
+    let cases: [(&str, Fill); 2] = [
         ("no record", |_, _| {}),
         ("another attempt's record", |records, sha| {
             records.0.insert(&project_id(), sha, "attempt-2");
