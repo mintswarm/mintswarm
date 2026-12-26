@@ -84,7 +84,6 @@
 //! - a consequence holding `; `;
 //! - an option field holding ` · `;
 //! - a recommendation with an empty `reason`;
-//! - an `open` recommendation with a missing or empty `answer`;
 //! - a reference target that is empty or holds ` · `;
 //! - `lines` on a reference other than `file` or `artefact`;
 //! - `lines` that are not digits, or digits, `-` and digits;
@@ -166,8 +165,6 @@ pub enum QuestionRule {
     OptionSeparator { option: String },
     /// The recommendation's reason is empty.
     EmptyReason,
-    /// The `open` recommendation's answer is missing or empty.
-    EmptyAnswer,
     /// A reference target is empty.
     EmptyTarget,
     /// A reference target holds ` · `.
@@ -200,7 +197,6 @@ impl fmt::Display for QuestionRule {
             }
             Self::OptionSeparator { option } => write!(f, "option {option:?} holds \" · \""),
             Self::EmptyReason => f.write_str("the recommendation's reason is empty"),
-            Self::EmptyAnswer => f.write_str("the open recommendation has no answer"),
             Self::EmptyTarget => f.write_str("a reference target is empty"),
             Self::TargetSeparator => f.write_str("a reference target holds \" · \""),
             Self::LinesKind => f.write_str("only file and artefact references have lines"),
@@ -409,18 +405,12 @@ fn check(index: usize, question: &Question) -> Result<(), QuestionRule> {
     for option in &question.options {
         check_option(option)?;
     }
-    if let Some(recommendation) = &question.recommendation {
-        if recommendation.reason.trim().is_empty() {
-            return Err(QuestionRule::EmptyReason);
-        }
-        if question.shape() == QuestionShape::Open
-            && recommendation
-                .answer
-                .as_deref()
-                .is_none_or(|answer| answer.trim().is_empty())
-        {
-            return Err(QuestionRule::EmptyAnswer);
-        }
+    if question
+        .recommendation
+        .as_ref()
+        .is_some_and(|recommendation| recommendation.reason.trim().is_empty())
+    {
+        return Err(QuestionRule::EmptyReason);
     }
     for target in &question.references {
         check_reference(target)?;
