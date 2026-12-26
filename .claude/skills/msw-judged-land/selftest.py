@@ -4734,16 +4734,21 @@ def test_package_data(tmp: Path):
     check("package data with an unusable TL;DR holds neither its bullets nor its decision",
           data["decision"] is None and data["tldr"] is None, str(data))  # fmt: skip
 
-    def question(kind: str, shape: str, recommendation, options=()) -> dict:
-        options = [{"id": i, "label": label, "consequence": f"{label} it is."} for i, label in options]
+    def question(kind: str, shape: str, recommendation, options=(), selected=()) -> dict:
+        """A question whose options are rated, those `selected` names above the rest, when it has a
+        recommendation, and unrated otherwise."""
+        rating = (lambda i: 80 if i in selected else 10) if recommendation is not None else (lambda i: None)
+        options = [{"id": i, "label": label, "consequence": f"{label} it is.", "recommended": rating(i),
+                    "selected": i in selected or None} for i, label in options]  # fmt: skip
         return {"id": "q1", "kind": kind, "question": "What?", "why": "So.", "shape": shape, "options": options,
                 "recommendation": recommendation}  # fmt: skip
 
     stores = (("a", "One"), ("b", "Two"), ("c", "Three"))
+    yes_no = (("yes", "Yes"), ("no", "No"))
     for name, asked, want in (
-        ("one option", question("assumption", "one", {"choice": ["b"], "reason": "r"}, stores), "Two"),
-        ("several options", question("assumption", "several", {"choice": ["a", "c"], "reason": "r"}, stores), "One; Three"),
-        ("a bare yes or no", question("assumption", "yes_no", {"choice": ["no"], "reason": "r"}), "no"),
+        ("one option", question("assumption", "one", {"reason": "r"}, stores, ["b"]), "Two"),
+        ("several options", question("assumption", "several", {"reason": "r"}, stores, ["a", "c"]), "One; Three"),
+        ("a yes or no", question("assumption", "yes_no", {"reason": "r"}, yes_no, ["no"]), "No"),
         ("an open answer", question("recommended", "open", {"answer": "Ten.", "reason": "r"}), "Ten."),
         ("no recommendation", question("must_decide", "one", None, stores), None),
     ):  # fmt: skip
@@ -5403,7 +5408,9 @@ def test_other_packages_real(tmp: Path):
     hostile = "ask @owner, see [b](c), GH\\-1 or https://example.invalid, <b>bold</b> </details>"
     plain = f"ask &#64;{SPACED}owner, see [b]{SPACED}(c), GH\\{SPACED}-1 or https:{SPACED}//example.invalid, &#60;b&#62;bold"
     question = {"id": "q1", "kind": "assumption", "question": hostile, "why": hostile, "shape": "yes_no",
-                "recommendation": {"choice": ["yes"], "reason": hostile}}  # fmt: skip
+                "options": [{"id": "yes", "label": "Yes", "consequence": "It is.", "recommended": 80, "selected": True},
+                            {"id": "no", "label": "No", "consequence": "It is not.", "recommended": 20}],
+                "recommendation": {"reason": hostile}}  # fmt: skip
     child = {"key": "a", "kind": "implementation", "title": hostile, "components": ["agents"], "depends_on": []}
     related = [{"item": "#3", "relation": "overlaps", "evidence": hostile}]
     doubt = dict.fromkeys(("statement", "consequence", "resolution"), hostile)
@@ -7512,12 +7519,18 @@ REAL_QUESTIONS = (
 
 
 def asked_question(qid: str, text: str, kind: str = "recommended", **more) -> dict:
-    """A question of a saved document; its recommendation takes the first of two options."""
+    """A question of a saved document; its recommendation selects the first of two rated options."""
     options = [
-        {"id": "a", "label": f"First of {qid}", "consequence": "It stays."},
-        {"id": "b", "label": f"Second of {qid}", "consequence": "It goes.", "trade_off": "More work."},
+        {"id": "a", "label": f"First of {qid}", "consequence": "It stays.", "recommended": 80, "selected": True},
+        {
+            "id": "b",
+            "label": f"Second of {qid}",
+            "consequence": "It goes.",
+            "trade_off": "More work.",
+            "recommended": 20,
+        },
     ]
-    recommendation = {"choice": ["a"], "reason": f"Less work for {qid}."}
+    recommendation = {"reason": f"Less work for {qid}."}
     head = {"id": qid, "kind": kind, "question": text, "why": f"It blocks {qid}.", "shape": "one"}
     return head | {"options": options, "recommendation": recommendation} | more
 

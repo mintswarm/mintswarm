@@ -593,14 +593,30 @@ def check_coverage(sb: Sandbox) -> None:
     case(sb, "no coverage section", no_section, hit)
 
 
+def yes_no_lines(kind: str) -> str:
+    """The YAML lines of the `yes` and `no` options of a generated `yes_no` question of `kind`, rated with `yes`
+    selected and followed by a recommendation giving its reason when the kind needs one, unrated otherwise."""
+    if kind == "must_decide":
+        return (
+            "    options:\n"
+            '      - {id: "yes", label: "Yes", consequence: A case.}\n'
+            '      - {id: "no", label: "No", consequence: Another case.}\n'
+        )
+    return (
+        "    options:\n"
+        '      - {id: "yes", label: "Yes", consequence: A case., recommended: 80, selected: true}\n'
+        '      - {id: "no", label: "No", consequence: Another case., recommended: 20}\n'
+        "    recommendation: {reason: A case.}\n"
+    )
+
+
 def related_document(questions: list, related: str, children: str = CHILDREN) -> str:
     """A decomposition whose header holds questions, each a (kind, question) pair, and the related lines."""
     header = "questions: []\n" if not questions else "questions:\n"
     for i, (kind, question) in enumerate(questions, 1):
         header += f"  - id: q{i}\n    kind: {kind}\n    question: {json.dumps(question)}\n"
         header += "    why: A case.\n    shape: yes_no\n"
-        if kind != "must_decide":
-            header += "    recommendation: {choice: [yes], reason: A case.}\n"
+        header += yes_no_lines(kind)
     status = "complete" if all(kind == "assumption" for kind, _ in questions) else "needs_input"
     return (
         document(children=children + related + "\n")

@@ -433,9 +433,9 @@ class SaveOutput(Harness):
         frontmatter = (
             "---\nstatus: needs_input\nartefact: review\nquestions:\n"
             "  - {id: q1, kind: recommended, question: Which parser?, why: It decides the component., shape: one,\n"
-            "     options: [{id: a, label: domain, consequence: Types and parser together.},\n"
-            "               {id: b, label: runner, consequence: Only the runner parses.}],\n"
-            "     recommendation: {choice: [a], reason: The types live in domain.}}\n"
+            "     options: [{id: a, label: domain, consequence: Types and parser together., recommended: 80, selected: true},\n"
+            "               {id: b, label: runner, consequence: Only the runner parses., recommended: 20}],\n"
+            "     recommendation: {reason: The types live in domain.}}\n"
             'reason: ""\ncommit: "feat(domain): add the parser"\npr_title: "feat(domain): a parser"\nfindings: []\n---\n'
         )
         document = frontmatter + "# Review round 1: An issue\n\nOne question.\n"
@@ -452,18 +452,19 @@ class SaveOutput(Harness):
                     "label": "domain",
                     "consequence": "Types and parser together.",
                     "trade_off": None,
-                    "recommended": None,
+                    "recommended": 80,
+                    "selected": True,
                 },
                 {
                     "id": "b",
                     "label": "runner",
                     "consequence": "Only the runner parses.",
                     "trade_off": None,
-                    "recommended": None,
+                    "recommended": 20,
+                    "selected": None,
                 },
             ],
             "recommendation": {
-                "choice": ["a"],
                 "answer": None,
                 "reason": "The types live in domain.",
                 "confidence": None,
@@ -839,7 +840,10 @@ PLAN_FOOTPRINT = (
 PLAN_SIZE = "size:\n  value: S\n  reasons: [One command line flag and its tests.]\n"
 PLAN_QUESTION = (
     "questions:\n  - id: q1\n    kind: recommended\n    question: Is one PR enough?\n    why: A generated case.\n"
-    "    shape: yes_no\n    recommendation: {choice: [yes], reason: A generated case.}\n"
+    "    shape: yes_no\n    options:\n"
+    '      - {id: "yes", label: "Yes", consequence: One PR., recommended: 80, selected: true}\n'
+    '      - {id: "no", label: "No", consequence: Two PRs., recommended: 20}\n'
+    "    recommendation: {reason: A generated case.}\n"
 )
 
 

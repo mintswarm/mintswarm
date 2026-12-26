@@ -702,9 +702,7 @@ def plan_frontmatter(
     lines = ["---", f"status: {status}", f"artefact: {kind}", "questions:" if questions else "questions: []"]
     for i, (k, question) in enumerate(questions, 1):
         lines += [f"  - id: q{i}", f"    kind: {k}", f"    question: {json.dumps(question)}"]
-        lines += ["    why: A generated case.", "    shape: yes_no"]
-        if k != "must_decide":
-            lines += ["    recommendation: {choice: [yes], reason: A generated case.}"]
+        lines += ["    why: A generated case.", "    shape: yes_no", *yes_no_lines(k)]
     lines.append(f"reason: {json.dumps(reason)}")
     for key, value, default in (
         ("footprint", footprint, CLEAN_BASE),
@@ -778,8 +776,43 @@ def analysis_document(questions: str = "", heading: str = "## Questions") -> str
     )
 
 
+def yes_no_options(kind: str) -> list:
+    """The `yes` and `no` option objects of a generated `yes_no` question of `kind`, as the record writes them:
+    rated with `yes` selected when the kind needs a recommendation, unrated otherwise."""
+    rated = kind != "must_decide"
+    return [
+        {
+            "id": id_,
+            "label": label,
+            "consequence": "A generated case.",
+            "trade_off": None,
+            "recommended": (rating if rated else None),
+            "selected": (True if rated and id_ == "yes" else None),
+        }
+        for id_, label, rating in (("yes", "Yes", 80), ("no", "No", 20))
+    ]
+
+
+def yes_no_lines(kind: str) -> list:
+    """The YAML lines of the `options`, and of the `recommendation` when the kind needs one, of a generated `yes_no`
+    question of `kind`: `yes_no_options` in the frontmatter's form."""
+    lines = ["    options:"]
+    for option in yes_no_options(kind):
+        rating = "" if option["recommended"] is None else f", recommended: {option['recommended']}"
+        selected = ", selected: true" if option["selected"] else ""
+        lines.append(
+            f'      - {{id: "{option["id"]}", label: "{option["label"]}", consequence: {option["consequence"]}'
+            f"{rating}{selected}}}"
+        )
+    if kind != "must_decide":
+        lines.append("    recommendation: {reason: A generated case.}")
+    return lines
+
+
 def result_record(questions: list) -> str:
-    """A result record as save-output.py writes it, with one question object per (kind, question) pair."""
+    """A result record as save-output.py writes it, with one question object per (kind, question) pair: `yes` and
+    `no` options, rated with `yes` selected and a recommendation giving its reason for `recommended` and
+    `assumption`, unrated with no recommendation for `must_decide`."""
     objects = [
         {
             "id": f"q{i}",
@@ -787,8 +820,10 @@ def result_record(questions: list) -> str:
             "question": question,
             "why": "A generated case.",
             "shape": "yes_no",
-            "options": [],
-            "recommendation": None,
+            "options": yes_no_options(kind),
+            "recommendation": (
+                None if kind == "must_decide" else {"answer": None, "reason": "A generated case.", "confidence": None}
+            ),
             "references": [],
         }
         for i, (kind, question) in enumerate(questions, 1)
@@ -1574,9 +1609,7 @@ def frontmatter(kind: str, questions: list) -> str:
     lines = ["---", f"status: {status}", f"artefact: {kind}", "questions:" if questions else "questions: []"]
     for i, (k, question) in enumerate(questions, 1):
         lines += [f"  - id: q{i}", f"    kind: {k}", f"    question: {json.dumps(question)}"]
-        lines += ["    why: A generated case.", "    shape: yes_no"]
-        if k != "must_decide":
-            lines += ["    recommendation: {choice: [yes], reason: A generated case.}"]
+        lines += ["    why: A generated case.", "    shape: yes_no", *yes_no_lines(k)]
     data = ANALYSIS_DATA if kind == "analysis" else []
     return "\n".join(lines + ['reason: ""', *data, "---", ""])
 
