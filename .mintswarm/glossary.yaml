@@ -1031,9 +1031,10 @@ terms:
   - term: "credential target"
     definition: >-
       The place a runner asks a credential for. It is named from the project record and never by
-      URL: a code repository by its repo key, or a single-role place such as the memory store.
+      URL: a code repository by its repo key, a location by its role, definitions or settings,
+      or a single-role place such as the memory store.
     kind: "project"
-    see: ["repo key", "memory store", "credential intention"]
+    see: ["repo key", "location", "memory store", "credential intention"]
     refs: ["docs/architecture/runner-protocol.md"]
     symbols: ["CredentialTarget"]
 
