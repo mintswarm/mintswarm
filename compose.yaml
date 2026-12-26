@@ -10,8 +10,9 @@
 # postgres: the development database; start it with `docker compose up -d postgres`.
 #
 # No secret or key is in this file or an image: each is read from the host at run
-# time. serve reads its settings, the App configs and the App keys, through the
-# `file` key store, from ~/.config/mintswarm/compose/, mounted read-only.
+# time. serve reads its settings and the SecretStore's key, through the `file` key
+# store, from ~/.config/mintswarm/compose/, mounted read-only, and the App keys from
+# the SecretStore entries `apps` names, in the compose postgres.
 # The postgres credentials below are not secrets: they are for local use only.
 
 services:
