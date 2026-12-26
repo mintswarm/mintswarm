@@ -220,7 +220,7 @@ pub use installations::{UserInstallation, UserInstallationReads};
 pub use issue_blockers::{
     BLOCKERS_PER_ISSUE, IssueBlockers, IssueFilter, LABEL_EVENTS_PER_ISSUE, OpenIssues,
 };
-pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_jwt};
+pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_id_jwt, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use label_events::LabelEventReads;
 pub use labels::LabelWrites;
