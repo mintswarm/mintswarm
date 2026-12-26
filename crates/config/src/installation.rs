@@ -87,6 +87,10 @@ impl InstallationSettings {
             && !is_loopback_host(origin_host(&self.public_origin))
     }
 
+    /// Why web sign-in cannot work on a public origin on which [`Self::drops_secure_cookies`]
+    /// holds: the start route's refusal and [`Self::insecure_origin_warning`] both say it.
+    pub const INSECURE_ORIGIN: &'static str = "is plain http on a host that is not a loopback address, where browsers drop the sign-in cookies; web sign-in needs https there";
+
     /// The one-line start-up warning for a public origin on which
     /// [`Self::drops_secure_cookies`] holds: it names `installation.public_origin` and says that
     /// web sign-in needs `https` there. `None` otherwise.
@@ -94,8 +98,9 @@ impl InstallationSettings {
     pub fn insecure_origin_warning(&self) -> Option<String> {
         self.drops_secure_cookies().then(|| {
             format!(
-                "installation.public_origin {} is plain http on a host that is not a loopback address, where browsers drop the sign-in cookies; web sign-in needs https there",
-                self.public_origin
+                "installation.public_origin {} {}",
+                self.public_origin,
+                Self::INSECURE_ORIGIN
             )
         })
     }

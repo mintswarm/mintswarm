@@ -335,7 +335,10 @@ impl WebSignIn {
             return Err(WebRefusal::new(
                 Code::FailedPrecondition,
                 "INSECURE_PUBLIC_ORIGIN",
-                "installation.public_origin is plain http on a host that is not a loopback address, where browsers drop the sign-in cookies; web sign-in needs https there",
+                format!(
+                    "installation.public_origin {}",
+                    InstallationSettings::INSECURE_ORIGIN
+                ),
             ));
         }
         self.sweep().await?;
