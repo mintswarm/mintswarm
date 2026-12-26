@@ -38,8 +38,8 @@ mod stage;
 mod wire;
 
 pub use stage::{
-    QuestionViolation, confidence, normalise_label, option_named, selection, stage_header,
-    stage_question, stage_questions,
+    QuestionViolation, confidence, has_recommendation, normalise_label, option_named, selection,
+    stage_header, stage_question, stage_questions,
 };
 
 /// A message that is checked when it is received.
