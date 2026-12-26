@@ -69,6 +69,7 @@ use tonic::service::Routes;
 
 use crate::origins::OriginRule;
 pub use crate::origins::{AllowedOrigin, InvalidOrigin};
+pub use crate::session_cookie::only_cookie;
 use crate::session_cookie::{Gate, SessionCookie};
 
 mod origins;

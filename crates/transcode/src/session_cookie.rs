@@ -70,9 +70,10 @@ impl SessionCookie {
     }
 }
 
-/// The value of cookie `name` across every `Cookie` header, when it appears exactly once; a
-/// cookie that appears twice counts as absent.
-fn only_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+/// The value of cookie `name` across every `Cookie` header of `headers`, when it appears exactly
+/// once with a value; a cookie that appears twice counts as absent. The HTTP edge reads its
+/// cookies with it too.
+pub fn only_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut found = headers
         .get_all(COOKIE)
         .iter()

@@ -1,7 +1,8 @@
 //! The mintswarm control-plane server. [`serve`] runs the control plane under its leader lock
 //! with its health routes, the webhook receiver and the API listener, and [`webhooks`] is the
 //! receiver for the GitHub Apps' webhooks, which the `webhooks` subcommand drains to a log
-//! file, one JSON line per delivery. [`check`] holds the live checks of the plane's own files,
+//! file, one JSON line per delivery. [`auth_edge`] is the HTTP edge's `/auth/` routes, which
+//! `serve` answers beside the receiver. [`check`] holds the live checks of the plane's own files,
 //! which the `check` subcommand runs on the files given as arguments, and [`control_api`] is the
 //! Control API's identity and OpenAPI document. [`token`] mints an
 //! installation token for one repository as the bee or the keeper, which the `token` subcommand
@@ -39,6 +40,7 @@
 //! [`mintswarm_domain::process_log`].
 
 pub mod assign;
+pub mod auth_edge;
 pub mod check;
 pub mod check_run;
 pub mod cla;

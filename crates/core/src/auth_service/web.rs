@@ -251,8 +251,8 @@ pub enum DevicePoll {
         verification_uri: String,
         /// The least time before the next poll.
         interval: Duration,
-        /// When the device flow ends.
-        expires_at: SystemTime,
+        /// From now until the device flow ends, in whole seconds.
+        expires_in: Duration,
     },
     /// The person is signed in.
     SignedIn(SignedIn),
@@ -573,7 +573,7 @@ impl WebSignIn {
                     user_code: shown.user_code,
                     verification_uri: shown.verification_uri,
                     interval: device.interval,
-                    expires_at: device.expires_at,
+                    expires_in: whole_secs(device.expires_at, now),
                 });
             }
             Ok(DevicePollOutcome::Granted {
@@ -767,13 +767,17 @@ impl WebSignIn {
             .and_then(|at| SystemTime::try_from(at).ok())
             .ok_or_else(internal)?;
         let now = (self.service.clock)();
-        let lifetime = expires_at.duration_since(now).unwrap_or(Duration::ZERO);
         Ok(SignedIn {
             session: CookieValue(token),
-            lifetime: Duration::from_secs(lifetime.as_secs()),
+            lifetime: whole_secs(expires_at, now),
             location: self.on_origin(return_to.unwrap_or(DEFAULT_RETURN_TO)),
         })
     }
+}
+
+/// The whole seconds from `now` to `until`, zero when it has passed.
+fn whole_secs(until: SystemTime, now: SystemTime) -> Duration {
+    Duration::from_secs(until.duration_since(now).map_or(0, |left| left.as_secs()))
 }
 
 /// The `web` client kind's auth.v1 name.
