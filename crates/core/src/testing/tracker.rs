@@ -412,6 +412,13 @@ pub enum FakeTrackerError {
     /// The test made the team's members' reads fail with [`FakeTracker::fail_team_members`].
     #[error("the members of team {slug} cannot be read")]
     TeamMembersFailed { slug: String },
+    /// The test made the team's members' reads hit a rate limit, with the host's wait, with
+    /// [`FakeTracker::fail_team_members`].
+    #[error("the members of team {slug} are rate limited")]
+    TeamRateLimited {
+        slug: String,
+        wait: Option<Duration>,
+    },
     /// The revision is not a full commit id; nothing was read.
     #[error("{rev:?} is not a full commit id", rev = rev.0)]
     InvalidRev { rev: RevId },
@@ -483,7 +490,9 @@ impl ReadFailure for FakeTrackerError {
             | Self::NoSuchPull { .. }
             | Self::NoSuchArtifact { .. }
             | Self::NoSuchTeam { .. } => ReadFailureKind::NotFound,
-            Self::RateLimited { wait, .. } => ReadFailureKind::RateLimited { retry_after: *wait },
+            Self::RateLimited { wait, .. } | Self::TeamRateLimited { wait, .. } => {
+                ReadFailureKind::RateLimited { retry_after: *wait }
+            }
             _ => ReadFailureKind::Other,
         }
     }
@@ -504,6 +513,7 @@ impl ReadFailure for FakeTrackerError {
             | Self::RateLimited { .. }
             | Self::CheckReadFailed { .. }
             | Self::TeamMembersFailed { .. }
+            | Self::TeamRateLimited { .. }
             | Self::CheckPostPaused { .. } => true,
             _ => false,
         }
@@ -1455,8 +1465,9 @@ impl FakeTracker {
     }
 
     /// Makes every read of the team `slug`'s members fail: as
-    /// [`FakeTrackerError::NoSuchTeam`] for [`ReadFailureKind::NotFound`], and as
-    /// [`FakeTrackerError::TeamMembersFailed`] for any other kind.
+    /// [`FakeTrackerError::NoSuchTeam`] for [`ReadFailureKind::NotFound`], as
+    /// [`FakeTrackerError::TeamRateLimited`] with its wait for [`ReadFailureKind::RateLimited`],
+    /// and as [`FakeTrackerError::TeamMembersFailed`] for [`ReadFailureKind::Other`].
     pub fn fail_team_members(&self, slug: &str, kind: ReadFailureKind) {
         self.state().failing_teams.insert(slug.to_owned(), kind);
     }
@@ -2966,7 +2977,13 @@ impl Teams for FakeTracker {
         let slug = slug.to_owned();
         match state.failing_teams.get(&slug) {
             Some(ReadFailureKind::NotFound) => return Err(FakeTrackerError::NoSuchTeam { slug }),
-            Some(_) => return Err(FakeTrackerError::TeamMembersFailed { slug }),
+            Some(ReadFailureKind::RateLimited { retry_after }) => {
+                let wait = *retry_after;
+                return Err(FakeTrackerError::TeamRateLimited { slug, wait });
+            }
+            Some(ReadFailureKind::Other) => {
+                return Err(FakeTrackerError::TeamMembersFailed { slug });
+            }
             None => {}
         }
         state

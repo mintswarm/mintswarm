@@ -16,8 +16,10 @@
 //!   no outcome, and everything else is written all the same.
 //! - **After the commit.** A run that left a team unread fails as retryable, or throttled for a
 //!   rate limit, once the pull row, the other review requests and the `approve_pr` observation
-//!   are done, so the retry reads the team again and a team that stays unreadable holds back
-//!   nothing else.
+//!   are done. Until the team reads again, or the pull request closes, merges or becomes a
+//!   draft, every run fails so, and later deliveries for the pull request merge into the failed
+//!   job and run on its retry schedule; each run still writes the pull row and the other review
+//!   requests.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -58,7 +60,8 @@ pub(super) struct RequestInputs {
 }
 
 /// How many review request jobs a run opened, ended as observed and withdrew, and how many
-/// teams' jobs it left open because their members were not read.
+/// teams' jobs it left open because their members were not read, which the usage leaves out:
+/// a run with one fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct RequestCounts {
     pub(super) opened: usize,
@@ -74,7 +77,6 @@ impl RequestCounts {
             "opened": self.opened,
             "observed": self.observed,
             "withdrawn": self.withdrawn,
-            "unread": self.unread,
         })
     }
 }
@@ -153,11 +155,12 @@ pub(super) async fn read<R: PullReads>(
             }
             Err(error) => {
                 let failed = failure(&error);
-                let throttled = failed.outcome == AttemptOutcomeKind::Throttled;
-                teams.failed.get_or_insert(failed);
-                if throttled {
+                if failed.outcome == AttemptOutcomeKind::Throttled {
+                    // A rate limit's wait wins over an earlier plain failure.
+                    teams.failed = Some(failed);
                     break;
                 }
+                teams.failed.get_or_insert(failed);
             }
         }
     }
@@ -165,7 +168,8 @@ pub(super) async fn read<R: PullReads>(
 }
 
 /// What the members reads before the lock gave: the members of each team read, by team name,
-/// and the attempt's failure when a read failed, the first one's.
+/// and the attempt's failure when a read failed: a rate limit's, which ends the reads, or else
+/// the first one's.
 #[derive(Debug, Default)]
 pub(super) struct TeamReads {
     pub(super) members: BTreeMap<String, Vec<Login>>,

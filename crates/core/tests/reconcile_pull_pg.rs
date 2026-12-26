@@ -834,7 +834,7 @@ async fn two_people_and_a_team_open_three_review_requests_once() {
         let done = fx.run(&key).await.expect("the run succeeds");
         assert_eq!(
             request_usage(&done),
-            serde_json::json!({"opened": 3, "observed": 0, "withdrawn": 0, "unread": 0}),
+            serde_json::json!({"opened": 3, "observed": 0, "withdrawn": 0}),
             "{branch}"
         );
         let jobs = fx.request_jobs().await;
@@ -877,7 +877,7 @@ async fn two_people_and_a_team_open_three_review_requests_once() {
         let again = fx.run(&key).await.expect("the second run succeeds");
         assert_eq!(
             request_usage(&again),
-            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 0, "unread": 0})
+            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 0})
         );
         assert_eq!(fx.request_jobs().await, jobs, "{branch}");
         assert_eq!(fx.request_records().await, records, "{branch}");
@@ -930,7 +930,7 @@ async fn each_verdict_ends_the_review_request_observed() {
         let done = fx.run(&key).await.expect("the ending run");
         assert_eq!(
             request_usage(&done),
-            serde_json::json!({"opened": 0, "observed": 1, "withdrawn": 0, "unread": 0}),
+            serde_json::json!({"opened": 0, "observed": 1, "withdrawn": 0}),
             "{state}"
         );
         assert_eq!(fx.request_jobs().await, [], "{state}");
@@ -974,7 +974,7 @@ async fn a_removed_request_without_a_new_review_is_withdrawn() {
     let done = fx.run(&key).await.expect("the removing run");
     assert_eq!(
         request_usage(&done),
-        serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 1, "unread": 0})
+        serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 1})
     );
     assert_eq!(fx.request_jobs().await, []);
     let record = fx.record_of("ada").await;
@@ -1103,7 +1103,7 @@ async fn closing_merging_or_drafting_withdraws_open_review_requests() {
         .expect("the withdrawing run");
         assert_eq!(
             request_usage(&done),
-            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 2, "unread": 0}),
+            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 2}),
             "{reason}"
         );
         assert_eq!(fx.request_jobs().await, [], "{reason}");
@@ -1117,7 +1117,12 @@ async fn closing_merging_or_drafting_withdraws_open_review_requests() {
 
 #[tokio::test]
 async fn unreadable_team_members_fail_retryable_and_leave_the_team_job_open() {
-    for kind in [ReadFailureKind::Other, ReadFailureKind::NotFound] {
+    let wait = Some(Duration::from_secs(42));
+    for kind in [
+        ReadFailureKind::Other,
+        ReadFailureKind::NotFound,
+        ReadFailureKind::RateLimited { retry_after: wait },
+    ] {
         let fx = Fixture::new().await;
         let pr = PrNumber(50);
         let key = pull_key(CODE, 50);
@@ -1141,7 +1146,12 @@ async fn unreadable_team_members_fail_retryable_and_leave_the_team_job_open() {
             .await
             .expect_err("an unreadable team fails the run");
         assert_eq!(failed.class, RetryClass::Retryable, "{kind:?}");
-        assert_eq!(failed.outcome, AttemptOutcomeKind::Failed, "{kind:?}");
+        if let ReadFailureKind::RateLimited { .. } = kind {
+            assert_eq!(failed.outcome, AttemptOutcomeKind::Throttled);
+            assert_eq!(failed.retry_after, wait, "the host's wait");
+        } else {
+            assert_eq!(failed.outcome, AttemptOutcomeKind::Failed, "{kind:?}");
+        }
         // The team's job stays open with no outcome; the rest is written all the same, and a
         // team the host does not find is never a pull request that is gone.
         let left = fx.request_jobs().await;
@@ -1165,9 +1175,42 @@ async fn unreadable_team_members_fail_retryable_and_leave_the_team_job_open() {
         let done = fx.run(&key).await.expect("the readable run");
         assert_eq!(
             request_usage(&done),
-            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 1, "unread": 0}),
+            serde_json::json!({"opened": 0, "observed": 0, "withdrawn": 1}),
             "{kind:?}"
         );
         assert_eq!(fx.request_jobs().await, [], "{kind:?}");
     }
+}
+
+#[tokio::test]
+async fn a_rate_limited_team_read_wins_over_an_earlier_plain_failure() {
+    let fx = Fixture::new().await;
+    let pr = PrNumber(50);
+    let key = pull_key(CODE, 50);
+    fx.tracker.add_pull(pull(50, "feat/12-x"));
+    fx.tracker
+        .set_requested_reviewers(&pr, requested(&[], &[TEAM, "docs"], &[]));
+    fx.run(&key).await.expect("the opening run");
+    let jobs = fx.request_jobs().await;
+    assert_eq!(jobs.len(), 2);
+
+    let wait = Some(Duration::from_secs(42));
+    fx.tracker.fail_team_members(TEAM, ReadFailureKind::Other);
+    fx.tracker
+        .fail_team_members("docs", ReadFailureKind::RateLimited { retry_after: wait });
+    fx.tracker
+        .set_requested_reviewers(&pr, requested(&[], &[], &[]));
+    fx.tracker.add_pull(PullDetail {
+        title: "Retitled".to_owned(),
+        ..pull(50, "feat/12-x")
+    });
+    let failed = fx
+        .run(&key)
+        .await
+        .expect_err("unreadable teams fail the run");
+    assert_eq!(failed.outcome, AttemptOutcomeKind::Throttled);
+    assert_eq!(failed.retry_after, wait);
+    assert_eq!(fx.tracker.team_member_reads(), 2);
+    assert_eq!(fx.request_jobs().await, jobs, "both team jobs stay open");
+    assert_eq!(fx.stored(&key).await.row.facts.title, "Retitled");
 }

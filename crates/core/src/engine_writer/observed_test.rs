@@ -852,7 +852,7 @@ async fn a_pull_without_a_call_is_reconciled_as_before() {
         plain.usage,
         json!({
             "pull": "unchanged",
-            "review_requests": { "opened": 0, "observed": 0, "withdrawn": 0, "unread": 0 },
+            "review_requests": { "opened": 0, "observed": 0, "withdrawn": 0 },
         })
     );
 }

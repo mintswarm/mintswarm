@@ -26,8 +26,9 @@
 //!    all of them for a pull request that is closed, merged, a draft or gone
 //!    (`review_requests.rs`). A failure of either rolls both back and fails the attempt. A team
 //!    job that would end without its members read stays open with no outcome, and the rest is
-//!    written. The run's usage counts the review requests `opened`, `observed`, `withdrawn` and
-//!    the teams left `unread` under `review_requests`.
+//!    written. The run's usage counts the review requests `opened`, `observed` and `withdrawn`
+//!    under `review_requests`; a run that left a team unread fails (step 5), so it reports those
+//!    counts in its warning instead.
 //!
 //! 4. **The reviews, after the write commits.** With the engine's [`ReviewedCalls`] and a row
 //!    linked to an item, [`observed::observe`] ends the item's open `approve_pr` call for the
@@ -39,8 +40,12 @@
 //!    fails it, with the pull row committed; the retry runs the job again, which ends the call
 //!    once.
 //! 5. **An unread team, last.** A run that left a team's job open because its members were not
-//!    read fails as retryable, or throttled for a rate limit, after everything above is done, so
-//!    the retry reads the team again and a team that stays unreadable holds back nothing else.
+//!    read logs a warning with the counts and the number of teams left unread, and fails as
+//!    retryable, or throttled for a rate limit, after everything above is done. Until the team
+//!    reads again, or the pull request closes, merges or becomes a draft, every run fails so:
+//!    later deliveries for the pull request merge into the failed `reconcile_pull` job and run on
+//!    its retry schedule, re-opened [`PENDING_RETRY`] later once its retries run out, though each
+//!    run still writes the pull row and the other review requests.
 //!
 //! The handler plans no `replan` and no job of the run: it opens and ends the pull request's
 //! review request jobs in the locked write, while the answer's step still plans the run's next
@@ -429,6 +434,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
         if requests.unread > 0 {
             tracing::warn!(target: "reconcile_pull", repository = key.repository(),
                 number = key.number().0, unread = requests.unread,
+                review_requests = %requests.usage(),
                 "a review request's team was not read; its job stays open");
             return Err(teams.failed.unwrap_or_else(AttemptFailure::failed));
         }
