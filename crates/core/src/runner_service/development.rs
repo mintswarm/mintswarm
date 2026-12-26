@@ -354,8 +354,9 @@ impl Session {
         let out = self.out.clone();
         let stop = stopped(inner.stop.clone());
         tokio::spawn(async move {
+            let answered = answer(&inner.record, &request, &inner.tokens, &inner.pushes);
             let response = tokio::select! {
-                response = answer(&inner.record, &request, &inner.tokens, &inner.pushes) => response,
+                response = answered => response,
                 () = stop => return,
             };
             let body = connect_response::Body::CredentialResponse(response);

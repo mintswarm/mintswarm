@@ -109,9 +109,9 @@ pub trait PushCheck: sealed::Sealed + Send + Sync {
 }
 
 /// The answer to the credential request `request`, under its own `request_id`, for the project
-/// `record`, minted with `tokens`, a fenced push to a code repository checked by `pushes`. The stream's receive check has already refused a request
-/// without a target, a place or an intention, or with a malformed repo key. The rules apply in
-/// this order:
+/// `record`, minted with `tokens`, a fenced push to a code repository checked by `pushes`. The
+/// stream's receive check has already refused a request without a target, a place or an
+/// intention, or with a malformed repo key. The rules apply in this order:
 ///
 /// 1. A `repo_key` the record does not name, or a request with no place or no intention, is
 ///    refused with `UNKNOWN_TARGET`; a `repo_key` the record names
@@ -121,10 +121,10 @@ pub trait PushCheck: sealed::Sealed + Send + Sync {
 ///    installations on the target's host, is refused with `NO_INSTALLATION`.
 /// 3. An installation whose role is not `bee` (`keeper`, `sign-in` or none) is refused with
 ///    `POLICY`.
-/// 4. A push to a code repository with a fence goes through `pushes`, which answers whether it
-///    changes `.github/workflows/` or refuses it with its reason. A push without a fence, every
-///    push to the memory store, a fetch and an open pull request never reach it, and are found
-///    to change nothing.
+/// 4. A push to a code repository with a fence goes through `pushes`, once the plane has a bee
+///    token client (rule 6), and `pushes` answers whether it changes `.github/workflows/` or
+///    refuses it with its reason. A push without a fence, every push to the memory store, a
+///    fetch and an open pull request never reach it, and are found to change nothing.
 /// 5. Otherwise a token is minted from that installation for the target's repository only,
 ///    with [`Permissions::for_binding`] of the intention and that finding, so only a push found
 ///    to change `.github/workflows/` gets `workflows: write`.
