@@ -94,30 +94,56 @@ When the reply is saved, the saver also writes `<name>.result.json` beside the d
 ```yaml
 questions:
   - id: q1
-    kind: recommended            # must_decide | recommended | assumption
-    question: Which store keeps drafts?
-    why: Blocks the drafts migration; with a per-user store a late sender keeps their draft.
+    kind: must_decide            # must_decide | recommended | assumption
+    question: Which component owns the parser?
+    why: Decides the plan's component and reviewers.
     shape: one                   # one | several | yes_no | open
     options:
-      - {id: a, label: Per user and item, consequence: A late sender keeps their draft., trade_off: More rows.}
-      - {id: b, label: Shared per item, consequence: The last writer wins.}
-    recommendation: {choice: [a], reason: Drafts belong to their author.}
+      - {id: a, label: domain, consequence: The types and the parser live together.}
+      - {id: b, label: runner, consequence: Only the runner reads blocks.}
+  - id: q2
+    kind: assumption
+    question: Are trailing comments allowed?
+    why: Changes the parser's grammar.
+    shape: yes_no
+    options:
+      - {id: "yes", label: Allowed, consequence: Values may end in a comment., recommended: 85, selected: true}
+      - {id: "no", label: Rejected, consequence: A comment is a violation., recommended: 15}
+    recommendation: {reason: stages.md already uses them}
+  - id: q3
+    kind: recommended
+    question: Which harnesses record replies?
+    why: Sets the fixtures the runner keeps.
+    shape: several
+    options:
+      - {id: claude, label: Claude Code, consequence: Records stream-json., recommended: 90, selected: true}
+      - {id: codex, label: Codex, consequence: Records its event log., trade_off: Its format changes often., recommended: 55, selected: true}
+      - {id: none, label: Neither, consequence: Tests use hand-written replies., recommended: 5}
+    recommendation: {reason: Both run stages today.}
     references:
-      - {kind: file, target: crates/core/src/attention.rs, lines: 40-72}   # file | artefact | ticket | design | answer | url
+      - {kind: file, target: crates/runner/tests/harness/claude/record.sh, lines: 1200-1240}   # file | artefact | ticket | design | answer | url
+  - id: q4
+    kind: must_decide
+    question: What is the parser's module called?
+    why: Other crates import it by name.
+    shape: open
+    recommendation: {answer: result_block, confidence: 40, reason: "It matches the stage's wording."}
 ```
 
 - `kind`: `must_decide`, a person must answer; `recommended`, a person should confirm your recommendation; `assumption`, you went ahead with your recommendation.
 - `shape`: `one` option, `several` options, `yes_no`, or `open` free text.
-- `options` (each with `id`, `label`, `consequence`, an optional `trade_off` and an optional `recommended`, a whole number from 0 to 100, your confidence in that option), `recommendation` (`choice`, `answer`, a required `reason` and, for `open` only, an optional `confidence`, a whole number from 0 to 100) and `references` (`kind`, `target` and an optional `lines`) are optional. A reference of kind `answer` names an earlier `<set>/<id>`.
+- `options` (each with `id`, `label`, `consequence`, an optional `trade_off`, an optional `recommended`, a whole number from 0 to 100, your confidence in that option, and an optional `selected`, `true` on each option your recommended answer takes, absent or `null` meaning not selected), `recommendation` (a required `reason`, and for `open` only the recommended `answer` and its `confidence`, a whole number from 0 to 100) and `references` (`kind`, `target` and an optional `lines`) are optional. A reference of kind `answer` names an earlier `<set>/<id>`. Write the ids `yes` and `no` quoted, so that YAML reads them as strings.
+- The selected options, in listed order, are your recommended answer, and the lowest rating among them is its confidence; on `open`, the recommendation's `confidence` is.
 - Every value is one line. Write the question's background in the document's prose when it needs more, never its options or recommendation; surfaces render the questions from the frontmatter.
 
-Choose the kind by what you know. A single answer you are confident in is an `assumption`, which may carry only the option it chooses. A real choice, `must_decide` or `recommended`, has two or more real options. When you cannot name the options, ask an `open` question; never invent options to pass the checks.
+Choose the kind by what you know. A single answer you are confident in is an `assumption`, which may carry only the option it selects. A real choice, `must_decide` or `recommended`, has two or more real options. When you cannot name the options, ask an `open` question; never invent options to pass the checks.
 
 The checks:
 
-1. `recommended` and `assumption` need a `recommendation`. A question without one is `must_decide`, which may carry a recommendation you would not go ahead on.
-2. An `assumption` has shape `one`, `several` or `yes_no`, and needs no alternative: it may list only the options it chooses.
-3. `question` and `why` are not empty. `must_decide` and `recommended` questions of shape `one` or `several` have at least two options; `yes_no` has none, or exactly the ids `yes` and `no`; `open` has none. Question ids are unique in the frontmatter, and option ids in their question. Option labels are not empty, hold no `;` and no line break, and differ within their question after normalisation (Unicode NFC, trimmed, runs of white space read as one space, lower-cased by the simple Unicode lowercase mapping, one pair of surrounding straight or typographic quotes removed); on `yes_no`, the `yes` option's label does not read as `no`, nor the `no` option's as `yes`. `choice` holds exactly one id for `one` and `yes_no`, at least one for `several` and none for `open`; each is an option id, or `yes` or `no` for `yes_no` without options, and none is repeated. Ratings and `confidence` are from 0 to 100, a closed question rates all its options or none, every option `choice` holds is rated above every option it leaves out, and `answer` and `confidence` are set only for `open`.
+1. `recommended` and `assumption` need a recommendation: on `one`, `several` and `yes_no`, rated options with a `recommendation` giving its `reason`; on `open`, a `recommendation` with an `answer` and its `confidence`. A question without one is `must_decide`, which may carry a recommendation you would not go ahead on.
+2. An `assumption` has shape `one`, `several` or `yes_no`, and needs no alternative: it may list only the options it selects, except that a `yes_no` lists both `yes` and `no`.
+3. `question` and `why` are not empty. `must_decide` and `recommended` questions of shape `one` or `several` have at least two options; `yes_no` has exactly two, with the ids `yes` and `no`; `open` has none. Question ids are unique in the frontmatter, and option ids in their question. Option labels are not empty, hold no `;` and no line break, and differ within their question after normalisation (Unicode NFC, trimmed, runs of white space read as one space, lower-cased by the simple Unicode lowercase mapping, one pair of surrounding straight or typographic quotes removed); on `yes_no`, the `yes` option's label does not read as `no`, nor the `no` option's as `yes`.
+4. A closed question rates all its options or none. With ratings, exactly one option is selected on `one` and `yes_no`, and at least one on `several`; without ratings, none is. Every selected option is rated above every option left out. A closed question has a `recommendation` exactly when its options are rated, and it then holds only its `reason`; an `open` question's `recommendation` holds a non-empty `answer` and a `confidence`. Ratings and `confidence` are from 0 to 100.
 
 The status rule: `needs_input` holds at least one `must_decide` or `recommended` question; `complete` and `failed` hold assumptions only, or none.
 

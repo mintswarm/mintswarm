@@ -175,7 +175,10 @@ questions:
     question: Does the board keep its own cache of issue states?
     why: A cache saves tracker calls but can show a stale state for up to a minute.
     shape: yes_no
-    recommendation: {choice: ["no"], reason: The plane already holds every state the board shows.}
+    options:
+      - {id: "yes", label: Cache them, consequence: Fewer tracker calls and a state up to a minute stale., recommended: 20}
+      - {id: "no", label: Read the plane, consequence: The board shows the plane's states as they are., recommended: 80, selected: true}
+    recommendation: {reason: The plane already holds every state the board shows.}
 reason: ""
 related: []
 glossary: {terms: [], remove: []}
@@ -217,7 +220,10 @@ questions:
     question: Does the board keep its own cache of issue states?
     why: A cache saves tracker calls but can show a stale state for up to a minute.
     shape: yes_no
-    recommendation: {choice: ["no"], reason: The plane already holds every state the board shows.}
+    options:
+      - {id: "yes", label: Cache them, consequence: Fewer tracker calls and a state up to a minute stale., recommended: 20}
+      - {id: "no", label: Read the plane, consequence: The board shows the plane's states as they are., recommended: 80, selected: true}
+    recommendation: {reason: The plane already holds every state the board shows.}
 reason: ""
 related: []
 glossary: {terms: [], remove: []}

@@ -165,9 +165,9 @@ questions:
     why: Scripts in the repository call it, and the plan stage needs to know whether to keep them working.
     shape: one
     options:
-      - {id: a, label: Keep it, consequence: The scripts keep working.}
-      - {id: b, label: Replace it, consequence: Every script changes in the same PR.}
-    recommendation: {choice: [a], reason: Nothing asks for a new command line.}
+      - {id: a, label: Keep it, consequence: The scripts keep working., recommended: 85, selected: true}
+      - {id: b, label: Replace it, consequence: Every script changes in the same PR., recommended: 15}
+    recommendation: {reason: Nothing asks for a new command line.}
 reason: ""
 split: {proposed: false, reason: none, components: [cli], finding: ""}
 size:
