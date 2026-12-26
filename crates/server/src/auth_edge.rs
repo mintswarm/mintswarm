@@ -26,6 +26,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
@@ -151,9 +152,13 @@ struct CallbackQuery {
 
 async fn start(
     State(edge): State<Edge>,
-    Query(query): Query<StartQuery>,
+    query: Result<Query<StartQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejected) => return refusal(&query_refused(&rejected)),
+    };
     let web = match edge.web() {
         Ok(web) => web,
         Err(refused) => return refusal(&refused),
@@ -168,7 +173,10 @@ async fn start(
         .await;
     match started {
         Ok(started) => {
-            let mut response = redirect(&started.location);
+            let mut response = match redirect(&started.location) {
+                Ok(response) => response,
+                Err(refused) => return refusal(&refused),
+            };
             set_cookie(
                 &mut response,
                 &pre_session_cookie(edge.names.pre_session, started.pre_session.expose()),
@@ -181,9 +189,13 @@ async fn start(
 
 async fn callback(
     State(edge): State<Edge>,
-    Query(query): Query<CallbackQuery>,
+    query: Result<Query<CallbackQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejected) => return refusal(&query_refused(&rejected)),
+    };
     let web = match edge.web() {
         Ok(web) => web,
         Err(refused) => return refusal(&refused),
@@ -198,7 +210,10 @@ async fn callback(
         .await;
     match signed {
         Ok(signed) => {
-            let mut response = redirect(&signed.location);
+            let mut response = match redirect(&signed.location) {
+                Ok(response) => response,
+                Err(refused) => return refusal(&refused),
+            };
             signed_in(&mut response, &edge.names, &signed);
             response
         }
@@ -280,7 +295,8 @@ async fn preflight(State(edge): State<Edge>, headers: HeaderMap) -> Response {
     );
     answer.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("x-mintswarm-csrf, content-type"),
+        HeaderValue::from_str(&format!("{CSRF_HEADER}, content-type"))
+            .expect("the CSRF header's name is a valid header value"),
     );
     answer.insert(
         ACCESS_CONTROL_MAX_AGE,
@@ -324,16 +340,30 @@ fn origin_refused() -> WebRefusal {
     }
 }
 
-/// A `302` to `location`.
-fn redirect(location: &str) -> Response {
+/// A `302` to `location`, or the `INTERNAL` refusal when `location` cannot be a `Location`
+/// header, so the edge never answers a `302` without one.
+fn redirect(location: &str) -> Result<Response, WebRefusal> {
+    let value = HeaderValue::from_str(location).map_err(|_| WebRefusal {
+        code: Code::Internal,
+        reason: "INTERNAL",
+        message: "the redirect's location cannot be sent".to_owned(),
+    })?;
     let mut response = StatusCode::FOUND.into_response();
-    if let Ok(value) = HeaderValue::from_str(location) {
-        response.headers_mut().insert(LOCATION, value);
-    }
+    response.headers_mut().insert(LOCATION, value);
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    Ok(response)
+}
+
+/// The `INVALID_ARGUMENT` refusal of a query that does not deserialise, such as one naming a
+/// parameter twice.
+fn query_refused(rejected: &QueryRejection) -> WebRefusal {
+    WebRefusal {
+        code: Code::InvalidArgument,
+        reason: "QUERY_INVALID",
+        message: format!("the query is not valid: {}", rejected.body_text()),
+    }
 }
 
 /// Sets the session cookie of `signed` and clears the pre-session cookie on `response`.
@@ -417,5 +447,26 @@ fn http_status(code: Code) -> StatusCode {
         Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use axum::http::header::LOCATION;
+    use tonic::Code;
+
+    use super::redirect;
+
+    #[test]
+    fn a_location_no_header_can_carry_is_an_internal_refusal_never_a_bare_302() {
+        let refused = redirect("https://plane.example.test/a\nb").expect_err("not a header");
+        assert_eq!(refused.code, Code::Internal);
+        let sent = redirect("https://plane.example.test/items/1").expect("a header");
+        assert_eq!(sent.status(), StatusCode::FOUND);
+        assert_eq!(
+            sent.headers().get(LOCATION).map(|value| value.as_bytes()),
+            Some(b"https://plane.example.test/items/1".as_slice())
+        );
     }
 }

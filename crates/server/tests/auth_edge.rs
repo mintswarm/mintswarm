@@ -341,7 +341,12 @@ impl World {
     /// Signs in through the redirect, returning to `/items/1`: the callback's answer and the
     /// session token.
     async fn sign_in(&self) -> (Reply, String) {
-        let (_, cookie, state) = self.start("/items/1").await;
+        self.sign_in_to("/items/1").await
+    }
+
+    /// Signs in through the redirect, returning to `return_to`.
+    async fn sign_in_to(&self, return_to: &str) -> (Reply, String) {
+        let (_, cookie, state) = self.start(return_to).await;
         let state = state.expect("the redirect carries a state");
         self.github.reply(200, user_token::ACCESS_TOKEN);
         self.github.reply(200, user_token::USER);
@@ -381,6 +386,7 @@ async fn the_start_refuses_a_foreign_return_to_and_redirects_to_github_on_the_pu
         "/\\evil",
         "/javascript:alert(1)",
         "/a://evil",
+        "/café",
     ] {
         let reply = world
             .edge_get(
@@ -530,6 +536,37 @@ async fn a_successful_callback_sets_the_session_cookie_and_returns_to_the_stored
         .expect("counts")
         .get(0);
     assert_eq!(used, 1);
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_percent_encoded_return_to_comes_back_as_written() {
+    let world = world(ORIGIN, true).await;
+    for return_to in ["/caf%C3%A9", "/search?q=a%26b"] {
+        let (reply, _) = world.sign_in_to(return_to).await;
+        assert_eq!(
+            reply.location(),
+            format!("https://plane.example.test:8443{return_to}"),
+            "{reply:?}"
+        );
+    }
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_does_not_deserialise_is_a_json_refusal() {
+    let world = world(ORIGIN, true).await;
+    for path in [
+        "/auth/github/start?return_to=%2Fa&return_to=%2Fb",
+        "/auth/github/callback?state=a&state=b",
+    ] {
+        let reply = world.edge_get(path, &[]).await;
+        assert_eq!(reply.status, 400, "{path}: {reply:?}");
+        assert_eq!(reply.json()["code"], 3, "INVALID_ARGUMENT: {reply:?}");
+        assert_eq!(reply.reason(), "QUERY_INVALID", "{reply:?}");
+        assert!(reply.set_cookies().is_empty(), "{reply:?}");
+    }
+    assert_eq!(world.count("pre_sessions").await, 0);
     world.stop().await;
 }
 
@@ -758,6 +795,13 @@ async fn a_loopback_plane_without_a_client_secret_signs_in_through_the_device_po
             .get("access-control-allow-credentials")
             .map(|v| v.to_str().unwrap_or_default()),
         Some("true")
+    );
+    assert_eq!(
+        preflight
+            .headers
+            .get("access-control-allow-headers")
+            .map(|v| v.to_str().unwrap_or_default()),
+        Some("x-mintswarm-csrf, content-type")
     );
     let foreign = send(
         Method::OPTIONS,
