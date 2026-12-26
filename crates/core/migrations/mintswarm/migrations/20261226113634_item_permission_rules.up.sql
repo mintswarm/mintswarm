@@ -2,8 +2,9 @@
 -- request, kept for one agent of one work item. A rule holds a prefix or exact matcher, or the
 -- sha256 of one raw command, never a request's text, and a deny holds the person's message.
 --
--- A rule belongs to the pins it was made under: deleting the item's pins row, by clearing the
--- pins or deleting the item, ends its rules, so a pinned-again item starts with none. A revoked
+-- A rule belongs to the item's pins row: deleting it, by clearing the pins or deleting the item,
+-- ends its rules, so an item pinned again after a clear starts with none. A repin updates the row
+-- in place and keeps the rules, which then answer under the new policy. A revoked
 -- rule stays, with who revoked it and when, and answers nothing. `rule_id` is a UUIDv7 minted
 -- after the newest stored one under the queue's lock, and `created_at` the locked clock.
 CREATE TABLE item_permission_rules (

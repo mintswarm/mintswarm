@@ -11,8 +11,11 @@
 //!   which is the order the decision is given them, so the row that settled a decision is the
 //!   first one equal to the rule its trace holds.
 //! - **Ending.** A rule references its item's pins row, so clearing the pins or deleting the item
-//!   ends it, and a pinned-again item starts with none; [`PgItemRules::end_item`] ends them for
-//!   an item that closes. [`PgItemRules::revoke`] stops one at once.
+//!   ends it, and an item pinned again after a clear starts with none; [`PgItemRules::end_item`]
+//!   ends them for an item that closes. [`PgItemRules::revoke`] stops one at once. A repin
+//!   (`PgPins::repin`) updates the pins row in place and keeps the rules, so a rule made under
+//!   the old pins goes on answering under the new policy: the repin's caller must end or re-judge
+//!   the rules when the ceiling changes.
 //!
 //! Rules are matched only by digest and argv; no row holds a request's text.
 
