@@ -640,12 +640,15 @@ async fn no_response_carries_the_session_token() {
     let csrf = (CSRF, "1".to_owned());
     replies.push(
         world
-            .edge_get("/auth/github/start?return_to=%2F", &[cookie.clone()])
+            .edge_get(
+                "/auth/github/start?return_to=%2F",
+                std::slice::from_ref(&cookie),
+            )
             .await,
     );
     replies.push(
         world
-            .edge_get("/auth/github/callback", &[cookie.clone()])
+            .edge_get("/auth/github/callback", std::slice::from_ref(&cookie))
             .await,
     );
     replies.push(
