@@ -101,11 +101,23 @@ pub(crate) struct Gate {
 impl AuthDecider for Gate {
     async fn decide(&self, request: &RequestParts<'_>) -> Decision {
         let decision = self.origins.decide(request).await;
-        match (&decision, &self.cookie) {
-            (Decision::Allow { .. }, Some(cookie)) => {
-                cookie.decide(request.method, request.headers)
+        match (decision, &self.cookie) {
+            (Decision::Allow { inject_headers }, Some(cookie)) => {
+                // The origin rule's headers are kept, and the cookie step's are added to them.
+                match cookie.decide(request.method, request.headers) {
+                    Decision::Allow {
+                        inject_headers: added,
+                    } => {
+                        let mut merged = inject_headers;
+                        merged.extend(added);
+                        Decision::Allow {
+                            inject_headers: merged,
+                        }
+                    }
+                    denied => denied,
+                }
             }
-            _ => decision,
+            (decision, _) => decision,
         }
     }
 }
