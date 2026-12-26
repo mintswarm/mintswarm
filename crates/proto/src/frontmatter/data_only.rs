@@ -472,18 +472,21 @@ mod tests {
                     label: "Domain".to_owned(),
                     consequence: "one place".to_owned(),
                     trade_off: None,
+                    recommended: None,
                 },
                 QuestionOption {
                     id: "b".to_owned(),
                     label: "Runner".to_owned(),
                     consequence: "no domain change".to_owned(),
                     trade_off: Some("far".to_owned()),
+                    recommended: None,
                 },
             ],
             recommendation: Some(QuestionRecommendation {
                 choice: vec!["a".to_owned()],
                 answer: None,
                 reason: "The types live in domain.".to_owned(),
+                confidence: None,
             }),
             references: Vec::new(),
         }

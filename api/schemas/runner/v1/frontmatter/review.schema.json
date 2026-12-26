@@ -115,6 +115,14 @@
                   "pattern": "^[^\r\n]*$",
                   "type": "string"
                 },
+                "recommended": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "trade_off": {
                   "pattern": "^[^\r\n]*$",
                   "type": [
@@ -156,6 +164,14 @@
                 },
                 "type": [
                   "array",
+                  "null"
+                ]
+              },
+              "confidence": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": [
+                  "integer",
                   "null"
                 ]
               },

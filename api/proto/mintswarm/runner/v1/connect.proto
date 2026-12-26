@@ -497,8 +497,9 @@ message StepJob {
 
 // What a `push` step pushes, and where (design §7.2, B16).
 //
-// No credential intention is ever granted `workflows`, so a push cannot
-// change `.github/workflows/` (design §9.5).
+// The push's credential carries `workflows: write` only when the plane finds,
+// from the acknowledged changes bundle and, under a lease, from the old head,
+// that the push changes `.github/workflows/` (design §9.5).
 message PushParameters {
   // The repository's remote URL.
   string remote = 1;
@@ -891,7 +892,13 @@ message CredentialFence {
 message FetchBinding {}
 
 // The push intention: one branch, one commit and the changes bundle the
-// runner put (design §9.5).
+// runner put (design §9.5). With a fence, on a code repository, the plane
+// checks the bundle against `branch` and `commit` and refuses `not_bound`
+// otherwise, and grants `workflows: write` only when `.github/workflows/` at
+// `commit` differs from the bundle's prerequisites or from
+// `expected_remote_head`. Without a fence, for the memory store, and in
+// development mode, no bundle is read and the push gets `contents: write`
+// only.
 message PushBinding {
   // The job branch to push.
   string branch = 1;
@@ -901,7 +908,8 @@ message PushBinding {
   // the branch does not exist there yet.
   optional string expected_remote_head = 3;
   // The lowercase hex sha256 of the `bundle` record of `base..commit`,
-  // already acknowledged by the plane.
+  // already acknowledged by the plane. The record must be the project's, put
+  // by the fenced attempt, with its ref at `branch` and its commit `commit`.
   string changes_bundle_sha256 = 4;
 }
 

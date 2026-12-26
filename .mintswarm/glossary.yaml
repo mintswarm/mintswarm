@@ -1031,9 +1031,10 @@ terms:
   - term: "credential target"
     definition: >-
       The place a runner asks a credential for. It is named from the project record and never by
-      URL: a code repository by its repo key, or a single-role place such as the memory store.
+      URL: a code repository by its repo key, a location by its role, definitions or settings,
+      or a single-role place such as the memory store.
     kind: "project"
-    see: ["repo key", "memory store", "credential intention"]
+    see: ["repo key", "location", "memory store", "credential intention"]
     refs: ["docs/architecture/runner-protocol.md"]
     symbols: ["CredentialTarget"]
 
@@ -3842,3 +3843,32 @@ terms:
     see: ["interaction job", "interaction ending"]
     refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
     symbols: ["InteractionKind"]
+
+  - term: "changes bundle"
+    definition: >-
+      The git bundle of a job branch from the job's base to the commit a push sends, under
+      refs/heads/<branch> and less the base, whose sha256 a push credential intention binds and
+      from which the control plane tells what the push changes.
+    kind: "project"
+    see: ["credential intention"]
+    refs: ["crates/runner/src/exec/git/push.rs", "docs/architecture/runner-protocol.md"]
+    symbols: ["changes_bundle_sha256", "ChangesBundle"]
+    replaces: ["diff bundle"]
+
+  - term: "option rating"
+    definition: >-
+      A stage's confidence from 0 to 100 in one option of a question, written as the option's
+      recommended field. A closed question rates all its options or none, and every chosen
+      option is rated above every option left out.
+    kind: "project"
+    see: ["question set", "answer confidence"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
+
+  - term: "answer confidence"
+    definition: >-
+      The confidence of a question's recommended answer: the lowest option rating among the
+      chosen options of a closed question, or the confidence an open question's recommendation
+      states.
+    kind: "project"
+    see: ["option rating", "question set"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto"]

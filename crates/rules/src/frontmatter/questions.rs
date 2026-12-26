@@ -24,11 +24,15 @@
 //!    `Assumption` that leaves an option unchosen, `Alternatives:` and the options its answer
 //!    does not choose;
 //! 3. on a `Must decide` with a recommendation, `Recommendation:` and its answer;
-//! 4. `Reason:` and the recommendation's `reason`, whenever there is a recommendation;
-//! 5. `Shape:` and the shape, only where the reading rules would not infer it: always for
+//! 4. `Confidence:` and the ratings, when the question is rated: on a closed question whose
+//!    options are rated, one `<n>%` per option, separated by ` · `, in the order the bullet shows
+//!    the options, `Options:` order, or on an `Assumption` its answer's options and then its
+//!    `Alternatives:`; on `open`, the recommendation's `confidence` as one `<n>%`;
+//! 5. `Reason:` and the recommendation's `reason`, whenever there is a recommendation;
+//! 6. `Shape:` and the shape, only where the reading rules would not infer it: always for
 //!    `several` and `yes_no`, never for `one`, whose options are always listed, nor for `open`,
 //!    which lists none;
-//! 6. `References:` and every reference, when there are any.
+//! 7. `References:` and every reference, when there are any.
 //!
 //! **Options** are written `(<id>) <label>: <consequence>`, or with a trade-off
 //! `(<id>) <label>: <consequence>; <trade-off>`, separated by ` · `, ids as stored:
@@ -37,24 +41,28 @@
 //!   - Options: (a) Domain reader: one place; family children add arms · (b) Runner: no domain change; data types far from the reader
 //! ```
 //!
-//! **Answers on a `Must decide` or `Recommended`**, after ` → ` or `Recommendation:`:
+//! **Answers on a `Must decide` or `Recommended`**, after ` → ` or `Recommendation:`, read from
+//! the chosen options, [`check::selection`](mintswarm_proto::check::selection), in listed order:
 //!
-//! - `one`: the chosen letter, a space and the chosen option's label, `(a) Domain reader`;
+//! - `one`, and `yes_no` with its options listed: the chosen letter, a space and the chosen
+//!   option's label, `(a) Domain reader` or `(yes) Yes`;
 //! - `several`: the chosen letters, a space and the chosen labels separated by ` · `,
 //!   `(a) (c) Domain reader · Runner`; the text after the letters only restates them, as the
 //!   format allows;
-//! - `yes_no`: `yes` or `no`, with no option listed;
+//! - `yes_no` without options: `yes` or `no`;
 //! - `open`: the recommendation's free-text `answer`, without a letter.
 //!
 //! **Answers on an `Assumption`**: the chosen options written in full, separated by ` · `, and
-//! the other options under `Alternatives:` in the same form, a line that appears only when the
-//! assumption leaves an option unchosen; a `yes_no` assumption answers `yes` or `no` and gives
-//! the other under `Alternatives:`. An assumption is never `open`.
+//! the options it leaves out under `Alternatives:` in the same form, in listed order, a line
+//! that appears only when the assumption leaves an option unchosen; a `yes_no` assumption
+//! without options answers `yes` or `no` and gives the other under `Alternatives:`. An
+//! assumption is never `open`.
 //!
 //! ```text
 //! - **Assumption:** Which reader? → (a) Domain reader: one place
 //!   - Why: It decides where the arms go.
-//!   - Alternatives: (b) Runner: no domain change
+//!   - Alternatives: (b) Runner: no domain change · (c) Rules: no new crate
+//!   - Confidence: 70% · 20% · 10%
 //!   - Reason: The data types live in domain.
 //! - **Assumption:** Refuse it? → yes
 //!   - Why: It decides what the reader accepts.
@@ -91,8 +99,7 @@
 //! - `lines` on a reference other than `file` or `artefact`;
 //! - `lines` that are not digits, or digits, `-` and digits;
 //! - a `file` or `artefact` target without `lines` that ends in `:` and such lines;
-//! - an assumption whose chosen options are not its first options, in order;
-//! - a `yes_no` question that lists options.
+//! - an assumption whose chosen options are not its first options, in order.
 //!
 //! # Example
 //!
@@ -133,7 +140,7 @@
 
 use std::fmt;
 
-use mintswarm_proto::check::{QuestionViolation, stage_question};
+use mintswarm_proto::check::{QuestionViolation, confidence, selection, stage_question};
 use mintswarm_proto::runner::v1::{
     Question, QuestionKind, QuestionOption, QuestionRecommendation, QuestionReference,
     QuestionReferenceKind, QuestionShape,
@@ -184,8 +191,6 @@ pub enum QuestionRule {
     TargetEndsInLines,
     /// The assumption's chosen options are not its first options, in order.
     ChosenNotFirst,
-    /// The `yes_no` question lists options.
-    YesNoOptions,
 }
 
 impl fmt::Display for QuestionRule {
@@ -218,9 +223,6 @@ impl fmt::Display for QuestionRule {
             }
             Self::ChosenNotFirst => {
                 f.write_str("the assumption's chosen options are not its first options")
-            }
-            Self::YesNoOptions => {
-                f.write_str("a yes_no question lists options, which the bullets cannot carry")
             }
         }
     }
@@ -271,7 +273,12 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
         QuestionKind::Recommended => ("Recommended", false),
         QuestionKind::Assumption => ("Assumption", true),
     };
-    let chosen = recommendation.map_or(0, |r| r.choice.len());
+    let chosen = selection(question);
+    let left_out: Vec<&QuestionOption> = question
+        .options
+        .iter()
+        .filter(|option| !chosen.iter().any(|c| std::ptr::eq(*c, *option)))
+        .collect();
 
     let mut head = format!("- **{marker}:** {}", question.question);
     let mut lines = Vec::new();
@@ -282,16 +289,14 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
                 id: question.id.clone(),
             },
         ))?;
-        let (answer, alternatives) = if question.shape() == QuestionShape::YesNo {
-            let answer = recommendation.choice.join("");
-            let other = if answer == "yes" { "no" } else { "yes" };
-            (answer, other.to_owned())
-        } else {
-            let (picked, rest) = question
-                .options
-                .split_at(chosen.min(question.options.len()));
-            (options(picked), options(rest))
-        };
+        let (answer, alternatives) =
+            if question.shape() == QuestionShape::YesNo && question.options.is_empty() {
+                let answer = recommendation.choice.join("");
+                let other = if answer == "yes" { "no" } else { "yes" };
+                (answer, other.to_owned())
+            } else {
+                (options(&chosen), options(&left_out))
+            };
         head.push_str(ARROW);
         head.push_str(&answer);
         if !alternatives.is_empty() {
@@ -299,10 +304,11 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
         }
     } else {
         if !question.options.is_empty() {
-            lines.push(format!("  - Options: {}", options(&question.options)));
+            let listed: Vec<&QuestionOption> = question.options.iter().collect();
+            lines.push(format!("  - Options: {}", options(&listed)));
         }
         if let Some(recommendation) = recommendation {
-            let answer = restated(question, recommendation);
+            let answer = restated(question, recommendation, &chosen);
             if question.kind() == QuestionKind::Recommended {
                 head.push_str(ARROW);
                 head.push_str(&answer);
@@ -310,6 +316,14 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
                 lines.push(format!("  - Recommendation: {answer}"));
             }
         }
+    }
+    let shown: Vec<&QuestionOption> = if assumption {
+        chosen.iter().chain(&left_out).copied().collect()
+    } else {
+        question.options.iter().collect()
+    };
+    if let Some(ratings) = ratings(question, &shown) {
+        lines.push(format!("  - Confidence: {ratings}"));
     }
     if let Some(recommendation) = recommendation {
         lines.push(format!("  - Reason: {}", recommendation.reason));
@@ -328,29 +342,42 @@ fn bullet(index: usize, question: &Question) -> Result<Vec<String>, QuestionRule
     Ok(lines)
 }
 
-/// The answer of a `Must decide` or `Recommended`: the letters and the chosen labels, `yes` or
-/// `no`, or the free text.
-fn restated(question: &Question, recommendation: &QuestionRecommendation) -> String {
+/// The answer of a `Must decide` or `Recommended`: the letters and the labels of the `chosen`
+/// options, `yes` or `no` on a `yes_no` without options, or the free text.
+fn restated(
+    question: &Question,
+    recommendation: &QuestionRecommendation,
+    chosen: &[&QuestionOption],
+) -> String {
     match question.shape() {
-        QuestionShape::One | QuestionShape::Several => {
-            let letters: Vec<String> = recommendation
-                .choice
+        QuestionShape::YesNo if question.options.is_empty() => recommendation.choice.join(""),
+        QuestionShape::One | QuestionShape::Several | QuestionShape::YesNo => {
+            let letters: Vec<String> = chosen
                 .iter()
-                .map(|id| format!("({id})"))
+                .map(|option| format!("({})", option.id))
                 .collect();
-            let labels: Vec<&str> = recommendation
-                .choice
-                .iter()
-                .filter_map(|id| question.options.iter().find(|option| &option.id == id))
-                .map(|option| option.label.as_str())
-                .collect();
+            let labels: Vec<&str> = chosen.iter().map(|option| option.label.as_str()).collect();
             format!("{} {}", letters.join(" "), labels.join(SEPARATOR))
         }
-        QuestionShape::YesNo => recommendation.choice.join(""),
         QuestionShape::Open | QuestionShape::Unspecified => {
             recommendation.answer.clone().unwrap_or_default()
         }
     }
+}
+
+/// The ratings of the `Confidence:` line: on `open`, its [`confidence`]; otherwise, when every
+/// option is rated, the rating of each of `shown`, in order; `None` when the question is unrated.
+fn ratings(question: &Question, shown: &[&QuestionOption]) -> Option<String> {
+    if question.shape() == QuestionShape::Open {
+        return confidence(question).map(|value| format!("{value}%"));
+    }
+    let written: Option<Vec<String>> = shown
+        .iter()
+        .map(|option| option.recommended.map(|value| format!("{value}%")))
+        .collect();
+    written
+        .filter(|written| !written.is_empty())
+        .map(|written| written.join(SEPARATOR))
 }
 
 /// The name of `shape`, as a document writes it.
@@ -365,7 +392,7 @@ fn shape_name(shape: QuestionShape) -> &'static str {
 }
 
 /// `options` written in full and separated by ` · `.
-fn options(options: &[QuestionOption]) -> String {
+fn options(options: &[&QuestionOption]) -> String {
     let written: Vec<String> = options
         .iter()
         .map(|option| match &option.trade_off {
@@ -462,9 +489,6 @@ fn check(index: usize, question: &Question) -> Result<(), QuestionRule> {
         if question.shape() != QuestionShape::YesNo && !first.eq(recommendation.choice.iter()) {
             return Err(QuestionRule::ChosenNotFirst);
         }
-    }
-    if question.shape() == QuestionShape::YesNo && !question.options.is_empty() {
-        return Err(QuestionRule::YesNoOptions);
     }
     Ok(())
 }

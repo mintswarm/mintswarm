@@ -16,12 +16,14 @@
 //! from the goal and idea rows, which are never work.
 //!
 //! [`pull`] holds the pull rows' rules: the item a head branch names, the phase of a pull
-//! request and the stamps of its row.
+//! request and the stamps of its row. [`review_request`] holds the review request rule: which
+//! review request jobs a pull request opens and how its open ones end.
 //!
 //! Everything here is pure: the caller reads the tracker and the store, resolves the owner and
 //! the trust answer, and writes what [`diff`] gives.
 
 pub mod pull;
+pub mod review_request;
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;

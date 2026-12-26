@@ -32,7 +32,12 @@
 //! [`credential::answer`] is permanent: a later authenticated server calls it unchanged. It
 //! resolves the target in the project record, then the target's installation, which must have
 //! the bee role, and mints a token from that installation for the target's repository only,
-//! narrowed to the intention's permissions; see its doc for the order of its refusals.
+//! narrowed to the intention's permissions; see its doc for the order of its refusals. A fenced
+//! push to a code repository first goes through its [`PushCheck`]: [`BundleBinding`] binds it to
+//! the changes bundle its attempt put and finds whether it changes `.github/workflows/`, which
+//! alone grants `workflows: write`. The development service's
+//! [`Unchecked`](development::Unchecked) reads no bundle, so there such a push is minted as an
+//! unfenced push is, `contents: write` and never `workflows`.
 
 use std::future::Future;
 
@@ -46,10 +51,12 @@ use tonic::transport::server::TcpIncoming;
 
 use crate::watch::GRPC_KEEPALIVE;
 
+pub mod bundle_binding;
 pub mod credential;
 pub mod development;
 
-pub use credential::{BeeTokens, answer};
+pub use bundle_binding::{BundleBinding, BundleRecords, MemoryBundleRecords, PgBundleRecords};
+pub use credential::{BeeTokens, PushCheck, answer};
 pub use development::{DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, stopped};
 
 /// The remote of the repository `repository` (`owner/name`) on `host`, as the runner clones it:

@@ -82,6 +82,16 @@ impl Access {
     }
 }
 
+/// Whether the plane found that a push changes `.github/workflows/`, which decides whether
+/// [`Permissions::for_binding`] grants the push `workflows: write`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workflows {
+    /// The push changes `.github/workflows/`.
+    Changed,
+    /// The push leaves `.github/workflows/` as it was, or the plane did not look.
+    Unchanged,
+}
+
 /// The permissions an installation token is narrowed to, each by name at read or write level.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Permissions(BTreeMap<String, Access>);
@@ -124,12 +134,15 @@ impl Permissions {
 
     /// What a credential intention is granted on its repository, as GitHub names it: reading
     /// contents to fetch, writing contents to push, and writing pull requests to open one. GitHub
-    /// adds `metadata: read` itself, and no binding is granted `workflows`.
-    pub fn for_binding(binding: &Binding) -> Self {
-        match binding {
-            Binding::Fetch(_) => Self::read(["contents"]),
-            Binding::Push(_) => Self::write(["contents"]),
-            Binding::OpenPullRequest(_) => Self::write(["pull_requests"]),
+    /// adds `metadata: read` itself. A push also gets `workflows: write` only when the plane finds
+    /// that the push changes `.github/workflows/`, which `workflows` says; a fetch and an open
+    /// pull request ignore it.
+    pub fn for_binding(binding: &Binding, workflows: Workflows) -> Self {
+        match (binding, workflows) {
+            (Binding::Fetch(_), _) => Self::read(["contents"]),
+            (Binding::Push(_), Workflows::Changed) => Self::write(["contents", "workflows"]),
+            (Binding::Push(_), Workflows::Unchanged) => Self::write(["contents"]),
+            (Binding::OpenPullRequest(_), _) => Self::write(["pull_requests"]),
         }
     }
 
@@ -197,9 +210,11 @@ impl Permissions {
 /// The `permissions()` of every client the plane's installation tokens serve, the keeper's
 /// token client in the control plane: the reads, the record and comment writes, the issue
 /// fields and statuses, the merge, pull request and review writes, the check runs, the labels,
-/// and the settings-branch write of #630's settings-change flow.
-const PLANE_CLIENTS: [fn() -> Permissions; 12] = [
+/// the settings-branch write of #630's settings-change flow, and the team member read of the
+/// review request jobs.
+const PLANE_CLIENTS: [fn() -> Permissions; 13] = [
     crate::reads::GitHubReads::permissions,
+    crate::reads::GitHubReads::team_permissions,
     crate::repo::GitHubRepoReads::permissions,
     crate::comments::CommentClient::permissions,
     crate::writes::IssueWrites::permissions,
@@ -1059,7 +1074,7 @@ mod tests {
         assert_eq!(
             plane_installation_permissions(),
             Permissions::write(["checks", "contents", "issues", "pull_requests"])
-                .and(Permissions::read(["metadata", "statuses"]))
+                .and(Permissions::read(["members", "metadata", "statuses"]))
         );
     }
 

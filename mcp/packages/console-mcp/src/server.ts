@@ -11,7 +11,8 @@ import { errorLine, failedResult } from "./errors.js";
 import { SessionRecord, type ProcessIdentity } from "./identity.js";
 import { Leases, type Scheduler } from "./leases.js";
 import type { Limits } from "./limits.js";
-import type { Clients } from "./plane.js";
+import { LoginTool } from "./login.js";
+import type { Clients, SignIn } from "./plane.js";
 import { findTicketTool, TICKET_TOOLS } from "./tickets.js";
 import { ArgumentsError, findTool, TOOLS } from "./tools.js";
 
@@ -28,13 +29,20 @@ function thrownResult(error: unknown): CallToolResult {
   return failedResult(errorLine({ kind: "thrown", error }));
 }
 
+/** The name of the login tool. */
+const LOGIN = "login";
+
 /** Runs the tool `name` with `args`; every thrown failure is one `isError` line. */
 async function callTool(
   context: DirectiveContext,
+  login: LoginTool,
   name: string,
   args: Record<string, unknown>,
 ): Promise<CallToolResult> {
   try {
+    if (name === LOGIN) {
+      return await login.call(args as JsonObject);
+    }
     const directive = findDirectiveTool(name);
     if (directive !== undefined) {
       // The arguments came from JSON, so they are JSON.
@@ -62,7 +70,10 @@ export interface ConsoleOptions {
   /** The process this server runs under, or undefined when it could not be read. */
   readonly identity: ProcessIdentity | undefined;
   readonly scheduler: Scheduler;
+  /** The clients, built over a transport that carries `signIn`'s session. */
   readonly clients: Clients;
+  /** The mintswarm session token and its store, which the login tool signs in through. */
+  readonly signIn: SignIn;
   /** The hold limits, or null when `tool wall-clock` could not be read. */
   readonly limits: Limits | null;
 }
@@ -79,9 +90,10 @@ export interface Console {
 
 /**
  * Composes the console MCP: loads or creates the session record, builds the leases, and the
- * server serving the observe, directive and ticket tools through its own `tools/list` and
+ * server serving the login, observe, directive and ticket tools through its own `tools/list` and
  * `tools/call` handlers, so an argument failure is one line too, as an error the plane sends is.
- * The caller connects `mcp` and then awaits `leases.start()`.
+ * The login tool signs in through `signIn` with the `AuthService` client. The caller connects
+ * `mcp` and then awaits `leases.start()`.
  */
 export function startConsole(options: ConsoleOptions): Console {
   const record = SessionRecord.open(options.root, options.identity);
@@ -94,11 +106,17 @@ export function startConsole(options: ConsoleOptions): Console {
     limits: options.limits,
   });
   const context: DirectiveContext = { clients: options.clients, session, leases };
+  const login = new LoginTool({
+    auth: options.clients.auth,
+    signIn: options.signIn,
+    now: () => options.scheduler.now(),
+  });
   // No tools capability in the options and no registerTool: the SDK then installs no tool handlers.
   const mcp = new McpServer({ name: manifest.name, version: manifest.version });
   mcp.server.registerCapabilities({ tools: {} });
   mcp.server.setRequestHandler(ListToolsRequestSchema, () => ({
     tools: [
+      [LOGIN, login] as const,
       ...Object.entries(TOOLS),
       ...Object.entries(DIRECTIVE_TOOLS),
       ...Object.entries(TICKET_TOOLS),
@@ -109,7 +127,7 @@ export function startConsole(options: ConsoleOptions): Console {
     })),
   }));
   mcp.server.setRequestHandler(CallToolRequestSchema, (request) =>
-    callTool(context, request.params.name, request.params.arguments ?? {}),
+    callTool(context, login, request.params.name, request.params.arguments ?? {}),
   );
   return { mcp, leases, session };
 }

@@ -44,7 +44,10 @@
 //! A test may make one login's
 //! permission read fail with [`FakeTracker::fail_permission`]. Pull request reads are counted
 //! ([`FakeTracker::pull_reads`]), and a test may make a commit's check run reads fail with
-//! [`FakeTracker::fail_check_reads`].
+//! [`FakeTracker::fail_check_reads`]. A team's members are seeded with
+//! [`FakeTracker::set_team_members`], their reads counted ([`FakeTracker::team_member_reads`]),
+//! and a team never seeded is not found; [`FakeTracker::fail_team_members`] makes a team's reads
+//! fail as not found or otherwise.
 //!
 //! It implements the keeper's [`CheckRunPosts`]: each post is recorded
 //! ([`FakeTracker::posted_check_runs`]) with the number of writes accepted before it
@@ -132,7 +135,7 @@ use mintswarm_domain::tracker::{
 };
 use mintswarm_domain::tracker::{
     CommentReads, FieldHistory, LabelHistory, ReviewApprovals, ReviewRequests, ReviewTimeline,
-    ReviewTimelineEvent, ThreadWrites,
+    ReviewTimelineEvent, Teams, ThreadWrites,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
@@ -402,6 +405,20 @@ pub enum FakeTrackerError {
     /// No pull request of this number was seeded.
     #[error("no pull request #{0}", pr.0)]
     NoSuchPull { pr: PrNumber },
+    /// No team of this slug was seeded, or the test made its members' reads fail as not found
+    /// with [`FakeTracker::fail_team_members`].
+    #[error("no team {slug}")]
+    NoSuchTeam { slug: String },
+    /// The test made the team's members' reads fail with [`FakeTracker::fail_team_members`].
+    #[error("the members of team {slug} cannot be read")]
+    TeamMembersFailed { slug: String },
+    /// The test made the team's members' reads hit a rate limit, with the host's wait, with
+    /// [`FakeTracker::fail_team_members`].
+    #[error("the members of team {slug} are rate limited")]
+    TeamRateLimited {
+        slug: String,
+        wait: Option<Duration>,
+    },
     /// The revision is not a full commit id; nothing was read.
     #[error("{rev:?} is not a full commit id", rev = rev.0)]
     InvalidRev { rev: RevId },
@@ -464,15 +481,18 @@ pub enum FakeTrackerError {
 }
 
 impl ReadFailure for FakeTrackerError {
-    /// [`FakeTrackerError::NoSuchIssue`], [`FakeTrackerError::NoSuchPull`] and
-    /// [`FakeTrackerError::NoSuchArtifact`] are `NotFound`, as GitHub's 404 is, [`FakeTrackerError::RateLimited`] is `RateLimited` with its wait, and
+    /// [`FakeTrackerError::NoSuchIssue`], [`FakeTrackerError::NoSuchPull`],
+    /// [`FakeTrackerError::NoSuchArtifact`] and [`FakeTrackerError::NoSuchTeam`] are `NotFound`, as GitHub's 404 is, [`FakeTrackerError::RateLimited`] is `RateLimited` with its wait, and
     /// anything else, [`FakeTrackerError::ArtifactReadFailed`] included, is `Other`.
     fn read_failure(&self) -> ReadFailureKind {
         match self {
-            Self::NoSuchIssue { .. } | Self::NoSuchPull { .. } | Self::NoSuchArtifact { .. } => {
-                ReadFailureKind::NotFound
+            Self::NoSuchIssue { .. }
+            | Self::NoSuchPull { .. }
+            | Self::NoSuchArtifact { .. }
+            | Self::NoSuchTeam { .. } => ReadFailureKind::NotFound,
+            Self::RateLimited { wait, .. } | Self::TeamRateLimited { wait, .. } => {
+                ReadFailureKind::RateLimited { retry_after: *wait }
             }
-            Self::RateLimited { wait, .. } => ReadFailureKind::RateLimited { retry_after: *wait },
             _ => ReadFailureKind::Other,
         }
     }
@@ -492,6 +512,8 @@ impl ReadFailure for FakeTrackerError {
             | Self::PermissionFailed { .. }
             | Self::RateLimited { .. }
             | Self::CheckReadFailed { .. }
+            | Self::TeamMembersFailed { .. }
+            | Self::TeamRateLimited { .. }
             | Self::CheckPostPaused { .. } => true,
             _ => false,
         }
@@ -553,6 +575,12 @@ struct State {
     review_timelines: HashMap<PrNumber, Vec<ReviewTimelineEvent>>,
     /// How many times [`ReviewTimeline::read_review_timeline`] was called, failed reads included.
     review_timeline_reads: usize,
+    /// Each team's members, by slug.
+    team_members: HashMap<String, Vec<Login>>,
+    /// The teams whose members' reads fail, with how.
+    failing_teams: HashMap<String, ReadFailureKind>,
+    /// How many times [`Teams::read_team_members`] was called, failed reads included.
+    team_member_reads: usize,
     changed_files: HashMap<PrNumber, Vec<ChangedFile>>,
     check_runs: HashMap<RevId, Vec<CheckRun>>,
     /// The commits whose check run reads fail.
@@ -1072,6 +1100,9 @@ impl FakeTracker {
                 requested_reviewers: HashMap::new(),
                 review_timelines: HashMap::new(),
                 review_timeline_reads: 0,
+                team_members: HashMap::new(),
+                failing_teams: HashMap::new(),
+                team_member_reads: 0,
                 changed_files: HashMap::new(),
                 check_runs: HashMap::new(),
                 failing_check_reads: HashSet::new(),
@@ -1424,6 +1455,26 @@ impl FakeTracker {
     /// How many times [`ReviewTimeline::read_review_timeline`] was called, failed reads included.
     pub fn review_timeline_reads(&self) -> usize {
         self.state().review_timeline_reads
+    }
+
+    /// Seeds the members of the team `slug`, replacing any, and serves their reads again.
+    pub fn set_team_members(&self, slug: &str, members: Vec<Login>) {
+        let mut state = self.state();
+        state.failing_teams.remove(slug);
+        state.team_members.insert(slug.to_owned(), members);
+    }
+
+    /// Makes every read of the team `slug`'s members fail: as
+    /// [`FakeTrackerError::NoSuchTeam`] for [`ReadFailureKind::NotFound`], as
+    /// [`FakeTrackerError::TeamRateLimited`] with its wait for [`ReadFailureKind::RateLimited`],
+    /// and as [`FakeTrackerError::TeamMembersFailed`] for [`ReadFailureKind::Other`].
+    pub fn fail_team_members(&self, slug: &str, kind: ReadFailureKind) {
+        self.state().failing_teams.insert(slug.to_owned(), kind);
+    }
+
+    /// How many times [`Teams::read_team_members`] was called, failed reads included.
+    pub fn team_member_reads(&self) -> usize {
+        self.state().team_member_reads
     }
 
     /// Seeds the files `pr` changes, replacing any.
@@ -2913,6 +2964,33 @@ impl ReviewTimeline for FakeTracker {
         state.call(FakeCall::ReadReviewTimeline)?;
         state.pull(&pr)?;
         Ok(state.review_timelines.get(&pr).cloned().unwrap_or_default())
+    }
+}
+
+impl Teams for FakeTracker {
+    /// The seeded members of the team `slug`; a team never seeded is
+    /// [`FakeTrackerError::NoSuchTeam`], and one [`FakeTracker::fail_team_members`] named fails
+    /// as it says.
+    async fn read_team_members(&self, slug: &str) -> Result<Vec<Login>, Self::Error> {
+        let mut state = self.state();
+        state.team_member_reads += 1;
+        let slug = slug.to_owned();
+        match state.failing_teams.get(&slug) {
+            Some(ReadFailureKind::NotFound) => return Err(FakeTrackerError::NoSuchTeam { slug }),
+            Some(ReadFailureKind::RateLimited { retry_after }) => {
+                let wait = *retry_after;
+                return Err(FakeTrackerError::TeamRateLimited { slug, wait });
+            }
+            Some(ReadFailureKind::Other) => {
+                return Err(FakeTrackerError::TeamMembersFailed { slug });
+            }
+            None => {}
+        }
+        state
+            .team_members
+            .get(&slug)
+            .cloned()
+            .ok_or(FakeTrackerError::NoSuchTeam { slug })
     }
 }
 

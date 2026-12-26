@@ -87,6 +87,21 @@ pub enum QuestionViolation {
         /// The label as written: the first of those that clash.
         label: String,
     },
+    /// Some of the question's options are rated and others are not.
+    PartlyRated {
+        /// The question's id.
+        id: String,
+    },
+    /// An option's rating, or the recommendation's confidence, is above 100.
+    ConfidenceRange {
+        /// The question's id.
+        id: String,
+        /// The rated option's id, or `None` for the recommendation's
+        /// confidence; boxed, as `SelectionOutranked`'s ids are.
+        option: Option<Box<str>>,
+        /// The rating or confidence as written.
+        value: u32,
+    },
     /// The recommendation chooses the wrong number of options for the shape.
     ChoiceCount {
         /// The question's id.
@@ -111,10 +126,22 @@ pub enum QuestionViolation {
         /// The chosen id.
         choice: String,
     },
-    /// The recommendation has an `answer` on a shape other than `open`.
+    /// The recommendation has an `answer` or a `confidence` on a shape other
+    /// than `open`.
     AnswerNotOpen {
         /// The question's id.
         id: String,
+    },
+    /// A chosen option is rated at or below an option the recommendation
+    /// leaves out.
+    SelectionOutranked {
+        /// The question's id.
+        id: String,
+        /// The id of the lowest-rated chosen option, boxed to keep the violation, and so every
+        /// receive error, small.
+        chosen: Box<str>,
+        /// The id of the highest-rated option left out, boxed as `chosen` is.
+        left_out: Box<str>,
     },
     /// Two or more questions share this id.
     DuplicateId {
@@ -195,6 +222,23 @@ impl fmt::Display for QuestionViolation {
                     "{id}: label {label:?} names more than one option after normalisation"
                 )
             }
+            QuestionViolation::PartlyRated { id } => {
+                write!(f, "{id}: rate every option or none")
+            }
+            QuestionViolation::ConfidenceRange {
+                id,
+                option: Some(option),
+                value,
+            } => {
+                write!(f, "{id}: option {option:?} is rated {value}, above 100")
+            }
+            QuestionViolation::ConfidenceRange {
+                id,
+                option: None,
+                value,
+            } => {
+                write!(f, "{id}: the confidence {value} is above 100")
+            }
             QuestionViolation::ChoiceCount { id, shape, count } => {
                 let shape = shape_name(*shape);
                 write!(f, "{id}: {count} choices do not fit shape {shape}")
@@ -208,7 +252,17 @@ impl fmt::Display for QuestionViolation {
             QuestionViolation::AnswerNotOpen { id } => {
                 write!(
                     f,
-                    "{id}: only an open question's recommendation has an answer"
+                    "{id}: only an open question's recommendation has an answer or a confidence"
+                )
+            }
+            QuestionViolation::SelectionOutranked {
+                id,
+                chosen,
+                left_out,
+            } => {
+                write!(
+                    f,
+                    "{id}: chosen option {chosen:?} is rated at or below option {left_out:?}, which is left out"
                 )
             }
             QuestionViolation::DuplicateId { id } => write!(f, "{id}: the id is not unique"),
@@ -612,18 +666,30 @@ fn valid_choices(question: &Question, shape: QuestionShape) -> Vec<&str> {
 ///    written; then, on `yes_no`, once per option in option order whose id is
 ///    `yes` and whose label reads as `no`, or the other way round, unless the
 ///    first rule already named that label.
+/// 10. `PartlyRated` on `options`, once: the options are all rated or none
+///     is.
+/// 11. `ConfidenceRange` on `options`, once per option in option order whose
+///     `recommended` is above 100.
 ///
 /// With a recommendation:
 ///
-/// 10. `ChoiceCount` on `recommendation.choice`: it holds exactly one id for
+/// 12. `ChoiceCount` on `recommendation.choice`: it holds exactly one id for
 ///     `one` and `yes_no`, at least one for `several`, and none for `open`.
-/// 11. `UnknownChoice` on `recommendation.choice`, once per bad id in
+/// 13. `UnknownChoice` on `recommendation.choice`, once per bad id in
 ///     `choice` order, except for `open`: each id is an option id, or `yes` or
 ///     `no` for `yes_no` without options.
-/// 12. `DuplicateChoice` on `recommendation.choice`, once per id that
+/// 14. `DuplicateChoice` on `recommendation.choice`, once per id that
 ///     `choice` holds more than once, in order of first use.
-/// 13. `AnswerNotOpen` on `recommendation.answer`: `answer` is set only for
-///     `open`.
+/// 15. `AnswerNotOpen`, once, on a shape other than `open`: on
+///     `recommendation.answer` when an `answer` is set, otherwise on
+///     `recommendation.confidence` when a `confidence` is set.
+/// 16. `ConfidenceRange` on `recommendation.confidence` when it is above 100.
+/// 17. `SelectionOutranked` on `recommendation.choice`, once, when every
+///     option is rated, at least one is chosen and at least one is left out,
+///     and the lowest rating among the chosen options (see [`selection`]) is
+///     at or below the highest rating among those left out; it names that
+///     lowest chosen option and that highest left-out option, the first in
+///     option order on ties.
 fn question_violations(
     question: &Question,
     kind: QuestionKind,
@@ -696,6 +762,26 @@ fn question_violations(
             .into_iter()
             .map(|violation| ("options", violation)),
     );
+    let rated = question
+        .options
+        .iter()
+        .filter(|o| o.recommended.is_some())
+        .count();
+    if rated != 0 && rated != question.options.len() {
+        out.push(("options", QuestionViolation::PartlyRated { id: id() }));
+    }
+    for option in &question.options {
+        if let Some(value) = option.recommended.filter(|&v| v > MAX_RATING) {
+            out.push((
+                "options",
+                QuestionViolation::ConfidenceRange {
+                    id: id(),
+                    option: Some(option.id.as_str().into()),
+                    value,
+                },
+            ));
+        }
+    }
     if let Some(recommendation) = &question.recommendation {
         let count = choice.len();
         let fits = match shape {
@@ -738,12 +824,108 @@ fn question_violations(
                     )
                 }),
         );
-        if recommendation.answer.is_some() && shape != QuestionShape::Open {
+        if shape != QuestionShape::Open {
+            let field = if recommendation.answer.is_some() {
+                Some("recommendation.answer")
+            } else if recommendation.confidence.is_some() {
+                Some("recommendation.confidence")
+            } else {
+                None
+            };
+            if let Some(field) = field {
+                out.push((field, QuestionViolation::AnswerNotOpen { id: id() }));
+            }
+        }
+        if let Some(value) = recommendation.confidence.filter(|&v| v > MAX_RATING) {
             out.push((
-                "recommendation.answer",
-                QuestionViolation::AnswerNotOpen { id: id() },
+                "recommendation.confidence",
+                QuestionViolation::ConfidenceRange {
+                    id: id(),
+                    option: None,
+                    value,
+                },
+            ));
+        }
+        if let Some((chosen, left_out)) = outranked(question) {
+            out.push((
+                "recommendation.choice",
+                QuestionViolation::SelectionOutranked {
+                    id: id(),
+                    chosen: chosen.id.as_str().into(),
+                    left_out: left_out.id.as_str().into(),
+                },
             ));
         }
     }
     out
+}
+
+/// The highest rating or confidence a question may carry.
+const MAX_RATING: u32 = 100;
+
+/// The lowest-rated chosen option of `question` and the highest-rated option
+/// it leaves out, each the first in option order on ties, when every option
+/// is rated, at least one is chosen and one left out, and the first is rated
+/// at or below the second.
+fn outranked(question: &Question) -> Option<(&QuestionOption, &QuestionOption)> {
+    let chosen = selection(question);
+    let left_out: Vec<&QuestionOption> = question
+        .options
+        .iter()
+        .filter(|o| !chosen.iter().any(|c| std::ptr::eq(*c, *o)))
+        .collect();
+    let rating = |o: &QuestionOption| o.recommended;
+    if question.options.iter().any(|o| rating(o).is_none()) {
+        return None;
+    }
+    let lowest = chosen
+        .iter()
+        .copied()
+        .reduce(|low, o| if rating(o) < rating(low) { o } else { low })?;
+    let highest = left_out
+        .iter()
+        .copied()
+        .reduce(|high, o| if rating(o) > rating(high) { o } else { high })?;
+    (rating(lowest) <= rating(highest)).then_some((lowest, highest))
+}
+
+/// The options of `question` that its recommendation chooses, in listed
+/// order, each once. It returns none without a recommendation, for `open` and
+/// for a `yes_no` without options, whose `yes` or `no` stays in `choice`.
+pub fn selection(question: &Question) -> Vec<&QuestionOption> {
+    let Some(recommendation) = &question.recommendation else {
+        return Vec::new();
+    };
+    if matches!(
+        enum_value::<QuestionShape>(question.shape),
+        Ok(QuestionShape::Open)
+    ) {
+        return Vec::new();
+    }
+    question
+        .options
+        .iter()
+        .filter(|o| recommendation.choice.contains(&o.id))
+        .collect()
+}
+
+/// The confidence of the recommended answer of `question`: on `open`, the
+/// recommendation's `confidence`; otherwise the lowest `recommended` among
+/// its [`selection`], or `None` when nothing is chosen or a chosen option is
+/// unrated.
+pub fn confidence(question: &Question) -> Option<u32> {
+    if matches!(
+        enum_value::<QuestionShape>(question.shape),
+        Ok(QuestionShape::Open)
+    ) {
+        return question.recommendation.as_ref()?.confidence;
+    }
+    selection(question)
+        .into_iter()
+        .map(|o| o.recommended)
+        .try_fold(None, |low: Option<u32>, rating| {
+            let rating = rating?;
+            Some(Some(low.map_or(rating, |low| low.min(rating))))
+        })
+        .flatten()
 }

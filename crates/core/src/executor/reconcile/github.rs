@@ -12,6 +12,9 @@
 //! requests. The reads of an open `approve_pr` call's reviewers use them too: the changed files and
 //! each reviewer's role with the read-only token, the head of the base branch with the repository
 //! reads' token, and the CODEOWNERS file with one that may also read the repository's contents.
+//! The members of a team of the repository's owner, which end a team's review request, are read
+//! with a token for [`GitHubReads::team_permissions`], the organisation's members and the
+//! repository's metadata; a team GitHub does not find stays [`ReadError::NotFound`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -295,6 +298,23 @@ impl<T: InstallationTokens> PullReads for GitHubReconcileReads<T> {
     ) -> Result<RepoRole, GitHubTrackerError> {
         let (client, token) = self.client(repository, settings).await?;
         Ok(client.read_permission(&token, &login).await?)
+    }
+
+    async fn read_team_members(
+        &self,
+        repository: &str,
+        settings: &AdmissionSettings,
+        slug: &str,
+    ) -> Result<Vec<Login>, GitHubTrackerError> {
+        let (client, _) = self
+            .clients(repository, settings)
+            .map_err(ReadError::Transport)?;
+        let (owner, repo) = split(repository);
+        let token = self
+            .tokens
+            .token(owner, repo, &GitHubReads::team_permissions())
+            .await?;
+        Ok(client.read_team_members(&token, slug).await?)
     }
 }
 

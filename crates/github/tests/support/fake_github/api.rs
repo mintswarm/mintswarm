@@ -1,6 +1,7 @@
-//! The fake's REST API: the installation lookup and access tokens, the git data calls, rulesets
-//! and the rules for a branch, pulls, and the user's installations and their repositories. Each
-//! accepts only the form GitHub documents and answers 422 to any other.
+//! The fake's REST API: the installation lookup and access tokens, the git data calls (reading a
+//! ref, a commit and a tree, and creating a commit and a ref), rulesets and the rules for a
+//! branch, pulls, and the user's installations and their repositories. Each accepts only the
+//! form GitHub documents and answers 422 to any other.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -88,6 +89,8 @@ async fn repository(
         (&Method::GET, ["git", "ref", "heads", branch @ ..]) if !branch.is_empty() => {
             read_ref(shared, call, &branch.join("/")).await
         }
+        (&Method::GET, ["git", "commits", sha]) => read_commit(shared, call, sha).await,
+        (&Method::GET, ["git", "trees", sha]) => read_tree(shared, call, sha).await,
         (&Method::POST, ["git", "commits"]) => create_commit(shared, call).await,
         (&Method::POST, ["git", "refs"]) => create_ref(shared, call).await,
         (&Method::GET, ["rulesets"]) => list_rulesets(shared, call),
@@ -262,6 +265,51 @@ async fn read_ref(shared: &Shared, call: &Call<'_>, branch: &str) -> Result<Resp
         .await
         .ok_or_else(not_found)?;
     Ok(json(StatusCode::OK, &ref_json(&name, &sha)))
+}
+
+/// `GET /repos/{owner}/{repo}/git/commits/{sha}`: the commit's id and its tree's, or 404 when
+/// the repository holds no commit with that id.
+async fn read_commit(shared: &Shared, call: &Call<'_>, sha: &str) -> Result<Response, Refused> {
+    no_query(call)?;
+    auth::rest_grant(shared, call.headers, Need::Read)?;
+    if !is_sha(sha) {
+        return Err(not_found());
+    }
+    let tree = git::commit_tree_id(shared, sha)
+        .await
+        .ok_or_else(not_found)?;
+    Ok(json(
+        StatusCode::OK,
+        &json!({ "sha": sha, "tree": { "sha": tree } }),
+    ))
+}
+
+/// `GET /repos/{owner}/{repo}/git/trees/{sha}`, without recursion: the tree's entries, or 404
+/// when the repository holds no object with that id and 422 when the object is not a tree.
+async fn read_tree(shared: &Shared, call: &Call<'_>, sha: &str) -> Result<Response, Refused> {
+    no_query(call)?;
+    auth::rest_grant(shared, call.headers, Need::Read)?;
+    if !is_sha(sha) || git::object_type(shared, sha).await.is_none() {
+        return Err(not_found());
+    }
+    let entries = git::tree_entries(shared, sha)
+        .await
+        .ok_or_else(|| unprocessable("Invalid tree info"))?;
+    let tree: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": entry.name,
+                "mode": entry.mode,
+                "type": entry.kind,
+                "sha": entry.sha,
+            })
+        })
+        .collect();
+    Ok(json(
+        StatusCode::OK,
+        &json!({ "sha": sha, "tree": tree, "truncated": false }),
+    ))
 }
 
 /// `POST /repos/{owner}/{repo}/git/commits`: a commit of a tree the repository holds, given by
