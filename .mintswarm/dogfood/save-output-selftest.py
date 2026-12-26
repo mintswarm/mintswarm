@@ -447,10 +447,13 @@ class SaveOutput(Harness):
             "why": "It decides the component.",
             "shape": "one",
             "options": [
-                {"id": "a", "label": "domain", "consequence": "Types and parser together.", "trade_off": None},
-                {"id": "b", "label": "runner", "consequence": "Only the runner parses.", "trade_off": None},
+                {"id": "a", "label": "domain", "consequence": "Types and parser together.", "trade_off": None,
+                 "recommended": None},
+                {"id": "b", "label": "runner", "consequence": "Only the runner parses.", "trade_off": None,
+                 "recommended": None},
             ],
-            "recommendation": {"choice": ["a"], "answer": None, "reason": "The types live in domain."},
+            "recommendation": {"choice": ["a"], "answer": None, "reason": "The types live in domain.",
+                               "confidence": None},
             "references": [],
         }
         proc = self.run_script("--text", str(path), str(self.out))

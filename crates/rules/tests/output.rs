@@ -540,13 +540,15 @@ const NEEDS_INPUT_RECORD: &str = r##"{
           "id": "a",
           "label": "domain",
           "consequence": "Types and parser together.",
-          "trade_off": "A wider crate."
+          "trade_off": "A wider crate.",
+          "recommended": null
         },
         {
           "id": "b",
           "label": "runner",
           "consequence": "Only the runner parses.",
-          "trade_off": null
+          "trade_off": null,
+          "recommended": null
         }
       ],
       "recommendation": {
@@ -554,7 +556,8 @@ const NEEDS_INPUT_RECORD: &str = r##"{
           "a"
         ],
         "answer": null,
-        "reason": "The types live in domain."
+        "reason": "The types live in domain.",
+        "confidence": null
       },
       "references": [
         {
@@ -599,7 +602,8 @@ const NEEDS_INPUT_RECORD: &str = r##"{
       "recommendation": {
         "choice": [],
         "answer": "The frontmatter reader",
-        "reason": "It reads the frontmatter."
+        "reason": "It reads the frontmatter.",
+        "confidence": null
       },
       "references": []
     },
@@ -615,7 +619,8 @@ const NEEDS_INPUT_RECORD: &str = r##"{
           "yes"
         ],
         "answer": null,
-        "reason": "Nothing else changes."
+        "reason": "Nothing else changes.",
+        "confidence": null
       },
       "references": []
     },
