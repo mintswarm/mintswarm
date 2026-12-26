@@ -627,6 +627,18 @@ fn stage_result_parses_proto_field_names() {
 }
 
 #[test]
+fn stage_result_refuses_a_negative_or_fractional_rating() {
+    for rating in [serde_json::json!(-1), serde_json::json!(2.5)] {
+        let mut json = to_json(&full_stage_result());
+        json["questions"][0]["options"][0]["recommended"] = rating.clone();
+        assert!(
+            from_json::<StageResult>(json).is_err(),
+            "a rating of {rating} is refused"
+        );
+    }
+}
+
+#[test]
 fn optional_fields_keep_presence() {
     type Field = fn(&mut StageResult) -> &mut Option<String>;
     let fields: [(&str, Field); 2] = [

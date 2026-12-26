@@ -38,7 +38,8 @@ mod stage;
 mod wire;
 
 pub use stage::{
-    QuestionViolation, normalise_label, option_named, stage_header, stage_question, stage_questions,
+    QuestionViolation, confidence, normalise_label, option_named, selection, stage_header,
+    stage_question, stage_questions,
 };
 
 /// A message that is checked when it is received.
