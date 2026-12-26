@@ -24,7 +24,9 @@ use mintswarm_core::runner_service::{
 use mintswarm_core::testing::project::{parts, repo_key};
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{InstallationId, RepoKey, RevId};
-use mintswarm_domain::project::{AppRole, Installation, ProjectParts, ProjectRecord};
+use mintswarm_domain::project::{
+    AppRole, Installation, ProjectParts, ProjectRecord, ProjectRecordError,
+};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{Clock, KeyStoreError, RetryPolicy, SecretBytes, TokenClient};
@@ -32,11 +34,11 @@ use mintswarm_proto::check::Receive;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, Claim, ConnectRequest, ConnectResponse,
-    CredentialDenialReason, CredentialRequest, CredentialTarget, FetchBinding, Goodbye,
-    GoodbyeReason, HeadPushed, Heartbeat, Hello, LoadSummary, MemoryStoreTarget,
-    OpenPullRequestBinding, PushBinding, RegisterRequest, RunnerMode, RunnerState,
-    StatBlobsRequest, claim_result, connect_request, connect_response, credential_request,
-    credential_response, credential_target, hello_ack,
+    CredentialDenialReason, CredentialFence, CredentialRequest, CredentialTarget, FetchBinding,
+    Goodbye, GoodbyeReason, HeadPushed, Heartbeat, Hello, LoadSummary, LocationRole,
+    LocationTarget, MemoryStoreTarget, OpenPullRequestBinding, PushBinding, RegisterRequest,
+    RunnerMode, RunnerState, StatBlobsRequest, claim_result, connect_request, connect_response,
+    credential_request, credential_response, credential_target, hello_ack,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -54,6 +56,9 @@ const STORE: &str = "acme/memories";
 const BEE: i64 = 4242;
 const KEEPER: i64 = 4343;
 const UNROLED: i64 = 4444;
+const DEFINITIONS: &str = "acme/definitions";
+const SETTINGS: &str = "acme/settings";
+const LOCATIONS_BEE: i64 = 4646;
 const EXPIRES_AT: &str = "2027-01-15T09:00:00Z";
 const NOW: u64 = 1_800_000_000;
 const WAIT: Duration = Duration::from_secs(10);
@@ -234,6 +239,27 @@ fn project_with_code(code_installation: i64) -> ProjectRecord {
     ProjectRecord::new(parts).expect("a valid project record")
 }
 
+/// [`project_parts`] with the bee's memory store, and the definitions and settings locations
+/// each on its own repository, neither of them a code repository, both naming the installation
+/// `location_installation`. A second bee installation, [`LOCATIONS_BEE`], is on its own
+/// account, since one account holds one bee.
+fn project_with_locations(location_installation: Option<i64>) -> ProjectRecord {
+    let mut parts = project_parts(Some(BEE));
+    parts.installations.push(Installation {
+        account: Login("acme-locations".to_owned()),
+        ..installation(LOCATIONS_BEE, Some(AppRole::Bee))
+    });
+    parts.definitions.repository = DEFINITIONS.to_owned();
+    parts.definitions.installation_id = location_installation.map(InstallationId);
+    let settings = parts
+        .settings
+        .as_mut()
+        .expect("the parts name a settings location");
+    settings.repository = SETTINGS.to_owned();
+    settings.installation_id = location_installation.map(InstallationId);
+    ProjectRecord::new(parts).expect("a valid project record")
+}
+
 /// A bee token client on the scripted GitHub `github`, one attempt per request.
 fn bee_client(github: &Responder) -> TokenClient {
     TokenClient::with_app_key(
@@ -411,6 +437,22 @@ fn repo_target(key: &str) -> CredentialTarget {
         place: Some(credential_target::Place::RepoKey(key.to_owned())),
     }
 }
+
+/// The project's location of `role`.
+fn location_target(role: LocationRole) -> CredentialTarget {
+    CredentialTarget {
+        place: Some(credential_target::Place::Location(LocationTarget {
+            role: role.into(),
+        })),
+    }
+}
+
+/// Both location roles, each with the repository name its location is on in
+/// [`project_with_locations`].
+const LOCATIONS: [(LocationRole, &str); 2] = [
+    (LocationRole::Definitions, "definitions"),
+    (LocationRole::Settings, "settings"),
+];
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -772,6 +814,50 @@ async fn a_known_repo_key_is_granted_narrowed_to_the_code_repository_and_each_in
 }
 
 #[tokio::test]
+async fn a_fenced_push_to_a_code_repository_is_minted_contents_write_without_a_bundle() {
+    let github = Responder::start().await;
+    let mut running = start(project_with_code(BEE), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let token = "ghs_FencedPushValue0123456789abcdef";
+    script_grant_on(&github, CODE, token, ("contents", "write"));
+    // The bundle names no record and the plane holds no bytes: development mode reads neither.
+    stream.send(connect_request::Body::CredentialRequest(
+        CredentialRequest {
+            request_id: "fenced".to_owned(),
+            target: Some(repo_target(&repo_key(CODE))),
+            fence: Some(CredentialFence {
+                job_id: "job-1".to_owned(),
+                attempt_id: "attempt-1".to_owned(),
+                lease_epoch: 3,
+            }),
+            binding: Some(push()),
+        },
+    ));
+    let credential = match stream.next().await {
+        connect_response::Body::CredentialResponse(response) => {
+            assert_eq!(response.request_id, "fenced");
+            match response.result.expect("a result") {
+                credential_response::Result::Credential(credential) => credential,
+                credential_response::Result::Denied(denied) => panic!("refused: {denied:?}"),
+            }
+        }
+        other => panic!("not a CredentialResponse: {other:?}"),
+    };
+    assert_eq!(credential.token.expect("a token").value, token);
+    let requests = github.requests();
+    assert_eq!(requests.len(), 1, "only the bee's mint reaches GitHub");
+    assert_eq!(
+        requests[0].path,
+        format!("/app/installations/{BEE}/access_tokens")
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"repositories": ["widgets"], "permissions": {"contents": "write"}})
+    );
+}
+
+#[tokio::test]
 async fn a_repo_key_on_a_keeper_or_no_role_installation_is_refused_with_policy() {
     for code_installation in [KEEPER, UNROLED] {
         let github = Responder::start().await;
@@ -861,17 +947,190 @@ async fn a_granted_request_logs_no_token() {
         assert!(!line.contains(TOKEN), "{line}");
         assert!(!line.contains("L0ggedNeverSecret"), "{line}");
     }
-    for fields in capture.span_fields("credential") {
-        let mut fields = fields;
+    // Other tests' credential spans may still be open, their outcome not yet recorded.
+    let spans = capture.span_fields("credential");
+    for fields in &spans {
+        let mut fields = fields.clone();
         fields.sort();
-        assert_eq!(fields, ["intention", "outcome", "target"]);
+        assert!(
+            fields == ["intention", "outcome", "target"] || fields == ["intention", "target"],
+            "{fields:?}"
+        );
     }
+    assert!(spans.iter().any(|fields| fields.len() == 3), "{spans:?}");
     assert!(
         lines
             .iter()
             .any(|line| line.contains("outcome=\"granted\"") || line.contains("outcome=granted")),
         "{lines:#?}"
     );
+}
+
+#[tokio::test]
+async fn a_definitions_location_fetch_is_minted_contents_read_for_its_repository_only() {
+    let record = project_with_locations(Some(LOCATIONS_BEE));
+    for location in [DEFINITIONS, SETTINGS] {
+        assert!(
+            record
+                .repositories()
+                .iter()
+                .all(|repo| repo.repository != location),
+            "{location} is not a code repository"
+        );
+    }
+    let github = Responder::start().await;
+    let mut running = start(record, ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    for (index, (role, name)) in LOCATIONS.into_iter().enumerate() {
+        let token = format!("ghs_Location{index}Value0123456789abcdef");
+        script_grant_on(
+            &github,
+            &format!("acme/{name}"),
+            &token,
+            ("contents", "read"),
+        );
+        let credential = match request(&mut stream, name, location_target(role), fetch()).await {
+            credential_response::Result::Credential(credential) => credential,
+            credential_response::Result::Denied(denied) => panic!("{name} refused: {denied:?}"),
+        };
+        assert_eq!(credential.token.expect("a token").value, token);
+        assert_eq!(credential.permissions, ["contents: read", "metadata: read"]);
+
+        let requests = github.requests();
+        assert_eq!(requests.len(), index + 1, "one mint per fetch");
+        let asked = requests.last().expect("GitHub was asked");
+        assert_eq!(asked.method, "POST");
+        assert_eq!(
+            asked.path,
+            format!("/app/installations/{LOCATIONS_BEE}/access_tokens")
+        );
+        let body: serde_json::Value = serde_json::from_str(&asked.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"repositories": [name], "permissions": {"contents": "read"}}),
+        );
+        let lines = capture().lines();
+        assert!(
+            lines.iter().any(|line| line.starts_with("span credential")
+                && line.contains(&format!("target=location:{name}"))),
+            "{lines:#?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_location_without_an_installation_gives_no_installation() {
+    for (role, name) in LOCATIONS {
+        let github = Responder::start().await;
+        let mut running = start(project_with_locations(None), ready(&github)).await;
+        let mut stream = Stream::accepted(&mut running).await;
+        let result = request(&mut stream, "r1", location_target(role), fetch()).await;
+        assert_eq!(
+            denied(result),
+            CredentialDenialReason::NoInstallation,
+            "{name}"
+        );
+        assert!(github.requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_location_on_a_keeper_or_no_role_installation_is_refused_with_policy() {
+    for installation in [KEEPER, UNROLED] {
+        for (role, name) in LOCATIONS {
+            let github = Responder::start().await;
+            let record = project_with_locations(Some(installation));
+            let mut running = start(record, ready(&github)).await;
+            let mut stream = Stream::accepted(&mut running).await;
+            let result = request(&mut stream, "r1", location_target(role), fetch()).await;
+            assert_eq!(
+                denied(result),
+                CredentialDenialReason::Policy,
+                "{name} on {installation}"
+            );
+            assert!(github.requests().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fenced_push_to_a_location_is_minted_contents_write_without_a_bundle() {
+    let github = Responder::start().await;
+    let mut running = start(project_with_locations(Some(LOCATIONS_BEE)), ready(&github)).await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let token = "ghs_LocationPushValue0123456789abcdef";
+    script_grant_on(&github, DEFINITIONS, token, ("contents", "write"));
+    // The bundle names no record and the plane holds no bytes: development mode reads neither.
+    stream.send(connect_request::Body::CredentialRequest(
+        CredentialRequest {
+            request_id: "fenced".to_owned(),
+            target: Some(location_target(LocationRole::Definitions)),
+            fence: Some(CredentialFence {
+                job_id: "job-1".to_owned(),
+                attempt_id: "attempt-1".to_owned(),
+                lease_epoch: 3,
+            }),
+            binding: Some(push()),
+        },
+    ));
+    let credential = match stream.next().await {
+        connect_response::Body::CredentialResponse(response) => {
+            assert_eq!(response.request_id, "fenced");
+            match response.result.expect("a result") {
+                credential_response::Result::Credential(credential) => credential,
+                credential_response::Result::Denied(denied) => panic!("refused: {denied:?}"),
+            }
+        }
+        other => panic!("not a CredentialResponse: {other:?}"),
+    };
+    assert_eq!(credential.token.expect("a token").value, token);
+    let requests = github.requests();
+    assert_eq!(requests.len(), 1, "only the bee's mint reaches GitHub");
+    assert_eq!(
+        requests[0].path,
+        format!("/app/installations/{LOCATIONS_BEE}/access_tokens")
+    );
+    let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"repositories": ["definitions"], "permissions": {"contents": "write"}})
+    );
+}
+
+/// The two refusals of `answer`'s rules 1 and 2 that no record reaches: the record always names
+/// a settings location, and every location's installation is among its installations.
+#[test]
+fn the_record_guarantees_a_settings_location_and_listed_location_installations() {
+    let mut parts = project_parts(Some(BEE));
+    parts.settings = None;
+    assert!(matches!(
+        ProjectRecord::new(parts),
+        Err(ProjectRecordError::SettingsLocationMissing)
+    ));
+
+    let mut parts = project_parts(Some(BEE));
+    parts.definitions.installation_id = Some(InstallationId(7));
+    assert!(matches!(
+        ProjectRecord::new(parts),
+        Err(ProjectRecordError::UnknownInstallation {
+            id: InstallationId(7),
+            ..
+        })
+    ));
+
+    let mut parts = project_parts(Some(BEE));
+    parts
+        .settings
+        .as_mut()
+        .expect("the parts name a settings location")
+        .installation_id = Some(InstallationId(7));
+    assert!(matches!(
+        ProjectRecord::new(parts),
+        Err(ProjectRecordError::UnknownInstallation {
+            id: InstallationId(7),
+            ..
+        })
+    ));
 }
 
 /// A head shapes store whose every call fails.

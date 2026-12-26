@@ -274,9 +274,9 @@ impl Plane {
 
     /// Answers a credential request at once, or holds a fenced push request
     /// until a grant (`Ok(None)`). A memory store target is unknown to a
-    /// fake seeded without one; an unfenced request is denied when its
-    /// intention is, and minted at once otherwise. `logged` is the request's
-    /// entry in the log.
+    /// fake seeded without one; a location target is answered as a repo key
+    /// is. An unfenced request is denied when its intention is, and minted at
+    /// once otherwise. `logged` is the request's entry in the log.
     fn answer_credential(
         &self,
         state: &mut State,

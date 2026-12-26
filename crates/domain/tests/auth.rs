@@ -9,8 +9,8 @@ use mintswarm_domain::auth::{
     ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, DEFAULT_ADMIN_WINDOW,
     GitHubLink, GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding,
     LoginToken, LoginTokenRefusal, ONE_TIME_LIFETIME, OneTimeRefusal, OwnershipChanges, PreSession,
-    PreSessionPurpose, SecretRef, Session, SessionInvalid, SessionLimits, TokenHash,
-    absolute_expiry,
+    PreSessionPurpose, RETURN_TO_MAX_LEN, ReturnTo, ReturnToRefusal, SecretRef, Session,
+    SessionInvalid, SessionLimits, TokenHash, absolute_expiry,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
@@ -66,6 +66,7 @@ fn session() -> Session {
 fn pre_session() -> PreSession {
     PreSession {
         cookie_hash: TokenHash::of(b"cookie"),
+        provider: ProviderId("github".to_owned()),
         purpose: PreSessionPurpose::Login,
         state: Some("state-secret".to_owned()),
         pkce_verifier: Some("verifier-secret".to_owned()),
@@ -103,6 +104,7 @@ fn records_have_design_fields() {
     });
     round_trip(&pre_session());
     round_trip(&PreSession {
+        provider: ProviderId("github-enterprise".to_owned()),
         purpose: PreSessionPurpose::DeviceFallback,
         state: None,
         pkce_verifier: None,
@@ -171,6 +173,7 @@ fn pre_session_debug_redacts_secrets() {
     for secret in ["state-secret", "verifier-secret", "nonce-secret"] {
         assert!(!debug.contains(secret), "{secret} in {debug}");
     }
+    assert!(debug.contains("github"), "the provider is shown: {debug}");
     let hash = TokenHash::of(b"cookie");
     let hex: String = hash.0.iter().map(|b| format!("{b:02x}")).collect();
     assert!(!format!("{hash:?}").contains(&hex));
@@ -430,5 +433,53 @@ fn login_token_refusal_order() {
         Err(LoginTokenRefusal::Expired)
     );
     let error: &dyn std::error::Error = &LoginTokenRefusal::Newer;
+    assert!(!error.to_string().is_empty());
+}
+
+#[test]
+fn return_to_accepts_paths_on_the_own_origin() {
+    for value in [
+        "/items/1",
+        "/",
+        "/items/1#comments",
+        "/search?q=http://x",
+        "/a?b=c:d#e:f",
+        "/caf%C3%A9",
+        "/search?q=a%26b",
+    ] {
+        let parsed = ReturnTo::parse(value).unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert_eq!(parsed.as_str(), value);
+        assert_eq!(parsed.into_string(), value);
+    }
+    let longest = format!("/{}", "a".repeat(RETURN_TO_MAX_LEN - 1));
+    assert!(ReturnTo::parse(&longest).is_ok());
+}
+
+#[test]
+fn return_to_refuses_other_origins() {
+    let too_long = format!("/{}", "a".repeat(RETURN_TO_MAX_LEN));
+    for (value, refusal) in [
+        ("", ReturnToRefusal::Empty),
+        ("items/1", ReturnToRefusal::NotAPath),
+        ("https://evil.example/x", ReturnToRefusal::NotAPath),
+        ("javascript:alert(1)", ReturnToRefusal::NotAPath),
+        ("//evil.example", ReturnToRefusal::NetworkPath),
+        ("///evil.example", ReturnToRefusal::NetworkPath),
+        ("/\\evil", ReturnToRefusal::Backslash),
+        ("/a?b=\\c", ReturnToRefusal::Backslash),
+        ("/a\tb", ReturnToRefusal::Control),
+        ("/a b", ReturnToRefusal::Control),
+        ("/a\nb", ReturnToRefusal::Control),
+        ("/a?q=\u{7f}", ReturnToRefusal::Control),
+        ("/café", ReturnToRefusal::NotAscii),
+        ("/a?q=\u{a0}", ReturnToRefusal::NotAscii),
+        ("/a://evil", ReturnToRefusal::Authority),
+        ("/javascript:alert(1)", ReturnToRefusal::Scheme),
+        ("/a:b?c", ReturnToRefusal::Scheme),
+        (too_long.as_str(), ReturnToRefusal::TooLong),
+    ] {
+        assert_eq!(ReturnTo::parse(value), Err(refusal), "{value:?}");
+    }
+    let error: Box<dyn std::error::Error> = Box::new(ReturnToRefusal::Scheme);
     assert!(!error.to_string().is_empty());
 }

@@ -334,6 +334,26 @@ describe("the directive tools", () => {
     },
   );
 
+  it("a release refused UNAUTHENTICATED tells the user to log in again", async () => {
+    const on = await session();
+    const held = fence("42", "a1", 3n);
+    await acknowledge(on, held, JobKind.REVIEW);
+    const error = planeError(Code.Unauthenticated, "SESSION_EXPIRED", "the session has expired");
+    fake.queue("releaseDirective", { error });
+    fake.queue("renewDirectives", { value: renewal({ renewed: [held], held: [held] }) });
+    const result = await on.call("directive_release", { job: "42", abandoned: {} });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.text)).toEqual({
+      refusal: {
+        code: "UNAUTHENTICATED",
+        reason: "SESSION_EXPIRED",
+        message: error.rawMessage,
+        hint: "log in again with the login tool",
+      },
+      lease: "held",
+    });
+  });
+
   it("a failed fresh renewal reports unknown and keeps the fence", async () => {
     const on = await session();
     const held = fence("42", "a1", 3n);
@@ -717,6 +737,16 @@ describe("the directive tools", () => {
         expect(start).toBeGreaterThanOrEqual(0);
         expect(text.slice(start, end)).toContain("setTimeout");
         text = text.slice(0, start) + text.slice(end);
+      }
+      if (file === "token-store.ts") {
+        // The one timer left out: the kill of a keychain tool that runs past its limit, which
+        // schedules no work of the console MCP's own.
+        const start = text.indexOf("function run(");
+        const end = text.indexOf("/** The executable", start);
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(text.slice(start, end)).toContain("setTimeout");
+        text = text.slice(0, start) + text.slice(end);
+        text = text.replaceAll("timeoutMs", "");
       }
       for (const timer of timers) {
         expect(`${file}: ${String(text.includes(timer))}`).toBe(`${file}: false`);

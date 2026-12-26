@@ -1,0 +1,115 @@
+{
+  "status": "STAGE_STATUS_NEEDS_INPUT",
+  "artefact": "ARTEFACT_KIND_PLAN",
+  "round": 1,
+  "outputs": [
+    {
+      "kind": "ARTEFACT_KIND_PLAN",
+      "path": ".mintswarm/job/outputs/plan.md",
+      "sha256": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "kind": "QUESTION_KIND_RECOMMENDED",
+      "question": "Which crate holds the accessors?",
+      "why": "Every reader of the chosen options imports them.",
+      "shape": "QUESTION_SHAPE_ONE",
+      "options": [
+        {
+          "id": "a",
+          "label": "proto",
+          "consequence": "They sit beside the checks.",
+          "recommended": 80
+        },
+        {
+          "id": "b",
+          "label": "rules",
+          "consequence": "Only the renderer reads them.",
+          "recommended": 20
+        }
+      ],
+      "recommendation": {
+        "choice": [
+          "a"
+        ],
+        "reason": "The checks read them too."
+      }
+    },
+    {
+      "id": "q2",
+      "kind": "QUESTION_KIND_RECOMMENDED",
+      "question": "Which readers move onto the chosen options?",
+      "why": "Each one changes in the same PR.",
+      "shape": "QUESTION_SHAPE_SEVERAL",
+      "options": [
+        {
+          "id": "a",
+          "label": "The renderer",
+          "consequence": "Its answers come from the options.",
+          "recommended": 60
+        },
+        {
+          "id": "b",
+          "label": "The packages",
+          "consequence": "They name options by label.",
+          "tradeOff": "A wider change.",
+          "recommended": 10
+        },
+        {
+          "id": "c",
+          "label": "The checks",
+          "consequence": "The rating rule reads them.",
+          "recommended": 70
+        }
+      ],
+      "recommendation": {
+        "choice": [
+          "c",
+          "a"
+        ],
+        "reason": "Both read the ratings."
+      }
+    },
+    {
+      "id": "q3",
+      "kind": "QUESTION_KIND_ASSUMPTION",
+      "question": "Does a listed yes_no render like other options?",
+      "why": "Its ratings need a place to show.",
+      "shape": "QUESTION_SHAPE_YES_NO",
+      "options": [
+        {
+          "id": "yes",
+          "label": "Yes",
+          "consequence": "The ratings show.",
+          "recommended": 90
+        },
+        {
+          "id": "no",
+          "label": "No",
+          "consequence": "The renderer refuses it.",
+          "recommended": 10
+        }
+      ],
+      "recommendation": {
+        "choice": [
+          "yes"
+        ],
+        "reason": "The ratings would otherwise be lost."
+      }
+    },
+    {
+      "id": "q4",
+      "kind": "QUESTION_KIND_RECOMMENDED",
+      "question": "What is the rating line called?",
+      "why": "Readers search for it.",
+      "shape": "QUESTION_SHAPE_OPEN",
+      "recommendation": {
+        "answer": "Confidence",
+        "reason": "It says what the numbers are.",
+        "confidence": 65
+      }
+    }
+  ]
+}

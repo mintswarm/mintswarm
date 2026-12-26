@@ -447,6 +447,10 @@ message QuestionOption {
   string consequence = 3;
   // What choosing it costs.
   optional string trade_off = 4;
+  // The asker's confidence in this option, from 0 to 100. A closed question
+  // rates all its options or none, and every chosen option is rated above
+  // every option left out.
+  optional uint32 recommended = 5;
 }
 
 // The answer the asker recommends.
@@ -457,6 +461,9 @@ message QuestionRecommendation {
   optional string answer = 2;
   // Why it is recommended.
   string reason = 3;
+  // The stated confidence of the answer, from 0 to 100, only for an `open`
+  // question.
+  optional uint32 confidence = 4;
 }
 
 // Something a question points at.

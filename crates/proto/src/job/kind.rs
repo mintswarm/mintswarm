@@ -194,7 +194,8 @@ impl Kind {
     /// `evaluate`, `sweep`, `sweep_commit`, `reconcile`, `replan`, `reconcile_pull` and
     /// `priority_read` jobs, whose [`JobScope`] is a [`ServiceScope`] instead, the `effect` jobs,
     /// which have either, and the plane-wide ones ([`Kind::plane_wide`]), whose scope is
-    /// `JobScope::Plane`.
+    /// `JobScope::Plane`; and of the interactions, the review request alone, scoped to its pull
+    /// request's project and number.
     ///
     /// [`JobScope`]: crate::job::queue::JobScope
     /// [`ServiceScope`]: crate::job::queue::ServiceScope
@@ -214,7 +215,7 @@ impl Kind {
                     | JobKind::PruneRunners
                     | JobKind::ReconcilePull
                     | JobKind::PriorityRead
-            )
+            ) | Self::Interaction(InteractionKind::ReviewRequest)
         )
     }
 

@@ -1,7 +1,8 @@
 //! A stateful fake GitHub over a local bare repository, for tests that run several processes
 //! against GitHub in an order no script can fix. It serves the REST calls of the memory chain and
-//! the setup step, the device flow on its web base, and git smart HTTP over TLS, each on its own
-//! loopback listener, on a runtime thread of its own.
+//! the setup step, the commit and tree reads a changes bundle's object source makes, the device
+//! flow on its web base, and git smart HTTP over TLS, each on its own loopback listener, on a
+//! runtime thread of its own.
 //!
 //! Branches live only in the bare repository, read and written with `git`, so the git host and
 //! the git data API see one truth. Installation tokens are minted only for a JWT signed by a key

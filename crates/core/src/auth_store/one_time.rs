@@ -24,8 +24,8 @@ pub enum Consumed<T> {
 pub mod pre_sessions {
     use std::time::SystemTime;
 
-    use mintswarm_domain::auth::{PreSession, PreSessionPurpose, TokenHash};
-    use mintswarm_domain::ids::SessionId;
+    use mintswarm_domain::auth::{ONE_TIME_LIFETIME, PreSession, PreSessionPurpose, TokenHash};
+    use mintswarm_domain::ids::{ProviderId, SessionId};
     use tokio_postgres::Row;
 
     use super::Consumed;
@@ -37,14 +37,25 @@ pub mod pre_sessions {
 
     /// Adds a pre-session, every column in order.
     const INSERT: &str = "INSERT INTO mintswarm.pre_sessions (cookie_hash, purpose, state, \
-         pkce_verifier, nonce, return_to, session, created_at, used_at) \
+         pkce_verifier, nonce, return_to, session, created_at, used_at, provider) \
          VALUES ($1::bytea, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text, \
-         $8::timestamptz, $9::timestamptz)";
+         $8::timestamptz, $9::timestamptz, $10::text)";
 
     /// The pre-session keyed by `$1`, locked, every column in order.
     const LOCK: &str = "SELECT cookie_hash, purpose, state, pkce_verifier, nonce, return_to, \
-         session, created_at, used_at FROM mintswarm.pre_sessions \
+         session, created_at, used_at, provider FROM mintswarm.pre_sessions \
          WHERE cookie_hash = $1::bytea FOR UPDATE";
+
+    /// The pre-session keyed by `$1`, every column in order, unlocked.
+    const FIND: &str = "SELECT cookie_hash, purpose, state, pkce_verifier, nonce, return_to, \
+         session, created_at, used_at, provider FROM mintswarm.pre_sessions \
+         WHERE cookie_hash = $1::bytea";
+
+    /// Deletes the pre-sessions used, or [`ONE_TIME_LIFETIME`] old or older, at `$1`, given
+    /// the lifetime in microseconds as `$2`.
+    const DELETE_EXPIRED: &str = "DELETE FROM mintswarm.pre_sessions \
+         WHERE used_at IS NOT NULL \
+         OR created_at <= $1::timestamptz - $2::bigint * interval '1 microsecond'";
 
     /// Marks the pre-session keyed by `$1` used at `$2`.
     const USE: &str = "UPDATE mintswarm.pre_sessions SET used_at = $2::timestamptz \
@@ -65,10 +76,27 @@ pub mod pre_sessions {
                     &pre_session.session.as_ref().map(|session| &session.0),
                     &pre_session.created_at,
                     &pre_session.used_at,
+                    &pre_session.provider.0,
                 ],
             )
             .await?;
         Ok(())
+    }
+
+    /// The pre-session keyed by `hash` as stored, used or not, without locking it.
+    pub async fn find(tx: &PgTx, hash: &TokenHash) -> Result<Option<PreSession>, AuthStoreError> {
+        let row = tx.limited().query_opt(FIND, &[&hash.0.as_slice()]).await?;
+        row.map(|row| pre_session(&row)).transpose()
+    }
+
+    /// Deletes every pre-session used, or [`ONE_TIME_LIFETIME`] old or older, at `now`, giving
+    /// how many: the sweep that keeps the table at about one lifetime of flows.
+    pub async fn delete_expired(tx: &PgTx, now: SystemTime) -> Result<u64, AuthStoreError> {
+        let lifetime = i64::try_from(ONE_TIME_LIFETIME.as_micros()).unwrap_or(i64::MAX);
+        Ok(tx
+            .limited()
+            .execute(DELETE_EXPIRED, &[&now, &lifetime])
+            .await?)
     }
 
     /// Uses the pre-session keyed by `hash` at `now`, if the domain allows it.
@@ -116,6 +144,7 @@ pub mod pre_sessions {
         };
         Ok(PreSession {
             cookie_hash: token_hash(row.get(0), KEY_HASH)?,
+            provider: ProviderId(row.get(9)),
             purpose,
             state: row.get(2),
             pkce_verifier: row.get(3),

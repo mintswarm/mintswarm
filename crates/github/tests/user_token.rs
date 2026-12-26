@@ -800,3 +800,40 @@ async fn no_output_shows_a_secret() {
         assert_hidden(line);
     }
 }
+
+#[test]
+fn the_authorise_url_carries_the_redirect_state_and_challenge() {
+    let client = client_on("https://ghe.example.test:8443/", "https://api.example.test");
+    assert!(!client.has_client_secret());
+    assert!(
+        with_secret(client_on(
+            "https://ghe.example.test",
+            "https://api.example.test"
+        ))
+        .has_client_secret()
+    );
+    let redirect = "https://plane.example.test:8443/auth/github/callback";
+    let url = client
+        .authorise_url(redirect, "state value&x", "challenge-abc")
+        .expect("a URL");
+    let parsed = reqwest::Url::parse(&url).expect("parses");
+    assert_eq!(parsed.scheme(), "https");
+    assert_eq!(parsed.host_str(), Some("ghe.example.test"));
+    assert_eq!(parsed.port(), Some(8443));
+    assert_eq!(parsed.path(), "/login/oauth/authorize");
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("client_id", CLIENT_ID),
+            ("redirect_uri", redirect),
+            ("state", "state value&x"),
+            ("code_challenge", "challenge-abc"),
+            ("code_challenge_method", "S256"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    );
+}

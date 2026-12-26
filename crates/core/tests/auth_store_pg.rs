@@ -5,8 +5,10 @@
 //! pre-session flow value in any error or `Debug` output; the static login tokens, unique by
 //! name and hash, revoked and removed, found through an identity's binding, with the token never
 //! stored; the sessions of one identity, newest first, and a github session's admission facts;
-//! the device logins, consumed once, with their sealed code redacted; and the RepoRole cache's
-//! entries, fresh by their read time and invalidated one by one.
+//! the device logins, consumed once, with their sealed code redacted, and a web device login's
+//! user code and verification URL; the pre-sessions' provider, their unlocked read and their
+//! sweep of the used and expired; and the RepoRole cache's entries, fresh by their read time
+//! and invalidated one by one.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -166,6 +168,7 @@ fn action(id: &str, identity: &str, session: &str, action_kind: &str) -> ActionR
 fn pre_session(key: &[u8]) -> PreSession {
     PreSession {
         cookie_hash: TokenHash::of(key),
+        provider: ProviderId("github-enterprise".to_owned()),
         purpose: PreSessionPurpose::Login,
         state: Some(STATE.to_owned()),
         pkce_verifier: Some(VERIFIER.to_owned()),
@@ -1221,6 +1224,7 @@ fn device_login(handle: &[u8], next_poll_at: SystemTime) -> device_logins::Devic
         next_poll_at,
         expires_at: at(1_800_000_900),
         created_at: now(),
+        shown: None,
     }
 }
 
@@ -1484,4 +1488,96 @@ async fn a_due_poll_is_claimed_once() {
         None,
         "the second claim waits for the first and then finds the poll not due"
     );
+}
+
+#[tokio::test]
+async fn a_pre_session_keeps_its_provider_and_is_found_unlocked() {
+    let (_db, pool, _admin) = setup().await;
+    let stored = pre_session(b"provider key");
+    let tx = begin(&pool).await;
+    pre_sessions::insert(&tx, &stored).await.unwrap();
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    let found = pre_sessions::find(&tx, &stored.cookie_hash)
+        .await
+        .unwrap()
+        .expect("the pre-session is found");
+    assert_eq!(found, stored);
+    assert_eq!(found.provider, ProviderId("github-enterprise".to_owned()));
+    assert_eq!(
+        pre_sessions::find(&tx, &TokenHash::of(b"another key"))
+            .await
+            .unwrap(),
+        None
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn the_sweep_deletes_used_and_expired_pre_sessions_and_keeps_live_ones() {
+    let (_db, pool, admin) = setup().await;
+    let live = pre_session(b"live key");
+    let used = PreSession {
+        cookie_hash: TokenHash::of(b"used key"),
+        used_at: Some(at(1_800_000_010)),
+        ..pre_session(b"used key")
+    };
+    // Created exactly one lifetime before the sweep: as old as a pre-session may get.
+    let expired = PreSession {
+        created_at: at(1_800_000_000 - 600 + 60),
+        ..pre_session(b"expired key")
+    };
+    let young = PreSession {
+        created_at: at(1_800_000_000 - 600 + 61),
+        ..pre_session(b"young key")
+    };
+    let tx = begin(&pool).await;
+    for record in [&live, &used, &expired, &young] {
+        pre_sessions::insert(&tx, record).await.unwrap();
+    }
+    tx.commit().await.expect("the transaction commits");
+
+    let sweep_at = at(1_800_000_060);
+    let tx = begin(&pool).await;
+    assert_eq!(
+        pre_sessions::delete_expired(&tx, sweep_at).await.unwrap(),
+        2
+    );
+    tx.commit().await.expect("the transaction commits");
+    let tx = begin(&pool).await;
+    for (record, kept) in [
+        (&live, true),
+        (&used, false),
+        (&expired, false),
+        (&young, true),
+    ] {
+        let found = pre_sessions::find(&tx, &record.cookie_hash).await.unwrap();
+        assert_eq!(found.is_some(), kept, "{record:?}");
+    }
+    tx.rollback().await.expect("the transaction rolls back");
+    assert_eq!(count(&admin, "pre_sessions").await, 2);
+}
+
+#[tokio::test]
+async fn a_web_device_login_keeps_what_it_shows() {
+    let (_db, pool, _admin) = setup().await;
+    let stored = device_logins::DeviceLogin {
+        client_kind: ClientKindName("CLIENT_KIND_WEB".to_owned()),
+        host: None,
+        shown: Some(device_logins::DeviceShown {
+            user_code: "WDJB-MJHT".to_owned(),
+            verification_uri: "https://github.com/login/device".to_owned(),
+        }),
+        ..device_login(b"web handle", at(1_800_000_005))
+    };
+    let tx = begin(&pool).await;
+    device_logins::insert(&tx, &stored).await.unwrap();
+    tx.commit().await.expect("the transaction commits");
+    let tx = begin(&pool).await;
+    assert_eq!(
+        device_logins::find(&tx, &stored.handle_hash).await.unwrap(),
+        Some(stored.clone())
+    );
+    tx.rollback().await.expect("the transaction rolls back");
 }

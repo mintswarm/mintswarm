@@ -185,6 +185,8 @@ fn challenge() -> DeviceChallenge {
             nanos: 0,
         }),
         handle: secret(),
+        description: "mintswarm login from the mintswarm CLI on host laptop, started 2027-01-15T08:00:00.000Z"
+            .to_owned(),
     }
 }
 

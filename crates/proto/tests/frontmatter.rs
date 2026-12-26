@@ -431,7 +431,7 @@ type Mutation = (&'static str, fn(&mut Map<String, Value>, ArtefactKind));
 
 #[test]
 fn both_readers_refuse_the_mutations() {
-    let mutations: [Mutation; 14] = [
+    let mutations: [Mutation; 16] = [
         ("an unknown key", |object, _| {
             object.insert("unknown".to_owned(), Value::Bool(true));
         }),
@@ -497,6 +497,16 @@ fn both_readers_refuse_the_mutations() {
             sample["questions"][0]["options"][0]["extra"] = Value::Bool(true);
             object.insert("questions".to_owned(), sample["questions"].clone());
         }),
+        ("a rating of -1", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["options"][0]["recommended"] = Value::from(-1);
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
+        ("a rating of 2.5", |object, kind| {
+            let mut sample = yaml(&with_questions(kind));
+            sample["questions"][0]["options"][0]["recommended"] = Value::from(2.5);
+            object.insert("questions".to_owned(), sample["questions"].clone());
+        }),
     ];
     for (kind, schema) in kinds() {
         for (name, mutate) in mutations {
@@ -521,7 +531,9 @@ fn both_readers_refuse_the_mutations() {
                 | "a question without why"
                 | "an option with a null label"
                 | "a recommendation without reason"
-                | "a reference with a null target" => {
+                | "a reference with a null target"
+                | "a rating of -1"
+                | "a rating of 2.5" => {
                     matches!(error, FrontmatterError::Header(_))
                 }
                 "another kind's artefact" => matches!(error, FrontmatterError::WrongKind { .. }),

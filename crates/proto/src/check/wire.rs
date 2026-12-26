@@ -18,7 +18,7 @@ use crate::runner::v1::{
     Credential, CredentialDenialReason, CredentialRequest, CredentialResponse, Directive,
     DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
     Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
-    InputRef, KeepRoundKind, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
+    InputRef, KeepRoundKind, LocationRole, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
     ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse,
     RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob,
     StepKind, SuspendReason, assignment, claim_result, connect_request, connect_response,
@@ -469,8 +469,8 @@ fn runner_event(at: &At<'_>, m: &RunnerEvent) -> Checked {
     }
 }
 
-/// A credential request: a target place, a whole fence when one is present,
-/// and an intention.
+/// A credential request: a target place, a location place naming a known
+/// role, a whole fence when one is present, and an intention.
 fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
     use credential_request::Binding;
     at.id("request_id", &m.request_id)?;
@@ -481,6 +481,11 @@ fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
             target_at.child("place").repo_key("repo_key", key)?;
         }
         credential_target::Place::MemoryStore(_) => {}
+        credential_target::Place::Location(location) => {
+            target_at
+                .child("place.location")
+                .required::<LocationRole>("role", location.role)?;
+        }
     }
     if let Some(fence) = &m.fence {
         let at = at.child("fence");

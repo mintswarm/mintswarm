@@ -91,6 +91,8 @@
 //! read-only GraphQL queries, as
 //! [`EditHistory`](mintswarm_domain::cla::EditHistory): each edit's editor and time, whether the
 //! history is complete, and the last editor, last edit time and creation time.
+//! [`GitHubReads::read_team_members`] reads every member of a team of the repository's owner,
+//! bots included, in the host's order, with [`GitHubReads::team_permissions`].
 //! [`MembershipReads`] tells a member of the repository's owner from an external login, never
 //! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
 //! check run by name on a head commit with a [`CheckRunContent`], or updates the one the same App
@@ -189,6 +191,7 @@ mod secret;
 mod signature;
 mod status;
 pub mod status_page;
+mod teams;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 mod token;
@@ -253,7 +256,8 @@ pub use signature::{Verdict, WebhookSecret, parse_signature, verify};
 pub use status::{StatusClient, StatusError, StatusPass};
 pub use token::{
     Access, CONNECT_TIMEOUT, Clock, GITHUB_API, Permissions, PermissionsError, REFRESH_MARGIN_SECS,
-    REQUEST_TIMEOUT, RepoInstallation, TokenClient, TokenError, plane_installation_permissions,
+    REQUEST_TIMEOUT, RepoInstallation, TokenClient, TokenError, Workflows,
+    plane_installation_permissions,
 };
 pub use user_token::{
     DeviceAuthorisation, DevicePoll, GITHUB_WEB, GitHubUser, GrantRevocation, NEVER_EXPIRES,
