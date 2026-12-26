@@ -4,9 +4,11 @@
 //!
 //! The test makes everything it runs against in one short base directory in the system temp
 //! directory, outside any git work tree: the temporary `HOME` `h/` with the bee, keeper and
-//! envoy configs and the bee's key in a `file` key store, the checkout root `r/` the session MCP
-//! and `tool job-agent` work in, and the fake's directory `f/`. Postgres comes from the pg
-//! harness. Every child runs in its own process group with a cleared environment, so no
+//! envoy configs and the bee's key in a `file` key store, for every child but `serve`; `serve`'s
+//! own empty `HOME` `s/`, with no configs and no key store, so that it mints only from the
+//! SecretStore entries `apps` names; the checkout root `r/` the session MCP and `tool job-agent`
+//! work in; and the fake's directory `f/`. Postgres comes from the pg harness: the test migrates
+//! the database and loads both Apps' keys as SecretStore entries before `serve` starts. Every child runs in its own process group with a cleared environment, so no
 //! `~/.config/mintswarm` and no GitHub host is ever reached; a watchdog child ends those groups,
 //! and the recorded daemon's own group, and removes the base even when the test is killed.
 //!
@@ -464,6 +466,62 @@ fn environment(command: &mut Command, home: &Home, extra: &[(&str, &str)]) {
     }
 }
 
+/// `serve`'s environment: only `PATH`, its own empty `HOME` `home`, the bee's and the keeper's
+/// role config variables naming files that do not exist there, and `extra`. It can read no App
+/// key but the SecretStore's.
+fn serve_environment_of<'c>(
+    command: &'c mut Command,
+    home: &Path,
+    extra: &[(&str, &str)],
+) -> &'c mut Command {
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command
+        .env("HOME", home)
+        .env("MSW_APP_CONFIG", home.join("absent-bee-app.json"))
+        .env("MSW_KEEPER_CONFIG", home.join("absent-keeper-app.json"));
+    for (name, value) in extra {
+        command.env(name, value);
+    }
+    command
+}
+
+/// The SecretStore's key `serve` is given: the base64 of 32 bytes.
+const SECRET_STORE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+/// Migrates `db` and writes the bee's and the keeper's private keys as the SecretStore entries
+/// `apps` names, under [`SECRET_STORE_KEY`], as `mintswarm-server secret set` does.
+async fn load_app_keys(db: &pg::TestDatabase) {
+    use mintswarm_config::{KeySource, Secret, SecretStoreSettings};
+    use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore};
+    use mintswarm_domain::auth::SecretRef;
+
+    mintswarm_core::plane::migrate(db.config())
+        .await
+        .expect("the test database is migrated");
+    let settings = SecretStoreSettings {
+        key: KeySource::Given(Secret::new(SECRET_STORE_KEY)),
+    };
+    let store = PgSecretStore::open(
+        &settings,
+        &mintswarm_github::Tools::default(),
+        Err(mintswarm_github::KeyStoreError::NoHome),
+    )
+    .await
+    .expect("a given key opens the store");
+    let pool = mintswarm_core::plane::open_pool(db.config()).expect("a pool");
+    for name in [support::BEE_ENTRY, support::KEEPER_ENTRY] {
+        let tx = PgTx::begin(&pool).await.expect("a transaction begins");
+        store
+            .write(&tx, &SecretRef(name.to_owned()), support::private_key())
+            .await
+            .expect("the entry is written");
+        tx.commit().await.expect("the write commits");
+    }
+}
+
 /// The repository root, which holds the built runner's directory and the bundles.
 // gate-inputs: none
 fn workspace() -> PathBuf {
@@ -743,7 +801,7 @@ fn the_memory_store_works_end_to_end_from_nothing() {
         base.display()
     );
 
-    // The world: the home, the fake and an unmigrated database.
+    // The world: the homes, the fake and a migrated database holding the Apps' keys.
     let home = Home::new_in(&base);
     home.put_keeper();
     home.put_envoy();
@@ -790,6 +848,9 @@ fn the_memory_store_works_end_to_end_from_nothing() {
         .build()
         .expect("a runtime");
     let db = runtime.block_on(pg::database()).expect("a test database");
+    runtime.block_on(load_app_keys(&db));
+    let serve_home = base.join("s");
+    std::fs::create_dir(&serve_home).expect("serve's home is made");
 
     // The checkout root.
     std::fs::create_dir(&root).expect("the root is made");
@@ -852,7 +913,7 @@ github:
   api: {api}
   web: {web}
   git: {git}
-development_runner:
+{apps}development_runner:
   listen: 127.0.0.1:0
   project_id: widgets
 projects:
@@ -889,24 +950,22 @@ projects:
         api = fake.api_base(),
         web = fake.web_base(),
         git = fake.git_host(),
+        apps = support::apps_yaml(true),
     );
     std::fs::write(&settings, text).expect("the settings are written");
     let server = env!("CARGO_BIN_EXE_mintswarm-server");
     let (serve, _) = Proc::spawn(
         "serve",
-        environment_of(
+        serve_environment_of(
             Command::new(server)
                 .current_dir(&base)
                 .args(["serve", "--api-listen", "127.0.0.1:0", "--config"])
                 .arg(&settings),
-            &home,
+            &serve_home,
             &[
                 ("MSW_WEBHOOK_SECRET", "it's a secret to everybody"),
                 // The SecretStore's key: the base64 of 32 bytes.
-                (
-                    "MINTSWARM_SECRET_STORE_KEY",
-                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                ),
+                ("MINTSWARM_SECRET_STORE_KEY", SECRET_STORE_KEY),
             ],
         ),
         &base,
