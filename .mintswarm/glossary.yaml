@@ -3929,3 +3929,13 @@ terms:
     see: ["directive"]
     refs: ["docs/architecture/runner-protocol.md"]
     symbols: ["DirectiveDisposition"]
+
+  - term: "lease grace"
+    definition: >-
+      The extension of every leased job's expiry to at least two minutes past plane time, in one
+      lock-free statement, which the plane executor applies at every serve start and whenever
+      its own database probe has failed, before it runs another expiry pass.
+    kind: "project"
+    see: ["lease", "plane time"]
+    not: ["affinity grace"]
+    refs: ["docs/architecture/job-queue.md#leases-and-fences"]
