@@ -43,6 +43,7 @@ const TIMINGS: Timings = Timings {
     lease: Duration::from_secs(1),
     renew: Duration::from_millis(200),
     expiry_tick: Duration::from_millis(200),
+    grace: Duration::ZERO,
     poll: Duration::from_millis(100),
     max_running: 4,
 };

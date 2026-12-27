@@ -370,13 +370,16 @@ pub enum Report {
     /// The plane executor reported an event.
     Executor {
         /// What happened: `queue_failed`, `listen_failed`, `timed_out`, `revoked`, `overdue`,
-        /// `panicked`, `stale`, `failed` or `exhausted`.
+        /// `panicked`, `stale`, `failed`, `exhausted` or `graced`. A `queue_failed` of the
+        /// expiry tick's database probe or of its lease grace carries the step `probe` or
+        /// `grace`.
         event: &'static str,
         /// The executor's step, for `queue_failed` and `timed_out`.
         step: Option<&'static str>,
         /// The job, when the event is about one.
         job: Option<String>,
-        /// The error, or a failed job's outcome and retry decision.
+        /// The error, a failed job's outcome and retry decision, or the count of leases a grace
+        /// moved.
         detail: Option<String>,
     },
     /// The assigner loop reported an event.
@@ -454,6 +457,7 @@ impl Report {
                 Some(format!("{outcome}: {decision:?}")),
             ),
             ExecutorReport::Exhausted(job) => event("exhausted", None, Some(job), None),
+            ExecutorReport::Graced(moved) => event("graced", None, None, Some(moved.to_string())),
         }
     }
 
@@ -3468,6 +3472,10 @@ projects:
             (
                 Report::executor(&ExecutorReport::Exhausted(&job)),
                 serde_json::json!({ "executor": "exhausted", "job": "7" }),
+            ),
+            (
+                Report::executor(&ExecutorReport::Graced(3)),
+                serde_json::json!({ "executor": "graced", "detail": "3" }),
             ),
             (
                 Report::executor(&ExecutorReport::Failed {

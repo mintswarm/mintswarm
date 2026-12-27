@@ -21,8 +21,16 @@
 //!   that has gone `lease − renew` without a successful renewal, at that deadline, before
 //!   another instance can take it over once its lease lapses. Two instances never run one job
 //!   at once, even when the renewals hang.
-//! - **Expiry tick.** Every [`Timings::expiry_tick`] it takes back every expired lease, whoever
-//!   held it, and reports each job the lost attempt exhausted.
+//! - **Expiry tick.** Every [`Timings::expiry_tick`], the first tick at once, it probes the
+//!   database with a `SELECT 1` of its own on the queue's pool ([`PgJobQueue::probe`]). It starts
+//!   with a lease grace owed, and owes one again whenever a probe fails. While one is owed, a
+//!   tick with a good probe tries the grace ([`PgJobQueue::lease_grace`]), which moves every
+//!   leased job's expiry to at least [`Timings::grace`] past the plane's clock, and runs no
+//!   expiry pass; a grace that fails stays owed and is tried on the next tick. Only a tick with a
+//!   good probe and no grace owed runs the expiry pass, so the first pass comes a tick after the
+//!   start: it takes back every expired lease, whoever held it, and reports each job the lost
+//!   attempt exhausted. Runners that kept working through a plane restart or a database outage
+//!   therefore keep their attempts.
 //! - **Repeating plane-wide jobs.** At start it plans each of its [`RepeatingJob`]s once, each
 //!   under its own coalesce key: a duplicate key means another instance has already planned
 //!   that one. They are the attempt-log prune, `prune_attempts` ([`prune`], every
@@ -51,6 +59,8 @@ pub mod effect;
 #[cfg(all(test, feature = "pg-tests"))]
 mod effect_test;
 pub mod github_status;
+#[cfg(all(test, feature = "pg-tests"))]
+mod grace_test;
 pub mod listen;
 pub mod pin;
 pub mod priority_read;
@@ -201,6 +211,9 @@ pub struct Timings {
     pub renew: Duration,
     /// How often expired leases are taken back.
     pub expiry_tick: Duration,
+    /// The length of the lease grace: how far past the plane's clock every lease is moved at
+    /// least, at the start and after a failed database probe, before another expiry pass.
+    pub grace: Duration,
     /// The longest wait between take passes, the fallback when a notification is lost, and the
     /// wait before the notification connection is opened again. After a take that grants nothing
     /// the next pass comes sooner when a job is due sooner.
@@ -210,13 +223,14 @@ pub struct Timings {
 }
 
 impl Default for Timings {
-    /// A lease of 60 s, renewed every 10 s, an expiry tick of 10 s, a poll of 5 s and four
-    /// running jobs.
+    /// A lease of 60 s, renewed every 10 s, an expiry tick of 10 s, a lease grace of 120 s, a
+    /// poll of 5 s and four running jobs.
     fn default() -> Self {
         Self {
             lease: Duration::from_secs(60),
             renew: Duration::from_secs(10),
             expiry_tick: Duration::from_secs(10),
+            grace: Duration::from_secs(120),
             poll: Duration::from_secs(5),
             max_running: 4,
         }
@@ -248,6 +262,10 @@ pub enum Step {
     Expire,
     /// The notification connection.
     Listen,
+    /// The expiry tick's database probe.
+    Probe,
+    /// A lease grace.
+    Grace,
 }
 
 impl Step {
@@ -261,6 +279,8 @@ impl Step {
             Self::Fail => "fail",
             Self::Expire => "expire",
             Self::Listen => "listen",
+            Self::Probe => "probe",
+            Self::Grace => "grace",
         }
     }
 }
@@ -304,6 +324,8 @@ pub enum ExecutorReport<'a> {
     /// An expiry took back a job whose lost attempt exhausted its retries; it waits for its
     /// escalation.
     Exhausted(&'a JobId),
+    /// A lease grace succeeded, and moved the expiries of this many leases.
+    Graced(u64),
 }
 
 /// How the executor reports.
@@ -813,42 +835,70 @@ fn abort_overdue(shared: &Shared) {
     }
 }
 
-/// Takes back every expired lease each `timings.expiry_tick`, the first a tick after the start,
-/// reporting each exhausted job. A pass whose commit got no answer may have exhausted a job too.
+/// Probes the database each `timings.expiry_tick`, the first tick at once, and either applies
+/// an owed lease grace or takes back every expired lease. A grace is owed at the start and after
+/// every failed probe, and stays owed until one succeeds; no expiry pass runs while it is owed,
+/// so the first pass is a tick after the start.
 async fn expiry_loop(shared: Arc<Shared>) {
     let mut ticks = tokio::time::interval(shared.timings.expiry_tick);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first pass is one tick after the start, as every later one is a tick after the last.
-    ticks.tick().await;
+    let mut owed = true;
     loop {
         ticks.tick().await;
-        match shared.queue.expire(shared.retries.clone()).await {
-            Ok(expired) => {
-                let mut exhausted = false;
-                for expired in expired
-                    .iter()
-                    .filter(|expired| expired.expiry == Expiry::Exhausted)
-                {
-                    (shared.report)(&ExecutorReport::Exhausted(&expired.job));
-                    exhausted = true;
+        if let Err(error) = shared.queue.probe().await {
+            (shared.report)(&ExecutorReport::QueueFailed {
+                step: Step::Probe,
+                error: &error,
+            });
+            owed = true;
+            continue;
+        }
+        if owed {
+            match shared.queue.lease_grace(shared.timings.grace).await {
+                Ok(moved) => {
+                    owed = false;
+                    (shared.report)(&ExecutorReport::Graced(moved));
                 }
-                // The exhausted job may be a repeating one, or of a re-opened kind, which no
-                // escalation can restart.
-                if exhausted {
-                    shared.reopen_repeating.notify_one();
-                }
-            }
-            Err(error) => {
-                (shared.report)(&ExecutorReport::QueueFailed {
-                    step: Step::Expire,
+                Err(error) => (shared.report)(&ExecutorReport::QueueFailed {
+                    step: Step::Grace,
                     error: &error,
-                });
-                // No later pass reports the jobs this one exhausted if it was committed.
-                if let PgJobQueueError::Unanswered(missing) = &error
-                    && missing.may_have_committed()
-                {
-                    shared.reopen_repeating.notify_one();
-                }
+                }),
+            }
+            continue;
+        }
+        expiry_pass(&shared).await;
+    }
+}
+
+/// One expiry pass: takes back every expired lease, reporting each exhausted job. A pass whose
+/// commit got no answer may have exhausted a job too.
+async fn expiry_pass(shared: &Shared) {
+    match shared.queue.expire(shared.retries.clone()).await {
+        Ok(expired) => {
+            let mut exhausted = false;
+            for expired in expired
+                .iter()
+                .filter(|expired| expired.expiry == Expiry::Exhausted)
+            {
+                (shared.report)(&ExecutorReport::Exhausted(&expired.job));
+                exhausted = true;
+            }
+            // The exhausted job may be a repeating one, or of a re-opened kind, which no
+            // escalation can restart.
+            if exhausted {
+                shared.reopen_repeating.notify_one();
+            }
+        }
+        Err(error) => {
+            (shared.report)(&ExecutorReport::QueueFailed {
+                step: Step::Expire,
+                error: &error,
+            });
+            // No later pass reports the jobs this one exhausted if it was committed.
+            if let PgJobQueueError::Unanswered(missing) = &error
+                && missing.may_have_committed()
+            {
+                shared.reopen_repeating.notify_one();
             }
         }
     }
@@ -866,9 +916,33 @@ mod tests {
         assert_eq!(timings.lease, Duration::from_secs(60));
         assert_eq!(timings.renew, Duration::from_secs(10));
         assert_eq!(timings.expiry_tick, Duration::from_secs(10));
+        assert_eq!(timings.grace, Duration::from_secs(120));
         assert_eq!(timings.poll, Duration::from_secs(5));
         assert_eq!(timings.max_running, 4);
         assert_eq!(timings.renew_deadline(), Duration::from_secs(50));
+        assert_eq!(Step::Probe.as_str(), "probe");
+        assert_eq!(Step::Grace.as_str(), "grace");
+    }
+
+    /// The expiry loop owes its grace to its own probe, never to the leader lock or the
+    /// readiness signal, so the grace holds whatever order serve starts things in.
+    #[test]
+    fn the_expiry_loop_reads_neither_readiness_nor_leader() {
+        let source = include_str!("executor.rs");
+        let code = source
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the file has its tests module")
+            .0;
+        let words: Vec<&str> = code
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        for word in ["Readiness", "Leader"] {
+            assert!(!words.contains(&word), "executor.rs names {word}");
+        }
+        assert!(
+            !code.contains("crate::plane"),
+            "executor.rs imports crate::plane"
+        );
     }
 
     #[test]
