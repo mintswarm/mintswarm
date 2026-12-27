@@ -10,14 +10,16 @@
 //!   pre-session with `state` and a Proof Key for Code Exchange verifier and gives GitHub's
 //!   authorise URL, whose `redirect_uri` is the public origin followed by [`CALLBACK_PATH`].
 //!   Without it, the web device fallback: it starts GitHub's device flow with the cookie's value
-//!   as the device login's handle and gives the public origin followed by `return_to`.
+//!   as the device login's handle and gives the public origin followed by `return_to`. A `link`
+//!   needs an interactive session: a non-interactive one is refused with
+//!   `NON_INTERACTIVE_SESSION`, as `BeginLink` refuses it.
 //! - **Callback.** [`WebSignIn::callback`] locks the pre-session of the cookie, compares `state`
 //!   in constant time and only then marks it used, so a callback with a foreign or missing
 //!   `state` changes nothing. For a `login` pre-session it then exchanges the code and opens a
 //!   `web` session, which keeps the token pair in the GitHub link when the plane serves links.
 //!   For a `link` pre-session it refuses a plane that serves no links (`LINKS_UNAVAILABLE`),
 //!   exchanges the code, then checks the pre-session's session again, which must still be found,
-//!   not revoked and valid, reads `GET /user`, and writes the session identity's link in its own
+//!   not revoked, valid and interactive, reads `GET /user`, and writes the session identity's link in its own
 //!   transaction, run once more after a link conflict. It opens no session: the outcome is a
 //!   redirect to `return_to` ([`CallbackOutcome::Linked`]). A GitHub account linked to another
 //!   identity is refused with `GITHUB_ACCOUNT_LINKED`, and a GitHub user id other than the
@@ -349,6 +351,8 @@ impl WebSignIn {
     /// `FAILED_PRECONDITION` with reason `INSECURE_PUBLIC_ORIGIN` on a public origin that drops
     /// the `Secure` cookies; `INVALID_ARGUMENT` for a bad `return_to`, an unknown provider or
     /// purpose; `UNAUTHENTICATED` for a `link` or `fresh_sign_in` without a valid session;
+    /// `PERMISSION_DENIED` with reason `NON_INTERACTIVE_SESSION` for a `link` of a
+    /// non-interactive session;
     /// `FAILED_PRECONDITION` for those purposes in the device fallback, and for the sign-in App's
     /// own settings; `UNAVAILABLE` when the database or GitHub fails.
     pub async fn start(&self, request: StartRequest<'_>) -> Result<Started, WebRefusal> {
@@ -387,7 +391,16 @@ impl WebSignIn {
         let session = match purpose {
             PreSessionPurpose::Login | PreSessionPurpose::DeviceFallback => None,
             PreSessionPurpose::Link | PreSessionPurpose::FreshSignIn => {
-                Some(self.caller(request.session).await?)
+                let caller = self.caller(request.session).await?;
+                // Only an interactive session links, as at `BeginLink`.
+                if purpose == PreSessionPurpose::Link && !caller.session.interactive {
+                    return Err(WebRefusal::new(
+                        Code::PermissionDenied,
+                        "NON_INTERACTIVE_SESSION",
+                        "a non-interactive session cannot link a GitHub account",
+                    ));
+                }
+                Some(caller.session.id)
             }
         };
         let random = &self.service.random;
@@ -610,7 +623,9 @@ impl WebSignIn {
         let _ = tx.rollback().await;
         let session = found
             .map_err(|error| WebRefusal::of_status(&store_status(&error)))?
-            .filter(|session| session.revoked_at.is_none() && session.validity(now).is_ok())
+            .filter(|session| {
+                session.revoked_at.is_none() && session.validity(now).is_ok() && session.interactive
+            })
             .ok_or_else(session_gone)?;
         let user = github
             .login()
@@ -839,11 +854,8 @@ impl WebSignIn {
         }
     }
 
-    /// The session of the session cookie's value `session`, checked as a gRPC call's is.
-    async fn caller(
-        &self,
-        session: Option<&str>,
-    ) -> Result<mintswarm_domain::ids::SessionId, WebRefusal> {
+    /// The caller of the session cookie's value `session`, checked as a gRPC call's is.
+    async fn caller(&self, session: Option<&str>) -> Result<super::Caller, WebRefusal> {
         let unauthenticated = || {
             WebRefusal::new(
                 Code::Unauthenticated,
@@ -857,7 +869,7 @@ impl WebSignIn {
         let mut metadata = MetadataMap::new();
         metadata.insert("authorization", value);
         match self.service.check.authenticate(&metadata).await {
-            Ok(caller) => Ok(caller.session.id),
+            Ok(caller) => Ok(caller),
             Err(status) if status.code() == Code::Unauthenticated => Err(unauthenticated()),
             Err(status) => Err(WebRefusal::of_status(&status)),
         }

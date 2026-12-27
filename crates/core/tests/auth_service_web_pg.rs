@@ -25,12 +25,12 @@ use mintswarm_core::auth_service::web::{
     WebSignIn,
 };
 use mintswarm_core::auth_service::{AuthServiceImpl, Clock, GitHubLinks, GitHubLogin};
-use mintswarm_core::auth_store::pre_sessions;
+use mintswarm_core::auth_store::{login_tokens, pre_sessions};
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
-    DEFAULT_ABSOLUTE_LIMIT, PreSession, SecretRef, SessionLimits, TokenHash,
+    DEFAULT_ABSOLUTE_LIMIT, LoginToken, PreSession, SecretRef, SessionLimits, TokenHash,
 };
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::tracker::Login;
@@ -38,7 +38,10 @@ use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
 use mintswarm_github::{RetryPolicy, SecretBytes, UserTokenClient};
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
-use mintswarm_proto::auth::v1::{PollDeviceLoginRequest, UnlinkRequest};
+use mintswarm_proto::auth::v1::complete_login_request::Credentials;
+use mintswarm_proto::auth::v1::{
+    ClientKind, CompleteLoginRequest, PollDeviceLoginRequest, UnlinkRequest,
+};
 use mintswarm_proto::common::v1::Secret;
 use serde_json::Value;
 use tokio_postgres::{Client, NoTls};
@@ -140,19 +143,34 @@ fn with_bearer<T>(message: T, token: &str) -> Request<T> {
     request
 }
 
-/// The settings with one github provider admitting `octocat` and `hubot` by the login list.
+/// The token provider's id.
+const TOKEN_PROVIDER: &str = "token";
+/// A static login token of the token provider.
+const CI_TOKEN: &str = "ci-login-token-marker-5e2b8d";
+
+/// The settings with one github provider admitting `octocat` and `hubot` by the login list,
+/// and one token provider.
 fn settings() -> BTreeMap<ProviderId, ProviderSettings> {
-    BTreeMap::from([(
-        ProviderId(GITHUB.to_owned()),
-        ProviderSettings {
-            kind: ProviderKind::GitHub(GitHubAdmission {
-                organisations: Vec::new(),
-                logins: vec!["octocat".to_owned(), "hubot".to_owned()],
-                role: None,
-            }),
-            session_limits: SessionLimits::default(),
-        },
-    )])
+    BTreeMap::from([
+        (
+            ProviderId(TOKEN_PROVIDER.to_owned()),
+            ProviderSettings {
+                kind: ProviderKind::Token,
+                session_limits: SessionLimits::default(),
+            },
+        ),
+        (
+            ProviderId(GITHUB.to_owned()),
+            ProviderSettings {
+                kind: ProviderKind::GitHub(GitHubAdmission {
+                    organisations: Vec::new(),
+                    logins: vec!["octocat".to_owned(), "hubot".to_owned()],
+                    role: None,
+                }),
+                session_limits: SessionLimits::default(),
+            },
+        ),
+    ])
 }
 
 fn installation(origin: &str) -> InstallationSettings {
@@ -772,6 +790,57 @@ async fn a_redirect_login_with_links_writes_the_link() {
     for token in [&access, &refresh] {
         assert!(!world.any_row_holds(token).await, "a row holds a token");
     }
+}
+
+#[tokio::test]
+async fn a_non_interactive_session_cannot_start_a_link() {
+    let world = setup().await;
+    let web = world.redirecting(ORIGIN);
+    let tx = PgTx::begin(&world.pool)
+        .await
+        .expect("a transaction begins");
+    login_tokens::insert(
+        &tx,
+        &LoginToken {
+            name: "ci".to_owned(),
+            provider: ProviderId(TOKEN_PROVIDER.to_owned()),
+            token_hash: TokenHash::of(CI_TOKEN.as_bytes()),
+            created_at: at(1_800_000_000),
+            expires_at: at(1_800_000_000 + 86_400),
+            revoked_at: None,
+        },
+    )
+    .await
+    .expect("the token is stored");
+    tx.commit().await.expect("the transaction commits");
+    let grant = world
+        .service
+        .complete_login(Request::new(CompleteLoginRequest {
+            provider: TOKEN_PROVIDER.to_owned(),
+            client_kind: ClientKind::Cli as i32,
+            host: "ci".to_owned(),
+            credentials: Some(Credentials::Token(Secret {
+                value: CI_TOKEN.to_owned(),
+            })),
+        }))
+        .await
+        .expect("the token logs in")
+        .into_inner()
+        .session
+        .expect("a session");
+    let token = grant.token.expect("a token").value;
+    let refusal = web
+        .start(StartRequest {
+            purpose: Some("link"),
+            session: Some(&token),
+            ..StartRequest::default()
+        })
+        .await
+        .expect_err("a token session cannot link");
+    assert_eq!(refusal.code, Code::PermissionDenied);
+    assert_eq!(refusal.reason, "NON_INTERACTIVE_SESSION");
+    assert_eq!(world.count("pre_sessions").await, 0);
+    assert!(world.github.requests().is_empty());
 }
 
 #[tokio::test]
