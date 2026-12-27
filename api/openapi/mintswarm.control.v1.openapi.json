@@ -725,7 +725,8 @@
               "INTERACTION_KIND_PERMISSION",
               "INTERACTION_KIND_HUMAN_CALL",
               "INTERACTION_KIND_ASSUMPTION",
-              "INTERACTION_KIND_REVIEW_REQUEST"
+              "INTERACTION_KIND_REVIEW_REQUEST",
+              "INTERACTION_KIND_NOTICE"
             ],
             "type": "string"
           },

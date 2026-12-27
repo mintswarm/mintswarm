@@ -105,6 +105,7 @@ const TABLE: &[(Kind, KindProjection)] = &[
         Kind::Interaction(InteractionKind::ReviewRequest),
         NotProjected,
     ),
+    (Kind::Interaction(InteractionKind::Notice), NotProjected),
 ];
 
 fn job(id: &str, kind: Kind) -> JobView {
@@ -171,7 +172,7 @@ fn the_kind_table_covers_every_job_and_interaction_kind_exactly() {
         .chain(specified::<InteractionKind>().map(Kind::Interaction))
         .collect();
     assert_eq!(listed, all);
-    assert_eq!(TABLE.len(), 57);
+    assert_eq!(TABLE.len(), 58);
     for (kind, row) in TABLE {
         if let Value(value) = row {
             assert!(VALUES.contains(value), "{}", kind.as_str_name());
@@ -416,7 +417,11 @@ fn the_assumption_and_review_request_kinds_leave_the_projection_unchanged() {
     ];
     for view in &views {
         let expected = project(view);
-        for kind in [InteractionKind::Assumption, InteractionKind::ReviewRequest] {
+        for kind in [
+            InteractionKind::Assumption,
+            InteractionKind::ReviewRequest,
+            InteractionKind::Notice,
+        ] {
             for changed in with_interaction(view, kind) {
                 assert_eq!(project(&changed), expected, "{kind:?} in {view:?}");
             }

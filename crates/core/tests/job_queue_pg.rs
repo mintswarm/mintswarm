@@ -4831,8 +4831,9 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
     // The job kinds `reconcile_pull`, `priority_read`, `agent_call`, `command_call`,
-    // `builtin_call` and `cancel_path` and the interaction kinds `permission`, `human_call`, `assumption` and
-    // `review_request` postdate the job kind names migration, which has no old name for them.
+    // `builtin_call` and `cancel_path` and the interaction kinds `permission`, `human_call`,
+    // `assumption`, `review_request` and `notice` postdate the job kind names migration, which has
+    // no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
         .filter(|kind| {
             !matches!(
@@ -4855,6 +4856,7 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                             | InteractionKind::HumanCall
                             | InteractionKind::Assumption
                             | InteractionKind::ReviewRequest
+                            | InteractionKind::Notice
                     )
                 })
                 .map(Kind::Interaction),
