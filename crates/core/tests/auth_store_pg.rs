@@ -430,6 +430,86 @@ async fn a_session_is_touched_and_revoked() {
     tx.commit().await.expect("the transaction commits");
 }
 
+/// Session `id` of `identity`, token `token`, admitted by `organisation` when one is given.
+fn admitted_session(id: &str, identity: &str, token: &[u8], organisation: Option<&str>) -> Session {
+    Session {
+        github: Some(GitHubSessionFacts {
+            user: GitHubUserId(7),
+            login: "user7".to_owned(),
+            organisation: organisation.map(str::to_owned),
+        }),
+        ..session(id, identity, token, "CLIENT_KIND_CLI")
+    }
+}
+
+#[tokio::test]
+async fn the_sessions_an_organisation_admitted_are_revoked_together() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1", "identity-2"]).await;
+    let earlier = at(1_800_000_100);
+    let tx = begin(&pool).await;
+    for session in [
+        admitted_session("acme", "identity-1", b"token-acme", Some("acme")),
+        Session {
+            revoked_at: Some(earlier),
+            ..admitted_session(
+                "acme-revoked",
+                "identity-1",
+                b"token-acme-revoked",
+                Some("acme"),
+            )
+        },
+        admitted_session("globex", "identity-1", b"token-globex", Some("globex")),
+        admitted_session("login-list", "identity-1", b"token-login-list", None),
+        session(
+            "token-provider",
+            "identity-1",
+            b"token-provider",
+            "CLIENT_KIND_CLI",
+        ),
+        admitted_session("other-identity", "identity-2", b"token-other", Some("acme")),
+    ] {
+        sessions::insert(&tx, &session)
+            .await
+            .expect("the session is stored");
+    }
+    tx.commit().await.expect("the transaction commits");
+
+    let revoked_at = at(1_800_000_200);
+    let tx = begin(&pool).await;
+    let revoked = sessions::revoke_admitted_by(
+        &tx,
+        &IdentityId("identity-1".to_owned()),
+        "acme",
+        revoked_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked, 1);
+    let mut found = Vec::new();
+    for identity in ["identity-1", "identity-2"] {
+        for session in sessions::list_for_identity(&tx, &IdentityId(identity.to_owned()))
+            .await
+            .unwrap()
+        {
+            found.push((session.id.0, session.revoked_at));
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("acme".to_owned(), Some(revoked_at)),
+            ("acme-revoked".to_owned(), Some(earlier)),
+            ("globex".to_owned(), None),
+            ("login-list".to_owned(), None),
+            ("other-identity".to_owned(), None),
+            ("token-provider".to_owned(), None),
+        ]
+    );
+    tx.commit().await.expect("the transaction commits");
+}
+
 #[tokio::test]
 async fn an_unknown_enum_name_is_refused_on_write() {
     let (_db, pool, admin) = setup().await;

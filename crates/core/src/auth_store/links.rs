@@ -4,7 +4,10 @@
 //!
 //! [`lock`] takes the link's row lock, `FOR UPDATE`, under a local lock wait of
 //! [`LINK_LOCK_WAIT`], and restores the [`PgTx`]'s own lock wait once the lock is held, so the
-//! transaction's later statements keep their bound.
+//! transaction's later statements keep their bound. [`lock_within`] takes it under a shorter
+//! wait, never a longer one.
+
+use std::time::Duration;
 
 use mintswarm_domain::auth::{GitHubLink, LinkStateName, SecretRef};
 use mintswarm_domain::ids::{GitHubUserId, IdentityId};
@@ -113,9 +116,22 @@ pub async fn find_by_github_user(
 /// [`AuthStoreError::LockTimeout`], which aborts the transaction. Once the lock is held, the
 /// [`PgTx`]'s own lock wait applies again.
 pub async fn lock(tx: &PgTx, identity: &IdentityId) -> Result<Option<GitHubLink>, AuthStoreError> {
+    lock_within(tx, identity, LINK_LOCK_WAIT).await
+}
+
+/// The link of `identity` with its row locked until the transaction ends, if there is one,
+/// waiting for the lock at most `wait`, capped at [`LINK_LOCK_WAIT`].
+///
+/// A wait that runs out fails as [`AuthStoreError::LockTimeout`], which aborts the transaction.
+/// Once the lock is held, the [`PgTx`]'s own lock wait applies again.
+pub async fn lock_within(
+    tx: &PgTx,
+    identity: &IdentityId,
+    wait: Duration,
+) -> Result<Option<GitHubLink>, AuthStoreError> {
     let limited = tx.limited();
     limited
-        .execute(sql::LOCK_TIMEOUT, &[&millis(LINK_LOCK_WAIT)])
+        .execute(sql::LOCK_TIMEOUT, &[&millis(wait.min(LINK_LOCK_WAIT))])
         .await?;
     let row = limited
         .query_opt(LOCK, &[&identity.0])
