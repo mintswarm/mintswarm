@@ -5,6 +5,10 @@
 //! Consuming one locks its row with `FOR UPDATE`, applies the domain's own `check` and sets
 //! `used_at`, so of two concurrent uses only the first succeeds; the other waits for the row and
 //! is then refused as used.
+//!
+//! The pre-session sweep ([`pre_sessions::delete_expired`]) also deletes, in the same statement,
+//! the device login whose handle hash is a swept pre-session's key hash: the device login of the
+//! web device fallback, or of a device-flow link, never outlives its pre-session.
 
 use mintswarm_domain::auth::OneTimeRefusal;
 
@@ -52,10 +56,15 @@ pub mod pre_sessions {
          WHERE cookie_hash = $1::bytea";
 
     /// Deletes the pre-sessions used, or [`ONE_TIME_LIFETIME`] old or older, at `$1`, given
-    /// the lifetime in microseconds as `$2`.
-    const DELETE_EXPIRED: &str = "DELETE FROM mintswarm.pre_sessions \
+    /// the lifetime in microseconds as `$2`, and the device logins whose handle hash is one of
+    /// their key hashes, counting the pre-sessions.
+    const DELETE_EXPIRED: &str = "WITH swept AS (DELETE FROM mintswarm.pre_sessions \
          WHERE used_at IS NOT NULL \
-         OR created_at <= $1::timestamptz - $2::bigint * interval '1 microsecond'";
+         OR created_at <= $1::timestamptz - $2::bigint * interval '1 microsecond' \
+         RETURNING cookie_hash), \
+         paired AS (DELETE FROM mintswarm.device_logins \
+         WHERE handle_hash IN (SELECT cookie_hash FROM swept)) \
+         SELECT count(*) FROM swept";
 
     /// Marks the pre-session keyed by `$1` used at `$2`.
     const USE: &str = "UPDATE mintswarm.pre_sessions SET used_at = $2::timestamptz \
@@ -90,13 +99,17 @@ pub mod pre_sessions {
     }
 
     /// Deletes every pre-session used, or [`ONE_TIME_LIFETIME`] old or older, at `now`, giving
-    /// how many: the sweep that keeps the table at about one lifetime of flows.
+    /// how many: the sweep that keeps the table at about one lifetime of flows. In the same
+    /// statement it deletes the device login paired with each, the one whose handle hash is the
+    /// pre-session's key hash.
     pub async fn delete_expired(tx: &PgTx, now: SystemTime) -> Result<u64, AuthStoreError> {
         let lifetime = i64::try_from(ONE_TIME_LIFETIME.as_micros()).unwrap_or(i64::MAX);
-        Ok(tx
+        let swept: i64 = tx
             .limited()
-            .execute(DELETE_EXPIRED, &[&now, &lifetime])
-            .await?)
+            .query_one(DELETE_EXPIRED, &[&now, &lifetime])
+            .await?
+            .get(0);
+        Ok(u64::try_from(swept).unwrap_or(0))
     }
 
     /// Uses the pre-session keyed by `hash` at `now`, if the domain allows it.

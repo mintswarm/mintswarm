@@ -1,5 +1,8 @@
 //! Device logins, in `device_logins`: one device-flow login of a github login provider in
-//! progress, from `BeginLogin` until it is granted, refused or expires.
+//! progress, until it is granted, refused or expires. `BeginLogin`, the HTTP edge's web device
+//! fallback and `BeginLink` start one. The web device fallback's and `BeginLink`'s device login is
+//! paired with a pre-session whose key hash is its handle hash, and the pre-session sweep
+//! deletes it together with that pre-session.
 //!
 //! A device login is found by the SHA-256 of the handle its client polls with, which is never
 //! stored. GitHub's device code is held only sealed, with the nonce it was sealed under; the key
