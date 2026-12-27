@@ -37,7 +37,7 @@ const FAILS: &str = "UPDATE mintswarm.jobs SET status = 'JOB_STATUS_FAILED'";
 const EXPIRES: &str = "'ATTEMPT_OUTCOME_KIND_LOST'";
 
 /// What the startup message of every connection holds, which arms a relay at once.
-const STARTUP: &str = "user";
+pub(super) const STARTUP: &str = "user";
 
 /// What only the expiry pass's lock-free probe holds.
 const EXPIRY_PROBE: &str = "lease_expires_at <= statement_timestamp())";
@@ -50,6 +50,7 @@ const QUIET: Timings = Timings {
     lease: Duration::from_secs(600),
     renew: Duration::from_secs(120),
     expiry_tick: Duration::from_secs(120),
+    grace: Duration::ZERO,
     poll: Duration::from_millis(100),
     max_running: 4,
 };
@@ -65,10 +66,10 @@ impl PlaneJobHandler for AlwaysFails {
 
 /// What an executor reported, in the words the tests ask for.
 #[derive(Clone, Default)]
-struct Reports(Arc<Mutex<Vec<String>>>);
+pub(super) struct Reports(pub(super) Arc<Mutex<Vec<String>>>);
 
 impl Reports {
-    fn add(&self, report: &ExecutorReport<'_>) {
+    pub(super) fn add(&self, report: &ExecutorReport<'_>) {
         let text = match report {
             ExecutorReport::QueueFailed {
                 step,
@@ -79,6 +80,7 @@ impl Reports {
                 error: PgJobQueueError::Unanswered(_),
             } => format!("unanswered statement of {}", step.as_str()),
             ExecutorReport::Exhausted(_) => "exhausted".to_owned(),
+            ExecutorReport::Graced(_) => "graced".to_owned(),
             ExecutorReport::Aborted { revoked: true, .. } => "revoked".to_owned(),
             other => format!("{other:?}"),
         };
@@ -86,7 +88,7 @@ impl Reports {
     }
 
     /// Where `text` first is among the reports.
-    fn first(&self, text: &str) -> Option<usize> {
+    pub(super) fn first(&self, text: &str) -> Option<usize> {
         self.0
             .lock()
             .expect("unpoisoned")
@@ -94,7 +96,7 @@ impl Reports {
             .position(|report| report == text)
     }
 
-    fn hold(&self, text: &str) -> bool {
+    pub(super) fn hold(&self, text: &str) -> bool {
         self.0
             .lock()
             .expect("unpoisoned")
@@ -109,7 +111,7 @@ fn unanswered(step: Step) -> String {
 }
 
 /// Retries that one lost or failed attempt exhausts.
-fn one_attempt() -> RetrySettings {
+pub(super) fn one_attempt() -> RetrySettings {
     let mut retries = RetrySettings::default();
     retries.by_kind.insert(
         JobKind::PruneAttempts,
@@ -121,7 +123,7 @@ fn one_attempt() -> RetrySettings {
     retries
 }
 
-async fn setup() -> (TestDatabase, Client) {
+pub(super) async fn setup() -> (TestDatabase, Client) {
     let (db, _) = pg::migrated_database(migrations::embedded())
         .await
         .expect("the test database is migrated");
@@ -245,18 +247,23 @@ async fn a_job_whose_expiry_got_no_answer_is_reopened() {
     assert!(reports.hold(&unanswered(Step::Expire)), "{:?}", reports.0);
 }
 
-/// Takes the one `prune_attempts` job on a queue no relay stands before, as `holder`, with a
+/// Plans the job of `entry` and takes it on a queue no relay stands before, as `holder`, with a
 /// lease of `lease`, and gives its fence.
-async fn taken(db: &TestDatabase, holder: Holder, lease: Duration) -> Fence {
+pub(super) async fn taken(
+    db: &TestDatabase,
+    holder: Holder,
+    lease: Duration,
+    entry: RepeatingJob,
+) -> Fence {
     let direct = PgJobQueue::new(pool(db.config()));
     direct
-        .insert(vec![RepeatingJob::prune_attempts().new_job()], Vec::new())
+        .insert(vec![entry.new_job()], Vec::new())
         .await
         .expect("the job is planned");
     let filter = TakeFilter {
         executor: Executor::Plane,
         runner: None,
-        kinds: None,
+        kinds: Some(vec![Kind::Job(entry.kind)]),
         limit: 1,
         retries: one_attempt(),
     };
@@ -275,6 +282,7 @@ async fn an_expiry_pass_whose_probe_got_no_answer_fails_and_a_later_one_expires(
         &db,
         Holder::Plane("gone".to_owned()),
         Duration::from_millis(1),
+        RepeatingJob::prune_attempts(),
     )
     .await;
     let relay = Relay::start(db.config(), STARTUP, EXPIRY_PROBE, Last::Passed).await;
@@ -342,6 +350,7 @@ async fn given_up() -> (TestDatabase, Relay, Shared, Fence, Instant, Reports) {
         &db,
         Holder::Plane("renewing".to_owned()),
         Duration::from_secs(600),
+        RepeatingJob::prune_attempts(),
     )
     .await;
     let relay = Relay::start(db.config(), STARTUP, RENEWAL, Last::Held).await;

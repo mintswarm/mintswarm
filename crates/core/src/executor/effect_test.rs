@@ -514,6 +514,7 @@ impl World {
                 lease: Duration::from_secs(5),
                 renew: Duration::from_millis(200),
                 expiry_tick: Duration::from_millis(200),
+                grace: Duration::ZERO,
                 poll: Duration::from_millis(50),
                 max_running: 4,
             },

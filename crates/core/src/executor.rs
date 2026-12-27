@@ -21,8 +21,18 @@
 //!   that has gone `lease − renew` without a successful renewal, at that deadline, before
 //!   another instance can take it over once its lease lapses. Two instances never run one job
 //!   at once, even when the renewals hang.
-//! - **Expiry tick.** Every [`Timings::expiry_tick`] it takes back every expired lease, whoever
-//!   held it, and reports each job the lost attempt exhausted.
+//! - **Expiry tick.** Every [`Timings::expiry_tick`], the first tick at once, it probes the
+//!   database with a `SELECT 1` of its own on the queue's pool ([`PgJobQueue::probe`]). It starts
+//!   with a lease grace owed, and owes one again whenever a probe fails, or an expiry pass fails
+//!   because the database could not be reached or did not answer, or over a failed or
+//!   server-ended connection. While one is owed, a
+//!   tick with a good probe tries the grace ([`PgJobQueue::lease_grace`]), which moves every
+//!   leased job's expiry to at least [`Timings::grace`] past the plane's clock, and runs no
+//!   expiry pass; a grace that fails stays owed and is tried on the next tick. Only a tick with a
+//!   good probe and no grace owed runs the expiry pass, so the first pass comes a tick after the
+//!   start: it takes back every expired lease, whoever held it, and reports each job the lost
+//!   attempt exhausted. Runners that kept working through a plane restart or a database outage
+//!   therefore keep their attempts.
 //! - **Repeating plane-wide jobs.** At start it plans each of its [`RepeatingJob`]s once, each
 //!   under its own coalesce key: a duplicate key means another instance has already planned
 //!   that one. They are the attempt-log prune, `prune_attempts` ([`prune`], every
@@ -51,6 +61,8 @@ pub mod effect;
 #[cfg(all(test, feature = "pg-tests"))]
 mod effect_test;
 pub mod github_status;
+#[cfg(all(test, feature = "pg-tests"))]
+mod grace_test;
 pub mod listen;
 pub mod pin;
 pub mod priority_read;
@@ -81,6 +93,7 @@ use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_postgres::Config;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::queue::{PgJobQueue, PgJobQueueError};
@@ -201,6 +214,9 @@ pub struct Timings {
     pub renew: Duration,
     /// How often expired leases are taken back.
     pub expiry_tick: Duration,
+    /// The length of the lease grace: how far past the plane's clock every lease is moved at
+    /// least, at the start and after a failed database probe, before another expiry pass.
+    pub grace: Duration,
     /// The longest wait between take passes, the fallback when a notification is lost, and the
     /// wait before the notification connection is opened again. After a take that grants nothing
     /// the next pass comes sooner when a job is due sooner.
@@ -210,13 +226,14 @@ pub struct Timings {
 }
 
 impl Default for Timings {
-    /// A lease of 60 s, renewed every 10 s, an expiry tick of 10 s, a poll of 5 s and four
-    /// running jobs.
+    /// A lease of 60 s, renewed every 10 s, an expiry tick of 10 s, a lease grace of 120 s, a
+    /// poll of 5 s and four running jobs.
     fn default() -> Self {
         Self {
             lease: Duration::from_secs(60),
             renew: Duration::from_secs(10),
             expiry_tick: Duration::from_secs(10),
+            grace: Duration::from_secs(120),
             poll: Duration::from_secs(5),
             max_running: 4,
         }
@@ -248,6 +265,10 @@ pub enum Step {
     Expire,
     /// The notification connection.
     Listen,
+    /// The expiry tick's database probe.
+    Probe,
+    /// A lease grace.
+    Grace,
 }
 
 impl Step {
@@ -261,6 +282,8 @@ impl Step {
             Self::Fail => "fail",
             Self::Expire => "expire",
             Self::Listen => "listen",
+            Self::Probe => "probe",
+            Self::Grace => "grace",
         }
     }
 }
@@ -304,6 +327,8 @@ pub enum ExecutorReport<'a> {
     /// An expiry took back a job whose lost attempt exhausted its retries; it waits for its
     /// escalation.
     Exhausted(&'a JobId),
+    /// A lease grace succeeded, and moved the expiries of this many leases.
+    Graced(u64),
 }
 
 /// How the executor reports.
@@ -813,43 +838,101 @@ fn abort_overdue(shared: &Shared) {
     }
 }
 
-/// Takes back every expired lease each `timings.expiry_tick`, the first a tick after the start,
-/// reporting each exhausted job. A pass whose commit got no answer may have exhausted a job too.
+/// Probes the database each `timings.expiry_tick`, the first tick at once, and either applies
+/// an owed lease grace or takes back every expired lease. A grace is owed at the start, after
+/// every failed probe and after every expiry pass that met an outage, and stays owed until one
+/// succeeds; no expiry pass runs while it is owed, so the first pass is a tick after the start.
 async fn expiry_loop(shared: Arc<Shared>) {
     let mut ticks = tokio::time::interval(shared.timings.expiry_tick);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first pass is one tick after the start, as every later one is a tick after the last.
-    ticks.tick().await;
+    let mut owed = true;
     loop {
         ticks.tick().await;
-        match shared.queue.expire(shared.retries.clone()).await {
-            Ok(expired) => {
-                let mut exhausted = false;
-                for expired in expired
-                    .iter()
-                    .filter(|expired| expired.expiry == Expiry::Exhausted)
-                {
-                    (shared.report)(&ExecutorReport::Exhausted(&expired.job));
-                    exhausted = true;
+        if let Err(error) = shared.queue.probe().await {
+            (shared.report)(&ExecutorReport::QueueFailed {
+                step: Step::Probe,
+                error: &error,
+            });
+            owed = true;
+            continue;
+        }
+        if owed {
+            match shared.queue.lease_grace(shared.timings.grace).await {
+                Ok(moved) => {
+                    owed = false;
+                    (shared.report)(&ExecutorReport::Graced(moved));
                 }
-                // The exhausted job may be a repeating one, or of a re-opened kind, which no
-                // escalation can restart.
-                if exhausted {
-                    shared.reopen_repeating.notify_one();
-                }
-            }
-            Err(error) => {
-                (shared.report)(&ExecutorReport::QueueFailed {
-                    step: Step::Expire,
+                Err(error) => (shared.report)(&ExecutorReport::QueueFailed {
+                    step: Step::Grace,
                     error: &error,
-                });
-                // No later pass reports the jobs this one exhausted if it was committed.
-                if let PgJobQueueError::Unanswered(missing) = &error
-                    && missing.may_have_committed()
-                {
-                    shared.reopen_repeating.notify_one();
-                }
+                }),
             }
+            continue;
+        }
+        owed = expiry_pass(&shared).await;
+    }
+}
+
+/// Whether `error` says the database could not be reached or did not answer, so that leases may
+/// have lapsed while their holders could not renew them: no connection from the pool, a missing
+/// answer, or a failed or server-ended connection. A lock wait that ran out or a refused
+/// statement is an answer, and says nothing of an outage.
+fn is_outage(error: &PgJobQueueError) -> bool {
+    match error {
+        PgJobQueueError::Pool(_) | PgJobQueueError::Unanswered(_) => true,
+        PgJobQueueError::Postgres(error) => is_connection_lost(error.code()),
+        _ => false,
+    }
+}
+
+/// Whether a Postgres error of SQLSTATE `code` says the connection failed or the server ended
+/// it: no code, as for a broken socket, a connection exception (class `08`), or the server's
+/// shutdown, crash or start-up refusal (`57P01`, `57P02`, `57P03`).
+fn is_connection_lost(code: Option<&SqlState>) -> bool {
+    code.is_none_or(|code| {
+        code.code().starts_with("08")
+            || [
+                SqlState::ADMIN_SHUTDOWN,
+                SqlState::CRASH_SHUTDOWN,
+                SqlState::CANNOT_CONNECT_NOW,
+            ]
+            .contains(code)
+    })
+}
+
+/// One expiry pass: takes back every expired lease, reporting each exhausted job. A pass whose
+/// commit got no answer may have exhausted a job too. Returns whether the pass met an outage,
+/// which owes a grace before the next pass.
+async fn expiry_pass(shared: &Shared) -> bool {
+    match shared.queue.expire(shared.retries.clone()).await {
+        Ok(expired) => {
+            let mut exhausted = false;
+            for expired in expired
+                .iter()
+                .filter(|expired| expired.expiry == Expiry::Exhausted)
+            {
+                (shared.report)(&ExecutorReport::Exhausted(&expired.job));
+                exhausted = true;
+            }
+            // The exhausted job may be a repeating one, or of a re-opened kind, which no
+            // escalation can restart.
+            if exhausted {
+                shared.reopen_repeating.notify_one();
+            }
+            false
+        }
+        Err(error) => {
+            (shared.report)(&ExecutorReport::QueueFailed {
+                step: Step::Expire,
+                error: &error,
+            });
+            // No later pass reports the jobs this one exhausted if it was committed.
+            if let PgJobQueueError::Unanswered(missing) = &error
+                && missing.may_have_committed()
+            {
+                shared.reopen_repeating.notify_one();
+            }
+            is_outage(&error)
         }
     }
 }
@@ -858,7 +941,9 @@ async fn expiry_loop(shared: Arc<Shared>) {
 mod tests {
     use std::time::Duration;
 
-    use super::{Step, Timings};
+    use tokio_postgres::error::SqlState;
+
+    use super::{Step, Timings, is_connection_lost};
 
     #[test]
     fn the_default_timings_are_the_documented_ones() {
@@ -866,9 +951,57 @@ mod tests {
         assert_eq!(timings.lease, Duration::from_secs(60));
         assert_eq!(timings.renew, Duration::from_secs(10));
         assert_eq!(timings.expiry_tick, Duration::from_secs(10));
+        assert_eq!(timings.grace, Duration::from_secs(120));
         assert_eq!(timings.poll, Duration::from_secs(5));
         assert_eq!(timings.max_running, 4);
         assert_eq!(timings.renew_deadline(), Duration::from_secs(50));
+        assert_eq!(Step::Probe.as_str(), "probe");
+        assert_eq!(Step::Grace.as_str(), "grace");
+    }
+
+    /// The expiry loop owes its grace to its own probe, never to the leader lock or the
+    /// readiness signal, so the grace holds whatever order serve starts things in.
+    #[test]
+    fn the_expiry_loop_reads_neither_readiness_nor_leader() {
+        let source = include_str!("executor.rs");
+        let code = source
+            .split_once("#[cfg(test)]\nmod tests {")
+            .expect("the file has its tests module")
+            .0;
+        let words: Vec<&str> = code
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        for word in ["Readiness", "Leader"] {
+            assert!(!words.contains(&word), "executor.rs names {word}");
+        }
+        assert!(
+            !code.contains("crate::plane"),
+            "executor.rs imports crate::plane"
+        );
+    }
+
+    /// A lost or server-ended connection is an outage; any other answer of the server is not.
+    #[test]
+    fn a_lost_or_server_ended_connection_is_an_outage() {
+        for code in [
+            None,
+            Some(&SqlState::CONNECTION_EXCEPTION),
+            Some(&SqlState::CONNECTION_FAILURE),
+            Some(&SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION),
+            Some(&SqlState::ADMIN_SHUTDOWN),
+            Some(&SqlState::CRASH_SHUTDOWN),
+            Some(&SqlState::CANNOT_CONNECT_NOW),
+        ] {
+            assert!(is_connection_lost(code), "{code:?}");
+        }
+        for code in [
+            &SqlState::LOCK_NOT_AVAILABLE,
+            &SqlState::QUERY_CANCELED,
+            &SqlState::UNIQUE_VIOLATION,
+            &SqlState::T_R_SERIALIZATION_FAILURE,
+        ] {
+            assert!(!is_connection_lost(Some(code)), "{code:?}");
+        }
     }
 
     #[test]

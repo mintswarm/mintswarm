@@ -16,9 +16,9 @@
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
 //! - in the lock-free [`RENEW`], [`RENEW_HELD`], [`ANY_EXPIRED`], [`NEXT_PLANE_DUE`],
 //!   [`PRUNE_ATTEMPTS`], [`ANY_TO_ASSIGN`], the presence writes, [`RUNNER_ROW`], the Control
-//!   API's [`JOBS_PROJECT`], [`JOB_ONE`] and [`BUDGET_OF_PROJECT`], and the runner directives'
-//!   [`RUNNER_DIRECTIVE_SEND`] and [`RUNNER_DIRECTIVE_SETTLE`], `statement_timestamp()`, the time
-//!   that statement began.
+//!   API's [`JOBS_PROJECT`], [`JOB_ONE`] and [`BUDGET_OF_PROJECT`], the runner directives'
+//!   [`RUNNER_DIRECTIVE_SEND`] and [`RUNNER_DIRECTIVE_SETTLE`], and the lease grace
+//!   [`LEASE_GRACE`], `statement_timestamp()`, the time that statement began.
 //!
 //! A window is written `<clock> + make_interval(secs => -$n::double precision) < column`, with
 //! the bound in seconds. A runner-supplied time is read only after `rfc3339!` holds, inside a
@@ -978,6 +978,19 @@ pub(super) const ITEM_EDGES: &str = "WITH item AS (\
 pub(super) const ANY_EXPIRED: &str = "SELECT EXISTS (SELECT 1 FROM mintswarm.jobs \
      WHERE status = 'JOB_STATUS_LEASED' AND lease_expires_at <= statement_timestamp())";
 
+/// The executor's own database probe: a statement that reads no table and no clock, sent on its
+/// own on the queue's pool.
+pub(super) const PROBE: &str = "SELECT 1 AS alive";
+
+/// The lease grace: sets every leased job's expiry to `$1` seconds past the plane's clock unless
+/// it expires later already, the greater of the two, and changes nothing else, so holder,
+/// attempt and epoch stay. It runs on its own, without the lock, so it reads the clock as
+/// `statement_timestamp()`; it gives the count of the leases it moved.
+pub(super) const LEASE_GRACE: &str = "UPDATE mintswarm.jobs \
+     SET lease_expires_at = statement_timestamp() + make_interval(secs => $1) \
+     WHERE status = 'JOB_STATUS_LEASED' \
+     AND lease_expires_at < statement_timestamp() + make_interval(secs => $1)";
+
 /// The seconds until the earliest `not_before` of the plane jobs of the kinds `$4` that [`TAKE`]
 /// would pick but for `not_before`, zero or less when one has passed and NULL when there is no
 /// such job: `$1` the default `max_attempts`, `$2` and `$3` the per-kind overrides' kinds and
@@ -1833,6 +1846,8 @@ pub(super) const ALL: &[&str] = &[
     ITEM_JOBS,
     ITEM_EDGES,
     ANY_EXPIRED,
+    PROBE,
+    LEASE_GRACE,
     EXPIRE,
     LOG_ENDED_ATTEMPT,
     LOG_RECORD,
@@ -1887,9 +1902,10 @@ mod tests {
 
     use super::{
         ALL, ANY_EXPIRED, ANY_TO_ASSIGN, BUDGET_OF_PROJECT, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT,
-        LOG_REASSIGNED, NEXT_PLANE_DUE, NOTIFY_RUNNER_DIRECTIVES, PLANE_TIME, PRESENCE_HEARTBEAT,
-        PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RENEW_HELD, RUNNER_DIRECTIVE_SEND,
-        RUNNER_DIRECTIVE_SETTLE, RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
+        LEASE_GRACE, LOG_REASSIGNED, NEXT_PLANE_DUE, NOTIFY_RUNNER_DIRECTIVES, PLANE_TIME,
+        PRESENCE_HEARTBEAT, PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RENEW_HELD,
+        RUNNER_DIRECTIVE_SEND, RUNNER_DIRECTIVE_SETTLE, RUNNER_ROW, RUNNER_STATS, SCHEMA_READY,
+        STAGE_RUNS,
     };
     use crate::executor::listen;
 
@@ -2201,6 +2217,7 @@ mod tests {
                 BUDGET_OF_PROJECT,
                 RUNNER_DIRECTIVE_SEND,
                 RUNNER_DIRECTIVE_SETTLE,
+                LEASE_GRACE,
             ]
             .contains(&sql);
             assert_eq!(sql.contains(STATEMENT), lock_free || sql == CLOCK, "{sql}");
@@ -2230,6 +2247,32 @@ mod tests {
         );
         assert!(branches.contains("a.outcome LIKE 'ATTEMPT\\_OUTCOME\\_KIND\\_%'"));
         assert!(branches.contains("'JOB_STATUS_LEASED'"), "{branches}");
+    }
+
+    /// The grace moves only leased jobs' expiries, and leaves their holder, attempt and epoch as
+    /// they are, so the fences and directives of the leases it moves still match.
+    #[test]
+    fn the_lease_grace_moves_only_leased_expiries_later() {
+        assert!(
+            LEASE_GRACE.contains("status = 'JOB_STATUS_LEASED'"),
+            "{LEASE_GRACE}"
+        );
+        let (set, filter) = LEASE_GRACE
+            .split_once(" WHERE ")
+            .expect("LEASE_GRACE has a WHERE");
+        let assigned = set.split_once(" SET ").expect("LEASE_GRACE sets").1;
+        assert_eq!(assigned.matches(" = ").count(), 1, "{assigned}");
+        assert!(
+            assigned.trim_start().starts_with("lease_expires_at = "),
+            "{assigned}"
+        );
+        assert!(
+            filter.contains("lease_expires_at < statement_timestamp()"),
+            "{filter}"
+        );
+        for column in ["lease_holder", "lease_attempt", "lease_epoch"] {
+            assert!(!LEASE_GRACE.contains(column), "{LEASE_GRACE}");
+        }
     }
 
     #[test]
