@@ -499,6 +499,29 @@ impl PgJobQueue {
         get(&row, 0)
     }
 
+    /// Whether the database answers on the queue's pool: one lock-free `SELECT 1`, under the
+    /// statement limit. The text is sent with every call, never prepared once and kept, so each
+    /// probe is a round trip of its own.
+    pub async fn probe(&self) -> Result<(), PgJobQueueError> {
+        let client = self.single().await?;
+        client.query_one(sql::PROBE, &[]).await.map_err(pg)?;
+        Ok(())
+    }
+
+    /// The lease grace: sets every leased job's expiry to `grace` past the plane's clock unless it
+    /// expires later already, in one lock-free statement under the statement limit, and gives the
+    /// count of the leases it moved. Holder, attempt and epoch stay, so every fence still
+    /// matches. It commits on its own, so one whose answer was lost is [`Unanswered::Commit`];
+    /// it only moves expiries later, so running it again is safe.
+    pub async fn lease_grace(&self, grace: Duration) -> Result<u64, PgJobQueueError> {
+        let client = self.single().await?;
+        let statement = client.prepare_cached(sql::LEASE_GRACE).await.map_err(pg)?;
+        client
+            .autocommit(client.execute(&statement, &[&seconds(grace)]))
+            .await
+            .map_err(pg)
+    }
+
     /// Succeeds once the database holds the queue's schema as the `20261203193607_plane`,
     /// `20261203193837_refused_jobs`, `20261203221632_runner_registry`, `20261203231555_pins`,
     /// `20261204014144_runner_service`, `20261204153634_field_maps`, `20261205014607_job_v1_names`,
