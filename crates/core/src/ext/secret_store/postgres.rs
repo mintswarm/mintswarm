@@ -8,7 +8,8 @@
 //! - **Encryption.** Each version is encrypted with XChaCha20-Poly1305 under the key, with a
 //!   random 24-byte nonce, and with the entry's name, a 0 byte and the version's 16 bytes as
 //!   associated data, so a row copied under another name or version does not decrypt.
-//! - **Versions.** A version is a UUIDv7 minted when it is written; a read gives the greatest.
+//! - **Versions.** A version is a UUIDv7 minted when it is written; a read gives the greatest,
+//!   and a delete removes every version of the entry.
 //! - **Statements.** Each runs in the caller's [`PgTx`], under its answer limit.
 //!
 //! Neither the store's `Debug` output nor any error shows the key or a value.
@@ -46,6 +47,9 @@ const WRITE: &str = "INSERT INTO mintswarm.secret_versions (name, version, nonce
 const READ: &str = "SELECT version, nonce, ciphertext FROM mintswarm.secret_versions \
      WHERE name = $1::text ORDER BY version DESC LIMIT 1";
 
+/// Deletes every version of entry `$1`.
+const DELETE: &str = "DELETE FROM mintswarm.secret_versions WHERE name = $1::text";
+
 /// Why the store could not be opened. No case shows the key.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -63,7 +67,7 @@ pub enum OpenError {
     },
 }
 
-/// Why a write or a read failed. No case shows the key or a value.
+/// Why a write, a read or a delete failed. No case shows the key or a value.
 #[derive(Debug, thiserror::Error)]
 pub enum SecretStoreError {
     /// A statement of the transaction failed.
@@ -229,5 +233,10 @@ impl SecretStore for PgSecretStore {
             version: SecretVersion(version),
             value: SecretBytes::new(value),
         }))
+    }
+
+    async fn delete(&self, tx: &PgTx, name: &SecretRef) -> Result<bool, SecretStoreError> {
+        let deleted = tx.limited().execute(DELETE, &[&name.0]).await?;
+        Ok(deleted > 0)
     }
 }
