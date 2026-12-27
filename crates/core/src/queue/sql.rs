@@ -7,16 +7,18 @@
 //!
 //! Each time a statement stamps or compares `lease_expires_at`, `not_before`, `open_since`,
 //! `assigned_at`, `lease_granted_at`, `refused_at`, `phase2_ready_at`, `last_seen`, `opened_at`,
-//! `closed_at`, `deadline_at` or `home_away_since`, it reads the Postgres clock:
+//! `closed_at`, `deadline_at`, `home_away_since`, `issued_at`, `sent_at` or `settled_at`, it reads
+//! the Postgres clock:
 //!
 //! - in a locking transaction, the one reading [`CLOCK`] takes right after the lock is granted
 //!   and keeps for the rest of the transaction, read back as `clock!()`. All of a primitive's
 //!   stamps are one instant, and a wait for the lock neither shortens a lease nor back-dates a
 //!   stamp, as `now()`, the transaction's start, before the lock wait, would;
 //! - in the lock-free [`RENEW`], [`RENEW_HELD`], [`ANY_EXPIRED`], [`NEXT_PLANE_DUE`],
-//!   [`PRUNE_ATTEMPTS`], [`ANY_TO_ASSIGN`], the presence writes, [`RUNNER_ROW`] and the Control
-//!   API's [`JOBS_PROJECT`], [`JOB_ONE`] and [`BUDGET_OF_PROJECT`], `statement_timestamp()`, the
-//!   time that statement began.
+//!   [`PRUNE_ATTEMPTS`], [`ANY_TO_ASSIGN`], the presence writes, [`RUNNER_ROW`], the Control
+//!   API's [`JOBS_PROJECT`], [`JOB_ONE`] and [`BUDGET_OF_PROJECT`], and the runner directives'
+//!   [`RUNNER_DIRECTIVE_SEND`] and [`RUNNER_DIRECTIVE_SETTLE`], `statement_timestamp()`, the time
+//!   that statement began.
 //!
 //! A window is written `<clock> + make_interval(secs => -$n::double precision) < column`, with
 //! the bound in seconds. A runner-supplied time is read only after `rfc3339!` holds, inside a
@@ -28,8 +30,10 @@
 //! it is a Postgres reading the plane served on the previous page and sets only where the page
 //! starts. The tests at the end of this file check that rule over
 //! `ALL`, check which statements read which clock, check that only [`PLANE_TIME`], a statement
-//! on its own, reads `now()`, and check that `postgres.rs`, `interactions.rs`, `assignees.rs`, `locked.rs` and
-//! the work-item DAG's `item_dag/postgres.rs` hold no SQL text of their own.
+//! on its own, reads `now()`, and check that `postgres.rs`, `interactions.rs`, `assignees.rs`,
+//! `locked.rs`, `runner_directives.rs`, the work-item DAG's `item_dag/postgres.rs`, the runner
+//! link's `runner_link.rs` and `runner_link/directive_feed.rs`, and the other files the test
+//! lists hold no SQL text of their own.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -418,6 +422,10 @@ pub(super) const CLOCK: &str = "SELECT set_config('mintswarm.clock', \
 
 /// Wakes every listener once the transaction commits.
 pub(super) const NOTIFY: &str = "NOTIFY msw_jobs";
+
+/// Wakes every runner link's directive feeds once the transaction that issued a runner directive
+/// commits, on any commit, a quiet one included.
+pub(super) const NOTIFY_RUNNER_DIRECTIVES: &str = "NOTIFY msw_directives";
 
 /// The plane's clock. It runs as a statement on its own, so `now()` here is that statement's
 /// time, the same reading `statement_timestamp()` gives.
@@ -1324,8 +1332,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `login_tokens` table and `20261224195319_github_login` the `repo_roles` table and
 /// `20261226113121_pre_session_provider` the `provider` column of `pre_sessions` and the
 /// `user_code` column of `device_logins`, which the API listener's `AuthService` and the HTTP
-/// edge read, and `20261226113634_item_permission_rules` the `item_permission_rules` table, is
-/// in place: the
+/// edge read, and `20261226113634_item_permission_rules` the `item_permission_rules` table, and
+/// `20261227152515_runner_directives` the `directives` table, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
@@ -1337,7 +1345,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `interaction_outcomes` tables, the `policy_sha256` column of `work_item_pins`, the
 /// `bound_run` and `home_away_since` columns of `jobs`, the `sessions`, `login_tokens` and
 /// `repo_roles` tables, the `provider` column of `pre_sessions`, the `user_code` column of
-/// `device_logins`, the `item_permission_rules` table, the
+/// `device_logins`, the `item_permission_rules` table, the `directives` table, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1396,6 +1404,7 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.login_tokens') IS NOT NULL \
      AND to_regclass('mintswarm.repo_roles') IS NOT NULL \
      AND to_regclass('mintswarm.item_permission_rules') IS NOT NULL \
+     AND to_regclass('mintswarm.directives') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.pre_sessions') AND attname = 'provider' \
          AND NOT attisdropped) \
@@ -1720,6 +1729,47 @@ pub(super) const ACTION_INSERT: &str = concat!(
     ", $6)"
 );
 
+/// Stores the runner directive `$1` for the runner `$2`, of kind `$3` with the encoded body `$4`
+/// and the fence `$5`, `$6` or neither, issued at the kept clock. A runner that is not registered
+/// fails the statement and so the caller's transaction.
+pub(super) const RUNNER_DIRECTIVE_INSERT: &str = concat!(
+    "INSERT INTO mintswarm.directives \
+     (directive_id, runner_id, kind, body, attempt, lease_epoch, issued_at) \
+     VALUES ($1, $2, $3, $4, $5, $6, ",
+    clock!(),
+    ")"
+);
+
+/// The ids of the runner `$1`'s unsettled directives, in issue order.
+pub(super) const RUNNER_DIRECTIVES_UNSETTLED: &str = "SELECT d.directive_id \
+     FROM mintswarm.directives d \
+     WHERE d.runner_id = $1 AND d.settled_at IS NULL \
+     ORDER BY d.issued_at, d.directive_id";
+
+/// The body of the directive `$1` unless it is settled; no row for a settled or a missing one.
+pub(super) const RUNNER_DIRECTIVE_BODY: &str = "SELECT d.body FROM mintswarm.directives d \
+     WHERE d.directive_id = $1 AND d.settled_at IS NULL";
+
+/// Stamps the directive `$1` as handed to a stream now, unless it is settled; the count of rows it
+/// updated, 1 or 0. Lock-free.
+pub(super) const RUNNER_DIRECTIVE_SEND: &str = "UPDATE mintswarm.directives \
+     SET sent_at = statement_timestamp() \
+     WHERE directive_id = $1 AND settled_at IS NULL";
+
+/// Settles the directive `$1` of the runner `$2` with the disposition `$3`, unless it is settled
+/// already; the count of rows it updated, 1 or 0. Lock-free.
+pub(super) const RUNNER_DIRECTIVE_SETTLE: &str = "UPDATE mintswarm.directives \
+     SET settled_at = statement_timestamp(), disposition = $3 \
+     WHERE directive_id = $1 AND runner_id = $2 AND settled_at IS NULL";
+
+/// How the directive `$1` of the runner `$2` stands: whether it was handed to a stream, whether it
+/// is settled, with which disposition, and whether it is void; no row when the runner has no such
+/// directive.
+pub(super) const RUNNER_DIRECTIVE_STATE: &str = "SELECT d.sent_at IS NOT NULL, \
+     d.settled_at IS NOT NULL, d.disposition, d.void \
+     FROM mintswarm.directives d \
+     WHERE d.directive_id = $1 AND d.runner_id = $2";
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 pub(super) const ALL: &[&str] = &[
@@ -1820,6 +1870,13 @@ pub(super) const ALL: &[&str] = &[
     DIRECTIVE_ONE,
     ACTION_REPLAY,
     ACTION_INSERT,
+    NOTIFY_RUNNER_DIRECTIVES,
+    RUNNER_DIRECTIVE_INSERT,
+    RUNNER_DIRECTIVES_UNSETTLED,
+    RUNNER_DIRECTIVE_BODY,
+    RUNNER_DIRECTIVE_SEND,
+    RUNNER_DIRECTIVE_SETTLE,
+    RUNNER_DIRECTIVE_STATE,
 ];
 
 #[cfg(test)]
@@ -1830,9 +1887,11 @@ mod tests {
 
     use super::{
         ALL, ANY_EXPIRED, ANY_TO_ASSIGN, BUDGET_OF_PROJECT, CLOCK, EXPIRE, JOB_ONE, JOBS_PROJECT,
-        LOG_REASSIGNED, NEXT_PLANE_DUE, PLANE_TIME, PRESENCE_HEARTBEAT, PRESENCE_HELLO,
-        PRUNE_ATTEMPTS, RENEW, RENEW_HELD, RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
+        LOG_REASSIGNED, NEXT_PLANE_DUE, NOTIFY_RUNNER_DIRECTIVES, PLANE_TIME, PRESENCE_HEARTBEAT,
+        PRESENCE_HELLO, PRUNE_ATTEMPTS, RENEW, RENEW_HELD, RUNNER_DIRECTIVE_SEND,
+        RUNNER_DIRECTIVE_SETTLE, RUNNER_ROW, RUNNER_STATS, SCHEMA_READY, STAGE_RUNS,
     };
+    use crate::executor::listen;
 
     /// The columns only the plane's clock may stamp or be compared with.
     const STAMPED: &[&str] = &[
@@ -1848,6 +1907,9 @@ mod tests {
         "closed_at",
         "deadline_at",
         "home_away_since",
+        "issued_at",
+        "sent_at",
+        "settled_at",
     ];
 
     /// The reading a locking transaction keeps, as `clock!()` expands.
@@ -2137,6 +2199,8 @@ mod tests {
                 JOBS_PROJECT,
                 JOB_ONE,
                 BUDGET_OF_PROJECT,
+                RUNNER_DIRECTIVE_SEND,
+                RUNNER_DIRECTIVE_SETTLE,
             ]
             .contains(&sql);
             assert_eq!(sql.contains(STATEMENT), lock_free || sql == CLOCK, "{sql}");
@@ -2321,8 +2385,10 @@ mod tests {
             include_str!("locked.rs"),
             include_str!("presence.rs"),
             include_str!("transaction.rs"),
+            include_str!("runner_directives.rs"),
             include_str!("../item_dag/postgres.rs"),
             include_str!("../runner_link.rs"),
+            include_str!("../runner_link/directive_feed.rs"),
             include_str!("../assigner.rs"),
             include_str!("../pins.rs"),
             include_str!("../pins/github.rs"),
@@ -2481,6 +2547,7 @@ mod tests {
             "'mintswarm.sessions'",
             "'mintswarm.login_tokens'",
             "'mintswarm.repo_roles'",
+            "'mintswarm.directives'",
             "'mintswarm.run_revisions'",
             "'revision_id'",
             "'mintswarm.work_item_pins'",
@@ -2495,6 +2562,16 @@ mod tests {
         ] {
             assert!(SCHEMA_READY.contains(probe), "SCHEMA_READY lost {probe}");
         }
+    }
+
+    /// The runner directives' notification names the channel the runner links listen on.
+    #[test]
+    fn the_runner_directive_notification_names_the_listened_channel() {
+        assert_eq!(
+            NOTIFY_RUNNER_DIRECTIVES,
+            format!("NOTIFY {}", listen::RUNNER_DIRECTIVE_CHANNEL)
+        );
+        assert_ne!(listen::RUNNER_DIRECTIVE_CHANNEL, listen::QUEUE_CHANNEL);
     }
 
     #[test]
