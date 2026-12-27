@@ -1,5 +1,7 @@
 //! The relaxed development `RunnerService`: one project, no registry, and no writes but the
-//! pushed heads runners report; see the parent module's "The development service".
+//! pushed heads runners report. Its `RegisterResponse` and `HelloAccepted` both carry the
+//! project's repositories, memory store, and definitions and settings locations; see the parent
+//! module's "The development service".
 
 use std::future::Future;
 use std::sync::Arc;
@@ -14,10 +16,10 @@ use mintswarm_proto::runner::v1::runner_service_server::RunnerService;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ClaimResult, ConnectRequest, ConnectResponse,
     CredentialRequest, GetBlobRequest, GetBlobResponse, HeadPushed, HeadRecorded, HeartbeatAck,
-    HelloAccepted, HelloAck, MemoryStoreLocation, NoWork, ProjectRepository, PutBlobRequest,
-    PutBlobResponse, Reauthenticated, RegisterRequest, RegisterResponse, SessionLimits,
-    SessionTimings, StatBlobsRequest, StatBlobsResponse, claim_result, connect_request,
-    connect_response, hello_ack,
+    HelloAccepted, HelloAck, MemoryStoreLocation, NoWork, ProjectLocation, ProjectRepository,
+    PutBlobRequest, PutBlobResponse, Reauthenticated, RegisterRequest, RegisterResponse,
+    SessionLimits, SessionTimings, StatBlobsRequest, StatBlobsResponse, claim_result,
+    connect_request, connect_response, hello_ack,
 };
 use mintswarm_proto::runner::v1::{CredentialFence, PushBinding};
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -28,7 +30,7 @@ use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
 use super::credential::{BeeTokens, PushCheck, Refusal, answer, sealed};
-use super::{memory_store_location, project_repositories};
+use super::{memory_store_location, project_location, project_repositories};
 use crate::blob::DEFAULT_MAX_BLOB_BYTES;
 use crate::keeper::shape::{HeadShape, HeadShapes};
 use crate::runner_link::{
@@ -140,6 +142,8 @@ struct Inner {
     pushes: Unchecked,
     repositories: Vec<ProjectRepository>,
     memory_store: MemoryStoreLocation,
+    definitions: ProjectLocation,
+    settings: ProjectLocation,
     head_shapes: Arc<dyn HeadShapes>,
     stop: watch::Receiver<bool>,
 }
@@ -157,12 +161,16 @@ impl DevelopmentRunnerService {
     ) -> Self {
         let repositories = project_repositories(&record, git);
         let memory_store = memory_store_location(&record, git);
+        let definitions = project_location(&record, record.definitions(), git);
+        let settings = project_location(&record, record.settings(), git);
         Self(Arc::new(Inner {
             record,
             tokens,
             pushes: Unchecked(()),
             repositories,
             memory_store,
+            definitions,
+            settings,
             head_shapes,
             stop,
         }))
@@ -191,6 +199,8 @@ impl RunnerService for DevelopmentRunnerService {
             audience: DEVELOPMENT_AUDIENCE.to_owned(),
             repositories: self.0.repositories.clone(),
             memory_store: Some(self.0.memory_store.clone()),
+            definitions: Some(self.0.definitions.clone()),
+            settings: Some(self.0.settings.clone()),
         }))
     }
 
@@ -419,6 +429,8 @@ impl Session {
                 pending_directives: Vec::new(),
                 repositories: self.inner.repositories.clone(),
                 memory_store: Some(self.inner.memory_store.clone()),
+                definitions: Some(self.inner.definitions.clone()),
+                settings: Some(self.inner.settings.clone()),
             })),
         }
     }

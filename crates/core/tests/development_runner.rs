@@ -37,10 +37,11 @@ use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, Claim, ConnectRequest, ConnectResponse,
     CredentialDenialReason, CredentialFence, CredentialRequest, CredentialTarget, FetchBinding,
-    Goodbye, GoodbyeReason, HeadPushed, Heartbeat, Hello, LoadSummary, LocationRole,
-    LocationTarget, MemoryStoreTarget, OpenPullRequestBinding, PushBinding, RegisterRequest,
-    RunnerMode, RunnerState, StatBlobsRequest, claim_result, connect_request, connect_response,
-    credential_request, credential_response, credential_target, hello_ack,
+    Goodbye, GoodbyeReason, HeadPushed, Heartbeat, Hello, HelloAccepted, LoadSummary, LocationRole,
+    LocationTarget, MemoryStoreTarget, OpenPullRequestBinding, ProjectLocation, PushBinding,
+    RegisterRequest, RegisterResponse, RunnerMode, RunnerState, StatBlobsRequest, claim_result,
+    connect_request, connect_response, credential_request, credential_response, credential_target,
+    hello_ack,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -580,6 +581,97 @@ async fn a_configured_git_host_carries_the_remotes() {
         answer.memory_store.expect("the memory store").remote,
         "https://git.example.test:8443/acme/memories.git"
     );
+    for location in [answer.definitions, answer.settings] {
+        assert_eq!(
+            location.expect("the location").remote,
+            "https://git.example.test:8443/acme/widgets.git"
+        );
+    }
+}
+
+/// The checked `RegisterResponse` and `HelloAccepted` a service of `record` answers.
+async fn answers(record: ProjectRecord) -> (RegisterResponse, HelloAccepted) {
+    let mut running = start(
+        record,
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let registered = running
+        .client
+        .register(RegisterRequest::default())
+        .await
+        .expect("an empty Register is accepted")
+        .into_inner()
+        .receive()
+        .expect("the answer passes the runner's receive check");
+    let mut stream = Stream::open(&mut running).await;
+    stream.send(connect_request::Body::Hello(hello()));
+    let accepted = match stream.next().await {
+        connect_response::Body::HelloAck(ack) => match ack.result {
+            Some(hello_ack::Result::Accepted(accepted)) => accepted,
+            other => panic!("not accepted: {other:?}"),
+        },
+        other => panic!("not a HelloAck: {other:?}"),
+    };
+    (registered, accepted)
+}
+
+/// The definitions and settings locations an answer carries.
+fn locations(
+    definitions: Option<ProjectLocation>,
+    settings: Option<ProjectLocation>,
+) -> [ProjectLocation; 2] {
+    [
+        definitions.expect("the definitions location"),
+        settings.expect("the settings location"),
+    ]
+}
+
+#[tokio::test]
+async fn both_answers_carry_locations_outside_the_code_repositories() {
+    let (registered, accepted) = answers(project_with_locations(None)).await;
+    let expected = [
+        ProjectLocation {
+            remote: "https://github.com/acme/definitions.git".to_owned(),
+            git_ref: "main".to_owned(),
+            path: ".mintswarm".to_owned(),
+        },
+        ProjectLocation {
+            remote: "https://github.com/acme/settings.git".to_owned(),
+            git_ref: "mintswarm-settings".to_owned(),
+            path: String::new(),
+        },
+    ];
+    assert_eq!(
+        locations(registered.definitions, registered.settings),
+        expected
+    );
+    assert_eq!(locations(accepted.definitions, accepted.settings), expected);
+}
+
+#[tokio::test]
+async fn a_location_in_a_code_repository_is_sent_with_its_remote() {
+    let (registered, accepted) = answers(project(Some(BEE))).await;
+    let code = registered.repositories[0].remote.clone();
+    for answer in [
+        locations(registered.definitions, registered.settings),
+        locations(accepted.definitions, accepted.settings),
+    ] {
+        for location in answer {
+            assert_eq!(location.remote, code, "{location:?}");
+        }
+    }
+
+    let mut parts = project_parts(Some(BEE));
+    parts.definitions.repository = "Acme/Widgets".to_owned();
+    let record = ProjectRecord::new(parts).expect("a valid project record");
+    let (registered, accepted) = answers(record).await;
+    for definitions in [registered.definitions, accepted.definitions] {
+        assert_eq!(
+            definitions.expect("the definitions location").remote,
+            "https://github.com/acme/widgets.git"
+        );
+    }
 }
 
 #[tokio::test]

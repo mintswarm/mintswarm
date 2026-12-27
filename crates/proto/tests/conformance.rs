@@ -178,6 +178,16 @@ impl Plane {
                 remote: "https://example.com/memory.git".to_owned(),
                 branch: "memory".to_owned(),
             }),
+            definitions: Some(wire::ProjectLocation {
+                remote: "https://example.com/app.git".to_owned(),
+                git_ref: "main".to_owned(),
+                path: ".mintswarm".to_owned(),
+            }),
+            settings: Some(wire::ProjectLocation {
+                remote: "https://example.com/app.git".to_owned(),
+                git_ref: "mintswarm-settings".to_owned(),
+                path: String::new(),
+            }),
         })
     }
 

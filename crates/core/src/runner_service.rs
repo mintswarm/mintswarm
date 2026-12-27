@@ -1,5 +1,5 @@
-//! The plane's `RunnerService`: the record-to-wire mapping of a project's repositories and
-//! memory store, the credential handler, and the relaxed development service that `serve` hosts
+//! The plane's `RunnerService`: the record-to-wire mapping of a project's repositories, memory
+//! store and definitions and settings locations, the credential handler, and the relaxed development service that `serve` hosts
 //! behind its `development_runner` setting.
 //!
 //! # The development service
@@ -11,14 +11,15 @@
 //!
 //! - `Register` skips its receive check and answers, whatever the request, with a fresh
 //!   unrecorded `dev-` runner id, the project's id, the audience [`DEVELOPMENT_AUDIENCE`], no
-//!   default tags, and the project's repositories and memory store;
+//!   default tags, and the project's repositories, memory store, and definitions and settings
+//!   locations;
 //! - `Authenticate` skips its receive check and answers a default `AuthenticateResponse`;
 //! - `Connect` reads no `authorization` header. Every message still goes through its receive
 //!   check, and one that fails it, or a first message that is not `Hello`, ends the stream with
-//!   `FAILED_PRECONDITION`. `HelloAccepted` carries the repositories and the memory store, a
-//!   heartbeat is acknowledged with no lease states, a `Claim` gets `NoWork`, a `Reauthenticate`
-//!   gets a far expiry, `Goodbye` ends the stream, and events, capabilities, telemetry and claim
-//!   cancels are ignored. A `HeadPushed` has its repo key resolved to the repository's
+//!   `FAILED_PRECONDITION`. `HelloAccepted` carries the repositories, the memory store and the
+//!   definitions and settings locations, a heartbeat is acknowledged with no lease states, a
+//!   `Claim` gets `NoWork`, a `Reauthenticate` gets a far expiry, `Goodbye` ends the stream, and
+//!   events, capabilities, telemetry and claim cancels are ignored. A `HeadPushed` has its repo key resolved to the repository's
 //!   `owner/name` in the project record and is written as a row of the head shapes store, then
 //!   answered `HeadRecorded` with `recorded: true`, or with `recorded: false` and a detail for a
 //!   repo key the record does not name or a write that fails;
@@ -42,9 +43,9 @@
 use std::future::Future;
 
 use mintswarm_domain::hosting::{GitHost, Host};
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{Location, ProjectRecord};
 use mintswarm_proto::runner::v1::runner_service_server::{RunnerService, RunnerServiceServer};
-use mintswarm_proto::runner::v1::{MemoryStoreLocation, ProjectRepository};
+use mintswarm_proto::runner::v1::{MemoryStoreLocation, ProjectLocation, ProjectRepository};
 use tokio::net::TcpListener;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
@@ -89,6 +90,26 @@ pub fn memory_store_location(record: &ProjectRecord, git: &GitHost) -> MemorySto
     MemoryStoreLocation {
         remote: remote(store.host, git, &store.repository),
         branch: store.branch.0.clone(),
+    }
+}
+
+/// The project location `location` of `record` as the runner is told it: its ref, its path, and
+/// a remote on the git host `git`. A location in one of the project's code repositories, on any
+/// ref, has that repository's remote, so one repository never gets two remotes; any other has
+/// the remote of its own repository.
+pub fn project_location(
+    record: &ProjectRecord,
+    location: &Location,
+    git: &GitHost,
+) -> ProjectLocation {
+    let remote = match record.code_repository_of(location) {
+        Some(repository) => remote(repository.host, git, &repository.repository),
+        None => remote(location.host, git, &location.repository),
+    };
+    ProjectLocation {
+        remote,
+        git_ref: location.git_ref.0.clone(),
+        path: location.path.clone(),
     }
 }
 

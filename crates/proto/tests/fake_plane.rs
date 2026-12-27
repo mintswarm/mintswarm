@@ -24,10 +24,10 @@ use mintswarm_proto::fakes::plane::{
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
     ASSERTION_TYPE, AuthenticateRequest, AuthenticateResponse, BlobPurpose, ConnectRequest,
-    ConnectResponse, GetBlobRequest, Hello, HelloAccepted, MemoryStoreLocation, ProjectRepository,
-    PutBlobHeader, PutBlobRequest, PutBlobResponse, REPOSITORY_MISMATCH, RegisterRequest,
-    RegisterResponse, Repository, RunnerMode, StatBlobsRequest, UPGRADE_REQUIRED, connect_request,
-    connect_response, get_blob_response, hello_ack, put_blob_request,
+    ConnectResponse, GetBlobRequest, Hello, HelloAccepted, MemoryStoreLocation, ProjectLocation,
+    ProjectRepository, PutBlobHeader, PutBlobRequest, PutBlobResponse, REPOSITORY_MISMATCH,
+    RegisterRequest, RegisterResponse, Repository, RunnerMode, StatBlobsRequest, UPGRADE_REQUIRED,
+    connect_request, connect_response, get_blob_response, hello_ack, put_blob_request,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -91,6 +91,22 @@ fn memory_store() -> MemoryStoreLocation {
     MemoryStoreLocation {
         remote: "git@github.com:o/memory.git".to_owned(),
         branch: "memory".to_owned(),
+    }
+}
+
+fn definitions() -> ProjectLocation {
+    ProjectLocation {
+        remote: "git@github.com:o/definitions.git".to_owned(),
+        git_ref: "main".to_owned(),
+        path: ".mintswarm".to_owned(),
+    }
+}
+
+fn settings() -> ProjectLocation {
+    ProjectLocation {
+        remote: "git@github.com:o/settings.git".to_owned(),
+        git_ref: "mintswarm-settings".to_owned(),
+        path: String::new(),
     }
 }
 
@@ -265,6 +281,20 @@ async fn register_answers_the_seeded_memory_store() {
 
     let (_running, mut client) = start(plane()).await;
     assert_eq!(register(&mut client).await.memory_store, None);
+}
+
+#[tokio::test]
+async fn register_answers_the_seeded_locations() {
+    let (_running, mut client) =
+        start(plane().definitions(definitions()).settings(settings())).await;
+    let response = register(&mut client).await;
+    assert_eq!(response.definitions, Some(definitions()));
+    assert_eq!(response.settings, Some(settings()));
+
+    let (_running, mut client) = start(plane()).await;
+    let response = register(&mut client).await;
+    assert_eq!(response.definitions, None);
+    assert_eq!(response.settings, None);
 }
 
 #[tokio::test]
@@ -656,9 +686,14 @@ async fn requests_failing_the_receive_checks_are_failed_precondition() {
     );
 }
 
-/// A seeded development plane: [`plane`] with its memory store, in development mode.
+/// A seeded development plane: [`plane`] with its memory store and locations, in development
+/// mode.
 fn development_plane() -> FakePlane {
-    plane().memory_store(memory_store()).development()
+    plane()
+        .memory_store(memory_store())
+        .definitions(definitions())
+        .settings(settings())
+        .development()
 }
 
 /// Opens `Connect` with no `authorization` header and sends an observer
@@ -710,6 +745,8 @@ async fn a_development_plane_accepts_empty_authentication_and_a_connect_without_
     assert_eq!(registered.project, "acme");
     assert_eq!(registered.repositories, vec![repository()]);
     assert_eq!(registered.memory_store, Some(memory_store()));
+    assert_eq!(registered.definitions, Some(definitions()));
+    assert_eq!(registered.settings, Some(settings()));
 
     let authenticated = client
         .authenticate(AuthenticateRequest::default())
@@ -729,6 +766,8 @@ async fn a_development_plane_accepts_empty_authentication_and_a_connect_without_
     assert!(!accepted.session_id.is_empty());
     assert_eq!(accepted.repositories, vec![repository()]);
     assert_eq!(accepted.memory_store, Some(memory_store()));
+    assert_eq!(accepted.definitions, Some(definitions()));
+    assert_eq!(accepted.settings, Some(settings()));
 }
 
 #[tokio::test]

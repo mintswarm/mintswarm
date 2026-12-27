@@ -19,12 +19,12 @@ use crate::runner::v1::{
     DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
     Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
     InputRef, KeepRoundKind, LocationRole, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
-    ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse,
-    RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob,
-    StepKind, SuspendReason, assignment, claim_result, connect_request, connect_response,
-    credential_request, credential_response, credential_target, directive, get_blob_response,
-    hello_ack, lease_state, permission_change_file, probe_result, progress, put_blob_request,
-    runner_event, step_job,
+    ProjectLocation, ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest,
+    RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest,
+    StatBlobsResponse, StepJob, StepKind, SuspendReason, assignment, claim_result, connect_request,
+    connect_response, credential_request, credential_response, credential_target, directive,
+    get_blob_response, hello_ack, lease_state, permission_change_file, probe_result, progress,
+    put_blob_request, runner_event, step_job,
 };
 
 /// Implements [`Receive`] for `$message` through `$check`, which checks a
@@ -523,6 +523,17 @@ fn memory_store(at: &At<'_>, m: Option<&MemoryStoreLocation>) -> Checked {
     at.branch("branch", &location.branch)
 }
 
+/// A project location the plane sends under `name`, when it sends one.
+fn project_location(at: &At<'_>, name: &str, m: Option<&ProjectLocation>) -> Checked {
+    let Some(location) = m else {
+        return Ok(());
+    };
+    let at = at.child(name);
+    at.text("remote", &location.remote)?;
+    at.branch("git_ref", &location.git_ref)?;
+    at.location_path("path", &location.path)
+}
+
 /// A body that may be runner-level carries the whole fence or none of it.
 fn runner_fence(at: &At<'_>, m: &RunnerEvent) -> Checked {
     let set = [
@@ -560,7 +571,9 @@ fn register_response(at: &At<'_>, m: &RegisterResponse) -> Checked {
     at.text("project", &m.project)?;
     at.text("audience", &m.audience)?;
     project_repositories(at, &m.repositories)?;
-    memory_store(at, m.memory_store.as_ref())
+    memory_store(at, m.memory_store.as_ref())?;
+    project_location(at, "definitions", m.definitions.as_ref())?;
+    project_location(at, "settings", m.settings.as_ref())
 }
 
 fn authenticate_response(at: &At<'_>, m: &AuthenticateResponse) -> Checked {
@@ -935,6 +948,8 @@ fn hello_accepted(at: &At<'_>, m: &HelloAccepted) -> Checked {
     at.present("timings", &m.timings)?;
     project_repositories(at, &m.repositories)?;
     memory_store(at, m.memory_store.as_ref())?;
+    project_location(at, "definitions", m.definitions.as_ref())?;
+    project_location(at, "settings", m.settings.as_ref())?;
     for (index, attempt) in m.held_attempts.iter().enumerate() {
         let at = at.item("held_attempts", index);
         at.id("attempt_id", &attempt.attempt_id)?;

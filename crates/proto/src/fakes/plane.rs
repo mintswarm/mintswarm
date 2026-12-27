@@ -202,9 +202,10 @@ use crate::runner::v1::runner_service_server::{RunnerService, RunnerServiceServe
 use crate::runner::v1::{
     ASSERTION_TYPE, AuthenticateRequest, AuthenticateResponse, CapabilitiesUpdate, ConnectRequest,
     Directive, GetBlobHeader, GetBlobRequest, GetBlobResponse, Heartbeat, Hello,
-    MemoryStoreLocation, PlaneAttemptState, ProjectRepository, PutBlobRequest, PutBlobResponse,
-    REPOSITORY_MISMATCH, RegisterRequest, RegisterResponse, StatBlobsRequest, StatBlobsResponse,
-    StepJob, UPGRADE_REQUIRED, assignment, directive, get_blob_response, put_blob_request,
+    MemoryStoreLocation, PlaneAttemptState, ProjectLocation, ProjectRepository, PutBlobRequest,
+    PutBlobResponse, REPOSITORY_MISMATCH, RegisterRequest, RegisterResponse, StatBlobsRequest,
+    StatBlobsResponse, StepJob, UPGRADE_REQUIRED, assignment, directive, get_blob_response,
+    put_blob_request,
 };
 
 mod assign;
@@ -289,6 +290,8 @@ pub struct FakePlane {
     project: String,
     repositories: Vec<ProjectRepository>,
     memory_store: Option<MemoryStoreLocation>,
+    definitions: Option<ProjectLocation>,
+    settings: Option<ProjectLocation>,
     registration_tokens: HashMap<String, SystemTime>,
     audience: Option<String>,
     max_blob_bytes: u64,
@@ -317,6 +320,8 @@ impl FakePlane {
             project: project.into(),
             repositories: repositories.into_iter().collect(),
             memory_store: None,
+            definitions: None,
+            settings: None,
             registration_tokens: HashMap::new(),
             audience: None,
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
@@ -370,6 +375,22 @@ impl FakePlane {
     #[must_use]
     pub fn memory_store(mut self, location: MemoryStoreLocation) -> Self {
         self.memory_store = Some(location);
+        self
+    }
+
+    /// Seeds the project's factory definitions location at `location`, which
+    /// `Register` and `HelloAccepted` send. Without it they send none.
+    #[must_use]
+    pub fn definitions(mut self, location: ProjectLocation) -> Self {
+        self.definitions = Some(location);
+        self
+    }
+
+    /// Seeds the project's factory settings location at `location`, which
+    /// `Register` and `HelloAccepted` send. Without it they send none.
+    #[must_use]
+    pub fn settings(mut self, location: ProjectLocation) -> Self {
+        self.settings = Some(location);
         self
     }
 
@@ -502,6 +523,8 @@ impl FakePlane {
             project: self.project,
             repositories: self.repositories,
             memory_store: self.memory_store,
+            definitions: self.definitions,
+            settings: self.settings,
             audience,
             max_blob_bytes: self.max_blob_bytes,
             access_token_lifetime: self.access_token_lifetime,
@@ -892,6 +915,12 @@ struct Plane {
     repositories: Vec<ProjectRepository>,
     /// The project's memory store, when the fake is seeded with one.
     memory_store: Option<MemoryStoreLocation>,
+    /// The project's factory definitions location, when the fake is seeded
+    /// with one.
+    definitions: Option<ProjectLocation>,
+    /// The project's factory settings location, when the fake is seeded with
+    /// one.
+    settings: Option<ProjectLocation>,
     audience: String,
     max_blob_bytes: u64,
     access_token_lifetime: Duration,
@@ -1054,6 +1083,8 @@ impl RunnerService for Service {
                 audience: self.audience.clone(),
                 repositories: self.repositories.clone(),
                 memory_store: self.memory_store.clone(),
+                definitions: self.definitions.clone(),
+                settings: self.settings.clone(),
             }));
         }
         let request = received(request.into_inner())?;
@@ -1101,6 +1132,8 @@ impl RunnerService for Service {
             audience: self.audience.clone(),
             repositories: self.repositories.clone(),
             memory_store: self.memory_store.clone(),
+            definitions: self.definitions.clone(),
+            settings: self.settings.clone(),
         }))
     }
 

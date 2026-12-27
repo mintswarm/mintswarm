@@ -27,7 +27,7 @@ use mintswarm_proto::runner::v1::{
     KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary, LocationRole,
     LocationTarget, MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork,
     OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
-    PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult,
+    PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectLocation,
     ProjectRepository, PushBinding, PushParameters, Reauthenticate, Reauthenticated, Resend,
     RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StepJob, StepKind,
     SuspendReason, Telemetry, assignment, claim_result, connect_request, connect_response,
@@ -493,6 +493,16 @@ fn hello_accepted() -> HelloAccepted {
             remote: "https://github.com/mintswarm/memory.git".to_owned(),
             branch: "memory".to_owned(),
         }),
+        definitions: Some(ProjectLocation {
+            remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+            git_ref: "develop".to_owned(),
+            path: ".mintswarm".to_owned(),
+        }),
+        settings: Some(ProjectLocation {
+            remote: "https://github.com/mintswarm/settings.git".to_owned(),
+            git_ref: "mintswarm-settings".to_owned(),
+            path: String::new(),
+        }),
     }
 }
 
@@ -824,6 +834,8 @@ fn hello_ack_is_a_rejection_or_an_acceptance() {
         pending_directives,
         repositories,
         memory_store,
+        definitions,
+        settings,
     } = hello_accepted();
     assert_eq!(session_id, "session-1");
     assert_eq!(protocol_minor, 0);
@@ -868,6 +880,23 @@ fn hello_ack_is_a_rejection_or_an_acceptance() {
     let MemoryStoreLocation { remote, branch } = memory_store.expect("the memory store is set");
     assert!(remote.ends_with("memory.git"));
     assert_eq!(branch, "memory");
+    let ProjectLocation {
+        remote,
+        git_ref,
+        path,
+    } = definitions.expect("the definitions location is set");
+    assert!(remote.ends_with("mintswarm.git"));
+    assert_eq!((git_ref.as_str(), path.as_str()), ("develop", ".mintswarm"));
+    let ProjectLocation {
+        remote,
+        git_ref,
+        path,
+    } = settings.expect("the settings location is set");
+    assert!(remote.ends_with("settings.git"));
+    assert_eq!(
+        (git_ref.as_str(), path.as_str()),
+        ("mintswarm-settings", "")
+    );
 
     for ack in [rejected, accepted] {
         let decoded = HelloAck::decode(ack.encode_to_vec().as_slice()).expect("decodes");
@@ -1087,6 +1116,30 @@ fn credential_request_shape_in_the_descriptor() {
         };
         assert_eq!(kind.full_name(), "mintswarm.runner.v1.MemoryStoreLocation");
     }
+    for (name, numbers) in [("HelloAccepted", [11, 12]), ("RegisterResponse", [7, 8])] {
+        for (field_name, number) in ["definitions", "settings"].into_iter().zip(numbers) {
+            let field = message(name)
+                .get_field_by_name(field_name)
+                .unwrap_or_else(|| panic!("{name} has {field_name}"));
+            assert_eq!(field.number(), number, "{name}.{field_name}");
+            let prost_reflect::Kind::Message(kind) = field.kind() else {
+                panic!("{field_name} is a message");
+            };
+            assert_eq!(kind.full_name(), "mintswarm.runner.v1.ProjectLocation");
+        }
+    }
+    let fields: Vec<(u32, String)> = message("ProjectLocation")
+        .fields()
+        .map(|field| (field.number(), field.name().to_owned()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (1, "remote".to_owned()),
+            (2, "git_ref".to_owned()),
+            (3, "path".to_owned()),
+        ]
+    );
 }
 
 #[test]
