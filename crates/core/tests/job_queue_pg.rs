@@ -18,6 +18,7 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
+use mintswarm_domain::interaction::notice::{NoticeHeader, NoticeKey, Recipients};
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
@@ -958,6 +959,9 @@ async fn every_kind_round_trips_through_an_insert_and_a_take() {
             if kind.plane_wide() {
                 job.scope = NewJobScope::Plane;
             }
+            if *kind == Kind::Interaction(InteractionKind::Notice) {
+                return notice_job(job, &format!("notice-{index}"));
+            }
             recorded(job)
         })
         .collect();
@@ -970,6 +974,8 @@ async fn every_kind_round_trips_through_an_insert_and_a_take() {
         assert_eq!(taken.job.status, JobStatus::Leased);
         if kinds[index].plane_wide() {
             assert_eq!(taken.job.scope, JobScope::Plane);
+        } else if kinds[index] == Kind::Interaction(InteractionKind::Notice) {
+            assert!(matches!(taken.job.scope, JobScope::Service(_)));
         } else {
             assert!(matches!(taken.job.scope, JobScope::Item(_)));
         }
@@ -1036,6 +1042,26 @@ fn recorded(job: NewJob) -> RecordedJob {
         ..NewInteraction::default()
     });
     RecordedJob { job, record }
+}
+
+/// `job` as a notice of the project, with no work item, under `key`, with its record.
+fn notice_job(mut job: NewJob, key: &str) -> RecordedJob {
+    job.scope = NewJobScope::Service(ServiceScope {
+        project: ProjectId(PROJECT.into()),
+        issue: None,
+    });
+    let record = NewInteraction {
+        subject: json!({}),
+        notice: Some(NoticeHeader {
+            key: NoticeKey::new(key).expect("the key is not blank"),
+            recipients: Recipients::default(),
+        }),
+        ..NewInteraction::default()
+    };
+    RecordedJob {
+        job,
+        record: Some(record),
+    }
 }
 
 /// An interactive job of `kind` on the work item of issue `issue`.
@@ -1336,7 +1362,9 @@ async fn only_service_kinds_may_lack_a_work_item() {
         );
     }
 
-    // Of the interactions, a review request alone may carry a project and no work item.
+    // Of the interactions, a review request and a notice alone may carry a project and no work
+    // item.
+    let mut admitted = Vec::new();
     for kind in specified::<InteractionKind>() {
         let raw = admin
             .execute(
@@ -1347,6 +1375,7 @@ async fn only_service_kinds_may_lack_a_work_item() {
             .await;
         if Kind::Interaction(kind).may_lack_work_item() {
             assert_eq!(raw.as_ref().ok(), Some(&1), "{kind:?}: {raw:?}");
+            admitted.push(kind);
             continue;
         }
         let raw = raw.expect_err("an interaction of this kind needs a work item");
@@ -1357,6 +1386,10 @@ async fn only_service_kinds_may_lack_a_work_item() {
             "{kind:?}"
         );
     }
+    assert_eq!(
+        admitted,
+        [InteractionKind::ReviewRequest, InteractionKind::Notice]
+    );
 }
 
 #[tokio::test]
@@ -2612,6 +2645,13 @@ const REVIEW_REQUEST_KIND_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261224211437_review_request_service_kind.down.sql"
 );
 
+/// The migration that admits a notice interaction without a work item among the kinds of
+/// `jobs_service_kind`, and adds the notices' key and recipient columns to `interactions`.
+const NOTICE_KIND_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261226153037_notice_kind.up.sql");
+const NOTICE_KIND_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261226153037_notice_kind.down.sql");
+
 /// The migration that adds the SecretStore's versioned entries, `secret_versions`.
 const SECRET_STORE_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261223071137_secret_store.up.sql");
@@ -2768,6 +2808,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
         REVIEW_REQUEST_KIND_DOWN,
@@ -3066,6 +3107,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the review request service kind's up migration",
     )
     .await;
+    run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3571,6 +3613,12 @@ async fn schema_ready_needs_the_interaction_records() {
         "the interaction records' up migration",
     )
     .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    // The records' table comes back without the notices' columns, which the notice kind adds.
+    run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
     queue
         .schema_ready()
         .await
@@ -3688,6 +3736,7 @@ async fn schema_ready_needs_the_revision_facts() {
 async fn schema_ready_needs_the_reconcile_pull_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
         REVIEW_REQUEST_KIND_DOWN,
@@ -3728,6 +3777,7 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
         "the review request service kind's up migration",
     )
     .await;
+    run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
     queue
         .schema_ready()
         .await
@@ -3738,6 +3788,7 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
 async fn schema_ready_needs_the_priority_read_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
         REVIEW_REQUEST_KIND_DOWN,
@@ -3772,6 +3823,7 @@ async fn schema_ready_needs_the_priority_read_kind() {
         "the review request service kind's up migration",
     )
     .await;
+    run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
     queue
         .schema_ready()
         .await
@@ -3782,6 +3834,7 @@ async fn schema_ready_needs_the_priority_read_kind() {
 async fn schema_ready_needs_the_effect_service_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
         REVIEW_REQUEST_KIND_DOWN,
@@ -3810,6 +3863,7 @@ async fn schema_ready_needs_the_effect_service_kind() {
         "the review request service kind's up migration",
     )
     .await;
+    run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
     queue
         .schema_ready()
         .await
@@ -3820,6 +3874,7 @@ async fn schema_ready_needs_the_effect_service_kind() {
 async fn schema_ready_needs_the_review_request_service_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
         REVIEW_REQUEST_KIND_DOWN,
@@ -3836,6 +3891,23 @@ async fn schema_ready_needs_the_review_request_service_kind() {
         "the review request service kind's up migration",
     )
     .await;
+    run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_notice_kind() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
     queue
         .schema_ready()
         .await
@@ -5545,8 +5617,10 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
     for round in 0..2 {
         // The later migrations are reverted first and applied again last, in version order: the
         // job kind names' re-adds the CHECKs the registry's adds, over the generated names, and
-        // the pull request reconcile kind's, the priority reads', the effect service kind's and
-        // the review request service kind's re-add `jobs_service_kind` with their kinds.
+        // the pull request reconcile kind's, the priority reads', the effect service kind's, the
+        // review request service kind's and the notice kind's re-add `jobs_service_kind` with
+        // their kinds.
+        run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
         run_migration(
             &admin,
             REVIEW_REQUEST_KIND_DOWN,
@@ -5639,6 +5713,7 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
             "the review request service kind's up migration",
         )
         .await;
+        run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
         assert_eq!(catalog_by_name(&admin).await, before, "round {round}");
         queue.schema_ready().await.expect("the schema is ready");
         let runners: i64 = admin

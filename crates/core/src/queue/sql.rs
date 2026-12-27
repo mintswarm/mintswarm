@@ -557,16 +557,19 @@ pub(super) const INSERT_ASK: &str = concat!(
 /// job `$5`, its run `$6`, call path `$7`, ask `$8` and question `$9`, each or NULL, the subject
 /// `$10` and the assigned logins `$11`. Its deadline is that clock plus `$12` seconds, or none
 /// when `$12` is NULL. A record with no work item has a NULL issue and names its pull request's
-/// repository `$13` and number `$14`, which are NULL otherwise.
+/// repository `$13` and number `$14`, which are NULL otherwise; a notice's names at most one of
+/// its issue and its pull request. A notice's key is `$15` and its recipients the logins `$16` and
+/// the team slugs `$17`; every other kind has a NULL key and no recipients.
 pub(super) const INSERT_INTERACTION: &str = concat!(
     "INSERT INTO mintswarm.interactions \
      (interaction_id, project_id, issue, kind, job_id, run_id, call_path, ask_id, question_id, \
-      subject, assigned_logins, deadline_at, opened_at, repository, pull) \
+      subject, assigned_logins, deadline_at, opened_at, repository, pull, notice_key, \
+      recipient_logins, recipient_teams) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb, $11, ",
     clock!(),
     " + make_interval(secs => $12), ",
     clock!(),
-    ", $13, $14)"
+    ", $13, $14, $15, $16, $17)"
 );
 
 /// The live jobs of kind `$4` of project `$1` whose records name the pull request `$3` of
@@ -578,6 +581,21 @@ pub(super) const REVIEW_REQUESTS_OF_PULL: &str = "SELECT j.id, i.interaction_id,
      WHERE i.project_id = $1 AND i.repository = $2 AND i.pull = $3 AND i.kind = $4 \
      AND j.kind = $4 \
      ORDER BY j.id";
+
+/// The notice of key `$2` in project `$1`, open or ended: its interaction, its job, its subject as
+/// text, its recipient logins and teams, and whether it has an outcome; no row when the project
+/// never raised the key.
+pub(super) const NOTICE_BY_KEY: &str = "SELECT i.interaction_id, i.job_id, i.subject::text, \
+     i.recipient_logins, i.recipient_teams, \
+     EXISTS (SELECT 1 FROM mintswarm.interaction_outcomes o \
+     WHERE o.interaction_id = i.interaction_id) \
+     FROM mintswarm.interactions i WHERE i.project_id = $1 AND i.notice_key = $2";
+
+/// Replaces what the open notice `$1` shows: its subject `$2` and its recipient logins `$3` and
+/// teams `$4`.
+pub(super) const REPLACE_NOTICE: &str = "UPDATE mintswarm.interactions \
+     SET subject = $2::text::jsonb, recipient_logins = $3, recipient_teams = $4 \
+     WHERE interaction_id = $1";
 
 /// Records how interaction `$1` ended, at the plane's clock: the ending `$2`, the outcome's name
 /// `$3`, the answer `$4`, the reason `$5`, the person's identity `$6` and login `$7`, the client
@@ -1291,7 +1309,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
 /// `20261205134030_assign_reason_names` migrations create it, and as
 /// `20261212105750_reconcile_pull_kind`, `20261213020659_priority_reads` and
-/// `20261220143505_effect_service_kind` and `20261224211437_review_request_service_kind` widen it
+/// `20261220143505_effect_service_kind`, `20261224211437_review_request_service_kind` and
+/// `20261226153037_notice_kind` widen it, the last also adding the notices' `notice_key` column,
 /// and
 /// `20261214195034_actions` and `20261216104722_job_log_follower` add the Control API's action
 /// records and the job-log follower's checkpoint beside it and
@@ -1307,7 +1326,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
-/// `JOB_KIND_EFFECT` and `INTERACTION_KIND_REVIEW_REQUEST` beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
+/// `JOB_KIND_EFFECT`, `INTERACTION_KIND_REVIEW_REQUEST` and `INTERACTION_KIND_NOTICE` beside them,
+/// the `notice_key` column of `interactions`, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
 /// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
@@ -1340,6 +1360,12 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%INTERACTION_KIND_REVIEW_REQUEST%') \
+     AND EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
+         AND pg_get_constraintdef(oid) LIKE '%INTERACTION_KIND_NOTICE%') \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.interactions') AND attname = 'notice_key' \
+         AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'mode' \
          AND NOT attisdropped) \
@@ -1412,13 +1438,15 @@ macro_rules! listed_job_columns {
 }
 
 /// The columns of an interaction's record `i` and its outcome `o`, read by
-/// [`crate::queue::rows::interaction`]; each is NULL where the row has none.
+/// [`crate::queue::rows::interaction`]; each is NULL where the row has none. Every query that uses
+/// it ends its columns with it.
 macro_rules! interaction_columns {
     () => {
         "i.interaction_id, i.project_id, i.issue, i.repository, i.pull, i.kind, i.job_id, \
          i.run_id, i.call_path, i.ask_id, i.question_id, i.subject::text, i.assigned_logins, \
          i.deadline_at, i.opened_at, i.closed_at, o.ending, o.outcome, o.answer::text, o.reason, \
-         o.identity, o.login, o.client, o.source_url, o.at"
+         o.identity, o.login, o.client, o.source_url, o.at, i.notice_key, i.recipient_logins, \
+         i.recipient_teams"
     };
 }
 
@@ -1710,6 +1738,8 @@ pub(super) const ALL: &[&str] = &[
     ASK_FIND,
     INSERT_ASK,
     INSERT_INTERACTION,
+    NOTICE_BY_KEY,
+    REPLACE_NOTICE,
     INSERT_OUTCOME,
     TAKE,
     KEPT_CLOCK,
@@ -2421,6 +2451,8 @@ mod tests {
             "'%JOB_KIND_PRIORITY_READ%'",
             "'%JOB_KIND_EFFECT%'",
             "'%INTERACTION_KIND_REVIEW_REQUEST%'",
+            "'%INTERACTION_KIND_NOTICE%'",
+            "'notice_key'",
             "'mode'",
             "'refused_at'",
             "'mintswarm.registration_tokens'",

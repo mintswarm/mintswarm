@@ -46,7 +46,9 @@
 //!   has an outcome exactly when its job is gone. Both writes plan the issue's one assignment job
 //!   (`assignees.rs`) in the same transaction when the interaction assigns someone. A review
 //!   request's record has no work item: it names its pull request's repository and number, and
-//!   `review_requests.rs` reads the live ones of a pull request.
+//!   `review_requests.rs` reads the live ones of a pull request. A notice's record has no work
+//!   item either: it names an issue, a pull request or neither, and keeps its key and recipients;
+//!   `notices.rs` raises, acknowledges and clears notices in the caller's locked transaction.
 //! - **Presence without the lock.** The runner presence writes and reads (`presence.rs`) are
 //!   single statements on registered runners' rows that take no lock, since presence is not
 //!   queue state. They stamp
@@ -72,6 +74,9 @@ mod interactions;
 #[cfg(all(test, feature = "pg-tests"))]
 mod limited_test;
 mod locked;
+mod notices;
+#[cfg(all(test, feature = "pg-tests"))]
+mod notices_test;
 mod postgres;
 mod presence;
 mod review_requests;
@@ -98,6 +103,7 @@ use mintswarm_domain::ids::{
     RunnerId,
 };
 use mintswarm_domain::interaction::InteractionEnding;
+use mintswarm_domain::interaction::notice::NoticeHeader;
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::ownership::Client;
 use mintswarm_domain::priority::ShareState;
@@ -111,6 +117,7 @@ pub(crate) use crate::limited::{LimitedClient, StatementError};
 pub(crate) use assignees::{Asked, SYNC_ASSIGNMENT, action, idle_payload};
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
 pub use locked::{LockReport, LockWait};
+pub use notices::{Cleared, NewNotice, OpenNotice, Raised};
 pub(crate) use postgres::{ChargedJob, EndedJob};
 pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
@@ -224,11 +231,13 @@ pub struct InteractionRecord {
     pub id: InteractionId,
     /// Its project.
     pub project: ProjectId,
-    /// Its work item's number; `None` for one on a pull request alone.
+    /// Its work item's number, or the issue a notice names; `None` for one on a pull request
+    /// alone and for a notice that names no issue.
     pub issue: Option<IssueNumber>,
     /// The repository of its pull request; set with `pull`.
     pub repository: Option<String>,
-    /// Its pull request, when it has no work item.
+    /// Its pull request, when it has no work item; a notice names at most one of `issue` and
+    /// `pull`, or neither.
     pub pull: Option<PrNumber>,
     /// Its kind.
     pub kind: InteractionKind,
@@ -255,6 +264,8 @@ pub struct InteractionRecord {
     pub closed_at: Option<SystemTime>,
     /// When and how it ended; `None` while its job is in the queue.
     pub ended: Option<(SystemTime, InteractionOutcome)>,
+    /// A notice's key and recipients; `None` for every other kind.
+    pub notice: Option<NoticeHeader>,
 }
 
 /// How an interaction ended.

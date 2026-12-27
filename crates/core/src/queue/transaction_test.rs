@@ -1236,9 +1236,11 @@ async fn a_stale_suspend_and_a_refused_answer_wake_no_one() {
     assert_eq!(heard(&admin, &mut channels).await, ["msw_jobs"]);
 }
 
-/// Every interaction kind with a record.
+/// Every interaction kind with a record that a work item may have: all but a notice, which never
+/// has one (`notices_test.rs`).
 fn recorded_kinds() -> impl Iterator<Item = InteractionKind> {
-    specified::<InteractionKind>().filter(|kind| Kind::Interaction(*kind).has_record())
+    specified::<InteractionKind>()
+        .filter(|kind| Kind::Interaction(*kind).has_record() && *kind != InteractionKind::Notice)
 }
 
 /// An open question set or permission request of `kind` that `asker` asked.
@@ -2795,8 +2797,9 @@ async fn a_rolled_back_opening_or_ending_plans_nothing() {
 
 #[tokio::test]
 async fn an_interaction_that_assigns_nobody_plans_nothing() {
+    // A notice has no work item and assigns nobody (`notices_test.rs`).
     let others = specified::<InteractionKind>()
-        .filter(|kind| !ASSIGNING.contains(kind))
+        .filter(|kind| !ASSIGNING.contains(kind) && *kind != InteractionKind::Notice)
         .map(|kind| listing(kind, &["ann"]));
     let empty = ASSIGNING.into_iter().map(|kind| listing(kind, &[]));
     let (_db, queue, admin) = setup().await;

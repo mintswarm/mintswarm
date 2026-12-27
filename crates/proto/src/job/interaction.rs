@@ -7,20 +7,28 @@
 
 use std::time::Duration;
 
-use mintswarm_domain::ids::{AttemptId, InteractionId, JobId, PrNumber, RunId};
+use mintswarm_domain::ids::{AttemptId, InteractionId, IssueNumber, JobId, PrNumber, RunId};
+use mintswarm_domain::interaction::notice::NoticeHeader;
 use mintswarm_domain::interaction::{AnswerRefusal, Answerer, AskKind};
 use serde_json::Value;
 
 use crate::job::queue::NewJob;
 use crate::job::v1::InteractionKind;
 
-/// The record to write with an interaction job. The project and the issue come from the job's
-/// scope, and the ids and times from the store.
+/// The record to write with an interaction job, with the ids and times from the store. A work
+/// item's record takes its project and issue from the job's scope. A record with no work item takes
+/// its project from the scope, its pull request from `pull`, and a notice's issue from `issue`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewInteraction {
-    /// The pull request of a record with no work item, such as a review request's; set exactly
-    /// when the job's scope has no work item.
+    /// The issue a record with no work item names: set only for a notice, which names at most
+    /// one of `issue` and `pull`.
+    pub issue: Option<IssueNumber>,
+    /// The pull request of a record with no work item. A work item's record names none, a review
+    /// request's names its pull request, and a notice's names at most one of `issue` and `pull`, or
+    /// neither.
     pub pull: Option<InteractionPull>,
+    /// A notice's key and recipients; set exactly for a notice.
+    pub notice: Option<NoticeHeader>,
     /// The run that waits or asked, if any.
     pub run: Option<RunId>,
     /// Its call in that run.
