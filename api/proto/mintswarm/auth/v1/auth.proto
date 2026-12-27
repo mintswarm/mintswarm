@@ -88,16 +88,18 @@ service AuthService {
   // Errors: `PERMISSION_DENIED` for a non-interactive session, such as a
   // token provider's (§6); `INVALID_ARGUMENT` for a `client_kind` of `web` or
   // unspecified (§7.1); `FAILED_PRECONDITION` when the plane serves no
-  // links.
+  // links, or no github provider for the session.
   rpc BeginLink(BeginLinkRequest) returns (BeginLinkResponse);
 
   // Polls a device-flow link with its handle: pending, or the link.
   //
-  // Errors: `NOT_FOUND` for an unknown or expired handle;
-  // `PERMISSION_DENIED` when the person denied the authorisation, or when
-  // the GitHub user id differs from the existing link's (§7.3);
-  // `ALREADY_EXISTS` when the GitHub account is linked to another identity
-  // (§7.1).
+  // Errors: `NOT_FOUND` for an unknown, expired or spent handle, or one
+  // another session began; `PERMISSION_DENIED` when the person denied the
+  // authorisation, or when the GitHub user id differs from the existing
+  // link's (§7.3); `ALREADY_EXISTS` when the GitHub account is linked to
+  // another identity (§7.1); `FAILED_PRECONDITION` when the plane serves no
+  // links; `UNAVAILABLE` after a grant when GitHub or the database fails, the
+  // handle then spent.
   rpc PollDeviceLink(PollDeviceLinkRequest) returns (PollDeviceLinkResponse);
 
   // Would complete a link with the loopback redirect of the `redirect` case
@@ -106,7 +108,10 @@ service AuthService {
   // Errors: `FAILED_PRECONDITION`, always.
   rpc CompleteLink(CompleteLinkRequest) returns (CompleteLinkResponse);
 
-  // Drops the caller's GitHub link (§7.1).
+  // Drops the caller's GitHub link (§7.1) and revokes its grant at best
+  // effort.
+  //
+  // Errors: `FAILED_PRECONDITION` when the plane serves no links.
   rpc Unlink(UnlinkRequest) returns (UnlinkResponse) {
     option (google.api.http) = {delete: "/v1/auth/link"};
   }
