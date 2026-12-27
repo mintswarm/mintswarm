@@ -355,6 +355,69 @@ async fn raising_an_open_key_again_replaces_its_content() {
 }
 
 #[tokio::test]
+async fn raising_an_open_key_with_another_target_is_refused() {
+    let (_db, queue, admin) = setup().await;
+    let on_pull = |number| {
+        Some(InteractionPull {
+            repository: REPOSITORY.to_owned(),
+            number: PrNumber(number),
+        })
+    };
+    let mut first = notice("merge:7", "first", Recipients::default());
+    first.pull = on_pull(7);
+    let opened = open(&queue, first).await;
+
+    let mut same = notice("merge:7", "second", Recipients::default());
+    same.pull = Some(InteractionPull {
+        repository: REPOSITORY.to_uppercase(),
+        number: PrNumber(7),
+    });
+    assert_eq!(raise(&queue, same).await, Raised::Replaced(opened.clone()));
+
+    let mut other_pull = notice("merge:7", "third", Recipients::default());
+    other_pull.pull = on_pull(8);
+    let mut on_issue = notice("merge:7", "third", Recipients::default());
+    on_issue.issue = Some(IssueNumber(7));
+    let neither = notice("merge:7", "third", Recipients::default());
+    for (what, raised) in [
+        ("another pull request", other_pull),
+        ("an issue instead", on_issue),
+        ("neither", neither),
+    ] {
+        let refused = run(&queue, async |tx| {
+            PgJobQueue::raise_notice_in(tx, &project(), raised).await
+        })
+        .await;
+        assert!(
+            matches!(refused, Err(PgJobQueueError::KindScope(_))),
+            "{what}: {refused:?}"
+        );
+    }
+    let kept = record(&queue, &opened.interaction).await;
+    assert_eq!(kept.pull, Some(PrNumber(7)));
+    assert_eq!(kept.issue, None);
+    assert_eq!(
+        NoticeContent::from_subject(&kept.subject),
+        Ok(content("second"))
+    );
+    assert_eq!(
+        log_rows(&admin, &opened.job).await,
+        ["interaction_opened", "interaction_changed"]
+    );
+
+    let shown = digest(&queue, &opened.interaction).await;
+    let answered = acknowledge(&queue, &opened.interaction, &shown, writer()).await;
+    assert!(matches!(answered, Answered::Accepted(_)), "{answered:?}");
+    let mut after = notice("merge:7", "fourth", Recipients::default());
+    after.issue = Some(IssueNumber(9));
+    assert_eq!(
+        raise(&queue, after).await,
+        Raised::Ended(opened.interaction.clone()),
+        "an ended key does nothing whatever it names"
+    );
+}
+
+#[tokio::test]
 async fn raising_an_ended_key_opens_none() {
     let (_db, queue, admin) = setup().await;
     let acknowledged = open(&queue, notice("a", "first", Recipients::default())).await;

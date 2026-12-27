@@ -27,7 +27,7 @@ use uuid::Uuid;
 use super::interactions::check_reason;
 use super::locked::LockedTx;
 use super::postgres::{ChargedJob, PgJobQueue, PgJobQueueError};
-use super::rows::{get, job_id, json_text};
+use super::rows::{get, job_id, json_text, to_bigint};
 use super::{InteractionOutcome, sql};
 
 /// The kind of every notice.
@@ -85,9 +85,32 @@ struct Stored {
     subject: Value,
     recipients: Recipients,
     ended: bool,
+    /// The issue it names.
+    issue: Option<i64>,
+    /// The repository and number of the pull request it names.
+    pull: Option<(String, i64)>,
 }
 
 impl Stored {
+    /// Whether it names the issue and the pull request `notice` names; repositories are compared
+    /// without ASCII case.
+    fn names_target_of(&self, notice: &NewNotice) -> Result<bool, PgJobQueueError> {
+        let issue = notice
+            .issue
+            .as_ref()
+            .map(|issue| to_bigint(issue.0, "issue"))
+            .transpose()?;
+        let pull = match (&notice.pull, &self.pull) {
+            (None, None) => true,
+            (Some(given), Some((repository, number))) => {
+                given.repository.eq_ignore_ascii_case(repository)
+                    && to_bigint(given.number.0, "pull")? == *number
+            }
+            _ => false,
+        };
+        Ok(issue == self.issue && pull)
+    }
+
     fn open(&self) -> OpenNotice {
         OpenNotice {
             job: job_id(self.job),
@@ -108,6 +131,11 @@ fn stored(row: &Row) -> Result<Stored, PgJobQueueError> {
         recipients: Recipients::from_parts(get(row, 3)?, get(row, 4)?)
             .map_err(|error| invalid(error.to_string()))?,
         ended: get(row, 5)?,
+        issue: get(row, 6)?,
+        pull: match (get::<Option<String>>(row, 7)?, get::<Option<i64>>(row, 8)?) {
+            (Some(repository), Some(number)) => Some((repository, number)),
+            _ => None,
+        },
     })
 }
 
@@ -128,6 +156,11 @@ impl PgJobQueue {
     /// project never raised the key, replaces the content and recipients of the open notice of the
     /// key when they differ, and does nothing when they do not or when that notice has ended. A
     /// notice that names both an issue and a pull request is [`PgJobQueueError::KindScope`].
+    ///
+    /// A key names one occurrence, so its target, the issue or pull request it names or neither, is
+    /// fixed at the first raise: raising the key of an open notice with another target is
+    /// [`PgJobQueueError::KindScope`] too, before any write. Once the notice has ended, a raise does
+    /// nothing whatever it names.
     #[cfg_attr(
         not(all(test, feature = "pg-tests")),
         expect(
@@ -141,6 +174,12 @@ impl PgJobQueue {
         notice: NewNotice,
     ) -> Result<Raised, PgJobQueueError> {
         let found = by_key_in(tx, project, &notice.header.key).await?;
+        if let Some(stored) = &found
+            && !stored.ended
+            && !stored.names_target_of(&notice)?
+        {
+            return Err(PgJobQueueError::KindScope(Kind::Interaction(NOTICE)));
+        }
         let shown = found.as_ref().map(|stored| {
             if stored.ended {
                 FoundNotice::Ended

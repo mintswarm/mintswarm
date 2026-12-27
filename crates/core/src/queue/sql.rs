@@ -583,12 +583,12 @@ pub(super) const REVIEW_REQUESTS_OF_PULL: &str = "SELECT j.id, i.interaction_id,
      ORDER BY j.id";
 
 /// The notice of key `$2` in project `$1`, open or ended: its interaction, its job, its subject as
-/// text, its recipient logins and teams, and whether it has an outcome; no row when the project
-/// never raised the key.
+/// text, its recipient logins and teams, whether it has an outcome, and the issue, repository and
+/// pull it names; no row when the project never raised the key.
 pub(super) const NOTICE_BY_KEY: &str = "SELECT i.interaction_id, i.job_id, i.subject::text, \
      i.recipient_logins, i.recipient_teams, \
      EXISTS (SELECT 1 FROM mintswarm.interaction_outcomes o \
-     WHERE o.interaction_id = i.interaction_id) \
+     WHERE o.interaction_id = i.interaction_id), i.issue, i.repository, i.pull \
      FROM mintswarm.interactions i WHERE i.project_id = $1 AND i.notice_key = $2";
 
 /// Replaces what the open notice `$1` shows: its subject `$2` and its recipient logins `$3` and
