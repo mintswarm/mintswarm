@@ -429,13 +429,15 @@ impl fmt::Display for ProjectRecordError {
 
 impl std::error::Error for ProjectRecordError {}
 
-/// Whether `path` names a directory of a repository: empty for its root, or `/`-separated
-/// segments none of which is empty, `.` or `..`.
-fn is_location_path(path: &str) -> bool {
-    path.is_empty()
-        || path
-            .split('/')
-            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+impl Location {
+    /// Whether `path` names a directory of a repository: empty for its root, or `/`-separated
+    /// segments none of which is empty, `.` or `..`.
+    pub fn is_valid_path(path: &str) -> bool {
+        path.is_empty()
+            || path
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    }
 }
 
 /// A locator folded for comparison: hosts compare `owner/name` without regard to ASCII case.
@@ -595,7 +597,7 @@ impl ProjectDraft {
             ));
         }
         for location in locations() {
-            if !is_location_path(&location.path) {
+            if !Location::is_valid_path(&location.path) {
                 return Err(ProjectRecordError::InvalidLocationPath(
                     location.path.clone(),
                 ));
@@ -700,16 +702,21 @@ impl ProjectDraft {
             .map(|repository| &repository.setup.work_branch)
     }
 
+    /// The code repository `location` is in, whatever its ref: the one with its host and its
+    /// locator compared in ASCII lower case, or `None` when it is in none of them.
+    pub fn code_repository_of(&self, location: &Location) -> Option<&CodeRepository> {
+        let locator = folded(&location.repository);
+        self.repositories.iter().find(|repository| {
+            repository.host == location.host && folded(&repository.repository) == locator
+        })
+    }
+
     /// Whether `location` is in tree (§4.5): its repository is one of the project's code
     /// repositories, by host and locator compared in ASCII lower case, and its ref is that
     /// repository's work branch.
     pub fn in_tree(&self, location: &Location) -> bool {
-        let locator = folded(&location.repository);
-        self.repositories.iter().any(|repository| {
-            repository.host == location.host
-                && folded(&repository.repository) == locator
-                && repository.setup.work_branch == location.git_ref
-        })
+        self.code_repository_of(location)
+            .is_some_and(|repository| repository.setup.work_branch == location.git_ref)
     }
 }
 
@@ -819,6 +826,12 @@ impl ProjectRecord {
     /// such repository.
     pub fn work_branch(&self, repo_key: &RepoKey) -> Option<&BranchName> {
         self.draft.work_branch(repo_key)
+    }
+
+    /// The code repository `location` is in, whatever its ref: the one with its host and its
+    /// locator compared in ASCII lower case, or `None` when it is in none of them.
+    pub fn code_repository_of(&self, location: &Location) -> Option<&CodeRepository> {
+        self.draft.code_repository_of(location)
     }
 
     /// Whether `location` is in tree (§4.5): its repository is one of the project's code

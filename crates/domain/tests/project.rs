@@ -1,5 +1,5 @@
 //! The project record and its draft refuse what breaks their invariants, and the record derives
-//! `in_tree` (design #892 §4, design #900 §5).
+//! `in_tree` and `code_repository_of` (design #892 §4, design #900 §5).
 
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{InstallationId, MappingName, ProjectId, RepoKey, TrackerKey};
@@ -321,6 +321,32 @@ fn a_location_path_must_be_relative() {
         parts.settings.as_mut().expect("a settings location").path = path.into();
         assert!(ProjectRecord::new(parts).is_ok(), "{path}");
     }
+}
+
+#[test]
+fn location_paths_follow_the_record_rule() {
+    for path in ["", ".mintswarm", "a/b"] {
+        assert!(Location::is_valid_path(path), "{path}");
+    }
+    for path in ["/a", "a/./b", "a/../b", ".", "..", "a//b", "a/"] {
+        assert!(!Location::is_valid_path(path), "{path}");
+    }
+}
+
+#[test]
+fn a_location_names_its_code_repository_whatever_its_case() {
+    let record = ProjectRecord::new(stand_in()).expect("a record");
+    for locator in [REPO, "Mintswarm/MintSwarm"] {
+        for git_ref in ["master", "mintswarm-settings"] {
+            let found = record
+                .code_repository_of(&location(locator, git_ref, ""))
+                .expect("a code repository");
+            assert_eq!(found.repository, REPO, "{locator} on {git_ref}");
+        }
+    }
+    assert!(record
+        .code_repository_of(&location("mintswarm/settings-home", "master", ""))
+        .is_none());
 }
 
 #[test]
