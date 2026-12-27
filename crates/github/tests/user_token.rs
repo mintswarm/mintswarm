@@ -602,6 +602,45 @@ async fn a_refused_user_token_is_unauthorised() {
 }
 
 #[tokio::test]
+async fn own_membership_once_reads_once_and_is_cut_off_at_the_refresh_timeout() {
+    let responder = Responder::start().await;
+    let client = client(&responder);
+    let access = Token::new(FIXTURE_ACCESS.to_owned(), 0);
+    responder.reply(200, ACTIVE);
+    assert_eq!(
+        client.own_membership_once(&access, "acme").await.unwrap(),
+        OwnMembership::Member
+    );
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    assert_eq!(
+        client.own_membership_once(&access, "acme").await.unwrap(),
+        OwnMembership::NotMember
+    );
+    // The client retries its other reads twice; this one is sent once.
+    responder.reply(502, "");
+    responder.reply(200, ACTIVE);
+    assert!(client.own_membership_once(&access, "acme").await.is_err());
+    assert_eq!(responder.requests().len(), 3);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let stalled = client_on(&base, &base).with_refresh_timeout(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    assert!(stalled.own_membership_once(&access, "acme").await.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn own_membership_states() {
     let responder = Responder::start().await;
     let client = client(&responder);

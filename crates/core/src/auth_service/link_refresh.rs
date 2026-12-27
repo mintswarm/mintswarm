@@ -3,14 +3,16 @@
 //! - **Refresh on demand.** [`AuthServiceImpl::user_token`] gives the caller's user token for
 //!   an action the person started. It refuses a non-interactive session before any database or
 //!   GitHub call, so no background path refreshes. Then, in one [`PgTx`], it takes the link's
-//!   row lock, which serialises callers across replicas, re-reads the newest version of the
-//!   link's entry and refreshes only when that version's access token expires within
-//!   [`REFRESH_MARGIN`]. It writes the refreshed pair as a new version and, when an organisation
-//!   admitted the calling session, re-reads that membership with the new token, ending the
+//!   row lock, which serialises callers across replicas, re-reads the calling session, refusing
+//!   it once revoked, and re-reads the newest version of the link's entry, refreshing only when
+//!   that version's access token expires within [`REFRESH_MARGIN`]. It writes the refreshed pair
+//!   as a new version and, when an organisation admitted the calling session, re-reads that
+//!   membership with the new token in one attempt cut off after the refresh timeout, ending the
 //!   sessions the organisation admitted when the person is no longer a member. A caller that
 //!   waited for the lock re-reads the version the first committed and makes no GitHub call.
 //! - **The broken-link transition.** [`mark_link_broken`] is the only code that sets a link to
-//!   `refresh_failed`: for a refused refresh here, and for a 401 on any user-token call.
+//!   `refresh_failed`. It serves a refused refresh here; its use for a 401 on any user-token
+//!   call is planned (#677).
 //!
 //! A refresh timeout, a lock wait that runs out, or a failed write rolls back, so the stored
 //! refresh token stays. No error, `Debug` output or log carries a token.
@@ -60,8 +62,9 @@ impl AuthServiceImpl {
     ///   valid;
     /// - `UNAVAILABLE` when the row lock is not granted in time, the refresh times out or
     ///   fails, or the database fails: the stored pair stays;
-    /// - `UNAUTHENTICATED` when the organisation that admitted the session no longer has the
-    ///   person: the refreshed pair is kept and the sessions it admitted are ended;
+    /// - `UNAUTHENTICATED` when the session was revoked or removed while the call waited for the
+    ///   lock, and when the organisation that admitted the session no longer has the person:
+    ///   the refreshed pair is kept and the sessions it admitted are ended;
     /// - `INTERNAL` when the link or its entry cannot be read.
     pub async fn user_token(&self, caller: &Caller) -> Result<Token, Status> {
         if !caller.session.interactive {
@@ -133,6 +136,14 @@ async fn refresh_in(
         .await
         .map_err(|error| store_status(&error))?
         .ok_or_else(|| Status::failed_precondition("the identity has no GitHub link"))?;
+    // A caller that waited for the lock may have had its session ended meanwhile, such as by
+    // another caller's membership re-check.
+    let session = sessions::find(tx, &caller.session.id)
+        .await
+        .map_err(|error| store_status(&error))?;
+    if session.is_none_or(|session| session.revoked_at.is_some()) {
+        return Err(Status::unauthenticated("the session has ended"));
+    }
     if link.state.0 != LinkState::Active.as_str_name() {
         return Err(Status::failed_precondition(
             "the GitHub link is not active; link again",
@@ -183,7 +194,9 @@ async fn refresh_in(
     else {
         return Ok(Refreshed::Stored(access));
     };
-    match reader.own_membership(&access, organisation).await {
+    // One attempt, cut off after the refresh timeout, so the lock and the uncommitted pair are
+    // held at most that long more.
+    match reader.own_membership_once(&access, organisation).await {
         Ok(OwnMembership::Member) => Ok(Refreshed::Stored(access)),
         Ok(OwnMembership::NotMember) => {
             sessions::revoke_admitted_by(tx, identity, organisation, now)
@@ -205,8 +218,8 @@ async fn refresh_in(
 }
 
 /// Sets `identity`'s link to `refresh_failed` in `tx`, the broken-link transition, made when
-/// GitHub refuses the link's refresh or answers 401 to a call made with its user token. It is
-/// the only code that writes that state.
+/// GitHub refuses the link's refresh, and planned (#677) for a 401 to a call made with its user
+/// token. It is the only code that writes that state.
 ///
 /// It takes the link's row lock, which costs nothing when `tx` holds it already, and changes
 /// only an active link: a revoked or missing link is left as it is. It gives whether it changed

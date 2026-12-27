@@ -60,7 +60,8 @@
 //!   interactive caller's user token, refreshing it on demand under the link's row lock when it
 //!   is within [`REFRESH_MARGIN`] of its expiry, once across replicas, and re-checking the
 //!   admitting organisation's membership. [`mark_link_broken`] is the only code that sets a link
-//!   to `refresh_failed`, for a refused refresh and for a 401 on any user-token call.
+//!   to `refresh_failed`; it serves a refused refresh, and its use for a 401 on any user-token
+//!   call is planned (#677).
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
 //! login provider in `auth_service/providers.rs`, the github login provider in

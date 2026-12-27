@@ -262,6 +262,8 @@ pub enum UserTokenError {
 pub struct UserTokenClient {
     http: reqwest::Client,
     rest: Rest,
+    /// The reads made once, cut off after the refresh timeout.
+    once: Rest,
     web_base: String,
     api_base: String,
     client_id: String,
@@ -297,6 +299,7 @@ impl UserTokenClient {
         Ok(Self {
             http,
             rest: Rest::new(api_base, RetryPolicy::default())?,
+            once: Rest::new(api_base, single_attempt(REFRESH_TIMEOUT))?,
             web_base: web_base.trim_end_matches('/').to_owned(),
             api_base: api_base.trim_end_matches('/').to_owned(),
             client_id: client_id.to_owned(),
@@ -315,10 +318,12 @@ impl UserTokenClient {
         self
     }
 
-    /// The client with `timeout` in place of [`REFRESH_TIMEOUT`].
+    /// The client with `timeout` in place of [`REFRESH_TIMEOUT`], for a refresh and for
+    /// [`UserTokenClient::own_membership_once`].
     #[must_use]
     pub fn with_refresh_timeout(mut self, timeout: Duration) -> Self {
         self.refresh_timeout = timeout;
+        self.once = self.once.with_policy(single_attempt(timeout));
         self
     }
 
@@ -553,26 +558,18 @@ impl UserTokenClient {
         access: &Token,
         org: &str,
     ) -> Result<OwnMembership, UserTokenError> {
-        if !crate::config::valid_name(org) {
-            return Err(UserTokenError::InvalidName {
-                value: org.to_owned(),
-            });
-        }
-        let path = format!("/user/memberships/orgs/{}", path_segment(org));
-        let reply = self.rest.get(&path, access, None).await?;
-        if reply.status == StatusCode::NOT_FOUND {
-            return Ok(OwnMembership::NotMember);
-        }
-        if !reply.status.is_success() {
-            return Err(refused(&reply.endpoint, reply.status));
-        }
-        let body: Value = serde_json::from_slice(&reply.body)
-            .map_err(|_| unexpected(&reply.endpoint, reply.status))?;
-        match body.get("state").and_then(Value::as_str) {
-            Some("active") => Ok(OwnMembership::Member),
-            Some("pending") => Ok(OwnMembership::NotMember),
-            _ => Err(unexpected(&reply.endpoint, reply.status)),
-        }
+        membership(&self.rest, access, org).await
+    }
+
+    /// The membership of `org` as [`UserTokenClient::own_membership`] reads it, in a single
+    /// attempt cut off after the client's refresh timeout, for a read made while a caller holds
+    /// a lock: a timeout or any failure is an error, never [`OwnMembership::NotMember`].
+    pub async fn own_membership_once(
+        &self,
+        access: &Token,
+        org: &str,
+    ) -> Result<OwnMembership, UserTokenError> {
+        membership(&self.once, access, org).await
     }
 
     /// Revokes the envoy's grant for the person `access` belongs to, with
@@ -756,6 +753,43 @@ fn send_error(endpoint: &str, error: &reqwest::Error) -> UserTokenError {
         UserTokenError::Timeout { endpoint }
     } else {
         UserTokenError::Transport { endpoint }
+    }
+}
+
+/// The membership of `org` of the person `access` belongs to, read through `rest`.
+async fn membership(
+    rest: &Rest,
+    access: &Token,
+    org: &str,
+) -> Result<OwnMembership, UserTokenError> {
+    if !crate::config::valid_name(org) {
+        return Err(UserTokenError::InvalidName {
+            value: org.to_owned(),
+        });
+    }
+    let path = format!("/user/memberships/orgs/{}", path_segment(org));
+    let reply = rest.get(&path, access, None).await?;
+    if reply.status == StatusCode::NOT_FOUND {
+        return Ok(OwnMembership::NotMember);
+    }
+    if !reply.status.is_success() {
+        return Err(refused(&reply.endpoint, reply.status));
+    }
+    let body: Value = serde_json::from_slice(&reply.body)
+        .map_err(|_| unexpected(&reply.endpoint, reply.status))?;
+    match body.get("state").and_then(Value::as_str) {
+        Some("active") => Ok(OwnMembership::Member),
+        Some("pending") => Ok(OwnMembership::NotMember),
+        _ => Err(unexpected(&reply.endpoint, reply.status)),
+    }
+}
+
+/// A policy of one attempt, cut off after `timeout`.
+fn single_attempt(timeout: Duration) -> RetryPolicy {
+    RetryPolicy {
+        attempts: 1,
+        total: timeout,
+        ..RetryPolicy::default()
     }
 }
 

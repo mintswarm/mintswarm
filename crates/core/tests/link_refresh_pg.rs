@@ -3,15 +3,17 @@
 //! sharing the new token, a fresh or non-expiring token returned without a refresh, a refused
 //! refresh breaking the link and keeping the session, a broken link refused without a GitHub
 //! call, a refresh timeout and a lock wait that runs out answering `UNAVAILABLE` with the stored
-//! refresh token kept, the admitting organisation's membership re-read with the new token, the
-//! provider's client refreshing without the client secret, and a non-interactive session
-//! refused. No real credential or network is used.
+//! refresh token kept, the admitting organisation's membership re-read with the new token, in
+//! one attempt cut off after the refresh timeout, a caller that waited for the lock refused once
+//! its session was ended, the provider's client refreshing without the client secret, and a
+//! non-interactive session refused. No real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -238,8 +240,9 @@ async fn connect(db: &TestDatabase) -> Client {
     client
 }
 
-/// The base of a listener that accepts connections and never answers.
-async fn stalled_listener() -> String {
+/// The base of a listener that accepts connections and never answers, and how many it has
+/// accepted.
+async fn stalled_listener() -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the listener binds");
@@ -247,13 +250,16 @@ async fn stalled_listener() -> String {
         "http://{}",
         listener.local_addr().expect("the listener has an address")
     );
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = accepted.clone();
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
             held.push(stream);
         }
     });
-    base
+    (base, accepted)
 }
 
 struct World {
@@ -264,7 +270,7 @@ struct World {
     github: Responder,
     store: PgSecretStore,
     service: AuthServiceImpl,
-    organisations: bool,
+    organisations: Vec<String>,
 }
 
 async fn setup(options: Options) -> World {
@@ -297,7 +303,7 @@ async fn setup(options: Options) -> World {
         CodeClient::WithSecret => Some(client(&github.base).with_client_secret(secret())),
         CodeClient::Absent => None,
         CodeClient::Stalled => Some(
-            client(&stalled_listener().await)
+            client(&stalled_listener().await.0)
                 .with_client_secret(secret())
                 .with_refresh_timeout(SHORT),
         ),
@@ -330,7 +336,7 @@ async fn setup(options: Options) -> World {
         github,
         store,
         service,
-        organisations: !options.organisations.is_empty(),
+        organisations: options.organisations,
     }
 }
 
@@ -357,7 +363,7 @@ impl World {
         self.clock.advance(INTERVAL);
         self.github.reply(200, token_reply);
         self.github.reply(200, octocat_user());
-        if self.organisations {
+        if !self.organisations.is_empty() {
             self.github.reply(200, cla::ORG_MEMBERSHIP_ACTIVE);
         }
         let polled = self
@@ -375,6 +381,50 @@ impl World {
             }
             other => panic!("the poll after the grant gives a session, not {other:?}"),
         }
+    }
+
+    /// A service over the world's database, store and clock whose github provider's client
+    /// reads the API from a listener that never answers, with the default retry policy and a
+    /// refresh timeout of [`SHORT`], and whose code client refreshes on the scripted GitHub;
+    /// and how many connections that listener accepted.
+    async fn with_stalled_api(&self) -> (AuthServiceImpl, Arc<AtomicUsize>) {
+        let (stalled, accepted) = stalled_listener().await;
+        let users = UserTokenClient::new(&self.github.base, &stalled, CLIENT_ID)
+            .expect("the client builds")
+            .with_clock(self.clock.github())
+            .with_refresh_timeout(SHORT);
+        let code_client = UserTokenClient::new(&self.github.base, &self.github.base, CLIENT_ID)
+            .expect("the client builds")
+            .with_clock(self.clock.github())
+            .with_retry(single_attempt())
+            .with_client_secret(SecretBytes::new(b"client-secret".to_vec()));
+        let login = GitHubLogin {
+            users: Arc::new(users),
+            roles: RepoRoleCache::new(
+                self.pool.clone(),
+                Arc::new(NoRoles),
+                Vec::new(),
+                self.clock.clock(),
+            ),
+        };
+        let links = GitHubLinks::new(self.store.clone(), APP_ID, Some(Arc::new(code_client)));
+        let service = AuthServiceImpl::serving(
+            self.pool.clone(),
+            &settings(&self.organisations),
+            Some(login),
+            self.clock.clock(),
+        )
+        .with_links(links);
+        (service, accepted)
+    }
+
+    /// How many membership reads of `acme` the scripted GitHub received.
+    fn membership_reads(&self) -> usize {
+        self.github
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/user/memberships/orgs/acme")
+            .count()
     }
 
     /// Moves the clock to [`BEFORE_EXPIRY`] before the login's access token expires.
@@ -551,6 +601,88 @@ async fn concurrent_callers_refresh_once_and_share_the_new_token() {
         assert_eq!(token.expose(), refreshed);
     }
     assert_eq!(world.refreshes(), 1);
+    assert_eq!(
+        world.entry_tokens(&identity).await,
+        tokens_of(user_token::REFRESHED_TOKEN)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_waited_is_refused_once_the_organisation_ended_its_session() {
+    let world = setup(Options {
+        organisations: vec!["acme".to_owned()],
+        ..Options::default()
+    })
+    .await;
+    let first = world.login(user_token::ACCESS_TOKEN).await;
+    let second = world.login(user_token::ACCESS_TOKEN).await;
+    let identity = world.identity_of(&first).await;
+    world.near_expiry();
+    let callers = [world.caller(&first).await, world.caller(&second).await];
+    let membership_reads = world.membership_reads();
+    world.github.reply(200, user_token::REFRESHED_TOKEN);
+    world.github.reply(404, r#"{"message":"Not Found"}"#);
+
+    let (holder, pid) = world.hold_link(&identity).await;
+    let calls: Vec<_> = callers
+        .into_iter()
+        .map(|caller| {
+            let service = world.service.clone();
+            tokio::spawn(async move { service.user_token(&caller).await })
+        })
+        .collect();
+    world.await_waiters(pid, 2).await;
+    holder.batch_execute("ROLLBACK").await.expect("rolls back");
+
+    for call in calls {
+        assert_code(
+            call.await.expect("the call does not panic"),
+            Code::Unauthenticated,
+        );
+    }
+    assert_eq!(world.refreshes(), 1);
+    assert_eq!(world.membership_reads(), membership_reads + 1);
+    assert!(world.revoked(&first).await);
+    assert!(world.revoked(&second).await);
+    assert_eq!(
+        world.entry_tokens(&identity).await,
+        tokens_of(user_token::REFRESHED_TOKEN)
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_membership_read_is_one_attempt_and_keeps_the_refreshed_pair() {
+    let world = setup(Options {
+        organisations: vec!["acme".to_owned()],
+        ..Options::default()
+    })
+    .await;
+    let token = world.login(user_token::ACCESS_TOKEN).await;
+    let identity = world.identity_of(&token).await;
+    world.near_expiry();
+    let (service, accepted) = world.with_stalled_api().await;
+    let caller = service
+        .session_check()
+        .authenticate(with_bearer((), &token).metadata())
+        .await
+        .expect("the session is valid");
+    world.github.reply(200, user_token::REFRESHED_TOKEN);
+    let started = Instant::now();
+    let user_token = service
+        .user_token(&caller)
+        .await
+        .expect("the token is given");
+    let elapsed = started.elapsed();
+    assert_eq!(user_token.expose(), access_of(user_token::REFRESHED_TOKEN));
+    assert!(elapsed >= SHORT - Duration::from_millis(50), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "the read is one attempt"
+    );
+    assert_eq!(world.refreshes(), 1);
+    assert!(!world.revoked(&token).await);
     assert_eq!(
         world.entry_tokens(&identity).await,
         tokens_of(user_token::REFRESHED_TOKEN)
