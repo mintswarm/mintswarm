@@ -50,9 +50,9 @@ terms:
     definition: >-
       One unit of work on the control plane's job queue, run by an executor: a stage run, a gate
       run, a landing step, a plane task such as a replan, or a wait for a person. It belongs to
-      one work item, except a service job and a review request interaction job, which carry a
-      project instead, and a plane-wide service job, which has neither. A stage job has its
-      inputs under .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
+      one work item, except a service job and a review request or notice interaction job, which
+      carry a project instead, and a plane-wide service job, which has neither. A stage job has
+      its inputs under .mintswarm/job/inputs and its outputs under .mintswarm/job/outputs.
     kind: "project"
     see: ["stage", "work item", "job DAG", "job queue", "executor", "service job"]
     symbols: ["Job", "JobKind", "JobStatus", "JobScope"]
@@ -499,9 +499,9 @@ terms:
   - term: "interaction job"
     definition: >-
       A job that waits for a person, such as a question set, an assumption, a permission
-      request, a human call, a review request or an escalation, or for a runner when none fits.
-      The UI, an MCP session, a tracker command or an observed review ends it, and the first
-      answer wins. Its record outlives the job.
+      request, a human call, a review request, a notice or an escalation, or for a runner when
+      none fits. The UI, an MCP session, a tracker command or an observed review ends it, and
+      the first answer wins. Its record outlives the job.
     kind: "project"
     see: ["job", "executor", "attention list", "question set", "assumption"]
     refs: ["docs/architecture/job-queue.md"]
@@ -3895,3 +3895,17 @@ terms:
     kind: "project"
     see: ["item rule", "permission request", "matcher"]
     refs: ["docs/architecture/permissions.md#permission-requests"]
+
+  - term: "notice"
+    definition: >-
+      An interaction job of the project, with no work item, that tells people of an event
+      without asking them to decide anything. Its source raises it under a key for one
+      occurrence, and it holds a title, facts, links, an incident mark and recipients, people or
+      teams, or none for everyone in the project. It blocks no job and assigns nobody. A
+      recipient or anyone with write access acknowledges it, which ends it as answered with the
+      outcome acknowledged, or its source clears it as withdrawn.
+    kind: "project"
+    see: ["interaction job", "attention list", "subject digest", "interaction ending"]
+    not: ["open warning"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+    symbols: ["InteractionKind"]
