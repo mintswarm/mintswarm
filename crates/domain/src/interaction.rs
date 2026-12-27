@@ -5,6 +5,7 @@
 //! [`answerable`] decides whether a person's answer may end it, and [`outcome::decide`] whether
 //! the answer's outcome and text fit what it asks.
 
+pub mod notice;
 pub mod outcome;
 
 use std::time::SystemTime;
@@ -232,6 +233,9 @@ pub enum AnswerRefusal {
     },
     /// The answer gives a subject digest other than the one of what the person was shown.
     StaleSubject,
+    /// The person may not end the interaction, such as a notice that does not name them, given by
+    /// someone without write access.
+    NotPermitted,
     /// The interaction does not offer the outcome.
     NotOffered {
         /// The outcomes it offers, in its order.
@@ -268,6 +272,7 @@ impl AnswerRefusal {
                 ..
             } => Some("INTERACTION_WITHDRAWN"),
             Self::StaleSubject => Some("STALE_SUBJECT"),
+            Self::NotPermitted => Some("NOT_PERMITTED"),
             Self::NotOffered { .. } => Some("OUTCOME_NOT_OFFERED"),
             Self::TextNotTaken { .. } => Some("TEXT_NOT_TAKEN"),
             Self::TextRequired => Some("TEXT_REQUIRED"),
