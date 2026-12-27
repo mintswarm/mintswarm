@@ -370,6 +370,11 @@ async fn cli_device_login_binds_the_numeric_user_id_and_a_renamed_login_reuses_t
         challenge.verification_url,
         "https://github.com/login/device"
     );
+    // The clock starts at 1_800_000_000, and the request names a cli client on host laptop.
+    assert_eq!(
+        challenge.description,
+        "mintswarm login from the mintswarm CLI on host laptop, started 2027-01-15T08:00:00.000Z"
+    );
     let handle = challenge
         .handle
         .expect("the challenge carries its handle")

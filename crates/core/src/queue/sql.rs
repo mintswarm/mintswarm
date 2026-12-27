@@ -556,17 +556,28 @@ pub(super) const INSERT_ASK: &str = concat!(
 /// Records interaction `$1`, opened at the plane's clock: project `$2`, issue `$3`, kind `$4`, its
 /// job `$5`, its run `$6`, call path `$7`, ask `$8` and question `$9`, each or NULL, the subject
 /// `$10` and the assigned logins `$11`. Its deadline is that clock plus `$12` seconds, or none
-/// when `$12` is NULL.
+/// when `$12` is NULL. A record with no work item has a NULL issue and names its pull request's
+/// repository `$13` and number `$14`, which are NULL otherwise.
 pub(super) const INSERT_INTERACTION: &str = concat!(
     "INSERT INTO mintswarm.interactions \
      (interaction_id, project_id, issue, kind, job_id, run_id, call_path, ask_id, question_id, \
-      subject, assigned_logins, deadline_at, opened_at) \
+      subject, assigned_logins, deadline_at, opened_at, repository, pull) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::jsonb, $11, ",
     clock!(),
     " + make_interval(secs => $12), ",
     clock!(),
-    ")"
+    ", $13, $14)"
 );
+
+/// The live jobs of kind `$4` of project `$1` whose records name the pull request `$3` of
+/// repository `$2`, in the order of their jobs: each job's id, its interaction's id and its
+/// subject as text.
+pub(super) const REVIEW_REQUESTS_OF_PULL: &str = "SELECT j.id, i.interaction_id, i.subject::text \
+     FROM mintswarm.interactions i \
+     JOIN mintswarm.jobs j ON j.id = i.job_id \
+     WHERE i.project_id = $1 AND i.repository = $2 AND i.pull = $3 AND i.kind = $4 \
+     AND j.kind = $4 \
+     ORDER BY j.id";
 
 /// Records how interaction `$1` ended, at the plane's clock: the ending `$2`, the outcome's name
 /// `$3`, the answer `$4`, the reason `$5`, the person's identity `$6` and login `$7`, the client
@@ -1280,7 +1291,8 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261205103737_attempt_outcome_names`, `20261205104047_job_kind_names` and
 /// `20261205134030_assign_reason_names` migrations create it, and as
 /// `20261212105750_reconcile_pull_kind`, `20261213020659_priority_reads` and
-/// `20261220143505_effect_service_kind` widen it and
+/// `20261220143505_effect_service_kind` and `20261224211437_review_request_service_kind` widen it
+/// and
 /// `20261214195034_actions` and `20261216104722_job_log_follower` add the Control API's action
 /// records and the job-log follower's checkpoint beside it and
 /// `20261216115108_runner_account_nickname` the runners' account nickname, and
@@ -1290,18 +1302,22 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261223122944_job_bound_run` the run a job is bound to and
 /// `20261223175542_job_home_away` the stamp of a bound job whose home is away, and
 /// `20261224090506_auth_records` the `sessions` table and `20261224104421_login_tokens` the
-/// `login_tokens` table and `20261224195319_github_login` the `repo_roles` table, which the API
-/// listener's `AuthService` reads, is in place: the
+/// `login_tokens` table and `20261224195319_github_login` the `repo_roles` table and
+/// `20261226113121_pre_session_provider` the `provider` column of `pre_sessions` and the
+/// `user_code` column of `device_logins`, which the API listener's `AuthService` and the HTTP
+/// edge read, and `20261226113634_item_permission_rules` the `item_permission_rules` table, is
+/// in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
-/// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ` and
-/// `JOB_KIND_EFFECT` beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
+/// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
+/// `JOB_KIND_EFFECT` and `INTERACTION_KIND_REVIEW_REQUEST` beside them, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
 /// the `revision_id` column of `run_revisions`, the `asks`, `interactions` and
 /// `interaction_outcomes` tables, the `policy_sha256` column of `work_item_pins`, the
 /// `bound_run` and `home_away_since` columns of `jobs`, the `sessions`, `login_tokens` and
-/// `repo_roles` tables, the
+/// `repo_roles` tables, the `provider` column of `pre_sessions`, the `user_code` column of
+/// `device_logins`, the `item_permission_rules` table, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1325,6 +1341,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%JOB_KIND_EFFECT%') \
+     AND EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
+         AND pg_get_constraintdef(oid) LIKE '%INTERACTION_KIND_REVIEW_REQUEST%') \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.runners') AND attname = 'mode' \
          AND NOT attisdropped) \
@@ -1350,6 +1369,13 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.sessions') IS NOT NULL \
      AND to_regclass('mintswarm.login_tokens') IS NOT NULL \
      AND to_regclass('mintswarm.repo_roles') IS NOT NULL \
+     AND to_regclass('mintswarm.item_permission_rules') IS NOT NULL \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.pre_sessions') AND attname = 'provider' \
+         AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.device_logins') AND attname = 'user_code' \
+         AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.run_revisions') AND attname = 'revision_id' \
          AND NOT attisdropped) \
@@ -1751,6 +1777,7 @@ pub(super) const ALL: &[&str] = &[
     JOBS_PROJECT,
     JOBS_OF_PROJECT,
     INTERACTIONS_OF_PROJECT,
+    REVIEW_REQUESTS_OF_PULL,
     INTERACTION_ONE,
     INTERACTION_OF_JOB,
     INTERACTION_ASSIGNS,
@@ -2404,6 +2431,7 @@ mod tests {
             "'%JOB_KIND_RECONCILE_PULL%'",
             "'%JOB_KIND_PRIORITY_READ%'",
             "'%JOB_KIND_EFFECT%'",
+            "'%INTERACTION_KIND_REVIEW_REQUEST%'",
             "'mode'",
             "'refused_at'",
             "'mintswarm.registration_tokens'",

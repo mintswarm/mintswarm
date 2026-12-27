@@ -78,6 +78,33 @@ impl InstallationSettings {
         self.webhook_urls.get(&role).map(String::as_str)
     }
 
+    /// Whether browsers drop the `Secure` cookies the HTTP edge sets on
+    /// [`Self::public_origin`]: true exactly when the origin is `http` and its host is not a
+    /// loopback address. Web sign-in cannot work on such an origin.
+    #[must_use]
+    pub fn drops_secure_cookies(&self) -> bool {
+        self.public_origin.starts_with("http://")
+            && !is_loopback_host(origin_host(&self.public_origin))
+    }
+
+    /// Why web sign-in cannot work on a public origin on which [`Self::drops_secure_cookies`]
+    /// holds: the start route's refusal and [`Self::insecure_origin_warning`] both say it.
+    pub const INSECURE_ORIGIN: &'static str = "is plain http on a host that is not a loopback address, where browsers drop the sign-in cookies; web sign-in needs https there";
+
+    /// The one-line start-up warning for a public origin on which
+    /// [`Self::drops_secure_cookies`] holds: it names `installation.public_origin` and says that
+    /// web sign-in needs `https` there. `None` otherwise.
+    #[must_use]
+    pub fn insecure_origin_warning(&self) -> Option<String> {
+        self.drops_secure_cookies().then(|| {
+            format!(
+                "installation.public_origin {} {}",
+                self.public_origin,
+                Self::INSECURE_ORIGIN
+            )
+        })
+    }
+
     /// The one-line start-up warning for a loopback public origin that leaves at least one App
     /// role without a webhook URL: it names `installation.webhook_url`, those roles and
     /// [`FORWARDING_INSTRUCTIONS`]. `None` otherwise.

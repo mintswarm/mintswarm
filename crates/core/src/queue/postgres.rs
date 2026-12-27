@@ -507,7 +507,8 @@ impl PgJobQueue {
     /// constraint, the GitHub status and job log tables, the `evaluate` and `sweep_commit` service
     /// kinds, stored by their generated `job/v1` names (`JOB_KIND_EVALUATE` and
     /// `JOB_KIND_SWEEP_COMMIT`), the `effect` service kind of
-    /// `20261220143505_effect_service_kind`, the runners' `mode` column, `jobs.refused_at`, the registration
+    /// `20261220143505_effect_service_kind`, the review request kind of
+    /// `20261224211437_review_request_service_kind`, the runners' `mode` column, `jobs.refused_at`, the registration
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
     /// `field_maps` table, the `actions` table of `20261214195034_actions`, the
     /// `job_log_follower` table of `20261216104722_job_log_follower`, the
@@ -517,7 +518,8 @@ impl PgJobQueue {
     /// `interactions` and `interaction_outcomes` tables of `20261219165617_interaction_records`,
     /// the `work_item_pins.policy_sha256` column of `20261220101921_pin_policy`, the
     /// `jobs.bound_run` column of `20261223122944_job_bound_run`, which the assigner, the claim
-    /// and the offer rule read, the jobs' statuses stored by their generated `job/v1` names, and the
+    /// and the offer rule read, the `item_permission_rules` table of
+    /// `20261226113634_item_permission_rules`, the jobs' statuses stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.

@@ -1,0 +1,829 @@
+//! Web sign-in (design #634, §7.1, §8.1 and §13): the flows of the HTTP edge's `/auth/` routes,
+//! free of HTTP. [`WebSignIn`] starts a browser flow, completes GitHub's redirect, polls the web
+//! device fallback and logs out; `crates/server` parses the requests and writes the cookies,
+//! redirects and JSON shapes around it.
+//!
+//! - **Start.** [`WebSignIn::start`] refuses a public origin on which browsers drop the
+//!   `Secure` cookies ([`InstallationSettings::drops_secure_cookies`]), sweeps the used and
+//!   expired pre-sessions, validates `return_to` ([`ReturnTo`]), the provider and the purpose,
+//!   and mints the pre-session cookie's value. With the sign-in App's client secret it stores a
+//!   pre-session with `state` and a Proof Key for Code Exchange verifier and gives GitHub's
+//!   authorise URL, whose `redirect_uri` is the public origin followed by [`CALLBACK_PATH`].
+//!   Without it, the web device fallback: it starts GitHub's device flow with the cookie's value
+//!   as the device login's handle and gives the public origin followed by `return_to`.
+//! - **Callback.** [`WebSignIn::callback`] locks the pre-session of the cookie, compares `state`
+//!   in constant time and only then marks it used, so a callback with a foreign or missing
+//!   `state` changes nothing. It then exchanges the code and opens a `web` session.
+//! - **Poll.** [`WebSignIn::poll_device`] needs the live device-fallback pre-session of the
+//!   cookie, answers pending with what GitHub asked the person to enter, and once GitHub grants
+//!   consumes the pre-session and the device login in the transaction that opens the session.
+//! - **Logout.** [`WebSignIn::logout`] revokes the session the session cookie names.
+//!
+//! No outcome is serialisable, and the session and pre-session cookies' values are
+//! [`CookieValue`]s, whose `Debug` output is redacted.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use mintswarm_config::InstallationSettings;
+use mintswarm_domain::auth::{ClientKindName, PreSession, PreSessionPurpose, ReturnTo, TokenHash};
+use mintswarm_domain::ids::ProviderId;
+use mintswarm_github::{SecretBytes, UserTokenClient, UserTokenError};
+use mintswarm_proto::auth::v1::{ClientKind, SessionGrant};
+use sha2::{Digest, Sha256};
+use tonic::Code;
+use tonic::metadata::{MetadataMap, MetadataValue};
+
+use super::check::{database_unavailable, store_status};
+use super::github::{DevicePollError, DevicePollOutcome, GitHubProvider};
+use super::{AuthServiceImpl, OpenedLogin, ServedProvider, mint_token};
+use crate::auth_store::{Consumed, device_logins, pre_sessions, sessions};
+use crate::ext::{AuthError, AuthProvider, PgTx};
+
+/// The header a state-changing request that carries the session cookie must also carry.
+pub const CSRF_HEADER: &str = "x-mintswarm-csrf";
+
+/// The path of GitHub's return to the edge.
+pub const CALLBACK_PATH: &str = "/auth/github/callback";
+
+/// The session cookie's name on a loopback `http` origin.
+pub const SESSION_COOKIE: &str = "mintswarm_session";
+
+/// The session cookie's name on an `https` origin: host-prefixed, so another host of the site
+/// cannot set it.
+pub const SESSION_COOKIE_HOST: &str = "__Host-mintswarm_session";
+
+/// The pre-session cookie's name on a loopback `http` origin.
+pub const PRE_SESSION_COOKIE: &str = "mintswarm_pre_session";
+
+/// The pre-session cookie's name on an `https` origin.
+pub const PRE_SESSION_COOKIE_SECURE: &str = "__Secure-mintswarm_pre_session";
+
+/// The `return_to` of a flow that names none.
+const DEFAULT_RETURN_TO: &str = "/";
+
+/// The message of a pre-session that is missing, unknown, used, expired or for another flow.
+const PRE_SESSION_INVALID: &str =
+    "the sign-in flow is not known, was used or has expired; start it again";
+
+/// The names of the edge's two cookies on one public origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CookieNames {
+    /// The session cookie's name.
+    pub session: &'static str,
+    /// The pre-session cookie's name.
+    pub pre_session: &'static str,
+}
+
+impl CookieNames {
+    /// The names on `installation`'s public origin: [`SESSION_COOKIE_HOST`] and
+    /// [`PRE_SESSION_COOKIE_SECURE`] on an `https` origin, [`SESSION_COOKIE`] and
+    /// [`PRE_SESSION_COOKIE`] otherwise.
+    #[must_use]
+    pub fn of(installation: &InstallationSettings) -> Self {
+        if installation.public_origin.starts_with("https://") {
+            Self {
+                session: SESSION_COOKIE_HOST,
+                pre_session: PRE_SESSION_COOKIE_SECURE,
+            }
+        } else {
+            Self {
+                session: SESSION_COOKIE,
+                pre_session: PRE_SESSION_COOKIE,
+            }
+        }
+    }
+}
+
+/// A cookie's secret value, a session token or a pre-session's key. Its `Debug` output is
+/// redacted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CookieValue(String);
+
+impl CookieValue {
+    /// The value, for the `Set-Cookie` header alone.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CookieValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CookieValue([redacted])")
+    }
+}
+
+/// Why a web flow is refused: a gRPC code, a fixed `ErrorInfo` reason and a message. None
+/// carries a credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebRefusal {
+    /// The code, which the edge answers with its HTTP status.
+    pub code: Code,
+    /// The `ErrorInfo` reason, such as `INSECURE_PUBLIC_ORIGIN`.
+    pub reason: &'static str,
+    /// The message.
+    pub message: String,
+}
+
+impl WebRefusal {
+    fn new(code: Code, reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason,
+            message: message.into(),
+        }
+    }
+
+    /// The refusal of a pre-session that cannot be used.
+    fn pre_session() -> Self {
+        Self::new(
+            Code::PermissionDenied,
+            "PRE_SESSION_INVALID",
+            PRE_SESSION_INVALID,
+        )
+    }
+
+    /// The refusal of a failed database call.
+    fn database() -> Self {
+        Self::of_status(&database_unavailable())
+    }
+
+    /// The refusal of a gRPC status the shared session code gave.
+    fn of_status(status: &tonic::Status) -> Self {
+        let reason = match status.code() {
+            Code::Unavailable => "UNAVAILABLE",
+            Code::PermissionDenied => "PERMISSION_DENIED",
+            Code::Unauthenticated => "UNAUTHENTICATED",
+            Code::NotFound => "NOT_FOUND",
+            Code::FailedPrecondition => "FAILED_PRECONDITION",
+            Code::InvalidArgument => "INVALID_ARGUMENT",
+            _ => "INTERNAL",
+        };
+        Self::new(status.code(), reason, status.message())
+    }
+
+    /// The refusal of a login provider's error.
+    fn of_login(error: &AuthError) -> Self {
+        match error {
+            AuthError::Refused(_) | AuthError::WrongCredentials => Self::new(
+                Code::PermissionDenied,
+                "NOT_ADMITTED",
+                "the login provider refuses the login",
+            ),
+            AuthError::Misconfigured(message) => {
+                Self::new(Code::FailedPrecondition, "MISCONFIGURED", message.clone())
+            }
+            AuthError::Unavailable(message) => {
+                Self::new(Code::Unavailable, "UNAVAILABLE", message.clone())
+            }
+        }
+    }
+}
+
+impl fmt::Display for WebRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WebRefusal {}
+
+/// What the start route was asked: each a query parameter, absent when not given.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StartRequest<'a> {
+    /// `return_to`; `/` when absent.
+    pub return_to: Option<&'a str>,
+    /// `provider`; the single github provider when absent.
+    pub provider: Option<&'a str>,
+    /// `purpose`: `login` (the default), `link` or `fresh_sign_in`.
+    pub purpose: Option<&'a str>,
+    /// The session cookie's value, which `link` and `fresh_sign_in` need.
+    pub session: Option<&'a str>,
+}
+
+/// A started flow: the pre-session cookie to set and where to send the browser.
+#[derive(Clone, Debug)]
+pub struct Started {
+    /// The pre-session cookie's value.
+    pub pre_session: CookieValue,
+    /// GitHub's authorise URL, or in the device fallback the public origin followed by
+    /// `return_to`.
+    pub location: String,
+}
+
+/// What GitHub's return to the callback carries, and the pre-session cookie: each absent when
+/// not given.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CallbackRequest<'a> {
+    /// The pre-session cookie's value.
+    pub pre_session: Option<&'a str>,
+    /// `state`.
+    pub state: Option<&'a str>,
+    /// `code`.
+    pub code: Option<&'a str>,
+    /// `error`, when the person declined or GitHub refused.
+    pub error: Option<&'a str>,
+}
+
+/// A signed-in browser: the session cookie to set, how long it lasts, and where to send it.
+#[derive(Clone, Debug)]
+pub struct SignedIn {
+    /// The session token, the session cookie's value.
+    pub session: CookieValue,
+    /// From now to the session's absolute expiry, the session cookie's `Max-Age`.
+    pub lifetime: Duration,
+    /// The public origin followed by the stored `return_to`.
+    pub location: String,
+}
+
+/// What a poll of the web device fallback found.
+#[derive(Clone, Debug)]
+pub enum DevicePoll {
+    /// The person has not authorised the App yet.
+    Pending {
+        /// The user code the person enters.
+        user_code: String,
+        /// The page the person enters it on.
+        verification_uri: String,
+        /// The least time before the next poll.
+        interval: Duration,
+        /// From now until the device flow ends, in whole seconds.
+        expires_in: Duration,
+    },
+    /// The person is signed in.
+    SignedIn(SignedIn),
+}
+
+/// The web sign-in flows of the HTTP edge, over the plane's `AuthService` and its installation
+/// settings. Built by [`AuthServiceImpl::web_sign_in`].
+#[derive(Clone)]
+pub struct WebSignIn {
+    service: AuthServiceImpl,
+    installation: InstallationSettings,
+    code_client: Option<Arc<UserTokenClient>>,
+}
+
+impl fmt::Debug for WebSignIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSignIn")
+            .field("public_origin", &self.installation.public_origin)
+            .field("redirect", &self.redirects())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AuthServiceImpl {
+    /// The web sign-in flows over the service, for the plane whose installation settings are
+    /// `installation`. `code_client` is the sign-in App's user-token client with its client
+    /// secret, which the redirect flow's code exchange needs; without one, every sign-in uses
+    /// the web device fallback.
+    #[must_use]
+    pub fn web_sign_in(
+        &self,
+        installation: InstallationSettings,
+        code_client: Option<Arc<UserTokenClient>>,
+    ) -> WebSignIn {
+        WebSignIn {
+            service: self.clone(),
+            installation,
+            code_client,
+        }
+    }
+}
+
+impl WebSignIn {
+    /// The names of the cookies on the plane's public origin.
+    #[must_use]
+    pub fn cookie_names(&self) -> CookieNames {
+        CookieNames::of(&self.installation)
+    }
+
+    /// Whether sign-in uses GitHub's redirect: the sign-in App's client secret is held.
+    #[must_use]
+    pub fn redirects(&self) -> bool {
+        self.code_client
+            .as_ref()
+            .is_some_and(|client| client.has_client_secret())
+    }
+
+    /// The `redirect_uri`: the public origin followed by [`CALLBACK_PATH`].
+    #[must_use]
+    pub fn redirect_uri(&self) -> String {
+        format!("{}{CALLBACK_PATH}", self.installation.public_origin)
+    }
+
+    /// The public origin followed by `path`.
+    fn on_origin(&self, path: &str) -> String {
+        format!("{}{path}", self.installation.public_origin)
+    }
+
+    /// Starts a browser flow.
+    ///
+    /// # Errors
+    ///
+    /// `FAILED_PRECONDITION` with reason `INSECURE_PUBLIC_ORIGIN` on a public origin that drops
+    /// the `Secure` cookies; `INVALID_ARGUMENT` for a bad `return_to`, an unknown provider or
+    /// purpose; `UNAUTHENTICATED` for a `link` or `fresh_sign_in` without a valid session;
+    /// `FAILED_PRECONDITION` for those purposes in the device fallback, and for the sign-in App's
+    /// own settings; `UNAVAILABLE` when the database or GitHub fails.
+    pub async fn start(&self, request: StartRequest<'_>) -> Result<Started, WebRefusal> {
+        if self.installation.drops_secure_cookies() {
+            return Err(WebRefusal::new(
+                Code::FailedPrecondition,
+                "INSECURE_PUBLIC_ORIGIN",
+                format!(
+                    "installation.public_origin {}",
+                    InstallationSettings::INSECURE_ORIGIN
+                ),
+            ));
+        }
+        self.sweep().await?;
+        let return_to =
+            ReturnTo::parse(request.return_to.unwrap_or(DEFAULT_RETURN_TO)).map_err(|refusal| {
+                WebRefusal::new(
+                    Code::InvalidArgument,
+                    "RETURN_TO_INVALID",
+                    refusal.to_string(),
+                )
+            })?;
+        let (provider, github) = self.github_provider(request.provider)?;
+        let purpose = match request.purpose.unwrap_or("login") {
+            "login" => PreSessionPurpose::Login,
+            "link" => PreSessionPurpose::Link,
+            "fresh_sign_in" => PreSessionPurpose::FreshSignIn,
+            _ => {
+                return Err(WebRefusal::new(
+                    Code::InvalidArgument,
+                    "PURPOSE_INVALID",
+                    "the purpose must be login, link or fresh_sign_in",
+                ));
+            }
+        };
+        let session = match purpose {
+            PreSessionPurpose::Login | PreSessionPurpose::DeviceFallback => None,
+            PreSessionPurpose::Link | PreSessionPurpose::FreshSignIn => {
+                Some(self.caller(request.session).await?)
+            }
+        };
+        let random = &self.service.random;
+        let mint = || {
+            mint_token(random).map_err(|_| {
+                WebRefusal::new(Code::Internal, "INTERNAL", "no random value could be made")
+            })
+        };
+        let cookie = mint()?;
+        let now = (self.service.clock)();
+        let mut pre_session = PreSession {
+            cookie_hash: TokenHash::of(cookie.as_bytes()),
+            provider: provider.clone(),
+            purpose,
+            state: None,
+            pkce_verifier: None,
+            nonce: None,
+            return_to: Some(return_to.as_str().to_owned()),
+            session,
+            created_at: now,
+            used_at: None,
+        };
+        let location = match &self.code_client {
+            Some(client) if client.has_client_secret() => {
+                let state = mint()?;
+                let verifier = mint()?;
+                let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                let location = client
+                    .authorise_url(&self.redirect_uri(), &state, &challenge)
+                    .map_err(|_| {
+                        WebRefusal::new(
+                            Code::FailedPrecondition,
+                            "MISCONFIGURED",
+                            "github.web is not a URL",
+                        )
+                    })?;
+                pre_session.state = Some(state);
+                pre_session.pkce_verifier = Some(verifier);
+                self.insert(&pre_session).await?;
+                location
+            }
+            _ => {
+                if purpose != PreSessionPurpose::Login {
+                    return Err(WebRefusal::new(
+                        Code::FailedPrecondition,
+                        "REDIRECT_UNAVAILABLE",
+                        "linking and a fresh sign-in need the sign-in App's client secret",
+                    ));
+                }
+                pre_session.purpose = PreSessionPurpose::DeviceFallback;
+                self.insert(&pre_session).await?;
+                github
+                    .begin_web_device(&cookie)
+                    .await
+                    .map_err(|error| WebRefusal::of_login(&error))?;
+                self.on_origin(return_to.as_str())
+            }
+        };
+        Ok(Started {
+            pre_session: CookieValue(cookie),
+            location,
+        })
+    }
+
+    /// Completes GitHub's redirect.
+    ///
+    /// # Errors
+    ///
+    /// `PERMISSION_DENIED` with reason `PRE_SESSION_INVALID` for a missing cookie, an unknown,
+    /// used or expired pre-session or one of another purpose, and with `STATE_MISMATCH` for a
+    /// missing or different `state`, all changing nothing; with `GITHUB_REFUSED` for a GitHub
+    /// `error` or a missing `code`, and `NOT_ADMITTED` when admission refuses, the pre-session
+    /// then used; `UNAVAILABLE` when GitHub or the database fails.
+    pub async fn callback(&self, request: CallbackRequest<'_>) -> Result<SignedIn, WebRefusal> {
+        let cookie = request.pre_session.ok_or_else(WebRefusal::pre_session)?;
+        let hash = TokenHash::of(cookie.as_bytes());
+        let now = (self.service.clock)();
+        let tx = PgTx::begin(&self.service.pool)
+            .await
+            .map_err(|_| WebRefusal::database())?;
+        let pre_session = match pre_sessions::consume(&tx, &hash, now).await {
+            Ok(Consumed::Taken(pre_session)) if pre_session.purpose == PreSessionPurpose::Login => {
+                pre_session
+            }
+            Ok(_) => {
+                let _ = tx.rollback().await;
+                return Err(WebRefusal::pre_session());
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(WebRefusal::of_status(&store_status(&error)));
+            }
+        };
+        let matches = match (pre_session.state.as_deref(), request.state) {
+            (Some(stored), Some(given)) => same(stored, given),
+            _ => false,
+        };
+        if !matches {
+            let _ = tx.rollback().await;
+            return Err(WebRefusal::new(
+                Code::PermissionDenied,
+                "STATE_MISMATCH",
+                "the callback's state is not the sign-in flow's",
+            ));
+        }
+        // From here the pre-session is spent, whatever happens next.
+        tx.commit().await.map_err(|_| WebRefusal::database())?;
+        let code = match (request.error, request.code) {
+            (None, Some(code)) if !code.is_empty() => code,
+            _ => {
+                return Err(WebRefusal::new(
+                    Code::PermissionDenied,
+                    "GITHUB_REFUSED",
+                    "GitHub did not authorise the sign-in",
+                ));
+            }
+        };
+        let (provider, github) = self.served_github(&pre_session.provider)?;
+        let client = self.code_client.as_ref().ok_or_else(|| {
+            WebRefusal::new(
+                Code::FailedPrecondition,
+                "REDIRECT_UNAVAILABLE",
+                "the sign-in App's client secret is not held",
+            )
+        })?;
+        let verifier = pre_session
+            .pkce_verifier
+            .as_ref()
+            .map(|verifier| SecretBytes::new(verifier.clone().into_bytes()));
+        let tokens = client
+            .exchange_code(
+                &SecretBytes::new(code.as_bytes().to_vec()),
+                verifier.as_ref(),
+                Some(&self.redirect_uri()),
+            )
+            .await
+            .map_err(|error| exchange_refused(&error))?;
+        let admitted = github
+            .login()
+            .admit_login(github.admission(), tokens, now)
+            .await
+            .map_err(|error| WebRefusal::of_login(&error))?;
+        let grant = self
+            .service
+            .open_session(
+                provider,
+                OpenedLogin {
+                    client_kind: web_client_kind(),
+                    host: "",
+                    subject: &admitted.subject,
+                    github: Some(admitted.facts.clone()),
+                    device: None,
+                    pre_session: None,
+                },
+            )
+            .await
+            .map_err(|status| WebRefusal::of_status(&status))?;
+        self.signed_in(grant, pre_session.return_to.as_deref())
+    }
+
+    /// Polls the web device fallback of the pre-session cookie `pre_session`.
+    ///
+    /// # Errors
+    ///
+    /// `PERMISSION_DENIED` with reason `PRE_SESSION_INVALID` for a missing cookie or one with no
+    /// live device-fallback pre-session or web device login; `PERMISSION_DENIED` when the person
+    /// declines or admission refuses; `FAILED_PRECONDITION` for the App's own settings;
+    /// `UNAVAILABLE` when GitHub or the database fails.
+    pub async fn poll_device(&self, pre_session: Option<&str>) -> Result<DevicePoll, WebRefusal> {
+        let cookie = pre_session.ok_or_else(WebRefusal::pre_session)?;
+        let hash = TokenHash::of(cookie.as_bytes());
+        let now = (self.service.clock)();
+        let tx = PgTx::begin(&self.service.pool)
+            .await
+            .map_err(|_| WebRefusal::database())?;
+        let found = async {
+            let pre_session = pre_sessions::find(&tx, &hash).await?;
+            let device = device_logins::find(&tx, &hash).await?;
+            Ok::<_, crate::auth_store::AuthStoreError>((pre_session, device))
+        }
+        .await;
+        // Read only: a failed rollback closes the connection, and nothing is lost.
+        let _ = tx.rollback().await;
+        let (pre_session, device) =
+            found.map_err(|error| WebRefusal::of_status(&store_status(&error)))?;
+        let (Some(pre_session), Some(device)) = (pre_session, device) else {
+            return Err(WebRefusal::pre_session());
+        };
+        if pre_session.purpose != PreSessionPurpose::DeviceFallback
+            || pre_session.check(now).is_err()
+            || device.client_kind != web_client_kind()
+            || device.provider != pre_session.provider
+        {
+            return Err(WebRefusal::pre_session());
+        }
+        let (provider, github) = self.served_github(&pre_session.provider)?;
+        let (admitted, handle_hash) = match github.poll(&device, cookie).await {
+            Ok(DevicePollOutcome::Pending) => {
+                let shown = device
+                    .shown
+                    .clone()
+                    .unwrap_or_else(|| device_logins::DeviceShown {
+                        user_code: String::new(),
+                        verification_uri: String::new(),
+                    });
+                return Ok(DevicePoll::Pending {
+                    user_code: shown.user_code,
+                    verification_uri: shown.verification_uri,
+                    interval: device.interval,
+                    expires_in: whole_secs(device.expires_at, now),
+                });
+            }
+            Ok(DevicePollOutcome::Granted {
+                admitted,
+                handle_hash,
+            }) => (admitted, handle_hash),
+            Err(DevicePollError::NotFound) => return Err(WebRefusal::pre_session()),
+            Err(DevicePollError::Login(error)) => return Err(WebRefusal::of_login(&error)),
+        };
+        let opened = self
+            .service
+            .open_session(
+                provider,
+                OpenedLogin {
+                    client_kind: web_client_kind(),
+                    host: "",
+                    subject: &admitted.subject,
+                    github: Some(admitted.facts.clone()),
+                    device: Some(&handle_hash),
+                    pre_session: Some(&hash),
+                },
+            )
+            .await;
+        let grant = match opened {
+            Ok(grant) => grant,
+            Err(status) => {
+                // GitHub has spent the device code, so the device login goes whatever happened.
+                github.forget_device_login(&handle_hash).await;
+                return Err(if status.code() == Code::NotFound {
+                    WebRefusal::pre_session()
+                } else {
+                    WebRefusal::of_status(&status)
+                });
+            }
+        };
+        self.signed_in(grant, pre_session.return_to.as_deref())
+            .map(DevicePoll::SignedIn)
+    }
+
+    /// Revokes the session whose token is `session`, the session cookie's value, if it names
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// `UNAVAILABLE` when the database fails.
+    pub async fn logout(&self, session: Option<&str>) -> Result<(), WebRefusal> {
+        let Some(token) = session else {
+            return Ok(());
+        };
+        let hash = TokenHash::of(token.as_bytes());
+        let now = (self.service.clock)();
+        let tx = PgTx::begin(&self.service.pool)
+            .await
+            .map_err(|_| WebRefusal::database())?;
+        let revoked = async {
+            match sessions::find_by_token_hash(&tx, &hash).await? {
+                Some(found) if found.revoked_at.is_none() => {
+                    sessions::revoke(&tx, &found.id, now).await
+                }
+                _ => Ok(false),
+            }
+        }
+        .await;
+        match revoked {
+            Ok(true) => tx.commit().await.map_err(|_| WebRefusal::database()),
+            Ok(false) => {
+                let _ = tx.rollback().await;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(WebRefusal::of_status(&store_status(&error)))
+            }
+        }
+    }
+
+    /// The github provider `named`, or the single one served when none is named.
+    fn github_provider(
+        &self,
+        named: Option<&str>,
+    ) -> Result<(&ProviderId, &GitHubProvider), WebRefusal> {
+        let unknown = || {
+            WebRefusal::new(
+                Code::InvalidArgument,
+                "PROVIDER_UNKNOWN",
+                "the provider is not a github login provider the plane serves",
+            )
+        };
+        let providers = &self.service.providers;
+        let id = match named {
+            Some(name) => ProviderId(name.to_owned()),
+            None => {
+                let mut github = providers
+                    .list()
+                    .into_iter()
+                    .map(|provider| ProviderId(provider.id))
+                    .filter(|id| matches!(providers.get(id), Some(ServedProvider::GitHub(_))));
+                match (github.next(), github.next()) {
+                    (Some(id), None) => id,
+                    _ => return Err(unknown()),
+                }
+            }
+        };
+        match providers.get(&id) {
+            Some(ServedProvider::GitHub(github)) => Ok((github.id(), github)),
+            _ => Err(unknown()),
+        }
+    }
+
+    /// The served github provider `id`, as a served provider and as the github provider.
+    fn served_github(
+        &self,
+        id: &ProviderId,
+    ) -> Result<(&ServedProvider, &GitHubProvider), WebRefusal> {
+        match self.service.providers.get(id) {
+            Some(provider @ ServedProvider::GitHub(github)) => Ok((provider, github)),
+            _ => Err(WebRefusal::pre_session()),
+        }
+    }
+
+    /// The session of the session cookie's value `session`, checked as a gRPC call's is.
+    async fn caller(
+        &self,
+        session: Option<&str>,
+    ) -> Result<mintswarm_domain::ids::SessionId, WebRefusal> {
+        let unauthenticated = || {
+            WebRefusal::new(
+                Code::Unauthenticated,
+                "SESSION_REQUIRED",
+                "linking and a fresh sign-in need a signed-in session",
+            )
+        };
+        let token = session.ok_or_else(unauthenticated)?;
+        let value =
+            MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| unauthenticated())?;
+        let mut metadata = MetadataMap::new();
+        metadata.insert("authorization", value);
+        match self.service.check.authenticate(&metadata).await {
+            Ok(caller) => Ok(caller.session.id),
+            Err(status) if status.code() == Code::Unauthenticated => Err(unauthenticated()),
+            Err(status) => Err(WebRefusal::of_status(&status)),
+        }
+    }
+
+    /// Sweeps the used and expired pre-sessions.
+    async fn sweep(&self) -> Result<(), WebRefusal> {
+        let now = (self.service.clock)();
+        let tx = PgTx::begin(&self.service.pool)
+            .await
+            .map_err(|_| WebRefusal::database())?;
+        match pre_sessions::delete_expired(&tx, now).await {
+            Ok(_) => tx.commit().await.map_err(|_| WebRefusal::database()),
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(WebRefusal::of_status(&store_status(&error)))
+            }
+        }
+    }
+
+    /// Stores `pre_session`.
+    async fn insert(&self, pre_session: &PreSession) -> Result<(), WebRefusal> {
+        let tx = PgTx::begin(&self.service.pool)
+            .await
+            .map_err(|_| WebRefusal::database())?;
+        match pre_sessions::insert(&tx, pre_session).await {
+            Ok(()) => tx.commit().await.map_err(|_| WebRefusal::database()),
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(WebRefusal::of_status(&store_status(&error)))
+            }
+        }
+    }
+
+    /// The signed-in outcome of `grant`, sending the browser to `return_to` on the public
+    /// origin.
+    fn signed_in(
+        &self,
+        grant: SessionGrant,
+        return_to: Option<&str>,
+    ) -> Result<SignedIn, WebRefusal> {
+        let internal = || {
+            WebRefusal::new(
+                Code::Internal,
+                "INTERNAL",
+                "the session grant is incomplete",
+            )
+        };
+        let token = grant.token.ok_or_else(internal)?.value;
+        let expires_at = grant
+            .expires_at
+            .and_then(|at| SystemTime::try_from(at).ok())
+            .ok_or_else(internal)?;
+        let now = (self.service.clock)();
+        Ok(SignedIn {
+            session: CookieValue(token),
+            lifetime: whole_secs(expires_at, now),
+            location: self.on_origin(return_to.unwrap_or(DEFAULT_RETURN_TO)),
+        })
+    }
+}
+
+/// The whole seconds from `now` to `until`, zero when it has passed.
+fn whole_secs(until: SystemTime, now: SystemTime) -> Duration {
+    Duration::from_secs(until.duration_since(now).map_or(0, |left| left.as_secs()))
+}
+
+/// The `web` client kind's auth.v1 name.
+fn web_client_kind() -> ClientKindName {
+    ClientKindName(ClientKind::Web.as_str_name().to_owned())
+}
+
+/// Whether `stored` and `given` are the same, in time that does not depend on where they
+/// differ: both are hashed with SHA-256, and the XOR of the two digests is folded.
+fn same(stored: &str, given: &str) -> bool {
+    let stored = Sha256::digest(stored.as_bytes());
+    let given = Sha256::digest(given.as_bytes());
+    stored
+        .iter()
+        .zip(given.iter())
+        .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+/// The refusal of a failed code exchange.
+fn exchange_refused(error: &UserTokenError) -> WebRefusal {
+    match error {
+        UserTokenError::IncorrectClientCredentials | UserTokenError::NoClientSecret => {
+            WebRefusal::new(
+                Code::FailedPrecondition,
+                "MISCONFIGURED",
+                "GitHub does not accept the sign-in App's client credentials; check apps.sign-in.client_id and client_secret",
+            )
+        }
+        UserTokenError::Refused { .. }
+        | UserTokenError::AccessDenied
+        | UserTokenError::ValidationFailed { .. } => WebRefusal::new(
+            Code::PermissionDenied,
+            "GITHUB_REFUSED",
+            "GitHub did not accept the sign-in's code",
+        ),
+        other => {
+            tracing::warn!(error = %other, "a sign-in's code exchange failed");
+            WebRefusal::new(
+                Code::Unavailable,
+                "UNAVAILABLE",
+                "GitHub could not be reached",
+            )
+        }
+    }
+}

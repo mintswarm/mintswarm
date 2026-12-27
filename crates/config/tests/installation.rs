@@ -546,3 +546,35 @@ fn unknown_keys_are_refused_in_every_section() {
         schema_error_at(local(&format!("{section}: [x]\n")), section);
     }
 }
+
+#[test]
+fn only_a_plain_http_origin_off_loopback_drops_secure_cookies() {
+    for origin in [
+        "https://plane.example.test",
+        "http://127.0.0.1:8787",
+        "http://localhost:8787",
+        "http://[::1]:8787",
+    ] {
+        let config = local(&format!("installation:\n  public_origin: {origin}\n")).expect("loads");
+        assert!(!config.installation.drops_secure_cookies(), "{origin}");
+        assert_eq!(
+            config.installation.insecure_origin_warning(),
+            None,
+            "{origin}"
+        );
+    }
+    for origin in ["http://plane.example.test", "http://192.0.2.7:8787"] {
+        let config = local(&format!("installation:\n  public_origin: {origin}\n")).expect("loads");
+        assert!(config.installation.drops_secure_cookies(), "{origin}");
+        let warning = config
+            .installation
+            .insecure_origin_warning()
+            .expect("a warning");
+        assert!(warning.contains("installation.public_origin"), "{warning}");
+        assert!(warning.contains("https"), "{warning}");
+        assert!(!warning.contains('\n'), "{warning}");
+    }
+    // The local default, http://<listen>, keeps the cookies.
+    let config = local("").expect("loads");
+    assert!(!config.installation.drops_secure_cookies());
+}

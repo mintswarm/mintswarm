@@ -30,11 +30,11 @@ import { FindingSeverity, ResponseKind, ReviewVerdict } from "@gen/mintswarm/run
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createClients } from "../src/plane.js";
+import { createClients, SignIn } from "../src/plane.js";
 import { startConsole } from "../src/server.js";
 import { findTool } from "../src/tools.js";
 import { FakeObserve, planeError } from "./fake-observe.js";
-import { LIMITS, ManualScheduler, temporaryRoot } from "./harness.js";
+import { fileStore, LIMITS, ManualScheduler, temporaryRoot, warnLine } from "./harness.js";
 
 /** The directive tools, served beside the observe tools. */
 const DIRECTIVE_TOOL_NAMES = ["directive_acknowledge", "directive_list", "directive_release"];
@@ -44,11 +44,14 @@ const TICKET_TOOL_NAMES = ["draft_ticket", "validate_ticket", "search_tickets", 
 
 /** The console MCP over the plane at `url`, composed by `startConsole` with no parent identity. */
 function composed(url: URL): ReturnType<typeof startConsole> {
+  const root = temporaryRoot();
+  const signIn = new SignIn({ store: fileStore(root), origin: url.origin, warn: warnLine });
   return startConsole({
-    root: temporaryRoot(),
+    root,
     identity: undefined,
     scheduler: new ManualScheduler(),
-    clients: createClients(url),
+    clients: createClients(url, signIn),
+    signIn,
     limits: LIMITS,
   });
 }
@@ -316,10 +319,11 @@ describe("the console MCP against a scripted ObserveService", () => {
     fake.reset();
   });
 
-  it("lists the observe, directive and ticket tools, each with an object input schema", async () => {
+  it("lists the login, observe, directive and ticket tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
       [
+        "login",
         ...Object.keys(CASES),
         "tail_events",
         "get_event",
@@ -331,13 +335,19 @@ describe("the console MCP against a scripted ObserveService", () => {
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.inputSchema["additionalProperties"]).toBe(false);
       expect(tool.description).toMatch(
-        DIRECTIVE_TOOL_NAMES.includes(tool.name)
-          ? /(Observe|Control)Service\./
-          : TICKET_TOOL_NAMES.includes(tool.name)
-            ? /IntakeService\./
-            : /(Observe|Watch)Service\./,
+        tool.name === "login"
+          ? /AuthService\./
+          : DIRECTIVE_TOOL_NAMES.includes(tool.name)
+            ? /(Observe|Control)Service\./
+            : TICKET_TOOL_NAMES.includes(tool.name)
+              ? /IntakeService\./
+              : /(Observe|Watch)Service\./,
       );
     }
+    const login = tools.find((tool) => tool.name === "login");
+    expect(login?.description).toMatch(/relay all three to the person word for word/);
+    expect(login?.description).toMatch(/check that the description names their own client/);
+    expect(login?.description).toMatch(/replaces the current session token/);
   });
 
   it("names itself console-mcp on every call", async () => {

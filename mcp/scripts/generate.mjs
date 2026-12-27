@@ -11,6 +11,8 @@
 //   auth.v1 availability.proto, the runner's events.proto and the artefact.proto it imports,
 //   and the vendored opentelemetry collector logs and trace services with the logs, trace,
 //   common and resource protos beneath them;
+// - the console MCP's login client: the auth.v1 auth.proto and the common.v1 secret.proto it
+//   imports;
 // - the vendored google.api files that the HTTP annotations import, annotations.proto and the
 //   http.proto it imports, and google/rpc/error_details.proto, whose ErrorInfo carries a
 //   Control API error's reason.
@@ -56,6 +58,10 @@ const result = spawnSync(
     "api/proto/mintswarm/job/v1",
     "--path",
     "api/proto/mintswarm/auth/v1/availability.proto",
+    "--path",
+    "api/proto/mintswarm/auth/v1/auth.proto",
+    "--path",
+    "api/proto/mintswarm/common/v1/secret.proto",
     "--path",
     "api/proto/mintswarm/runner/v1/events.proto",
     "--path",

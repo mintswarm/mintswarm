@@ -10,6 +10,7 @@
 use std::fmt;
 
 use mintswarm_domain::ids::RepoKey;
+use mintswarm_domain::scrub::{TokenKind, token_spans};
 
 use super::{Memory, Scope, scope_path_matches};
 
@@ -155,21 +156,6 @@ pub fn rules() -> impl Iterator<Item = (&'static str, Reason)> {
     RULES.iter().map(|rule| (rule.id, rule.reason))
 }
 
-/// The prefixes of GitHub tokens followed by letters and digits.
-const GITHUB_PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
-
-/// The prefix of a fine-grained GitHub token, followed by letters, digits and `_`.
-const GITHUB_PAT_PREFIX: &str = "github_pat_";
-
-/// The fewest characters after a GitHub token's prefix that make it a token.
-const GITHUB_TOKEN_MIN: usize = 20;
-
-/// The prefixes of AWS access key ids.
-const AWS_PREFIXES: &[&str] = &["AKIA", "ASIA"];
-
-/// The characters after an AWS access key id's prefix.
-const AWS_KEY_REST: usize = 16;
-
 /// The one absolute path the absolute-path rule lets through, as a whole path only: it names no
 /// file and leaks no local layout.
 const NULL_DEVICE: &str = "/dev/null";
@@ -193,76 +179,29 @@ fn scanned_texts(memory: &Memory) -> impl Iterator<Item = &str> {
         .chain(scope_name(&memory.scope))
 }
 
-/// Whether `at` starts a word in `bytes`: it is the start, or the byte before is not an ASCII
-/// letter, digit or `_`.
-fn word_start(bytes: &[u8], at: usize) -> bool {
-    at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_')
-}
-
 /// The length of the run of bytes from `at` that `keep` holds for.
 fn run_len(bytes: &[u8], at: usize, keep: impl Fn(u8) -> bool) -> usize {
     bytes[at..].iter().take_while(|&&byte| keep(byte)).count()
 }
 
-/// Whether `text` holds a GitHub token: a prefix of [`GITHUB_PREFIXES`] at a word start followed
-/// by at least 20 ASCII letters and digits, or [`GITHUB_PAT_PREFIX`] at a word start followed by
-/// at least 20 ASCII letters, digits and `_`.
+/// Whether `text` holds a span of `kind`, by the domain's token rules.
+fn has_token(text: &str, kind: TokenKind) -> bool {
+    token_spans(text).iter().any(|span| span.kind == kind)
+}
+
+/// Whether `text` holds a GitHub token.
 fn has_github_token(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    (0..bytes.len()).any(|at| {
-        if !word_start(bytes, at) {
-            return false;
-        }
-        let rest = &bytes[at..];
-        if GITHUB_PREFIXES
-            .iter()
-            .any(|prefix| rest.starts_with(prefix.as_bytes()))
-        {
-            run_len(bytes, at + 4, |byte| byte.is_ascii_alphanumeric()) >= GITHUB_TOKEN_MIN
-        } else if rest.starts_with(GITHUB_PAT_PREFIX.as_bytes()) {
-            run_len(bytes, at + GITHUB_PAT_PREFIX.len(), |byte| {
-                byte.is_ascii_alphanumeric() || byte == b'_'
-            }) >= GITHUB_TOKEN_MIN
-        } else {
-            false
-        }
-    })
+    has_token(text, TokenKind::GithubToken)
 }
 
-/// Whether `text` holds the opening line of a PEM private key: `-----BEGIN `, a label of
-/// upper-case letters, digits and spaces ending in `PRIVATE KEY`, then `-----`.
+/// Whether `text` holds the opening line of a PEM private key.
 fn has_private_key(text: &str) -> bool {
-    const BEGIN: &str = "-----BEGIN ";
-    const DASHES: &str = "-----";
-    text.match_indices(BEGIN).any(|(at, _)| {
-        let rest = &text[at + BEGIN.len()..];
-        let label_len = run_len(rest.as_bytes(), 0, |byte| {
-            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b' '
-        });
-        rest[..label_len].ends_with("PRIVATE KEY") && rest[label_len..].starts_with(DASHES)
-    })
+    has_token(text, TokenKind::PrivateKey)
 }
 
-/// Whether `text` holds an AWS access key id: a prefix of [`AWS_PREFIXES`] at a word start, then
-/// exactly 16 upper-case letters or digits, not followed by an ASCII letter or digit.
+/// Whether `text` holds an AWS access key id.
 fn has_aws_key_id(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    (0..bytes.len()).any(|at| {
-        word_start(bytes, at)
-            && AWS_PREFIXES
-                .iter()
-                .any(|prefix| bytes[at..].starts_with(prefix.as_bytes()))
-            && {
-                let start = at + 4;
-                let len = run_len(bytes, start, |byte| {
-                    byte.is_ascii_uppercase() || byte.is_ascii_digit()
-                });
-                len == AWS_KEY_REST
-                    && bytes
-                        .get(start + len)
-                        .is_none_or(|byte| !byte.is_ascii_alphanumeric())
-            }
-    })
+    has_token(text, TokenKind::AwsKeyId)
 }
 
 /// Whether a `paths` entry is absolute: it starts with `/`, `\`, `~` or a drive letter, and is

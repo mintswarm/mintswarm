@@ -36,9 +36,10 @@ use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{AttemptId, Fence, JobId, LeaseEpoch, RunnerId};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_proto::job::assignment::work_from_payload;
-use mintswarm_proto::job::queue::{Fenced, Holder, JobQueue, RetrySettings, TakeFilter};
+use mintswarm_proto::job::queue::{Fenced, Holder, JobQueue, RetrySettings, TakeFilter, Taken};
 use mintswarm_proto::job::v1::Executor;
 use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_proto::runner::v1::assignment::Work;
 use mintswarm_proto::runner::v1::{
     Assignment, AttemptOutcomeKind, Heartbeat, Hello, Lease, RunnerMode, RunnerState,
 };
@@ -51,12 +52,17 @@ use tokio_postgres::Config;
 use crate::blob::{BlobStore, PgBlobError, PgBlobs, PutError, Refusal};
 use crate::executor::listen;
 use crate::job_log::{PgJobLog, PgJobLogError};
+use crate::permissions::PgItemRules;
 use crate::queue::{PgJobQueue, PgJobQueueError, PresenceWritten, capabilities_json};
 use crate::registry::{PgRegistry, RegistryError, RunnerRegistration};
 
 mod ingest;
+mod permission;
 
 pub use ingest::{EventError, FailedEvent, Ingested, NeedBlobs, ObservedEvent, RecordMeta};
+pub use permission::{
+    BlobGetRefusal, BlobGot, POLICY_MEDIA_TYPE, PermissionRefusal, PermissionReply,
+};
 
 /// The largest message either side sends on a stream, by default: 4 MiB.
 pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -226,6 +232,19 @@ pub enum LinkReport<'a> {
         /// Why.
         error: String,
     },
+    /// A claimed stage job's work item has no pinned policy, so its attempt failed.
+    NoPolicy {
+        /// The job.
+        job: &'a JobId,
+    },
+    /// A claimed stage job's pinned policy or item rules could not be read, so its attempt
+    /// failed and the take went on with the other jobs.
+    PolicyUnread {
+        /// The job.
+        job: &'a JobId,
+        /// Why.
+        error: String,
+    },
     /// Failing an undecodable job's attempt failed.
     FailFailed {
         /// The job.
@@ -241,6 +260,7 @@ pub struct RunnerLink {
     registry: PgRegistry,
     log: PgJobLog,
     blobs: PgBlobs,
+    item_rules: PgItemRules,
     instance: String,
     settings: LinkSettings,
     retries: RetrySettings,
@@ -298,6 +318,7 @@ impl RunnerLink {
             registry: PgRegistry::new(queue.pool().clone()).with_bounds(queue.bounds().clone()),
             log: PgJobLog::new(queue.pool().clone()),
             blobs: PgBlobs::new(queue.pool().clone()),
+            item_rules: PgItemRules::new(queue.clone()),
             queue,
             instance: instance.into(),
             settings,
@@ -566,7 +587,34 @@ impl RunnerLink {
             .ok_or_else(|| RunnerLinkError::Revoked(runner.clone()))?;
         let mut assignments = Vec::with_capacity(taken.len());
         for taken in taken {
-            match work_from_payload(&taken.job, &taken.fence) {
+            let work = match work_from_payload(&taken.job, &taken.fence) {
+                Ok(Work::Stage(mut stage)) => {
+                    match self.stage_policy(&taken.job.scope, &stage.stage).await {
+                        Ok(Some((sha256, rules))) => {
+                            stage.policy_sha256 = sha256;
+                            stage.item_rules = rules;
+                            Ok(Work::Stage(stage))
+                        }
+                        Err(error) => {
+                            let error = error.to_string();
+                            (self.report)(&LinkReport::PolicyUnread {
+                                job: &taken.job.id,
+                                error: error.clone(),
+                            });
+                            self.fail_taken(&taken, json!({ "error": error })).await;
+                            continue;
+                        }
+                        Ok(None) => {
+                            (self.report)(&LinkReport::NoPolicy { job: &taken.job.id });
+                            self.fail_taken(&taken, json!({ "error": "no pinned policy" }))
+                                .await;
+                            continue;
+                        }
+                    }
+                }
+                other => other,
+            };
+            match work {
                 Ok(work) => {
                     let expires_at = taken
                         .job
@@ -587,23 +635,33 @@ impl RunnerLink {
                         job: &taken.job.id,
                         error: error.to_string(),
                     });
-                    let retries = self.retries.for_kind(taken.job.kind);
-                    let usage = json!({ "error": error.to_string() });
-                    match self
-                        .queue
-                        .fail(taken.fence, AttemptOutcomeKind::Failed, usage, retries)
-                        .await
-                    {
-                        Ok(Fenced::Accepted(_) | Fenced::Stale) => {}
-                        Err(error) => (self.report)(&LinkReport::FailFailed {
-                            job: &taken.job.id,
-                            error: &error,
-                        }),
-                    }
+                    self.fail_taken(&taken, json!({ "error": error.to_string() }))
+                        .await;
                 }
             }
         }
         Ok(assignments)
+    }
+
+    /// Fails the attempt of `taken` with `usage`, reporting a failure to fail it.
+    async fn fail_taken(&self, taken: &Taken, usage: serde_json::Value) {
+        let retries = self.retries.for_kind(taken.job.kind);
+        match self
+            .queue
+            .fail(
+                taken.fence.clone(),
+                AttemptOutcomeKind::Failed,
+                usage,
+                retries,
+            )
+            .await
+        {
+            Ok(Fenced::Accepted(_) | Fenced::Stale) => {}
+            Err(error) => (self.report)(&LinkReport::FailFailed {
+                job: &taken.job.id,
+                error: &error,
+            }),
+        }
     }
 }
 

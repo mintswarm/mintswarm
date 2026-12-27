@@ -185,6 +185,28 @@ fn a_doc_missing_an_action_kind_row_is_a_finding() {
 }
 
 #[test]
+fn a_doc_describing_the_edge_passes_and_one_naming_a_trait_is_a_finding() {
+    let fixtures = Fixtures::new();
+    let mut doc = authentication(&SECTION_12);
+    doc.push_str(
+        "\nThe edge's `/auth/github/callback` checks the pre-session cookie and the PKCE \
+         verifier, then sets the session cookie.\n",
+    );
+    fixtures.put("authentication.md", doc.clone());
+    let output = fixtures.run_all();
+    assert_eq!(output.status.code(), Some(0), "stdout: {}", stdout(&output));
+    doc.push_str("\nThe link keeps its token in the `SecretStore`.\n");
+    fixtures.put("authentication.md", doc);
+    let output = fixtures.run_all();
+    assert_finding(&output, "authentication");
+    assert!(
+        stdout(&output).contains("secretstore"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn a_changed_journal_line_is_a_finding() {
     let fixtures = Fixtures::new();
     let line = PR_MERGED.replace(

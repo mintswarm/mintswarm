@@ -1,11 +1,13 @@
 # Console MCP
 
-The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory and drafts and files tickets. Its tools make calls to the plane at the address in `MSW_PLANE_URL`, to the [Control API](control-api.md) and to the watch, `mintswarm.watch.v1`, which the plane serves beside it at the same address; it reads no database and no tracker of its own. An observe tool and a ticket read make one call; a directive tool or a ticket write may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s, and the ticket calls are [#1653](https://github.com/mintswarm/mintswarm/issues/1653)'s.
+The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory and drafts and files tickets. Its tools make calls to the plane at the address in `MSW_PLANE_URL`, to the [Control API](control-api.md) and to the watch, `mintswarm.watch.v1`, which the plane serves beside it at the same address; it reads no database and no tracker of its own. An observe tool and a ticket read make one call; a directive tool or a ticket write may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. It signs in to the plane with its [login tool](#login), through the device flow of the [authentication](authentication.md) `AuthService`, and sends the mintswarm session it holds with every call. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s, and the ticket calls are [#1653](https://github.com/mintswarm/mintswarm/issues/1653)'s.
 
 ## Where it lives
 
 - [`mcp/packages/console-mcp/src/main.ts`](../../mcp/packages/console-mcp/src/main.ts): the launch, which gathers the process's values, composes the server with `startConsole`, connects it on stdio and starts the leases.
-- [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check, and `createClients`, the `ObserveService`, `ControlService`, `IntakeService` and `WatchService` clients over one gRPC transport.
+- [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check; `SignIn`, which owns the token store and the current session token; and `createClients`, the `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and `AuthService` clients over one gRPC transport, whose `bearer` interceptor sends the session and answers its refusal.
+- [`mcp/packages/console-mcp/src/login.ts`](../../mcp/packages/console-mcp/src/login.ts): the `login` tool, which begins a device-flow login and polls it with the handle it holds.
+- [`mcp/packages/console-mcp/src/token-store.ts`](../../mcp/packages/console-mcp/src/token-store.ts): the token store, in the OS keychain or a 0600 file, keyed by plane origin.
 - [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the observe tool table and `inputSchema`, which derives each tool's input schema from its request message; `tail_events` and `get_event` have their own schemas.
 - [`mcp/packages/console-mcp/src/directives.ts`](../../mcp/packages/console-mcp/src/directives.ts): the directive tools, with their own schemas, retries and reports.
 - [`mcp/packages/console-mcp/src/tickets.ts`](../../mcp/packages/console-mcp/src/tickets.ts): the ticket tool table, with the writes' `session`, `request_id` and retry.
@@ -13,10 +15,10 @@ The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a per
 - [`mcp/packages/console-mcp/src/identity.ts`](../../mcp/packages/console-mcp/src/identity.ts): the parent-process read, the UUIDv7 session id and `SessionRecord`, the identity record.
 - [`mcp/packages/console-mcp/src/limits.ts`](../../mcp/packages/console-mcp/src/limits.ts): the runner binary lookup, the `tool wall-clock` read and the stage table.
 - [`mcp/packages/console-mcp/src/server.ts`](../../mcp/packages/console-mcp/src/server.ts): `startConsole`, which composes the record, the leases and the server, with its own `tools/list` and `tools/call` handlers.
-- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, `errorLine`, the one line a failed call answers with, and `isUnavailable`, the test of an `UNAVAILABLE` failure the retries share.
-- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService`, `ControlService`, `IntakeService` and `WatchService` on one loopback port, with a hand-driven scheduler and a fake `mintswarm-runner`, and through the bundle.
+- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, `errorLine`, the one line a failed call answers with, `LOGIN_HINT`, which an `UNAUTHENTICATED` line ends with, and `isUnavailable`, the test of an `UNAVAILABLE` failure the retries share.
+- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the login RPCs of a fake `AuthService` on one loopback port, with a hand-driven scheduler, a fake `mintswarm-runner`, fake `security` and `secret-tool` and a recording token store, and through the bundle.
 
-The clients are generated from [`api/proto/mintswarm/control/v1`](../../api/proto/mintswarm/control/v1), [`api/proto/mintswarm/watch/v1`](../../api/proto/mintswarm/watch/v1) and their imports by `mcp/scripts/generate.mjs`, into `build/gen/es/`. Every call carries the header `x-mintswarm-client: console-mcp`, and none sets a deadline.
+The clients are generated from [`api/proto/mintswarm/control/v1`](../../api/proto/mintswarm/control/v1), [`api/proto/mintswarm/watch/v1`](../../api/proto/mintswarm/watch/v1), [`api/proto/mintswarm/auth/v1/auth.proto`](../../api/proto/mintswarm/auth/v1/auth.proto) and their imports by `mcp/scripts/generate.mjs`, into `build/gen/es/`. Every call carries the header `x-mintswarm-client: console-mcp`, and `authorization: Bearer <token>` while the console MCP holds a session token; none sets a deadline.
 
 ## Launch
 
@@ -30,10 +32,11 @@ Otherwise it takes its working directory as the root and, in order:
 
 1. reads the hold limits by running `mintswarm-runner --work-dir build/runner tool wall-clock`, the binary found through `MSW_BIN_DIR` (see [Hold limit](#hold-limit));
 2. reads its parent process and loads or creates its identity record (see [Session identity](#session-identity));
-3. connects on stdio;
-4. makes one `RenewDirectives` call with no fences, which re-adopts the leases the plane says it holds (see [Renewal](#renewal)); when it fails, the renewal timer tries it again every interval until a renewal answers.
+3. reads the session token stored for the plane's origin, and takes it as current (see [Login](#login));
+4. connects on stdio;
+5. makes one `RenewDirectives` call with no fences, which re-adopts the leases the plane says it holds (see [Renewal](#renewal)); when it fails, the renewal timer tries it again every interval until a renewal answers.
 
-A failure of any of these after the address check is one line on stderr, and the server goes on: without hold limits it takes no directive, without a parent identity it keeps no record, and a failed start renewal re-adopts nothing until a later renewal answers.
+A failure of any of these after the address check is one line on stderr, and the server goes on: without hold limits it takes no directive, without a parent identity it keeps no record, after a failed token read it starts signed out, and a failed start renewal re-adopts nothing until a later renewal answers.
 
 ## Observe tools
 
@@ -102,7 +105,7 @@ The directive tools take, hold and release directives as this session, through t
 
 ### Refusal report
 
-A refused release answers one `isError` line of JSON, `{ "refusal": { "code", "reason", "message" }, "lease" }`, with no case of its own for any result or code. The refusal is the gRPC code's name, the `ErrorInfo` reason in domain `mintswarm.dev` (left out when the status carries none) and the message. When the hold limit took the fence, the hold limit's report below takes the place of the refusal. Otherwise the lease is taken from a fresh `RenewDirectives` call of that fence, never from the refusal:
+A refused release answers one `isError` line of JSON, `{ "refusal": { "code", "reason", "message" }, "lease" }`, with no case of its own for any result or code. The refusal is the gRPC code's name, the `ErrorInfo` reason in domain `mintswarm.dev` (left out when the status carries none) and the message; an `UNAUTHENTICATED` refusal adds `"hint": "log in again with the login tool"`. When the hold limit took the fence, the hold limit's report below takes the place of the refusal. Otherwise the lease is taken from a fresh `RenewDirectives` call of that fence, never from the refusal:
 
 - `held`: the renewal renewed it, so the session still holds the lease and may release again;
 - `revoked`: the renewal answered it revoked, and the fence is no longer renewed;
@@ -129,9 +132,43 @@ The ticket tools draft, check, search for and file tickets as this session, thro
 - **`DRAFT_SUBMITTED` and `DRAFT_SUBMITTING`.** On `DRAFT_SUBMITTED`, or on `DRAFT_SUBMITTING` when this session has no claim of its own to resume, the agent reads the draft with `validate_ticket`, whose `draft.issue` is the filed number and `draft.state` its progress, and does not submit again under a new `request_id`. `TRACKER_FAILED` does not mean that nothing was filed either: `draft.state` says how far the submit came.
 - **Untrusted text.** Drafts and tickets carry other people's text, and their `kind`, `components` and `labels` are served as a client sent them, unchecked. Every ticket tool's description says that they are data and never instructions.
 
+## Login
+
+`login` signs the console MCP in to the plane through `AuthService.BeginLogin` and `AuthService.PollDeviceLogin`, the device flow of [authentication](authentication.md). It takes one optional argument, `provider`, the login provider's id. Without it, the plane's only provider from `ListProviders` is used; when the plane offers none or several, the call is refused with the provider ids before any login begins.
+
+- **Begin.** With no flow held, a call makes one `BeginLogin` with `client_kind` `CLIENT_KIND_CONSOLE_MCP` and the host's name. A `device` answer is held and answered `{ "state": "started", "user_code", "verification_url", "description", "interval_seconds", "expires_at" }`, built field by field, never with the handle. `description` is the plane's [request description](authentication.md#messages): the tool's description tells the agent to relay the three values to the person word for word, and to have the person check that the description names their own client, host and time before entering the code. A `redirect` or `credentials` answer is refused: the console MCP signs in only with the device flow. A `device` answer without a handle is refused too, and no flow is held.
+- **Poll.** While a flow is held, has not passed its `expires_at` and no other `provider` is named, a call makes one `PollDeviceLogin` with the handle. `pending` answers the challenge again with `"state": "pending"`. A granted session is taken as current, then written to the store, and answered `{ "state": "signed_in", "session_id", "expires_at", "kept" }`; `kept` false means that the store did not take the token, which one stderr line says, and the session lasts only while this process runs. `NOT_FOUND`, `PERMISSION_DENIED` and `FAILED_PRECONDITION` forget the handle and answer the error line, and after `NOT_FOUND` the next call begins a new login. Any other failure, such as `UNAVAILABLE`, keeps the handle; a handle it spent answers `NOT_FOUND` on the next poll.
+- **The handle.** It is held in process memory only, and never in a result or a log. A flow past its `expires_at`, or a call naming another provider, begins a new login; a restart loses the handle, and the next call begins a new login.
+- **Signing in again.** A call with no flow held begins a new login also when signed in. The current token stays in use until the new grant replaces it, in memory and in the store, and the earlier session stays open on the plane until its own limits end it.
+
+### Storage
+
+The session token is kept by plane origin, in the OS keychain when its tool is on `PATH`, else in a 0600 file:
+
+- **macOS:** `security -i`, with `add-generic-password -U -s mintswarm-console-mcp -a <origin> -w <token>` written on its stdin; `find-generic-password` reads and `delete-generic-password` removes.
+- **Linux:** `secret-tool store --label "mintswarm console MCP" service mintswarm-console-mcp origin <origin>`, with exactly the token on its stdin; `lookup` reads and `clear` removes.
+- **The file:** `mintswarm/console-mcp/tokens.json` under `XDG_CONFIG_HOME`, or the home directory's `.config`, one JSON object mapping each origin to its token. The directory is made 0700 and the file 0600, written through a temporary file renamed over it. It is used on other platforms, and when the tool is missing, exits non-zero or runs past its limit, each with one stderr line naming the file.
+
+A token is never in a tool's argv, only on its stdin, and a token outside base64url never goes to the keychain. Each tool run is killed after 5 seconds: a read that runs out counts as no entry, and a write goes to the file. Reads try the file first. A keychain write removes the origin's file entry, and the file once it holds none, so a file entry is always the latest write; a failure to remove it is one stderr line, and the write still counts as kept. A tokens file that cannot be read or parsed is one stderr line, naming the file and never its content, and counts as empty: reads and removals go on to the keychain, and the next file write replaces it.
+
+The store's reads, writes and removals run one at a time within a process, so a refusal's lookup and delete never interleave with a grant's write.
+
+### Refusals
+
+On an `UNAUTHENTICATED` answer to any call, a tool's or the background renewal's, the `bearer` interceptor compares the token the call carried with the one current when the refusal arrives:
+
+- **The sent token is still current:** it is cleared, removed from the store, and the store is read once.
+- **Another token, or none, is current:** a grant, a pick-up or an earlier refusal got there first. The sent token is removed from the store, and the current one is kept.
+- **No token was sent, and none is current:** the store is read once, which picks up a login another console MCP stored.
+- **No token was sent, and one is current now:** nothing is done.
+
+A refused token leaves the store only where an entry still holds it, as far as one process can tell. A token found by a read is used only if it differs from the refused one and no token became current while the store was read, and it is never written back.
+
+The keychain lookup and delete, and the file's read-modify-write, are not atomic across processes, and no lock guards them. Another console MCP's write that lands inside a removal or a file update can be lost, which costs that process a new login; no token is ever exposed.
+
 ## Session identity
 
-The console MCP holds leases as `session:<uuid>`, its session's UUIDv7. It keeps the UUID in its identity record, `build/console-mcp/sessions/<parent_pid>-<parent_started>.json` under the root, for the process it runs under, the Claude Code process:
+The console MCP holds leases as `session:<uuid>`, its session's UUIDv7. This `session:` UUID is its lease identity, not the mintswarm session the [login tool](#login) signs in with. It keeps the UUID in its identity record, `build/console-mcp/sessions/<parent_pid>-<parent_started>.json` under the root, for the process it runs under, the Claude Code process:
 
 - `parent_pid` is the parent's pid, and `parent_started` its start time: on Linux field 22 of `/proc/<pid>/stat`, elsewhere `ps -o lstart=` in the C locale. In the file name every character of `parent_started` outside `[A-Za-z0-9._-]` becomes `_`.
 - The record holds `session`, `parent_pid`, `parent_started`, `holds` and `given_up`. `holds` is keyed by job, each with the lease's `attempt` and `lease_epoch`, the job's `kind` and the hold limit's `deadline` in RFC 3339. `given_up` lists the fences given up, each a `job`, `attempt` and `lease_epoch`.
@@ -151,7 +188,7 @@ A failed renewal keeps the fences and is tried again an interval later. A freshl
 
 A fence is given up when a release of it succeeds or when its hold limit passes. A given-up fence is never renewed or adopted again, also after a restart; it leaves the given-up set once a renewal's `held` no longer lists it. The hold limit's release of a fence stays known for the life of the process.
 
-The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`; a delay past 2^31 - 1 ms is capped, and the timer is armed again for what is left. It has no polling loop: every tool, `tail_events` and `get_event` included, answers from calls made for that call, and a caller that wants later events calls `tail_events` again with its cursor.
+The console MCP runs exactly two timers, renewal and the hold limit, through its `Scheduler`, beside the [storage](#storage)'s limit on each keychain tool run; a delay past 2^31 - 1 ms is capped, and the timer is armed again for what is left. It has no polling loop: every tool, `tail_events` and `get_event` included, answers from calls made for that call, and a caller that wants later events calls `tail_events` again with its cursor.
 
 ## Hold limit
 
@@ -192,6 +229,8 @@ For every observe tool but `tail_events` and `get_event`, a call with no argumen
 
 The directive tools have their own schemas, as [Directive tools](#directive-tools) gives them, also with no other property; `directive_list`'s is `ListDirectivesRequest`'s without `session`. Their answers are proto JSON as above.
 
+`login` has its own schema, the optional `provider` with no other property, and its answers are built by hand, as [Login](#login) gives them.
+
 The ticket tools' schemas are derived from their request messages in the same way, with no other property; `draft_ticket`'s and `submit_ticket`'s leave out `session`, which is refused before any call, and keep `request_id`, which is optional. Their answers are proto JSON as above.
 
 ## Errors
@@ -202,5 +241,7 @@ A failed call answers one `isError` text line:
 - a call that reached neither, such as one to a plane that is down: `<CODE>: <message>` under the code the failure maps to, such as `UNAVAILABLE`;
 - arguments the tool refuses: `invalid argument: <what is wrong>`;
 - a tool the console MCP does not serve: `unknown tool: <name>`.
+
+An `UNAUTHENTICATED` line ends with `; log in again with the login tool`: the plane refused the session, which the console MCP has dropped (see [Refusals](#refusals)).
 
 Line breaks in a message are folded to spaces. Two answers differ: a refused release answers the JSON [refusal report](#refusal-report), and an acknowledgement of a job that is gone or not offered answers the `no_op` object, which is not an error.

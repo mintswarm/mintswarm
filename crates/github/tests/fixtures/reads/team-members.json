@@ -1,0 +1,23 @@
+[
+  {
+    "login": "ada",
+    "id": 1001,
+    "node_id": "MDQ6VXNlcjEwMDE=",
+    "type": "User",
+    "site_admin": false
+  },
+  {
+    "login": "Grace",
+    "id": 1002,
+    "node_id": "MDQ6VXNlcjEwMDI=",
+    "type": "User",
+    "site_admin": false
+  },
+  {
+    "login": "widgets-helper[bot]",
+    "id": 1003,
+    "node_id": "MDM6Qm90MTAwMw==",
+    "type": "Bot",
+    "site_admin": false
+  }
+]

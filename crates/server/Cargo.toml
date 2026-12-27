@@ -34,7 +34,8 @@ name = "mintswarm-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = { workspace = true }
+# `query` for the HTTP edge's query strings.
+axum = { workspace = true, features = ["query"] }
 clap = { workspace = true, features = ["derive"] }
 mintswarm-config = { path = "../config" }
 mintswarm-core = { path = "../core" }

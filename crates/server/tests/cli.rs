@@ -175,6 +175,52 @@ fn serve_with_every_webhook_url_logs_no_webhook_warning() {
     );
 }
 
+/// The lines naming `installation.public_origin` that `serve` logs with `extra` appended to its
+/// settings, read past the start lines and to the end of stderr after a stop.
+fn public_origin_warnings(extra: &str) -> Vec<String> {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let path = write_config(dir.path(), "127.0.0.1:0");
+    let mut text = std::fs::read_to_string(&path).expect("the settings are read");
+    text.push_str(extra);
+    std::fs::write(&path, text).expect("the settings are written");
+    let mut child = isolated_serve(dir.path())
+        .args(["--api-listen", "127.0.0.1:0"])
+        .spawn()
+        .expect("mintswarm-server starts");
+    let lines = stderr_lines(&mut child);
+    let mut seen = wait_for_lines(&lines, &["listening on", "serving the API on"]);
+    stop_cleanly(&mut child);
+    seen.extend(lines.iter());
+    seen.into_iter()
+        .filter(|line| line.contains("installation.public_origin"))
+        .collect()
+}
+
+/// A github provider and the sign-in App's client id.
+const GITHUB_SIGN_IN: &str = "providers:\n  github:\n    kind: github\n    admission:\n      logins: [octocat]\napps:\n  sign-in:\n    slug: acme\n    id: 103\n    client_id: Iv23liAcme\n";
+
+#[test]
+fn serve_warns_once_of_a_plain_http_public_origin_off_loopback() {
+    let warnings = public_origin_warnings(&format!(
+        "installation:\n  public_origin: http://plane.example.test\n{GITHUB_SIGN_IN}"
+    ));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("https"), "{warnings:?}");
+}
+
+#[test]
+fn serve_does_not_warn_of_the_default_loopback_origin() {
+    let warnings = public_origin_warnings(GITHUB_SIGN_IN);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn serve_does_not_warn_of_the_origin_without_a_github_provider() {
+    let warnings =
+        public_origin_warnings("installation:\n  public_origin: http://plane.example.test\n");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
 /// The webhook secret the `serve` runs below read from `MSW_WEBHOOK_SECRET`.
 const SECRET: &str = "it's a secret to everybody";
 

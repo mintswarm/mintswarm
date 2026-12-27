@@ -73,6 +73,7 @@ mod limited;
 pub mod migrations;
 pub mod mint;
 pub mod observe;
+pub mod permissions;
 pub mod pins;
 pub mod plane;
 pub mod priority;

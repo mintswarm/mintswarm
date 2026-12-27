@@ -529,6 +529,7 @@ fn every_set_the_plane_s_keeper_client_is_asked_for_lies_within_the_plane_set() 
         ("repository read", GitHubRepoReads::permissions()),
         ("keeper write", KeeperClient::write_permissions()),
         ("labels", LabelWrites::permissions()),
+        ("team members", GitHubReads::team_permissions()),
     ] {
         assert_eq!(permissions.outside(&plane), None, "{what}");
     }

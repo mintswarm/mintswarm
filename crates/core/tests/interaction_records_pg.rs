@@ -1,6 +1,7 @@
 //! The permanent records of interactions through the public queue: the migration's backfill and
 //! its way back, the order of the ids, requests shared by several interactions, the listing with
-//! an assigned login, and a coalesce onto an open interaction.
+//! an assigned login, a coalesce onto an open interaction, and a review request's record, which
+//! names its pull request and no work item.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -11,14 +12,19 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
-use mintswarm_core::queue::{InteractionRecord, ListedInteractions, PgJobQueue};
+use mintswarm_core::queue::{
+    InteractionRecord, ListedInteractions, OpenReviewRequest, PgJobQueue, PgJobQueueError,
+};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, ProjectId, RunId};
-use mintswarm_domain::interaction::AskKind;
-use mintswarm_proto::job::interaction::{NewAsk, NewInteraction, RecordedJob};
+use mintswarm_domain::engine::DeletionReason;
+use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, PrNumber, ProjectId, RunId};
+use mintswarm_domain::interaction::{AskKind, EndingRule, Extent, InteractionEnding};
+use mintswarm_proto::job::interaction::{InteractionPull, NewAsk, NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::planner::EscalationPayload;
-use mintswarm_proto::job::queue::{Coalesced, JobQueue, NewJob, NewJobScope, NewWorkItem};
+use mintswarm_proto::job::queue::{
+    Coalesced, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem, ServiceScope,
+};
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{EscalationCause, Executor, InteractionKind, JobKind, WorkItemKind};
 use serde_json::{Value, json};
@@ -31,6 +37,12 @@ const UP: &str =
 const DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261219165617_interaction_records.down.sql");
 const VERSION: &str = "20261219165617";
+const REVIEW_REQUEST_KIND_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261224211437_review_request_service_kind.up.sql"
+);
+const REVIEW_REQUEST_KIND_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261224211437_review_request_service_kind.down.sql"
+);
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -364,6 +376,7 @@ async fn the_interactions_of_one_request_share_its_row() {
             subject: json!({ "question": question }),
             assigned_logins: vec!["Ann".to_owned()],
             deadline: Some(Duration::from_secs(90)),
+            pull: None,
         };
         interaction(1, kind, record)
     };
@@ -493,4 +506,214 @@ async fn a_coalesce_onto_an_open_interaction_keeps_its_record() {
     assert_eq!(row.listed.job.id, job);
     let record = row.record.as_ref().expect("a record");
     assert_eq!(record.subject, json!({ "n": 1 }));
+}
+
+/// The repository of the review requests in these tests, as a pull key holds it.
+const REPOSITORY: &str = "o/code";
+
+/// A review request job of pull request `number` with no work item, keyed `key`, whose record
+/// names `pull`.
+fn review_request(number: u64, pull: Option<InteractionPull>, key: &str) -> RecordedJob {
+    let job = NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: Some(IssueNumber(number)),
+        }),
+        kind: Kind::Interaction(InteractionKind::ReviewRequest),
+        executor: Executor::Interactive,
+        requirements: json!({}),
+        payload: json!({}),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: Some(key.to_owned()),
+    };
+    let record = NewInteraction {
+        subject: json!({ "reviewer": "ada", "known_reviews": [] }),
+        pull,
+        ..NewInteraction::default()
+    };
+    RecordedJob {
+        job,
+        record: Some(record),
+    }
+}
+
+fn pull(number: u64) -> Option<InteractionPull> {
+    Some(InteractionPull {
+        repository: REPOSITORY.to_owned(),
+        number: PrNumber(number),
+    })
+}
+
+#[tokio::test]
+async fn a_review_request_s_record_names_its_pull_request_and_no_issue() {
+    let (_db, queue, admin) = setup().await;
+    let key = "review_request:o/code#12:ada";
+    let first = queue.coalesce(review_request(12, pull(12), key)).await;
+    let Ok(Coalesced::Inserted(job)) = first else {
+        panic!("the key is free: {first:?}");
+    };
+    let row = admin
+        .query_one(
+            "SELECT i.issue, i.repository, i.pull, j.work_item_id, j.issue \
+             FROM mintswarm.interactions i JOIN mintswarm.jobs j ON j.id = i.job_id",
+            &[],
+        )
+        .await
+        .expect("one record");
+    assert_eq!(row.get::<_, Option<i64>>(0), None);
+    assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some(REPOSITORY));
+    assert_eq!(row.get::<_, Option<i64>>(2), Some(12));
+    assert_eq!(row.get::<_, Option<i64>>(3), None);
+    assert_eq!(row.get::<_, Option<i64>>(4), Some(12));
+
+    let rows = listed(&queue, None).await.rows;
+    let [listed] = rows.as_slice() else {
+        panic!("one job: {rows:?}");
+    };
+    assert_eq!(listed.listed.job.id, job);
+    assert_eq!(
+        listed.listed.job.scope,
+        JobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: Some(IssueNumber(12)),
+        })
+    );
+    let record = listed.record.as_ref().expect("a record");
+    assert_eq!(record.issue, None);
+    assert_eq!(record.repository.as_deref(), Some(REPOSITORY));
+    assert_eq!(record.pull, Some(PrNumber(12)));
+
+    let project = ProjectId(PROJECT.into());
+    let open = queue
+        .review_requests_of_pull(&project, REPOSITORY, &PrNumber(12))
+        .await
+        .expect("the queue answers");
+    assert_eq!(
+        open,
+        [OpenReviewRequest {
+            job: job.clone(),
+            interaction: record.id.clone(),
+            subject: json!({ "reviewer": "ada", "known_reviews": [] }),
+        }]
+    );
+    for (repository, number) in [(REPOSITORY, 13), ("o/other", 12)] {
+        let none = queue
+            .review_requests_of_pull(&project, repository, &PrNumber(number))
+            .await
+            .expect("the queue answers");
+        assert!(none.is_empty(), "{repository}#{number}: {none:?}");
+    }
+
+    let rule = EndingRule {
+        ending: DeletionReason::Withdrawn,
+        reason: "the review request was removed".to_owned(),
+        extent: Extent::Item,
+    };
+    queue
+        .delete(vec![job.clone()], rule)
+        .await
+        .expect("the job is deleted");
+    let ended = queue
+        .interaction(&record.id)
+        .await
+        .expect("the queue answers")
+        .expect("the record stays");
+    let (_, outcome) = ended.ended.expect("an outcome");
+    assert_eq!(outcome.ending, InteractionEnding::Withdrawn);
+    assert!(
+        queue
+            .review_requests_of_pull(&project, REPOSITORY, &PrNumber(12))
+            .await
+            .expect("the queue answers")
+            .is_empty()
+    );
+    let again = queue.coalesce(review_request(12, pull(12), key)).await;
+    assert!(
+        matches!(&again, Ok(Coalesced::Inserted(new)) if *new != job),
+        "the key is free again: {again:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_record_with_no_work_item_needs_its_pull_request_and_asks_nothing() {
+    let (_db, queue, admin) = setup().await;
+    let ask = NewAsk {
+        kind: AskKind::QuestionSet,
+        job: JobId("4242".to_owned()),
+        attempt: AttemptId("attempt-1".to_owned()),
+        request_id: "0193d9a0-0000-7000-8000-000000000001".to_owned(),
+        agent: "planner".to_owned(),
+        request: json!({}),
+    };
+    let mut asking = review_request(12, pull(12), "k1");
+    if let Some(record) = asking.record.as_mut() {
+        record.ask = Some(ask);
+    }
+    let mut other_kind = review_request(12, pull(12), "k2");
+    other_kind.job.kind = Kind::Interaction(InteractionKind::Answer);
+    let mut item_with_pull =
+        interaction(3, InteractionKind::ReviewRequest, NewInteraction::default());
+    if let Some(record) = item_with_pull.record.as_mut() {
+        record.pull = pull(3);
+    }
+    for (what, job) in [
+        ("no pull request", review_request(12, None, "k3")),
+        ("another number", review_request(12, pull(13), "k4")),
+        ("an ask", asking),
+        ("another kind", other_kind),
+        ("a work item and a pull request", item_with_pull),
+    ] {
+        let refused = queue.insert(vec![job], Vec::new()).await;
+        assert!(
+            matches!(refused, Err(PgJobQueueError::KindScope(_))),
+            "{what}: {refused:?}"
+        );
+    }
+    assert!(record_ids(&admin).await.is_empty());
+}
+
+/// A record's pull, its ending and reason, and whether its job is still there.
+type Ended = (Option<i64>, Option<String>, Option<String>, bool);
+
+#[tokio::test]
+async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull_requests_jobs() {
+    let (_db, queue, admin) = setup().await;
+    insert(
+        &queue,
+        vec![
+            review_request(12, pull(12), "k1"),
+            interaction(3, InteractionKind::ReviewRequest, NewInteraction::default()),
+        ],
+    )
+    .await;
+    run_migration(&admin, REVIEW_REQUEST_KIND_DOWN).await;
+    let rows = admin
+        .query(
+            "SELECT i.pull, o.ending, o.reason, j.id IS NOT NULL \
+             FROM mintswarm.interactions i \
+             LEFT JOIN mintswarm.interaction_outcomes o ON o.interaction_id = i.interaction_id \
+             LEFT JOIN mintswarm.jobs j ON j.id = i.job_id ORDER BY i.job_id",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    let rows: Vec<Ended> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                Some(12),
+                Some("withdrawn".to_owned()),
+                Some("the review request service kind was reverted".to_owned()),
+                false
+            ),
+            (None, None, None, true),
+        ]
+    );
+    run_migration(&admin, REVIEW_REQUEST_KIND_UP).await;
+    queue.schema_ready().await.expect("the schema is ready");
 }

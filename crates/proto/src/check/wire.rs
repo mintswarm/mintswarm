@@ -18,7 +18,7 @@ use crate::runner::v1::{
     Credential, CredentialDenialReason, CredentialRequest, CredentialResponse, Directive,
     DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
     Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
-    InputRef, KeepRoundKind, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
+    InputRef, KeepRoundKind, LocationRole, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
     ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest, RegisterResponse,
     RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest, StatBlobsResponse, StepJob,
     StepKind, SuspendReason, assignment, claim_result, connect_request, connect_response,
@@ -263,9 +263,9 @@ fn permission_answer(at: &At<'_>, m: &PermissionAnswer) -> Checked {
     Ok(())
 }
 
-/// An item rule: a known kind and effect, and the target case its kind
-/// takes: a matcher for `prefix` and `exact`, a sha256 digest for `raw`.
-/// Returns the kind and the effect.
+/// An item rule: a known kind and effect, the target case its kind takes: a
+/// matcher for `prefix` and `exact`, a sha256 digest for `raw`, and a message
+/// only on a deny. Returns the kind and the effect.
 fn item_rule(at: &At<'_>, m: &ItemRule) -> Result<(ItemRuleKind, ItemRuleEffect), ReceiveError> {
     use item_rule::Target;
     let kind = at.required::<ItemRuleKind>("kind", m.kind)?;
@@ -279,6 +279,12 @@ fn item_rule(at: &At<'_>, m: &ItemRule) -> Result<(ItemRuleKind, ItemRuleEffect)
         (ItemRuleKind::Raw, Target::Digest(digest)) => target_at.sha256("digest", digest)?,
         (_, Target::Matcher(_)) => return Err(target_at.fail("matcher", Rule::CaseMismatch)),
         (_, Target::Digest(_)) => return Err(target_at.fail("digest", Rule::CaseMismatch)),
+    }
+    if let Some(message) = &m.message {
+        if effect != ItemRuleEffect::Deny {
+            return Err(at.fail("message", Rule::Exclusive));
+        }
+        at.text("message", message)?;
     }
     Ok((kind, effect))
 }
@@ -463,8 +469,8 @@ fn runner_event(at: &At<'_>, m: &RunnerEvent) -> Checked {
     }
 }
 
-/// A credential request: a target place, a whole fence when one is present,
-/// and an intention.
+/// A credential request: a target place, a location place naming a known
+/// role, a whole fence when one is present, and an intention.
 fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
     use credential_request::Binding;
     at.id("request_id", &m.request_id)?;
@@ -475,6 +481,11 @@ fn credential_request(at: &At<'_>, m: &CredentialRequest) -> Checked {
             target_at.child("place").repo_key("repo_key", key)?;
         }
         credential_target::Place::MemoryStore(_) => {}
+        credential_target::Place::Location(location) => {
+            target_at
+                .child("place.location")
+                .required::<LocationRole>("role", location.role)?;
+        }
     }
     if let Some(fence) = &m.fence {
         let at = at.child("fence");
@@ -636,7 +647,9 @@ fn permission_acknowledgement(at: &At<'_>, m: &PermissionAcknowledgement) -> Che
     at.id("request_id", &m.request_id)?;
     match at.present("result", &m.result)? {
         Result::Answer(answer) => permission_answer(&at.child("result.answer"), answer),
-        Result::JobOpened(opened) => at.child("result.job_opened").id("job_id", &opened.job_id),
+        Result::JobOpened(opened) => at
+            .child("result.job_opened")
+            .id("interaction_id", &opened.interaction_id),
     }
 }
 

@@ -1,17 +1,20 @@
 //! The credential handler: a runner's request for a credential for a target and an intention,
 //! answered from the project record with a bee installation token narrowed to the intention, or
-//! with the reason it is refused.
+//! with the reason it is refused, and the push check a fenced push to a code repository or a
+//! location goes through.
 
+use std::future::Future;
 use std::time::{Duration, UNIX_EPOCH};
 
+use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::{AppRole, ProjectRecord};
-use mintswarm_github::{Permissions, TokenClient};
+use mintswarm_github::{Permissions, TokenClient, Workflows};
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::runner::v1::credential_request::Binding;
 use mintswarm_proto::runner::v1::credential_target::Place;
 use mintswarm_proto::runner::v1::{
-    Credential, CredentialDenialReason, CredentialRequest, CredentialResponse, Denied,
-    credential_response,
+    Credential, CredentialDenialReason, CredentialFence, CredentialRequest, CredentialResponse,
+    Denied, LocationRole, PushBinding, credential_response,
 };
 use tracing::Instrument as _;
 
@@ -36,33 +39,114 @@ impl From<Result<TokenClient, MintError>> for BeeTokens {
     }
 }
 
-/// The answer to the credential request `request`, under its own `request_id`, for the project
-/// `record`, minted with `tokens`. The stream's receive check has already refused a request
-/// without a target, a place or an intention, or with a malformed repo key. The rules apply in
-/// this order:
+/// Keeps [`PushCheck`] implemented only in this crate's `runner_service`: by
+/// [`BundleBinding`](super::BundleBinding), and by the development service's
+/// [`Unchecked`](super::development::Unchecked).
+pub(super) mod sealed {
+    /// The supertrait no type outside `runner_service` can implement.
+    pub trait Sealed {}
+}
+
+/// Whether a fenced push to a code repository or a location changes `.github/workflows/`, or
+/// why it is refused. It is sealed: [`BundleBinding`](super::BundleBinding) is the authenticated check,
+/// and the development service's [`Unchecked`](super::development::Unchecked), which only that
+/// service can build, reads nothing.
 ///
-/// 1. A `repo_key` the record does not name, or a request with no place or no intention, is
-///    refused with `UNKNOWN_TARGET`; a `repo_key` the record names
+/// A generic caller goes through the public paths:
+///
+/// ```
+/// use mintswarm_core::runner_service::credential::{PushCheck, Refusal};
+/// use mintswarm_domain::ids::ProjectId;
+/// use mintswarm_github::Workflows;
+/// use mintswarm_proto::runner::v1::{CredentialFence, PushBinding};
+///
+/// async fn ask<P: PushCheck>(
+///     pushes: &P,
+///     project: &ProjectId,
+///     fence: &CredentialFence,
+///     push: &PushBinding,
+/// ) -> Result<Workflows, Refusal> {
+///     pushes.workflows(project, fence, push, "acme", "widgets").await
+/// }
+/// ```
+///
+/// and no type outside `runner_service` can implement it, every method written out:
+///
+/// ```compile_fail,E0277
+/// use std::future::Future;
+///
+/// use mintswarm_core::runner_service::credential::{PushCheck, Refusal};
+/// use mintswarm_domain::ids::ProjectId;
+/// use mintswarm_github::Workflows;
+/// use mintswarm_proto::runner::v1::{CredentialFence, PushBinding};
+///
+/// struct Skip;
+///
+/// impl PushCheck for Skip {
+///     fn workflows(
+///         &self,
+///         _project: &ProjectId,
+///         _fence: &CredentialFence,
+///         _push: &PushBinding,
+///         _owner: &str,
+///         _name: &str,
+///     ) -> impl Future<Output = Result<Workflows, Refusal>> + Send {
+///         async { Ok(Workflows::Changed) }
+///     }
+/// }
+/// ```
+pub trait PushCheck: sealed::Sealed + Send + Sync {
+    /// Whether the push `push` under `fence`, to the code repository or location repository
+    /// `owner/name` of project `project`, changes `.github/workflows/`, or why it is refused.
+    fn workflows(
+        &self,
+        project: &ProjectId,
+        fence: &CredentialFence,
+        push: &PushBinding,
+        owner: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Workflows, Refusal>> + Send;
+}
+
+/// The answer to the credential request `request`, under its own `request_id`, for the project
+/// `record`, minted with `tokens`, a fenced push to a code repository or a location checked by
+/// `pushes`. The stream's receive check has already refused a request without a target, a place
+/// or an intention, with a malformed repo key, or with a location naming no known role. The
+/// rules apply in this order:
+///
+/// 1. A `repo_key` the record does not name, a location naming no known role, or a request with
+///    no place or no intention, is refused with `UNKNOWN_TARGET`; a `repo_key` the record names
 ///    resolves to that code repository's host, repository and installation, as the memory store
-///    resolves to its own.
+///    resolves to its own and the definitions or settings location to its own, whether or not
+///    its repository is a code repository. A settings target always resolves, since the record
+///    always names a settings location, and a location's installation is always among the
+///    record's installations, since the record refuses one that is not.
 /// 2. A target that names no installation, or one that is not among the record's
 ///    installations on the target's host, is refused with `NO_INSTALLATION`.
 /// 3. An installation whose role is not `bee` (`keeper`, `sign-in` or none) is refused with
 ///    `POLICY`.
-/// 4. Otherwise a token is minted from that installation for the target's repository only,
-///    with [`Permissions::for_binding`] of the intention.
-/// 5. No token client, or a mint that failed before GitHub was reached
+/// 4. A push to a code repository or a location with a fence goes through `pushes`, once the
+///    plane has a bee token client (rule 6), and `pushes` answers whether it changes
+///    `.github/workflows/` or refuses it with its reason. A push without a fence, every push to the memory store, a
+///    fetch and an open pull request never reach it, and are found to change nothing.
+/// 5. Otherwise a token is minted from that installation for the target's repository only,
+///    with [`Permissions::for_binding`] of the intention and that finding, so only a push found
+///    to change `.github/workflows/` gets `workflows: write`.
+/// 6. No token client, or a mint that failed before GitHub was reached
 ///    ([`MintError::before_request`]), is refused with `UNAVAILABLE`; any other failed mint
 ///    with `HOST_REFUSED`.
-/// 6. A granted credential carries the token, its expiry and the permissions GitHub granted.
+/// 7. A granted credential carries the token, its expiry and the permissions GitHub granted.
 ///
-/// The request's fence and the bundle of a push are trusted and not checked. One `credential`
-/// span records the target, the intention and the outcome, `granted` or the refusal's reason,
-/// and nothing else; no token, request or reply is logged.
-pub async fn answer(
+/// The request's fence is still trusted: the stale-fence refusal belongs to the authenticated
+/// credential service. A fenced push to a code repository or a location goes through the push
+/// check, which in development mode reads no bundle. One `credential` span records the target,
+/// the intention and the outcome, `granted` or the refusal's reason, and nothing else; no token,
+/// request or reply is logged.
+pub async fn answer<P: PushCheck>(
     record: &ProjectRecord,
     request: &CredentialRequest,
     tokens: &BeeTokens,
+    pushes: &P,
 ) -> CredentialResponse {
     let place = request
         .target
@@ -74,9 +158,16 @@ pub async fn answer(
         intention = intention_name(request.binding.as_ref()),
         outcome = tracing::field::Empty,
     );
-    let result = resolve_and_mint(record, place, request.binding.as_ref(), tokens)
-        .instrument(span.clone())
-        .await;
+    let result = resolve_and_mint(
+        record,
+        place,
+        request.fence.as_ref(),
+        request.binding.as_ref(),
+        tokens,
+        pushes,
+    )
+    .instrument(span.clone())
+    .await;
     let outcome = match &result {
         Ok(_) => "granted",
         Err((reason, _)) => reason_name(*reason),
@@ -95,15 +186,17 @@ pub async fn answer(
 }
 
 /// A refusal's reason and its explanation.
-type Refusal = (CredentialDenialReason, String);
+pub type Refusal = (CredentialDenialReason, String);
 
-/// The credential the rules of [`answer`] grant for `place` and `binding`, or why they refuse
-/// it.
-async fn resolve_and_mint(
+/// The credential the rules of [`answer`] grant for `place`, `fence` and `binding`, or why they
+/// refuse it.
+async fn resolve_and_mint<P: PushCheck>(
     record: &ProjectRecord,
     place: Option<&Place>,
+    fence: Option<&CredentialFence>,
     binding: Option<&Binding>,
     tokens: &BeeTokens,
+    pushes: &P,
 ) -> Result<Credential, Refusal> {
     let refuse = |reason, detail: &str| Err((reason, detail.to_owned()));
     let (Some(place), Some(binding)) = (place, binding) else {
@@ -136,6 +229,23 @@ async fn resolve_and_mint(
                 store.host,
                 store.repository.as_str(),
                 store.installation_id.as_ref(),
+            )
+        }
+        Place::Location(target) => {
+            let location = match LocationRole::try_from(target.role) {
+                Ok(LocationRole::Definitions) => record.definitions(),
+                Ok(LocationRole::Settings) => record.settings(),
+                Ok(LocationRole::Unspecified) | Err(_) => {
+                    return refuse(
+                        CredentialDenialReason::UnknownTarget,
+                        "the location target names no known role",
+                    );
+                }
+            };
+            (
+                location.host,
+                location.repository.as_str(),
+                location.installation_id.as_ref(),
             )
         }
     };
@@ -171,7 +281,15 @@ async fn resolve_and_mint(
         }
     };
     let (owner, name) = repository.split_once('/').unwrap_or((repository, ""));
-    let permissions = Permissions::for_binding(binding);
+    let workflows = match (place, fence, binding) {
+        (Place::RepoKey(_) | Place::Location(_), Some(fence), Binding::Push(push)) => {
+            pushes
+                .workflows(record.id(), fence, push, owner, name)
+                .await?
+        }
+        _ => Workflows::Unchanged,
+    };
+    let permissions = Permissions::for_binding(binding, workflows);
     let token = client
         .token_for_installation(&installation.id, owner, name, &permissions)
         .await
@@ -193,12 +311,18 @@ async fn resolve_and_mint(
     })
 }
 
-/// The target as the span names it: `memory_store`, `repo_key:<key>`, or `none` when the
-/// request names no place.
+/// The target as the span names it: `memory_store`, `repo_key:<key>`, `location:definitions`,
+/// `location:settings`, `location:unknown` for a location naming no known role, or `none` when
+/// the request names no place.
 fn target_name(place: Option<&Place>) -> String {
     match place {
         Some(Place::RepoKey(key)) => format!("repo_key:{key}"),
         Some(Place::MemoryStore(_)) => "memory_store".to_owned(),
+        Some(Place::Location(target)) => match LocationRole::try_from(target.role) {
+            Ok(LocationRole::Definitions) => "location:definitions".to_owned(),
+            Ok(LocationRole::Settings) => "location:settings".to_owned(),
+            Ok(LocationRole::Unspecified) | Err(_) => "location:unknown".to_owned(),
+        },
         None => "none".to_owned(),
     }
 }

@@ -29,8 +29,8 @@ use mintswarm_proto::runner::v1::{
     GoAwayReason, Goodbye, GoodbyeReason, Harness, HeadPushed, HeadRecorded, Heartbeat,
     HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
     HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease,
-    LeaseState, LoadSummary, MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork,
-    OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
+    LeaseState, LoadSummary, LocationRole, LocationTarget, MemoryStoreLocation, MemoryStoreTarget,
+    NeedBlobs, NoWork, OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
     PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
     ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest, PutBlobResponse,
     Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository,
@@ -403,6 +403,7 @@ fn prefix_allow() -> ItemRule {
         kind: ItemRuleKind::Prefix.into(),
         target: Some(item_rule::Target::Matcher("cargo test".to_owned())),
         effect: ItemRuleEffect::Allow.into(),
+        message: None,
     }
 }
 
@@ -412,6 +413,7 @@ fn exact_rule(effect: ItemRuleEffect) -> ItemRule {
         kind: ItemRuleKind::Exact.into(),
         target: Some(item_rule::Target::Matcher("make check".to_owned())),
         effect: effect.into(),
+        message: None,
     }
 }
 
@@ -421,6 +423,7 @@ fn raw_deny() -> ItemRule {
         kind: ItemRuleKind::Raw.into(),
         target: Some(item_rule::Target::Digest(sha())),
         effect: ItemRuleEffect::Deny.into(),
+        message: None,
     }
 }
 
@@ -669,6 +672,15 @@ fn memory_store_target() -> Option<CredentialTarget> {
         place: Some(credential_target::Place::MemoryStore(MemoryStoreTarget {})),
     })
 }
+
+fn location_target(role: i32) -> Option<CredentialTarget> {
+    Some(CredentialTarget {
+        place: Some(credential_target::Place::Location(LocationTarget { role })),
+    })
+}
+
+/// Both known location roles, as their wire values.
+const LOCATION_ROLES: [LocationRole; 2] = [LocationRole::Definitions, LocationRole::Settings];
 
 fn fence() -> CredentialFence {
     CredentialFence {
@@ -1013,7 +1025,7 @@ fn every_response() -> Vec<ConnectResponse> {
                 request_id: "p1".to_owned(),
                 result: Some(permission_acknowledgement::Result::JobOpened(
                     PermissionJobOpened {
-                        job_id: "j9".to_owned(),
+                        interaction_id: "0194c1a2-0000-7000-8000-000000000009".to_owned(),
                     },
                 )),
             },
@@ -2489,6 +2501,28 @@ fn credential_request_without_target_is_missing() {
             ..valid.clone()
         };
         refused_request(m, "target.place.repo_key", Rule::InvalidRepoKey);
+        let m = CredentialRequest {
+            target: location_target(0),
+            ..valid.clone()
+        };
+        refused_request(m, "target.place.location.role", Rule::Unspecified);
+        let m = CredentialRequest {
+            target: location_target(9),
+            ..valid.clone()
+        };
+        refused_request(
+            m,
+            "target.place.location.role",
+            Rule::UnknownValue { raw: 9 },
+        );
+        for role in LOCATION_ROLES {
+            accepted(request(connect_request::Body::CredentialRequest(
+                CredentialRequest {
+                    target: location_target(role.into()),
+                    ..valid.clone()
+                },
+            )));
+        }
         accepted(request(connect_request::Body::CredentialRequest(
             CredentialRequest {
                 target: memory_store_target(),
@@ -2538,7 +2572,12 @@ fn credential_request_with_a_partial_fence_is_refused() {
 #[test]
 fn credential_request_without_a_fence_is_accepted() {
     for valid in credential_requests() {
-        for target in [repo_target("app"), memory_store_target()] {
+        for target in [
+            repo_target("app"),
+            memory_store_target(),
+            location_target(LocationRole::Definitions.into()),
+            location_target(LocationRole::Settings.into()),
+        ] {
             accepted(request(connect_request::Body::CredentialRequest(
                 CredentialRequest {
                     target,
@@ -3263,7 +3302,7 @@ fn a_permission_acknowledgement_is_an_answer_or_job_opened() {
     )));
     accepted(acknowledgement(Some(
         permission_acknowledgement::Result::JobOpened(PermissionJobOpened {
-            job_id: "j9".to_owned(),
+            interaction_id: "0194c1a2-0000-7000-8000-000000000009".to_owned(),
         }),
     )));
     refused(
@@ -3278,7 +3317,7 @@ fn a_permission_acknowledgement_is_an_answer_or_job_opened() {
         )))
         .receive(),
         RESPONSE,
-        "body.permission_acknowledgement.result.job_opened.job_id",
+        "body.permission_acknowledgement.result.job_opened.interaction_id",
         Rule::EmptyId,
     );
     refused(
@@ -3485,6 +3524,26 @@ fn a_stage_job_needs_its_policy_and_well_formed_item_rules() {
         }),
         "item_rules[0].target.digest",
         Rule::MalformedSha256,
+    );
+    accepted(stage(with_rule(ItemRule {
+        message: Some("use the gates instead".to_owned()),
+        ..raw_deny()
+    })));
+    refuses(
+        with_rule(ItemRule {
+            message: Some("go ahead".to_owned()),
+            ..prefix_allow()
+        }),
+        "item_rules[0].message",
+        Rule::Exclusive,
+    );
+    refuses(
+        with_rule(ItemRule {
+            message: Some(String::new()),
+            ..raw_deny()
+        }),
+        "item_rules[0].message",
+        Rule::Missing,
     );
 }
 

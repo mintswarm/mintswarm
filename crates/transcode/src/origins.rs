@@ -141,17 +141,22 @@ impl Refusal {
                 "the Origin is neither an allowed origin nor the listener's own",
             ),
         };
-        serde_json::json!({
-            "code": PERMISSION_DENIED,
-            "message": message,
-            "details": [{
-                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                "reason": reason,
-                "domain": ERROR_DOMAIN,
-                "metadata": {},
-            }],
-        })
+        permission_denied(reason, message)
     }
+}
+
+/// A `PERMISSION_DENIED` `google.rpc.Status` with an `ErrorInfo` of `reason`, as ProtoJSON.
+pub(crate) fn permission_denied(reason: &str, message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "code": PERMISSION_DENIED,
+        "message": message,
+        "details": [{
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": reason,
+            "domain": ERROR_DOMAIN,
+            "metadata": {},
+        }],
+    })
 }
 
 /// The rule every request is judged by, and the origins that get CORS headers.

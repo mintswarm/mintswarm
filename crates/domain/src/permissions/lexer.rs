@@ -10,7 +10,7 @@ use crate::names::named_enum;
 
 /// The reserved words of bash and zsh in command position, zsh's reserved builtins included.
 /// The others, `!`, `{`, `}`, `[[` and `]]`, are refused wherever they stand.
-const RESERVED: [&str; 28] = [
+pub(super) const RESERVED: [&str; 28] = [
     "case",
     "coproc",
     "declare",
