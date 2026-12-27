@@ -26,16 +26,17 @@
 //! that cannot be read, or is not the base64 of 32 bytes, stops it ([`ServeError::SecretStore`]).
 //!
 //! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
-//! `apps.keeper.private_key` names when [`needs_keeper`] holds, and the one
-//! `apps.bee.private_key` names when the settings hold `development_runner`, in one transaction
+//! `apps.keeper.private_key` names when there are projects and [`needs_keeper`] holds or
+//! `apps.keeper` is set ([`app_key_roles`]), and the one `apps.bee.private_key` names when the
+//! settings hold `development_runner`, in one transaction
 //! on a pool of its own. While the database cannot be reached it waits, with a `watch_log`
 //! `waiting_to_open` line whenever the failure's class changes, and a stop during the wait ends
 //! it with nothing bound. With neither entry to read it neither connects nor waits.
 //! [`load_keeper`] builds the keeper from its entry: the key, checked by signing an App JWT and
 //! then held in the process's memory only, mints as the App id `apps.keeper.id`. When the
 //! keeper's entry has no version, cannot be read or does not hold a key that signs, `serve` does
-//! not start ([`ServeError::Keeper`]); with no project that needs it, it starts without the
-//! keeper. No App key is read from a key store, and no App role config is read. The one keeper
+//! not start when a project needs the keeper ([`ServeError::Keeper`]); with no project that
+//! needs it, it starts without the keeper ([`build_keeper`]). No App key is read from a key store, and no App role config is read. The one keeper
 //! token client serves everything the plane reads and writes as the keeper, the tickets `IntakeService` files in each project's tracked repository
 //! included. Right after the keeper, [`github_login`] builds what the github login providers read
 //! GitHub with: the sign-in App's user-token client on `github.web` and `github.api`, and the
@@ -1581,6 +1582,45 @@ pub fn load_keeper(
     })
 }
 
+/// The App roles whose SecretStore entries `serve` reads at start for `config`: the keeper's
+/// when there are projects and either one needs the keeper ([`needs_keeper`]) or `apps.keeper`
+/// is set, and the bee's when `development_runner` is set. With none, `serve` neither connects
+/// nor waits for the App keys.
+pub fn app_key_roles(config: &PlaneConfig) -> Vec<AppRole> {
+    let keeper = !config.projects.is_empty()
+        && (needs_keeper(&config.projects) || config.apps.contains_key(&AppRole::Keeper));
+    [
+        (keeper, AppRole::Keeper),
+        (config.development_runner.is_some(), AppRole::Bee),
+    ]
+    .into_iter()
+    .filter_map(|(wanted, role)| wanted.then_some(role))
+    .collect()
+}
+
+/// The keeper `serve` holds for `config`, from `read`, the keeper's entry as [`read_app_keys`]
+/// read it, or `None` when it was not read. When [`needs_keeper`] holds, a keeper that cannot be
+/// built with [`load_keeper`] is refused; otherwise `serve` starts without it, as no project
+/// needs it, though a project's tracked repository, pins and state-sync use it when it builds.
+///
+/// # Errors
+///
+/// [`ServeError::Keeper`] when a project needs the keeper and it cannot be built.
+pub fn build_keeper(
+    config: &PlaneConfig,
+    read: Option<Result<SecretEntry, AppKeyError>>,
+) -> Result<Option<Keeper>, ServeError> {
+    let Some(read) = read else {
+        return Ok(None);
+    };
+    match load_keeper(&config.github.api, &config.apps, read) {
+        Ok(keeper) => Ok(Some(keeper)),
+        Err(error) if needs_keeper(&config.projects) => Err(ServeError::Keeper(error)),
+        // No project has a code repository, so nothing needs the keeper.
+        Err(_) => Ok(None),
+    }
+}
+
 /// Whether serving `projects` needs the keeper App: whether any of them has a code repository,
 /// whose settings, trust and tracker are read and written only through the keeper.
 pub fn needs_keeper(projects: &[ProjectRecord]) -> bool {
@@ -2029,9 +2069,11 @@ fn start_state_sync(
 /// has no `apps.sign-in.client_id` ([`check_github_login`]), builds the client of GitHub's status
 /// page from `config.github_status`, loads the webhook secret, and opens the SecretStore from
 /// `config.secret_store`, failing with [`ServeError::SecretStore`] when its key cannot be read.
-/// When a project needs the keeper, or the development runner is set, it then reads their App
-/// keys with [`read_app_keys`], waiting while the database cannot be reached, builds the keeper
-/// with [`load_keeper`], refusing to start with [`ServeError::Keeper`] when it cannot, and the
+/// It then reads the App keys [`app_key_roles`] names with [`read_app_keys`], the keeper's when
+/// there are projects and one needs the keeper or `apps.keeper` is set, the bee's when the
+/// development runner is set, waiting while the database cannot be reached, builds the keeper
+/// with [`build_keeper`], refusing to start with [`ServeError::Keeper`] when it cannot and a
+/// project needs it, and the
 /// bee's token client, reported unavailable when it cannot be built. It then builds the github
 /// login providers' clients with [`github_login`], opens the delivery log when one is set, binds the listen address
 /// and the API listener's and, when [`development_listen`] gives one, the development runner's,
@@ -2118,15 +2160,7 @@ async fn serve_plane(
     .map_err(ServeError::SecretStore)?;
     // Pinned once: the App keys' read, the start and the wait below all race it.
     tokio::pin!(stop);
-    // The keeper's entry when a project needs the keeper, and the bee's when the development
-    // runner mints with it; with neither, serve neither connects nor waits here.
-    let roles: Vec<AppRole> = [
-        (keeper_needed, AppRole::Keeper),
-        (config.development_runner.is_some(), AppRole::Bee),
-    ]
-    .into_iter()
-    .filter_map(|(wanted, role)| wanted.then_some(role))
-    .collect();
+    let roles = app_key_roles(&config);
     let mut keys = if roles.is_empty() {
         BTreeMap::new()
     } else {
@@ -2145,13 +2179,7 @@ async fn serve_plane(
             () = &mut stop => return Ok(()),
         }
     };
-    let keeper = match keys.remove(&AppRole::Keeper) {
-        Some(read) => {
-            Some(load_keeper(&config.github.api, &config.apps, read).map_err(ServeError::Keeper)?)
-        }
-        // No project has a code repository, so nothing reads or writes as the keeper.
-        None => None,
-    };
+    let keeper = build_keeper(&config, keys.remove(&AppRole::Keeper))?;
     let bee = keys.remove(&AppRole::Bee).map(|read| {
         let built = read.and_then(|entry| {
             let app = config

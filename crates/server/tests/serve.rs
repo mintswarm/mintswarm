@@ -37,9 +37,9 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    ApiListener, GitHubLoginError, Keeper, Lost, Report, ServeError, ServeSettings,
-    check_development_runner, check_github_login, development_listen, github_login, host,
-    host_when_open, load_keeper, needs_keeper, router, routes, run, spawn_trust,
+    ApiListener, GitHubLoginError, Keeper, Lost, Report, ServeError, ServeSettings, app_key_roles,
+    build_keeper, check_development_runner, check_github_login, development_listen, github_login,
+    host, host_when_open, load_keeper, needs_keeper, router, routes, run, spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -878,6 +878,87 @@ async fn the_loaded_keeper_mints_only_within_the_plane_permission_set_as_its_app
     assert_eq!(
         claims["iss"],
         serde_json::Value::from(support::KEEPER_APP_ID.to_string())
+    );
+}
+
+/// A project entry `gadgets` that tracks `acme/gadgets` and has no code repository, under
+/// `projects:`.
+const TRACKER_ONLY: &str = "projects:
+  - project_id: gadgets
+    repositories: []
+    trackers:
+      - tracker_key: acme--gadgets
+        repo: acme/gadgets
+        mapping: default
+    locations:
+      definitions:
+        repo: acme/gadgets
+        ref: main
+        path: .mintswarm
+      settings:
+        repo: acme/settings
+        ref: mintswarm-settings
+        path: ''
+    decision_tracker: acme--gadgets
+";
+
+/// Settings with an unreachable database, `projects` and `extra` appended.
+fn config_with(projects: &str, extra: &str) -> mintswarm_config::PlaneConfig {
+    load_plane_config(
+        &format!(
+            "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{projects}{extra}"
+        ),
+        |_| None,
+    )
+    .expect("the settings load")
+}
+
+#[test]
+fn the_keepers_entry_is_read_with_projects_that_need_it_or_name_it() {
+    assert!(app_key_roles(&config_with("", &support::apps_yaml(true))).is_empty());
+    assert_eq!(app_key_roles(&widgets_config("")), [AppRole::Keeper]);
+    assert!(app_key_roles(&config_with(TRACKER_ONLY, "")).is_empty());
+    assert_eq!(
+        app_key_roles(&config_with(TRACKER_ONLY, &support::apps_yaml(false))),
+        [AppRole::Keeper]
+    );
+    assert_eq!(
+        app_key_roles(&widgets_config(&format!(
+            "{}development_runner:\n  listen: 127.0.0.1:7443\n  project_id: widgets\n",
+            support::apps_yaml(true)
+        ))),
+        [AppRole::Keeper, AppRole::Bee]
+    );
+}
+
+#[test]
+fn a_tracker_only_project_gets_the_keeper_from_a_good_entry_and_starts_without_a_bad_one() {
+    let config = config_with(TRACKER_ONLY, &support::apps_yaml(false));
+    let keeper = build_keeper(
+        &config,
+        Some(Ok(support::secret_entry(support::private_key()))),
+    )
+    .expect("nothing to refuse")
+    .expect("the keeper is built");
+    assert_eq!(keeper.app_id, support::KEEPER_APP_ID);
+    assert_eq!(keeper.bot, Login("mintswarm-dev-keeper[bot]".to_owned()));
+    let without = build_keeper(
+        &config,
+        Some(Ok(support::secret_entry(b"not a private key"))),
+    )
+    .expect("no project needs the keeper");
+    assert!(without.is_none());
+    assert!(build_keeper(&config, None).expect("nothing read").is_none());
+
+    let needed = widgets_config(&support::apps_yaml(false));
+    let error = build_keeper(
+        &needed,
+        Some(Ok(support::secret_entry(b"not a private key"))),
+    )
+    .expect_err("a project needs the keeper");
+    assert!(
+        matches!(error, ServeError::Keeper(AppKeyError::KeyCheck { .. })),
+        "{error:?}"
     );
 }
 
