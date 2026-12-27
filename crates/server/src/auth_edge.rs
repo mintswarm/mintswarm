@@ -7,7 +7,8 @@
 //!   `return_to`, setting the pre-session cookie.
 //! - `GET /auth/github/callback` completes GitHub's redirect: `302` to the public origin followed
 //!   by the stored `return_to`, never a value from the callback, clearing the pre-session cookie
-//!   and setting the session cookie.
+//!   and setting the session cookie. A `purpose=link` flow's callback links the signed-in
+//!   identity and sets no session cookie: it only clears the pre-session cookie.
 //! - `POST /auth/github/device/poll` polls the web device fallback: `{"state":"pending",…}` with
 //!   the user code, or `{"state":"signed_in"}`, setting the session cookie.
 //! - `POST /auth/logout` revokes the session cookie's session and clears the cookie.
@@ -37,8 +38,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use mintswarm_core::auth_service::web::{
-    CSRF_HEADER, CallbackRequest, CookieNames, DevicePoll, SignedIn, StartRequest, WebRefusal,
-    WebSignIn,
+    CSRF_HEADER, CallbackOutcome, CallbackRequest, CookieNames, DevicePoll, SignedIn, StartRequest,
+    WebRefusal, WebSignIn,
 };
 use mintswarm_transcode::{AllowedOrigin, only_cookie};
 use serde::Deserialize;
@@ -209,12 +210,20 @@ async fn callback(
         })
         .await;
     match signed {
-        Ok(signed) => {
+        Ok(CallbackOutcome::SignedIn(signed)) => {
             let mut response = match redirect(&signed.location) {
                 Ok(response) => response,
                 Err(refused) => return refusal(&refused),
             };
             signed_in(&mut response, &edge.names, &signed);
+            response
+        }
+        Ok(CallbackOutcome::Linked { location }) => {
+            let mut response = match redirect(&location) {
+                Ok(response) => response,
+                Err(refused) => return refusal(&refused),
+            };
+            set_cookie(&mut response, &cleared(edge.names.pre_session, "/auth/"));
             response
         }
         Err(refused) => refusal(&refused),

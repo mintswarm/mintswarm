@@ -13,7 +13,8 @@
 //!   GitHub fails, after a grant with a new login needed, and otherwise the session, opened in
 //!   the transaction that deletes the device login. A device login of the `web` client kind,
 //!   which the HTTP edge's web device fallback starts, is `NOT_FOUND` here: only the edge's poll
-//!   route completes one. `CompleteLogin` refuses a bad client kind, an unknown
+//!   route completes one. So is a device login paired with a pre-session, a device-flow link's,
+//!   before any GitHub call: a link handle never opens a session. `CompleteLogin` refuses a bad client kind, an unknown
 //!   provider and the wrong credentials case with `INVALID_ARGUMENT`; refused credentials are
 //!   `UNAUTHENTICATED` and a refused login `PERMISSION_DENIED`. It then finds or creates the
 //!   login binding and its identity, refuses a disabled identity with `PERMISSION_DENIED`, mints
@@ -25,16 +26,46 @@
 //!   that are still valid, newest first, with `current` on the caller's own. `RevokeSession` is
 //!   `NOT_FOUND` for an unknown session or another identity's. `Logout` revokes the caller's
 //!   session.
+//! - **The link at login.** When the plane serves links ([`AuthServiceImpl::with_links`]), a
+//!   github login creates or refreshes the identity's GitHub link with the login's token pair,
+//!   in the transaction that opens the session, after the identity is found or created. A
+//!   refusal, the identity linked to another GitHub account or the account linked to another
+//!   identity, is logged and stores nothing, and the session opens all the same. A login makes
+//!   at most three passes: the first; one retry, shared by a login binding conflict and a link
+//!   conflict, which still writes the link, a second conflict of either kind being
+//!   `UNAVAILABLE`; and, after any other failure of the link write, which is logged, one pass
+//!   that opens the session without it.
 //! - **Links.** `BeginLink`, `PollDeviceLink`, `CompleteLink`, `Unlink` and `GetLink` call the
-//!   session check, then answer `UNIMPLEMENTED`: the GitHub link is not served yet.
+//!   session check first.
+//!   - `BeginLink` refuses a non-interactive session with `PERMISSION_DENIED`, a `client_kind`
+//!     other than `cli` or `console_mcp` with `INVALID_ARGUMENT`, and a plane that serves no
+//!     links, or no github provider for the session, with `FAILED_PRECONDITION`. It sweeps the
+//!     used and expired pre-sessions, stores a pre-session of purpose `link` bound to the
+//!     caller's session, keyed by the hash of a fresh handle, and starts the device flow with
+//!     that handle, answering the `device` case with no description.
+//!   - `PollDeviceLink` is `NOT_FOUND` for a handle without a live link pre-session of the
+//!     caller's session, and pending while GitHub is. Once GitHub grants it reads `GET /user`,
+//!     then in one transaction uses the pre-session, deletes the device login and writes the
+//!     link, running that transaction once more after a link conflict. A refusal or a failure
+//!     after the grant deletes the device login and the pre-session: `PERMISSION_DENIED` for a
+//!     GitHub user id other than the link's (the same-account check), `ALREADY_EXISTS` for an
+//!     account linked to another identity, `UNAVAILABLE` otherwise.
+//!   - `CompleteLink` is `FAILED_PRECONDITION`: a link completes by device flow or through the
+//!     HTTP edge.
+//!   - `GetLink` gives the caller's link's state, login and GitHub user id, unset when there is
+//!     none, and never a token.
+//!   - `Unlink` deletes the caller's link and its SecretStore entry in one transaction, then
+//!     revokes the grant at best effort; a plane that serves no links is `FAILED_PRECONDITION`.
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
 //! login provider in `auth_service/providers.rs`, the github login provider in
-//! `auth_service/github.rs`, the RepoRole cache in `auth_service/repo_roles.rs`, and the HTTP
-//! edge's web sign-in flows in `auth_service/web.rs` ([`web::WebSignIn`]).
+//! `auth_service/github.rs`, the GitHub link in `auth_service/links.rs`, the RepoRole cache in
+//! `auth_service/repo_roles.rs`, and the HTTP edge's web sign-in flows in `auth_service/web.rs`
+//! ([`web::WebSignIn`]).
 
 mod check;
 mod github;
+mod links;
 mod providers;
 pub mod repo_roles;
 pub mod web;
@@ -51,16 +82,18 @@ use mintswarm_domain::auth::{
     ClientKindName, GitHubSessionFacts, Identity, LoginBinding, PreSessionPurpose, Session,
     TokenHash, absolute_expiry,
 };
-use mintswarm_domain::ids::{IdentityId, ProviderId, SessionId};
+use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId, SessionId};
+use mintswarm_github::UserTokens;
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
 use mintswarm_proto::auth::v1::{
     BeginLinkRequest, BeginLinkResponse, BeginLoginRequest, BeginLoginResponse, ClientKind,
     CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
-    DevicePending, GetLinkRequest, GetLinkResponse, GetSessionRequest, GetSessionResponse,
-    ListProvidersRequest, ListProvidersResponse, ListSessionsRequest, ListSessionsResponse,
-    LogoutRequest, LogoutResponse, PollDeviceLinkRequest, PollDeviceLinkResponse,
-    PollDeviceLoginRequest, PollDeviceLoginResponse, RevokeSessionRequest, RevokeSessionResponse,
-    SessionGrant, UnlinkRequest, UnlinkResponse, poll_device_login_response,
+    DeviceChallenge, DevicePending, GetLinkRequest, GetLinkResponse, GetSessionRequest,
+    GetSessionResponse, ListProvidersRequest, ListProvidersResponse, ListSessionsRequest,
+    ListSessionsResponse, LogoutRequest, LogoutResponse, PollDeviceLinkRequest,
+    PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse, RevokeSessionRequest,
+    RevokeSessionResponse, SessionGrant, UnlinkRequest, UnlinkResponse, begin_link_response,
+    poll_device_link_response, poll_device_login_response,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types;
@@ -70,8 +103,10 @@ use uuid::Uuid;
 
 pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
 pub use github::{
-    AdmittedLogin, DevicePollError, DevicePollOutcome, DeviceStarted, GitHubLogin, GitHubProvider,
+    AdmittedLogin, DevicePollError, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin,
+    GitHubProvider, GrantedLogin, GrantedPoll,
 };
+pub use links::GitHubLinks;
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 
 use crate::auth_store::{
@@ -89,12 +124,14 @@ pub struct AuthServiceImpl {
     check: SessionCheck,
     clock: Clock,
     random: SystemRandom,
+    links: Option<Arc<GitHubLinks>>,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthServiceImpl")
             .field("providers", &self.providers)
+            .field("links", &self.links)
             .finish_non_exhaustive()
     }
 }
@@ -135,7 +172,16 @@ impl AuthServiceImpl {
             providers,
             clock,
             random: SystemRandom::new(),
+            links: None,
         }
+    }
+
+    /// The service serving the GitHub link over `links`: a github login then creates or
+    /// refreshes the link, and the link RPCs are served.
+    #[must_use]
+    pub fn with_links(mut self, links: GitHubLinks) -> Self {
+        self.links = Some(Arc::new(links));
+        self
     }
 
     /// The session check the service's guarded RPCs call, for other services to share.
@@ -156,7 +202,8 @@ impl AuthServiceImpl {
     /// that device login in the same transaction, and a device login already gone is
     /// `NOT_FOUND`. With a pre-session's key hash, it uses that device-fallback pre-session in
     /// the same transaction too, and one that is gone, used, expired or of another purpose is
-    /// `NOT_FOUND`.
+    /// `NOT_FOUND`. With links served, a github login's token pair is kept in the identity's
+    /// link in the same transaction, as the module docs say.
     async fn open_session(
         &self,
         provider: &ServedProvider,
@@ -169,13 +216,26 @@ impl AuthServiceImpl {
             github,
             device,
             pre_session,
+            tokens,
         } = login;
         let provider_id = provider.id().clone();
         let limits = self.providers.limits(&provider_id).unwrap_or_default();
         let token = mint_token(&self.random)
             .map_err(|_| Status::internal("no random session token could be made"))?;
-        // One retry: a concurrent first login may create the binding first.
-        for attempt in 0..2 {
+        // What the link write keeps, while it is still tried.
+        let mut linking = match (&self.links, &github, tokens) {
+            (Some(links), Some(facts), Some(tokens)) => Some((links, facts, tokens)),
+            _ => None,
+        };
+        // One retry, shared by a concurrent first login creating the binding first and a
+        // concurrent first link; and one pass without the link after the link write failed.
+        let mut retried = false;
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            if passes > 3 {
+                return Err(retry_spent());
+            }
             let now = (self.clock)();
             let tx = PgTx::begin(&self.pool)
                 .await
@@ -209,8 +269,12 @@ impl AuthServiceImpl {
             }
             let identity = match bound_identity(&tx, &provider_id, subject, now).await {
                 Ok(identity) => identity,
-                Err(AuthStoreError::Conflict(Uniqueness::Binding)) if attempt == 0 => {
+                Err(AuthStoreError::Conflict(Uniqueness::Binding)) => {
                     let _ = tx.rollback().await;
+                    if retried {
+                        return Err(retry_spent());
+                    }
+                    retried = true;
                     continue;
                 }
                 Err(error) => {
@@ -221,6 +285,47 @@ impl AuthServiceImpl {
             if identity.disabled {
                 let _ = tx.rollback().await;
                 return Err(Status::permission_denied("the identity is disabled"));
+            }
+            if let Some((links, facts, tokens)) = linking {
+                let written = links
+                    .store_link(
+                        &tx,
+                        &identity.id,
+                        facts.user.clone(),
+                        &facts.login,
+                        tokens,
+                        now,
+                    )
+                    .await;
+                match written {
+                    Ok(links::LinkOutcome::Stored(_)) => {}
+                    Ok(refusal) => {
+                        // A link problem never keeps a person out of read-only use.
+                        tracing::warn!(
+                            identity = %identity.id.0,
+                            refusal = ?refusal,
+                            "a login's GitHub link is refused, and the session opens without it"
+                        );
+                    }
+                    Err(error) if links::is_link_conflict(&error) => {
+                        let _ = tx.rollback().await;
+                        if retried {
+                            return Err(retry_spent());
+                        }
+                        retried = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = tx.rollback().await;
+                        tracing::warn!(
+                            identity = %identity.id.0,
+                            error = %error,
+                            "a login's GitHub link could not be written, and the session opens without it"
+                        );
+                        linking = None;
+                        continue;
+                    }
+                }
             }
             let interactive = provider.interactive();
             let session = Session {
@@ -254,15 +359,13 @@ impl AuthServiceImpl {
                 idle_limit: Some(proto_duration(session.idle_limit)),
             });
         }
-        Err(Status::unavailable(
-            "the login binding changed during the login; try again",
-        ))
     }
 }
 
 /// What a session is opened for: the login's client kind, host and verified subject, a github
-/// session's admission facts, the device login's handle hash for a device-flow login, and the
-/// pre-session's key hash for the web device fallback.
+/// session's admission facts, the device login's handle hash for a device-flow login, the
+/// pre-session's key hash for the web device fallback, and a github login's token pair, which
+/// the GitHub link keeps.
 struct OpenedLogin<'a> {
     client_kind: ClientKindName,
     host: &'a str,
@@ -270,6 +373,12 @@ struct OpenedLogin<'a> {
     github: Option<GitHubSessionFacts>,
     device: Option<&'a TokenHash>,
     pre_session: Option<&'a TokenHash>,
+    tokens: Option<&'a UserTokens>,
+}
+
+/// The `UNAVAILABLE` status of a login whose one retry was spent.
+fn retry_spent() -> Status {
+    Status::unavailable("the login binding or GitHub link changed during the login; try again")
 }
 
 /// The `NOT_FOUND` status of a device-flow handle that is unknown, expired or spent.
@@ -420,9 +529,9 @@ fn proto_session(session: &Session, current: bool) -> mintswarm_proto::auth::v1:
     }
 }
 
-/// The `UNIMPLEMENTED` status of a link RPC.
+/// The `FAILED_PRECONDITION` status of a link RPC on a plane that serves no links.
 fn links_not_served() -> Status {
-    Status::unimplemented("GitHub links are not served yet")
+    Status::failed_precondition("the plane does not serve GitHub links")
 }
 
 #[tonic::async_trait]
@@ -465,21 +574,26 @@ impl AuthService for AuthServiceImpl {
         let tx = PgTx::begin(&self.pool)
             .await
             .map_err(|_| database_unavailable())?;
-        let found = device_logins::find(&tx, &hash).await;
+        let found = async {
+            let device = device_logins::find(&tx, &hash).await?;
+            let paired = pre_sessions::find(&tx, &hash).await?;
+            Ok::<_, AuthStoreError>((device, paired))
+        }
+        .await;
         // A read-only transaction: a failed rollback closes the connection, and nothing is lost.
         let _ = tx.rollback().await;
-        let stored = found
-            .map_err(|error| store_status(&error))?
-            .ok_or_else(device_not_found)?;
-        // Only the HTTP edge's poll route completes a web device login.
-        if stored.client_kind.0 == ClientKind::Web.as_str_name() {
+        let (stored, paired) = found.map_err(|error| store_status(&error))?;
+        let stored = stored.ok_or_else(device_not_found)?;
+        // Only the HTTP edge's poll route completes a web device login, and only
+        // `PollDeviceLink` a device link's: a handle paired with a pre-session opens no session.
+        if stored.client_kind.0 == ClientKind::Web.as_str_name() || paired.is_some() {
             return Err(device_not_found());
         }
         let Some(provider @ ServedProvider::GitHub(github)) = self.providers.get(&stored.provider)
         else {
             return Err(device_not_found());
         };
-        let (admitted, handle_hash) = match github.poll(&stored, &handle).await {
+        let (admitted, tokens, handle_hash) = match github.poll(&stored, &handle).await {
             Ok(DevicePollOutcome::Pending) => {
                 return Ok(Response::new(PollDeviceLoginResponse {
                     result: Some(poll_device_login_response::Result::Pending(
@@ -487,10 +601,14 @@ impl AuthService for AuthServiceImpl {
                     )),
                 }));
             }
-            Ok(DevicePollOutcome::Granted {
-                admitted,
-                handle_hash,
-            }) => (admitted, handle_hash),
+            Ok(DevicePollOutcome::Granted(granted)) => {
+                let GrantedPoll {
+                    admitted,
+                    tokens,
+                    handle_hash,
+                } = *granted;
+                (admitted, tokens, handle_hash)
+            }
             Err(DevicePollError::NotFound) => return Err(device_not_found()),
             Err(DevicePollError::Login(error)) => return Err(poll_refused(&error)),
         };
@@ -504,9 +622,11 @@ impl AuthService for AuthServiceImpl {
                     github: Some(admitted.facts.clone()),
                     device: Some(&handle_hash),
                     pre_session: None,
+                    tokens: Some(&tokens),
                 },
             )
             .await;
+        drop(tokens);
         if opened.is_err() {
             // GitHub has spent the device code, so the device login goes whatever happened.
             github.forget_device_login(&handle_hash).await;
@@ -544,6 +664,7 @@ impl AuthService for AuthServiceImpl {
                     github: None,
                     device: None,
                     pre_session: None,
+                    tokens: None,
                 },
             )
             .await?;
@@ -638,16 +759,146 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<BeginLinkRequest>,
     ) -> Result<Response<BeginLinkResponse>, Status> {
-        self.check.authenticate(request.metadata()).await?;
-        Err(links_not_served())
+        let caller = self.check.authenticate(request.metadata()).await?;
+        if !caller.session.interactive {
+            return Err(Status::permission_denied(
+                "a non-interactive session cannot link a GitHub account",
+            ));
+        }
+        let request = request.into_inner();
+        client_kind_name(request.client_kind)?;
+        let client_kind = ClientKind::try_from(request.client_kind)
+            .map_err(|_| Status::invalid_argument("the client kind must be cli or console_mcp"))?;
+        if self.links.is_none() {
+            return Err(links_not_served());
+        }
+        let github = self.link_provider(&caller.session.provider)?;
+        let now = (self.clock)();
+        let handle = mint_token(&self.random)
+            .map_err(|_| Status::internal("no random handle could be made"))?;
+        let pre_session = mintswarm_domain::auth::PreSession {
+            cookie_hash: TokenHash::of(handle.as_bytes()),
+            provider: github.id().clone(),
+            purpose: PreSessionPurpose::Link,
+            state: None,
+            pkce_verifier: None,
+            nonce: None,
+            return_to: None,
+            session: Some(caller.session.id.clone()),
+            created_at: now,
+            used_at: None,
+        };
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|_| database_unavailable())?;
+        let stored = async {
+            pre_sessions::delete_expired(&tx, now).await?;
+            pre_sessions::insert(&tx, &pre_session).await
+        }
+        .await;
+        if let Err(error) = stored {
+            let _ = tx.rollback().await;
+            return Err(store_status(&error));
+        }
+        tx.commit().await.map_err(|_| database_unavailable())?;
+        let host = Some(request.host).filter(|host| !host.is_empty());
+        let started = github
+            .begin_link_device(&handle, client_kind, host)
+            .await
+            .map_err(|error| login_refused(&error))?;
+        Ok(Response::new(BeginLinkResponse {
+            start: Some(begin_link_response::Start::Device(DeviceChallenge {
+                user_code: started.user_code,
+                verification_url: started.verification_uri,
+                interval: Some(
+                    prost_types::Duration::try_from(started.interval).unwrap_or_default(),
+                ),
+                expires_at: Some(prost_types::Timestamp::from(started.expires_at)),
+                handle: Some(Secret { value: handle }),
+                description: String::new(),
+            })),
+        }))
     }
 
     async fn poll_device_link(
         &self,
         request: Request<PollDeviceLinkRequest>,
     ) -> Result<Response<PollDeviceLinkResponse>, Status> {
-        self.check.authenticate(request.metadata()).await?;
-        Err(links_not_served())
+        let caller = self.check.authenticate(request.metadata()).await?;
+        let handle = request
+            .into_inner()
+            .handle
+            .map(|handle| handle.value)
+            .unwrap_or_default();
+        if handle.is_empty() {
+            return Err(device_not_found());
+        }
+        let Some(links) = &self.links else {
+            return Err(links_not_served());
+        };
+        let hash = TokenHash::of(handle.as_bytes());
+        let now = (self.clock)();
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|_| database_unavailable())?;
+        let found = async {
+            let paired = pre_sessions::find(&tx, &hash).await?;
+            let device = device_logins::find(&tx, &hash).await?;
+            Ok::<_, AuthStoreError>((paired, device))
+        }
+        .await;
+        // A read-only transaction: a failed rollback closes the connection, and nothing is lost.
+        let _ = tx.rollback().await;
+        let (paired, device) = found.map_err(|error| store_status(&error))?;
+        let (Some(paired), Some(device)) = (paired, device) else {
+            return Err(device_not_found());
+        };
+        if paired.purpose != PreSessionPurpose::Link
+            || paired.check(now).is_err()
+            || paired.session.as_ref() != Some(&caller.session.id)
+            || paired.state.is_some()
+            || device.provider != paired.provider
+        {
+            return Err(device_not_found());
+        }
+        let Some(ServedProvider::GitHub(github)) = self.providers.get(&device.provider) else {
+            return Err(device_not_found());
+        };
+        let (tokens, handle_hash) = match github.poll_tokens(&device, &handle).await {
+            Ok(DeviceTokens::Pending) => {
+                return Ok(Response::new(PollDeviceLinkResponse {
+                    result: Some(poll_device_link_response::Result::Pending(DevicePending {})),
+                }));
+            }
+            Ok(DeviceTokens::Granted {
+                tokens,
+                handle_hash,
+            }) => (tokens, handle_hash),
+            Err(DevicePollError::NotFound) => return Err(device_not_found()),
+            Err(DevicePollError::Login(error)) => return Err(poll_refused(&error)),
+        };
+        let linked = self
+            .link_granted(
+                links,
+                github,
+                &caller.identity.id,
+                &hash,
+                &handle_hash,
+                &tokens,
+            )
+            .await;
+        drop(tokens);
+        match linked {
+            Ok(link) => Ok(Response::new(PollDeviceLinkResponse {
+                result: Some(poll_device_link_response::Result::Link(link)),
+            })),
+            Err(status) => {
+                // GitHub has spent the device code, so the device login and its pre-session go
+                // whatever happened.
+                self.forget_link_flow(&hash, &handle_hash).await;
+                Err(status)
+            }
+        }
     }
 
     async fn complete_link(
@@ -655,22 +906,169 @@ impl AuthService for AuthServiceImpl {
         request: Request<CompleteLinkRequest>,
     ) -> Result<Response<CompleteLinkResponse>, Status> {
         self.check.authenticate(request.metadata()).await?;
-        Err(links_not_served())
+        Err(Status::failed_precondition(
+            "a link completes by device flow or through the HTTP edge, not with a loopback redirect",
+        ))
     }
 
     async fn unlink(
         &self,
         request: Request<UnlinkRequest>,
     ) -> Result<Response<UnlinkResponse>, Status> {
-        self.check.authenticate(request.metadata()).await?;
-        Err(links_not_served())
+        let caller = self.check.authenticate(request.metadata()).await?;
+        let Some(links) = &self.links else {
+            return Err(links_not_served());
+        };
+        links.unlink(&self.pool, &caller.identity.id).await?;
+        Ok(Response::new(UnlinkResponse {}))
     }
 
     async fn get_link(
         &self,
         request: Request<GetLinkRequest>,
     ) -> Result<Response<GetLinkResponse>, Status> {
-        self.check.authenticate(request.metadata()).await?;
-        Err(links_not_served())
+        let caller = self.check.authenticate(request.metadata()).await?;
+        let link = match &self.links {
+            Some(links) => links.get_link(&self.pool, &caller.identity.id).await?,
+            None => None,
+        };
+        Ok(Response::new(GetLinkResponse { link }))
+    }
+}
+
+impl AuthServiceImpl {
+    /// The github provider a session of `provider` links through: that provider when it is a
+    /// served github one, or else the single github provider served.
+    fn link_provider(&self, provider: &ProviderId) -> Result<&GitHubProvider, Status> {
+        if let Some(ServedProvider::GitHub(github)) = self.providers.get(provider) {
+            return Ok(github);
+        }
+        let mut served = self.providers.list().into_iter().filter_map(|listed| {
+            match self.providers.get(&ProviderId(listed.id)) {
+                Some(ServedProvider::GitHub(github)) => Some(github),
+                _ => None,
+            }
+        });
+        match (served.next(), served.next()) {
+            (Some(github), None) => Ok(github),
+            _ => Err(Status::failed_precondition(
+                "no single github login provider is served to link through",
+            )),
+        }
+    }
+
+    /// Links `identity` with the granted `tokens` of the device link whose pre-session key hash
+    /// is `hash` and device login handle hash `handle_hash`: `GET /user` outside any
+    /// transaction, then one transaction that uses the pre-session, deletes the device login and
+    /// writes the link, run once more after a link conflict.
+    async fn link_granted(
+        &self,
+        links: &GitHubLinks,
+        github: &GitHubProvider,
+        identity: &IdentityId,
+        hash: &TokenHash,
+        handle_hash: &TokenHash,
+        tokens: &UserTokens,
+    ) -> Result<mintswarm_proto::auth::v1::Link, Status> {
+        let after_grant = || {
+            Status::unavailable(
+                "GitHub could not be read after the link was granted; begin a new link",
+            )
+        };
+        let user = github
+            .login()
+            .users
+            .user(tokens.access())
+            .await
+            .map_err(|_| after_grant())?;
+        let user_id = i64::try_from(user.id).map_err(|_| after_grant())?;
+        for attempt in 0..2 {
+            let now = (self.clock)();
+            let tx = PgTx::begin(&self.pool)
+                .await
+                .map_err(|_| database_unavailable())?;
+            let used = async {
+                let taken = match pre_sessions::consume(&tx, hash, now).await? {
+                    Consumed::Taken(taken) => taken.purpose == PreSessionPurpose::Link,
+                    Consumed::Refused(_) | Consumed::Missing => false,
+                };
+                Ok::<_, AuthStoreError>(
+                    taken && device_logins::consume(&tx, handle_hash).await?.is_some(),
+                )
+            }
+            .await;
+            match used {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = tx.rollback().await;
+                    return Err(device_not_found());
+                }
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(store_status(&error));
+                }
+            }
+            let written = links
+                .store_link(
+                    &tx,
+                    identity,
+                    GitHubUserId(user_id),
+                    &user.login.0,
+                    tokens,
+                    now,
+                )
+                .await;
+            match written {
+                Ok(links::LinkOutcome::Stored(link)) => {
+                    tx.commit().await.map_err(|_| database_unavailable())?;
+                    return Ok(links::proto_link(&link));
+                }
+                Ok(refusal) => {
+                    let _ = tx.rollback().await;
+                    return Err(links::link_status(Ok(&refusal)));
+                }
+                Err(error) if links::is_link_conflict(&error) && attempt == 0 => {
+                    let _ = tx.rollback().await;
+                }
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(links::link_status(Err(&error)));
+                }
+            }
+        }
+        Err(links::link_changed())
+    }
+
+    /// Deletes the device login of `handle_hash` and the pre-session of `hash`, as far as the
+    /// database allows: what stays is swept once expired.
+    async fn forget_link_flow(&self, hash: &TokenHash, handle_hash: &TokenHash) {
+        let warn = |error: &dyn std::fmt::Display| {
+            tracing::warn!(
+                error = %error,
+                "a device link's device login and pre-session could not be deleted; the sweep \
+                 deletes them once expired"
+            );
+        };
+        let tx = match PgTx::begin(&self.pool).await {
+            Ok(tx) => tx,
+            Err(error) => return warn(&error),
+        };
+        let forgotten = async {
+            device_logins::delete(&tx, handle_hash).await?;
+            pre_sessions::delete(&tx, hash).await
+        }
+        .await;
+        match forgotten {
+            Ok(_) => {
+                if let Err(error) = tx.commit().await {
+                    warn(&error);
+                }
+            }
+            Err(error) => {
+                warn(&error);
+                // The transaction has already failed: a failed rollback closes the connection.
+                let _ = tx.rollback().await;
+            }
+        }
     }
 }

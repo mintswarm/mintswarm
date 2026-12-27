@@ -1,7 +1,8 @@
 //! The Postgres SecretStore in its caller's `PgTx`: the migration creating `secret_versions`, a
 //! write that rolls back, is dropped or commits with its transaction, a read inside the writing
-//! transaction, each write adding a version and a read giving the newest, no plaintext in the
-//! table, and a row copied under another name that does not decrypt.
+//! transaction, each write adding a version and a read giving the newest, a delete that removes
+//! every version only when its transaction commits, no plaintext in the table, and a row copied
+//! under another name that does not decrypt.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -278,4 +279,50 @@ async fn a_row_copied_under_another_name_does_not_decrypt() {
         !format!("{error} {error:?}").contains("theirs"),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn a_delete_removes_every_version_only_when_its_transaction_commits() {
+    let db = database().await;
+    let pool = pool_on(&db);
+    let admin = admin(&db).await;
+    let store = store().await;
+    let link = name("github-link/11");
+    let other = name("github-link/12");
+
+    let tx = PgTx::begin(&pool).await.unwrap();
+    for value in [&b"first"[..], b"second"] {
+        store.write(&tx, &link, value).await.unwrap();
+    }
+    store.write(&tx, &other, b"kept").await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(versions(&admin, &link.0).await, 2);
+
+    let tx = PgTx::begin(&pool).await.unwrap();
+    assert!(store.delete(&tx, &link).await.unwrap());
+    assert!(
+        store.read(&tx, &link).await.unwrap().is_none(),
+        "the deleting transaction sees its own delete"
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+    assert_eq!(versions(&admin, &link.0).await, 2, "a rollback keeps them");
+    let entry = read_fresh(&pool, &store, &link).await.unwrap().unwrap();
+    assert_eq!(entry.value.expose(), b"second");
+
+    let tx = PgTx::begin(&pool).await.unwrap();
+    assert!(store.delete(&tx, &link).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(versions(&admin, &link.0).await, 0);
+    assert!(read_fresh(&pool, &store, &link).await.unwrap().is_none());
+
+    assert_eq!(versions(&admin, &other.0).await, 1, "other names stay");
+    let kept = read_fresh(&pool, &store, &other).await.unwrap().unwrap();
+    assert_eq!(kept.value.expose(), b"kept");
+
+    let tx = PgTx::begin(&pool).await.unwrap();
+    assert!(
+        !store.delete(&tx, &link).await.unwrap(),
+        "an absent name deletes nothing"
+    );
+    tx.commit().await.unwrap();
 }

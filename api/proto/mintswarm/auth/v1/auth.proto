@@ -79,32 +79,39 @@ service AuthService {
   // Ends the caller's session.
   rpc Logout(LogoutRequest) returns (LogoutResponse);
 
-  // Starts linking the caller's identity to a GitHub account (§7.1): a
-  // redirect to open in a browser, or a device challenge. The CLI and the
-  // console MCP link through the `device` case (B4); the `redirect` case
-  // mirrors the login loopback form.
+  // Starts linking the caller's identity to a GitHub account (§7.1) with a
+  // device challenge: the CLI and the console MCP link through the `device`
+  // case (B4). Only the `device` case is answered: a GitHub App matches
+  // `redirect_uri` exactly, so the `redirect` case is not served, and the
+  // web links through the HTTP edge's start route.
   //
-  // Errors: `INVALID_ARGUMENT` for a `client_kind` of `web` or unspecified
-  // (§7.1); `FAILED_PRECONDITION` for a non-interactive session (§6).
+  // Errors: `PERMISSION_DENIED` for a non-interactive session, such as a
+  // token provider's (§6); `INVALID_ARGUMENT` for a `client_kind` of `web` or
+  // unspecified (§7.1); `FAILED_PRECONDITION` when the plane serves no
+  // links, or no github provider for the session.
   rpc BeginLink(BeginLinkRequest) returns (BeginLinkResponse);
 
   // Polls a device-flow link with its handle: pending, or the link.
   //
-  // Errors: `NOT_FOUND` for an unknown or expired handle;
-  // `PERMISSION_DENIED` when the person denied the authorisation, or when
-  // the GitHub user id differs from the existing link's (§7.3);
-  // `ALREADY_EXISTS` when the GitHub account is linked to another identity
-  // (§7.1).
+  // Errors: `NOT_FOUND` for an unknown, expired or spent handle, or one
+  // another session began; `PERMISSION_DENIED` when the person denied the
+  // authorisation, or when the GitHub user id differs from the existing
+  // link's (§7.3); `ALREADY_EXISTS` when the GitHub account is linked to
+  // another identity (§7.1); `FAILED_PRECONDITION` when the plane serves no
+  // links; `UNAVAILABLE` after a grant when GitHub or the database fails, the
+  // handle then spent.
   rpc PollDeviceLink(PollDeviceLinkRequest) returns (PollDeviceLinkResponse);
 
-  // Completes a link with the loopback redirect, for the `redirect` case of
-  // `BeginLink`; it mirrors the login loopback form.
+  // Would complete a link with the loopback redirect of the `redirect` case
+  // of `BeginLink`, which is not served.
   //
-  // Errors: `PERMISSION_DENIED`, `ALREADY_EXISTS` and `FAILED_PRECONDITION`
-  // as for `PollDeviceLink` and `BeginLink`.
+  // Errors: `FAILED_PRECONDITION`, always.
   rpc CompleteLink(CompleteLinkRequest) returns (CompleteLinkResponse);
 
-  // Drops the caller's GitHub link (§7.1).
+  // Drops the caller's GitHub link (§7.1) and revokes its grant at best
+  // effort.
+  //
+  // Errors: `FAILED_PRECONDITION` when the plane serves no links.
   rpc Unlink(UnlinkRequest) returns (UnlinkResponse) {
     option (google.api.http) = {delete: "/v1/auth/link"};
   }
@@ -170,8 +177,7 @@ message DeviceChallenge {
   // The plane's description of the request, naming its client kind,
   // requesting host and start time, which the client shows the person
   // beside the user code and verification URL. A `BeginLink` challenge
-  // carries none until links are served, and neither does a provider that
-  // sets none.
+  // carries none, and neither does a provider that sets none.
   string description = 6;
 }
 
@@ -355,8 +361,7 @@ message BeginLinkRequest {
 message BeginLinkResponse {
   // How the link continues.
   oneof start {
-    // Open the URL in a browser, then call `CompleteLink` with the loopback
-    // redirect.
+    // Not sent: `BeginLink` answers only the `device` case.
     Redirect redirect = 1;
     // Show the challenge, then poll `PollDeviceLink` with its handle.
     DeviceChallenge device = 2;

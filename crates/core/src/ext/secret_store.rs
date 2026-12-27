@@ -1,8 +1,9 @@
 //! [`SecretStore`], the control plane's store of versioned secret entries, such as a GitHub
-//! link's refresh token. An entry is named by its [`SecretRef`]; each write adds a version, and a
-//! read gives the newest. Both run in the caller's [`PgTx`], so a version commits or rolls back
-//! together with the rows written beside it, and a read inside that transaction sees its own
-//! write. A caller that only reads begins a [`PgTx`] and rolls it back.
+//! link's refresh token. An entry is named by its [`SecretRef`]; each write adds a version, a
+//! read gives the newest, and a delete removes the entry with every version it has. All three
+//! run in the caller's [`PgTx`], so a version commits or rolls back together with the rows
+//! written beside it, and a read inside that transaction sees its own write. A caller that only
+//! reads begins a [`PgTx`] and rolls it back.
 //!
 //! [`PgSecretStore`] keeps the entries in the `secret_versions` table, encrypted under the key of
 //! the server config's `secret_store` settings.
@@ -51,4 +52,12 @@ pub trait SecretStore: Send + Sync {
         tx: &PgTx,
         name: &SecretRef,
     ) -> impl Future<Output = Result<Option<SecretEntry>, Self::Error>> + Send;
+
+    /// Deletes entry `name` with every version it has in `tx`, giving whether a version was
+    /// deleted.
+    fn delete(
+        &self,
+        tx: &PgTx,
+        name: &SecretRef,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 }

@@ -377,38 +377,53 @@ async fn every_guarded_rpc_without_a_session_is_unauthenticated() {
 }
 
 #[tokio::test]
-async fn the_link_rpcs_with_a_session_are_unimplemented() {
+async fn a_token_provider_session_cannot_begin_a_link() {
     let world = setup().await;
     let token = world.ci_session().await;
-    for result in [
-        world
+    let rows = |table: &'static str| {
+        let admin = &world.admin;
+        async move {
+            admin
+                .query_one(&format!("SELECT count(*) FROM mintswarm.{table}"), &[])
+                .await
+                .expect("the table counts its rows")
+                .get::<_, i64>(0)
+        }
+    };
+    let before = (rows("pre_sessions").await, rows("device_logins").await);
+    for client_kind in [ClientKind::Cli, ClientKind::Unspecified] {
+        let refused = world
             .service
-            .begin_link(with_bearer(BeginLinkRequest::default(), &token))
-            .await
-            .map(drop),
-        world
-            .service
-            .poll_device_link(with_bearer(PollDeviceLinkRequest::default(), &token))
-            .await
-            .map(drop),
+            .begin_link(with_bearer(
+                BeginLinkRequest {
+                    client_kind: client_kind as i32,
+                    host: "laptop".to_owned(),
+                },
+                &token,
+            ))
+            .await;
+        assert_code(refused, Code::PermissionDenied);
+    }
+    assert_eq!(
+        (rows("pre_sessions").await, rows("device_logins").await),
+        before,
+        "a refused BeginLink stores no pre-session and no device login"
+    );
+    let link = world
+        .service
+        .get_link(with_bearer(GetLinkRequest {}, &token))
+        .await
+        .expect("GetLink answers a session")
+        .into_inner()
+        .link;
+    assert!(link.is_none(), "{link:?}");
+    assert_code(
         world
             .service
             .complete_link(with_bearer(CompleteLinkRequest::default(), &token))
-            .await
-            .map(drop),
-        world
-            .service
-            .unlink(with_bearer(UnlinkRequest {}, &token))
-            .await
-            .map(drop),
-        world
-            .service
-            .get_link(with_bearer(GetLinkRequest {}, &token))
-            .await
-            .map(drop),
-    ] {
-        assert_code(result, Code::Unimplemented);
-    }
+            .await,
+        Code::FailedPrecondition,
+    );
 }
 
 #[tokio::test]

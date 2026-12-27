@@ -2,9 +2,10 @@
 //! scripted local GitHub, the edge's router on a listener of its own as `serve` merges it into
 //! `listen`, and the API listener `serve::host` serves with the session cookie. It covers the
 //! start route's `return_to` refusals and its authorise redirect on a non-default public origin,
-//! every refused callback changing no session, a successful callback with its cookies and its
-//! redirect to the stored `return_to`, the CSRF header on a cookie-carrying write, the
-//! `AuthService` RPCs reachable over HTTP, a scan of every response for the session token, the
+//! every refused callback changing no session, a successful callback with its cookies, its
+//! redirect to the stored `return_to` and the GitHub link it writes, the CSRF header on a
+//! cookie-carrying write, the `AuthService` RPCs reachable over HTTP, `GetLink` and `Unlink`
+//! over HTTP, a scan of every response for the session token and the user tokens, the
 //! web device fallback with its credentialed CORS, a refused foreign origin, the insecure-origin
 //! refusal and the `503` before the API services resolve. No real credential or network is used.
 
@@ -17,7 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_config::{PlaneConfig, Trust, load_plane_config};
+use mintswarm_core::auth_service::GitHubLinks;
 use mintswarm_core::auth_service::web::CookieNames;
+use mintswarm_core::ext::PgSecretStore;
 use mintswarm_core::intake::KeeperFilers;
 use mintswarm_core::migrations;
 use mintswarm_core::plane;
@@ -49,6 +52,20 @@ const DEVICE_CODE: &str = r#"{"device_code": "3584d83530557fdd1f46af8289938c8ef7
 const PENDING: &str = r#"{"error": "authorization_pending"}"#;
 /// How long a test waits for a listener.
 const DEADLINE: Duration = Duration::from_secs(10);
+/// The SecretStore's test key: the base64 of 32 zero bytes.
+const STORE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+/// The access and refresh tokens of `access-token.json`.
+fn fixture_tokens() -> [String; 2] {
+    let body: serde_json::Value =
+        serde_json::from_str(user_token::ACCESS_TOKEN).expect("the fixture parses");
+    ["access_token", "refresh_token"].map(|key| {
+        body[key]
+            .as_str()
+            .expect("the fixture holds the token")
+            .to_owned()
+    })
+}
 
 /// A served edge and API listener over one database and one scripted GitHub.
 struct World {
@@ -100,7 +117,7 @@ async fn world(origin: &str, secret: bool) -> World {
         .expect("the github login builds")
         .expect("a github provider is served")
         .on(&queue);
-    let services = api_services(
+    let mut services = api_services(
         queue,
         ProjectAdmission::default(),
         GitHost::default(),
@@ -120,6 +137,18 @@ async fn world(origin: &str, secret: bool) -> World {
                 .with_client_secret(SecretBytes::new(b"client-secret".to_vec())),
         )
     });
+    let store = PgSecretStore::open(
+        &mintswarm_config::SecretStoreSettings {
+            key: mintswarm_config::KeySource::Given(mintswarm_config::Secret::new(STORE_KEY)),
+        },
+        &mintswarm_github::Tools::default(),
+        Err(mintswarm_github::KeyStoreError::NoHome),
+    )
+    .await
+    .expect("the test key opens the store");
+    services.auth = services
+        .auth
+        .with_links(GitHubLinks::new(store, 103, code_client.clone()));
     let names = CookieNames::of(&config.installation);
     let origins = vec![UI.parse::<AllowedOrigin>().expect("an origin")];
     let edge = Edge::pending(&config.installation.public_origin, &origins, names);
@@ -536,6 +565,86 @@ async fn a_successful_callback_sets_the_session_cookie_and_returns_to_the_stored
         .expect("counts")
         .get(0);
     assert_eq!(used, 1);
+    assert_eq!(
+        world.count("github_links").await,
+        1,
+        "the login writes the link"
+    );
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_link_is_read_and_deleted_over_http() {
+    let world = world(ORIGIN, true).await;
+    let (_, token) = world.sign_in().await;
+    let link = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/link",
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(link.status, 200, "{link:?}");
+    assert_eq!(
+        link.json()["link"]["state"],
+        "LINK_STATE_ACTIVE",
+        "{link:?}"
+    );
+    assert_eq!(link.json()["link"]["login"], "octocat", "{link:?}");
+    let entry: String = world
+        .admin
+        .query_one("SELECT token_ref FROM mintswarm.github_links", &[])
+        .await
+        .expect("one link")
+        .get(0);
+    let versions = |name: String| {
+        let admin = &world.admin;
+        async move {
+            admin
+                .query_one(
+                    "SELECT count(*) FROM mintswarm.secret_versions WHERE name = $1",
+                    &[&name],
+                )
+                .await
+                .expect("counts")
+                .get::<_, i64>(0)
+        }
+    };
+    assert_eq!(versions(entry.clone()).await, 1);
+
+    world.github.reply(204, "");
+    let unlinked = world
+        .api_call(
+            Method::DELETE,
+            "/v1/auth/link",
+            &[world.session_cookie(&token), (CSRF, "1".to_owned())],
+        )
+        .await;
+    assert_eq!(unlinked.status, 200, "{unlinked:?}");
+    assert_eq!(world.count("github_links").await, 0);
+    assert_eq!(versions(entry).await, 0);
+    let revocations: Vec<_> = world
+        .github
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "DELETE")
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(revocations, ["/applications/Iv23liAcme/grant"]);
+    let gone = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/link",
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(gone.status, 200, "{gone:?}");
+    assert!(
+        gone.json()
+            .get("link")
+            .is_none_or(serde_json::Value::is_null),
+        "{gone:?}"
+    );
     world.stop().await;
 }
 
@@ -721,11 +830,27 @@ async fn no_response_carries_the_session_token() {
     );
     replies.push(world.edge_post("/auth/logout", &[cookie, csrf]).await);
     let mut setting = 0;
+    let user_tokens = fixture_tokens();
     for reply in &replies {
         assert!(
             !reply.body.contains(&token),
             "a body holds the token: {reply:?}"
         );
+        for user_token in &user_tokens {
+            assert!(
+                !reply.body.contains(user_token.as_str()),
+                "a body holds a user token: {reply:?}"
+            );
+            for (name, value) in &reply.headers {
+                assert!(
+                    !value
+                        .to_str()
+                        .unwrap_or_default()
+                        .contains(user_token.as_str()),
+                    "a header holds a user token: {name}"
+                );
+            }
+        }
         for (name, value) in &reply.headers {
             let value = value.to_str().unwrap_or_default();
             if name == SET_COOKIE && value.starts_with(&format!("{}={token}", world.names.session))

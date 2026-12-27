@@ -29,7 +29,10 @@
 //! When a github provider is served, it logs [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
 //! at start, beside the webhook warning. Once the API services resolve, it reads
 //! `apps.sign-in.client_secret` from the SecretStore for the edge's redirect flow; without one,
-//! or when the read fails, with one warning line, the edge uses the web device fallback.
+//! or when the read fails, with one warning line, the edge uses the web device fallback. With a
+//! github provider served, the `AuthService` also serves the GitHub link
+//! ([`GitHubLinks`](mintswarm_core::auth_service::GitHubLinks)) over the SecretStore, with
+//! `apps.sign-in.id` as the links' App id and that client to revoke grants with.
 //!
 //! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
 //! `apps.keeper.private_key` names when there are projects and [`needs_keeper`] holds or
@@ -108,7 +111,7 @@ use mintswarm_core::auth_service::repo_roles::{
     KeeperRoleReader, RoleRead, RoleReadError, RoleReader,
 };
 use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
-use mintswarm_core::auth_service::{AuthServiceImpl, GitHubLogin, system_clock};
+use mintswarm_core::auth_service::{AuthServiceImpl, GitHubLinks, GitHubLogin, system_clock};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
@@ -1255,6 +1258,8 @@ struct SignInSecret {
     api: String,
     client_id: Option<String>,
     secret: Option<mintswarm_domain::auth::SecretRef>,
+    /// `apps.sign-in.id`, the App id of the links it issues.
+    app_id: Option<u64>,
 }
 
 impl SignInSecret {
@@ -1266,6 +1271,7 @@ impl SignInSecret {
             api: config.github.api.clone(),
             client_id: app.and_then(|app| app.client_id.clone()),
             secret: app.and_then(|app| app.client_secret.clone()),
+            app_id: app.map(|app| app.id),
         }
     }
 
@@ -2532,8 +2538,19 @@ async fn serve_plane(
                 Some(_) => sign_in.code_client(&secret_store, &queue).await,
                 None => None,
             };
+            let links = match (&github, sign_in.app_id) {
+                (Some(_), Some(app_id)) => Some(GitHubLinks::new(
+                    secret_store.clone(),
+                    app_id,
+                    code_client.clone(),
+                )),
+                _ => None,
+            };
             let github = github.map(|github| github.on(&queue));
-            let services = api_services(queue, admission, git, filers, &providers, github);
+            let mut services = api_services(queue, admission, git, filers, &providers, github);
+            if let Some(links) = links {
+                services.auth = services.auth.with_links(links);
+            }
             edge.serve(services.auth.web_sign_in(installation, code_client));
             services
         }

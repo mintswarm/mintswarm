@@ -1581,3 +1581,70 @@ async fn a_web_device_login_keeps_what_it_shows() {
     );
     tx.rollback().await.expect("the transaction rolls back");
 }
+
+#[tokio::test]
+async fn the_sweep_deletes_the_device_login_paired_with_a_swept_pre_session() {
+    let (_db, pool, admin) = setup().await;
+    // Ten minutes old at the sweep: one lifetime, so it goes.
+    let old = PreSession {
+        created_at: at(1_800_000_000),
+        purpose: PreSessionPurpose::Link,
+        ..pre_session(b"old key")
+    };
+    let live = PreSession {
+        created_at: at(1_800_000_590),
+        purpose: PreSessionPurpose::Link,
+        ..pre_session(b"live key")
+    };
+    let tx = begin(&pool).await;
+    for record in [&old, &live] {
+        pre_sessions::insert(&tx, record).await.unwrap();
+    }
+    for handle in [&b"old key"[..], b"live key", b"lone handle"] {
+        device_logins::insert(&tx, &device_login(handle, at(1_800_000_005)))
+            .await
+            .unwrap();
+    }
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    assert_eq!(
+        pre_sessions::delete_expired(&tx, at(1_800_000_600))
+            .await
+            .unwrap(),
+        1,
+        "the count is of pre-sessions only"
+    );
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    for (handle, kept) in [
+        (&b"old key"[..], false),
+        (b"live key", true),
+        (b"lone handle", true),
+    ] {
+        let found = device_logins::find(&tx, &TokenHash::of(handle))
+            .await
+            .unwrap();
+        assert_eq!(
+            found.is_some(),
+            kept,
+            "{:?}",
+            String::from_utf8_lossy(handle)
+        );
+    }
+    assert!(
+        pre_sessions::find(&tx, &old.cookie_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        pre_sessions::find(&tx, &live.cookie_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+    assert_eq!(count(&admin, "device_logins").await, 2);
+}

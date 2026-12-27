@@ -10,10 +10,20 @@
 //!   pre-session with `state` and a Proof Key for Code Exchange verifier and gives GitHub's
 //!   authorise URL, whose `redirect_uri` is the public origin followed by [`CALLBACK_PATH`].
 //!   Without it, the web device fallback: it starts GitHub's device flow with the cookie's value
-//!   as the device login's handle and gives the public origin followed by `return_to`.
+//!   as the device login's handle and gives the public origin followed by `return_to`. A `link`
+//!   needs an interactive session: a non-interactive one is refused with
+//!   `NON_INTERACTIVE_SESSION`, as `BeginLink` refuses it.
 //! - **Callback.** [`WebSignIn::callback`] locks the pre-session of the cookie, compares `state`
 //!   in constant time and only then marks it used, so a callback with a foreign or missing
-//!   `state` changes nothing. It then exchanges the code and opens a `web` session.
+//!   `state` changes nothing. For a `login` pre-session it then exchanges the code and opens a
+//!   `web` session, which keeps the token pair in the GitHub link when the plane serves links.
+//!   For a `link` pre-session it refuses a plane that serves no links (`LINKS_UNAVAILABLE`),
+//!   exchanges the code, then checks the pre-session's session again, which must still be found,
+//!   not revoked, valid and interactive, reads `GET /user`, and writes the session identity's link in its own
+//!   transaction, run once more after a link conflict. It opens no session: the outcome is a
+//!   redirect to `return_to` ([`CallbackOutcome::Linked`]). A GitHub account linked to another
+//!   identity is refused with `GITHUB_ACCOUNT_LINKED`, and a GitHub user id other than the
+//!   link's with `DIFFERENT_GITHUB_ACCOUNT` (the same-account check), each storing nothing.
 //! - **Poll.** [`WebSignIn::poll_device`] needs the live device-fallback pre-session of the
 //!   cookie, answers pending with what GitHub asked the person to enter, and once GitHub grants
 //!   consumes the pre-session and the device login in the transaction that opens the session.
@@ -38,7 +48,10 @@ use tonic::Code;
 use tonic::metadata::{MetadataMap, MetadataValue};
 
 use super::check::{database_unavailable, store_status};
-use super::github::{DevicePollError, DevicePollOutcome, GitHubProvider};
+use super::github::{
+    DevicePollError, DevicePollOutcome, GitHubProvider, GrantedLogin, GrantedPoll,
+};
+use super::links::{self, LinkOutcome};
 use super::{AuthServiceImpl, OpenedLogin, ServedProvider, mint_token};
 use crate::auth_store::{Consumed, device_logins, pre_sessions, sessions};
 use crate::ext::{AuthError, AuthProvider, PgTx};
@@ -240,6 +253,18 @@ pub struct SignedIn {
     pub location: String,
 }
 
+/// What a completed GitHub redirect gives.
+#[derive(Clone, Debug)]
+pub enum CallbackOutcome {
+    /// A login: the browser is signed in.
+    SignedIn(SignedIn),
+    /// A link: the signed-in identity is linked, and no new session is opened.
+    Linked {
+        /// The public origin followed by the stored `return_to`.
+        location: String,
+    },
+}
+
 /// What a poll of the web device fallback found.
 #[derive(Clone, Debug)]
 pub enum DevicePoll {
@@ -328,6 +353,8 @@ impl WebSignIn {
     /// `FAILED_PRECONDITION` with reason `INSECURE_PUBLIC_ORIGIN` on a public origin that drops
     /// the `Secure` cookies; `INVALID_ARGUMENT` for a bad `return_to`, an unknown provider or
     /// purpose; `UNAUTHENTICATED` for a `link` or `fresh_sign_in` without a valid session;
+    /// `PERMISSION_DENIED` with reason `NON_INTERACTIVE_SESSION` for a `link` of a
+    /// non-interactive session;
     /// `FAILED_PRECONDITION` for those purposes in the device fallback, and for the sign-in App's
     /// own settings; `UNAVAILABLE` when the database or GitHub fails.
     pub async fn start(&self, request: StartRequest<'_>) -> Result<Started, WebRefusal> {
@@ -366,7 +393,16 @@ impl WebSignIn {
         let session = match purpose {
             PreSessionPurpose::Login | PreSessionPurpose::DeviceFallback => None,
             PreSessionPurpose::Link | PreSessionPurpose::FreshSignIn => {
-                Some(self.caller(request.session).await?)
+                let caller = self.caller(request.session).await?;
+                // Only an interactive session links, as at `BeginLink`.
+                if purpose == PreSessionPurpose::Link && !caller.session.interactive {
+                    return Err(WebRefusal::new(
+                        Code::PermissionDenied,
+                        "NON_INTERACTIVE_SESSION",
+                        "a non-interactive session cannot link a GitHub account",
+                    ));
+                }
+                Some(caller.session.id)
             }
         };
         let random = &self.service.random;
@@ -439,8 +475,14 @@ impl WebSignIn {
     /// used or expired pre-session or one of another purpose, and with `STATE_MISMATCH` for a
     /// missing or different `state`, all changing nothing; with `GITHUB_REFUSED` for a GitHub
     /// `error` or a missing `code`, and `NOT_ADMITTED` when admission refuses, the pre-session
-    /// then used; `UNAVAILABLE` when GitHub or the database fails.
-    pub async fn callback(&self, request: CallbackRequest<'_>) -> Result<SignedIn, WebRefusal> {
+    /// then used. For a link, `FAILED_PRECONDITION` with `LINKS_UNAVAILABLE` on a plane that
+    /// serves no links, `UNAUTHENTICATED` when its session is no longer valid, `ALREADY_EXISTS`
+    /// with `GITHUB_ACCOUNT_LINKED` and `PERMISSION_DENIED` with `DIFFERENT_GITHUB_ACCOUNT`.
+    /// `UNAVAILABLE` when GitHub or the database fails.
+    pub async fn callback(
+        &self,
+        request: CallbackRequest<'_>,
+    ) -> Result<CallbackOutcome, WebRefusal> {
         let cookie = request.pre_session.ok_or_else(WebRefusal::pre_session)?;
         let hash = TokenHash::of(cookie.as_bytes());
         let now = (self.service.clock)();
@@ -448,7 +490,12 @@ impl WebSignIn {
             .await
             .map_err(|_| WebRefusal::database())?;
         let pre_session = match pre_sessions::consume(&tx, &hash, now).await {
-            Ok(Consumed::Taken(pre_session)) if pre_session.purpose == PreSessionPurpose::Login => {
+            Ok(Consumed::Taken(pre_session))
+                if matches!(
+                    pre_session.purpose,
+                    PreSessionPurpose::Login | PreSessionPurpose::Link
+                ) =>
+            {
                 pre_session
             }
             Ok(_) => {
@@ -496,6 +543,16 @@ impl WebSignIn {
             .pkce_verifier
             .as_ref()
             .map(|verifier| SecretBytes::new(verifier.clone().into_bytes()));
+        let links = match pre_session.purpose {
+            PreSessionPurpose::Link => Some(self.service.links.clone().ok_or_else(|| {
+                WebRefusal::new(
+                    Code::FailedPrecondition,
+                    "LINKS_UNAVAILABLE",
+                    "the plane does not serve GitHub links",
+                )
+            })?),
+            _ => None,
+        };
         let tokens = client
             .exchange_code(
                 &SecretBytes::new(code.as_bytes().to_vec()),
@@ -504,7 +561,18 @@ impl WebSignIn {
             )
             .await
             .map_err(|error| exchange_refused(&error))?;
-        let admitted = github
+        if let Some(links) = links {
+            self.link(&links, github, &pre_session, &tokens).await?;
+            return Ok(CallbackOutcome::Linked {
+                location: self.on_origin(
+                    pre_session
+                        .return_to
+                        .as_deref()
+                        .unwrap_or(DEFAULT_RETURN_TO),
+                ),
+            });
+        }
+        let GrantedLogin { admitted, tokens } = github
             .login()
             .admit_login(github.admission(), tokens, now)
             .await
@@ -520,11 +588,99 @@ impl WebSignIn {
                     github: Some(admitted.facts.clone()),
                     device: None,
                     pre_session: None,
+                    tokens: Some(&tokens),
                 },
             )
             .await
             .map_err(|status| WebRefusal::of_status(&status))?;
+        drop(tokens);
         self.signed_in(grant, pre_session.return_to.as_deref())
+            .map(CallbackOutcome::SignedIn)
+    }
+
+    /// Links the identity of `pre_session`'s session with the exchanged `tokens`: the session
+    /// checked again, `GET /user` outside any transaction, then the link written in its own
+    /// transaction, run once more after a link conflict.
+    async fn link(
+        &self,
+        links: &links::GitHubLinks,
+        github: &GitHubProvider,
+        pre_session: &PreSession,
+        tokens: &mintswarm_github::UserTokens,
+    ) -> Result<(), WebRefusal> {
+        let session_gone = || {
+            WebRefusal::new(
+                Code::Unauthenticated,
+                "SESSION_REQUIRED",
+                "linking needs a signed-in session",
+            )
+        };
+        let session_id = pre_session.session.as_ref().ok_or_else(session_gone)?;
+        let now = (self.service.clock)();
+        let tx = PgTx::begin(&self.service.pool)
+            .await
+            .map_err(|_| WebRefusal::database())?;
+        let found = sessions::find(&tx, session_id).await;
+        // Read only: a failed rollback closes the connection, and nothing is lost.
+        let _ = tx.rollback().await;
+        let session = found
+            .map_err(|error| WebRefusal::of_status(&store_status(&error)))?
+            .filter(|session| {
+                session.revoked_at.is_none() && session.validity(now).is_ok() && session.interactive
+            })
+            .ok_or_else(session_gone)?;
+        let user = github
+            .login()
+            .users
+            .user(tokens.access())
+            .await
+            .map_err(|_| {
+                WebRefusal::new(
+                    Code::Unavailable,
+                    "UNAVAILABLE",
+                    "GitHub could not be reached",
+                )
+            })?;
+        let user_id = i64::try_from(user.id).map_err(|_| {
+            WebRefusal::new(
+                Code::Unavailable,
+                "UNAVAILABLE",
+                "GitHub could not be reached",
+            )
+        })?;
+        for attempt in 0..2 {
+            let now = (self.service.clock)();
+            let tx = PgTx::begin(&self.service.pool)
+                .await
+                .map_err(|_| WebRefusal::database())?;
+            let written = links
+                .store_link(
+                    &tx,
+                    &session.identity,
+                    mintswarm_domain::ids::GitHubUserId(user_id),
+                    &user.login.0,
+                    tokens,
+                    now,
+                )
+                .await;
+            match written {
+                Ok(LinkOutcome::Stored(_)) => {
+                    return tx.commit().await.map_err(|_| WebRefusal::database());
+                }
+                Ok(refusal) => {
+                    let _ = tx.rollback().await;
+                    return Err(link_refused(&refusal));
+                }
+                Err(error) if links::is_link_conflict(&error) && attempt == 0 => {
+                    let _ = tx.rollback().await;
+                }
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(WebRefusal::of_status(&links::link_status(Err(&error))));
+                }
+            }
+        }
+        Err(WebRefusal::of_status(&links::link_changed()))
     }
 
     /// Polls the web device fallback of the pre-session cookie `pre_session`.
@@ -563,7 +719,7 @@ impl WebSignIn {
             return Err(WebRefusal::pre_session());
         }
         let (provider, github) = self.served_github(&pre_session.provider)?;
-        let (admitted, handle_hash) = match github.poll(&device, cookie).await {
+        let (admitted, tokens, handle_hash) = match github.poll(&device, cookie).await {
             Ok(DevicePollOutcome::Pending) => {
                 let shown = device
                     .shown
@@ -579,10 +735,14 @@ impl WebSignIn {
                     expires_in: whole_secs(device.expires_at, now),
                 });
             }
-            Ok(DevicePollOutcome::Granted {
-                admitted,
-                handle_hash,
-            }) => (admitted, handle_hash),
+            Ok(DevicePollOutcome::Granted(granted)) => {
+                let GrantedPoll {
+                    admitted,
+                    tokens,
+                    handle_hash,
+                } = *granted;
+                (admitted, tokens, handle_hash)
+            }
             Err(DevicePollError::NotFound) => return Err(WebRefusal::pre_session()),
             Err(DevicePollError::Login(error)) => return Err(WebRefusal::of_login(&error)),
         };
@@ -597,9 +757,11 @@ impl WebSignIn {
                     github: Some(admitted.facts.clone()),
                     device: Some(&handle_hash),
                     pre_session: Some(&hash),
+                    tokens: Some(&tokens),
                 },
             )
             .await;
+        drop(tokens);
         let grant = match opened {
             Ok(grant) => grant,
             Err(status) => {
@@ -697,11 +859,8 @@ impl WebSignIn {
         }
     }
 
-    /// The session of the session cookie's value `session`, checked as a gRPC call's is.
-    async fn caller(
-        &self,
-        session: Option<&str>,
-    ) -> Result<mintswarm_domain::ids::SessionId, WebRefusal> {
+    /// The caller of the session cookie's value `session`, checked as a gRPC call's is.
+    async fn caller(&self, session: Option<&str>) -> Result<super::Caller, WebRefusal> {
         let unauthenticated = || {
             WebRefusal::new(
                 Code::Unauthenticated,
@@ -715,7 +874,7 @@ impl WebSignIn {
         let mut metadata = MetadataMap::new();
         metadata.insert("authorization", value);
         match self.service.check.authenticate(&metadata).await {
-            Ok(caller) => Ok(caller.session.id),
+            Ok(caller) => Ok(caller),
             Err(status) if status.code() == Code::Unauthenticated => Err(unauthenticated()),
             Err(status) => Err(WebRefusal::of_status(&status)),
         }
@@ -798,6 +957,17 @@ fn same(stored: &str, given: &str) -> bool {
         .zip(given.iter())
         .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
         == 0
+}
+
+/// The refusal of a link write that stored nothing.
+fn link_refused(refusal: &LinkOutcome) -> WebRefusal {
+    let status = links::link_status(Ok(refusal));
+    let reason = match refusal {
+        LinkOutcome::LinkedElsewhere => "GITHUB_ACCOUNT_LINKED",
+        LinkOutcome::DifferentAccount => "DIFFERENT_GITHUB_ACCOUNT",
+        LinkOutcome::Stored(_) => "INTERNAL",
+    };
+    WebRefusal::new(status.code(), reason, status.message())
 }
 
 /// The refusal of a failed code exchange.
