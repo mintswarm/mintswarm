@@ -647,6 +647,8 @@ impl Plane {
             pending_directives: ledger.pending_directives(runner_id),
             repositories: self.repositories.clone(),
             memory_store: self.memory_store.clone(),
+            definitions: self.definitions.clone(),
+            settings: self.settings.clone(),
         };
 
         let registered = Registered {

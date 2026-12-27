@@ -111,6 +111,12 @@ message RegisterResponse {
   repeated ProjectRepository repositories = 5;
   // Where the project's memory store lives; unset when the project has none.
   MemoryStoreLocation memory_store = 6;
+  // Where the project's factory definitions are kept; unset only when the
+  // plane has none.
+  ProjectLocation definitions = 7;
+  // Where the project's factory settings are kept; unset only when the plane
+  // has none.
+  ProjectLocation settings = 8;
 }
 
 // The access-token exchange's request, with RFC 7523's names (design §9.2).

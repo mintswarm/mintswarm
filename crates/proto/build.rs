@@ -96,6 +96,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             ".mintswarm.runner.v1.ConnectRequest.body",
             "#[allow(clippy::large_enum_variant)]",
         )
+        // `HelloAck`, and its `HelloAccepted`, are far larger than the other
+        // cases; they are sent once per stream, so they stay unboxed.
+        .enum_attribute(
+            ".mintswarm.runner.v1.ConnectResponse.body",
+            "#[allow(clippy::large_enum_variant)]",
+        )
+        .enum_attribute(
+            ".mintswarm.runner.v1.HelloAck.result",
+            "#[allow(clippy::large_enum_variant)]",
+        )
         // One message per send, so `WatchEvent` stays unboxed.
         .enum_attribute(
             ".mintswarm.watch.v1.SubscribeResponse.message",

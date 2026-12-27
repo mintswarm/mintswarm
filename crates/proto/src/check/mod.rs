@@ -28,6 +28,7 @@
 use std::fmt;
 
 use mintswarm_domain::ids::RepoKey;
+use mintswarm_domain::project::Location;
 use mintswarm_domain::vcs::BranchName;
 use prost::Name;
 
@@ -114,6 +115,10 @@ pub enum Rule {
     /// A repo key, such as `Hello.repositories[].repo_key`, is not one path
     /// component, as `RepoKey::new` reads it.
     InvalidRepoKey,
+    /// A location path, such as `RegisterResponse.definitions.path`, is not
+    /// empty or a relative `/`-separated path with no empty, `.` or `..` part,
+    /// as `Location::is_valid_path` reads it.
+    InvalidLocationPath,
     /// A question of a stage result, or the result's status, breaks the stage
     /// contract.
     Question(QuestionViolation),
@@ -148,6 +153,7 @@ impl fmt::Display for Rule {
             Rule::PartialFence => f.write_str("is empty while other fence fields are set"),
             Rule::InvalidBranch => f.write_str("is not a valid branch name"),
             Rule::InvalidRepoKey => f.write_str("is not a valid repo key"),
+            Rule::InvalidLocationPath => f.write_str("is not a valid location path"),
             Rule::Question(violation) => violation.fmt(f),
             Rule::Unsupported { raw } => {
                 write!(f, "has the step kind {raw}, which is unsupported")
@@ -289,6 +295,15 @@ impl<'a> At<'a> {
         self.text(name, value)?;
         if RepoKey::new(value).is_err() {
             return Err(self.fail(name, Rule::InvalidRepoKey));
+        }
+        Ok(())
+    }
+
+    /// `InvalidLocationPath` unless `value` is empty, for a repository's root,
+    /// or a relative `/`-separated path with no empty, `.` or `..` part.
+    fn location_path(&self, name: &str, value: &str) -> Result<(), ReceiveError> {
+        if !Location::is_valid_path(value) {
+            return Err(self.fail(name, Rule::InvalidLocationPath));
         }
         Ok(())
     }

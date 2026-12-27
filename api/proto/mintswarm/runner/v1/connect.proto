@@ -225,6 +225,20 @@ message MemoryStoreLocation {
   string branch = 2;
 }
 
+// Where the project keeps one kind of its content, as the plane tells a
+// runner: a repository, a ref and a path. A location in one of the project's
+// code repositories carries that repository's remote. The runner is told it
+// and never discovers it.
+message ProjectLocation {
+  // The remote URL of the location's repository.
+  string remote = 1;
+  // The branch the content is read from and changed through.
+  string git_ref = 2;
+  // The directory of the content in the repository: empty for its root,
+  // otherwise a relative `/`-separated path such as `.mintswarm`.
+  string path = 3;
+}
+
 // An attempt as the runner sees it (design §6.1, §7.3).
 message HeldAttempt {
   // The attempt's id.
@@ -307,6 +321,12 @@ message HelloAccepted {
   repeated ProjectRepository repositories = 9;
   // Where the project's memory store lives; unset when the project has none.
   MemoryStoreLocation memory_store = 10;
+  // Where the project's factory definitions are kept; unset only when the
+  // plane has none.
+  ProjectLocation definitions = 11;
+  // Where the project's factory settings are kept; unset only when the plane
+  // has none.
+  ProjectLocation settings = 12;
 }
 
 // What a runner must stay within on a stream (design §6.2, §8.3).

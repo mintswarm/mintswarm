@@ -10,8 +10,8 @@ use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
     Assignment, AuthenticateRequest, AuthenticateResponse, BlobPurpose, ClaimResult,
     ConnectRequest, ConnectResponse, Credential, CredentialResponse, GetBlobHeader, GetBlobRequest,
-    GetBlobResponse, Lease, MemoryStoreLocation, ProjectRepository, PutBlobHeader, PutBlobRequest,
-    PutBlobResponse, Reauthenticate, RegisterRequest, RegisterResponse, Repository,
+    GetBlobResponse, Lease, MemoryStoreLocation, ProjectLocation, ProjectRepository, PutBlobHeader,
+    PutBlobRequest, PutBlobResponse, Reauthenticate, RegisterRequest, RegisterResponse, Repository,
     StatBlobsRequest, StatBlobsResponse, StepJob, StepKind, assignment, connect_request,
     connect_response, credential_response, get_blob_response, put_blob_request,
     runner_service_client, runner_service_server,
@@ -311,10 +311,22 @@ fn messages_carry_the_design_fields() {
             remote: "https://github.com/mintswarm/memory.git".to_owned(),
             branch: "memory".to_owned(),
         }),
+        definitions: Some(ProjectLocation {
+            remote: "https://github.com/mintswarm/mintswarm.git".to_owned(),
+            git_ref: "develop".to_owned(),
+            path: ".mintswarm".to_owned(),
+        }),
+        settings: Some(ProjectLocation {
+            remote: "https://github.com/mintswarm/settings.git".to_owned(),
+            git_ref: "mintswarm-settings".to_owned(),
+            path: String::new(),
+        }),
     };
     assert_eq!(registered.runner_id, "runner-1");
     let memory_store = registered.memory_store.as_ref().expect("a memory store");
     assert_eq!(memory_store.branch, "memory");
+    let settings = registered.settings.as_ref().expect("a settings location");
+    assert_eq!(settings.git_ref, "mintswarm-settings");
     let [
         ProjectRepository {
             repo_key,

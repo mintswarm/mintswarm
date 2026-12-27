@@ -27,8 +27,8 @@ use tonic::codegen::tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Code, Status, Streaming};
 
 use super::{
-    Client, PUBLIC_KEY, RunningFakePlane, TOKEN, authenticate, bearer, claims, hex, memory_store,
-    plane, put, register, register_request, repository, sha256_hex, sign,
+    Client, PUBLIC_KEY, RunningFakePlane, TOKEN, authenticate, bearer, claims, definitions, hex,
+    memory_store, plane, put, register, register_request, repository, settings, sha256_hex, sign,
 };
 
 use connect_response::Body as Down;
@@ -473,6 +473,8 @@ async fn hello_accepted_carries_the_session_terms() {
     assert_eq!(accepted.repositories, vec![repository()]);
     assert_eq!(accepted.acked_seq, 0);
     assert_eq!(accepted.memory_store, None);
+    assert_eq!(accepted.definitions, None);
+    assert_eq!(accepted.settings, None);
 }
 
 #[tokio::test]
@@ -482,6 +484,16 @@ async fn hello_accepted_carries_the_seeded_memory_store() {
     let (_stream, accepted) = fake.accepted_with(hello(EPOCH, 0, 0)).await;
 
     assert_eq!(accepted.memory_store, Some(memory_store()));
+}
+
+#[tokio::test]
+async fn hello_accepted_carries_the_seeded_locations() {
+    let mut fake = fixture(plane().definitions(definitions()).settings(settings())).await;
+
+    let (_stream, accepted) = fake.accepted_with(hello(EPOCH, 0, 0)).await;
+
+    assert_eq!(accepted.definitions, Some(definitions()));
+    assert_eq!(accepted.settings, Some(settings()));
 }
 
 #[tokio::test]

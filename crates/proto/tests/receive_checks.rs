@@ -32,10 +32,10 @@ use mintswarm_proto::runner::v1::{
     LeaseState, LoadSummary, LocationRole, LocationTarget, MemoryStoreLocation, MemoryStoreTarget,
     NeedBlobs, NoWork, OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
     PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
-    ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest, PutBlobResponse,
-    Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse, Repository,
-    Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
-    StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
+    ProjectLocation, ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest,
+    PutBlobResponse, Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse,
+    Repository, Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings,
+    StageJob, StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
     SuspendReason, Telemetry, Usage, Warning, assignment, connect_request, connect_response,
     credential_request, credential_response, credential_target, directive, get_blob_response,
     hello_ack, lease_state, permission_change_file, probe_result, progress, put_blob_request,
@@ -197,6 +197,8 @@ fn register_response() -> RegisterResponse {
         audience: "plane".to_owned(),
         repositories: vec![project_repository("app")],
         memory_store: Some(memory_store()),
+        definitions: Some(location()),
+        settings: Some(location()),
     }
 }
 
@@ -204,6 +206,14 @@ fn memory_store() -> MemoryStoreLocation {
     MemoryStoreLocation {
         remote: "git@github.com:o/memory.git".to_owned(),
         branch: "memory".to_owned(),
+    }
+}
+
+fn location() -> ProjectLocation {
+    ProjectLocation {
+        remote: "git@github.com:o/settings.git".to_owned(),
+        git_ref: "mintswarm-settings".to_owned(),
+        path: ".mintswarm".to_owned(),
     }
 }
 
@@ -917,6 +927,8 @@ fn accepted_hello() -> HelloAccepted {
         pending_directives: vec![cancel()],
         repositories: vec![project_repository("app")],
         memory_store: Some(memory_store()),
+        definitions: Some(location()),
+        settings: Some(location()),
     }
 }
 
@@ -2693,6 +2705,98 @@ fn memory_store_location_is_checked_when_present() {
             &format!("{path}.{field}"),
             rule,
         );
+    }
+}
+
+#[test]
+fn project_locations_are_checked_when_present() {
+    let register = "mintswarm.runner.v1.RegisterResponse";
+    let ack = |accepted: HelloAccepted| {
+        response(connect_response::Body::HelloAck(HelloAck {
+            result: Some(hello_ack::Result::Accepted(accepted)),
+        }))
+    };
+    let path = "body.hello_ack.result.accepted";
+    let registered = |name: &str, location: Option<ProjectLocation>| match name {
+        "definitions" => RegisterResponse {
+            definitions: location,
+            ..register_response()
+        },
+        _ => RegisterResponse {
+            settings: location,
+            ..register_response()
+        },
+    };
+    let hello = |name: &str, location: Option<ProjectLocation>| match name {
+        "definitions" => ack(HelloAccepted {
+            definitions: location,
+            ..accepted_hello()
+        }),
+        _ => ack(HelloAccepted {
+            settings: location,
+            ..accepted_hello()
+        }),
+    };
+    let root = ProjectLocation {
+        path: String::new(),
+        ..location()
+    };
+    for name in ["definitions", "settings"] {
+        for location in [Some(location()), Some(root.clone()), None] {
+            accepted(registered(name, location.clone()));
+            accepted(hello(name, location));
+        }
+        type Case = (fn(&mut ProjectLocation), &'static str, Rule);
+        let cases: [Case; 8] = [
+            (|m| m.remote.clear(), "remote", Rule::Missing),
+            (|m| m.git_ref.clear(), "git_ref", Rule::Missing),
+            (
+                |m| m.git_ref = "a..b".to_owned(),
+                "git_ref",
+                Rule::InvalidBranch,
+            ),
+            (
+                |m| m.path = "/abs".to_owned(),
+                "path",
+                Rule::InvalidLocationPath,
+            ),
+            (
+                |m| m.path = "a/./b".to_owned(),
+                "path",
+                Rule::InvalidLocationPath,
+            ),
+            (
+                |m| m.path = "a/../b".to_owned(),
+                "path",
+                Rule::InvalidLocationPath,
+            ),
+            (
+                |m| m.path = ".".to_owned(),
+                "path",
+                Rule::InvalidLocationPath,
+            ),
+            (
+                |m| m.path = "..".to_owned(),
+                "path",
+                Rule::InvalidLocationPath,
+            ),
+        ];
+        for (change, field, rule) in cases {
+            let mut changed = location();
+            change(&mut changed);
+            refused(
+                registered(name, Some(changed.clone())).receive(),
+                register,
+                &format!("{name}.{field}"),
+                rule.clone(),
+            );
+            refused(
+                hello(name, Some(changed)).receive(),
+                RESPONSE,
+                &format!("{path}.{name}.{field}"),
+                rule,
+            );
+        }
     }
 }
 
