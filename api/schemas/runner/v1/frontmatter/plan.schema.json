@@ -265,6 +265,12 @@
                     "null"
                   ]
                 },
+                "selected": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "trade_off": {
                   "pattern": "^[^\r\n]*$",
                   "type": [
@@ -296,16 +302,6 @@
                 "pattern": "^[^\r\n]*$",
                 "type": [
                   "string",
-                  "null"
-                ]
-              },
-              "choice": {
-                "items": {
-                  "pattern": "^[^\r\n]*$",
-                  "type": "string"
-                },
-                "type": [
-                  "array",
                   "null"
                 ]
               },

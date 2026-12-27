@@ -246,9 +246,9 @@ fn with_questions(kind: ArtefactKind) -> String {
            \x20   why: It decides the layout.\n\
            \x20   shape: one\n\
            \x20   options:\n\
-           \x20     - { id: a, label: First, consequence: One way, trade_off: Slower }\n\
-           \x20     - { id: b, label: Second, consequence: Another way }\n\
-           \x20   recommendation: { choice: [a], reason: Simpler }\n\
+           \x20     - { id: a, label: First, consequence: One way, trade_off: Slower, recommended: 70, selected: true }\n\
+           \x20     - { id: b, label: Second, consequence: Another way, recommended: 30 }\n\
+           \x20   recommendation: { reason: Simpler }\n\
            \x20   references:\n\
            \x20     - { kind: file, target: crates/proto/src/schema.rs, lines: \"1-10\" }\n"
 }

@@ -1211,8 +1211,18 @@ fn related_in(decomposition: &str, questions: &[(&str, &str)], related: &str) ->
              shape: yes_no\n",
             i + 1
         ));
-        if *kind != "must_decide" {
-            header.push_str("    recommendation: {choice: [yes], reason: A case.}\n");
+        if *kind == "must_decide" {
+            header.push_str(
+                "    options:\n      - {id: \"yes\", label: Yes, consequence: A case.}\n      \
+                 - {id: \"no\", label: No, consequence: Another case.}\n",
+            );
+        } else {
+            header.push_str(
+                "    options:\n      - {id: \"yes\", label: Yes, consequence: A case., \
+                 recommended: 80, selected: true}\n      - {id: \"no\", label: No, \
+                 consequence: Another case., recommended: 20}\n    recommendation: \
+                 {reason: A case.}\n",
+            );
         }
     }
     let status = if questions.iter().all(|(kind, _)| *kind == "assumption") {

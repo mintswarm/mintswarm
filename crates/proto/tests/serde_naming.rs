@@ -363,7 +363,7 @@ fn refuses_a_negative_or_fractional_rating() {
         from_value::<QuestionOption>(&option(json!(2.5)), Read::Strict),
         Err(Error::Type { path, .. }) if path == "recommended"
     ));
-    let recommendation = |value: Value| json!({"choice": [], "reason": "r", "confidence": value});
+    let recommendation = |value: Value| json!({"reason": "r", "confidence": value});
     assert!(matches!(
         from_value::<QuestionRecommendation>(&recommendation(json!(-1)), Read::Strict),
         Err(Error::Range { path }) if path == "confidence"
@@ -372,6 +372,27 @@ fn refuses_a_negative_or_fractional_rating() {
         from_value::<QuestionRecommendation>(&recommendation(json!(2.5)), Read::Strict),
         Err(Error::Type { path, .. }) if path == "confidence"
     ));
+}
+
+/// An absent or null `selected` reads as not selected, and an unselected option writes
+/// `"selected": null`.
+#[test]
+fn an_unselected_option_reads_and_writes_selected_as_null() {
+    let option = json!({"id": "a", "label": "A", "consequence": "c"});
+    let read: QuestionOption = from_value(&option, Read::Strict).expect("reads");
+    assert_eq!(read.selected, None);
+    let mut with_null = option.clone();
+    with_null["selected"] = Value::Null;
+    let read: QuestionOption = from_value(&with_null, Read::Strict).expect("reads");
+    assert_eq!(read.selected, None);
+    assert_eq!(
+        to_value(&read).expect("writes"),
+        json!({"id": "a", "label": "A", "consequence": "c", "trade_off": null, "recommended": null, "selected": null})
+    );
+    let mut selected = option;
+    selected["selected"] = json!(true);
+    let read: QuestionOption = from_value(&selected, Read::Strict).expect("reads");
+    assert_eq!(read.selected, Some(true));
 }
 
 #[test]
@@ -440,18 +461,19 @@ fn a_result_record_round_trips() {
                     "label": "Domain",
                     "consequence": "One place.",
                     "trade_off": null,
-                    "recommended": null,
+                    "recommended": 80,
+                    "selected": true,
                 },
                 {
                     "id": "b",
                     "label": "Proto",
                     "consequence": "Generated.",
                     "trade_off": "More code.",
-                    "recommended": null,
+                    "recommended": 20,
+                    "selected": null,
                 },
             ],
             "recommendation": {
-                "choice": ["a"],
                 "answer": null,
                 "reason": "Fewest sources.",
                 "confidence": null,
@@ -485,10 +507,10 @@ fn to_text_keeps_the_declaration_order() {
                 "label": "Domain",
                 "consequence": "One place.",
                 "trade_off": "Más.",
-                "recommended": null,
+                "recommended": 80,
+                "selected": true,
             }],
             "recommendation": {
-                "choice": ["a"],
                 "answer": null,
                 "reason": "Fewest sources.",
                 "confidence": null,
@@ -510,8 +532,8 @@ fn to_text_keeps_the_declaration_order() {
          \"path\":\"out/review.md\",\"sha256\":\"{sha}\"}}],\"questions\":[{{\"id\":\"q1\",\
          \"kind\":\"must_decide\",\"question\":\"Which reader?\",\"why\":\"It decides the layout.\",\
          \"shape\":\"one\",\"options\":[{{\"id\":\"a\",\"label\":\"Domain\",\"consequence\":\
-         \"One place.\",\"trade_off\":\"Más.\",\"recommended\":null}}],\"recommendation\":\
-         {{\"choice\":[\"a\"],\"answer\":null,\"reason\":\"Fewest sources.\",\"confidence\":null}},\
+         \"One place.\",\"trade_off\":\"Más.\",\"recommended\":80,\"selected\":true}}],\
+         \"recommendation\":{{\"answer\":null,\"reason\":\"Fewest sources.\",\"confidence\":null}},\
          \"references\":[{{\"kind\":\"file\",\
          \"target\":\"crates/proto/src/lib.rs\",\"lines\":null}}]}}],\"reason\":\"\",\"commit\":\
          \"feat: x\",\"pr_title\":null,\"round\":2}}"

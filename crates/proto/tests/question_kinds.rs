@@ -124,10 +124,10 @@ fn full() -> Value {
         "why": "It decides where the arms go.",
         "shape": "one",
         "options": [
-            { "id": "a", "label": "Domain", "consequence": "one place", "trade_off": "domain grows" },
-            { "id": "b", "label": "Runner", "consequence": "no domain change" },
+            { "id": "a", "label": "Domain", "consequence": "one place", "trade_off": "domain grows", "recommended": 80, "selected": true },
+            { "id": "b", "label": "Runner", "consequence": "no domain change", "recommended": 20 },
         ],
-        "recommendation": { "choice": ["a"], "reason": "The types live in domain." },
+        "recommendation": { "reason": "The types live in domain." },
         "references": [
             { "kind": "file", "target": "crates/domain/src/frontmatter.rs", "lines": "40-72" },
             { "kind": "ticket", "target": "#1279" },
@@ -147,8 +147,11 @@ fn accepted(key: &str) -> Vec<(&'static str, Value)> {
                 "question": "Refuse it?",
                 "why": "It decides what the reader accepts.",
                 "shape": "yes_no",
-                "options": null,
-                "recommendation": { "choice": null, "answer": null, "reason": "One form." },
+                "options": [
+                    { "id": "yes", "label": "Yes", "consequence": "one form", "trade_off": null, "recommended": 80, "selected": true },
+                    { "id": "no", "label": "No", "consequence": "two forms", "trade_off": null, "recommended": 20, "selected": null },
+                ],
+                "recommendation": { "answer": null, "confidence": null, "reason": "One form." },
                 "references": null,
             }] }),
         ),

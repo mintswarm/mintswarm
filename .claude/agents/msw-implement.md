@@ -117,7 +117,10 @@ questions:
     question: Does the new reader keep accepting documents without frontmatter?
     why: Rounds kept before the change have none, and the landing facts still read them.
     shape: yes_no
-    recommendation: {choice: ["yes"], reason: Old rounds stay readable and nothing else changes.}
+    options:
+      - {id: "yes", label: Keep accepting them, consequence: Old rounds stay readable., recommended: 85, selected: true}
+      - {id: "no", label: Refuse them, consequence: Old rounds no longer read., recommended: 15}
+    recommendation: {reason: Old rounds stay readable and nothing else changes.}
 reason: ""
 commit: "<the last commit>"
 pr_title: "feat(runner): keep-round reads a title after the frontmatter"

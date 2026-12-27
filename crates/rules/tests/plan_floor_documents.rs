@@ -41,9 +41,14 @@ fn record(kind: &str, question: &str) -> String {
 /// One frontmatter question of `kind`, its text `question`, as YAML lines.
 fn header_question(kind: &str, question: &str) -> String {
     let recommendation = if kind == "must_decide" {
-        String::new()
+        "    options:\n      - { id: \"yes\", label: Yes, consequence: Simpler. }\n      \
+         - { id: \"no\", label: No, consequence: Harder. }\n"
+            .to_owned()
     } else {
-        "    recommendation: { choice: [\"yes\"], reason: It is simpler. }\n".to_owned()
+        "    options:\n      - { id: \"yes\", label: Yes, consequence: Simpler., recommended: 80, \
+         selected: true }\n      - { id: \"no\", label: No, consequence: Harder., \
+         recommended: 20 }\n    recommendation: { reason: It is simpler. }\n"
+            .to_owned()
     };
     format!(
         "  - id: q1\n    kind: {kind}\n    question: \"{question}\"\n    why: It matters.\n    \

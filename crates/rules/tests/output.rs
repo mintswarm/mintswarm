@@ -103,9 +103,9 @@ fn a_valid_reply_gives_its_document_and_record() {
 fn the_record_takes_every_header_key_from_the_frontmatter() {
     let document = "---\nstatus: needs_input\nartefact: handoff\nquestions:\n  - id: q1\n    \
 kind: recommended\n    question: Which parser?\n    why: It decides the component.\n    \
-shape: one\n    options:\n      - {id: a, label: domain, consequence: Types and parser together.}\n      \
-- {id: b, label: runner, consequence: Only the runner parses.}\n    recommendation: {choice: [a], \
-reason: The types live in domain.}\nreason: \"\"\ncommit: \"feat(domain): add the parser\"\n\
+shape: one\n    options:\n      - {id: a, label: domain, consequence: Types and parser together., \
+recommended: 80, selected: true}\n      - {id: b, label: runner, consequence: Only the runner parses., \
+recommended: 20}\n    recommendation: {reason: The types live in domain.}\nreason: \"\"\ncommit: \"feat(domain): add the parser\"\n\
 pr_title: \"feat(domain): a parser\"\nverification: []\n---\n# Handoff: a parser\n\nDone.\n";
     let captured = capture(&reply_of(document), 3, "out/handoff.md").expect("saved");
     let outcome = &captured.outcome;
@@ -456,9 +456,9 @@ const NEEDS_INPUT_ANALYSIS: &str = concat!(
     "    why: It decides the component.\n",
     "    shape: one\n",
     "    options:\n",
-    "      - {id: a, label: domain, consequence: Types and parser together., trade_off: A wider crate.}\n",
-    "      - {id: b, label: runner, consequence: Only the runner parses.}\n",
-    "    recommendation: {choice: [a], reason: The types live in domain.}\n",
+    "      - {id: a, label: domain, consequence: Types and parser together., trade_off: A wider crate., recommended: 80, selected: true}\n",
+    "      - {id: b, label: runner, consequence: Only the runner parses., recommended: 20}\n",
+    "    recommendation: {reason: The types live in domain.}\n",
     "    references:\n",
     "      - {kind: file, target: crates/domain/src/lib.rs, lines: 1-20}\n",
     "      - {kind: artefact, target: analysis}\n",
@@ -471,13 +471,16 @@ const NEEDS_INPUT_ANALYSIS: &str = concat!(
     "    question: What should the reader be called?\n",
     "    why: The docs name it.\n",
     "    shape: open\n",
-    "    recommendation: {answer: The frontmatter reader, reason: It reads the frontmatter.}\n",
+    "    recommendation: {answer: The frontmatter reader, confidence: 60, reason: It reads the frontmatter.}\n",
     "  - id: q3\n",
     "    kind: assumption\n",
     "    question: Does the record keep its keys?\n",
     "    why: Old rounds still read.\n",
     "    shape: yes_no\n",
-    "    recommendation: {choice: [\"yes\"], reason: Nothing else changes.}\n",
+    "    options:\n",
+    "      - {id: \"yes\", label: Kept, consequence: Old rounds read., recommended: 90, selected: true}\n",
+    "      - {id: \"no\", label: Renamed, consequence: Old rounds break., recommended: 10}\n",
+    "    recommendation: {reason: Nothing else changes.}\n",
     "  - id: q4\n",
     "    kind: must_decide\n",
     "    question: Who owns the reader?\n",
@@ -525,7 +528,7 @@ const NEEDS_INPUT_RECORD: &str = r##"{
     {
       "kind": "analysis",
       "path": ".mintswarm/job/outputs/analysis.md",
-      "sha256": "1d07c981cb76f93c68fdc07bdd920972b331b2a047a64dbbbd718b8e24f750ce"
+      "sha256": "7aaeba0a874d52e985ace506bf75fd7d5a917c96bdf62d59ad5814786627f198"
     }
   ],
   "questions": [
@@ -541,20 +544,19 @@ const NEEDS_INPUT_RECORD: &str = r##"{
           "label": "domain",
           "consequence": "Types and parser together.",
           "trade_off": "A wider crate.",
-          "recommended": null
+          "recommended": 80,
+          "selected": true
         },
         {
           "id": "b",
           "label": "runner",
           "consequence": "Only the runner parses.",
           "trade_off": null,
-          "recommended": null
+          "recommended": 20,
+          "selected": null
         }
       ],
       "recommendation": {
-        "choice": [
-          "a"
-        ],
         "answer": null,
         "reason": "The types live in domain.",
         "confidence": null
@@ -600,10 +602,9 @@ const NEEDS_INPUT_RECORD: &str = r##"{
       "shape": "open",
       "options": [],
       "recommendation": {
-        "choice": [],
         "answer": "The frontmatter reader",
         "reason": "It reads the frontmatter.",
-        "confidence": null
+        "confidence": 60
       },
       "references": []
     },
@@ -613,11 +614,25 @@ const NEEDS_INPUT_RECORD: &str = r##"{
       "question": "Does the record keep its keys?",
       "why": "Old rounds still read.",
       "shape": "yes_no",
-      "options": [],
+      "options": [
+        {
+          "id": "yes",
+          "label": "Kept",
+          "consequence": "Old rounds read.",
+          "trade_off": null,
+          "recommended": 90,
+          "selected": true
+        },
+        {
+          "id": "no",
+          "label": "Renamed",
+          "consequence": "Old rounds break.",
+          "trade_off": null,
+          "recommended": 10,
+          "selected": null
+        }
+      ],
       "recommendation": {
-        "choice": [
-          "yes"
-        ],
         "answer": null,
         "reason": "Nothing else changes.",
         "confidence": null

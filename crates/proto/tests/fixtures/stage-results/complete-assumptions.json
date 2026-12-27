@@ -21,18 +21,18 @@
           "id": "a",
           "label": "One directory per case",
           "consequence": "Each case keeps its block and result together.",
-          "tradeOff": "More directories."
+          "tradeOff": "More directories.",
+          "recommended": 75,
+          "selected": true
         },
         {
           "id": "b",
           "label": "Flat files",
-          "consequence": "Names carry the case."
+          "consequence": "Names carry the case.",
+          "recommended": 25
         }
       ],
       "recommendation": {
-        "choice": [
-          "a"
-        ],
         "reason": "Cases stay self-contained."
       },
       "references": [
@@ -60,24 +60,25 @@
         {
           "id": "one",
           "label": "one",
-          "consequence": "Single choice."
+          "consequence": "Single choice.",
+          "recommended": 80,
+          "selected": true
         },
         {
           "id": "several",
           "label": "several",
-          "consequence": "Multiple choices."
+          "consequence": "Multiple choices.",
+          "recommended": 70,
+          "selected": true
         },
         {
           "id": "open",
           "label": "open",
-          "consequence": "Free text."
+          "consequence": "Free text.",
+          "recommended": 10
         }
       ],
       "recommendation": {
-        "choice": [
-          "one",
-          "several"
-        ],
         "reason": "Assumptions cannot be open."
       }
     },
@@ -91,18 +92,18 @@
         {
           "id": "yes",
           "label": "Yes",
-          "consequence": "Every continuation line is indented."
+          "consequence": "Every continuation line is indented.",
+          "recommended": 85,
+          "selected": true
         },
         {
           "id": "no",
           "label": "No",
-          "consequence": "The bracket sits at column three."
+          "consequence": "The bracket sits at column three.",
+          "recommended": 15
         }
       ],
       "recommendation": {
-        "choice": [
-          "yes"
-        ],
         "reason": "One rule for every line."
       }
     }

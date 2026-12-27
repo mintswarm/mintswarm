@@ -7,8 +7,8 @@
 #![cfg(test)]
 
 use mintswarm_proto::check::{
-    QuestionViolation, Receive, ReceiveError, Rule, confidence, normalise_label, option_named,
-    selection, stage_header, stage_question, stage_questions,
+    QuestionViolation, Receive, ReceiveError, Rule, confidence, has_recommendation,
+    normalise_label, option_named, selection, stage_header, stage_question, stage_questions,
 };
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
@@ -25,6 +25,23 @@ fn option(id: &str) -> QuestionOption {
         consequence: "it follows".to_owned(),
         trade_off: None,
         recommended: None,
+        selected: None,
+    }
+}
+
+/// `option(id)` rated `rating`.
+fn rated(id: &str, rating: u32) -> QuestionOption {
+    QuestionOption {
+        recommended: Some(rating),
+        ..option(id)
+    }
+}
+
+/// `option` marked selected.
+fn selected(option: QuestionOption) -> QuestionOption {
+    QuestionOption {
+        selected: Some(true),
+        ..option
     }
 }
 
@@ -35,16 +52,25 @@ fn labelled(id: &str, label: &str) -> QuestionOption {
     }
 }
 
-fn recommend(choice: &[&str]) -> Option<QuestionRecommendation> {
+/// A closed question's recommendation: its reason alone.
+fn recommend() -> Option<QuestionRecommendation> {
     Some(QuestionRecommendation {
-        choice: choice.iter().map(|&c| c.to_owned()).collect(),
         answer: None,
         reason: "it fits".to_owned(),
         confidence: None,
     })
 }
 
-/// A valid `assumption` of shape `one`, choosing `a` of `a` and `b`.
+/// An open question's recommendation, answering `result_block` at `confidence`.
+fn recommend_open(confidence: Option<u32>) -> Option<QuestionRecommendation> {
+    Some(QuestionRecommendation {
+        answer: Some("result_block".to_owned()),
+        reason: "it reads well".to_owned(),
+        confidence,
+    })
+}
+
+/// A valid `assumption` of shape `one`, rating `a` 80 and `b` 20 and selecting `a`.
 fn assumption(id: &str) -> Question {
     Question {
         id: id.to_owned(),
@@ -52,16 +78,18 @@ fn assumption(id: &str) -> Question {
         question: "Which?".to_owned(),
         why: "It matters.".to_owned(),
         shape: QuestionShape::One.into(),
-        options: vec![option("a"), option("b")],
-        recommendation: recommend(&["a"]),
+        options: vec![selected(rated("a", 80)), rated("b", 20)],
+        recommendation: recommend(),
         references: Vec::new(),
     }
 }
 
-/// A valid `must_decide` of shape `one`, with no recommendation.
+/// A valid `must_decide` of shape `one`, with unrated options `a` and `b` and no
+/// recommendation.
 fn must_decide(id: &str) -> Question {
     Question {
         kind: QuestionKind::MustDecide.into(),
+        options: vec![option("a"), option("b")],
         recommendation: None,
         ..assumption(id)
     }
@@ -114,12 +142,7 @@ fn a_valid_result_is_accepted_unchanged() {
     let mut open = must_decide("q2");
     open.shape = QuestionShape::Open.into();
     open.options = Vec::new();
-    open.recommendation = Some(QuestionRecommendation {
-        choice: Vec::new(),
-        answer: Some("result_block".to_owned()),
-        reason: "it reads well".to_owned(),
-        confidence: None,
-    });
+    open.recommendation = recommend_open(Some(40));
     open.references = vec![QuestionReference {
         kind: QuestionReferenceKind::File.into(),
         target: "crates/proto/src/check".to_owned(),
@@ -145,7 +168,7 @@ fn the_stage_result_fixtures_are_accepted() {
         }
         read += 1;
     }
-    assert!(read >= 3, "read {read} fixtures");
+    assert!(read >= 5, "read {read} fixtures");
 }
 
 #[test]
@@ -297,8 +320,48 @@ fn missing_recommendation() {
         result(StageStatus::NeedsInput, vec![q]),
         "questions[0].recommendation",
         QuestionViolation::MissingRecommendation { id: id() },
-        "q1: a recommended or assumption question needs a recommendation",
+        "q1: a recommended or assumption question needs a recommendation: rated options, or an open answer",
     );
+}
+
+#[test]
+fn a_reason_without_ratings_is_no_recommendation() {
+    let mut q = must_decide("q1");
+    q.kind = QuestionKind::Recommended.into();
+    q.recommendation = recommend();
+    assert!(!has_recommendation(&q));
+    assert_eq!(
+        result(StageStatus::NeedsInput, vec![q]).receive(),
+        Err(vec![
+            error(
+                "questions[0].recommendation",
+                Rule::Question(QuestionViolation::MissingRecommendation { id: id() })
+            ),
+            error(
+                "questions[0].recommendation",
+                Rule::Question(QuestionViolation::ReasonWithoutRecommended { id: id() })
+            ),
+        ])
+    );
+}
+
+#[test]
+fn has_recommendation_reads_the_ratings_or_the_open_answer() {
+    assert!(has_recommendation(&assumption("q1")));
+    assert!(!has_recommendation(&must_decide("q1")));
+    let mut open = must_decide("q1");
+    open.shape = QuestionShape::Open.into();
+    open.options = Vec::new();
+    assert!(!has_recommendation(&open));
+    open.recommendation = recommend();
+    assert!(!has_recommendation(&open));
+    open.recommendation = recommend_open(None);
+    assert!(has_recommendation(&open));
+    let partly = Question {
+        options: vec![selected(rated("a", 80)), option("b")],
+        ..must_decide("q1")
+    };
+    assert!(has_recommendation(&partly));
 }
 
 #[test]
@@ -306,7 +369,7 @@ fn assumption_open() {
     let mut q = assumption("q1");
     q.shape = QuestionShape::Open.into();
     q.options = Vec::new();
-    q.recommendation = recommend(&[]);
+    q.recommendation = recommend_open(Some(60));
     breaks(
         complete(q),
         "questions[0].shape",
@@ -316,9 +379,18 @@ fn assumption_open() {
 }
 
 #[test]
-fn an_assumption_may_carry_only_the_option_it_chooses() {
+fn an_assumption_may_carry_only_the_option_it_selects() {
     let mut q = assumption("q1");
-    q.options = vec![option("a")];
+    q.options = vec![selected(rated("a", 80))];
+    let valid = complete(q);
+    assert_eq!(valid.clone().receive(), Ok(valid));
+}
+
+#[test]
+fn an_assumption_may_select_every_option() {
+    let mut q = assumption("q1");
+    q.shape = QuestionShape::Several.into();
+    q.options = vec![selected(rated("a", 80)), selected(rated("b", 60))];
     let valid = complete(q);
     assert_eq!(valid.clone().receive(), Ok(valid));
 }
@@ -351,9 +423,11 @@ fn empty_why() {
 fn too_few_options() {
     let mut recommended = must_decide("q1");
     recommended.kind = QuestionKind::Recommended.into();
-    recommended.recommendation = recommend(&["a"]);
-    for mut q in [must_decide("q1"), recommended] {
-        q.options = vec![option("a")];
+    recommended.recommendation = recommend();
+    let mut unrated = must_decide("q1");
+    unrated.options = vec![option("a")];
+    recommended.options = vec![selected(rated("a", 80))];
+    for q in [unrated, recommended] {
         breaks(
             result(StageStatus::NeedsInput, vec![q]),
             "questions[0].options",
@@ -365,14 +439,18 @@ fn too_few_options() {
 
 #[test]
 fn yes_no_options() {
-    let mut q = must_decide("q1");
-    q.shape = QuestionShape::YesNo.into();
-    breaks(
-        result(StageStatus::NeedsInput, vec![q]),
-        "questions[0].options",
-        QuestionViolation::YesNoOptions { id: id() },
-        "q1: yes_no options must be exactly yes and no",
-    );
+    let mut wrong = must_decide("q1");
+    wrong.shape = QuestionShape::YesNo.into();
+    let mut none = wrong.clone();
+    none.options = Vec::new();
+    for q in [wrong, none] {
+        breaks(
+            result(StageStatus::NeedsInput, vec![q]),
+            "questions[0].options",
+            QuestionViolation::YesNoOptions { id: id() },
+            "q1: yes_no options must be exactly yes and no",
+        );
+    }
 }
 
 #[test]
@@ -403,52 +481,105 @@ fn duplicate_option_id() {
 }
 
 #[test]
-fn choice_count() {
-    let mut q = must_decide("q1");
-    q.recommendation = recommend(&[]);
+fn selection_count_on_a_rated_one() {
+    let mut q = assumption("q1");
+    q.options = vec![
+        selected(rated("a", 80)),
+        selected(rated("b", 70)),
+        rated("c", 10),
+    ];
     breaks(
-        result(StageStatus::NeedsInput, vec![q]),
-        "questions[0].recommendation.choice",
-        QuestionViolation::ChoiceCount {
+        complete(q),
+        "questions[0].options",
+        QuestionViolation::SelectionCount {
             id: id(),
             shape: QuestionShape::One,
-            count: 0,
+            count: 2,
+            rated: true,
         },
-        "q1: 0 choices do not fit shape one",
+        "q1: 2 selected options do not fit shape one",
     );
 }
 
 #[test]
-fn unknown_choice() {
-    let mut q = assumption("q1");
-    q.options.push(option("c"));
-    q.recommendation = recommend(&["z"]);
-    breaks(
-        complete(q),
-        "questions[0].recommendation.choice",
-        QuestionViolation::UnknownChoice {
-            id: id(),
-            choice: "z".to_owned(),
-        },
-        "q1: choice \"z\" is not an option id",
-    );
-}
-
-#[test]
-fn duplicate_choice() {
+fn selection_count_with_none_selected() {
     let mut q = assumption("q1");
     q.shape = QuestionShape::Several.into();
-    q.options.push(option("c"));
-    q.recommendation = recommend(&["a", "a"]);
+    q.options = vec![rated("a", 80), rated("b", 20)];
     breaks(
         complete(q),
-        "questions[0].recommendation.choice",
-        QuestionViolation::DuplicateChoice {
+        "questions[0].options",
+        QuestionViolation::SelectionCount {
             id: id(),
-            choice: "a".to_owned(),
+            shape: QuestionShape::Several,
+            count: 0,
+            rated: true,
         },
-        "q1: choice \"a\" is chosen more than once",
+        "q1: 0 selected options do not fit shape several",
     );
+}
+
+#[test]
+fn selection_count_on_an_unrated_question() {
+    let mut q = must_decide("q1");
+    q.options = vec![selected(option("a")), option("b")];
+    breaks(
+        result(StageStatus::NeedsInput, vec![q]),
+        "questions[0].options",
+        QuestionViolation::SelectionCount {
+            id: id(),
+            shape: QuestionShape::One,
+            count: 1,
+            rated: false,
+        },
+        "q1: 1 options are selected, but an unrated question selects none",
+    );
+}
+
+#[test]
+fn recommended_without_reason() {
+    let mut q = must_decide("q1");
+    q.options = vec![selected(rated("a", 80)), rated("b", 20)];
+    breaks(
+        result(StageStatus::NeedsInput, vec![q]),
+        "questions[0].recommendation",
+        QuestionViolation::RecommendedWithoutReason { id: id() },
+        "q1: rated options need a recommendation with its reason",
+    );
+}
+
+#[test]
+fn reason_without_recommended() {
+    let mut q = must_decide("q1");
+    q.recommendation = recommend();
+    breaks(
+        result(StageStatus::NeedsInput, vec![q]),
+        "questions[0].recommendation",
+        QuestionViolation::ReasonWithoutRecommended { id: id() },
+        "q1: a recommendation needs rated options",
+    );
+}
+
+#[test]
+fn open_recommendation_incomplete() {
+    let mut open = must_decide("q1");
+    open.shape = QuestionShape::Open.into();
+    open.options = Vec::new();
+    let mut blank = open.clone();
+    open.recommendation = recommend_open(None);
+    blank.recommendation = Some(QuestionRecommendation {
+        answer: Some("  ".to_owned()),
+        reason: "it reads well".to_owned(),
+        confidence: Some(40),
+    });
+    for q in [open, blank] {
+        breaks(
+            result(StageStatus::NeedsInput, vec![q]),
+            "questions[0].recommendation",
+            QuestionViolation::OpenRecommendationIncomplete { id: id() },
+            "q1: an open recommendation needs an answer and a confidence",
+        );
+    }
 }
 
 #[test]
@@ -479,15 +610,7 @@ fn confidence_not_open() {
     );
 }
 
-/// `option(id)` rated `rating`.
-fn rated(id: &str, rating: u32) -> QuestionOption {
-    QuestionOption {
-        recommended: Some(rating),
-        ..option(id)
-    }
-}
-
-/// A valid `assumption` of shape `one` over `options`, choosing `a`.
+/// A valid `assumption` of shape `one` over `options`.
 fn rated_assumption(options: Vec<QuestionOption>) -> Question {
     Question {
         options,
@@ -497,7 +620,7 @@ fn rated_assumption(options: Vec<QuestionOption>) -> Question {
 
 #[test]
 fn rated_options_are_accepted() {
-    let q = rated_assumption(vec![rated("a", 100), rated("b", 0)]);
+    let q = rated_assumption(vec![selected(rated("a", 100)), rated("b", 0)]);
     let valid = complete(q);
     assert_eq!(valid.clone().receive(), Ok(valid));
 }
@@ -505,7 +628,10 @@ fn rated_options_are_accepted() {
 #[test]
 fn partly_rated() {
     breaks(
-        complete(rated_assumption(vec![rated("a", 80), option("b")])),
+        complete(rated_assumption(vec![
+            selected(rated("a", 80)),
+            option("b"),
+        ])),
         "questions[0].options",
         QuestionViolation::PartlyRated { id: id() },
         "q1: rate every option or none",
@@ -515,7 +641,10 @@ fn partly_rated() {
 #[test]
 fn confidence_range_on_an_option() {
     breaks(
-        complete(rated_assumption(vec![rated("a", 101), rated("b", 20)])),
+        complete(rated_assumption(vec![
+            selected(rated("a", 101)),
+            rated("b", 20),
+        ])),
         "questions[0].options",
         QuestionViolation::ConfidenceRange {
             id: id(),
@@ -531,12 +660,7 @@ fn confidence_range_on_an_open_answer() {
     let mut q = must_decide("q1");
     q.shape = QuestionShape::Open.into();
     q.options = Vec::new();
-    q.recommendation = Some(QuestionRecommendation {
-        choice: Vec::new(),
-        answer: Some("result_block".to_owned()),
-        reason: "it reads well".to_owned(),
-        confidence: Some(101),
-    });
+    q.recommendation = recommend_open(Some(101));
     breaks(
         result(StageStatus::NeedsInput, vec![q]),
         "questions[0].recommendation.confidence",
@@ -550,65 +674,86 @@ fn confidence_range_on_an_open_answer() {
 }
 
 #[test]
+fn confidence_range_comes_last() {
+    let mut q = rated_assumption(vec![selected(rated("a", 101)), rated("b", 20)]);
+    if let Some(r) = q.recommendation.as_mut() {
+        r.confidence = Some(120);
+    }
+    let got: Vec<String> = stage_question(&q).iter().map(ToString::to_string).collect();
+    assert_eq!(
+        got,
+        [
+            "q1: only an open question's recommendation has an answer or a confidence",
+            "q1: option \"a\" is rated 101, above 100",
+            "q1: the confidence 120 is above 100",
+        ]
+    );
+}
+
+#[test]
 fn selection_outranked_at_an_equal_rating() {
     breaks(
-        complete(rated_assumption(vec![rated("a", 50), rated("b", 50)])),
-        "questions[0].recommendation.choice",
+        complete(rated_assumption(vec![
+            selected(rated("a", 50)),
+            rated("b", 50),
+        ])),
+        "questions[0].options",
         QuestionViolation::SelectionOutranked {
             id: id(),
-            chosen: "a".into(),
+            selected: "a".into(),
             left_out: "b".into(),
         },
-        "q1: chosen option \"a\" is rated at or below option \"b\", which is left out",
+        "q1: selected option \"a\" is rated at or below option \"b\", which is left out",
     );
 }
 
 #[test]
 fn selection_outranked_at_a_lower_rating() {
     let mut q = rated_assumption(vec![
-        rated("a", 70),
+        selected(rated("a", 70)),
         rated("b", 20),
-        rated("c", 40),
+        selected(rated("c", 40)),
         rated("d", 60),
         rated("e", 60),
     ]);
     q.shape = QuestionShape::Several.into();
-    q.recommendation = recommend(&["a", "c"]);
     breaks(
         complete(q),
-        "questions[0].recommendation.choice",
+        "questions[0].options",
         QuestionViolation::SelectionOutranked {
             id: id(),
-            chosen: "c".into(),
+            selected: "c".into(),
             left_out: "d".into(),
         },
-        "q1: chosen option \"c\" is rated at or below option \"d\", which is left out",
+        "q1: selected option \"c\" is rated at or below option \"d\", which is left out",
     );
 }
 
 #[test]
-fn selection_lists_the_chosen_options_in_listed_order() {
-    let mut several = rated_assumption(vec![option("a"), option("b"), option("c")]);
+fn selection_lists_the_selected_options_in_listed_order() {
+    let mut several = rated_assumption(vec![
+        selected(rated("a", 70)),
+        rated("b", 10),
+        selected(rated("c", 60)),
+    ]);
     several.shape = QuestionShape::Several.into();
-    several.recommendation = recommend(&["c", "a"]);
     let ids: Vec<&str> = selection(&several).iter().map(|o| o.id.as_str()).collect();
     assert_eq!(ids, ["a", "c"]);
+
+    let mut unmarked = several.clone();
+    unmarked.options[2].selected = Some(false);
+    let ids: Vec<&str> = selection(&unmarked).iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["a"]);
 
     let mut yes_no = assumption("q1");
     yes_no.shape = QuestionShape::YesNo.into();
     yes_no.options = Vec::new();
-    yes_no.recommendation = recommend(&["yes"]);
     assert!(selection(&yes_no).is_empty());
 
     let mut open = must_decide("q1");
     open.shape = QuestionShape::Open.into();
-    open.options = Vec::new();
-    open.recommendation = Some(QuestionRecommendation {
-        choice: Vec::new(),
-        answer: Some("x".to_owned()),
-        reason: "it fits".to_owned(),
-        confidence: Some(40),
-    });
+    open.options = vec![selected(option("a"))];
+    open.recommendation = recommend_open(Some(40));
     assert!(selection(&open).is_empty());
     assert!(selection(&must_decide("q1")).is_empty());
 }
@@ -624,16 +769,36 @@ fn confidence_reads_the_rated_fixture() {
     assert_eq!(got, [Some(80), Some(60), Some(90), Some(65)]);
 }
 
+/// The ids of the selected options of `question`.
+fn selected_ids(question: &Question) -> Vec<&str> {
+    selection(question).iter().map(|o| o.id.as_str()).collect()
+}
+
 #[test]
-fn confidence_is_none_unrated_or_unchosen() {
-    assert_eq!(confidence(&assumption("q1")), None);
+fn the_design_example_reads_its_selected_options_and_confidences() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/stage-results/design-example.json");
+    let text = std::fs::read_to_string(path).expect("fixture reads");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("fixture is JSON");
+    let result: StageResult = json::deserialize(value).expect("fixture parses");
+    let result = result.receive().expect("the example passes the checks");
+    let questions = &result.questions;
+    assert!(selected_ids(&questions[0]).is_empty());
+    assert_eq!(selected_ids(&questions[1]), ["yes"]);
+    assert_eq!(selected_ids(&questions[2]), ["claude", "codex"]);
+    assert!(selected_ids(&questions[3]).is_empty());
+    let got: Vec<Option<u32>> = questions.iter().map(confidence).collect();
+    assert_eq!(got, [None, Some(85), Some(55), Some(40)]);
+}
+
+#[test]
+fn confidence_is_none_unrated_or_unselected() {
+    assert_eq!(confidence(&must_decide("q1")), None);
     assert_eq!(
-        confidence(&Question {
-            recommendation: None,
-            ..rated_assumption(vec![rated("a", 80), rated("b", 20)])
-        }),
+        confidence(&rated_assumption(vec![rated("a", 80), rated("b", 20)])),
         None
     );
+    assert_eq!(confidence(&assumption("q1")), Some(80));
 }
 
 #[test]
@@ -688,8 +853,8 @@ fn blocking_not_needs_input() {
 fn every_violation_is_returned_in_the_domain_order() {
     let mut first = must_decide("q1");
     first.question = String::new();
-    first.options = vec![option("a"), option("a")];
-    first.recommendation = recommend(&["a", "a"]);
+    first.options = vec![selected(option("a")), selected(option("a"))];
+    first.recommendation = recommend();
     let mut second = assumption("q2");
     second.shape = QuestionShape::Open.into();
     second.options = Vec::new();
@@ -710,16 +875,16 @@ fn every_violation_is_returned_in_the_domain_order() {
             "q1: label \"a\" names more than one option after normalisation",
         ),
         (
-            "questions[0].recommendation.choice",
-            "q1: 2 choices do not fit shape one",
+            "questions[0].options",
+            "q1: 2 options are selected, but an unrated question selects none",
         ),
         (
-            "questions[0].recommendation.choice",
-            "q1: choice \"a\" is chosen more than once",
+            "questions[0].recommendation",
+            "q1: a recommendation needs rated options",
         ),
         (
             "questions[1].recommendation",
-            "q2: a recommended or assumption question needs a recommendation",
+            "q2: a recommended or assumption question needs a recommendation: rated options, or an open answer",
         ),
         (
             "questions[1].shape",
@@ -783,8 +948,8 @@ fn stage_header_lists_the_field_rules_in_order() {
 fn stage_questions_lists_the_question_violations_in_order() {
     let mut first = must_decide("q1");
     first.question = String::new();
-    first.options = vec![option("a"), option("a")];
-    first.recommendation = recommend(&["a", "a"]);
+    first.options = vec![selected(option("a")), selected(option("a"))];
+    first.recommendation = recommend();
     let mut second = assumption("q2");
     second.shape = QuestionShape::Open.into();
     second.options = Vec::new();
@@ -803,9 +968,9 @@ fn stage_questions_lists_the_question_violations_in_order() {
             "q1: question is empty",
             "q1: option id \"a\" is not unique",
             "q1: label \"a\" names more than one option after normalisation",
-            "q1: 2 choices do not fit shape one",
-            "q1: choice \"a\" is chosen more than once",
-            "q2: a recommended or assumption question needs a recommendation",
+            "q1: 2 options are selected, but an unrated question selects none",
+            "q1: a recommendation needs rated options",
+            "q2: a recommended or assumption question needs a recommendation: rated options, or an open answer",
             "q2: an assumption cannot have shape open",
             "q1: the id is not unique",
             "q1: a complete outcome may hold assumptions only",

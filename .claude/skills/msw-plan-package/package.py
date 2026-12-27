@@ -395,12 +395,12 @@ def decision_bullet(bullets: list) -> tuple:
 
 
 def question_data(question: dict) -> dict:
-    """One question, `taken` being the option or answer its recommendation takes, or null."""
+    """One question, `taken` being the labels of its selected options or its open answer, or
+    null."""
     options = question.get("options") or []
-    labels = {option["id"]: option["label"] for option in options}
     recommendation = question.get("recommendation") or {}
-    choice = recommendation.get("choice") or []
-    taken = recommendation.get("answer") or "; ".join(labels.get(c, c) for c in choice)
+    selected = [option["label"] for option in options if option.get("selected")]
+    taken = recommendation.get("answer") or "; ".join(selected)
     references = [
         f"{r['target']}, lines {r['lines']}" if r.get("lines") else r["target"]
         for r in question.get("references") or []
@@ -416,7 +416,7 @@ def question_data(question: dict) -> dict:
                 "label": plain(option["label"]),
                 "consequence": plain(option["consequence"]),
                 "trade_off": plain(option.get("trade_off") or "") or None,
-                "taken": option["id"] in choice,
+                "taken": bool(option.get("selected")),
             }
             for option in options
         ],

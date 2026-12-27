@@ -133,6 +133,9 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "selected": {
+                  "type": "boolean"
+                },
                 "tradeOff": {
                   "type": "string"
                 }
@@ -149,12 +152,6 @@
             "properties": {
               "answer": {
                 "type": "string"
-              },
-              "choice": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
               },
               "confidence": {
                 "maximum": 4294967295,
