@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-board"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "futures-util",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-cli"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "clap",
  "mintswarm-proto",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-config"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "mintswarm-domain",
  "schemars",
@@ -1921,7 +1921,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-core"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-domain"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "flate2",
  "jsonschema",
@@ -1970,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-github"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1994,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-glossary"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-proto"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "jsonwebtoken",
  "mintswarm-domain",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-rules"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "minijinja",
  "mintswarm-config",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-runner"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-server"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "clap",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-tenets"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "mintswarm-config",
  "mintswarm-domain",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-transcode"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "http",
  "mintswarm-proto",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "mintswarm-xtask"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "lzma-rust2",
  "mintswarm-domain",
