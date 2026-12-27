@@ -3919,3 +3919,13 @@ terms:
     see: ["option rating", "answer confidence", "question set"]
     not: ["selection"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
+
+  - term: "directive receipt"
+    definition: >-
+      The event a runner writes for a directive it was handed, naming the directive id and a
+      disposition; the control plane holds a directive delivered only once a receipt settles it,
+      and a receipt for a settled directive changes nothing.
+    kind: "project"
+    see: ["directive"]
+    refs: ["docs/architecture/runner-protocol.md"]
+    symbols: ["DirectiveDisposition"]
