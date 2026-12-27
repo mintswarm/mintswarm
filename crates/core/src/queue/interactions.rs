@@ -67,9 +67,12 @@ impl RecordWriter {
     /// its issue's assignment job when it assigns someone.
     ///
     /// A work item's record names no pull request, and is written with its project and issue. A
-    /// record with no work item, of a kind that [may lack one](Kind::may_lack_work_item), names
-    /// its pull request, whose number is the service scope's `issue`, and asks nothing: it is
-    /// written with its project, repository and pull, and no issue. Every other combination is
+    /// review request's record, with no work item, names its pull request, whose number is the
+    /// service scope's `issue`, and asks nothing: it is written with its project, repository and
+    /// pull, and no issue. A notice's record, in a service scope with no number, asks nothing,
+    /// carries its key and recipients, and names at most one of `record.issue` and `record.pull`:
+    /// it is written with its project, that issue or pull, the key and the recipients. Every other
+    /// combination, such as another kind with `notice` or `issue` set, is
     /// [`PgJobQueueError::KindScope`].
     pub(super) async fn write(
         &mut self,
@@ -79,8 +82,10 @@ impl RecordWriter {
         scope: &NewJobScope,
         record: &NewInteraction,
     ) -> Result<(), PgJobQueueError> {
+        let notice = kind == Kind::Interaction(InteractionKind::Notice);
+        let plain = !notice && record.issue.is_none() && record.notice.is_none();
         let (project, issue, repository, pull, ask) = match (scope, &record.pull) {
-            (NewJobScope::Item(item), None) => {
+            (NewJobScope::Item(item), None) if plain => {
                 let issue = to_bigint(item.issue.0, "issue")?;
                 let ask = match &record.ask {
                     Some(ask) => Some(ask_in(tx, item, issue, ask).await?),
@@ -89,7 +94,8 @@ impl RecordWriter {
                 (&item.project, Some(issue), None, None, ask)
             }
             (NewJobScope::Service(service), Some(pull))
-                if kind.may_lack_work_item()
+                if plain
+                    && kind.may_lack_work_item()
                     && record.ask.is_none()
                     && service.issue.as_ref().map(|issue| issue.0) == Some(pull.number.0) =>
             {
@@ -102,7 +108,39 @@ impl RecordWriter {
                     None,
                 )
             }
+            (NewJobScope::Service(service), pull)
+                if notice
+                    && service.issue.is_none()
+                    && record.ask.is_none()
+                    && record.notice.is_some()
+                    && (record.issue.is_none() || pull.is_none()) =>
+            {
+                let issue = record
+                    .issue
+                    .as_ref()
+                    .map(|issue| to_bigint(issue.0, "issue"))
+                    .transpose()?;
+                let number = pull
+                    .as_ref()
+                    .map(|pull| to_bigint(pull.number.0, "pull"))
+                    .transpose()?;
+                (
+                    &service.project,
+                    issue,
+                    pull.as_ref().map(|pull| pull.repository.as_str()),
+                    number,
+                    None,
+                )
+            }
             _ => return Err(PgJobQueueError::KindScope(kind)),
+        };
+        let (notice_key, logins, teams) = match &record.notice {
+            Some(header) => (
+                Some(header.key.as_str()),
+                header.recipients.logins(),
+                header.recipients.teams(),
+            ),
+            None => (None, &[][..], &[][..]),
         };
         let run = record
             .run
@@ -135,6 +173,9 @@ impl RecordWriter {
                 &record.deadline.map(seconds),
                 &repository,
                 &pull,
+                &notice_key,
+                &logins,
+                &teams,
             ],
         )
         .await?;

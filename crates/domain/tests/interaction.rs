@@ -158,6 +158,7 @@ fn every_refusal_but_not_found_has_a_name() {
         (ended(InteractionEnding::Withdrawn), "INTERACTION_WITHDRAWN"),
         (ended(InteractionEnding::Closed), "INTERACTION_WITHDRAWN"),
         (AnswerRefusal::StaleSubject, "STALE_SUBJECT"),
+        (AnswerRefusal::NotPermitted, "NOT_PERMITTED"),
         (
             AnswerRefusal::NotOffered {
                 offered: Vec::new(),
@@ -197,6 +198,7 @@ fn text_not_taken_says_whether_the_outcome_needs_the_text() {
     assert!(needed.contains("nothing without it"), "{needed}");
     assert_eq!(AnswerRefusal::TextRequired.explanation(), None);
     assert_eq!(AnswerRefusal::Blocked.explanation(), None);
+    assert_eq!(AnswerRefusal::NotPermitted.explanation(), None);
 }
 
 #[test]

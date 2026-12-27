@@ -830,7 +830,7 @@ fn carry_reads_a_non_object_as_no_keys() {
 }
 
 #[test]
-fn only_the_service_jobs_and_review_requests_may_lack_a_work_item() {
+fn only_the_service_jobs_review_requests_and_notices_may_lack_a_work_item() {
     let lacking: Vec<_> = every_kind()
         .filter(|kind| kind.may_lack_work_item())
         .collect();
@@ -850,6 +850,7 @@ fn only_the_service_jobs_and_review_requests_may_lack_a_work_item() {
             Kind::Job(JobKind::ReconcilePull),
             Kind::Job(JobKind::PriorityRead),
             Kind::Interaction(InteractionKind::ReviewRequest),
+            Kind::Interaction(InteractionKind::Notice),
         ]
     );
 }

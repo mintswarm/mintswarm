@@ -10,11 +10,11 @@
 //! the job-log rows of the transaction's interaction changes and send `NOTIFY msw_jobs` and
 //! `COMMIT`; [`LockedTx::commit_quiet`], for a take that granted nothing, sends `COMMIT` alone.
 //!
-//! The operations report each interaction they open, end or leave with no blocker
-//! ([`LockedTx::interaction_opened`] and its two siblings). The transaction keeps them in memory
-//! and appends their rows only once it has succeeded, so the job log's head row is the last lock
-//! it takes, however many operations a caller composes, and a transaction without such a change
-//! never takes it.
+//! The operations report each interaction they open, end, leave with no blocker or replace the
+//! content of ([`LockedTx::interaction_opened`] and its siblings). The transaction keeps them in
+//! memory and appends their rows only once it has succeeded, so the job log's head row is the last
+//! lock it takes, however many operations a caller composes, and a transaction without such a
+//! change never takes it.
 //!
 //! Both transactions send everything through a [`LimitedClient`], which waits for each answer no
 //! longer than the answer limit of their [`LockBounds`]: the lock wait and
@@ -59,6 +59,10 @@ pub(crate) const INTERACTION_UNBLOCKED: &str = "interaction_unblocked";
 
 /// The job-log row kind of an interaction that ended.
 pub(crate) const INTERACTION_ENDED: &str = "interaction_ended";
+
+/// The job-log row kind of an open interaction whose content was replaced, such as a notice raised
+/// again with other content.
+pub(crate) const INTERACTION_CHANGED: &str = "interaction_changed";
 
 /// Why a statement of a [`LockedTx`] failed.
 #[derive(Debug, thiserror::Error)]
@@ -448,6 +452,12 @@ impl LockedTx {
         self.with_changes(|changes| changes.written.push((key, INTERACTION_ENDED)));
     }
 
+    /// Reports that the content of the open interaction of job `key` was replaced in this
+    /// transaction.
+    pub(super) fn interaction_changed(&self, key: i64) {
+        self.with_changes(|changes| changes.written.push((key, INTERACTION_CHANGED)));
+    }
+
     /// Reports that the interactions of the jobs `keys`, which have records, were left with no
     /// blocker. Whether one gets a row is decided by how it stands when the transaction finishes.
     pub(super) fn interactions_freed(&self, keys: impl IntoIterator<Item = i64>) {
@@ -479,7 +489,11 @@ impl LockedTx {
             let freed: BTreeSet<i64> = changes
                 .freed
                 .iter()
-                .filter(|key| !changes.written.iter().any(|(written, _)| written == *key))
+                .filter(|key| {
+                    !changes.written.iter().any(|(written, kind)| {
+                        written == *key && matches!(*kind, INTERACTION_OPENED | INTERACTION_ENDED)
+                    })
+                })
                 .copied()
                 .collect();
             (freed, opened)
@@ -500,15 +514,17 @@ impl LockedTx {
         Ok((unblocked_freed, unblocked_opened))
     }
 
-    /// Appends the job-log rows of the transaction's interaction changes: one for each that opened
-    /// or ended, in the order they did, then one, in order of job, for each freed interaction that
-    /// did neither here, still exists and is still blocked by nothing. Locks the job log's head
+    /// Appends the job-log rows of the transaction's interaction changes: one for each that opened,
+    /// ended or had its content replaced, in the order they did, then one, in order of job, for
+    /// each freed interaction that neither opened nor ended here, still exists and is still blocked by nothing. Locks the job log's head
     /// row when there is a row to append, and no statement follows but the notification and the
     /// commit.
     async fn log_changes(&self) -> Result<(), TxError> {
         let InteractionChanges { written, mut freed } = self.with_changes(std::mem::take);
-        for (key, _) in &written {
-            freed.remove(key);
+        for (key, kind) in &written {
+            if matches!(*kind, INTERACTION_OPENED | INTERACTION_ENDED) {
+                freed.remove(key);
+            }
         }
         let mut rows = written;
         if !freed.is_empty() {

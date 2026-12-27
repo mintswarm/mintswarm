@@ -508,7 +508,8 @@ impl PgJobQueue {
     /// kinds, stored by their generated `job/v1` names (`JOB_KIND_EVALUATE` and
     /// `JOB_KIND_SWEEP_COMMIT`), the `effect` service kind of
     /// `20261220143505_effect_service_kind`, the review request kind of
-    /// `20261224211437_review_request_service_kind`, the runners' `mode` column, `jobs.refused_at`, the registration
+    /// `20261224211437_review_request_service_kind`, the notice kind and the `interactions.notice_key`
+    /// column of `20261226153037_notice_kind`, the runners' `mode` column, `jobs.refused_at`, the registration
     /// tokens table, the pins' `job_config` table, `runners.revoked_at`, the records table, the
     /// `field_maps` table, the `actions` table of `20261214195034_actions`, the
     /// `job_log_follower` table of `20261216104722_job_log_follower`, the

@@ -147,6 +147,7 @@ pub const fn kind_projection(kind: Kind) -> KindProjection {
             | InteractionKind::HumanCall
             | InteractionKind::Assumption
             | InteractionKind::ReviewRequest
+            | InteractionKind::Notice
             | InteractionKind::Unspecified => NotProjected,
         },
     }

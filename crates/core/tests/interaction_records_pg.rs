@@ -1,7 +1,8 @@
 //! The permanent records of interactions through the public queue: the migration's backfill and
 //! its way back, the order of the ids, requests shared by several interactions, the listing with
-//! an assigned login, a coalesce onto an open interaction, and a review request's record, which
-//! names its pull request and no work item.
+//! an assigned login, a coalesce onto an open interaction, a review request's record, which
+//! names its pull request and no work item, and a notice's, which may name neither an issue nor a
+//! pull request.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -18,6 +19,7 @@ use mintswarm_core::queue::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{AttemptId, IssueNumber, JobId, PrNumber, ProjectId, RunId};
+use mintswarm_domain::interaction::notice::{NoticeHeader, NoticeKey, Recipient, Recipients};
 use mintswarm_domain::interaction::{AskKind, EndingRule, Extent, InteractionEnding};
 use mintswarm_proto::job::interaction::{InteractionPull, NewAsk, NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
@@ -37,12 +39,19 @@ const UP: &str =
 const DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261219165617_interaction_records.down.sql");
 const VERSION: &str = "20261219165617";
+/// The file of the notice kind's up migration, the last the backfill test applies.
+const NOTICE_KIND: &str = "20261226153037_notice_kind.up.sql";
 const REVIEW_REQUEST_KIND_UP: &str = include_str!(
     "../migrations/mintswarm/migrations/20261224211437_review_request_service_kind.up.sql"
 );
 const REVIEW_REQUEST_KIND_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261224211437_review_request_service_kind.down.sql"
 );
+
+const NOTICE_KIND_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261226153037_notice_kind.up.sql");
+const NOTICE_KIND_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261226153037_notice_kind.down.sql");
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -225,7 +234,8 @@ async fn the_migration_records_the_live_interactions() {
     let cause = EscalationCause::GateCap.as_str_name();
     let full = json!({ "cause": cause, "resume": resume });
     let mut seeded = BTreeMap::new();
-    for kind in specified::<InteractionKind>() {
+    // No notice job can predate its kind, whose migration comes after the records'.
+    for kind in specified::<InteractionKind>().filter(|kind| *kind != InteractionKind::Notice) {
         let payload = match kind {
             InteractionKind::Escalation => full.clone(),
             _ => json!({ "n": 1 }),
@@ -257,7 +267,39 @@ async fn the_migration_records_the_live_interactions() {
         .expect("an escalation");
     let old = payloads(&admin).await;
 
+    // The records' up and the checks that read through the admin connection.
     run_migration(&admin, UP).await;
+    for (_, _, payload) in payloads(&admin).await {
+        assert_eq!(payload.get("cause"), None, "{payload}");
+    }
+    let migrated_ids = record_ids(&admin).await;
+    assert_eq!(migrated_ids.len(), seeded.len() - 1);
+    check_ids(&migrated_ids);
+
+    // The records' round trip, before any later migration changes the shape of the jobs' rows.
+    let migrated = payloads(&admin).await;
+    run_migration(&admin, DOWN).await;
+    assert_eq!(payloads(&admin).await, old);
+    run_migration(&admin, UP).await;
+    assert_eq!(payloads(&admin).await, migrated);
+    check_ids(&record_ids(&admin).await);
+
+    // Every later migration up to the notice kind, in order, so the queue reads and writes the
+    // records' columns as they stand.
+    for (path, sql) in migrations::embedded() {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        if file.ends_with(".up.sql")
+            && file.get(..VERSION.len()) > Some(VERSION)
+            && file <= NOTICE_KIND
+        {
+            run_migration(
+                &admin,
+                std::str::from_utf8(sql).expect("a migration is UTF-8"),
+            )
+            .await;
+        }
+    }
+
     let queue = PgJobQueue::new(pool_on(&db));
     let rows = listed(&queue, None).await.rows;
     assert_eq!(rows.len(), seeded.len());
@@ -285,6 +327,7 @@ async fn the_migration_records_the_live_interactions() {
         let owner: &[&str] = if owned && *issue == 1 { &["Ann"] } else { &[] };
         assert_eq!(record.assigned_logins, owner, "{kind:?} of issue {issue}");
         assert_eq!(record.ended, None);
+        assert_eq!(record.notice, None);
     }
     let escalation = rows
         .iter()
@@ -298,30 +341,10 @@ async fn the_migration_records_the_live_interactions() {
             resume: Kind::Job(JobKind::Implement),
         })
     );
-    for (_, _, payload) in payloads(&admin).await {
-        assert_eq!(payload.get("cause"), None, "{payload}");
-    }
 
-    let migrated = record_ids(&admin).await;
-    assert_eq!(migrated.len(), seeded.len() - 1);
-    check_ids(&migrated);
+    // An interaction opened after the backfill gets an id after every backfilled one.
     let added = interaction(9, InteractionKind::Answer, NewInteraction::default());
-    let added = insert(&queue, vec![added]).await.remove(0);
-    check_ids(&record_ids(&admin).await);
-    admin
-        .batch_execute(&format!(
-            "DELETE FROM mintswarm.jobs WHERE id = {0}; \
-             DELETE FROM mintswarm.interactions WHERE job_id = {0}",
-            key(&added)
-        ))
-        .await
-        .expect("the added job goes");
-
-    let migrated = payloads(&admin).await;
-    run_migration(&admin, DOWN).await;
-    assert_eq!(payloads(&admin).await, old);
-    run_migration(&admin, UP).await;
-    assert_eq!(payloads(&admin).await, migrated);
+    insert(&queue, vec![added]).await;
     check_ids(&record_ids(&admin).await);
 }
 
@@ -376,7 +399,9 @@ async fn the_interactions_of_one_request_share_its_row() {
             subject: json!({ "question": question }),
             assigned_logins: vec!["Ann".to_owned()],
             deadline: Some(Duration::from_secs(90)),
+            issue: None,
             pull: None,
+            notice: None,
         };
         interaction(1, kind, record)
     };
@@ -687,6 +712,7 @@ async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull
         ],
     )
     .await;
+    run_migration(&admin, NOTICE_KIND_DOWN).await;
     run_migration(&admin, REVIEW_REQUEST_KIND_DOWN).await;
     let rows = admin
         .query(
@@ -715,5 +741,202 @@ async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull
         ]
     );
     run_migration(&admin, REVIEW_REQUEST_KIND_UP).await;
+    run_migration(&admin, NOTICE_KIND_UP).await;
     queue.schema_ready().await.expect("the schema is ready");
+}
+
+/// A notice job of the project, naming `issue` and `pull`, under `key`.
+fn notice(key: &str, issue: Option<u64>, pull: Option<InteractionPull>) -> RecordedJob {
+    let job = NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: None,
+        }),
+        kind: Kind::Interaction(InteractionKind::Notice),
+        executor: Executor::Interactive,
+        requirements: json!({}),
+        payload: json!({}),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: None,
+    };
+    let recipients = Recipients::new([
+        Recipient::Person("ann".to_owned()),
+        Recipient::Team("ops".to_owned()),
+    ])
+    .expect("no recipient is blank");
+    let record = NewInteraction {
+        subject: json!({ "title": key, "facts": [], "links": [], "incident": false }),
+        issue: issue.map(IssueNumber),
+        pull,
+        notice: Some(NoticeHeader {
+            key: NoticeKey::new(key).expect("the key is not blank"),
+            recipients,
+        }),
+        ..NewInteraction::default()
+    };
+    RecordedJob {
+        job,
+        record: Some(record),
+    }
+}
+
+#[tokio::test]
+async fn a_notice_may_name_neither_an_issue_nor_a_pull_request_and_no_other_kind_may() {
+    let (_db, queue, admin) = setup().await;
+    let job = insert(&queue, vec![notice("n1", None, None)])
+        .await
+        .remove(0);
+    let row = admin
+        .query_one(
+            "SELECT issue, repository, pull, notice_key, recipient_logins, recipient_teams \
+             FROM mintswarm.interactions WHERE job_id = $1",
+            &[&key(&job)],
+        )
+        .await
+        .expect("the notice has a record");
+    let stored: (Option<i64>, Option<String>, Option<i64>, Option<String>) =
+        (row.get(0), row.get(1), row.get(2), row.get(3));
+    assert_eq!(stored, (None, None, None, Some("n1".to_owned())));
+    let recipients: (Vec<String>, Vec<String>) = (row.get(4), row.get(5));
+    assert_eq!(recipients, (vec!["ann".to_owned()], vec!["ops".to_owned()]));
+
+    let raw = admin
+        .execute(
+            "INSERT INTO mintswarm.interactions \
+             (interaction_id, project_id, kind, job_id, subject, opened_at) \
+             VALUES (gen_random_uuid(), 'p', 'INTERACTION_KIND_ANSWER', 4242, '{}', now())",
+            &[],
+        )
+        .await
+        .expect_err("another kind names an issue or a pull request");
+    assert_eq!(
+        raw.as_db_error().map(|error| error.constraint()),
+        Some(Some("interactions_issue_or_pull"))
+    );
+
+    let duplicate = queue
+        .insert(vec![notice("n1", None, None)], Vec::new())
+        .await;
+    assert!(
+        duplicate.is_err(),
+        "a project raises a key once: {duplicate:?}"
+    );
+
+    let mut answer_with_header = notice("n2", None, None);
+    answer_with_header.job.kind = Kind::Interaction(InteractionKind::Answer);
+    let mut on_item = notice("n3", None, None);
+    on_item.job.scope = NewJobScope::Item(NewWorkItem {
+        project: ProjectId(PROJECT.into()),
+        issue: IssueNumber(3),
+        kind: WorkItemKind::Implementation,
+        parent: None,
+    });
+    let mut no_header = notice("n4", None, None);
+    if let Some(record) = no_header.record.as_mut() {
+        record.notice = None;
+    }
+    let mut numbered = notice("n5", None, None);
+    numbered.job.scope = NewJobScope::Service(ServiceScope {
+        project: ProjectId(PROJECT.into()),
+        issue: Some(IssueNumber(3)),
+    });
+    let mut issue_elsewhere = interaction(3, InteractionKind::Answer, NewInteraction::default());
+    if let Some(record) = issue_elsewhere.record.as_mut() {
+        record.issue = Some(IssueNumber(4));
+    }
+    for (what, job) in [
+        ("another kind with a notice header", answer_with_header),
+        ("a notice on a work item", on_item),
+        ("a notice without its header", no_header),
+        ("a notice with a number", numbered),
+        (
+            "both an issue and a pull request",
+            notice("n6", Some(3), pull(3)),
+        ),
+        ("another kind naming an issue", issue_elsewhere),
+    ] {
+        let refused = queue.insert(vec![job], Vec::new()).await;
+        assert!(
+            matches!(refused, Err(PgJobQueueError::KindScope(_))),
+            "{what}: {refused:?}"
+        );
+    }
+}
+
+/// A record's issue, pull, ending and reason, and whether its job is still there.
+type NoticeEnded = (
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    bool,
+);
+
+#[tokio::test]
+async fn the_notice_kind_s_down_migration_withdraws_and_deletes_the_notices() {
+    let (_db, queue, admin) = setup().await;
+    let others = vec![
+        interaction(3, InteractionKind::Answer, NewInteraction::default()),
+        review_request(12, pull(12), "k1"),
+    ];
+    insert(&queue, others).await;
+    insert(
+        &queue,
+        vec![
+            notice("neither", None, None),
+            notice("issue", Some(4), None),
+            notice("pull", None, pull(13)),
+        ],
+    )
+    .await;
+    run_migration(&admin, NOTICE_KIND_DOWN).await;
+    let rows = admin
+        .query(
+            "SELECT i.issue, i.pull, o.ending, o.reason, j.id IS NOT NULL \
+             FROM mintswarm.interactions i \
+             LEFT JOIN mintswarm.interaction_outcomes o ON o.interaction_id = i.interaction_id \
+             LEFT JOIN mintswarm.jobs j ON j.id = i.job_id ORDER BY i.job_id",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    let rows: Vec<NoticeEnded> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+        .collect();
+    let reverted = || {
+        (
+            Some("withdrawn".to_owned()),
+            Some("the notice kind was reverted".to_owned()),
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            (Some(3), None, None, None, true),
+            (None, Some(12), None, None, true),
+            (Some(4), None, reverted().0, reverted().1, false),
+            (None, Some(13), reverted().0, reverted().1, false),
+        ]
+    );
+    run_migration(&admin, NOTICE_KIND_UP).await;
+    queue.schema_ready().await.expect("the schema is ready");
+    let keys: Vec<Option<String>> = admin
+        .query(
+            "SELECT notice_key FROM mintswarm.interactions ORDER BY job_id",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(keys[..2], [None, None]);
+    assert!(
+        keys[2..].iter().all(|key| key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("reverted:"))),
+        "{keys:?}"
+    );
 }

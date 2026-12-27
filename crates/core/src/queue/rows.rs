@@ -14,6 +14,7 @@ use mintswarm_domain::ids::{
     PrNumber, ProjectId, RunId, RunnerId,
 };
 use mintswarm_domain::interaction::InteractionEnding;
+use mintswarm_domain::interaction::notice::{NoticeHeader, NoticeKey, Recipients};
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::ownership::Client;
 use mintswarm_domain::priority::{ClassState, Priority, ShareState};
@@ -415,6 +416,22 @@ pub(super) fn interaction(
         opened_at: get(row, at + 14)?,
         closed_at: get(row, at + 15)?,
         ended: outcome(row, at + 16)?,
+        notice: notice(row, at + 25)?,
+    }))
+}
+
+/// The notice columns of `sql::interaction_columns!`, which start at `at`: the key and the
+/// recipients of a notice, or `None` for a record with no key.
+fn notice(row: &Row, at: usize) -> Result<Option<NoticeHeader>, PgJobQueueError> {
+    let Some(key) = get::<Option<String>>(row, at)? else {
+        return Ok(None);
+    };
+    let invalid = |error| out_of_range(format!("notice {key:?}: {error}"));
+    let recipients = Recipients::from_parts(get(row, at + 1)?, get(row, at + 2)?)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(Some(NoticeHeader {
+        key: NoticeKey::new(key.clone()).map_err(|error| invalid(error.to_string()))?,
+        recipients,
     }))
 }
 

@@ -33,12 +33,13 @@ The job log is the control plane's single append-only history log: every event a
 
 Every row is about a job, a runner or both:
 
-- **A job event** names its job: a runner's event about an attempt, or a plane event about a job, such as `field_map_drift`, which the [field maps](field-maps.md#findings-and-fallback) append for a new drift finding, with the job that read or wrote the field as subject. Another is `priority_changed`, with the job, its level before and after and the level's source (`crates/core/src/priority.rs`). The job queue writes three more itself, with an interaction's job, its record's project and issue, no body and no `at`:
+- **A job event** names its job: a runner's event about an attempt, or a plane event about a job, such as `field_map_drift`, which the [field maps](field-maps.md#findings-and-fallback) append for a new drift finding, with the job that read or wrote the field as subject. Another is `priority_changed`, with the job, its level before and after and the level's source (`crates/core/src/priority.rs`). The job queue writes four more itself, with an interaction's job, its record's project and issue, no body and no `at`:
   - `interaction_opened`, when an interaction is inserted with its [record](job-queue.md#interaction-records);
   - `interaction_unblocked`, when a deletion or `unlink` removed the last blocker of an interaction that was open before the transaction and still is when it ends, a held one included. One that another job blocks by then gives none;
+  - `interaction_changed`, when the content of an open interaction is replaced, as a [notice](job-queue.md#notices)'s is when its key is raised again with other content;
   - `interaction_ended`, when its outcome is written, whatever the ending.
 
-  A `capacity` job has no record, so it gives none of the three.
+  A `capacity` job has no record, so it gives none of the four.
 - **A runner-level event from an outbox** names its runner and its outbox position and no job, such as a change of the runner's state. It is stored, deduplicated and acknowledged like any runner event.
 - **An observed event** is an observer's outbox event. The plane has no job for it, so it is a runner-level row with the runner's own job id in `runner_job`, never folded. Its attempt and lease epoch are stored as given.
 - **A plane event about a runner** names the runner and no job or position. The [runner registry](runner-registry.md) appends `runner_registered` at registration, `capabilities_changed` when a `Hello`'s capabilities differ from the latest stored ones, `runner_revoked` when it revokes a runner, and `runner_removed` for each runner the cleanup deletes.

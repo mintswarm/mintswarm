@@ -137,7 +137,7 @@ fn the_call_kinds_read_back_by_name() {
 }
 
 #[test]
-fn the_assumption_and_review_request_kinds_read_back_by_name() {
+fn the_assumption_review_request_and_notice_kinds_read_back_by_name() {
     for (name, kind) in [
         (
             "INTERACTION_KIND_ASSUMPTION",
@@ -146,6 +146,10 @@ fn the_assumption_and_review_request_kinds_read_back_by_name() {
         (
             "INTERACTION_KIND_REVIEW_REQUEST",
             Kind::Interaction(InteractionKind::ReviewRequest),
+        ),
+        (
+            "INTERACTION_KIND_NOTICE",
+            Kind::Interaction(InteractionKind::Notice),
         ),
     ] {
         assert_eq!(Kind::from_str_name(name), Some(kind), "{name}");

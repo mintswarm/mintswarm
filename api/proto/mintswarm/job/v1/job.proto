@@ -407,6 +407,8 @@ enum InteractionKind {
   INTERACTION_KIND_ASSUMPTION = 12;
   // A review GitHub requested of a person or team on a pull request.
   INTERACTION_KIND_REVIEW_REQUEST = 13;
+  // An event of the project that people are told of, without a decision.
+  INTERACTION_KIND_NOTICE = 14;
 }
 
 // Who takes a job. Each job has exactly one; together with the job's
