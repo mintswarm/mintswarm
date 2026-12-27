@@ -25,7 +25,7 @@ The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/
 | `mintswarm-glossary-<target>.tar.xz` | `mintswarm-glossary`, the glossary checker |
 | `mintswarm-tenets-<target>.tar.xz` | `mintswarm-tenets`, the tenet pack checker |
 | `mintswarm-tooling.tar.xz` | the session tooling: `tree/`, the files to copy into your repository, with `LICENSE.md` and the model pins `bge-small-en-v1.5.tsv` beside it |
-| `mintswarm-session-plugin.tar.xz` | the session plugin: `mintswarm-session/`, the plugin with its built bundles, a `.claude-plugin/marketplace.json` that names it, and `LICENSE.md`. Published from the first pre-release after `v0.1.0-rc.1`, which does not have it |
+| `mintswarm-session-plugin.tar.xz` | the session plugin: `mintswarm-session/`, the plugin with its built bundles, a `.claude-plugin/marketplace.json` that names it, and `LICENSE.md` |
 | `sha256.sum`, `source.tar.gz`, `dist-manifest.json` | the combined checksums of the binary archives and the source, the source, and the release's manifest |
 
 `<target>` is `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. Every archive has its own `<archive>.sha256` beside it. Each binary archive unpacks into one directory, `<package>-<target>/`, holding its binaries, a `README.md` and `LICENSE.md`. The tooling archive has no top-level directory.
@@ -280,7 +280,7 @@ These need the organisation's admin rights, so no script runs them. The "Keeper"
 4. **The `mintswarm/**` ruleset.** A ruleset that targets `refs/heads/mintswarm/**` in the same way, with the bee as its only bypass actor, so that only the bee writes factory branches. Never add the keeper: it lands PRs and never writes branches.
 5. **`mintswarm-branch-deletion`.** A ruleset that targets both `refs/heads/mintswarm/**` and `refs/heads/mintswarm-glossary/**` with the deletion rule only, and the bee and the keeper as its bypass actors, set to "Always". GitHub deletes a merged PR's head branch as the actor that merged it, and a ruleset's bypass list covers every rule in it, so deletion sits apart: the keeper may delete the branches of the PRs it merges, and still cannot create or push one. `mintswarm-server tool land` prints `head_branch: deleted` once GitHub has deleted it.
 6. **Code owners.** `mintswarm-server request-review` and `assign-approvers.py` choose reviewers from CODEOWNERS. `mintswarm-server request-review` requests the others when a changed path has no user code owner, since anyone it chose can approve a path no rule owns, and exits 1 when nobody is left to ask; `assign-approvers.py` exits 2 when a changed path has no user code owner. Commit a `.github/CODEOWNERS` that covers every path, such as `* @alice`.
-7. **`mintswarm-landing`, later.** From the first pre-release after `v0.1.0-rc.1`; with `v0.1.0-rc.1` itself, skip this step, since its tooling posts no `mintswarm/landing` and its `serve` has no skipped poster, and the ruleset would hold every PR pending. This ruleset makes `mintswarm/landing` from the keeper App, and the CI checks your `required_ci` lists from github-actions, required checks on `main`.
+7. **`mintswarm-landing`, later.** This ruleset makes `mintswarm/landing` from the keeper App, and the CI checks your `required_ci` lists from github-actions, required checks on `main`.
    - **The wait.** Wait until the keeper has completed a `mintswarm/landing` on a PR into `main`, and until github-actions has completed a run of each `required_ci` name. Then create the ruleset within seven days of those runs: GitHub offers a check tied to an App only after a recent run of it.
    - **The form.** In the repository's settings, Rules, Rulesets, New branch ruleset:
      - the name is `mintswarm-landing`, and Enforcement is "Active";
@@ -504,9 +504,9 @@ pipeline:
     footprint: { lines_factor: 1.5 }
 ```
 
-With `v0.1.0-rc.1` itself, keep the reference's `pipeline.plan.approval.limits`, for example `limits: { files: 10, lines: 500, new_files: 3 }`, which its loader requires. From the next pre-release, leave out all five of `require_human`, `limits` and `limits_by_component` of `pipeline.plan.approval` and `require_human` and `waived_floor_rules` of `pipeline.landing`: no rule reads them, and the loader refuses them.
+Leave out all five of `require_human`, `limits` and `limits_by_component` of `pipeline.plan.approval` and `require_human` and `waived_floor_rules` of `pipeline.landing`: no rule reads them, and the loader refuses them.
 
-`plan-review`, `design-review` and `decomposition-review` apply, and are required, from the first pre-release after `v0.1.0-rc.1`; with `v0.1.0-rc.1` itself, leave the three blocks out, since its loader refuses them as unknown keys.
+`plan-review`, `design-review` and `decomposition-review` apply, and are required.
 
 Check the two files with the installed runner. It prints the trust and setup it resolved, and exits 0 when it finds nothing:
 
@@ -672,13 +672,13 @@ development_runner:
 
 Replace `12345678` with the bee's installation id: in the organisation's settings, GitHub Apps, the bee's **Configure** page, whose URL ends in `/installations/<id>`. `serve` mints bee tokens from that installation for the code repository and the memory store, as the App id `apps.bee.id`, with the key from the SecretStore entry `apps.bee.private_key` names (see "Load the Apps' keys into the SecretStore" below).
 
-From the first pre-release after `v0.1.0-rc.1`, `serve.yaml` also needs `secret_store.key`, the key-store entry the SecretStore's key is kept in, with `store`, `service` and `account`, such as `secret_store: { key: { store: secret-service, service: mintswarm-secret-store, account: acme-widgets } }`; or set `MINTSWARM_SECRET_STORE_KEY`, or its `_FILE` form, in the unit below, which gives the key itself. Without either, that `serve` refuses to start, naming `secret_store.key`. The key, whether in the entry or in `MINTSWARM_SECRET_STORE_KEY`, is the base64 of exactly 32 random bytes, which `head -c 32 /dev/urandom | base64` makes. `serve` opens the SecretStore with it at start, and exits 1, naming `secret_store.key`, when the key cannot be read or does not decode to 32 bytes. With `v0.1.0-rc.1` itself, leave `secret_store` out, since its loader refuses it as an unknown key. [App roles and the secret_store settings](../architecture/authentication.md#app-roles-and-the-secret_store-settings) describes it.
+`serve.yaml` also needs `secret_store.key`, the key-store entry the SecretStore's key is kept in, with `store`, `service` and `account`, such as `secret_store: { key: { store: secret-service, service: mintswarm-secret-store, account: acme-widgets } }`; or set `MINTSWARM_SECRET_STORE_KEY`, or its `_FILE` form, in the unit below, which gives the key itself. Without either, `serve` refuses to start, naming `secret_store.key`. The key, whether in the entry or in `MINTSWARM_SECRET_STORE_KEY`, is the base64 of exactly 32 random bytes, which `head -c 32 /dev/urandom | base64` makes. `serve` opens the SecretStore with it at start, and exits 1, naming `secret_store.key`, when the key cannot be read or does not decode to 32 bytes. [App roles and the secret_store settings](../architecture/authentication.md#app-roles-and-the-secret_store-settings) describes it.
 
-Keep `listen`, `--api-listen` (from the first pre-release after `v0.1.0-rc.1`; see the note under the unit) and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
+Keep `listen`, `--api-listen` and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
 
 ### Load the Apps' keys into the SecretStore
 
-From the first pre-release after `v0.1.0-rc.1`, as with `secret_store`, add the bee's and the keeper's `apps` entries to `serve.yaml`, each naming the SecretStore entry its private key goes in:
+As with `secret_store`, add the bee's and the keeper's `apps` entries to `serve.yaml`, each naming the SecretStore entry its private key goes in:
 
 ```yaml
 apps:
@@ -711,8 +711,7 @@ MINTSWARM_DATABASE_PASSWORD_FILE=~/.config/mintswarm/acme/widgets/db-password \
 - If you give the SecretStore's key through `MINTSWARM_SECRET_STORE_KEY` or its `_FILE` form in the unit, rather than `secret_store.key`, set the same variable for these commands too; otherwise `secret set` refuses, naming `secret_store.key`.
 - A `get` that fails gives an empty file, which `secret set` refuses with exit 2, writing nothing.
 - Each run prints `set <name> version <uuid>`, never the key. Running it again only adds a newer version, so a failed or repeated run is safe to retry.
-- `serve` reads these entries once at start, in one transaction, before it binds anything: the keeper's when a project has a code repository or `apps.keeper` is set, and the bee's when `development_runner` is set. It reads no App key from a key store, and neither `MSW_APP_CONFIG` nor `MSW_KEEPER_CONFIG`; `token`, `comment` and the other subcommands that run without a database still do. So migrate and load the keys before you start `serve` on this build.
-- With `v0.1.0-rc.1` itself, `serve` still reads the keys from the key store through `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`; see the note under the unit.
+- `serve` reads these entries once at start, in one transaction, before it binds anything: the keeper's when a project has a code repository or `apps.keeper` is set, and the bee's when `development_runner` is set. It reads no App key from a key store, and neither `MSW_APP_CONFIG` nor `MSW_KEEPER_CONFIG`; `token`, `comment` and the other subcommands that run without a database still do. So migrate and load the keys before you start `serve`.
 
 [Loading a secret with `secret set`](https://github.com/mintswarm/mintswarm/blob/master/crates/server/README.md#loading-a-secret-with-secret-set) in `crates/server/README.md` describes the command.
 
@@ -747,10 +746,8 @@ journalctl --user -u mintswarm-serve -f
 ```
 
 - `serve` acts as the keeper App of `apps.keeper`, with the key from its SecretStore entry, to read `tracker.ingest.trusted.authors` from your work branch, and tells the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login, `apps.keeper.slug` and `[bot]`, is the plane's own. The issues that the keeper or the bee labels are trusted too, the bee's, `apps.bee.slug` and `[bot]`, only when `serve.yaml` has `apps.bee`. While it serves a project with a code repository, `serve` does not start without `apps.keeper`, and once the database answers, exits 1, naming the keeper's entry, when that entry has no version or does not hold a key that signs; while the database cannot be reached, it waits before it binds anything.
-- With `v0.1.0-rc.1` itself, add `Environment=MSW_KEEPER_CONFIG=%h/.config/mintswarm/acme/widgets/keeper-app.json` and `Environment=MSW_APP_CONFIG=%h/.config/mintswarm/acme/widgets/bee-app.json` to the unit: that `serve` reads the keeper's and the bee's configs and keys from them, and has no `apps`.
 - The `--key-store`, `--key-service` and `--key-account` flags must match the `put` above. Without them `serve` reads the secret from `MSW_WEBHOOK_SECRET`, and exits 1 when that is unset.
 - A key store that needs a session, such as a locked GNOME Keyring, must be unlocked before the unit starts.
-- `--api-listen` and the `serving the API on` line apply from the first pre-release after `v0.1.0-rc.1`. That tag's `serve` serves only the watch on 8788, under a flag and a line of its own that [its README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#webhooks-and-the-watch) names; with it, use those in the unit.
 - On start it prints `listening on http://127.0.0.1:8080` and `serving the API on http://127.0.0.1:8788`. `curl -s http://127.0.0.1:8080/readyz` answers `ready` once it holds the lock and has applied its migrations.
 
 Besides the watch log, `serve` migrates the database, prunes the log to seven days or 10000 events by default, and polls GitHub's status page into the same database.
@@ -759,14 +756,14 @@ Besides the watch log, `serve` migrates the database, prunes the log to seven da
 
 GitHub must reach `listen` over HTTPS. Point your own tunnel at it, such as `ngrok http 127.0.0.1:8080` or a Cloudflare Tunnel to `http://127.0.0.1:8080`, and note its public address.
 
-From the first pre-release after `v0.1.0-rc.1`, add the tunnel's address to `serve.yaml` as `installation.public_origin`:
+Add the tunnel's address to `serve.yaml` as `installation.public_origin`:
 
 ```yaml
 installation:
   public_origin: https://<tunnel address>
 ```
 
-Then restart `mintswarm-serve`. The keeper's webhook URL is then the tunnel address followed by `/github/webhook/keeper`, the **Webhook URL** set below, and `serve` logs no webhook warning at start. With `v0.1.0-rc.1` itself, leave `installation` out, since its loader refuses it as an unknown key. The single repository of this guide's `serve.yaml` needs no `config_repository`. [Forwarding GitHub webhooks to a local plane](../architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane) describes the settings and the forwarders.
+Then restart `mintswarm-serve`. The keeper's webhook URL is then the tunnel address followed by `/github/webhook/keeper`, the **Webhook URL** set below, and `serve` logs no webhook warning at start. The single repository of this guide's `serve.yaml` needs no `config_repository`. [Forwarding GitHub webhooks to a local plane](../architecture/authentication.md#forwarding-github-webhooks-to-a-local-plane) describes the settings and the forwarders.
 
 Then, in the keeper App's settings (organisation settings, Developer settings, GitHub Apps, the keeper, General):
 
@@ -791,7 +788,7 @@ The daemon asks the Claude Code and the Codex CLI on its `PATH` how much of thei
 
 ### The session plugin
 
-The session plugin brings the watch's events into the session and runs the session MCP, which starts and stops the runner daemon, and beside it the console MCP, which gives the session the plane's login, observe, directive and ticket tools. Its archive needs a tag after `v0.1.0-rc.1`, which has none, and it must be the same tag as the binaries in `MSW_BIN_DIR`. Download and check it, then unpack it beside the binaries:
+The session plugin brings the watch's events into the session and runs the session MCP, which starts and stops the runner daemon, and beside it the console MCP, which gives the session the plane's login, observe, directive and ticket tools. Its archive must be the same tag as the binaries in `MSW_BIN_DIR`. Download and check it, then unpack it beside the binaries:
 
 ```sh
 cd ~/.cache/mintswarm/$VERSION
@@ -809,7 +806,7 @@ cd ~/src/widgets
 claude plugin install mintswarm-session@mintswarm --scope local
 ```
 
-- **`plane_watch_url`** is the plugin's one option: the watch it reads, and also the Control API address the bundled `mintswarm-console` server gets as `MSW_PLANE_URL`. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--api-listen`, which serves the watch from the first pre-release after `v0.1.0-rc.1` (see the note under the unit).
+- **`plane_watch_url`** is the plugin's one option: the watch it reads, and also the Control API address the bundled `mintswarm-console` server gets as `MSW_PLANE_URL`. Set it in the plugin's options in `/plugin`, which stores it under `pluginConfigs`. Its default, `http://127.0.0.1:8788`, already matches the unit's `--api-listen`, which serves the watch.
 - **The job MCP.** The per-job agents (section 8) run the job MCP from `build/mcp/job-mcp/` of your main checkout. Link it to the plugin's bundle:
 
   ```sh
