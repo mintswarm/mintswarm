@@ -10,6 +10,7 @@ use mintswarm_github::{
     TokenClient, TokenError, Tools,
 };
 
+use crate::app_keys::AppKeyError;
 use crate::watch::{KeeperConfigError, keeper_config};
 
 /// Which App a token is minted as.
@@ -33,15 +34,20 @@ pub enum MintError {
     /// The token could not be minted.
     #[error(transparent)]
     Token(#[from] TokenError),
+    /// The App's key could not be read from its SecretStore entry, or its token client built
+    /// from it ([`crate::app_keys`]).
+    #[error(transparent)]
+    AppKey(#[from] AppKeyError),
 }
 
 impl MintError {
     /// Whether the mint failed before any request reached GitHub: on the environment, the role's
-    /// config, the permission set or a name, the key, the JWT or the HTTP client. A failure while
+    /// config or SecretStore entry, the permission set or a name, the key, the JWT or the HTTP
+    /// client. A failure while
     /// reaching GitHub, or one GitHub answered, is not.
     pub fn before_request(&self) -> bool {
         match self {
-            Self::KeyEnv(_) | Self::Keeper(_) => true,
+            Self::KeyEnv(_) | Self::Keeper(_) | Self::AppKey(_) => true,
             Self::Token(error) => match error {
                 TokenError::NoPermissions
                 | TokenError::InvalidName { .. }
@@ -143,7 +149,11 @@ mod tests {
 
     use mintswarm_github::{ConfigError, Exhausted, Failure, JwtError, KeyStoreError, TokenError};
 
+    use mintswarm_domain::auth::SecretRef;
+    use mintswarm_domain::project::AppRole;
+
     use super::MintError;
+    use crate::app_keys::AppKeyError;
     use crate::watch::KeeperConfigError;
 
     #[test]
@@ -186,6 +196,10 @@ mod tests {
             ))),
             MintError::Token(TokenError::Jwt(JwtError::Key)),
             MintError::Token(TokenError::Client),
+            MintError::AppKey(AppKeyError::NoVersion {
+                role: AppRole::Bee,
+                entry: SecretRef("bee-private-key".to_owned()),
+            }),
         ];
         for error in &before {
             assert!(error.before_request(), "{error:?}");

@@ -249,10 +249,12 @@ fn an_allow_conflicts_with_the_policys_and_the_items_denies() {
     let rejected = ItemRule {
         effect: Effect::Deny,
         target: ItemRuleTarget::Matcher(shell("make clean", true)),
+        message: None,
     };
     let raw = ItemRule {
         effect: Effect::Deny,
         target: ItemRuleTarget::Raw(CommandDigest::of("make all")),
+        message: None,
     };
     let allowed = ItemRule {
         effect: Effect::Allow,

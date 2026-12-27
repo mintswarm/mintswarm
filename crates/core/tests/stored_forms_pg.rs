@@ -1,7 +1,7 @@
 //! The stored forms the presence rows and job payloads held before the plane read them as the
 //! generated `runner/v1` messages: a capabilities value, a heartbeat budget and a payload's work,
-//! each written by SQL in that form, read through the queue, the assigner and the runner link;
-//! and the forms a `Hello` and a `Heartbeat` write now, one part at a time.
+//! each written by SQL in that form, read through the queue, the assigner and the runner link (a
+//! stage job's beside its item's pinned policy); and the forms a `Hello` and a `Heartbeat` write now, one part at a time.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -14,6 +14,7 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::{JobReads as _, PgJobQueue};
 use mintswarm_core::runner_link::{ClaimAnswer, LinkSettings, RunnerLink};
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::testing::policy::{pin_policy, policy};
 use mintswarm_core::testing::registry::register_runner;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
@@ -348,6 +349,16 @@ async fn a_stored_stage_job_is_claimed() {
         )
         .await
         .expect("the test database answers");
+    let item: i64 = plane
+        .admin
+        .query_one(
+            "SELECT work_item_id FROM mintswarm.jobs WHERE id = $1",
+            &[&key],
+        )
+        .await
+        .expect("the test database answers")
+        .get(0);
+    let sha256 = pin_policy(&plane.admin, item, &policy(&["plan"], &[])).await;
 
     let link = link_on(&plane.db, &plane.queue);
     let answer = link
@@ -385,6 +396,8 @@ async fn a_stored_stage_job_is_claimed() {
     assert_eq!(stage.inputs[0].path, "issue.md");
     assert_eq!(stage.inputs[0].sha256, "c".repeat(64));
     assert_eq!(stage.inputs[0].size, 0);
+    assert_eq!(stage.policy_sha256, sha256);
+    assert!(stage.item_rules.is_empty());
 }
 
 /// A `Hello` stores each probe as passed when its result is known; a heartbeat stores its

@@ -56,6 +56,7 @@ pub mod review;
 pub mod review_threads;
 pub mod role;
 pub mod scale;
+pub mod scrub;
 pub mod setup;
 pub mod short_title;
 pub mod source_ref;

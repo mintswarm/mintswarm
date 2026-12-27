@@ -1,7 +1,8 @@
 //! `mintswarm-server serve`: the control plane's process.
 //!
 //! It loads the webhook secret, binds both sockets and serves [`routes`], the health routes and the webhook receiver, on the
-//! listen address. It then spawns the host task, which opens the watch log, ingests the
+//! listen address, with the HTTP edge's `/auth/` routes ([`crate::auth_edge`]) beside them,
+//! which answer `503` until the API services resolve. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
 //! Control API's `ObserveService`, `ControlService` and `IntakeService` and the
@@ -16,21 +17,33 @@
 //! sender by the project its repository routes to, and drops and reports a delivery from a
 //! repository no project names.
 //!
-//! Right after it loads the webhook secret, before anything connects or binds, `serve` opens the
-//! SecretStore from the settings' `secret_store` with [`PgSecretStore::open`] and holds it while
-//! it runs. A key that cannot be read, or is not the base64 of 32 bytes, stops it
-//! ([`ServeError::SecretStore`]).
+//! Before anything connects or binds, `serve` refuses settings it cannot serve: a project with
+//! a code repository ([`needs_keeper`]) when the settings give no `apps.keeper`
+//! ([`ServeError::Keeper`]), and a github login provider when they give no
+//! `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]).
 //!
-//! Before anything connects or binds, `serve` refuses a github login provider when the settings
-//! give no `apps.sign-in.client_id` ([`ServeError::GitHubLogin`]).
+//! Right after it loads the webhook secret, still before anything connects or binds, `serve`
+//! opens the SecretStore from the settings' `secret_store` with [`PgSecretStore::open`]. A key
+//! that cannot be read, or is not the base64 of 32 bytes, stops it ([`ServeError::SecretStore`]).
 //!
-//! Before anything connects or binds, `serve` loads the keeper App with [`load_keeper`]: its
-//! config, found as `MSW_KEEPER_CONFIG` names it, and its private key, read once from the key
-//! store the config names, checked by signing an App JWT and then held in the process's memory
-//! only. When it serves a project with a code repository ([`needs_keeper`]) and the keeper
-//! cannot be loaded, it does not start ([`ServeError::Keeper`]); with no such project it starts
-//! without the keeper. The one keeper token client serves everything the plane reads and
-//! writes as the keeper, the tickets `IntakeService` files in each project's tracked repository
+//! When a github provider is served, it logs [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
+//! at start, beside the webhook warning. Once the API services resolve, it reads
+//! `apps.sign-in.client_secret` from the SecretStore for the edge's redirect flow; without one,
+//! or when the read fails, with one warning line, the edge uses the web device fallback.
+//!
+//! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
+//! `apps.keeper.private_key` names when there are projects and [`needs_keeper`] holds or
+//! `apps.keeper` is set ([`app_key_roles`]), and the one `apps.bee.private_key` names when the
+//! settings hold `development_runner`, in one transaction
+//! on a pool of its own. While the database cannot be reached it waits, with a `watch_log`
+//! `waiting_to_open` line whenever the failure's class changes, and a stop during the wait ends
+//! it with nothing bound. With neither entry to read it neither connects nor waits.
+//! [`load_keeper`] builds the keeper from its entry: the key, checked by signing an App JWT and
+//! then held in the process's memory only, mints as the App id `apps.keeper.id`. When the
+//! keeper's entry has no version, cannot be read or does not hold a key that signs, `serve` does
+//! not start when a project needs the keeper ([`ServeError::Keeper`]); with no project that
+//! needs it, it starts without the keeper ([`build_keeper`]). No App key is read from a key store, and no App role config is read. The one keeper
+//! token client serves everything the plane reads and writes as the keeper, the tickets `IntakeService` files in each project's tracked repository
 //! included. Right after the keeper, [`github_login`] builds what the github login providers read
 //! GitHub with: the sign-in App's user-token client on `github.web` and `github.api`, and the
 //! RepoRole cache's reader, the keeper's token client over every project's code repositories, so
@@ -54,11 +67,11 @@
 //!
 //! When the settings hold `development_runner`, [`run`] also serves the relaxed development
 //! `RunnerService` of [`mintswarm_core::runner_service`] for its project, on its own listener,
-//! on every instance from the start; it reads no database and writes nothing. It is refused at
-//! start, before anything connects or binds, when its project has no code repository
-//! ([`ServeError::RunnerProject`]). The bee's token client is built once; when it cannot be,
-//! [`Report::RunnerTokensUnavailable`] says why and every credential request is refused with
-//! `UNAVAILABLE`.
+//! on every instance once the App keys' read is done. It is refused at start, before anything
+//! connects or binds, when its project has no code repository ([`ServeError::RunnerProject`]).
+//! The bee's token client is built once, from the entry `apps.bee.private_key` names, as the App
+//! id `apps.bee.id`; when it cannot be, [`Report::RunnerTokensUnavailable`] says why and every
+//! credential request is refused with `UNAVAILABLE`.
 //!
 //! With [`ServeSettings::log`], each delivery the receiver accepts also goes to the delivery log
 //! file, on a queue of its own that a writer task drains, as `webhooks` writes it; a delivery is
@@ -73,7 +86,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::error::Error;
-use std::ffi::OsString;
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
@@ -86,13 +98,16 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
+use mintswarm_config::AppSettings;
 use mintswarm_config::{
     GithubStatusSettings, PlaneConfig, ProviderKind, ProviderSettings, QueueSettings, Trust,
 };
+use mintswarm_core::app_keys::{AppKeyError, app_token_client, bot_login, read_app_keys};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
 use mintswarm_core::auth_service::repo_roles::{
     KeeperRoleReader, RoleRead, RoleReadError, RoleReader,
 };
+use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{AuthServiceImpl, GitHubLogin, system_clock};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
@@ -105,14 +120,15 @@ use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull};
 use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
-use mintswarm_core::ext::{OpenError, PgSecretStore};
+use mintswarm_core::ext::SecretEntry;
+use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::keeper::shape::PgHeadShapes;
-use mintswarm_core::mint::{MintSource, bee_token_client};
+use mintswarm_core::mint::MintError;
 use mintswarm_core::observe::ObserveService;
 use mintswarm_core::pins::github::GitHubPinHost;
 use mintswarm_core::pins::{PgPins, PinHost};
@@ -126,10 +142,9 @@ use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    GitHubTrustSource, Ingest, IngestError, JOB_LOG_TICK, JobLogFollower, JobLogReport,
-    KeeperConfigError, PgWatchLog, ProjectAdmission, ProjectSenders, Retention,
-    SESSION_RECHECK_INTERVAL, Senders, TrustReport, TrustSource, WatchLog, WatchService, appender,
-    bee_configs, follow_head, keeper_config, prune_periodically, trust_loop,
+    GitHubTrustSource, Ingest, IngestError, JOB_LOG_TICK, JobLogFollower, JobLogReport, PgWatchLog,
+    ProjectAdmission, ProjectSenders, Retention, SESSION_RECHECK_INTERVAL, Senders, TrustReport,
+    TrustSource, WatchLog, WatchService, appender, follow_head, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
@@ -139,9 +154,8 @@ use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
-    AppConfig, ClientError, Clock, ConfigError, JwtError, KeyStoreEnv, KeyStoreError, RetryPolicy,
-    TokenClient, TokenError, Tools, UserTokenClient, app_jwt, plane_installation_permissions,
-    read_key,
+    ClientError, Clock, KeyStoreEnv, RetryPolicy, TokenClient, Tools, UserTokenClient,
+    plane_installation_permissions,
 };
 use mintswarm_proto::auth::v1::auth_service_server::AuthServiceServer;
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
@@ -159,6 +173,7 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tonic::service::Routes;
 
+use crate::auth_edge::{self, Edge};
 use crate::control_api;
 use crate::state_sync::{
     DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
@@ -196,13 +211,14 @@ pub enum ServeError {
     #[error("the projects of mintswarm.yaml cannot be served: {0}")]
     Projects(SharedRepository),
     /// A project of the settings has a code repository, so the plane needs the keeper App, and
-    /// the keeper cannot be loaded.
+    /// the keeper cannot be built: `apps.keeper` is absent, or the entry its `private_key` names
+    /// has no version, cannot be read or does not hold a key that signs an App JWT.
     #[error(
         "a project of mintswarm.yaml has a code repository, so serve needs the keeper App, which \
          cannot be used: {}",
         chain(.0)
     )]
-    Keeper(KeeperError),
+    Keeper(AppKeyError),
     /// A github login provider cannot be served: the sign-in App has no
     /// `apps.sign-in.client_id`, or a GitHub client cannot be built.
     #[error(transparent)]
@@ -318,7 +334,8 @@ pub enum Report {
     HeadFailing(String),
     /// Reading the store's head works again.
     HeadRecovered,
-    /// The watch log did not open, for this reason, and is tried again every second.
+    /// The App keys' read at start, or the watch log, could not reach the database, for this
+    /// reason, and is tried again every second.
     StoreWaiting(String),
     /// A project's trust read failed with a class other than its previous try's.
     TrustFailing {
@@ -384,8 +401,8 @@ pub enum Report {
     StateSync {
         /// The project's id.
         project: String,
-        /// What happened: `loaded`, `off` (no evaluator), `skipped_poster_off` (no bee config
-        /// loaded, so the keeper's skipped poster posts nothing), `hand_off_failed` (a delivery
+        /// What happened: `loaded`, `off` (no evaluator), `skipped_poster_off` (no `apps.bee`,
+        /// so the keeper's skipped poster posts nothing), `hand_off_failed` (a delivery
         /// could not be planned, so the project is marked for a sweep) or `sweep_failed` (a sweep
         /// could not be planned, and is tried again).
         event: &'static str,
@@ -1082,7 +1099,7 @@ pub enum GitHubLoginError {
     Client(#[source] ClientError),
 }
 
-/// What the github login providers read GitHub with, built before anything connects: the
+/// What the github login providers read GitHub with, built before anything binds: the
 /// sign-in App's user-token client and the RepoRole cache's reader with its served
 /// repositories. [`GitHubLoginSetup::on`] puts the cache on the API listener's pool.
 #[derive(Clone)]
@@ -1140,6 +1157,30 @@ impl RoleReader for NoRoles {
     }
 }
 
+/// The sign-in App's `client_id` the github login providers of `config` start their device flow
+/// with, or `None` when no provider is of kind github. `serve` checks it before anything
+/// connects, and [`github_login`] again.
+///
+/// # Errors
+///
+/// [`ServeError::GitHubLogin`] with [`GitHubLoginError::NoClientId`] when a provider is of kind
+/// github and the settings give no `apps.sign-in.client_id`.
+pub fn check_github_login(config: &PlaneConfig) -> Result<Option<&str>, ServeError> {
+    let serves_github = config
+        .providers
+        .values()
+        .any(|provider| matches!(provider.kind, ProviderKind::GitHub(_)));
+    if !serves_github {
+        return Ok(None);
+    }
+    config
+        .apps
+        .get(&AppRole::SignIn)
+        .and_then(|app| app.client_id.as_deref())
+        .map(Some)
+        .ok_or(ServeError::GitHubLogin(GitHubLoginError::NoClientId))
+}
+
 /// What the github login providers of `config` read GitHub with, or `None` when no provider is
 /// of kind github: a [`UserTokenClient`] of `apps.sign-in.client_id` on `config.github.web` and
 /// `config.github.api`, and a [`KeeperRoleReader`] over `keeper_tokens`, the keeper's limited
@@ -1154,18 +1195,9 @@ pub fn github_login(
     config: &PlaneConfig,
     keeper_tokens: Option<&Arc<TokenClient>>,
 ) -> Result<Option<GitHubLoginSetup>, ServeError> {
-    let serves_github = config
-        .providers
-        .values()
-        .any(|provider| matches!(provider.kind, ProviderKind::GitHub(_)));
-    if !serves_github {
+    let Some(client_id) = check_github_login(config)? else {
         return Ok(None);
-    }
-    let client_id = config
-        .apps
-        .get(&AppRole::SignIn)
-        .and_then(|app| app.client_id.as_deref())
-        .ok_or(ServeError::GitHubLogin(GitHubLoginError::NoClientId))?;
+    };
     let failed = |error| ServeError::GitHubLogin(GitHubLoginError::Client(error));
     let users =
         UserTokenClient::new(&config.github.web, &config.github.api, client_id).map_err(failed)?;
@@ -1216,21 +1248,88 @@ pub fn api_services(
     }
 }
 
+/// Where the sign-in App's client secret is kept, and the client it completes: what the edge's
+/// redirect flow exchanges its codes with.
+struct SignInSecret {
+    web: String,
+    api: String,
+    client_id: Option<String>,
+    secret: Option<mintswarm_domain::auth::SecretRef>,
+}
+
+impl SignInSecret {
+    /// The sign-in App's settings in `config`.
+    fn of(config: &PlaneConfig) -> Self {
+        let app = config.apps.get(&AppRole::SignIn);
+        Self {
+            web: config.github.web.clone(),
+            api: config.github.api.clone(),
+            client_id: app.and_then(|app| app.client_id.clone()),
+            secret: app.and_then(|app| app.client_secret.clone()),
+        }
+    }
+
+    /// The sign-in App's user-token client with its client secret, read from `store` on
+    /// `queue`'s pool, or `None`, so the edge falls back to the device flow, when no
+    /// `apps.sign-in.client_secret` is set or its entry is empty; a read that fails also logs one
+    /// warning line.
+    async fn code_client(
+        &self,
+        store: &PgSecretStore,
+        queue: &PgJobQueue,
+    ) -> Option<Arc<UserTokenClient>> {
+        let (Some(client_id), Some(secret)) = (&self.client_id, &self.secret) else {
+            return None;
+        };
+        let read = match PgTx::begin(queue.pool()).await {
+            Ok(tx) => {
+                let read = store.read(&tx, secret).await.map_err(|error| chain(&error));
+                // Read only: a failed rollback closes the connection, and nothing is lost.
+                let _ = tx.rollback().await;
+                read
+            }
+            Err(error) => Err(chain(&error)),
+        };
+        let value = match read {
+            Ok(Some(entry)) if !entry.value.is_empty() => entry.value,
+            Ok(_) => return None,
+            Err(error) => {
+                tracing::warn!(
+                    "apps.sign-in.client_secret cannot be read, so web sign-in uses the device flow: {error}"
+                );
+                return None;
+            }
+        };
+        match UserTokenClient::new(&self.web, &self.api, client_id) {
+            Ok(client) => Some(Arc::new(client.with_client_secret(value))),
+            Err(error) => {
+                tracing::warn!(
+                    "the sign-in App's client cannot be built, so web sign-in uses the device flow: {}",
+                    chain(&error)
+                );
+                None
+            }
+        }
+    }
+}
+
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
 /// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
 /// `ObserveService`, `ControlService` and `IntakeService` over gRPC and over HTTP JSON at their
-/// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client`
-/// header as metadata and answers only web pages of the listener's own origin and of the allowed
-/// ones. With them it also answers `AuthService` over gRPC: `ListProviders` and the login RPCs
-/// answer without a session and the others need one, and `ListProviders` also answers over HTTP
-/// JSON at `GET /v1/auth/providers`. While at least one login provider is served, every watch
-/// RPC needs a session too, and an open `Subscribe` stream checks its session again at most
-/// every [`SESSION_RECHECK_INTERVAL`]; the HTTP JSON routes forward no `authorization`, so their
-/// `Subscribe` is then `UNAUTHENTICATED`. The watch alone, and a plane serving no provider,
-/// answer the watch without a session.
+/// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client` and
+/// `authorization` headers as metadata and answers only web pages of the listener's own origin
+/// and of the allowed ones. With them it also answers `AuthService` over gRPC: `ListProviders`
+/// and the login RPCs answer without a session and the others need one, and its six annotated
+/// RPCs also answer over HTTP JSON. While at least one login provider is served, every watch RPC
+/// needs a session too, and an open `Subscribe` stream checks its session again at most every
+/// [`SESSION_RECHECK_INTERVAL`]. With [`ApiListener::with_session_cookie`], an HTTP JSON request
+/// that carries the session cookie and no `authorization` gets the cookie's token as its
+/// `authorization`, and a state-changing one needs the CSRF header. The watch alone, and a
+/// plane serving no provider, answer the watch without a session.
 pub struct ApiListener {
     listener: TcpListener,
     origins: Vec<AllowedOrigin>,
+    session_cookie: Option<&'static str>,
     services: Option<Pin<Box<dyn Future<Output = ApiServices> + Send>>>,
 }
 
@@ -1239,6 +1338,7 @@ impl std::fmt::Debug for ApiListener {
         f.debug_struct("ApiListener")
             .field("listener", &self.listener)
             .field("origins", &self.origins)
+            .field("session_cookie", &self.session_cookie)
             .field("services", &self.services.is_some())
             .finish()
     }
@@ -1250,6 +1350,7 @@ impl ApiListener {
         Self {
             listener,
             origins: Vec::new(),
+            session_cookie: None,
             services: None,
         }
     }
@@ -1264,6 +1365,7 @@ impl ApiListener {
         Self {
             listener,
             origins: Vec::new(),
+            session_cookie: None,
             services: Some(Box::pin(services)),
         }
     }
@@ -1275,13 +1377,22 @@ impl ApiListener {
         self.origins = origins;
         self
     }
+
+    /// Turns the session cookie `name` of an HTTP JSON request into its `authorization`, with
+    /// the CSRF header [`CSRF_HEADER`] required on a state-changing request that carries it.
+    #[must_use]
+    pub fn with_session_cookie(mut self, name: &'static str) -> Self {
+        self.session_cookie = Some(name);
+        self
+    }
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
 /// any, while racing `stop`, gives the watch the auth service's session check when at least one
 /// login provider is served, then builds the routes once and serves them through the
 /// transcoder, with the Control API's descriptors and identity, forwarding the
-/// `x-mintswarm-client` header and allowing the listener's origins. Fails with [`ServeError::Watch`] when the transcoder cannot be
+/// `x-mintswarm-client` and `authorization` headers, allowing the listener's origins and
+/// reading its session cookie, if any. Fails with [`ServeError::Watch`] when the transcoder cannot be
 /// built or the listener fails.
 async fn serve_api<S: WatchLog + 'static>(
     api: ApiListener,
@@ -1315,13 +1426,16 @@ async fn serve_api<S: WatchLog + 'static>(
     let pool = mintswarm_proto::descriptor_pool()
         .map_err(|error| api_failed("the API listener's descriptors are unusable", error.into()))?
         .clone();
-    let service = Transcoder::new(pool, control_api::info())
-        .forwarded_headers([CLIENT_HEADER])
-        .allowed_origins(api.origins)
-        .service(routes)
-        .map_err(|error| {
-            api_failed("the API listener's transcoder does not build", error.into())
-        })?;
+    let transcoder = Transcoder::new(pool, control_api::info())
+        .forwarded_headers([CLIENT_HEADER, "authorization"])
+        .allowed_origins(api.origins);
+    let transcoder = match api.session_cookie {
+        Some(name) => transcoder.session_cookie(name, CSRF_HEADER),
+        None => transcoder,
+    };
+    let service = transcoder.service(routes).map_err(|error| {
+        api_failed("the API listener's transcoder does not build", error.into())
+    })?;
     service
         .serve(api.listener, stop)
         .await
@@ -1520,76 +1634,81 @@ pub struct Keeper {
     pub app_id: u64,
     /// The keeper's bot login, `<slug>[bot]`.
     pub bot: Login,
-    /// The bot login of each bee config that loads ([`bee_configs`]), in its order; empty when
-    /// none does, and the keeper's skipped poster is then off and no issue whose trusted label the
-    /// bee set is eligible.
+    /// The bee's bot login, `apps.bee.slug` and `[bot]`, when the settings give `apps.bee`,
+    /// whatever its key; empty otherwise, and the keeper's skipped poster is then off and no
+    /// issue whose trusted label the bee set is eligible.
     pub bees: Vec<Login>,
 }
 
-/// Why the keeper App could not be loaded, one variant per step of [`load_keeper`]. No variant
-/// carries the key.
-#[derive(Debug, thiserror::Error)]
-pub enum KeeperError {
-    /// The key store's environment could not be set up.
-    #[error("cannot set up the key store's environment for the keeper App")]
-    Env(#[source] KeyStoreError),
-    /// The keeper's config is refused or does not load.
-    #[error("the keeper App's config cannot be used")]
-    Config(#[source] KeeperConfigError),
-    /// The keeper's config names no key store this platform can use.
-    #[error("the keeper App's config names no usable key store")]
-    KeyStore(#[source] ConfigError),
-    /// The keeper's private key cannot be read from its key store.
-    #[error("cannot read the keeper App's private key")]
-    KeyRead(#[source] KeyStoreError),
-    /// The keeper's private key does not sign an App JWT.
-    #[error("the keeper App's private key does not sign an App JWT")]
-    KeyCheck(#[source] JwtError),
-    /// The keeper's token client cannot be built.
-    #[error("cannot build the keeper App's token client")]
-    Client(#[source] TokenError),
-}
-
-/// Loads the keeper App for the API at `api_base`: finds its config with [`keeper_config`],
-/// through `lookup` and the home of `key_env`, takes the key store the config names, reads the
-/// private key from it once with `tools`, checks that the key signs an App JWT at the current
-/// time, and builds the token client that mints from that key held in memory, as the App id,
-/// limited with [`TokenClient::with_limit`] to [`plane_installation_permissions`]: a mint outside
-/// the plane permission set is refused before any request. It also reads the bee configs once with [`bee_configs`], for the bee's bot logins. It sends
-/// no request. A key rotated in the store, or a bee config changed, is used from the next start.
-pub async fn load_keeper(
+/// Builds the keeper App for the API at `api_base` from `read`, the entry `apps.keeper.private_key`
+/// names as [`read_app_keys`] read it: [`app_token_client`] checks that its key signs an App JWT
+/// and builds the token client that mints from that key held in memory, as the App id
+/// `apps.keeper.id`, limited with [`TokenClient::with_limit`] to
+/// [`plane_installation_permissions`], so that a mint outside the plane permission set is refused
+/// before any request. The keeper's bot login is `apps.keeper.slug` and `[bot]`, and the bees' are
+/// [`Keeper::bees`]. It sends no request. A key rotated in the SecretStore, or a slug changed, is
+/// used from the next start.
+///
+/// # Errors
+///
+/// [`AppKeyError::Absent`] without `apps.keeper`, `read`'s own error, and the client's errors.
+pub fn load_keeper(
     api_base: &str,
-    lookup: impl Fn(&str) -> Option<OsString>,
-    key_env: Result<KeyStoreEnv, KeyStoreError>,
-    tools: &Tools,
-) -> Result<Keeper, KeeperError> {
-    let env = key_env.map_err(KeeperError::Env)?;
-    let (_, config) = keeper_config(&lookup, &env.home).map_err(KeeperError::Config)?;
-    let bees = bee_configs(&lookup, &env.home)
-        .iter()
-        .map(AppConfig::bot_login)
-        .collect();
-    let store = config.key_store().map_err(KeeperError::KeyStore)?;
-    let key = read_key(
-        store,
-        &config.keychain_service,
-        &config.client_id,
-        tools,
-        &env,
-    )
-    .await
-    .map_err(KeeperError::KeyRead)?;
-    let clock = Clock::system();
-    app_jwt(&config, &key, clock.now()).map_err(KeeperError::KeyCheck)?;
-    let tokens = TokenClient::with_app_key(api_base, config.app_id, key, clock)
-        .map_err(KeeperError::Client)?
+    apps: &BTreeMap<AppRole, AppSettings>,
+    read: Result<SecretEntry, AppKeyError>,
+) -> Result<Keeper, AppKeyError> {
+    let app = apps.get(&AppRole::Keeper).ok_or(AppKeyError::Absent {
+        role: AppRole::Keeper,
+    })?;
+    let entry = read?;
+    let tokens = app_token_client(api_base, AppRole::Keeper, app, &entry, Clock::system())?
         .with_limit(plane_installation_permissions());
+    let bees = apps.get(&AppRole::Bee).map(bot_login).into_iter().collect();
     Ok(Keeper {
         tokens: Arc::new(tokens),
-        app_id: config.app_id,
-        bot: config.bot_login(),
+        app_id: app.id,
+        bot: bot_login(app),
         bees,
     })
+}
+
+/// The App roles whose SecretStore entries `serve` reads at start for `config`: the keeper's
+/// when there are projects and either one needs the keeper ([`needs_keeper`]) or `apps.keeper`
+/// is set, and the bee's when `development_runner` is set. With none, `serve` neither connects
+/// nor waits for the App keys.
+pub fn app_key_roles(config: &PlaneConfig) -> Vec<AppRole> {
+    let keeper = !config.projects.is_empty()
+        && (needs_keeper(&config.projects) || config.apps.contains_key(&AppRole::Keeper));
+    [
+        (keeper, AppRole::Keeper),
+        (config.development_runner.is_some(), AppRole::Bee),
+    ]
+    .into_iter()
+    .filter_map(|(wanted, role)| wanted.then_some(role))
+    .collect()
+}
+
+/// The keeper `serve` holds for `config`, from `read`, the keeper's entry as [`read_app_keys`]
+/// read it, or `None` when it was not read. When [`needs_keeper`] holds, a keeper that cannot be
+/// built with [`load_keeper`] is refused; otherwise `serve` starts without it, as no project
+/// needs it, though a project's tracked repository, pins and state-sync use it when it builds.
+///
+/// # Errors
+///
+/// [`ServeError::Keeper`] when a project needs the keeper and it cannot be built.
+pub fn build_keeper(
+    config: &PlaneConfig,
+    read: Option<Result<SecretEntry, AppKeyError>>,
+) -> Result<Option<Keeper>, ServeError> {
+    let Some(read) = read else {
+        return Ok(None);
+    };
+    match load_keeper(&config.github.api, &config.apps, read) {
+        Ok(keeper) => Ok(Some(keeper)),
+        Err(error) if needs_keeper(&config.projects) => Err(ServeError::Keeper(error)),
+        // No project has a code repository, so nothing needs the keeper.
+        Err(_) => Ok(None),
+    }
 }
 
 /// Whether serving `projects` needs the keeper App: whether any of them has a code repository,
@@ -2035,13 +2154,18 @@ fn start_state_sync(
 ///
 /// In order, it checks the development runner setting with [`check_development_runner`] before
 /// anything connects, builds the [`ProjectRoutes`] of `config.projects`, refusing a repository
-/// two projects name, loads the keeper with [`load_keeper`] when there are projects, refusing to
-/// start with [`ServeError::Keeper`] when it cannot and [`needs_keeper`] holds, builds the github
-/// login providers' clients with [`github_login`], refusing to start with
-/// [`ServeError::GitHubLogin`] when a github provider has no `apps.sign-in.client_id`, builds the client
-/// of GitHub's status page from `config.github_status`,
-/// loads the webhook secret, opens the SecretStore from `config.secret_store`, failing with
-/// [`ServeError::SecretStore`] when its key cannot be read, opens the delivery log when one is set, binds the listen address
+/// two projects name, refuses to start with [`ServeError::Keeper`] when [`needs_keeper`] holds
+/// and `config.apps` has no keeper, and with [`ServeError::GitHubLogin`] when a github provider
+/// has no `apps.sign-in.client_id` ([`check_github_login`]), builds the client of GitHub's status
+/// page from `config.github_status`, loads the webhook secret, and opens the SecretStore from
+/// `config.secret_store`, failing with [`ServeError::SecretStore`] when its key cannot be read.
+/// It then reads the App keys [`app_key_roles`] names with [`read_app_keys`], the keeper's when
+/// there are projects and one needs the keeper or `apps.keeper` is set, the bee's when the
+/// development runner is set, waiting while the database cannot be reached, builds the keeper
+/// with [`build_keeper`], refusing to start with [`ServeError::Keeper`] when it cannot and a
+/// project needs it, and the
+/// bee's token client, reported unavailable when it cannot be built. It then builds the github
+/// login providers' clients with [`github_login`], opens the delivery log when one is set, binds the listen address
 /// and the API listener's and, when [`development_listen`] gives one, the development runner's,
 /// printing one line on stderr for each address bound, serves the development `RunnerService`
 /// there, serves [`routes`] on the listen address, spawns the host task, which waits for the
@@ -2103,40 +2227,68 @@ async fn serve_plane(
 ) -> Result<(), ServeError> {
     check_development_runner(&config)?;
     let project_routes = ProjectRoutes::new(&config.projects).map_err(ServeError::Projects)?;
-    let keeper = if config.projects.is_empty() {
-        None
-    } else {
-        match load_keeper(
-            &config.github.api,
-            |var| std::env::var_os(var),
-            KeyStoreEnv::from_process(),
-            &Tools::default(),
-        )
-        .await
-        {
-            Ok(keeper) => Some(keeper),
-            Err(error) if needs_keeper(&config.projects) => {
-                return Err(ServeError::Keeper(error));
-            }
-            // No project has a code repository, so nothing reads or writes as the keeper.
-            Err(_) => None,
-        }
-    };
-    let github = github_login(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
+    let keeper_needed = needs_keeper(&config.projects);
+    // The settings refusals, before anything connects.
+    if keeper_needed && !config.apps.contains_key(&AppRole::Keeper) {
+        return Err(ServeError::Keeper(AppKeyError::Absent {
+            role: AppRole::Keeper,
+        }));
+    }
+    check_github_login(&config)?;
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
     let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
         .await
         .map_err(ServeError::Secret)?;
-    // The link store takes it; nothing reads it yet. Held until `serve_plane` returns.
-    let _secret_store = PgSecretStore::open(
+    // The App keys' read below and, once the API services resolve, the edge's read of the
+    // sign-in App's client secret use it.
+    let secret_store = PgSecretStore::open(
         &config.secret_store,
         &Tools::default(),
         KeyStoreEnv::from_process(),
     )
     .await
     .map_err(ServeError::SecretStore)?;
+    // Pinned once: the App keys' read, the start and the wait below all race it.
+    tokio::pin!(stop);
+    let roles = app_key_roles(&config);
+    let mut keys = if roles.is_empty() {
+        BTreeMap::new()
+    } else {
+        let pool = plane::open_pool(&database)?;
+        let reading = read_app_keys(
+            &pool,
+            &secret_store,
+            &config.apps,
+            &roles,
+            OPEN_INTERVAL,
+            |error| write_report(&Report::StoreWaiting(chain(error))),
+        );
+        tokio::select! {
+            keys = reading => keys,
+            // Nothing is bound yet, so there is nothing to stop.
+            () = &mut stop => return Ok(()),
+        }
+    };
+    let keeper = build_keeper(&config, keys.remove(&AppRole::Keeper))?;
+    let bee = keys.remove(&AppRole::Bee).map(|read| {
+        let built = read.and_then(|entry| {
+            let app = config
+                .apps
+                .get(&AppRole::Bee)
+                .ok_or(AppKeyError::Absent { role: AppRole::Bee })?;
+            app_token_client(
+                &config.github.api,
+                AppRole::Bee,
+                app,
+                &entry,
+                Clock::system(),
+            )
+        });
+        BeeTokens::from(built.map_err(MintError::AppKey))
+    });
+    let github = github_login(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
@@ -2188,6 +2340,11 @@ async fn serve_plane(
     if let Some(warning) = config.installation.webhook_warning() {
         tracing::warn!("{warning}");
     }
+    if github.is_some()
+        && let Some(warning) = config.installation.insecure_origin_warning()
+    {
+        tracing::warn!("{warning}");
+    }
     if let Some(log) = &log {
         eprintln!(
             "mintswarm-server serve: appending deliveries to {}",
@@ -2198,7 +2355,11 @@ async fn serve_plane(
     *development = match (development_listener, development_project(&config)) {
         (Some(listener), Some(project)) => Some(spawn_development_runner(
             project?.clone(),
-            mint_source(&config),
+            bee.unwrap_or_else(|| {
+                BeeTokens::Unavailable(MintError::AppKey(AppKeyError::Absent {
+                    role: AppRole::Bee,
+                }))
+            }),
             &config.github.git,
             listener,
             // The head shapes' own queue: the executor's queue reports the wait already.
@@ -2222,12 +2383,21 @@ async fn serve_plane(
     };
     let (readiness_tx, readiness) = watch::channel(Readiness::default());
     let (shutdown, shutdown_rx) = oneshot::channel::<()>();
+    let names = CookieNames::of(&config.installation);
+    let edge = Edge::pending(
+        &config.installation.public_origin,
+        &settings.api_origins,
+        names,
+    );
     let mut server = tokio::spawn(
-        axum::serve(listener, routes(readiness, receiver.clone()))
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .into_future(),
+        axum::serve(
+            listener,
+            routes(readiness, receiver.clone()).merge(auth_edge::router(edge.clone())),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .into_future(),
     );
     let self_logins = settings.self_logins.clone();
     let senders = ProjectSenders::new(
@@ -2354,23 +2524,32 @@ async fn serve_plane(
         let admission = admission.clone();
         let git = config.github.git.clone();
         let providers = config.providers.clone();
+        let installation = config.installation.clone();
+        let sign_in = SignInSecret::of(&config);
         async move {
             let queue = open_reads.await;
+            let code_client = match &github {
+                Some(_) => sign_in.code_client(&secret_store, &queue).await,
+                None => None,
+            };
             let github = github.map(|github| github.on(&queue));
-            api_services(queue, admission, git, filers, &providers, github)
+            let services = api_services(queue, admission, git, filers, &providers, github);
+            edge.serve(services.auth.web_sign_in(installation, code_client));
+            services
         }
     };
     let mut host = tokio::spawn(host_when_open(
         open,
         senders,
         deliveries,
-        ApiListener::with_api(api_listener, services).with_origins(settings.api_origins),
+        ApiListener::with_api(api_listener, services)
+            .with_origins(settings.api_origins)
+            .with_session_cookie(names.session),
         settings.retention,
         Some(relay),
         write_report,
     ));
 
-    tokio::pin!(stop);
     let start = plane::start(
         &database,
         &config.projects,
@@ -2490,24 +2669,14 @@ impl Log {
     }
 }
 
-/// Where the plane's mints go: `config.github.api`, with the default retry and key-store
-/// backends.
-fn mint_source(config: &PlaneConfig) -> MintSource {
-    MintSource {
-        api_base: config.github.api.clone(),
-        retry: RetryPolicy::default(),
-        tools: Tools::default(),
-    }
-}
-
 /// Serves the development `RunnerService` of `project`, whose remotes are on the git host `git`,
-/// on `listener`, after printing its address, with the bee's token client built once from
-/// `source`, or reported unavailable, recording the pushed heads runners report in the
+/// on `listener`, after printing its address, minting with `tokens`, the bee's token client built
+/// once from its SecretStore entry or why there is none, recording the pushed heads runners report in the
 /// project's [`PgHeadShapes`] on the queue `open_queue` opens; it serves once that queue is open.
 /// A server that stops with an error says so on stderr.
 fn spawn_development_runner(
     project: ProjectRecord,
-    source: MintSource,
+    tokens: BeeTokens,
     git: &GitHost,
     listener: TcpListener,
     open_queue: impl Future<Output = PgJobQueue> + Send + 'static,
@@ -2515,16 +2684,10 @@ fn spawn_development_runner(
     if let Ok(addr) = listener.local_addr() {
         eprintln!("mintswarm-server serve: serving the development RunnerService on http://{addr}");
     }
-    let built = bee_token_client(
-        &source,
-        |var| std::env::var_os(var),
-        KeyStoreEnv::from_process(),
-    );
-    if let Err(error) = &built {
+    if let BeeTokens::Unavailable(error) = &tokens {
         write_report(&Report::RunnerTokensUnavailable(chain(error)));
     }
     let (stop, stop_rx) = watch::channel(false);
-    let tokens = BeeTokens::from(built);
     let git = git.clone();
     let task = tokio::spawn(async move {
         let queue = tokio::select! {
@@ -2677,7 +2840,7 @@ mod tests {
 
     use super::{
         ApiListener, Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task,
-        code_repositories, finish, host, host_when_open, mint_source, run_with_log, tracked,
+        code_repositories, finish, host, host_when_open, run_with_log, tracked,
     };
     use crate::webhooks::{self, DeliveryLog, Limits, Receiver, Secret, SecretSource};
 
@@ -2767,18 +2930,6 @@ projects:
         let defaulted =
             tracked(&config.projects[1], "acme/gadgets".to_owned()).expect("a code repository");
         assert_eq!(defaulted.required_ci, ["gates"]);
-    }
-
-    #[test]
-    fn without_github_the_plane_mints_on_github_api() {
-        assert_eq!(
-            mint_source(&plane_config("")).api_base,
-            mintswarm_github::GITHUB_API
-        );
-        assert_eq!(
-            mint_source(&plane_config("github:\n  api: http://127.0.0.1:9/\n")).api_base,
-            "http://127.0.0.1:9"
-        );
     }
 
     const LIMITS: Limits = Limits {

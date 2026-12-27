@@ -268,7 +268,7 @@ EOF
 . ~/.config/mintswarm/acme/widgets/env
 ```
 
-The shell scripts read `MSW_REPO`, `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`. `mintswarm-server` and the runner tools read the two config variables too, but take the repository as `--repo acme/widgets`, since they do not read `MSW_REPO`.
+The shell scripts read `MSW_REPO`, `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`. `mintswarm-server`'s subcommands other than `serve`, and the runner tools, read the two config variables too, but take the repository as `--repo acme/widgets`, since they do not read `MSW_REPO`; `serve` reads the Apps from `apps` in its settings instead.
 
 ### Repository and organisation settings
 
@@ -303,7 +303,7 @@ These need the organisation's admin rights, so no script runs them. The "Keeper"
      ```
 
      `<keeper app id>` is the `app_id` of `keeper-app.json`. `<github-actions app id>` is the `app.id` of a recent github-actions run of that check.
-   - **The keeper's posts.** `serve` must be running with the bee's config loaded (section 7), so that it prints no `skipped_poster_off` line. The keeper's skipped poster then sets `mintswarm/landing` to `skipped` on every PR into `main` that is not a pipeline PR: people's, glossary and fork PRs. On a pipeline PR a person approved, the keeper sets it to `success` on the head right before its squash merge, and sets it back when the merge lands nothing. Without the skipped poster every such PR stays pending.
+   - **The keeper's posts.** `serve` must be running with `apps.bee` in its settings (section 7), so that it prints no `skipped_poster_off` line. The keeper's skipped poster then sets `mintswarm/landing` to `skipped` on every PR into `main` that is not a pipeline PR: people's, glossary and fork PRs. On a pipeline PR a person approved, the keeper sets it to `success` on the head right before its squash merge, and sets it back when the merge lands nothing. Without the skipped poster every such PR stays pending.
    - **With an envoy.** A project that has an envoy App runs the setup step `mintswarm-server project setup landing --setup .mintswarm/dogfood/project-setup.yaml --repo acme/widgets` instead, while an admin signs in through the envoy. It reads `required_ci` from the project setup file, checks the recent runs itself and makes the same ruleset, and reports `already present` for one made by hand as above. Its check reads only PRs updated within the seven days, and posting a check does not update a PR, so it does not see a recent run on a PR last updated before them; a fresh push to a PR into `main` brings fresh runs and clears this.
 
 ### Bot identity
@@ -670,7 +670,7 @@ development_runner:
   project_id: widgets
 ```
 
-Replace `12345678` with the bee's installation id: in the organisation's settings, GitHub Apps, the bee's **Configure** page, whose URL ends in `/installations/<id>`. `serve` mints bee tokens from that installation for the code repository and the memory store, with the bee's App config from `MSW_APP_CONFIG` in the unit below.
+Replace `12345678` with the bee's installation id: in the organisation's settings, GitHub Apps, the bee's **Configure** page, whose URL ends in `/installations/<id>`. `serve` mints bee tokens from that installation for the code repository and the memory store, as the App id `apps.bee.id`, with the key from the SecretStore entry `apps.bee.private_key` names (see "Load the Apps' keys into the SecretStore" below).
 
 From the first pre-release after `v0.1.0-rc.1`, `serve.yaml` also needs `secret_store.key`, the key-store entry the SecretStore's key is kept in, with `store`, `service` and `account`, such as `secret_store: { key: { store: secret-service, service: mintswarm-secret-store, account: acme-widgets } }`; or set `MINTSWARM_SECRET_STORE_KEY`, or its `_FILE` form, in the unit below, which gives the key itself. Without either, that `serve` refuses to start, naming `secret_store.key`. The key, whether in the entry or in `MINTSWARM_SECRET_STORE_KEY`, is the base64 of exactly 32 random bytes, which `head -c 32 /dev/urandom | base64` makes. `serve` opens the SecretStore with it at start, and exits 1, naming `secret_store.key`, when the key cannot be read or does not decode to 32 bytes. With `v0.1.0-rc.1` itself, leave `secret_store` out, since its loader refuses it as an unknown key. [App roles and the secret_store settings](../architecture/authentication.md#app-roles-and-the-secret_store-settings) describes it.
 
@@ -711,7 +711,8 @@ MINTSWARM_DATABASE_PASSWORD_FILE=~/.config/mintswarm/acme/widgets/db-password \
 - If you give the SecretStore's key through `MINTSWARM_SECRET_STORE_KEY` or its `_FILE` form in the unit, rather than `secret_store.key`, set the same variable for these commands too; otherwise `secret set` refuses, naming `secret_store.key`.
 - A `get` that fails gives an empty file, which `secret set` refuses with exit 2, writing nothing.
 - Each run prints `set <name> version <uuid>`, never the key. Running it again only adds a newer version, so a failed or repeated run is safe to retry.
-- Until serve reads these entries, which is planned ([#2329](https://github.com/mintswarm/mintswarm/issues/2329)), it still reads the keys from the key store through `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`.
+- `serve` reads these entries once at start, in one transaction, before it binds anything: the keeper's when a project has a code repository or `apps.keeper` is set, and the bee's when `development_runner` is set. It reads no App key from a key store, and neither `MSW_APP_CONFIG` nor `MSW_KEEPER_CONFIG`; `token`, `comment` and the other subcommands that run without a database still do. So migrate and load the keys before you start `serve` on this build.
+- With `v0.1.0-rc.1` itself, `serve` still reads the keys from the key store through `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`; see the note under the unit.
 
 [Loading a secret with `secret set`](https://github.com/mintswarm/mintswarm/blob/master/crates/server/README.md#loading-a-secret-with-secret-set) in `crates/server/README.md` describes the command.
 
@@ -725,8 +726,6 @@ Description=mintswarm-server serve for acme/widgets
 After=network-online.target
 
 [Service]
-Environment=MSW_KEEPER_CONFIG=%h/.config/mintswarm/acme/widgets/keeper-app.json
-Environment=MSW_APP_CONFIG=%h/.config/mintswarm/acme/widgets/bee-app.json
 Environment=MINTSWARM_DATABASE_PASSWORD_FILE=%h/.config/mintswarm/acme/widgets/db-password
 ExecStart=%h/.local/lib/mintswarm/v0.1.0-rc.1/mintswarm-server serve \
   --config %h/.config/mintswarm/acme/widgets/serve.yaml \
@@ -747,7 +746,8 @@ systemctl --user enable --now mintswarm-serve
 journalctl --user -u mintswarm-serve -f
 ```
 
-- `MSW_KEEPER_CONFIG` names the keeper's config, which `serve` uses to read `tracker.ingest.trusted.authors` from your work branch and to tell the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login is the plane's own. The issues that the keeper or the bee labels are trusted too, the bee's only when `serve` can read the bee's config, which `MSW_APP_CONFIG` names, or else `~/.config/mintswarm/bee-app.json`. `serve` reads the keeper's key once at start, and does not start without the keeper's config and key while it serves a project with a code repository.
+- `serve` acts as the keeper App of `apps.keeper`, with the key from its SecretStore entry, to read `tracker.ingest.trusted.authors` from your work branch, and tells the keeper's own events, classed SELF, from a person's. The keeper is the plane's App, so its bot login, `apps.keeper.slug` and `[bot]`, is the plane's own. The issues that the keeper or the bee labels are trusted too, the bee's, `apps.bee.slug` and `[bot]`, only when `serve.yaml` has `apps.bee`. While it serves a project with a code repository, `serve` does not start without `apps.keeper`, and once the database answers, exits 1, naming the keeper's entry, when that entry has no version or does not hold a key that signs; while the database cannot be reached, it waits before it binds anything.
+- With `v0.1.0-rc.1` itself, add `Environment=MSW_KEEPER_CONFIG=%h/.config/mintswarm/acme/widgets/keeper-app.json` and `Environment=MSW_APP_CONFIG=%h/.config/mintswarm/acme/widgets/bee-app.json` to the unit: that `serve` reads the keeper's and the bee's configs and keys from them, and has no `apps`.
 - The `--key-store`, `--key-service` and `--key-account` flags must match the `put` above. Without them `serve` reads the secret from `MSW_WEBHOOK_SECRET`, and exits 1 when that is unset.
 - A key store that needs a session, such as a locked GNOME Keyring, must be unlocked before the unit starts.
 - `--api-listen` and the `serving the API on` line apply from the first pre-release after `v0.1.0-rc.1`. That tag's `serve` serves only the watch on 8788, under a flag and a line of its own that [its README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#webhooks-and-the-watch) names; with it, use those in the unit.

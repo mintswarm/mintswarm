@@ -1,5 +1,6 @@
 //! The session limits, the one-time lifetime of pre-sessions and host confirmations, the admin
-//! window rule, and the per-request admission of a static login token's sessions.
+//! window rule, the per-request admission of a static login token's sessions, and the rule a
+//! browser flow's `return_to` must meet.
 //!
 //! Every rule takes `now` and its limits, so the server config can set them per provider.
 //! Elapsed time saturates at zero when `now` is earlier than the stored instant, so a clock
@@ -258,5 +259,124 @@ impl LoginToken {
             return Err(LoginTokenRefusal::Newer);
         }
         Ok(())
+    }
+}
+
+/// The longest `return_to` the edge accepts, in bytes.
+pub const RETURN_TO_MAX_LEN: usize = 2048;
+
+/// A validated `return_to`: a path on the plane's own public origin that a browser flow
+/// redirects to once it ends. It can never name another origin.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ReturnTo(String);
+
+/// Why a `return_to` is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnToRefusal {
+    /// It is empty.
+    Empty,
+    /// It does not start with `/`, so it is not a path on the plane's origin.
+    NotAPath,
+    /// It starts with `//`, which a browser reads as another host.
+    NetworkPath,
+    /// It holds a `\`, which some browsers read as `/`.
+    Backslash,
+    /// It holds an ASCII control or whitespace character.
+    Control,
+    /// It holds a character outside ASCII, which no `Location` header can carry as it is; a
+    /// client percent-encodes it.
+    NotAscii,
+    /// Its path part holds `://`, an authority.
+    Authority,
+    /// Its path part holds `:`, a scheme.
+    Scheme,
+    /// It is longer than [`RETURN_TO_MAX_LEN`] bytes.
+    TooLong,
+}
+
+impl fmt::Display for ReturnToRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "return_to is empty",
+            Self::NotAPath => "return_to must start with /",
+            Self::NetworkPath => "return_to must not start with //",
+            Self::Backslash => "return_to must not hold a backslash",
+            Self::Control => "return_to must not hold a control or whitespace character",
+            Self::NotAscii => "return_to must be ASCII, with any other character percent-encoded",
+            Self::Authority => "return_to must not name an authority",
+            Self::Scheme => "return_to must not name a scheme",
+            Self::TooLong => "return_to is too long",
+        })
+    }
+}
+
+impl std::error::Error for ReturnToRefusal {}
+
+impl ReturnTo {
+    /// Validates `value` as a path on the plane's own origin. The checks run in this order
+    /// and the first that matches is returned:
+    ///
+    /// 1. [`ReturnToRefusal::Empty`] for an empty value;
+    /// 2. [`ReturnToRefusal::TooLong`] over [`RETURN_TO_MAX_LEN`] bytes;
+    /// 3. [`ReturnToRefusal::NotAPath`] when it does not start with `/`;
+    /// 4. [`ReturnToRefusal::NetworkPath`] when it starts with `//`;
+    /// 5. [`ReturnToRefusal::Backslash`] for any `\`;
+    /// 6. [`ReturnToRefusal::Control`] for any ASCII control or whitespace character;
+    /// 7. [`ReturnToRefusal::NotAscii`] for any character outside ASCII;
+    /// 8. [`ReturnToRefusal::Authority`] when the path part, before the first `?` or `#`,
+    ///    holds `://`, and [`ReturnToRefusal::Scheme`] when it holds any other `:`.
+    ///
+    /// A query or fragment may hold a URL, such as `/search?q=http://x`. A value that passes is
+    /// printable ASCII, so it is a valid `Location` path as it stands, and a percent-encoding in
+    /// it, such as `%C3%A9` or `%26`, is kept as written.
+    ///
+    /// # Errors
+    ///
+    /// The first [`ReturnToRefusal`] that matches.
+    pub fn parse(value: &str) -> Result<Self, ReturnToRefusal> {
+        if value.is_empty() {
+            return Err(ReturnToRefusal::Empty);
+        }
+        if value.len() > RETURN_TO_MAX_LEN {
+            return Err(ReturnToRefusal::TooLong);
+        }
+        if !value.starts_with('/') {
+            return Err(ReturnToRefusal::NotAPath);
+        }
+        if value.starts_with("//") {
+            return Err(ReturnToRefusal::NetworkPath);
+        }
+        if value.contains('\\') {
+            return Err(ReturnToRefusal::Backslash);
+        }
+        if value
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(ReturnToRefusal::Control);
+        }
+        if !value.is_ascii() {
+            return Err(ReturnToRefusal::NotAscii);
+        }
+        let path = value.split(['?', '#']).next().unwrap_or_default();
+        if path.contains("://") {
+            return Err(ReturnToRefusal::Authority);
+        }
+        if path.contains(':') {
+            return Err(ReturnToRefusal::Scheme);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// The validated path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The validated path, owned.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
     }
 }

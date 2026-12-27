@@ -2684,6 +2684,17 @@ const GITHUB_LOGIN_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261224195319_github_login.up.sql");
 const GITHUB_LOGIN_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261224195319_github_login.down.sql");
+/// The migration that adds a pre-session's provider and what a web device login shows.
+const PRE_SESSION_PROVIDER_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261226113121_pre_session_provider.up.sql");
+const PRE_SESSION_PROVIDER_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261226113121_pre_session_provider.down.sql");
+/// The migration that adds the item rules of permission requests.
+const ITEM_RULES_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
+const ITEM_RULES_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261226113634_item_permission_rules.down.sql"
+);
 
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
@@ -2809,6 +2820,13 @@ async fn the_plane_migration_reverts_and_applies_again() {
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
     run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
+    run_migration(&admin, ITEM_RULES_DOWN, "the item rules' down migration").await;
+    run_migration(
+        &admin,
+        PRE_SESSION_PROVIDER_DOWN,
+        "the pre-session provider's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         REVIEW_REQUEST_KIND_DOWN,
@@ -3107,6 +3125,13 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the review request service kind's up migration",
     )
     .await;
+    run_migration(
+        &admin,
+        PRE_SESSION_PROVIDER_UP,
+        "the pre-session provider's up migration",
+    )
+    .await;
+    run_migration(&admin, ITEM_RULES_UP, "the item rules' up migration").await;
     run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
@@ -3597,6 +3622,8 @@ async fn schema_ready_needs_the_job_log_follower_table() {
 async fn schema_ready_needs_the_interaction_records() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    // The item rules name interactions, so they go first and come back last.
+    run_migration(&admin, ITEM_RULES_DOWN, "the item rules' down migration").await;
     run_migration(
         &admin,
         INTERACTION_RECORDS_DOWN,
@@ -3618,6 +3645,7 @@ async fn schema_ready_needs_the_interaction_records() {
         Err(PgJobQueueError::NotMigrated)
     ));
     // The records' table comes back without the notices' columns, which the notice kind adds.
+    run_migration(&admin, ITEM_RULES_UP, "the item rules' up migration").await;
     run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
     queue
         .schema_ready()
@@ -3691,6 +3719,12 @@ async fn schema_ready_needs_the_repo_roles_table() {
     queue.schema_ready().await.expect("the schema is ready");
     run_migration(
         &admin,
+        PRE_SESSION_PROVIDER_DOWN,
+        "the pre-session provider's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         GITHUB_LOGIN_DOWN,
         "the github login's down migration",
     )
@@ -3700,6 +3734,54 @@ async fn schema_ready_needs_the_repo_roles_table() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, GITHUB_LOGIN_UP, "the github login's up migration").await;
+    run_migration(
+        &admin,
+        PRE_SESSION_PROVIDER_UP,
+        "the pre-session provider's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_pre_session_provider() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        PRE_SESSION_PROVIDER_DOWN,
+        "the pre-session provider's down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        PRE_SESSION_PROVIDER_UP,
+        "the pre-session provider's up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_item_rules_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, ITEM_RULES_DOWN, "the item rules' down migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, ITEM_RULES_UP, "the item rules' up migration").await;
     queue
         .schema_ready()
         .await

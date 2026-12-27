@@ -27,7 +27,7 @@
 //!   pull request for a merge, each merge refusal posted appended as a `plane.merge_refused` plane event when
 //!   [`Tables::plane_events`] is set ([`Evaluator::with_plane_events`]), and any other
 //!   into the work branch for the skipped poster, which is off, with a `skipped_poster_off`
-//!   line, when no bee config loads. They neither judge nor answer a comment created before
+//!   line, when `apps` names no bee. They neither judge nor answer a comment created before
 //!   `approvals.since`. [`keeper_tracker`] builds the
 //!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
 //!   blocker note, mints the token of [`GitHubTracker::permissions`], the union of the
@@ -734,7 +734,7 @@ pub async fn load_projects<P>(
                 project: project.0.clone(),
                 event: "skipped_poster_off",
                 error: Some(
-                    "no bee config loads, so no pull request is known to be the pipeline's and \
+                    "apps names no bee, so no pull request is known to be the pipeline's and \
                      the keeper posts no mintswarm/landing skipped"
                         .to_owned(),
                 ),

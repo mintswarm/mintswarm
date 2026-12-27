@@ -40,10 +40,13 @@
 //! the plane's auth records, identities, sessions, GitHub links, static login tokens and the
 //! rest, in that transaction too. [`auth_service`] holds the plane's `AuthService`: the login
 //! providers it serves, the token login provider among them, the login and session RPCs, and the
-//! session check every guarded handler calls first.
+//! session check every guarded handler calls first. [`app_keys`] reads the bee's and the
+//! keeper's private keys from the SecretStore entries `apps` names, and builds their token
+//! clients from them.
 
 pub mod action_endpoints;
 mod api_write;
+pub mod app_keys;
 pub mod approvals;
 pub mod assigner;
 pub mod auth_service;
@@ -70,6 +73,7 @@ mod limited;
 pub mod migrations;
 pub mod mint;
 pub mod observe;
+pub mod permissions;
 pub mod pins;
 pub mod plane;
 pub mod priority;
