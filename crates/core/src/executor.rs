@@ -23,7 +23,8 @@
 //!   at once, even when the renewals hang.
 //! - **Expiry tick.** Every [`Timings::expiry_tick`], the first tick at once, it probes the
 //!   database with a `SELECT 1` of its own on the queue's pool ([`PgJobQueue::probe`]). It starts
-//!   with a lease grace owed, and owes one again whenever a probe fails. While one is owed, a
+//!   with a lease grace owed, and owes one again whenever a probe fails, or an expiry pass fails
+//!   because the database could not be reached or did not answer. While one is owed, a
 //!   tick with a good probe tries the grace ([`PgJobQueue::lease_grace`]), which moves every
 //!   leased job's expiry to at least [`Timings::grace`] past the plane's clock, and runs no
 //!   expiry pass; a grace that fails stays owed and is tried on the next tick. Only a tick with a
@@ -836,9 +837,9 @@ fn abort_overdue(shared: &Shared) {
 }
 
 /// Probes the database each `timings.expiry_tick`, the first tick at once, and either applies
-/// an owed lease grace or takes back every expired lease. A grace is owed at the start and after
-/// every failed probe, and stays owed until one succeeds; no expiry pass runs while it is owed,
-/// so the first pass is a tick after the start.
+/// an owed lease grace or takes back every expired lease. A grace is owed at the start, after
+/// every failed probe and after every expiry pass that met an outage, and stays owed until one
+/// succeeds; no expiry pass runs while it is owed, so the first pass is a tick after the start.
 async fn expiry_loop(shared: Arc<Shared>) {
     let mut ticks = tokio::time::interval(shared.timings.expiry_tick);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -866,13 +867,26 @@ async fn expiry_loop(shared: Arc<Shared>) {
             }
             continue;
         }
-        expiry_pass(&shared).await;
+        owed = expiry_pass(&shared).await;
+    }
+}
+
+/// Whether `error` says the database could not be reached or did not answer, so that leases may
+/// have lapsed while their holders could not renew them: no connection from the pool, a missing
+/// answer, or a failed connection, which carries no SQLSTATE. A lock wait that ran out or a
+/// refused statement is an answer, and says nothing of an outage.
+fn is_outage(error: &PgJobQueueError) -> bool {
+    match error {
+        PgJobQueueError::Pool(_) | PgJobQueueError::Unanswered(_) => true,
+        PgJobQueueError::Postgres(error) => error.code().is_none(),
+        _ => false,
     }
 }
 
 /// One expiry pass: takes back every expired lease, reporting each exhausted job. A pass whose
-/// commit got no answer may have exhausted a job too.
-async fn expiry_pass(shared: &Shared) {
+/// commit got no answer may have exhausted a job too. Returns whether the pass met an outage,
+/// which owes a grace before the next pass.
+async fn expiry_pass(shared: &Shared) -> bool {
     match shared.queue.expire(shared.retries.clone()).await {
         Ok(expired) => {
             let mut exhausted = false;
@@ -888,6 +902,7 @@ async fn expiry_pass(shared: &Shared) {
             if exhausted {
                 shared.reopen_repeating.notify_one();
             }
+            false
         }
         Err(error) => {
             (shared.report)(&ExecutorReport::QueueFailed {
@@ -900,6 +915,7 @@ async fn expiry_pass(shared: &Shared) {
             {
                 shared.reopen_repeating.notify_one();
             }
+            is_outage(&error)
         }
     }
 }

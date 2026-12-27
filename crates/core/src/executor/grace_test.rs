@@ -23,6 +23,9 @@ use crate::testing::pg::silent::{Last, Relay, bounded, pool};
 /// What only the lease grace's statement holds, which its preparation sends.
 const GRACE: &str = "make_interval(secs => $1) WHERE status = 'JOB_STATUS_LEASED'";
 
+/// What only the expiry pass's own lock-free probe holds.
+const EXPIRY_PROBE: &str = "lease_expires_at <= statement_timestamp())";
+
 /// What only the executor's database probe holds, which every probe sends.
 const PROBE: &str = "SELECT 1 AS alive";
 
@@ -78,6 +81,19 @@ fn count(reports: &Reports, text: &str) -> usize {
         .iter()
         .filter(|report| *report == text)
         .count()
+}
+
+/// Where `text` is among the reports, in order.
+fn positions(reports: &Reports, text: &str) -> Vec<usize> {
+    reports
+        .0
+        .lock()
+        .expect("unpoisoned")
+        .iter()
+        .enumerate()
+        .filter(|(_, report)| *report == text)
+        .map(|(at, _)| at)
+        .collect()
 }
 
 /// Waits until `text` is among the reports `times` times.
@@ -274,9 +290,42 @@ async fn a_failed_grace_runs_no_expiry_pass_and_is_retried() {
 }
 
 #[tokio::test]
+async fn an_expiry_pass_that_got_no_answer_owes_a_grace_before_the_next_pass() {
+    let (db, _admin) = setup().await;
+    taken(
+        &db,
+        gone(),
+        Duration::from_millis(1),
+        RepeatingJob::prune_attempts(),
+    )
+    .await;
+    // The first expiry pass's own probe goes unanswered; the executor's probe on the next tick
+    // answers on a fresh connection.
+    let relay = Relay::start(db.config(), STARTUP, EXPIRY_PROBE, Last::Passed).await;
+    let queue = PgJobQueue::new(pool(relay.config())).with_silence(relay.silence());
+    let (_executor, reports, _) = start(
+        &db,
+        queue,
+        timings(Duration::ZERO, Duration::from_millis(200)),
+    );
+    bounded(until(&reports, "exhausted", 1)).await;
+    let graced = positions(&reports, "graced");
+    let failed = reports.first("unanswered statement of expire");
+    let exhausted = reports.first("exhausted");
+    assert!(
+        matches!(
+            (graced.as_slice(), failed, exhausted),
+            ([start, again, ..], Some(failed), Some(exhausted))
+                if start < &failed && &failed < again && again < &exhausted
+        ),
+        "{:?}",
+        reports.0
+    );
+}
+
+#[tokio::test]
 async fn a_lease_not_renewed_after_the_grace_is_lost_at_the_next_pass() {
     let (db, admin) = setup().await;
-    let start_at = now(&admin).await;
     let fence = taken(
         &db,
         gone(),
@@ -285,8 +334,12 @@ async fn a_lease_not_renewed_after_the_grace_is_lost_at_the_next_pass() {
     )
     .await;
     let grace = Duration::from_millis(500);
+    let tick = Duration::from_millis(200);
     let queue = PgJobQueue::new(pool(db.config()));
-    let (_executor, reports, _) = start(&db, queue, timings(grace, Duration::from_millis(200)));
+    let (_executor, reports, _) = start(&db, queue, timings(grace, tick));
+    bounded(until(&reports, "graced", 1)).await;
+    // Read before the lease can lapse, half a grace away at least.
+    let graced_expiry = expiry(&admin, &fence).await;
     bounded(until(&reports, "exhausted", 1)).await;
     let graced = reports.first("graced");
     let exhausted = reports.first("exhausted");
@@ -296,5 +349,11 @@ async fn a_lease_not_renewed_after_the_grace_is_lost_at_the_next_pass() {
         reports.0
     );
     let lost = lost_at(&admin, &fence).await.expect("the attempt is lost");
-    assert!(lost >= start_at + grace, "{start_at:?} {lost:?}");
+    // The first pass after the lapse takes it back: a tick later at most, with room for the
+    // pass's own statements.
+    let slack = Duration::from_millis(300);
+    assert!(
+        graced_expiry <= lost && lost <= graced_expiry + tick + slack,
+        "{graced_expiry:?} {lost:?}"
+    );
 }
