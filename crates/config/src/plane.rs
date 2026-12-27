@@ -151,7 +151,9 @@ pub struct PlaneConfig {
     /// `approvals`: the plane's approval settings, the defaults when absent.
     pub approvals: ApprovalsSettings,
     /// `apps`: the installation's GitHub Apps by role, empty when absent; a role may be absent.
-    /// `serve` reads the sign-in App's `client_id` for the github login providers.
+    /// `serve` reads the sign-in App's `client_id` for the github login providers, and, at
+    /// start, the bee's and the keeper's `private_key` entries, which it mints their installation
+    /// tokens from.
     pub apps: BTreeMap<AppRole, AppSettings>,
     /// `secret_store`: the settings the SecretStore is opened with, which `serve` opens it from at
     /// start. Checked at load.

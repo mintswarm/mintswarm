@@ -321,59 +321,12 @@ fn loopback_github() -> String {
 /// A loopback API base nothing answers: port 1 is privileged, so no test binds it.
 const CLOSED_API: &str = "http://127.0.0.1:1";
 
-/// A home in `dir`, a system temporary directory outside any git work tree, as the binary's real
-/// `git` needs for the `file` key store, with the bee's App config and its key.
-fn home_in(dir: &tempfile::TempDir) -> support::Home {
-    support::Home::new_in(dir.path())
-}
-
-#[test]
-fn serve_listens_on_any_address() {
-    let dir = tempfile::TempDir::new().expect("a temporary directory");
-    let home = home_in(&dir);
-    home.put_keeper();
-    let (listen, api, runner) = (free_port(), free_port(), free_port());
-    let config = dir.path().join("mintswarm.yaml");
-    std::fs::write(
-        &config,
-        format!(
-            "listen: 0.0.0.0:{listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\n\
-             secret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n\
-             installation:\n  public_origin: https://plane.example.test\n{}{WIDGETS}development_runner:\n  listen: 0.0.0.0:{runner}\n  project_id: widgets\n",
-            closed_port(),
-            loopback_github()
-        ),
-    )
-    .expect("the settings are written");
-    let mut child = isolated_serve(dir.path())
-        .env("HOME", home.path())
-        .args(["--api-listen", &format!("0.0.0.0:{api}")])
-        .spawn()
-        .expect("mintswarm-server starts");
-    let lines = stderr_lines(&mut child);
-    let seen = wait_for_lines(
-        &lines,
-        &[
-            &format!("listening on http://0.0.0.0:{listen}"),
-            &format!("serving the API on http://0.0.0.0:{api}"),
-            &format!("serving the development RunnerService on http://0.0.0.0:{runner}"),
-        ],
-    );
-    for port in [listen, api, runner] {
-        assert!(
-            TcpStream::connect(("127.0.0.1", port)).is_ok(),
-            "something listens on {port}: {seen:?}"
-        );
-    }
-    stop_cleanly(&mut child);
-}
-
 /// Writes `mintswarm.yaml` in `dir` listening on `listen`, with a database and a GitHub API
-/// nothing serves, and the project `widgets`, which has a code repository.
-fn write_project_config(dir: &std::path::Path, listen: &str) -> std::path::PathBuf {
+/// nothing serves, `extra`, and the project `widgets`, which has a code repository.
+fn write_project_config(dir: &std::path::Path, listen: &str, extra: &str) -> std::path::PathBuf {
     let path = dir.join("mintswarm.yaml");
     let text = format!(
-        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{}{WIDGETS}",
+        "listen: {listen}\ndatabase:\n  url: postgres://mintswarm@127.0.0.1:{}/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{}{extra}{WIDGETS}",
         closed_port(),
         loopback_github()
     );
@@ -381,111 +334,104 @@ fn write_project_config(dir: &std::path::Path, listen: &str) -> std::path::PathB
     path
 }
 
-#[test]
-fn serve_with_a_project_starts_with_the_keeper_config_msw_keeper_config_names() {
-    let dir = tempfile::TempDir::new().expect("a temporary directory");
-    let home = home_in(&dir);
-    home.put_key(
-        support::KEEPER_SLUG,
-        support::KEEPER_CLIENT,
-        support::private_key(),
-    );
-    let keeper = home.put_config(
-        "keeper-elsewhere.json",
-        support::KEEPER_APP_ID,
-        support::KEEPER_SLUG,
-        support::KEEPER_CLIENT,
-    );
-    write_project_config(dir.path(), "127.0.0.1:0");
-    let mut child = isolated_serve(dir.path())
-        .env("HOME", home.path())
-        .env("MSW_KEEPER_CONFIG", &keeper)
-        .args([
-            "--api-listen",
-            "127.0.0.1:0",
-            "--self-login",
-            "mintswarm-dev-keeper[bot]",
-            "--self-login",
-            "mintswarm-dev-bee[bot]",
-        ])
+/// Spawns `serve` in `dir` on its settings, its API listener on any loopback port, waits for it
+/// to exit within [`HANG_GUARD`], and gives its exit code and stderr.
+fn refused_serve(dir: &std::path::Path) -> (Option<i32>, String) {
+    let mut child = isolated_serve(dir)
+        .args(["--api-listen", "127.0.0.1:0"])
         .spawn()
         .expect("mintswarm-server starts");
-    let lines = stderr_lines(&mut child);
-    wait_for_lines(&lines, &["listening on"]);
-    stop_cleanly(&mut child);
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
+    (code(status), text)
 }
-
-/// What a refusal case puts in its home before `serve` runs.
-type Prepare<'a> = dyn Fn(&support::Home) + 'a;
 
 #[test]
 fn serve_with_a_project_refuses_to_start_without_a_usable_keeper() {
-    let config = |home: &support::Home| {
-        home.put_config(
-            "keeper-app.json",
-            support::KEEPER_APP_ID,
-            support::KEEPER_SLUG,
-            support::KEEPER_CLIENT,
-        );
-    };
-    let cases: [(&str, &Prepare<'_>); 4] = [
-        ("an absent config", &|_| {}),
-        ("a missing key", &config),
-        ("a key that is not PEM", &|home| {
-            config(home);
-            home.put_key(
-                support::KEEPER_SLUG,
-                support::KEEPER_CLIENT,
-                b"not a private key",
-            );
-        }),
-        ("a key file other users can read", &|home| {
-            use std::os::unix::fs::PermissionsExt;
-            home.put_keeper();
-            let key = home.config("keys").join(format!(
-                "{}@{}",
-                support::KEEPER_SLUG,
-                support::KEEPER_CLIENT
-            ));
-            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))
-                .expect("the key file's mode is set");
-        }),
-    ];
-    for (case, prepare) in cases {
-        let dir = tempfile::TempDir::new().expect("a temporary directory");
-        let home = home_in(&dir);
-        prepare(&home);
-        let port = free_port();
-        write_project_config(dir.path(), &format!("127.0.0.1:{port}"));
-        let mut child = isolated_serve(dir.path())
-            .env("HOME", home.path())
-            .args(["--api-listen", "127.0.0.1:0"])
-            .spawn()
-            .expect("mintswarm-server starts");
-        let mut stderr = child.stderr.take().expect("stderr is piped");
-        let status = wait_bounded(&mut child, HANG_GUARD).expect("serve exits without hanging");
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr reads");
-        assert_eq!(code(status), Some(FAILURE), "{case}: {text}");
-        let (warnings, rest) = support::split_warnings(&text);
-        assert!(
-            warnings
-                .iter()
-                .all(|warning| warning["target"] == "mintswarm_github::key_store"),
-            "{case}: {text}"
-        );
-        assert_eq!(rest.len(), 1, "{case}: {text}");
-        assert!(
-            rest[0].starts_with("mintswarm-server serve: ")
-                && rest[0].contains("so serve needs the keeper App"),
-            "{case}: {text}"
-        );
-        assert!(!text.contains("listening on"), "{case}: {text}");
-        assert!(
-            TcpStream::connect(("127.0.0.1", port)).is_err(),
-            "{case}: nothing listens on {port}"
-        );
-    }
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let port = free_port();
+    write_project_config(dir.path(), &format!("127.0.0.1:{port}"), "");
+    let (code, text) = refused_serve(dir.path());
+    assert_eq!(code, Some(FAILURE), "{text}");
+    let (warnings, rest) = support::split_warnings(&text);
+    assert!(warnings.is_empty(), "{text}");
+    assert_eq!(rest.len(), 1, "{text}");
+    assert!(
+        rest[0].starts_with("mintswarm-server serve: ")
+            && rest[0].contains("so serve needs the keeper App")
+            && rest[0].contains("apps.keeper"),
+        "{text}"
+    );
+    assert!(!text.contains("waiting_to_open"), "{text}");
+    assert!(!text.contains("listening on"), "{text}");
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "nothing listens on {port}"
+    );
+}
+
+/// A github login provider, under `providers:`.
+const GITHUB_PROVIDER: &str = "providers:
+  github:
+    kind: github
+    admission:
+      organisations: [acme]
+";
+
+#[test]
+fn serve_with_a_github_provider_and_no_sign_in_client_id_refuses_before_the_database() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let port = free_port();
+    write_project_config(
+        dir.path(),
+        &format!("127.0.0.1:{port}"),
+        &format!("{}{GITHUB_PROVIDER}", support::apps_yaml(false)),
+    );
+    let (code, text) = refused_serve(dir.path());
+    assert_eq!(code, Some(FAILURE), "{text}");
+    let (_, rest) = support::split_warnings(&text);
+    assert_eq!(rest.len(), 1, "{text}");
+    assert!(
+        rest[0].starts_with("mintswarm-server serve: ")
+            && rest[0].contains("apps.sign-in.client_id"),
+        "{text}"
+    );
+    assert!(!text.contains("waiting_to_open"), "{text}");
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "nothing listens on {port}"
+    );
+}
+
+#[test]
+fn serve_with_a_project_waits_for_the_database_before_binding_and_stops_on_sigterm() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let port = free_port();
+    write_project_config(
+        dir.path(),
+        &format!("127.0.0.1:{port}"),
+        &support::apps_yaml(false),
+    );
+    let mut child = isolated_serve(dir.path())
+        .args(["--api-listen", "127.0.0.1:0"])
+        .spawn()
+        .expect("mintswarm-server starts");
+    let lines = stderr_lines(&mut child);
+    let seen = wait_for_lines(&lines, &["\"watch_log\":\"waiting_to_open\""]);
+    assert!(
+        !seen.iter().any(|line| line.contains("listening on")),
+        "{seen:?}"
+    );
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "nothing listens on {port} while serve waits"
+    );
+    send_signal(&child, "-TERM");
+    let status =
+        wait_bounded(&mut child, Duration::from_secs(5)).expect("serve stops within 5 seconds");
+    assert_eq!(code(status), Some(0), "a stop exits 0");
 }
 
 /// Posts a signed `ping` with the delivery id `delivery` to the keeper's path on `port`, and

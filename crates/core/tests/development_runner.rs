@@ -14,6 +14,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use mintswarm_core::app_keys::AppKeyError;
 use mintswarm_core::keeper::shape::{
     HeadShape, HeadShapes, HeadShapesError, MemoryHeadShapes, ShapesFuture,
 };
@@ -22,6 +23,7 @@ use mintswarm_core::runner_service::{
     BeeTokens, DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, serve_grpc, stopped,
 };
 use mintswarm_core::testing::project::{parts, repo_key};
+use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{InstallationId, RepoKey, RevId};
 use mintswarm_domain::project::{
@@ -914,6 +916,41 @@ async fn without_a_token_client_the_answer_is_unavailable() {
     let mut stream = Stream::accepted(&mut running).await;
     let result = request(&mut stream, "r1", memory_store(), fetch()).await;
     assert_eq!(denied(result), CredentialDenialReason::Unavailable);
+}
+
+#[tokio::test]
+async fn without_a_usable_bee_entry_every_target_is_answered_unavailable_naming_it() {
+    let mut running = start(
+        project_with_code(BEE),
+        BeeTokens::from(Err(MintError::AppKey(AppKeyError::NoVersion {
+            role: AppRole::Bee,
+            entry: SecretRef("bee-private-key".to_owned()),
+        }))),
+    )
+    .await;
+    let mut stream = Stream::accepted(&mut running).await;
+    let key = RepoKey::new(repo_key(CODE)).unwrap();
+    let targets = [
+        ("code", repo_target(key.as_str())),
+        ("memory", memory_store()),
+    ];
+    for (id, target) in targets {
+        match request(&mut stream, id, target, fetch()).await {
+            credential_response::Result::Denied(denied) => {
+                assert_eq!(
+                    CredentialDenialReason::try_from(denied.reason),
+                    Ok(CredentialDenialReason::Unavailable),
+                    "{id}"
+                );
+                assert!(
+                    denied.detail.contains("bee-private-key"),
+                    "{id}: {}",
+                    denied.detail
+                );
+            }
+            credential_response::Result::Credential(_) => panic!("{id} granted, not refused"),
+        }
+    }
 }
 
 #[tokio::test]

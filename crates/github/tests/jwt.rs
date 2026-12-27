@@ -8,7 +8,7 @@ mod support;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use mintswarm_github::{AppConfig, JwtError, KeyStore, SecretBytes, app_jwt};
+use mintswarm_github::{AppConfig, JwtError, KeyStore, SecretBytes, app_id_jwt, app_jwt};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +75,36 @@ fn the_jwt_does_not_verify_with_another_key() {
 fn a_key_that_is_not_rsa_pem_is_refused_without_showing_it() {
     let key = SecretBytes::new(b"-----BEGIN NOT A KEY-----\nc2VjcmV0\n".to_vec());
     let error = app_jwt(&config(), &key, 1_800_000_000).unwrap_err();
+    assert!(matches!(error, JwtError::Key));
+    assert!(!format!("{error} {error:?}").contains("c2VjcmV0"));
+}
+
+#[test]
+fn the_app_id_jwt_is_issued_by_the_app_id() {
+    let keys = support::key_pair();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = app_id_jwt(2, &SecretBytes::new(keys.private_pem.clone()), now).unwrap();
+    assert_eq!(jwt.expires_at(), now + 540);
+
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_issuer(&["2"]);
+    validation.set_required_spec_claims(&["iat", "exp", "iss"]);
+    let key = DecodingKey::from_rsa_pem(&keys.public_pem).unwrap();
+    let claims = jsonwebtoken::decode::<Claims>(jwt.expose(), &key, &validation)
+        .unwrap()
+        .claims;
+    assert_eq!(claims.iss, "2");
+    assert_eq!(claims.iat, now - 60);
+    assert_eq!(claims.exp, now + 540);
+}
+
+#[test]
+fn an_app_id_jwt_with_a_key_that_is_not_rsa_pem_is_refused_without_showing_it() {
+    let key = SecretBytes::new(b"-----BEGIN NOT A KEY-----\nc2VjcmV0\n".to_vec());
+    let error = app_id_jwt(2, &key, 1_800_000_000).unwrap_err();
     assert!(matches!(error, JwtError::Key));
     assert!(!format!("{error} {error:?}").contains("c2VjcmV0"));
 }

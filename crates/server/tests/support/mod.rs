@@ -249,3 +249,30 @@ pub fn assert_no_leak(what: &str, output: &str, needles: &[String]) {
         );
     }
 }
+
+/// The SecretStore entry of the bee's App key in `apps` ([`apps_yaml`]).
+pub const BEE_ENTRY: &str = "bee-private-key";
+/// The SecretStore entry of the keeper's App key in `apps` ([`apps_yaml`]).
+pub const KEEPER_ENTRY: &str = "keeper-private-key";
+
+/// The `apps:` block of the settings: the keeper, and the bee when `bee` is set, each with its
+/// slug, App id and the SecretStore entry of its private key.
+pub fn apps_yaml(bee: bool) -> String {
+    let mut text = format!(
+        "apps:\n  keeper:\n    slug: {KEEPER_SLUG}\n    id: {KEEPER_APP_ID}\n    private_key: {KEEPER_ENTRY}\n"
+    );
+    if bee {
+        text.push_str(&format!(
+            "  bee:\n    slug: {BEE_SLUG}\n    id: {BEE_APP_ID}\n    private_key: {BEE_ENTRY}\n"
+        ));
+    }
+    text
+}
+
+/// A SecretStore entry holding `bytes`, as a read of the store gives it.
+pub fn secret_entry(bytes: &[u8]) -> mintswarm_core::ext::SecretEntry {
+    mintswarm_core::ext::SecretEntry {
+        version: mintswarm_core::ext::SecretVersion(uuid::Uuid::now_v7()),
+        value: mintswarm_github::SecretBytes::new(bytes.to_vec()),
+    }
+}

@@ -35,6 +35,13 @@ pub fn app_jwt(config: &AppConfig, key: &SecretBytes, now: u64) -> Result<Token,
     sign_jwt(&config.client_id, key, now)
 }
 
+/// Signs an App JWT for the App `app_id`, issued by the App id in decimal as
+/// [`TokenClient::with_app_key`](crate::TokenClient::with_app_key)'s mints are, with the private key
+/// `key`, at the Unix time `now`.
+pub fn app_id_jwt(app_id: u64, key: &SecretBytes, now: u64) -> Result<Token, JwtError> {
+    sign_jwt(&app_id.to_string(), key, now)
+}
+
 /// Signs an App JWT issued by `iss`, the App's client id or App id, with the private key `key`,
 /// at the Unix time `now`.
 pub(crate) fn sign_jwt(iss: &str, key: &SecretBytes, now: u64) -> Result<Token, JwtError> {
