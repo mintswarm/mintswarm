@@ -724,7 +724,7 @@ terms:
       names a repository and a branch the same way.
     kind: "project"
     see: ["in tree", "memory store"]
-    symbols: ["Location"]
+    symbols: ["Location", "ProjectLocation"]
 
   - term: "in tree"
     definition: >-
