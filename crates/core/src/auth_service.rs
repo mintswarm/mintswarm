@@ -56,15 +56,22 @@
 //!     none, and never a token.
 //!   - `Unlink` deletes the caller's link and its SecretStore entry in one transaction, then
 //!     revokes the grant at best effort; a plane that serves no links is `FAILED_PRECONDITION`.
+//! - **Refresh and the broken-link transition.** [`AuthServiceImpl::user_token`] gives an
+//!   interactive caller's user token, refreshing it on demand under the link's row lock when it
+//!   is within [`REFRESH_MARGIN`] of its expiry, once across replicas, and re-checking the
+//!   admitting organisation's membership. [`mark_link_broken`] is the only code that sets a link
+//!   to `refresh_failed`, for a refused refresh and for a 401 on any user-token call.
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
 //! login provider in `auth_service/providers.rs`, the github login provider in
-//! `auth_service/github.rs`, the GitHub link in `auth_service/links.rs`, the RepoRole cache in
+//! `auth_service/github.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
+//! and the broken-link transition in `auth_service/link_refresh.rs`, the RepoRole cache in
 //! `auth_service/repo_roles.rs`, and the HTTP edge's web sign-in flows in `auth_service/web.rs`
 //! ([`web::WebSignIn`]).
 
 mod check;
 mod github;
+mod link_refresh;
 mod links;
 mod providers;
 pub mod repo_roles;
@@ -106,6 +113,7 @@ pub use github::{
     AdmittedLogin, DevicePollError, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin,
     GitHubProvider, GrantedLogin, GrantedPoll,
 };
+pub use link_refresh::{REFRESH_MARGIN, mark_link_broken};
 pub use links::GitHubLinks;
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 

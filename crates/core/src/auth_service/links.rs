@@ -16,12 +16,16 @@
 //!   outside any transaction, revokes the grant with the deleted access token at best effort: a
 //!   failed revocation, a plane without the sign-in App's client secret, or an entry that cannot
 //!   be read is logged, and the link is gone all the same.
+//! - **Refresh.** The on-demand refresh in `auth_service/link_refresh.rs` reads the entry
+//!   through [`GitHubLinks`]: its store, its link lock wait ([`GitHubLinks::with_lock_wait`])
+//!   and the code client that holds the client secret, and writes the refreshed pair as a new
+//!   version of the entry.
 //!
 //! No error, `Debug` output or log carries a token.
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::auth::{GitHubLink, LinkStateName, SecretRef};
 use mintswarm_domain::ids::{GitHubUserId, IdentityId};
@@ -31,18 +35,20 @@ use serde_json::{Value, json};
 use tonic::Status;
 
 use super::check::{database_unavailable, store_status};
-use crate::auth_store::{AuthStoreError, Uniqueness, links};
+use crate::auth_store::{AuthStoreError, LINK_LOCK_WAIT, Uniqueness, links};
 use crate::ext::{PgSecretStore, PgTx, SecretStore as _, SecretStoreError, SingleTenant, TenantId};
 
 /// What the plane serves the GitHub link with: the SecretStore, the sign-in App's id, the
-/// tenant and the sign-in App's user-token client with its client secret, which grant revocation
-/// needs. Its `Debug` output shows no key or secret.
+/// tenant, the sign-in App's user-token client with its client secret, which grant revocation
+/// and the refresh of a redirect pair need, and how long a refresh waits for the link's row
+/// lock. Its `Debug` output shows no key or secret.
 #[derive(Clone)]
 pub struct GitHubLinks {
     store: PgSecretStore,
     app_id: u64,
     tenant: TenantId,
     code_client: Option<Arc<UserTokenClient>>,
+    lock_wait: Duration,
 }
 
 impl fmt::Debug for GitHubLinks {
@@ -52,6 +58,7 @@ impl fmt::Debug for GitHubLinks {
             .field("app_id", &self.app_id)
             .field("tenant", &self.tenant)
             .field("revokes", &self.revokes())
+            .field("lock_wait", &self.lock_wait)
             .finish()
     }
 }
@@ -132,8 +139,9 @@ fn active() -> LinkStateName {
 
 impl GitHubLinks {
     /// The links over `store`, issued by the sign-in App `app_id`, in the single tenant, with
-    /// `code_client`, the sign-in App's user-token client, to revoke grants with when it holds
-    /// the client secret.
+    /// `code_client`, the sign-in App's user-token client, to revoke grants and refresh pairs
+    /// with when it holds the client secret. A refresh waits [`LINK_LOCK_WAIT`] for the link's
+    /// row lock.
     #[must_use]
     pub fn new(
         store: PgSecretStore,
@@ -145,7 +153,31 @@ impl GitHubLinks {
             app_id,
             tenant: TenantId(SingleTenant::TENANT.to_owned()),
             code_client,
+            lock_wait: LINK_LOCK_WAIT,
         }
+    }
+
+    /// The links with a refresh waiting at most `wait` for the link's row lock, capped at
+    /// [`LINK_LOCK_WAIT`].
+    #[must_use]
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait.min(LINK_LOCK_WAIT);
+        self
+    }
+
+    /// The SecretStore the link entries are kept in.
+    pub(crate) fn store(&self) -> &PgSecretStore {
+        &self.store
+    }
+
+    /// How long a refresh waits for the link's row lock.
+    pub(crate) fn lock_wait(&self) -> Duration {
+        self.lock_wait
+    }
+
+    /// The code client, when it holds the client secret, which refreshes any pair.
+    pub(crate) fn refresher(&self) -> Option<&Arc<UserTokenClient>> {
+        self.code_client.as_ref().filter(|_| self.revokes())
     }
 
     /// Whether Unlink can revoke the grant: the code client holds the client secret.
@@ -281,7 +313,7 @@ pub(crate) struct StoredPair {
 }
 
 /// `tokens` as the entry's JSON.
-fn encode(tokens: &UserTokens) -> SecretBytes {
+pub(crate) fn encode(tokens: &UserTokens) -> SecretBytes {
     encode_parts(
         tokens.access(),
         tokens.access_expires_at(),
