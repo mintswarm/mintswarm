@@ -2314,7 +2314,9 @@ github:
         }
     }
 
-    /// Every row of every table in `db`'s own schemas as JSON text, one row a line, with
+    /// Every row of every table in `db`'s own schemas as JSON text, one row a line, with each
+    /// `bytea` column rendered as text (`encode(.., 'escape')`), so that bytes such as a PEM key
+    /// in an event payload, a job-log body or a blob show as themselves, and with
     /// `secret_versions` read without its `ciphertext`.
     async fn every_row(client: &tokio_postgres::Client) -> String {
         let tables = client
@@ -2331,14 +2333,40 @@ github:
         let mut scanned_secrets = false;
         for table in &tables {
             let (schema, name): (String, String) = (table.get(0), table.get(1));
-            let from = if schema == "mintswarm" && name == "secret_versions" {
-                scanned_secrets = true;
-                "(SELECT name, version, nonce FROM mintswarm.secret_versions)".to_owned()
-            } else {
-                format!("\"{schema}\".\"{name}\"")
-            };
+            let secrets = schema == "mintswarm" && name == "secret_versions";
+            scanned_secrets |= secrets;
+            let columns = client
+                .query(
+                    "SELECT column_name, data_type FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
+                    &[&schema, &name],
+                )
+                .await
+                .expect("the columns are listed");
+            let select: Vec<String> = columns
+                .iter()
+                .filter_map(|column| {
+                    let (column, kind): (String, String) = (column.get(0), column.get(1));
+                    if secrets && column == "ciphertext" {
+                        return None;
+                    }
+                    let quoted = format!("\"{}\"", column.replace('"', "\"\""));
+                    Some(if kind == "bytea" {
+                        format!("encode({quoted}, 'escape') AS {quoted}")
+                    } else {
+                        quoted
+                    })
+                })
+                .collect();
+            if select.is_empty() {
+                continue;
+            }
+            let query = format!(
+                "SELECT row_to_json(t)::text FROM (SELECT {} FROM \"{schema}\".\"{name}\") t",
+                select.join(", ")
+            );
             let rows = client
-                .query(&format!("SELECT row_to_json(t)::text FROM {from} t"), &[])
+                .query(&query, &[])
                 .await
                 .unwrap_or_else(|error| panic!("{schema}.{name} reads: {error}"));
             for row in rows {
@@ -2348,6 +2376,38 @@ github:
         }
         assert!(scanned_secrets, "the secret_versions table is scanned");
         text
+    }
+
+    #[tokio::test]
+    async fn the_row_scan_shows_a_key_in_a_bytea_column() {
+        use super::support::{pem_body, private_key, windows};
+
+        let db = pg::database().await.expect("a test database");
+        load_keys(&db, &[keeper_key()]).await;
+        let (client, connection) = db.config().connect(NoTls).await.expect("a connection");
+        tokio::spawn(connection);
+        let rows = every_row(&client).await;
+        let needles = windows(&pem_body(private_key()));
+        assert!(
+            !needles.iter().any(|needle| rows.contains(needle.as_str())),
+            "the ciphertext is left out"
+        );
+        client
+            .batch_execute("CREATE TABLE public.leak_probe (payload bytea)")
+            .await
+            .expect("the probe table is made");
+        client
+            .execute(
+                "INSERT INTO public.leak_probe (payload) VALUES ($1)",
+                &[&private_key()],
+            )
+            .await
+            .expect("the probe row is written");
+        let rows = every_row(&client).await;
+        assert!(
+            needles.iter().any(|needle| rows.contains(needle.as_str())),
+            "a key in a bytea column is seen"
+        );
     }
 
     #[tokio::test]
