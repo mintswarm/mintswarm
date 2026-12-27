@@ -3859,19 +3859,19 @@ terms:
   - term: "option rating"
     definition: >-
       A stage's confidence from 0 to 100 in one option of a question, written as the option's
-      recommended field. A closed question rates all its options or none, and every chosen
-      option is rated above every option left out.
+      recommended field. A closed question with a recommendation rates all its options and one
+      without rates none, and every selected option is rated above every option left out.
     kind: "project"
-    see: ["question set", "answer confidence"]
+    see: ["question set", "answer confidence", "selected option"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
 
   - term: "answer confidence"
     definition: >-
       The confidence of a question's recommended answer: the lowest option rating among the
-      chosen options of a closed question, or the confidence an open question's recommendation
+      selected options of a closed question, or the confidence an open question's recommendation
       states.
     kind: "project"
-    see: ["option rating", "question set"]
+    see: ["option rating", "question set", "selected option"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto"]
 
   - term: "raw allow"
@@ -3909,3 +3909,13 @@ terms:
     not: ["open warning"]
     refs: ["docs/architecture/job-queue.md#interaction-records"]
     symbols: ["InteractionKind"]
+
+  - term: "selected option"
+    definition: >-
+      An option of a closed question that the asker marks with its selected field: one of the
+      options the recommended answer takes. The selected options, in listed order, are the
+      question's recommended answer.
+    kind: "project"
+    see: ["option rating", "answer confidence", "question set"]
+    not: ["selection"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
