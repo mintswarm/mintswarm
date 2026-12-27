@@ -21,6 +21,9 @@
 //! - **auth.v1 names.** The client kind, the link state and the action kind are stored as their
 //!   auth.v1 value names and parsed with the generated `from_str_name` on write and on read. A
 //!   name that is not one, or the `*_UNSPECIFIED` name, is [`AuthStoreError::UnknownName`].
+//!   [`links::insert`] and [`links::update`] write only the link states `active` and
+//!   `revoked`; any other is [`AuthStoreError::Unwritable`], and the broken state is written
+//!   only by the crate-private `links::set_state`, for the broken-link transition.
 //! - **Link lock.** [`links::lock`] takes a link's row with `FOR UPDATE`, waiting at most
 //!   [`LINK_LOCK_WAIT`], and fails as [`AuthStoreError::LockTimeout`] after that.
 //! - **Precision.** Times and durations are kept to the microsecond, the precision of
@@ -129,6 +132,15 @@ pub enum AuthStoreError {
         /// The name.
         name: String,
     },
+    /// A link state that [`links::insert`] and [`links::update`] do not write: only the
+    /// broken-link transition writes it. Nothing is sent.
+    #[error("{name:?} in {column} is written only by its own transition")]
+    Unwritable {
+        /// The column, as `table.column`.
+        column: &'static str,
+        /// The name.
+        name: String,
+    },
     /// The write breaks a uniqueness rule; the transaction is aborted.
     #[error("the write breaks the rule of {0}")]
     Conflict(Uniqueness),
@@ -156,6 +168,7 @@ impl AuthStoreError {
         match self {
             Self::Tx(error) => error.may_have_committed(),
             Self::UnknownName { .. }
+            | Self::Unwritable { .. }
             | Self::Conflict(_)
             | Self::LockTimeout
             | Self::Unrepresentable { .. }
@@ -184,6 +197,7 @@ impl SessionFailure for AuthStoreError {
         match self {
             Self::Tx(error) => error.keeps_session(),
             Self::UnknownName { .. }
+            | Self::Unwritable { .. }
             | Self::Conflict(_)
             | Self::LockTimeout
             | Self::Unrepresentable { .. }

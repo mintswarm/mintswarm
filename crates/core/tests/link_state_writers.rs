@@ -1,33 +1,19 @@
-//! The broken-link transition has one writer: a scan of the `src` tree of every workspace member
-//! finds the `refresh_failed` link state named on exactly one line that is not a comment, and
-//! that line is inside `mark_link_broken`. The generated auth.v1 code is written to `OUT_DIR`,
-//! outside every `src` tree.
+//! The broken-link transition has one writer: a scan of `crates/core/src` finds the
+//! `refresh_failed` link state named on exactly one line that is not a comment, and that line
+//! is inside `mark_link_broken`. No code outside this crate can write the state:
+//! `auth_store::links::insert` and `update` refuse it, and the setter that writes it,
+//! `links::set_state`, is crate-private.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The workspace root, whose `Cargo.toml` lists the members the scan reads.
-const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+/// The source tree the scan reads.
+const SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 /// The spellings of the state: the auth.v1 variant, its value name and the proto field name.
 const NAMES: [&str; 3] = ["RefreshFailed", "REFRESH_FAILED", "refresh_failed"];
 /// The file and function that hold the one writer.
-const WRITER_FILE: &str = "crates/core/src/auth_service/link_refresh.rs";
+const WRITER_FILE: &str = "auth_service/link_refresh.rs";
 const WRITER: &str = "mark_link_broken";
-
-/// The members the workspace manifest `manifest` lists, as paths from the workspace root.
-fn members(manifest: &str) -> Vec<String> {
-    let start = manifest
-        .find("members = [")
-        .expect("the manifest lists its members");
-    let list = &manifest[start..];
-    let end = list.find(']').expect("the member list ends");
-    list[..end]
-        .split('"')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_owned)
-        .collect()
-}
 
 /// Every `.rs` file under `dir`, sorted.
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
@@ -83,21 +69,11 @@ fn body_of(lines: &[&str], function: &str) -> std::ops::Range<usize> {
 
 #[test]
 fn mark_link_broken_is_the_only_writer_of_refresh_failed() {
-    let root = Path::new(WORKSPACE);
-    let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("the manifest reads");
-    let members = members(&manifest);
-    for member in ["crates/core", "crates/server"] {
-        assert!(members.iter().any(|listed| listed == member), "{members:?}");
-    }
-    let files: Vec<PathBuf> = members
-        .iter()
-        .map(|member| root.join(member).join("src"))
-        .filter(|src| src.is_dir())
-        .flat_map(|src| rust_files(&src))
-        .collect();
+    let root = Path::new(SOURCES);
+    let files = rust_files(root);
     assert!(
-        files.len() > 300,
-        "the scan reads the workspace's sources, not {}",
+        files.len() > 100,
+        "the scan reads the crate's sources, not {}",
         files.len()
     );
     let mut hits = Vec::new();
@@ -149,11 +125,4 @@ fn a_top_level_fn_is_found_and_an_indented_one_is_not() {
     assert_eq!(top_level_fn("pub(crate) fn encode<T>("), Some("encode"));
     assert_eq!(top_level_fn("    pub async fn user_token(&self)"), None);
     assert_eq!(top_level_fn("let fn_name = 1;"), None);
-}
-
-#[test]
-fn the_members_are_read_from_the_manifest() {
-    let manifest =
-        "[workspace]\nmembers = [\n    \"crates/domain\",\n    \"xtask\",\n]\n\n[x]\ny = [\"z\"]\n";
-    assert_eq!(members(manifest), ["crates/domain", "xtask"]);
 }

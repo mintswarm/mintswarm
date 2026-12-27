@@ -19,7 +19,6 @@
 
 use std::time::{Duration, SystemTime};
 
-use mintswarm_domain::auth::{GitHubLink, LinkStateName};
 use mintswarm_domain::ids::IdentityId;
 use mintswarm_github::{NEVER_EXPIRES, OwnMembership, Token, UserTokenClient, UserTokenError};
 use mintswarm_proto::auth::v1::LinkState;
@@ -236,11 +235,7 @@ pub async fn mark_link_broken(tx: &PgTx, identity: &IdentityId) -> Result<bool, 
     if link.state.0 != LinkState::Active.as_str_name() {
         return Ok(false);
     }
-    let broken = GitHubLink {
-        state: LinkStateName(LinkState::RefreshFailed.as_str_name().to_owned()),
-        ..link
-    };
-    links::update(tx, &broken).await
+    links::set_state(tx, identity, LinkState::RefreshFailed).await
 }
 
 /// The `INTERNAL` status of a link entry that cannot be read or holds no pair.

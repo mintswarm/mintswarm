@@ -1,9 +1,10 @@
 //! The auth records' store in its caller's `PgTx`: the uniqueness rules of bindings, links and
 //! session token hashes, a session found by its token's hash with the token never stored, the
-//! auth.v1 names refused on write and on read and every value round-tripped, the link row lock's
-//! bounded wait, the single use of pre-sessions and host confirmations, accepted states, and no
-//! pre-session flow value in any error or `Debug` output; the static login tokens, unique by
-//! name and hash, revoked and removed, found through an identity's binding, with the token never
+//! auth.v1 names refused on write and on read and every value round-tripped, the broken link
+//! state refused by the link insert and update, the link row lock's bounded wait, the single
+//! use of pre-sessions and host confirmations, accepted states, and no pre-session flow value
+//! in any error or `Debug` output; the static login tokens, unique by name and hash, revoked
+//! and removed, found through an identity's binding, with the token never
 //! stored; the sessions of one identity, newest first, and a github session's admission facts;
 //! the device logins, consumed once, with their sealed code redacted, and a web device login's
 //! user code and verification URL; the pre-sessions' provider, their unlocked read and their
@@ -230,6 +231,20 @@ fn assert_conflict<T: std::fmt::Debug>(result: Result<T, AuthStoreError>, rule: 
     match result {
         Err(AuthStoreError::Conflict(got)) => assert_eq!(got, rule),
         other => panic!("expected a conflict of {rule:?}, got {other:?}"),
+    }
+}
+
+/// Asserts that `result` is [`AuthStoreError::Unwritable`] for the link state `name`.
+fn assert_unwritable<T: std::fmt::Debug>(result: Result<T, AuthStoreError>, name: &str) {
+    match result {
+        Err(AuthStoreError::Unwritable {
+            column,
+            name: got_name,
+        }) => {
+            assert_eq!(column, "github_links.state");
+            assert_eq!(got_name, name);
+        }
+        other => panic!("expected Unwritable for {name:?}, got {other:?}"),
     }
 }
 
@@ -648,17 +663,23 @@ async fn every_enum_value_round_trips_through_the_store() {
     }
     assert_eq!(client_kinds, 3);
 
+    // Only the active and revoked states are written by insert; the broken state is refused,
+    // since only the broken-link transition writes it.
     let mut link_states = 0;
     for (value, github_user) in (1..).map_while(|n| LinkState::try_from(n).ok()).zip(100..) {
         let name = value.as_str_name();
         let id = format!("identity-{name}");
         identities::insert(&tx, &identity(&id)).await.unwrap();
         let stored = link(&id, github_user, name);
-        links::insert(&tx, &default_tenant(), &stored)
-            .await
-            .unwrap();
-        let found = links::find(&tx, &stored.identity).await.unwrap();
-        assert_eq!(found, Some(stored), "{name}");
+        let inserted = links::insert(&tx, &default_tenant(), &stored).await;
+        if value == LinkState::RefreshFailed {
+            assert_unwritable(inserted, name);
+            assert_eq!(links::find(&tx, &stored.identity).await.unwrap(), None);
+        } else {
+            inserted.unwrap();
+            let found = links::find(&tx, &stored.identity).await.unwrap();
+            assert_eq!(found, Some(stored), "{name}");
+        }
         link_states += 1;
     }
     assert_eq!(link_states, 3);
@@ -688,7 +709,11 @@ async fn a_link_and_an_action_record_update_and_a_link_deletes() {
     )
     .await
     .unwrap();
-    let mut changed = link("identity-1", 7, "LINK_STATE_REFRESH_FAILED");
+    assert_unwritable(
+        links::update(&tx, &link("identity-1", 7, "LINK_STATE_REFRESH_FAILED")).await,
+        "LINK_STATE_REFRESH_FAILED",
+    );
+    let mut changed = link("identity-1", 7, "LINK_STATE_REVOKED");
     changed.login = "renamed".to_owned();
     changed.authorised_at = at(1_800_001_000);
     assert!(links::update(&tx, &changed).await.unwrap());
