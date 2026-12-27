@@ -8,7 +8,8 @@
 //! UUIDv7 made in Rust is not commit order, and trims them to the ids still unsettled, which is
 //! safe because a settled directive never becomes unsettled again. Each directive is handed over
 //! with a guarded stamp of `sent_at` that matches no settled row, so a directive settled since the
-//! read is never fed.
+//! read is never fed. A directive whose body does not decode is not stamped, since no stream is
+//! handed it.
 
 use std::collections::BTreeSet;
 use std::pin::pin;

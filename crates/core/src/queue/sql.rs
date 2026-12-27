@@ -1746,12 +1746,15 @@ pub(super) const RUNNER_DIRECTIVES_UNSETTLED: &str = "SELECT d.directive_id \
      WHERE d.runner_id = $1 AND d.settled_at IS NULL \
      ORDER BY d.issued_at, d.directive_id";
 
-/// Stamps the directive `$1` as handed to a stream now, unless it is settled, and gives its body;
-/// no row for a settled or a missing one. Lock-free.
+/// The body of the directive `$1` unless it is settled; no row for a settled or a missing one.
+pub(super) const RUNNER_DIRECTIVE_BODY: &str = "SELECT d.body FROM mintswarm.directives d \
+     WHERE d.directive_id = $1 AND d.settled_at IS NULL";
+
+/// Stamps the directive `$1` as handed to a stream now, unless it is settled; the count of rows it
+/// updated, 1 or 0. Lock-free.
 pub(super) const RUNNER_DIRECTIVE_SEND: &str = "UPDATE mintswarm.directives \
      SET sent_at = statement_timestamp() \
-     WHERE directive_id = $1 AND settled_at IS NULL \
-     RETURNING body";
+     WHERE directive_id = $1 AND settled_at IS NULL";
 
 /// Settles the directive `$1` of the runner `$2` with the disposition `$3`, unless it is settled
 /// already; the count of rows it updated, 1 or 0. Lock-free.
@@ -1870,6 +1873,7 @@ pub(super) const ALL: &[&str] = &[
     NOTIFY_RUNNER_DIRECTIVES,
     RUNNER_DIRECTIVE_INSERT,
     RUNNER_DIRECTIVES_UNSETTLED,
+    RUNNER_DIRECTIVE_BODY,
     RUNNER_DIRECTIVE_SEND,
     RUNNER_DIRECTIVE_SETTLE,
     RUNNER_DIRECTIVE_STATE,

@@ -521,6 +521,42 @@ async fn a_receipt_settles_its_directive_once() {
     );
 }
 
+/// A directive whose stored body does not decode is the feed's error once, is not stamped as
+/// sent, and is skipped from then on, while the directives after it are still fed.
+#[tokio::test]
+async fn an_undecodable_directive_is_an_error_once_and_then_skipped() {
+    let (db, queue, admin) = setup().await;
+    let link = link_on(&db, &queue, POLL);
+    let broken = issue(&queue, drain()).await;
+    let fine = issue(&queue, upgrade(1)).await;
+    // Field 1 with wire type 7, which no protobuf message decodes.
+    admin
+        .execute(
+            "UPDATE mintswarm.directives SET body = '\\x0f'::bytea \
+             WHERE directive_id = $1::text::uuid",
+            &[&broken.0],
+        )
+        .await
+        .expect("the body is overwritten");
+    let mut feed = feed(&link).await;
+    let first = tokio::time::timeout(DEADLINE, feed.next())
+        .await
+        .expect("the feed answers");
+    assert!(
+        matches!(&first, Err(RunnerLinkError::UndecodableRunnerDirective(id)) if *id == broken),
+        "{first:?}"
+    );
+    assert_eq!(
+        delivery(&link, &broken).await,
+        Some(RunnerDirectiveDelivery::Pending { sent: false })
+    );
+    let next = next_within(&mut feed, DEADLINE)
+        .await
+        .expect("the next is fed");
+    assert_eq!(next.directive_id, fine.0);
+    assert_eq!(next_within(&mut feed, POLL * 3).await, None);
+}
+
 /// A revoked runner gets no feed and settles nothing.
 #[tokio::test]
 async fn a_revoked_runner_gets_no_feed_and_settles_nothing() {

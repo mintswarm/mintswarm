@@ -135,9 +135,10 @@ impl PgJobQueue {
             .collect()
     }
 
-    /// Stamps the directive `id` as handed to a stream now, unless it is settled, and gives it
-    /// with its `directive_id` filled in, or the error of a body that does not decode; `None`
-    /// for a settled or a missing directive. Lock-free: one guarded statement.
+    /// The directive `id` with its `directive_id` filled in, stamped as handed to a stream now,
+    /// unless it is settled; the error of a body that does not decode, which is not stamped,
+    /// since no stream is handed it; `None` for a settled or a missing directive. Lock-free: one
+    /// read of the body, which never changes, then one guarded stamp that matches no settled row.
     pub(crate) async fn send_runner_directive(
         &self,
         id: &DirectiveId,
@@ -147,23 +148,31 @@ impl PgJobQueue {
         };
         let client = self.single().await?;
         let statement = client
-            .prepare_cached(sql::RUNNER_DIRECTIVE_SEND)
+            .prepare_cached(sql::RUNNER_DIRECTIVE_BODY)
             .await
             .map_err(pg)?;
-        let Some(row) = client
-            .autocommit(client.query_opt(&statement, &[&stored]))
-            .await
-            .map_err(pg)?
-        else {
+        let Some(row) = client.query_opt(&statement, &[&stored]).await.map_err(pg)? else {
             return Ok(None);
         };
         let body: Vec<u8> = get(&row, 0)?;
-        Ok(Some(Directive::decode(body.as_slice()).map(
-            |mut directive| {
-                directive.directive_id = id.0.clone();
-                directive
-            },
-        )))
+        let mut directive = match Directive::decode(body.as_slice()) {
+            Ok(directive) => directive,
+            Err(error) => return Ok(Some(Err(error))),
+        };
+        let statement = client
+            .prepare_cached(sql::RUNNER_DIRECTIVE_SEND)
+            .await
+            .map_err(pg)?;
+        let stamped = client
+            .autocommit(client.execute(&statement, &[&stored]))
+            .await
+            .map_err(pg)?;
+        if stamped == 0 {
+            // Settled since the read.
+            return Ok(None);
+        }
+        directive.directive_id = id.0.clone();
+        Ok(Some(Ok(directive)))
     }
 
     /// How `runner`'s directive `id` stands for its delivery; `None` when the runner has no such

@@ -221,7 +221,8 @@ pub enum RunnerLinkError {
     /// The blob store failed.
     #[error("the blob store failed")]
     Blob(#[source] PgBlobError),
-    /// A runner directive's stored body does not decode; its feed skips it from then on.
+    /// A runner directive's stored body does not decode; it is not stamped as sent, and its feed
+    /// skips it from then on.
     #[error("runner directive {} does not decode", .0.0)]
     UndecodableRunnerDirective(DirectiveId),
 }
