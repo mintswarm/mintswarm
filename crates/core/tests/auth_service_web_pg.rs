@@ -1,10 +1,11 @@
 //! The HTTP edge's web sign-in flows against Postgres and a scripted local GitHub, with an
 //! injected clock: the start route's authorise URL and stored pre-session, every refused
 //! callback changing nothing, an `error` callback spending the pre-session only with the
-//! matching `state`, a successful callback, two concurrent callbacks with one cookie, a `link`
-//! callback stopping before anything changes, the web device fallback's poll, `PollDeviceLogin`
-//! refusing a web device login, and the start refused on an insecure public origin. No real
-//! credential or network is used.
+//! matching `state`, a successful callback writing the GitHub link, two concurrent callbacks with
+//! one cookie, a `link` callback linking the signed-in identity and its refusals of an account
+//! linked elsewhere and of a different GitHub user, the web device fallback's poll,
+//! `PollDeviceLogin` refusing a web device login, and the start refused on an insecure public
+//! origin. No real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -20,23 +21,28 @@ use mintswarm_core::auth_service::repo_roles::{
     RepoRoleCache, RoleRead, RoleReadError, RoleReader,
 };
 use mintswarm_core::auth_service::web::{
-    CALLBACK_PATH, CallbackRequest, DevicePoll, SignedIn, StartRequest, Started, WebSignIn,
+    CALLBACK_PATH, CallbackOutcome, CallbackRequest, DevicePoll, SignedIn, StartRequest, Started,
+    WebSignIn,
 };
-use mintswarm_core::auth_service::{AuthServiceImpl, Clock, GitHubLogin};
+use mintswarm_core::auth_service::{AuthServiceImpl, Clock, GitHubLinks, GitHubLogin};
 use mintswarm_core::auth_store::pre_sessions;
-use mintswarm_core::ext::PgTx;
+use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::auth::{DEFAULT_ABSOLUTE_LIMIT, PreSession, SessionLimits, TokenHash};
+use mintswarm_domain::auth::{
+    DEFAULT_ABSOLUTE_LIMIT, PreSession, SecretRef, SessionLimits, TokenHash,
+};
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
 use mintswarm_github::{RetryPolicy, SecretBytes, UserTokenClient};
-use mintswarm_proto::auth::v1::PollDeviceLoginRequest;
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
+use mintswarm_proto::auth::v1::{PollDeviceLoginRequest, UnlinkRequest};
 use mintswarm_proto::common::v1::Secret;
+use serde_json::Value;
 use tokio_postgres::{Client, NoTls};
+use tonic::metadata::MetadataValue;
 use tonic::{Code, Request};
 
 /// The github provider's id.
@@ -47,6 +53,12 @@ const ORIGIN: &str = "https://plane.example.test:8443";
 const INTERVAL: Duration = Duration::from_secs(5);
 /// GitHub's answer to a poll before the person has authorised.
 const PENDING: &str = r#"{"error": "authorization_pending"}"#;
+/// The sign-in App's id, which the links name.
+const APP_ID: u64 = 4_242;
+/// The GitHub numeric user id of the `user.json` fixture.
+const OCTOCAT_ID: i64 = 583_231;
+/// The second admitted GitHub user.
+const HUBOT_ID: i64 = 7_001;
 
 fn at(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -103,14 +115,39 @@ fn single_attempt() -> RetryPolicy {
     }
 }
 
-/// The settings with one github provider admitting `octocat` by the login list.
+/// The `/user` reply of `login` with GitHub user id `id`.
+fn user(login: &str, id: i64) -> String {
+    format!(r#"{{"login": "{login}", "id": {id}, "type": "User"}}"#)
+}
+
+/// The access and refresh tokens of the token reply `body`.
+fn tokens_of(body: &str) -> [String; 2] {
+    let body: Value = serde_json::from_str(body).expect("the fixture parses");
+    ["access_token", "refresh_token"].map(|key| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .expect("the fixture holds the token")
+            .to_owned()
+    })
+}
+
+fn with_bearer<T>(message: T, token: &str) -> Request<T> {
+    let mut request = Request::new(message);
+    request.metadata_mut().insert(
+        "authorization",
+        MetadataValue::try_from(format!("Bearer {token}")).expect("the value is valid metadata"),
+    );
+    request
+}
+
+/// The settings with one github provider admitting `octocat` and `hubot` by the login list.
 fn settings() -> BTreeMap<ProviderId, ProviderSettings> {
     BTreeMap::from([(
         ProviderId(GITHUB.to_owned()),
         ProviderSettings {
             kind: ProviderKind::GitHub(GitHubAdmission {
                 organisations: Vec::new(),
-                logins: vec!["octocat".to_owned()],
+                logins: vec!["octocat".to_owned(), "hubot".to_owned()],
                 role: None,
             }),
             session_limits: SessionLimits::default(),
@@ -132,7 +169,36 @@ struct World {
     admin: Client,
     clock: TestClock,
     github: Responder,
+    store: PgSecretStore,
     service: AuthServiceImpl,
+}
+
+/// The SecretStore under a test key.
+async fn test_store() -> PgSecretStore {
+    use base64::Engine as _;
+    let settings = mintswarm_config::SecretStoreSettings {
+        key: mintswarm_config::KeySource::Given(mintswarm_config::Secret::new(
+            base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )),
+    };
+    PgSecretStore::open(
+        &settings,
+        &mintswarm_github::Tools::default(),
+        Err(mintswarm_github::KeyStoreError::NoHome),
+    )
+    .await
+    .expect("a given key of 32 bytes opens the store")
+}
+
+/// The sign-in App's client on `github` with its client secret.
+fn code_client_on(github: &Responder, clock: &TestClock) -> Arc<UserTokenClient> {
+    Arc::new(
+        UserTokenClient::new(&github.base, &github.base, "Iv23liTestClient")
+            .expect("the client builds")
+            .with_clock(clock.github())
+            .with_retry(single_attempt())
+            .with_client_secret(SecretBytes::new(b"client-secret".to_vec())),
+    )
 }
 
 async fn setup() -> World {
@@ -163,13 +229,17 @@ async fn setup() -> World {
         users: Arc::new(users),
         roles,
     };
-    let service = AuthServiceImpl::serving(pool.clone(), &settings(), Some(login), clock.clock());
+    let store = test_store().await;
+    let links = GitHubLinks::new(store.clone(), APP_ID, Some(code_client_on(&github, &clock)));
+    let service = AuthServiceImpl::serving(pool.clone(), &settings(), Some(login), clock.clock())
+        .with_links(links);
     World {
         _db: db,
         pool,
         admin,
         clock,
         github,
+        store,
         service,
     }
 }
@@ -177,13 +247,148 @@ async fn setup() -> World {
 impl World {
     /// The sign-in App's client with its client secret.
     fn code_client(&self) -> Arc<UserTokenClient> {
-        Arc::new(
-            UserTokenClient::new(&self.github.base, &self.github.base, "Iv23liTestClient")
-                .expect("the client builds")
-                .with_clock(self.clock.github())
-                .with_retry(single_attempt())
-                .with_client_secret(SecretBytes::new(b"client-secret".to_vec())),
-        )
+        code_client_on(&self.github, &self.clock)
+    }
+
+    /// The `github_links` rows: identity, GitHub user id, login, App id and token reference.
+    async fn links(&self) -> Vec<(String, i64, String, i64, String)> {
+        self.admin
+            .query(
+                "SELECT identity, github_user, login, app_id, token_ref \
+                 FROM mintswarm.github_links ORDER BY identity",
+                &[],
+            )
+            .await
+            .expect("the links read")
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+            .collect()
+    }
+
+    /// The identity of the session whose token is `token`.
+    async fn identity_of(&self, token: &str) -> String {
+        self.admin
+            .query_one(
+                "SELECT identity FROM mintswarm.sessions WHERE token_hash = $1",
+                &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+            )
+            .await
+            .expect("the session is stored")
+            .get(0)
+    }
+
+    /// The versions of entry `name`, oldest first.
+    async fn versions(&self, name: &str) -> Vec<uuid::Uuid> {
+        self.admin
+            .query(
+                "SELECT version FROM mintswarm.secret_versions WHERE name = $1 ORDER BY version",
+                &[&name],
+            )
+            .await
+            .expect("the versions read")
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    /// The access and refresh tokens the newest version of entry `name` holds.
+    async fn entry_tokens(&self, name: &str) -> [Option<String>; 2] {
+        let tx = PgTx::begin(&self.pool).await.expect("a transaction begins");
+        let entry = self
+            .store
+            .read(&tx, &SecretRef(name.to_owned()))
+            .await
+            .expect("the entry reads")
+            .expect("the entry has a version");
+        let _ = tx.rollback().await;
+        let json: Value = serde_json::from_slice(entry.value.expose()).expect("the entry is JSON");
+        ["access", "refresh"].map(|key| json.get(key).and_then(Value::as_str).map(str::to_owned))
+    }
+
+    /// Whether any row of any table of the plane holds `text` in plain text.
+    async fn any_row_holds(&self, text: &str) -> bool {
+        let tables: Vec<String> = self
+            .admin
+            .query(
+                "SELECT table_name::text FROM information_schema.tables \
+                 WHERE table_schema = 'mintswarm' AND table_type = 'BASE TABLE'",
+                &[],
+            )
+            .await
+            .expect("the tables list")
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        for table in tables {
+            let rows = self
+                .admin
+                .query(&format!("SELECT t::text FROM mintswarm.{table} t"), &[])
+                .await
+                .expect("the table reads");
+            if rows
+                .iter()
+                .any(|row| row.get::<_, String>(0).contains(text))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Unlinks the identity of the session `token`, GitHub revoking the grant.
+    async fn unlink(&self, token: &str) {
+        self.github.reply(204, "");
+        self.service
+            .unlink(with_bearer(UnlinkRequest {}, token))
+            .await
+            .expect("the identity unlinks");
+    }
+
+    /// A redirect sign-in as `login` of id `id`, granted `token_reply`.
+    async fn sign_in_as(
+        &self,
+        web: &WebSignIn,
+        login: &str,
+        id: i64,
+        token_reply: &str,
+    ) -> SignedIn {
+        let start = started(web, "/").await;
+        let state = state_of(&start.location);
+        self.github.reply(200, token_reply);
+        self.github.reply(200, user(login, id));
+        match web
+            .callback(callback(Some(start.pre_session.expose()), Some(&state)))
+            .await
+            .expect("the callback signs in")
+        {
+            CallbackOutcome::SignedIn(signed) => signed,
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+    }
+
+    /// Starts a link of the session `token`'s identity and completes its callback, GitHub
+    /// granting `token_reply` to the person `user_reply` names.
+    async fn link_callback(
+        &self,
+        web: &WebSignIn,
+        token: &str,
+        token_reply: &str,
+        user_reply: String,
+    ) -> Result<CallbackOutcome, mintswarm_core::auth_service::web::WebRefusal> {
+        let start = web
+            .start(StartRequest {
+                return_to: Some("/settings/link"),
+                purpose: Some("link"),
+                session: Some(token),
+                ..StartRequest::default()
+            })
+            .await
+            .expect("a signed-in session starts a link");
+        let state = state_of(&start.location);
+        self.github.reply(200, token_reply);
+        self.github.reply(200, user_reply);
+        web.callback(callback(Some(start.pre_session.expose()), Some(&state)))
+            .await
     }
 
     /// The web sign-in on `origin`, with the redirect flow.
@@ -301,9 +506,14 @@ async fn sign_in(world: &World, web: &WebSignIn) -> SignedIn {
     let start = started(web, "/items/1").await;
     let state = state_of(&start.location);
     grant(&world.github);
-    web.callback(callback(Some(start.pre_session.expose()), Some(&state)))
+    match web
+        .callback(callback(Some(start.pre_session.expose()), Some(&state)))
         .await
         .expect("the callback signs in")
+    {
+        CallbackOutcome::SignedIn(signed) => signed,
+        other => panic!("expected a sign-in, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -462,10 +672,13 @@ async fn a_successful_callback_opens_a_web_session_and_returns_to_the_stored_pat
     let cookie = start.pre_session.expose().to_owned();
     let state = state_of(&start.location);
     grant(&world.github);
-    let signed = web
+    let CallbackOutcome::SignedIn(signed) = web
         .callback(callback(Some(&cookie), Some(&state)))
         .await
-        .expect("signed in");
+        .expect("signed in")
+    else {
+        panic!("a login callback signs in");
+    };
     assert_eq!(signed.location, format!("{ORIGIN}/items/1"));
     assert_eq!(signed.lifetime, DEFAULT_ABSOLUTE_LIMIT);
     assert!(!format!("{signed:?}").contains(signed.session.expose()));
@@ -534,30 +747,153 @@ async fn two_concurrent_callbacks_with_one_cookie_open_at_most_one_session() {
 }
 
 #[tokio::test]
-async fn a_link_callback_changes_nothing() {
+async fn a_redirect_login_with_links_writes_the_link() {
     let world = setup().await;
     let web = world.redirecting(ORIGIN);
     let signed = sign_in(&world, &web).await;
-    let start = web
-        .start(StartRequest {
-            purpose: Some("link"),
-            session: Some(signed.session.expose()),
-            ..StartRequest::default()
-        })
+    let identity = world.identity_of(signed.session.expose()).await;
+    let name = format!("github-link/{identity}");
+    assert_eq!(
+        world.links().await,
+        vec![(
+            identity.clone(),
+            OCTOCAT_ID,
+            "octocat".to_owned(),
+            i64::try_from(APP_ID).unwrap(),
+            name.clone()
+        )]
+    );
+    assert_eq!(world.versions(&name).await.len(), 1);
+    let [access, refresh] = tokens_of(user_token::ACCESS_TOKEN);
+    assert_eq!(
+        world.entry_tokens(&name).await,
+        [Some(access.clone()), Some(refresh.clone())]
+    );
+    for token in [&access, &refresh] {
+        assert!(!world.any_row_holds(token).await, "a row holds a token");
+    }
+}
+
+#[tokio::test]
+async fn a_link_callback_links_the_signed_in_identity() {
+    let world = setup().await;
+    let web = world.redirecting(ORIGIN);
+    let signed = sign_in(&world, &web).await;
+    let token = signed.session.expose().to_owned();
+    let identity = world.identity_of(&token).await;
+    world.unlink(&token).await;
+    assert!(world.links().await.is_empty());
+
+    let linked = world
+        .link_callback(
+            &web,
+            &token,
+            user_token::REFRESHED_TOKEN,
+            user_token::USER.to_owned(),
+        )
         .await
-        .expect("a signed-in session starts a link");
-    let cookie = start.pre_session.expose().to_owned();
-    let stored = world.pre_session(&cookie).await;
-    assert!(stored.session.is_some());
-    let requests = world.github.requests().len();
-    let refusal = web
-        .callback(callback(Some(&cookie), Some(&state_of(&start.location))))
+        .expect("the link callback links");
+    let CallbackOutcome::Linked { location } = linked else {
+        panic!("a link callback opens no session: {linked:?}");
+    };
+    assert_eq!(location, format!("{ORIGIN}/settings/link"));
+    let name = format!("github-link/{identity}");
+    assert_eq!(
+        world.links().await,
+        vec![(
+            identity,
+            OCTOCAT_ID,
+            "octocat".to_owned(),
+            i64::try_from(APP_ID).unwrap(),
+            name.clone()
+        )]
+    );
+    let [access, refresh] = tokens_of(user_token::REFRESHED_TOKEN);
+    assert_eq!(
+        world.entry_tokens(&name).await,
+        [Some(access), Some(refresh)]
+    );
+    assert_eq!(world.count("sessions").await, 1, "no new session");
+}
+
+#[tokio::test]
+async fn a_link_callback_for_an_account_linked_elsewhere_is_refused() {
+    let world = setup().await;
+    let web = world.redirecting(ORIGIN);
+    let a = sign_in(&world, &web).await;
+    let a_identity = world.identity_of(a.session.expose()).await;
+    let a_name = format!("github-link/{a_identity}");
+    let b = world
+        .sign_in_as(&web, "hubot", HUBOT_ID, user_token::REFRESHED_TOKEN)
+        .await;
+    let b_token = b.session.expose().to_owned();
+    let b_identity = world.identity_of(&b_token).await;
+    assert_ne!(a_identity, b_identity);
+    world.unlink(&b_token).await;
+    let links = world.links().await;
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].0, a_identity);
+    let a_versions = world.versions(&a_name).await;
+    let a_tokens = world.entry_tokens(&a_name).await;
+
+    let refusal = world
+        .link_callback(
+            &web,
+            &b_token,
+            user_token::REFRESHED_TOKEN,
+            user_token::USER.to_owned(),
+        )
         .await
-        .expect_err("the link stops at the callback");
-    assert_eq!(refusal.reason, "PRE_SESSION_INVALID");
-    assert!(world.pre_session(&cookie).await.used_at.is_none());
-    assert_eq!(world.count("sessions").await, 1);
-    assert_eq!(world.github.requests().len(), requests);
+        .expect_err("the account is linked to A");
+    assert_eq!(refusal.code, Code::AlreadyExists);
+    assert_eq!(refusal.reason, "GITHUB_ACCOUNT_LINKED");
+    assert_eq!(
+        world.links().await,
+        links,
+        "A's link is unchanged, B has none"
+    );
+    assert_eq!(world.versions(&a_name).await, a_versions);
+    assert_eq!(world.entry_tokens(&a_name).await, a_tokens);
+    assert!(
+        world
+            .versions(&format!("github-link/{b_identity}"))
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_link_callback_for_a_different_github_user_is_refused() {
+    let world = setup().await;
+    let web = world.redirecting(ORIGIN);
+    let signed = sign_in(&world, &web).await;
+    let token = signed.session.expose().to_owned();
+    let identity = world.identity_of(&token).await;
+    let name = format!("github-link/{identity}");
+    let links = world.links().await;
+    let versions = world.versions(&name).await;
+
+    let refusal = world
+        .link_callback(
+            &web,
+            &token,
+            user_token::REFRESHED_TOKEN,
+            user("someone-else", 9_999),
+        )
+        .await
+        .expect_err("another GitHub user");
+    assert_eq!(refusal.code, Code::PermissionDenied);
+    assert_eq!(refusal.reason, "DIFFERENT_GITHUB_ACCOUNT");
+    assert_eq!(world.links().await, links);
+    assert_eq!(world.versions(&name).await, versions);
+    let [access, refresh] = tokens_of(user_token::ACCESS_TOKEN);
+    assert_eq!(
+        world.entry_tokens(&name).await,
+        [Some(access), Some(refresh)]
+    );
+    for new in tokens_of(user_token::REFRESHED_TOKEN) {
+        assert!(!world.any_row_holds(&new).await, "a row holds the new pair");
+    }
 }
 
 #[tokio::test]

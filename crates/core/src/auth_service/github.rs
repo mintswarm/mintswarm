@@ -9,20 +9,24 @@
 //! - **Web device fallback.** [`GitHubProvider::begin_web_device`] starts the device flow for
 //!   the HTTP edge with the pre-session cookie's value as the handle and the `web` client kind,
 //!   and the device login keeps the user code and verification URL the edge's poll route shows.
-//! - **Poll.** [`GitHubProvider::poll`] polls GitHub at most once per call, never before the
+//! - **Device link.** [`GitHubProvider::begin_link_device`] starts the device flow of
+//!   `BeginLink` with a handle the service mints and pairs with a link pre-session.
+//! - **Poll.** [`GitHubProvider::poll_tokens`] polls GitHub at most once per call, never before the
 //!   stored next poll, and honours `slow_down`. A call first claims the due poll in one statement
 //!   ([`device_logins::claim_poll`]), so of concurrent calls only one goes to GitHub and the others
 //!   are pending; once GitHub grants, the next poll moves to the device code's expiry, so no other
 //!   call polls the spent code and deletes the device login this call opens its session with. Before a grant the device login is kept while
 //!   the flow is pending or the poll itself failed. Once GitHub has granted, the device code is
 //!   spent, so the device login is deleted whatever happens next; on success the caller deletes
-//!   it in the transaction that opens the session.
+//!   it in the transaction that opens the session. [`GitHubProvider::poll`] adds admission to
+//!   a granted poll; a device link is not admitted, only linked.
 //! - **Admission at login.** [`GitHubLogin::admit_login`] reads `GET /user`, then admits by the
 //!   login list, ignoring ASCII case, by the person's own active membership of a listed
 //!   organisation, read with their own token, or by a role on a served repository through the
 //!   RepoRole cache, in that order. A failed membership read admits no one and refuses no one: it
-//!   is unavailable only when nothing else admits. The token pair is dropped once admission is
-//!   decided, and stored nowhere.
+//!   is unavailable only when nothing else admits. An admitted login hands the token pair to its
+//!   caller ([`GrantedLogin`]), which keeps it in the GitHub link when the plane serves links and
+//!   otherwise drops it; it is stored nowhere else.
 //!
 //! No error, `Debug` output or log carries a token, a device code or a handle.
 
@@ -98,6 +102,15 @@ pub struct AdmittedLogin {
     pub facts: GitHubSessionFacts,
 }
 
+/// An admitted GitHub login and the token pair it was granted, which the GitHub link keeps.
+#[derive(Debug)]
+pub struct GrantedLogin {
+    /// What admitted the login.
+    pub admitted: AdmittedLogin,
+    /// The token pair. Its `Debug` output is redacted.
+    pub tokens: UserTokens,
+}
+
 impl GitHubLogin {
     /// What the github providers read GitHub with: `users`, and a RepoRole cache on `pool` that
     /// reads the roles of `served`, each `owner/name`, through `reader`, judging freshness by
@@ -115,7 +128,8 @@ impl GitHubLogin {
         }
     }
 
-    /// Admits the person `tokens` belong to under `admission`, then drops `tokens`: `GET /user`,
+    /// Admits the person `tokens` belong to under `admission`, handing `tokens` back with the
+    /// admission: `GET /user`,
     /// then the login list, ignoring ASCII case, then each listed organisation's own membership,
     /// stopping at the first that admits, then a role on a served repository through the RepoRole
     /// cache, only when `admission` sets `role`.
@@ -129,12 +143,11 @@ impl GitHubLogin {
         admission: &GitHubAdmission,
         tokens: UserTokens,
         now: SystemTime,
-    ) -> Result<AdmittedLogin, AuthError> {
-        let decided = self.decide(admission, tokens.access(), now).await;
-        // The one point the user token pair ends: it was used for `GET /user` and the membership
-        // reads only, and is stored nowhere. The GitHub link keeps it here instead.
-        drop(tokens);
-        decided
+    ) -> Result<GrantedLogin, AuthError> {
+        // A refused login drops the pair here: it was used for `GET /user` and the membership
+        // reads only, and is stored nowhere.
+        let admitted = self.decide(admission, tokens.access(), now).await?;
+        Ok(GrantedLogin { admitted, tokens })
     }
 
     /// The admission of the person `access` belongs to.
@@ -258,6 +271,23 @@ pub enum DevicePollOutcome {
     Granted {
         /// What admitted the login.
         admitted: AdmittedLogin,
+        /// The token pair GitHub granted. Its `Debug` output is redacted.
+        tokens: UserTokens,
+        /// The device login's handle hash.
+        handle_hash: TokenHash,
+    },
+}
+
+/// What one poll of a device login found, before any admission.
+#[derive(Debug)]
+pub enum DeviceTokens {
+    /// The person has not authorised the App yet; poll again after the interval.
+    Pending,
+    /// GitHub granted: the caller deletes the device login of `handle_hash` in the transaction
+    /// that uses the pair.
+    Granted {
+        /// The token pair GitHub granted. Its `Debug` output is redacted.
+        tokens: UserTokens,
         /// The device login's handle hash.
         handle_hash: TokenHash,
     },
@@ -304,7 +334,8 @@ impl GitHubProvider {
         &self.login
     }
 
-    /// Polls the device login `stored`, whose handle is `handle`, at most once against GitHub.
+    /// Polls the device login `stored`, whose handle is `handle`, at most once against GitHub,
+    /// and admits the person once GitHub grants.
     ///
     /// # Errors
     ///
@@ -317,6 +348,44 @@ impl GitHubProvider {
         stored: &DeviceLogin,
         handle: &str,
     ) -> Result<DevicePollOutcome, DevicePollError> {
+        let (tokens, handle_hash) = match self.poll_tokens(stored, handle).await? {
+            DeviceTokens::Pending => return Ok(DevicePollOutcome::Pending),
+            DeviceTokens::Granted {
+                tokens,
+                handle_hash,
+            } => (tokens, handle_hash),
+        };
+        let now = (self.clock)();
+        match self.login.admit_login(&self.admission, tokens, now).await {
+            Ok(GrantedLogin { admitted, tokens }) => Ok(DevicePollOutcome::Granted {
+                admitted,
+                tokens,
+                handle_hash,
+            }),
+            Err(error) => {
+                self.forget(&handle_hash).await;
+                Err(DevicePollError::Login(match error {
+                    AuthError::Unavailable(_) => AuthError::Unavailable(AFTER_GRANT.to_owned()),
+                    other => other,
+                }))
+            }
+        }
+    }
+
+    /// Polls the device login `stored`, whose handle is `handle`, at most once against GitHub,
+    /// giving the token pair once GitHub grants, with no admission.
+    ///
+    /// # Errors
+    ///
+    /// [`DevicePollError::NotFound`] for an expired login or a device code GitHub no longer
+    /// knows; [`DevicePollError::Login`] with [`AuthError::Refused`] when the person declined,
+    /// [`AuthError::Misconfigured`] for the App's own settings, and [`AuthError::Unavailable`]
+    /// when GitHub or the database failed.
+    pub async fn poll_tokens(
+        &self,
+        stored: &DeviceLogin,
+        handle: &str,
+    ) -> Result<DeviceTokens, DevicePollError> {
         let now = (self.clock)();
         if now >= stored.expires_at {
             self.forget(&stored.handle_hash).await;
@@ -324,7 +393,7 @@ impl GitHubProvider {
         }
         // Only the call that claims the due poll goes to GitHub; any other is pending.
         let Some(claimed) = self.claim(&stored.handle_hash, now).await? else {
-            return Ok(DevicePollOutcome::Pending);
+            return Ok(DeviceTokens::Pending);
         };
         let stored = &claimed;
         let Some(code) = unseal(handle, stored) else {
@@ -343,11 +412,11 @@ impl GitHubProvider {
         drop(device);
         let tokens = match polled {
             // The claim already moved the next poll one interval on.
-            Ok(DevicePoll::Pending) => return Ok(DevicePollOutcome::Pending),
+            Ok(DevicePoll::Pending) => return Ok(DeviceTokens::Pending),
             Ok(DevicePoll::SlowDown { interval }) => {
                 let interval = interval.unwrap_or(stored.interval + SLOW_DOWN_STEP);
                 self.next_poll(stored, now, interval).await?;
-                return Ok(DevicePollOutcome::Pending);
+                return Ok(DeviceTokens::Pending);
             }
             Ok(DevicePoll::Granted(tokens)) => {
                 // GitHub has spent the device code: no other call polls it again, so none can
@@ -385,19 +454,10 @@ impl GitHubProvider {
                 )));
             }
         };
-        match self.login.admit_login(&self.admission, tokens, now).await {
-            Ok(admitted) => Ok(DevicePollOutcome::Granted {
-                admitted,
-                handle_hash: stored.handle_hash,
-            }),
-            Err(error) => {
-                self.forget(&stored.handle_hash).await;
-                Err(DevicePollError::Login(match error {
-                    AuthError::Unavailable(_) => AuthError::Unavailable(AFTER_GRANT.to_owned()),
-                    other => other,
-                }))
-            }
-        }
+        Ok(DeviceTokens::Granted {
+            tokens,
+            handle_hash: stored.handle_hash,
+        })
     }
 
     /// Claims the poll of the device login of `hash` due at `now`, or `None` when it is not due
@@ -515,6 +575,22 @@ impl GitHubProvider {
     /// when GitHub or the database fails.
     pub async fn begin_web_device(&self, handle: &str) -> Result<DeviceStarted, AuthError> {
         self.start_device_login(handle, ClientKind::Web, None).await
+    }
+
+    /// Starts the device flow of `BeginLink`, with `handle`, which the service pairs with a link
+    /// pre-session, as the device login's handle, for `client_kind` and `host`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Misconfigured`] for the App's own settings, and [`AuthError::Unavailable`]
+    /// when GitHub or the database fails.
+    pub async fn begin_link_device(
+        &self,
+        handle: &str,
+        client_kind: ClientKind,
+        host: Option<String>,
+    ) -> Result<DeviceStarted, AuthError> {
+        self.start_device_login(handle, client_kind, host).await
     }
 
     /// Sweeps the expired device logins, starts GitHub's device flow and stores its device

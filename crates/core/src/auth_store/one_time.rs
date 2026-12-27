@@ -66,6 +66,9 @@ pub mod pre_sessions {
          WHERE handle_hash IN (SELECT cookie_hash FROM swept)) \
          SELECT count(*) FROM swept";
 
+    /// Deletes the pre-session keyed by `$1`.
+    const DELETE: &str = "DELETE FROM mintswarm.pre_sessions WHERE cookie_hash = $1::bytea";
+
     /// Marks the pre-session keyed by `$1` used at `$2`.
     const USE: &str = "UPDATE mintswarm.pre_sessions SET used_at = $2::timestamptz \
          WHERE cookie_hash = $1::bytea";
@@ -110,6 +113,11 @@ pub mod pre_sessions {
             .await?
             .get(0);
         Ok(u64::try_from(swept).unwrap_or(0))
+    }
+
+    /// Deletes the pre-session keyed by `hash`; false when there is none.
+    pub async fn delete(tx: &PgTx, hash: &TokenHash) -> Result<bool, AuthStoreError> {
+        Ok(tx.limited().execute(DELETE, &[&hash.0.as_slice()]).await? == 1)
     }
 
     /// Uses the pre-session keyed by `hash` at `now`, if the domain allows it.
