@@ -263,6 +263,10 @@ impl fmt::Debug for GitHubProvider {
 
 /// What one poll of a device login found.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a poll gives one outcome, which its caller matches once and never stores"
+)]
 pub enum DevicePollOutcome {
     /// The person has not authorised the App yet; poll again after the interval.
     Pending,

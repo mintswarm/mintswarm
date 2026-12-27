@@ -251,7 +251,7 @@ async fn setup() -> World {
     .expect("a given key of 32 bytes opens the store");
     let links = GitHubLinks::new(
         store.clone(),
-        u64::try_from(APP_ID).unwrap(),
+        u64::try_from(APP_ID).expect("the App id is positive"),
         Some(code_client),
     );
     let service = AuthServiceImpl::serving(pool.clone(), &settings(), Some(login), clock.clock())
@@ -513,7 +513,6 @@ impl World {
         let hash = TokenHash::of(handle.as_bytes()).0;
         let count = |table: &'static str, column: &'static str| {
             let admin = &self.admin;
-            let hash = hash.clone();
             async move {
                 admin
                     .query_one(
