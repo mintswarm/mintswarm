@@ -104,7 +104,7 @@ use uuid::Uuid;
 pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
 pub use github::{
     AdmittedLogin, DevicePollError, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin,
-    GitHubProvider, GrantedLogin,
+    GitHubProvider, GrantedLogin, GrantedPoll,
 };
 pub use links::GitHubLinks;
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
@@ -601,11 +601,14 @@ impl AuthService for AuthServiceImpl {
                     )),
                 }));
             }
-            Ok(DevicePollOutcome::Granted {
-                admitted,
-                tokens,
-                handle_hash,
-            }) => (admitted, tokens, handle_hash),
+            Ok(DevicePollOutcome::Granted(granted)) => {
+                let GrantedPoll {
+                    admitted,
+                    tokens,
+                    handle_hash,
+                } = *granted;
+                (admitted, tokens, handle_hash)
+            }
             Err(DevicePollError::NotFound) => return Err(device_not_found()),
             Err(DevicePollError::Login(error)) => return Err(poll_refused(&error)),
         };
@@ -1039,8 +1042,16 @@ impl AuthServiceImpl {
     /// Deletes the device login of `handle_hash` and the pre-session of `hash`, as far as the
     /// database allows: what stays is swept once expired.
     async fn forget_link_flow(&self, hash: &TokenHash, handle_hash: &TokenHash) {
-        let Ok(tx) = PgTx::begin(&self.pool).await else {
-            return;
+        let warn = |error: &dyn std::fmt::Display| {
+            tracing::warn!(
+                error = %error,
+                "a device link's device login and pre-session could not be deleted; the sweep \
+                 deletes them once expired"
+            );
+        };
+        let tx = match PgTx::begin(&self.pool).await {
+            Ok(tx) => tx,
+            Err(error) => return warn(&error),
         };
         let forgotten = async {
             device_logins::delete(&tx, handle_hash).await?;
@@ -1049,9 +1060,13 @@ impl AuthServiceImpl {
         .await;
         match forgotten {
             Ok(_) => {
-                let _ = tx.commit().await;
+                if let Err(error) = tx.commit().await {
+                    warn(&error);
+                }
             }
-            Err(_) => {
+            Err(error) => {
+                warn(&error);
+                // The transaction has already failed: a failed rollback closes the connection.
                 let _ = tx.rollback().await;
             }
         }

@@ -263,23 +263,23 @@ impl fmt::Debug for GitHubProvider {
 
 /// What one poll of a device login found.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a poll gives one outcome, which its caller matches once and never stores"
-)]
 pub enum DevicePollOutcome {
     /// The person has not authorised the App yet; poll again after the interval.
     Pending,
     /// GitHub granted and the person is admitted: the caller opens the session and deletes the
-    /// device login of `handle_hash` in the same transaction.
-    Granted {
-        /// What admitted the login.
-        admitted: AdmittedLogin,
-        /// The token pair GitHub granted. Its `Debug` output is redacted.
-        tokens: UserTokens,
-        /// The device login's handle hash.
-        handle_hash: TokenHash,
-    },
+    /// device login of the grant's `handle_hash` in the same transaction.
+    Granted(Box<GrantedPoll>),
+}
+
+/// A granted, admitted poll of a device login.
+#[derive(Debug)]
+pub struct GrantedPoll {
+    /// What admitted the login.
+    pub admitted: AdmittedLogin,
+    /// The token pair GitHub granted. Its `Debug` output is redacted.
+    pub tokens: UserTokens,
+    /// The device login's handle hash.
+    pub handle_hash: TokenHash,
 }
 
 /// What one poll of a device login found, before any admission.
@@ -361,11 +361,13 @@ impl GitHubProvider {
         };
         let now = (self.clock)();
         match self.login.admit_login(&self.admission, tokens, now).await {
-            Ok(GrantedLogin { admitted, tokens }) => Ok(DevicePollOutcome::Granted {
-                admitted,
-                tokens,
-                handle_hash,
-            }),
+            Ok(GrantedLogin { admitted, tokens }) => {
+                Ok(DevicePollOutcome::Granted(Box::new(GrantedPoll {
+                    admitted,
+                    tokens,
+                    handle_hash,
+                })))
+            }
             Err(error) => {
                 self.forget(&handle_hash).await;
                 Err(DevicePollError::Login(match error {

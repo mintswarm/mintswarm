@@ -48,7 +48,9 @@ use tonic::Code;
 use tonic::metadata::{MetadataMap, MetadataValue};
 
 use super::check::{database_unavailable, store_status};
-use super::github::{DevicePollError, DevicePollOutcome, GitHubProvider, GrantedLogin};
+use super::github::{
+    DevicePollError, DevicePollOutcome, GitHubProvider, GrantedLogin, GrantedPoll,
+};
 use super::links::{self, LinkOutcome};
 use super::{AuthServiceImpl, OpenedLogin, ServedProvider, mint_token};
 use crate::auth_store::{Consumed, device_logins, pre_sessions, sessions};
@@ -733,11 +735,14 @@ impl WebSignIn {
                     expires_in: whole_secs(device.expires_at, now),
                 });
             }
-            Ok(DevicePollOutcome::Granted {
-                admitted,
-                tokens,
-                handle_hash,
-            }) => (admitted, tokens, handle_hash),
+            Ok(DevicePollOutcome::Granted(granted)) => {
+                let GrantedPoll {
+                    admitted,
+                    tokens,
+                    handle_hash,
+                } = *granted;
+                (admitted, tokens, handle_hash)
+            }
             Err(DevicePollError::NotFound) => return Err(WebRefusal::pre_session()),
             Err(DevicePollError::Login(error)) => return Err(WebRefusal::of_login(&error)),
         };
