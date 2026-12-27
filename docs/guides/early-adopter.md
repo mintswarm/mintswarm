@@ -1,6 +1,6 @@
 # Early adopter guide
 
-This guide takes you from an empty Linux host to a mintswarm session running on your own GitHub repository, from mintswarm's published releases rather than its source. It describes the pre-release `v0.1.0-rc.1`. Every command, flag and path below is that tag's: when you install another tag, read this guide as that tag has it.
+This guide takes you from an empty Linux host to a mintswarm session running on your own GitHub repository, from mintswarm's published releases rather than its source. It describes the pre-release `v0.1.0-rc.2`. Every command, flag and path below is that tag's: when you install another tag, read this guide as that tag has it.
 
 You run the same session process that mintswarm uses to develop itself (dogfooding), without a control plane: a Claude Code session stands in for it and drives the stages, and two GitHub Apps of your own, the bee and the keeper, act on GitHub.
 
@@ -16,7 +16,7 @@ The examples use these values. Replace each with your own wherever it appears:
 
 ## 1. What you get
 
-The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/v0.1.0-rc.1) holds these assets:
+The release [`v0.1.0-rc.2`](https://github.com/mintswarm/mintswarm/releases/tag/v0.1.0-rc.2) holds these assets:
 
 | Asset | Holds |
 | --- | --- |
@@ -48,7 +48,7 @@ The release [`v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/releases/tag/
 Set these once in the shell you install from; the later commands use them:
 
 ```sh
-VERSION=v0.1.0-rc.1
+VERSION=v0.1.0-rc.2
 TARGET=x86_64-unknown-linux-gnu        # or aarch64-unknown-linux-gnu
 REPO=acme/widgets
 ```
@@ -66,7 +66,7 @@ REPO=acme/widgets
 - **yq** (mikefarah's, v4), which `project-setup.py` and `msw-state.py` use.
 - **node 24**, the version the session plugin targets (`node24` in `mcp/packages/session-plugin/build.mjs`).
 - **Docker or Podman**, for Postgres (section 7).
-- **A key store** that `.mintswarm/dogfood/github/linux-check.sh` exercises: `secret-service` (GNOME Keyring or KeePassXC on a D-Bus session bus, with `secret-tool` from `libsecret-tools`), `pass` with an initialised store, or `systemd-creds` (systemd 256 or later for a non-root user). The `file` store also works, but keeps keys unencrypted; it is never chosen automatically. "Key store" in the [GitHub README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/dogfood/github/README.md#key-store) says what each needs.
+- **A key store** that `.mintswarm/dogfood/github/linux-check.sh` exercises: `secret-service` (GNOME Keyring or KeePassXC on a D-Bus session bus, with `secret-tool` from `libsecret-tools`), `pass` with an initialised store, or `systemd-creds` (systemd 256 or later for a non-root user). The `file` store also works, but keeps keys unencrypted; it is never chosen automatically. "Key store" in the [GitHub README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/.mintswarm/dogfood/github/README.md#key-store) says what each needs.
 - **Claude Code.**
 - **An organisation-owned GitHub repository.** The Apps, the issue types and the organisation issue fields the config uses all belong to an organisation; a repository under a personal account is not supported. You need to be an owner of the organisation for the setup steps.
 
@@ -105,12 +105,12 @@ Then write an environment file that every shell you start the session from sourc
 ```sh
 mkdir -p ~/.config/mintswarm/acme/widgets
 cat > ~/.config/mintswarm/acme/widgets/env <<'EOF'
-export MSW_BIN_DIR="$HOME/.local/lib/mintswarm/v0.1.0-rc.1"
+export MSW_BIN_DIR="$HOME/.local/lib/mintswarm/v0.1.0-rc.2"
 export PATH="$MSW_BIN_DIR:$PATH"
 export MSW_REPO=acme/widgets
 EOF
 . ~/.config/mintswarm/acme/widgets/env
-command -v mintswarm-runner   # ~/.local/lib/mintswarm/v0.1.0-rc.1/mintswarm-runner
+command -v mintswarm-runner   # ~/.local/lib/mintswarm/v0.1.0-rc.2/mintswarm-runner
 ```
 
 Section 4 adds the App configs to the same file.
@@ -272,7 +272,7 @@ The shell scripts read `MSW_REPO`, `MSW_APP_CONFIG` and `MSW_KEEPER_CONFIG`. `mi
 
 ### Repository and organisation settings
 
-These need the organisation's admin rights, so no script runs them. The "Keeper" and "Setup" sections of the [GitHub README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/dogfood/github/README.md#keeper) give the API form of each ruleset.
+These need the organisation's admin rights, so no script runs them. The "Keeper" and "Setup" sections of the [GitHub README](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/.mintswarm/dogfood/github/README.md#keeper) give the API form of each ruleset.
 
 1. **The work branch's pull-request ruleset.** In the repository's settings, Rules, Rulesets, have a ruleset that targets `main` and requires a pull request. Add the keeper to its bypass list, set to "For pull requests only": that is what lets the keeper's `mintswarm-server tool land` merge. Removing the keeper from the bypass lists of both work-branch rulesets, this one and `mintswarm-landing` (step 7), is the kill switch: it stops at once the landings that need the keeper's bypass. A PR a person approved can still merge without it, so uninstalling the keeper App is the hard stop.
 2. **Pull requests.** Allow squash merging, which `mintswarm-server tool land` uses, and turn on automatic deletion of head branches.
@@ -328,7 +328,7 @@ Add the files of this section to the same topic branch as the tooling.
 
 ### The project setup file
 
-`.mintswarm/dogfood/project-setup.yaml` stands in for the project record while a session runs without a control plane. The session scripts, `runner-at-base.sh` and the runner tools read your repository, its work branch and your tracker from it. Its schema is `load_project_setup` in [`crates/config/src/setup.rs`](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/config/src/setup.rs): six keys, each required.
+`.mintswarm/dogfood/project-setup.yaml` stands in for the project record while a session runs without a control plane. The session scripts, `runner-at-base.sh` and the runner tools read your repository, its work branch and your tracker from it. Its schema is `load_project_setup` in [`crates/config/src/setup.rs`](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/crates/config/src/setup.rs): six keys, each required.
 
 ```yaml
 project: widgets
@@ -351,7 +351,7 @@ decision_tracker: acme--widgets
 
 ### The config
 
-`.mintswarm/config.yaml` is the repository config every stage and script reads. Take mintswarm's own file at the tag, [`.mintswarm/config.yaml` at `v0.1.0-rc.1`](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/config.yaml), as the reference; its comments explain each key.
+`.mintswarm/config.yaml` is the repository config every stage and script reads. Take mintswarm's own file at the tag, [`.mintswarm/config.yaml` at `v0.1.0-rc.2`](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/.mintswarm/config.yaml), as the reference; its comments explain each key.
 
 - **Keep** the `tracker` and `pipeline` structure: the blocks and keys the reference has. The values are yours to choose; the points below say which to keep and which to replace, and the example below shows one choice.
 - **Keep the organisation issue fields at `source: field`:** `tracker.state` (`msw-state`), `tracker.plan_verdict` (`msw-plan`), `tracker.decomp_verdict` (`msw-decomp`), `tracker.short_title` (`msw-short-title`) and `tracker.fields.size` (`Effort`). Create them in your organisation (below).
@@ -514,7 +514,7 @@ Check the two files with the installed runner. It prints the trust and setup it 
 mintswarm-runner tool check config --config .mintswarm/config.yaml --setup .mintswarm/dogfood/project-setup.yaml
 ```
 
-It reports, as `activity:` findings, a gate whose command the runner's default activity rules do not classify; they know programs such as `make`, `bash`, `python3`, `git` and `cargo`, but not `npm`, `npx` or `node`, so start each gate's command with a program they know, as the `make` targets above do. The full list is [`defaults/activity/rules.yaml` at the tag](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/defaults/activity/rules.yaml).
+It reports, as `activity:` findings, a gate whose command the runner's default activity rules do not classify; they know programs such as `make`, `bash`, `python3`, `git` and `cargo`, but not `npm`, `npx` or `node`, so start each gate's command with a program they know, as the `make` targets above do. The full list is [`defaults/activity/rules.yaml` at the tag](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/defaults/activity/rules.yaml).
 
 ### Organisation and repository setup for the tracker
 
@@ -576,7 +576,7 @@ No job has a job-level condition that could leave it skipped, so no job ends `sk
 
 ### `mintswarm-glossary.yml`
 
-Its one job, `glossary`, runs on every PR. On a PR that is not from a `mintswarm-glossary/*` branch, its first step finds nothing to check, every later step is skipped and the job succeeds. On a glossary PR it checks that the change touches only `.mintswarm/glossary.yaml` or `.mintswarm/glossary/`, downloads `mintswarm-glossary` for the runner's architecture from the mintswarm release named in its `RELEASE_TAG` (`v0.1.0-rc.1`, written by the release), checks the archive's SHA-256, and runs `mintswarm-glossary check`.
+Its one job, `glossary`, runs on every PR. On a PR that is not from a `mintswarm-glossary/*` branch, its first step finds nothing to check, every later step is skipped and the job succeeds. On a glossary PR it checks that the change touches only `.mintswarm/glossary.yaml` or `.mintswarm/glossary/`, downloads `mintswarm-glossary` for the runner's architecture from the mintswarm release named in its `RELEASE_TAG` (`v0.1.0-rc.2`, written by the release), checks the archive's SHA-256, and runs `mintswarm-glossary check`.
 
 ### The checks the keeper requires
 
@@ -674,7 +674,7 @@ Replace `12345678` with the bee's installation id: in the organisation's setting
 
 `serve.yaml` also needs `secret_store.key`, the key-store entry the SecretStore's key is kept in, with `store`, `service` and `account`, such as `secret_store: { key: { store: secret-service, service: mintswarm-secret-store, account: acme-widgets } }`; or set `MINTSWARM_SECRET_STORE_KEY`, or its `_FILE` form, in the unit below, which gives the key itself. Without either, `serve` refuses to start, naming `secret_store.key`. The key, whether in the entry or in `MINTSWARM_SECRET_STORE_KEY`, is the base64 of exactly 32 random bytes, which `head -c 32 /dev/urandom | base64` makes. `serve` opens the SecretStore with it at start, and exits 1, naming `secret_store.key`, when the key cannot be read or does not decode to 32 bytes. [App roles and the secret_store settings](../architecture/authentication.md#app-roles-and-the-secret_store-settings) describes it.
 
-Keep `listen`, `--api-listen` and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
+Keep `listen`, `--api-listen` and `development_runner.listen` on loopback: nothing checks who calls them, and anyone who reaches the development runner can mint the project's tokens. The database password comes from `MINTSWARM_DATABASE_PASSWORD_FILE` in the unit below, so it is not in the file. [The settings](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/crates/server/README.md#the-settings) in `crates/server/README.md` lists every key.
 
 ### Load the Apps' keys into the SecretStore
 
@@ -713,7 +713,7 @@ MINTSWARM_DATABASE_PASSWORD_FILE=~/.config/mintswarm/acme/widgets/db-password \
 - Each run prints `set <name> version <uuid>`, never the key. Running it again only adds a newer version, so a failed or repeated run is safe to retry.
 - `serve` reads these entries once at start, in one transaction, before it binds anything: the keeper's when a project has a code repository or `apps.keeper` is set, and the bee's when `development_runner` is set. It reads no App key from a key store, and neither `MSW_APP_CONFIG` nor `MSW_KEEPER_CONFIG`; `token`, `comment` and the other subcommands that run without a database still do. So migrate and load the keys before you start `serve`.
 
-[Loading a secret with `secret set`](https://github.com/mintswarm/mintswarm/blob/master/crates/server/README.md#loading-a-secret-with-secret-set) in `crates/server/README.md` describes the command.
+[Loading a secret with `secret set`](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/crates/server/README.md#loading-a-secret-with-secret-set) in `crates/server/README.md` describes the command.
 
 ### The systemd user unit
 
@@ -726,7 +726,7 @@ After=network-online.target
 
 [Service]
 Environment=MINTSWARM_DATABASE_PASSWORD_FILE=%h/.config/mintswarm/acme/widgets/db-password
-ExecStart=%h/.local/lib/mintswarm/v0.1.0-rc.1/mintswarm-server serve \
+ExecStart=%h/.local/lib/mintswarm/v0.1.0-rc.2/mintswarm-server serve \
   --config %h/.config/mintswarm/acme/widgets/serve.yaml \
   --api-listen 127.0.0.1:8788 \
   --self-login acme-mintswarm-keeper[bot] \
@@ -825,7 +825,7 @@ cd ~/src/widgets && git switch main && git pull
 claude
 ```
 
-The session follows the session procedure, "Session procedure" in `.mintswarm/dogfood/github/README.md`, now in your own tree ([the same file at the tag](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/.mintswarm/dogfood/github/README.md#session-procedure)). It runs the procedure through the `msw-*` skills and dispatches the `msw-<stage>` agents you rendered. The procedure is written for mintswarm's own repository. Read each mintswarm value it names as yours:
+The session follows the session procedure, "Session procedure" in `.mintswarm/dogfood/github/README.md`, now in your own tree ([the same file at the tag](https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/.mintswarm/dogfood/github/README.md#session-procedure)). It runs the procedure through the `msw-*` skills and dispatches the `msw-<stage>` agents you rendered. The procedure is written for mintswarm's own repository. Read each mintswarm value it names as yours:
 
 | The procedure names | Read it as |
 | --- | --- |
@@ -844,7 +844,7 @@ The session follows the session procedure, "Session procedure" in `.mintswarm/do
 | `.github/workflows/glossary.yml` and the gates workflow | `.github/workflows/mintswarm-glossary.yml` and `.github/workflows/mintswarm-gates.yml` |
 | `AGENTS.md`, `CONTRIBUTING.md`, `docs/conventions/` in the merge triage's `work-branch.patch` | your own convention documents |
 | the repository setting that deletes head branches (`CONTRIBUTING.md`) | the same setting on your repository (section 4) |
-| `crates/server/README.md`, `crates/runner/src/tool/field.rs`, `crates/rules/src/render/decision.rs`, `docs/architecture/metrics.md`, `docs/architecture/tracker-corpus.md` | not in your tree: read them at `https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.1/<path>` |
+| `crates/server/README.md`, `crates/runner/src/tool/field.rs`, `crates/rules/src/render/decision.rs`, `docs/architecture/metrics.md`, `docs/architecture/tracker-corpus.md` | not in your tree: read them at `https://github.com/mintswarm/mintswarm/blob/v0.1.0-rc.2/<path>` |
 
 The procedure's mints, comments and other server calls run `runner-at-base.sh --server --head origin/main …` with `--repo acme/widgets`. The memory tools work once the session MCP's `runner_start` has run. Each stage is bound with
 
