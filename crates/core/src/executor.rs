@@ -24,7 +24,8 @@
 //! - **Expiry tick.** Every [`Timings::expiry_tick`], the first tick at once, it probes the
 //!   database with a `SELECT 1` of its own on the queue's pool ([`PgJobQueue::probe`]). It starts
 //!   with a lease grace owed, and owes one again whenever a probe fails, or an expiry pass fails
-//!   because the database could not be reached or did not answer. While one is owed, a
+//!   because the database could not be reached or did not answer, or over a failed or
+//!   server-ended connection. While one is owed, a
 //!   tick with a good probe tries the grace ([`PgJobQueue::lease_grace`]), which moves every
 //!   leased job's expiry to at least [`Timings::grace`] past the plane's clock, and runs no
 //!   expiry pass; a grace that fails stays owed and is tried on the next tick. Only a tick with a
@@ -92,6 +93,7 @@ use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_postgres::Config;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::queue::{PgJobQueue, PgJobQueueError};
@@ -873,14 +875,29 @@ async fn expiry_loop(shared: Arc<Shared>) {
 
 /// Whether `error` says the database could not be reached or did not answer, so that leases may
 /// have lapsed while their holders could not renew them: no connection from the pool, a missing
-/// answer, or a failed connection, which carries no SQLSTATE. A lock wait that ran out or a
-/// refused statement is an answer, and says nothing of an outage.
+/// answer, or a failed or server-ended connection. A lock wait that ran out or a refused
+/// statement is an answer, and says nothing of an outage.
 fn is_outage(error: &PgJobQueueError) -> bool {
     match error {
         PgJobQueueError::Pool(_) | PgJobQueueError::Unanswered(_) => true,
-        PgJobQueueError::Postgres(error) => error.code().is_none(),
+        PgJobQueueError::Postgres(error) => is_connection_lost(error.code()),
         _ => false,
     }
+}
+
+/// Whether a Postgres error of SQLSTATE `code` says the connection failed or the server ended
+/// it: no code, as for a broken socket, a connection exception (class `08`), or the server's
+/// shutdown, crash or start-up refusal (`57P01`, `57P02`, `57P03`).
+fn is_connection_lost(code: Option<&SqlState>) -> bool {
+    code.is_none_or(|code| {
+        code.code().starts_with("08")
+            || [
+                SqlState::ADMIN_SHUTDOWN,
+                SqlState::CRASH_SHUTDOWN,
+                SqlState::CANNOT_CONNECT_NOW,
+            ]
+            .contains(code)
+    })
 }
 
 /// One expiry pass: takes back every expired lease, reporting each exhausted job. A pass whose
@@ -924,7 +941,9 @@ async fn expiry_pass(shared: &Shared) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use super::{Step, Timings};
+    use tokio_postgres::error::SqlState;
+
+    use super::{Step, Timings, is_connection_lost};
 
     #[test]
     fn the_default_timings_are_the_documented_ones() {
@@ -959,6 +978,30 @@ mod tests {
             !code.contains("crate::plane"),
             "executor.rs imports crate::plane"
         );
+    }
+
+    /// A lost or server-ended connection is an outage; any other answer of the server is not.
+    #[test]
+    fn a_lost_or_server_ended_connection_is_an_outage() {
+        for code in [
+            None,
+            Some(&SqlState::CONNECTION_EXCEPTION),
+            Some(&SqlState::CONNECTION_FAILURE),
+            Some(&SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION),
+            Some(&SqlState::ADMIN_SHUTDOWN),
+            Some(&SqlState::CRASH_SHUTDOWN),
+            Some(&SqlState::CANNOT_CONNECT_NOW),
+        ] {
+            assert!(is_connection_lost(code), "{code:?}");
+        }
+        for code in [
+            &SqlState::LOCK_NOT_AVAILABLE,
+            &SqlState::QUERY_CANCELED,
+            &SqlState::UNIQUE_VIOLATION,
+            &SqlState::T_R_SERIALIZATION_FAILURE,
+        ] {
+            assert!(!is_connection_lost(Some(code)), "{code:?}");
+        }
     }
 
     #[test]
