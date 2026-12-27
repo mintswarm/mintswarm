@@ -344,9 +344,11 @@ fn a_location_names_its_code_repository_whatever_its_case() {
             assert_eq!(found.repository, REPO, "{locator} on {git_ref}");
         }
     }
-    assert!(record
-        .code_repository_of(&location("mintswarm/settings-home", "master", ""))
-        .is_none());
+    assert!(
+        record
+            .code_repository_of(&location("mintswarm/settings-home", "master", ""))
+            .is_none()
+    );
 }
 
 #[test]
