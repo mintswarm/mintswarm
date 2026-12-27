@@ -1,9 +1,10 @@
 //! The auth records' store in its caller's `PgTx`: the uniqueness rules of bindings, links and
 //! session token hashes, a session found by its token's hash with the token never stored, the
-//! auth.v1 names refused on write and on read and every value round-tripped, the link row lock's
-//! bounded wait, the single use of pre-sessions and host confirmations, accepted states, and no
-//! pre-session flow value in any error or `Debug` output; the static login tokens, unique by
-//! name and hash, revoked and removed, found through an identity's binding, with the token never
+//! auth.v1 names refused on write and on read and every value round-tripped, the broken link
+//! state refused by the link insert and update, the link row lock's bounded wait, the single
+//! use of pre-sessions and host confirmations, accepted states, and no pre-session flow value
+//! in any error or `Debug` output; the static login tokens, unique by name and hash, revoked
+//! and removed, found through an identity's binding, with the token never
 //! stored; the sessions of one identity, newest first, and a github session's admission facts;
 //! the device logins, consumed once, with their sealed code redacted, and a web device login's
 //! user code and verification URL; the pre-sessions' provider, their unlocked read and their
@@ -233,6 +234,20 @@ fn assert_conflict<T: std::fmt::Debug>(result: Result<T, AuthStoreError>, rule: 
     }
 }
 
+/// Asserts that `result` is [`AuthStoreError::Unwritable`] for the link state `name`.
+fn assert_unwritable<T: std::fmt::Debug>(result: Result<T, AuthStoreError>, name: &str) {
+    match result {
+        Err(AuthStoreError::Unwritable {
+            column,
+            name: got_name,
+        }) => {
+            assert_eq!(column, "github_links.state");
+            assert_eq!(got_name, name);
+        }
+        other => panic!("expected Unwritable for {name:?}, got {other:?}"),
+    }
+}
+
 /// Asserts that `result` is [`AuthStoreError::UnknownName`] for `column` and `name`.
 fn assert_unknown<T: std::fmt::Debug>(result: Result<T, AuthStoreError>, column: &str, name: &str) {
     match result {
@@ -430,6 +445,86 @@ async fn a_session_is_touched_and_revoked() {
     tx.commit().await.expect("the transaction commits");
 }
 
+/// Session `id` of `identity`, token `token`, admitted by `organisation` when one is given.
+fn admitted_session(id: &str, identity: &str, token: &[u8], organisation: Option<&str>) -> Session {
+    Session {
+        github: Some(GitHubSessionFacts {
+            user: GitHubUserId(7),
+            login: "user7".to_owned(),
+            organisation: organisation.map(str::to_owned),
+        }),
+        ..session(id, identity, token, "CLIENT_KIND_CLI")
+    }
+}
+
+#[tokio::test]
+async fn the_sessions_an_organisation_admitted_are_revoked_together() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-1", "identity-2"]).await;
+    let earlier = at(1_800_000_100);
+    let tx = begin(&pool).await;
+    for session in [
+        admitted_session("acme", "identity-1", b"token-acme", Some("acme")),
+        Session {
+            revoked_at: Some(earlier),
+            ..admitted_session(
+                "acme-revoked",
+                "identity-1",
+                b"token-acme-revoked",
+                Some("acme"),
+            )
+        },
+        admitted_session("globex", "identity-1", b"token-globex", Some("globex")),
+        admitted_session("login-list", "identity-1", b"token-login-list", None),
+        session(
+            "token-provider",
+            "identity-1",
+            b"token-provider",
+            "CLIENT_KIND_CLI",
+        ),
+        admitted_session("other-identity", "identity-2", b"token-other", Some("acme")),
+    ] {
+        sessions::insert(&tx, &session)
+            .await
+            .expect("the session is stored");
+    }
+    tx.commit().await.expect("the transaction commits");
+
+    let revoked_at = at(1_800_000_200);
+    let tx = begin(&pool).await;
+    let revoked = sessions::revoke_admitted_by(
+        &tx,
+        &IdentityId("identity-1".to_owned()),
+        "acme",
+        revoked_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked, 1);
+    let mut found = Vec::new();
+    for identity in ["identity-1", "identity-2"] {
+        for session in sessions::list_for_identity(&tx, &IdentityId(identity.to_owned()))
+            .await
+            .unwrap()
+        {
+            found.push((session.id.0, session.revoked_at));
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("acme".to_owned(), Some(revoked_at)),
+            ("acme-revoked".to_owned(), Some(earlier)),
+            ("globex".to_owned(), None),
+            ("login-list".to_owned(), None),
+            ("other-identity".to_owned(), None),
+            ("token-provider".to_owned(), None),
+        ]
+    );
+    tx.commit().await.expect("the transaction commits");
+}
+
 #[tokio::test]
 async fn an_unknown_enum_name_is_refused_on_write() {
     let (_db, pool, admin) = setup().await;
@@ -568,17 +663,23 @@ async fn every_enum_value_round_trips_through_the_store() {
     }
     assert_eq!(client_kinds, 3);
 
+    // Only the active and revoked states are written by insert; the broken state is refused,
+    // since only the broken-link transition writes it.
     let mut link_states = 0;
     for (value, github_user) in (1..).map_while(|n| LinkState::try_from(n).ok()).zip(100..) {
         let name = value.as_str_name();
         let id = format!("identity-{name}");
         identities::insert(&tx, &identity(&id)).await.unwrap();
         let stored = link(&id, github_user, name);
-        links::insert(&tx, &default_tenant(), &stored)
-            .await
-            .unwrap();
-        let found = links::find(&tx, &stored.identity).await.unwrap();
-        assert_eq!(found, Some(stored), "{name}");
+        let inserted = links::insert(&tx, &default_tenant(), &stored).await;
+        if value == LinkState::RefreshFailed {
+            assert_unwritable(inserted, name);
+            assert_eq!(links::find(&tx, &stored.identity).await.unwrap(), None);
+        } else {
+            inserted.unwrap();
+            let found = links::find(&tx, &stored.identity).await.unwrap();
+            assert_eq!(found, Some(stored), "{name}");
+        }
         link_states += 1;
     }
     assert_eq!(link_states, 3);
@@ -608,7 +709,11 @@ async fn a_link_and_an_action_record_update_and_a_link_deletes() {
     )
     .await
     .unwrap();
-    let mut changed = link("identity-1", 7, "LINK_STATE_REFRESH_FAILED");
+    assert_unwritable(
+        links::update(&tx, &link("identity-1", 7, "LINK_STATE_REFRESH_FAILED")).await,
+        "LINK_STATE_REFRESH_FAILED",
+    );
+    let mut changed = link("identity-1", 7, "LINK_STATE_REVOKED");
     changed.login = "renamed".to_owned();
     changed.authorised_at = at(1_800_001_000);
     assert!(links::update(&tx, &changed).await.unwrap());

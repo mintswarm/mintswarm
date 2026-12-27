@@ -49,6 +49,10 @@ const TOUCH: &str = "UPDATE mintswarm.sessions SET last_seen = $2::timestamptz W
 const REVOKE: &str = "UPDATE mintswarm.sessions \
      SET revoked_at = COALESCE(revoked_at, $2::timestamptz) WHERE id = $1::text";
 
+/// Revokes at `$3` identity `$1`'s unrevoked sessions that organisation `$2` admitted.
+const REVOKE_ADMITTED_BY: &str = "UPDATE mintswarm.sessions SET revoked_at = $3::timestamptz \
+     WHERE identity = $1::text AND admitted_organisation = $2::text AND revoked_at IS NULL";
+
 /// Adds `session`. Its client kind is checked before any statement is sent; a session with the
 /// same token hash is [`AuthStoreError::Conflict`] with
 /// [`Uniqueness::SessionToken`](super::Uniqueness::SessionToken).
@@ -126,6 +130,20 @@ pub async fn touch(tx: &PgTx, id: &SessionId, at: SystemTime) -> Result<bool, Au
 /// session.
 pub async fn revoke(tx: &PgTx, id: &SessionId, at: SystemTime) -> Result<bool, AuthStoreError> {
     Ok(tx.limited().execute(REVOKE, &[&id.0, &at]).await? == 1)
+}
+
+/// Revokes at `at` every unrevoked session of `identity` that `organisation` admitted, keeping
+/// each earlier revocation, and gives how many it revoked.
+pub async fn revoke_admitted_by(
+    tx: &PgTx,
+    identity: &IdentityId,
+    organisation: &str,
+    at: SystemTime,
+) -> Result<u64, AuthStoreError> {
+    Ok(tx
+        .limited()
+        .execute(REVOKE_ADMITTED_BY, &[&identity.0, &organisation, &at])
+        .await?)
 }
 
 /// The session of `row`, in the columns' order.

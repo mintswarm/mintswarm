@@ -106,10 +106,13 @@ pub(super) fn database_unavailable() -> Status {
 }
 
 /// The status of a failed auth store call: `UNAVAILABLE` for a failed transaction, `INTERNAL`
-/// for a record the store cannot read.
+/// for a record the store cannot read and for a link state it does not write.
 pub(super) fn store_status(error: &AuthStoreError) -> Status {
     match error {
         AuthStoreError::Tx(_) | AuthStoreError::LockTimeout => database_unavailable(),
+        AuthStoreError::Unwritable { .. } => {
+            Status::internal("an auth record state is not writable")
+        }
         AuthStoreError::UnknownName { .. }
         | AuthStoreError::Conflict(_)
         | AuthStoreError::Unrepresentable { .. }

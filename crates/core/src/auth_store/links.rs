@@ -4,10 +4,19 @@
 //!
 //! [`lock`] takes the link's row lock, `FOR UPDATE`, under a local lock wait of
 //! [`LINK_LOCK_WAIT`], and restores the [`PgTx`]'s own lock wait once the lock is held, so the
-//! transaction's later statements keep their bound.
+//! transaction's later statements keep their bound. [`lock_within`] takes it under a shorter
+//! wait, never a longer one.
+//!
+//! [`insert`] and [`update`] write only the states `active` and `revoked`, and refuse any other
+//! as [`AuthStoreError::Unwritable`]. The broken state, `refresh_failed`, is written only by
+//! the crate-private [`set_state`], which `mark_link_broken` alone calls, so no code outside
+//! this crate can write it.
+
+use std::time::Duration;
 
 use mintswarm_domain::auth::{GitHubLink, LinkStateName, SecretRef};
 use mintswarm_domain::ids::{GitHubUserId, IdentityId};
+use mintswarm_proto::auth::v1::LinkState;
 use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 
@@ -59,16 +68,21 @@ const UPDATE: &str = "UPDATE mintswarm.github_links SET github_user = $2::bigint
      login = $3::text, app_id = $4::bigint, token_ref = $5::text, \
      authorised_at = $6::timestamptz, state = $7::text WHERE identity = $1::text";
 
+/// Sets identity `$1`'s link's state to `$2`.
+const SET_STATE: &str =
+    "UPDATE mintswarm.github_links SET state = $2::text WHERE identity = $1::text";
+
 /// Deletes identity `$1`'s link.
 const DELETE: &str = "DELETE FROM mintswarm.github_links WHERE identity = $1::text";
 
-/// Adds `link` in `tenant`. Its state is checked before any statement is sent. A second link of
+/// Adds `link` in `tenant`. Its state is checked before any statement is sent: one other than
+/// `active` or `revoked` is [`AuthStoreError::Unwritable`]. A second link of
 /// the identity is [`AuthStoreError::Conflict`] with
 /// [`Uniqueness::LinkIdentity`](super::Uniqueness::LinkIdentity), and a link of a GitHub user
 /// already linked in the tenant with
 /// [`Uniqueness::LinkGitHubUser`](super::Uniqueness::LinkGitHubUser).
 pub async fn insert(tx: &PgTx, tenant: &TenantId, link: &GitHubLink) -> Result<(), AuthStoreError> {
-    names::link_state(&link.state.0)?;
+    writable_state(&link.state.0)?;
     let app_id = app_id(link.app_id)?;
     tx.limited()
         .execute(
@@ -113,9 +127,22 @@ pub async fn find_by_github_user(
 /// [`AuthStoreError::LockTimeout`], which aborts the transaction. Once the lock is held, the
 /// [`PgTx`]'s own lock wait applies again.
 pub async fn lock(tx: &PgTx, identity: &IdentityId) -> Result<Option<GitHubLink>, AuthStoreError> {
+    lock_within(tx, identity, LINK_LOCK_WAIT).await
+}
+
+/// The link of `identity` with its row locked until the transaction ends, if there is one,
+/// waiting for the lock at most `wait`, capped at [`LINK_LOCK_WAIT`].
+///
+/// A wait that runs out fails as [`AuthStoreError::LockTimeout`], which aborts the transaction.
+/// Once the lock is held, the [`PgTx`]'s own lock wait applies again.
+pub async fn lock_within(
+    tx: &PgTx,
+    identity: &IdentityId,
+    wait: Duration,
+) -> Result<Option<GitHubLink>, AuthStoreError> {
     let limited = tx.limited();
     limited
-        .execute(sql::LOCK_TIMEOUT, &[&millis(LINK_LOCK_WAIT)])
+        .execute(sql::LOCK_TIMEOUT, &[&millis(wait.min(LINK_LOCK_WAIT))])
         .await?;
     let row = limited
         .query_opt(LOCK, &[&identity.0])
@@ -129,9 +156,10 @@ pub async fn lock(tx: &PgTx, identity: &IdentityId) -> Result<Option<GitHubLink>
 }
 
 /// Updates the link of `link.identity` to `link`, its tenant kept; false when the identity has
-/// no link. Its state is checked before any statement is sent.
+/// no link. Its state is checked before any statement is sent: one other than `active` or
+/// `revoked` is [`AuthStoreError::Unwritable`].
 pub async fn update(tx: &PgTx, link: &GitHubLink) -> Result<bool, AuthStoreError> {
-    names::link_state(&link.state.0)?;
+    writable_state(&link.state.0)?;
     let app_id = app_id(link.app_id)?;
     let updated = tx
         .limited()
@@ -151,9 +179,36 @@ pub async fn update(tx: &PgTx, link: &GitHubLink) -> Result<bool, AuthStoreError
     Ok(updated == 1)
 }
 
+/// Sets the state of `identity`'s link to `state`, whatever it is; false when the identity has
+/// no link. Only `mark_link_broken` calls it, for the broken-link transition.
+pub(crate) async fn set_state(
+    tx: &PgTx,
+    identity: &IdentityId,
+    state: LinkState,
+) -> Result<bool, AuthStoreError> {
+    let updated = tx
+        .limited()
+        .execute(SET_STATE, &[&identity.0, &state.as_str_name()])
+        .await?;
+    Ok(updated == 1)
+}
+
 /// Deletes the link of `identity`; false when it has none.
 pub async fn delete(tx: &PgTx, identity: &IdentityId) -> Result<bool, AuthStoreError> {
     Ok(tx.limited().execute(DELETE, &[&identity.0]).await? == 1)
+}
+
+/// Checks that `state` is an auth.v1 link state that [`insert`] and [`update`] write: `active`
+/// or `revoked`. The broken state is [`AuthStoreError::Unwritable`]: only [`set_state`] writes
+/// it.
+fn writable_state(state: &str) -> Result<(), AuthStoreError> {
+    match names::link_state(state)? {
+        LinkState::Active | LinkState::Revoked => Ok(()),
+        _ => Err(AuthStoreError::Unwritable {
+            column: names::LINK_STATE,
+            name: state.to_owned(),
+        }),
+    }
 }
 
 /// A lock wait that ran out is [`AuthStoreError::LockTimeout`]; anything else as
