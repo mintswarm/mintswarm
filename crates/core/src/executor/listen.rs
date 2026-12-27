@@ -2,7 +2,9 @@
 //! The executor, the assigner and the runner link listen on [`QUEUE_CHANNEL`], which a locking
 //! transaction of the queue notifies before it commits (A3 of #753), unless it is a take that
 //! granted nothing; the job-log follower listens on the job log's
-//! [`CHANNEL`](crate::job_log::CHANNEL). Polling is the fallback: a lost notification only
+//! [`CHANNEL`](crate::job_log::CHANNEL); the runner link's directive feeds listen on
+//! [`RUNNER_DIRECTIVE_CHANNEL`], which a transaction that issued a runner directive notifies.
+//! Polling is the fallback: a lost notification only
 //! delays a pass until the next poll.
 //!
 //! The connect, its startup exchange included, and the `LISTEN` statement each wait for their
@@ -26,6 +28,10 @@ mod unanswered_test;
 /// The channel the job queue's locking transactions notify when they commit, all but a take that
 /// granted nothing.
 pub const QUEUE_CHANNEL: &str = "msw_jobs";
+
+/// The channel a transaction that issued a runner directive notifies, on any commit; the runner
+/// link's directive feeds listen on it.
+pub const RUNNER_DIRECTIVE_CHANNEL: &str = "msw_directives";
 
 /// Why the notification connection ended.
 #[derive(Debug, thiserror::Error)]

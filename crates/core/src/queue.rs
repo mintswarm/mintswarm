@@ -54,6 +54,11 @@
 //!   queue state. They stamp
 //!   `last_seen` with `statement_timestamp()`, and notify `msw_jobs` only when an input of `fits`
 //!   changed or the runner was not live before.
+//! - **Runner directives.** `runner_directives.rs` issues a runner directive into
+//!   `mintswarm.directives` in the caller's locked transaction, which also notifies
+//!   `msw_directives`. The feed's `sent_at` stamp and a receipt's settle are lock-free single-row
+//!   statements, as presence is, since a directive is not queue state either. Settled directives
+//!   stay: the table is outside the live-only rule.
 //!
 //! - **Lock-free reads.** [`JobReads`] serves the Control API's job, budget, stage-run and
 //!   directive reads. Each call runs in one [`Snapshot`], a read-only snapshot that takes no
@@ -81,6 +86,9 @@ mod postgres;
 mod presence;
 mod review_requests;
 mod rows;
+mod runner_directives;
+#[cfg(all(test, feature = "pg-tests"))]
+mod runner_directives_test;
 #[cfg(all(test, feature = "pg-tests"))]
 mod single_test;
 mod sql;
@@ -123,6 +131,7 @@ pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
 pub use review_requests::OpenReviewRequest;
 pub(crate) use rows::{capabilities_json, holder_text};
+pub use runner_directives::{RunnerDirectiveDelivery, RunnerReceiptSettled};
 pub(crate) use sql::tracker_repository;
 pub(crate) use transaction::{Attempts, HeldJob, ItemJobs};
 

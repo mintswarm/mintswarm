@@ -25,15 +25,24 @@
 //! - **Heartbeat** renews every held attempt with [`JobQueue::renew`], then writes presence. No
 //!   presence field can stop the renewal: an unreadable `throttled_until` is stored as throttled
 //!   and listed, and a failed presence write is reported in the answer.
+//! - **Directives** are fed per runner by a [`RunnerDirectiveFeed`] from
+//!   [`RunnerLink::directive_feed`]: first the runner's unsettled directives, then each new one as
+//!   its issuing transaction commits, each once per feed. A notification on `msw_directives`,
+//!   which a transaction that issued a directive sends on commit, wakes every open feed of the
+//!   link through a second listener, and the poll is the fallback when one is lost.
+//!   [`RunnerLink::settle_directive`] settles a directive with its receipt's disposition, once: a
+//!   replay, or a later receipt, changes nothing. [`RunnerLink::directive_delivery`] reads a
+//!   directive as delivered only once a receipt settled it.
 //!
-//! Dropping the [`RunnerLink`] aborts its listener.
+//! Dropping the [`RunnerLink`] aborts both its listeners, the queue's and the directives', and a
+//! feed still open after that is woken only by its poll.
 
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
-use mintswarm_domain::ids::{AttemptId, Fence, JobId, LeaseEpoch, RunnerId};
+use mintswarm_domain::ids::{AttemptId, DirectiveId, Fence, JobId, LeaseEpoch, RunnerId};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_proto::job::assignment::work_from_payload;
 use mintswarm_proto::job::queue::{Fenced, Holder, JobQueue, RetrySettings, TakeFilter, Taken};
@@ -41,7 +50,8 @@ use mintswarm_proto::job::v1::Executor;
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::assignment::Work;
 use mintswarm_proto::runner::v1::{
-    Assignment, AttemptOutcomeKind, Heartbeat, Hello, Lease, RunnerMode, RunnerState,
+    Assignment, AttemptOutcomeKind, DirectiveReceipt, Heartbeat, Hello, Lease, RunnerMode,
+    RunnerState,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -53,12 +63,19 @@ use crate::blob::{BlobStore, PgBlobError, PgBlobs, PutError, Refusal};
 use crate::executor::listen;
 use crate::job_log::{PgJobLog, PgJobLogError};
 use crate::permissions::PgItemRules;
-use crate::queue::{PgJobQueue, PgJobQueueError, PresenceWritten, capabilities_json};
+use crate::queue::{
+    PgJobQueue, PgJobQueueError, PresenceWritten, RunnerDirectiveDelivery, RunnerReceiptSettled,
+    capabilities_json,
+};
 use crate::registry::{PgRegistry, RegistryError, RunnerRegistration};
 
+mod directive_feed;
+#[cfg(all(test, feature = "pg-tests"))]
+mod directive_feed_test;
 mod ingest;
 mod permission;
 
+pub use directive_feed::RunnerDirectiveFeed;
 pub use ingest::{EventError, FailedEvent, Ingested, NeedBlobs, ObservedEvent, RecordMeta};
 pub use permission::{
     BlobGetRefusal, BlobGot, POLICY_MEDIA_TYPE, PermissionRefusal, PermissionReply,
@@ -204,6 +221,9 @@ pub enum RunnerLinkError {
     /// The blob store failed.
     #[error("the blob store failed")]
     Blob(#[source] PgBlobError),
+    /// A runner directive's stored body does not decode; its feed skips it from then on.
+    #[error("runner directive {} does not decode", .0.0)]
+    UndecodableRunnerDirective(DirectiveId),
 }
 
 impl RunnerLinkError {
@@ -222,8 +242,8 @@ impl RunnerLinkError {
 /// What a runner link reports.
 #[derive(Debug)]
 pub enum LinkReport<'a> {
-    /// The notification connection failed or got no answer;
-    /// waiting claims poll until it is open again.
+    /// A notification connection, the queue's or the directives', failed or got no answer;
+    /// waiting claims and open directive feeds poll until it is open again.
     ListenFailed(&'a listen::ListenError),
     /// A claimed job's payload gave no work, so its attempt failed.
     Undecodable {
@@ -265,6 +285,7 @@ pub struct RunnerLink {
     settings: LinkSettings,
     retries: RetrySettings,
     wake: Arc<Notify>,
+    directive_wake: Arc<Notify>,
     report: Arc<dyn Fn(&LinkReport<'_>) + Send + Sync>,
     _tasks: JoinSet<()>,
 }
@@ -281,7 +302,8 @@ impl std::fmt::Debug for RunnerLink {
 impl RunnerLink {
     /// Starts a link on `queue` for the plane instance `instance`, with `settings`, failing an
     /// undecodable claimed job under `retries`. It listens for `NOTIFY msw_jobs` on a connection
-    /// of its own to the database of `listen`, and wakes every waiting claim on each. Every
+    /// of its own to the database of `listen`, and wakes every waiting claim on each, and for
+    /// `NOTIFY msw_directives` on another, and wakes every open directive feed on each. Every
     /// failure it does not return is given to `report`.
     pub fn start(
         queue: PgJobQueue,
@@ -294,7 +316,28 @@ impl RunnerLink {
         let report: Arc<dyn Fn(&LinkReport<'_>) + Send + Sync> = Arc::new(report);
         let wake = Arc::new(Notify::new());
         let heard = Arc::new(Notify::new());
+        let directive_wake = Arc::new(Notify::new());
+        let directive_heard = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
+        tasks.spawn(listen::listen(
+            listen.clone(),
+            listen::RUNNER_DIRECTIVE_CHANNEL,
+            Arc::clone(&directive_heard),
+            settings.poll,
+            {
+                let report = Arc::clone(&report);
+                move |error: &listen::ListenError| report(&LinkReport::ListenFailed(error))
+            },
+        ));
+        tasks.spawn({
+            let directive_wake = Arc::clone(&directive_wake);
+            async move {
+                loop {
+                    directive_heard.notified().await;
+                    directive_wake.notify_waiters();
+                }
+            }
+        });
         tasks.spawn(listen::listen(
             listen,
             listen::QUEUE_CHANNEL,
@@ -324,6 +367,7 @@ impl RunnerLink {
             settings,
             retries,
             wake,
+            directive_wake,
             report,
             _tasks: tasks,
         }
@@ -436,6 +480,50 @@ impl RunnerLink {
             }
             Some(registration) => Ok(registration),
         }
+    }
+
+    /// A feed of `runner`'s directives, which yields its unsettled ones first and then each new
+    /// one as its issuing transaction commits, each once per feed, woken by this link's directive
+    /// listener and at least every poll. [`RunnerLinkError::UnknownRunner`] or
+    /// [`RunnerLinkError::Revoked`] before a feed opens.
+    pub async fn directive_feed(
+        &self,
+        runner: &RunnerId,
+    ) -> Result<RunnerDirectiveFeed, RunnerLinkError> {
+        self.admitted(runner).await?;
+        Ok(RunnerDirectiveFeed::new(
+            self.queue.clone(),
+            Arc::clone(&self.directive_wake),
+            self.settings.poll,
+            runner.clone(),
+        ))
+    }
+
+    /// Settles `runner`'s directive that `receipt` names with the receipt's disposition, unless
+    /// a receipt settled it already, and answers which: a replay, or a later receipt with another
+    /// disposition, changes nothing, and a directive the runner was never issued is
+    /// [`RunnerReceiptSettled::Unknown`]. An unspecified or unknown disposition is
+    /// [`PgJobQueueError::OutOfRange`], with nothing written. [`RunnerLinkError::UnknownRunner`]
+    /// or [`RunnerLinkError::Revoked`] before anything is written.
+    pub async fn settle_directive(
+        &self,
+        runner: &RunnerId,
+        receipt: &DirectiveReceipt,
+    ) -> Result<RunnerReceiptSettled, RunnerLinkError> {
+        self.admitted(runner).await?;
+        Ok(self.queue.settle_runner_directive(runner, receipt).await?)
+    }
+
+    /// How `runner`'s directive `id` stands for its delivery: delivered only once a receipt
+    /// settled it, whether a feed handed it to a stream or not; `None` when the runner has no
+    /// such directive. [`RunnerLinkError::UnknownRunner`] or [`RunnerLinkError::Revoked`] first.
+    pub async fn directive_delivery(
+        &self,
+        runner: &RunnerId,
+        id: &DirectiveId,
+    ) -> Result<Option<RunnerDirectiveDelivery>, RunnerLinkError> {
+        self.admitted(runner).await?;
+        Ok(self.queue.runner_directive_delivery(runner, id).await?)
     }
 
     /// Stores `bytes` under `sha256` for `runner`, once the blob store's check accepts them; a
