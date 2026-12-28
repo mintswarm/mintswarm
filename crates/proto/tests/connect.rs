@@ -21,7 +21,7 @@ use mintswarm_proto::runner::v1::{
     CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult, CommitParameters,
     ConnectRequest, ConnectResponse, Credential, CredentialDenialReason, CredentialFence,
     CredentialRequest, CredentialResponse, CredentialTarget, Denied, Directive, EventBatch,
-    FetchBinding, GateCommand, GatesParameters, GoAway, GoAwayReason, Goodbye, GoodbyeReason,
+    FetchBinding, FieldBinding, GateCommand, GatesParameters, GoAway, GoAwayReason, Goodbye, GoodbyeReason,
     Harness, HeadPushed, HeadRecorded, Heartbeat, HeartbeatAck, HeldAttempt, Hello, HelloAccepted,
     HelloAck, HelloRejected, HelloRejectionStatus, HelloRepository, InputRef, KeepRoundKind,
     KeepRoundParameters, LandingFactsParameters, Lease, LeaseState, LoadSummary, LocationRole,
@@ -32,13 +32,13 @@ use mintswarm_proto::runner::v1::{
     QuestionRecommendation, QuestionSetAcknowledgement, QuestionSetOpened, QuestionSetRefusal,
     QuestionSetRefused, QuestionSetRequest, QuestionSetViolation, QuestionShape, Reauthenticate,
     Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
-    StepJob, StepKind, SuspendReason, Telemetry, assignment, claim_result, connect_request,
+    StepJob, StepKind, SuspendReason, Telemetry, TrackerBinding, assignment, claim_result, connect_request,
     connect_response, credential_request, credential_response, credential_target, directive,
-    hello_ack, lease_state, permission_change_file, probe_result, question_set_acknowledgement,
+    field_binding, hello_ack, lease_state, permission_change_file, probe_result, question_set_acknowledgement,
     step_job, usage,
 };
 use prost::Message;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn at(seconds: i64) -> Option<mintswarm_proto::prost_types::Timestamp> {
     Some(mintswarm_proto::prost_types::Timestamp { seconds, nanos: 0 })
@@ -149,6 +149,31 @@ fn heartbeat() -> Heartbeat {
     }
 }
 
+/// A tracker binding with one field-mode entry, `size`, and one labels-mode
+/// entry, `priority`.
+fn tracker_binding() -> TrackerBinding {
+    TrackerBinding {
+        tracker_key: "mintswarm".to_owned(),
+        mapping_name: "default".to_owned(),
+        fields: HashMap::from([
+            (
+                "size".to_owned(),
+                FieldBinding {
+                    mode: Some(field_binding::Mode::Field(field_binding::Field {
+                        id: "IFSS_kwDO1".to_owned(),
+                    })),
+                },
+            ),
+            (
+                "priority".to_owned(),
+                FieldBinding {
+                    mode: Some(field_binding::Mode::Labels(field_binding::Labels {})),
+                },
+            ),
+        ]),
+    }
+}
+
 /// A stage assignment that resumes from a checkpoint.
 fn stage_assignment() -> Assignment {
     Assignment {
@@ -177,6 +202,7 @@ fn stage_assignment() -> Assignment {
                 effect: ItemRuleEffect::Allow.into(),
                 message: None,
             }],
+            tracker: Some(tracker_binding()),
         })),
         lease: Some(Lease {
             epoch: 4,
@@ -210,6 +236,7 @@ fn step_assignment() -> Assignment {
             head: Some("56".repeat(20)),
             inputs: Vec::new(),
             parameters: Some(step_job::Parameters::Gates(gates_parameters())),
+            tracker: Some(tracker_binding()),
         })),
         lease: Some(Lease {
             epoch: 1,
@@ -245,6 +272,7 @@ fn step_jobs() -> Vec<StepJob> {
             size: 1,
         }],
         parameters: Some(parameters),
+        tracker: None,
     };
     vec![
         job(
@@ -1739,6 +1767,7 @@ fn step_jobs_carry_one_parameters_case_each() {
         head,
         inputs,
         parameters,
+        tracker,
     } = step_jobs().remove(0);
     assert_eq!(
         (job_id.as_str(), attempt_id.as_str()),
@@ -1762,6 +1791,93 @@ fn step_jobs_carry_one_parameters_case_each() {
     assert_eq!(branch, "mintswarm/467-runner-protos");
     assert_eq!(work_branch, "master");
     assert_eq!(expected_remote_head.map(|head| head.len()), Some(40));
+    assert_eq!(tracker, None);
+}
+
+#[test]
+fn tracker_binding_has_the_key_the_mapping_and_each_fields_mode() {
+    // The exact field lists leave no room for a mapping section or a
+    // settings commit.
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.TrackerBinding"),
+        ["tracker_key", "mapping_name", "fields"]
+    );
+    let fields = message("TrackerBinding")
+        .get_field_by_name("fields")
+        .expect("TrackerBinding has fields");
+    assert!(fields.is_map());
+    let prost_reflect::Kind::Message(entry) = fields.kind() else {
+        panic!("fields is a map");
+    };
+    assert_eq!(
+        message_type(&entry.map_entry_value_field()),
+        "mintswarm.runner.v1.FieldBinding"
+    );
+
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.FieldBinding"),
+        ["field", "labels"]
+    );
+    assert_eq!(
+        oneof_cases("mintswarm.runner.v1.FieldBinding", "mode"),
+        ["field", "labels"]
+    );
+    assert_eq!(fields_of("mintswarm.runner.v1.FieldBinding.Field"), ["id"]);
+    assert!(fields_of("mintswarm.runner.v1.FieldBinding.Labels").is_empty());
+
+    for job in ["StageJob", "StepJob"] {
+        let tracker = message(job)
+            .get_field_by_name("tracker")
+            .unwrap_or_else(|| panic!("{job} has tracker"));
+        assert!(!tracker.is_list() && !tracker.is_map());
+        assert!(tracker.containing_oneof().is_none());
+        assert_eq!(message_type(&tracker), "mintswarm.runner.v1.TrackerBinding");
+    }
+}
+
+/// The mode of the entry `name` of `binding`.
+fn mode_of<'binding>(
+    binding: &'binding TrackerBinding,
+    name: &str,
+) -> &'binding field_binding::Mode {
+    binding
+        .fields
+        .get(name)
+        .and_then(|entry| entry.mode.as_ref())
+        .unwrap_or_else(|| panic!("the binding has a mode for {name}"))
+}
+
+/// The decoded binding holds `size` in field mode with its id, and
+/// `priority` in labels mode.
+fn assert_binding_modes(binding: Option<&TrackerBinding>) {
+    let binding = binding.expect("the decoded job has a binding");
+    assert_eq!(
+        mode_of(binding, "size"),
+        &field_binding::Mode::Field(field_binding::Field {
+            id: "IFSS_kwDO1".to_owned(),
+        })
+    );
+    assert_eq!(
+        mode_of(binding, "priority"),
+        &field_binding::Mode::Labels(field_binding::Labels {})
+    );
+}
+
+#[test]
+fn stage_and_step_jobs_with_a_tracker_binding_encode_and_decode_equal() {
+    let Some(assignment::Work::Stage(stage)) = stage_assignment().work else {
+        panic!("the stage assignment holds a stage job");
+    };
+    let decoded = StageJob::decode(stage.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, stage);
+    assert_binding_modes(decoded.tracker.as_ref());
+
+    let Some(assignment::Work::Step(step)) = step_assignment().work else {
+        panic!("the step assignment holds a step job");
+    };
+    let decoded = StepJob::decode(step.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, step);
+    assert_binding_modes(decoded.tracker.as_ref());
 }
 
 #[test]
