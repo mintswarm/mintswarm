@@ -35,9 +35,14 @@
 //! 8. reads, for each distinct issue of those runs, the item once through [`item::base_config`]
 //!    at `--base` and [`item::read`] with `MSW_TOKEN`;
 //! 9. builds every run's spans with [`run_facts::build`], encodes them all with
-//!    [`otlp::encode_line`], then appends them through [`journal::append`], and prints `<run id>
-//!    closed <run span id>` for a started run and `<run id> reconstructed <run span id>` for one
-//!    without a started record.
+//!    [`otlp::encode_line`], then appends them through [`journal::append`], each run's phase,
+//!    turn and tool-call spans first and its `stage_run` span last, and prints `<run id> closed
+//!    <run span id>` for a started run and `<run id> reconstructed <run span id>` for one without
+//!    a started record.
+//!
+//! The `stage_run` span is what marks a run as ended, so it is written last: an append that
+//! fails partway leaves the run unended, and the next sweep writes its spans again with the same
+//! ids, which deduplication on read absorbs.
 //!
 //! **Skips.** A run without a started record from a foreign project directory, and one with no
 //! label and an agent type that names no stage (an `Explore` or `general-purpose` subagent),
@@ -318,11 +323,15 @@ fn encode(
     };
     let facts = run_facts::build(&candidate.harvest, &inputs)
         .map_err(|e| format!("cannot build the spans: {e}"))?;
-    let lines = facts
+    let mut lines = facts
         .iter()
         .map(|fact| otlp::encode_line(fact, origin))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("cannot encode a span: {e}"))?;
+    // The stage-run span, first as built, marks the run as ended: write it after its children.
+    if !lines.is_empty() {
+        lines.rotate_left(1);
+    }
     let span = facts
         .first()
         .map(|fact| fact.span_id().to_string())

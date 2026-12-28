@@ -636,8 +636,17 @@ async fn a_started_run_without_an_end_is_closed_with_an_unknown_outcome() {
     let run = run_of(&facts, "agent1");
     assert_eq!(
         ran.stdout,
-        format!("agent1 closed {}\n", facts[1].span_id())
+        format!("agent1 closed {}\n", facts.last().unwrap().span_id())
     );
+    // The children first, the stage-run span that marks the run as ended last.
+    assert_eq!(facts.len(), 1 + 5 + 1);
+    assert!(matches!(facts[0], Fact::StageRunStarted(_)));
+    assert!(
+        facts[1..6]
+            .iter()
+            .all(|fact| !matches!(fact, Fact::StageRun(_)))
+    );
+    assert!(matches!(facts[6], Fact::StageRun(_)));
     assert_eq!(run.attributes.outcome, RunOutcome::Unknown);
     assert_eq!(
         run.attributes.provenance.gaps,
@@ -657,7 +666,8 @@ async fn a_started_run_without_an_end_is_closed_with_an_unknown_outcome() {
     assert_eq!(run.end, nanos(10, 5));
     assert_eq!(run.attributes.result.questions, None);
     // The OTLP span status is UNSET: the line has no status member.
-    let line = &setup.raw_lines()[1];
+    let raw = setup.raw_lines();
+    let line = raw.last().unwrap();
     let value: Value = serde_json::from_str(line).unwrap();
     let span = value
         .pointer("/resourceSpans/0/scopeSpans/0/spans/0")
@@ -687,7 +697,10 @@ async fn a_labelled_run_without_a_started_record_is_reconstructed() {
     let run = run_of(&facts, "planrun");
     assert_eq!(
         ran.stdout,
-        format!("planrun reconstructed {}\n", facts[0].span_id())
+        format!(
+            "planrun reconstructed {}\n",
+            facts.last().unwrap().span_id()
+        )
     );
     assert_eq!(run.attributes.run.stage, Stage::Plan);
     assert_eq!(run.attributes.run.round, 0);
@@ -835,11 +848,22 @@ async fn swept_spans_carry_the_ids_end_derives() {
     assert_eq!(printed(&ran), strings(&["started", "unstarted"]));
 
     let (live_lines, swept_lines) = (setup.raw_lines_in(&live), setup.raw_lines_in(&swept));
-    let (live_ids, swept_ids) = (span_ids(&live_lines), span_ids(&swept_lines));
+    let (mut live_ids, mut swept_ids) = (span_ids(&live_lines), span_ids(&swept_lines));
     // A run span, a phase, two turns and two tool calls per run.
     assert_eq!(live_ids.len(), 12);
+    // end writes the run span first, the sweep last; the ids are the same.
+    live_ids.sort();
+    swept_ids.sort();
     assert_eq!(live_ids, swept_ids);
     let (live_facts, swept_facts) = (setup.facts_in(&live), setup.facts_in(&swept));
+    // Each swept run's stage-run span follows its five child spans.
+    let run_lines: Vec<usize> = swept_facts
+        .iter()
+        .enumerate()
+        .filter(|(_, fact)| matches!(fact, Fact::StageRun(_)))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(run_lines, [6, 12]);
     for id in ["started", "unstarted"] {
         let (live_run, swept_run) = (run_of(&live_facts, id), run_of(&swept_facts, id));
         assert_eq!(live_run.attributes.provenance.kind, ProvenanceKind::Live);
@@ -948,4 +972,39 @@ async fn refusals() {
     assert_eq!(ran.code, 2, "{ran:?}");
     assert!(ran.stderr.starts_with("fact sweep: "), "{}", ran.stderr);
     assert!(ran.stdout.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_agent_id_under_two_sessions_is_skipped() {
+    let responder = Responder::start().await;
+    let setup = Setup::new(&responder.base);
+    responder.reply(200, issue());
+    let path = setup.transcript(
+        "twice",
+        &transcript(10, "Go."),
+        "msw-plan",
+        Some("plan:534"),
+    );
+    let other = path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .with_file_name("session-2")
+        .join("subagents");
+    fs::create_dir_all(&other).unwrap();
+    for name in ["agent-twice.jsonl", "agent-twice.meta.json"] {
+        fs::copy(path.with_file_name(name), other.join(name)).unwrap();
+    }
+    let ran = setup.sweep(after(12, 0, 0)).await;
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    let skipped: Vec<&str> = ran.stderr.lines().collect();
+    assert_eq!(skipped.len(), 1, "{}", ran.stderr);
+    assert!(
+        skipped[0].starts_with("fact sweep: twice: skipped "),
+        "{}",
+        ran.stderr
+    );
+    assert!(setup.raw_lines().is_empty());
+    assert!(responder.requests().is_empty());
 }
