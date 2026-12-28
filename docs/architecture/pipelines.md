@@ -151,7 +151,7 @@ No string reads as two forms:
 The pipeline language has one list of reserved words, kept in code in [`crates/domain/src/pipeline/reserved.rs`](../../crates/domain/src/pipeline/reserved.rs), its single source. The loader refuses each one at phase 2 ([The `check` tool](#the-check-tool)) as an entry name (an agent, a kind, an action or a pipeline) and as an `as:` name. The list holds:
 
 - **Control and state words:** `do_step`, `skip`, `skip_to`, `restart`, `exit`, `stop`, `rematch`, `reset` and `default`. `default` is a routing key and never an outcome.
-- **Built-in actions,** the catalogue of the [#952](https://github.com/mintswarm/mintswarm/issues/952) design, which includes `post_review`, with `add_label`, planned in [#1418](https://github.com/mintswarm/mintswarm/issues/1418) ([Built-in actions](#built-in-actions)): `add_label`, `assign`, `await_children`, `build_package`, `check_external_steps`, `check_review`, `check_verdict`, `close_issue`, `commit`, `decomposition_floor`, `escalate`, `file_tickets`, `index_corpus`, `land_glossary`, `landing_floor`, `mark_pr_ready`, `merge`, `merge_work_branch`, `open_draft_pr`, `plan_floor`, `post_comment`, `post_review`, `propose_glossary`, `publish`, `push`, `record_decisions`, `release_assignments`, `request_review`, `resolve_threads` and `set_issue_type`.
+- **Built-in actions,** the catalogue of the [#952](https://github.com/mintswarm/mintswarm/issues/952) design, which includes `post_review`, with `add_label`, planned in [#1418](https://github.com/mintswarm/mintswarm/issues/1418) ([Built-in actions](#built-in-actions)): `add_label`, `assign`, `await_children`, `await_event` (planned, [#2409](https://github.com/mintswarm/mintswarm/issues/2409)), `build_package`, `check_external_steps`, `check_review`, `check_verdict`, `close_issue`, `commit`, `decomposition_floor`, `escalate`, `file_tickets`, `index_corpus`, `land_glossary`, `landing_floor`, `mark_pr_ready`, `merge`, `merge_work_branch`, `open_draft_pr`, `plan_floor`, `post_comment`, `post_review`, `propose_glossary`, `publish`, `push`, `record_decisions`, `release_assignments`, `request_review`, `resolve_threads` and `set_issue_type`.
 - **Built-in kinds,** the data-only artefact kinds: `access_request`, `address_data`, `analysis_data`, `approval_package`, `approval_record`, `assumptions`, `candidate`, `decomposition_data`, `design_data`, `floor_record`, `gate_report`, `glossary_changes`, `plan_data`, `pr_ref`, `questions`, `refusal`, `result`, `review_result`, `steer`, `ticket_refs` and `verdict`.
 - **Providers** ([6.5](#65-binding-and-definite-assignment)): `issue`, `glossary`, `ancestor_decisions`, `tenets`, `memories`, `corpus_seed`, `memory_index`, `pr_diff`, `pr_delta`, `kept_rounds`, `comment`, `previous_run` and `origin_run`, and `refusal`, which shares its name with the built-in kind listed above.
 - **Provided kinds,** the kinds a provider supplies that no artefact kind registers: `decisions`, which `ancestor_decisions` supplies, and `corpus_seed`, `glossary`, `issue`, `kept_rounds`, `memories`, `memory_index`, `pr_delta`, `pr_diff` and `tenets`, which share their names with their providers.
@@ -183,7 +183,7 @@ Every position that takes more than one form names what tells its forms apart, s
 | Output declaration | A string is a kind. A mapping has `kind` and at most one of `optional` and `required_when`, plus `from` (an artefact reference) on a sequence's outputs. |
 | Kind `frontmatter` | A mapping with exactly one key, `builtin` (a built-in data-only kind) or `schema` (a file reference). |
 | Evidence `subject` | A string names one of the action's inputs. A mapping is a provider `{ provided: <name> }`. |
-| Call arguments, built-ins included | `params` holds only load-time values (strings, action names, `$setting.<path>` references, and an integer at a built-in's threshold parameter), and `with` holds only input bindings. The one-key shorthand `{ <action>: { … } }` is refused. |
+| Call arguments, built-ins included | `params` holds only load-time values (strings, action names, `$setting.<path>` references, an integer at a built-in's threshold parameter, and a list of event names at `await_event`'s `events` parameter, planned with [#2409](https://github.com/mintswarm/mintswarm/issues/2409)), and `with` holds only input bindings. The one-key shorthand `{ <action>: { … } }` is refused. |
 | Trigger | Exactly one of `issue`, `comment` and `pr`, beside optional `limit` and `concurrency`. A `comment` trigger's subject is exactly one of the keys `issue` and `pr` (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418); [6.8](#68-triggers)). |
 | `comment.kind` (planned) | The bare string `review` or `any` is that kind. A mapping has exactly the key `command`, whose value is the command word. |
 | `comment.author` (planned) | A mapping with the key `action` names a `tracker.actions` entry. The bare string `any` or `pr_author` is that author. A list holds any of these forms, and is told apart from them by being a sequence. |
@@ -213,7 +213,7 @@ after: [commit]
 - `with`, its input bindings, and `params`, its load-time values;
 - `outcome`, its outcome map, and `on_status`, its status handlers;
 - `rounds`, a list of `{ from, max, exceeded }` guard entries;
-- `timeouts` on a human call, or `timeout` on an agent or `command` call;
+- `timeouts` on a human call or an event wait (the latter planned, [#2409](https://github.com/mintswarm/mintswarm/issues/2409)), or `timeout` on an agent or `command` call;
 - `check`, the keeper check run posted for the call (planned, [Check runs of a call site](#check-runs-of-a-call-site));
 - `before` and `after` hooks.
 
@@ -247,7 +247,7 @@ A pipeline is a top-level sequence with a trigger: an entry under `pipelines` ha
 
 ### Built-in actions
 
-The built-in catalogue is closed in code. The signatures of the built-ins in the catalogue today, and the provider table, are kept in [`crates/domain/src/pipeline/builtins.rs`](../../crates/domain/src/pipeline/builtins.rs). `add_label`'s signature is one of them already, while the job that runs it is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). The other rows of the table list the built-ins and extensions that join them with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), as does the planned `pr` provider: the other GitHub label actions, the check-run, PR, review and comment actions, the formatting built-in and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. `file_tickets` is described below the table. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `await_children` and `land_glossary`) are described where this document uses them. When no input names the PR, what a built-in acts on depends on what it is made for. One made for a PR, such as `post_review`, `resolve_threads`, `mark_pr_ready` or `request_review`, acts on the run's PR. One that can act on an issue or a PR, such as `add_label`, acts on the work item's issue in a run that owns a work item, the landing recovery runs (`fix_checks`, `resolve_conflict` and `address_changes`) included although a `pr` trigger starts them, and on the PR in a run that owns only a PR; a `reason` that names the item, such as `assign`'s `pr`, decides instead. Every one returns [6.1](#61-actions-and-results)'s result.
+The built-in catalogue is closed in code. The signatures of the built-ins in the catalogue today, and the provider table, are kept in [`crates/domain/src/pipeline/builtins.rs`](../../crates/domain/src/pipeline/builtins.rs). `add_label`'s signature is one of them already, while the job that runs it is planned ([#1249](https://github.com/mintswarm/mintswarm/issues/1249)). The other rows of the table list the built-ins and extensions that join them with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), as does the planned `pr` provider: the other GitHub label actions, the check-run, PR, review and comment actions, the formatting built-in and the CLA record built-ins. Each is usable by any pipeline; the external-contribution pipelines are the first that use them. The `await_event` row is planned too ([#2409](https://github.com/mintswarm/mintswarm/issues/2409)): it waits for external events, which the [Event sources](#event-sources) part below lists. `file_tickets` is described below the table. The other built-ins (`merge`, `publish`, `open_draft_pr`, `assign`, `escalate`, `check_verdict`, `check_review`, `await_children` and `land_glossary`) are described where this document uses them. When no input names the PR, what a built-in acts on depends on what it is made for. One made for a PR, such as `post_review`, `resolve_threads`, `mark_pr_ready` or `request_review`, acts on the run's PR. One that can act on an issue or a PR, such as `add_label`, acts on the work item's issue in a run that owns a work item, the landing recovery runs (`fix_checks`, `resolve_conflict` and `address_changes`) included although a `pr` trigger starts them, and on the PR in a run that owns only a PR; a `reason` that names the item, such as `assign`'s `pr`, decides instead. Every one returns [6.1](#61-actions-and-results)'s result.
 
 | Built-in | Params | Inputs | Outputs | Outcomes | Identity | Lifetime |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -264,6 +264,7 @@ The built-in catalogue is closed in code. The signatures of the built-ins in the
 | `post_review` | | `pr: pull_request`, `findings: review_result`, `report: text`, `lines: texts` (optional) | | `comment`, `request_changes` | keeper | persistent |
 | `format_template` | `template` (a file position), `each` (optional, a path), `missing` (optional, `show` or `fail`, default `show`; [Missing values](#missing-values)) | the names the call site binds under `with`, each of kind `any` and each optionally narrowed by `path:`; they are not checked against the template | `text: text`; with `each`, `texts: texts` instead, a list of texts, each tagged with its element's index | `done` | plane | none |
 | `post_comment` (extended) | `key` (optional) | `body` (kind `any`, as today) | `comment: comment_ref` | `done` | bee; the keeper on a PR from a fork | persistent |
+| `await_event` | `events`, a non-empty list of event names | `pr: pr_ref` (optional) | `refusal: refusal` (optional) | the events of the [catalogue](#event-sources) | plane (keeper reads) | none |
 
 - **Label built-ins.**
   - Removing a label that is absent writes nothing and raises no event.
@@ -300,6 +301,14 @@ The built-in catalogue is closed in code. The signatures of the built-ins in the
   - **What it refuses.** There, a posting built-in (`post_comment`, `post_review` or `set_check_run`) refuses, as `failed`, a body, line comment or summary text holding a line that opens `<!-- mintswarm:`, other than the marker the built-in adds itself. Fenced blocks are no exception.
   - **Where it does not apply.** Records, packages and steers that the factory posts on its own subjects carry their own marker lines and are not formatted from untrusted data, so `post_comment` posts them as today.
   - It is the backstop behind [escaping on entry](#escaping-and-printing).
+- **`await_event`** waits inside the run until one of the external events its `events` param names holds for its PR, and ends with that event as its outcome. The language is planned with [#2409](https://github.com/mintswarm/mintswarm/issues/2409) and the call's planning with [#2411](https://github.com/mintswarm/mintswarm/issues/2411).
+  - Its executor is `External`, as for an observed fact, with no worktree and no fixed state. The call is carried out as an event wait job that no one leases ([The engine's calls](job-queue.md#work-items-and-jobs)), and the invocation waits at it as `suspended` ([6.1](#61-actions-and-results)).
+  - A bound `pr` must name the run's own PR. When `pr` is unbound, the call acts on the run's PR, as a built-in made for a PR does.
+  - At planning, a run with no PR records the call `failed` with the cause `no_subject`, and a call naming an event that the PR's [event source](#event-sources) does not give records it `failed` with the cause `unsupported_event`. Its `on_status` routing applies to both (planned, [#2411](https://github.com/mintswarm/mintswarm/issues/2411)).
+  - The loader refuses (planned, [#2409](https://github.com/mintswarm/mintswarm/issues/2409)), in phase 4, `events` missing or empty (`no_events`), a name outside the catalogue (`unknown_event`), a name given twice (`duplicate_event`), an outcome-map key of the call site that the call's `events` does not name (`unnamed_event`), and a `timeout:` on the call site (`timeout_form`; [6.9](#69-timeouts-and-interpolation)).
+  - Its known outcomes are the events it names ([6.1](#61-actions-and-results)). A named event that the call site does not route falls through to the next call site, which is the happy path.
+  - `refusal` is present only on `checks_failed`, `conflict` and `changes_requested`, and absent on every other outcome ([6.5](#65-binding-and-definite-assignment)). It is the artefact that the refusal trigger's `{ provided: refusal }` gives for the same event ([6.8](#68-triggers)), so a mitigation reads it as a recovery pipeline does (planned, [#2414](https://github.com/mintswarm/mintswarm/issues/2414)).
+  - When several named events hold in one read, the first in call-site order wins.
 
 **Formatting and composition** (planned, [#1418](https://github.com/mintswarm/mintswarm/issues/1418)).
 
@@ -342,6 +351,44 @@ A review is a report `format_template`, a line `format_template` with `each`, an
   with: { pr: { provided: pr }, findings: review_external:findings, report: review_report:text, lines: review_lines:texts }
   outcome: { comment: [], request_changes: [] }
 ```
+
+#### Event sources
+
+**Status** (planned: the catalogue and its predicates with [#2409](https://github.com/mintswarm/mintswarm/issues/2409), the wake-ups and the reads with [#2413](https://github.com/mintswarm/mintswarm/issues/2413)). Nothing gives an external event yet.
+
+An event source is the code-defined adapter of one tracker kind that gives external events for its subjects, closed in code as the built-in catalogue is. Each source has:
+
+- **a tracker kind:** the host of the subject's code repository, `github` first, as the project record lists it ([projects.md](projects.md));
+- **a subject kind:** a pull request;
+- **its events:** the names it gives, from one closed catalogue of event names in `crates/domain/src/pipeline/`, beside the built-in signatures. A name means the same whatever source gives it;
+- **its predicates:** for each event, a pure rule over the source's state snapshot of the subject and the event listener, in `crates/domain`;
+- **its wake-ups:** the stored deliveries that make the plane read the subject's state again;
+- **its reader:** the job that reads that state and ends the waits, `reconcile_pull` for GitHub ([Pull request reconciliation](item-dag.md#pull-request-reconciliation)).
+
+The pipeline language names events, never sources. A new event name joins the closed catalogue in code, as a built-in does, and the loader takes it with no change to the language. A wait's subject is known only at run time, so a named event that the subject's source does not give is found when the call is planned (`unsupported_event`), never at load.
+
+The GitHub source judges every state event at the PR's current head and base, as `reconcile_pull` reads them, never by a delivery's content. It judges review events against the listener's `known_reviews` ([The Postgres store](job-queue.md#the-postgres-store)).
+
+| Event | Holds when | Woken by |
+| --- | --- | --- |
+| `checks_passed` | The keeper's check guard, guard 5 ([The keeper's merge](approvals.md#the-keepers-merge)), passes at the head: every `required_ci` name has a successful run, and every other counted run and suite succeeded | `check_suite` `completed`; `pull_request` `synchronize` |
+| `checks_failed` | A counted run or suite at the head completed with a failing conclusion, counted as [6.8](#68-triggers) counts the keeper's part of `checks_failed` | Same |
+| `conflict` | GitHub reports the PR not mergeable with `mergeable_state` `dirty` at the read head and base | `push` to the PR's base branch; `synchronize` |
+| `mergeable` | GitHub reports the PR mergeable at the read head and base | Same |
+| `approved` | A review with state `APPROVED` whose id is not in the listener's `known_reviews`, by an account that is not one of the factory's Apps | `pull_request_review` `submitted` |
+| `changes_requested` | Likewise with `CHANGES_REQUESTED` | Same |
+| `commented` | Likewise with `COMMENTED` | Same |
+| `merged` | The PR is merged | `pull_request` `closed` |
+| `closed` | The PR is closed without a merge | Same |
+
+- **State, not edges.** A state event that already holds when the wait begins fires at once: a wait on `[checks_passed]` at a head whose checks have passed goes straight on. Review events are occurrences, so only a review the wait did not know counts.
+- **Pending checks.** While the guard neither passes nor finds a failure, as when runs are in progress, neither checks event holds.
+- **Failed runs are seen when their suite completes.** A completed `check_run` delivery carries neither `head_sha` nor `pull_requests`, so it wakes nothing. A failed run is seen when its suite completes, or at the next `synchronize` or sweep.
+- **Mergeability not worked out.** GitHub computes mergeability lazily, and reports `mergeable` null, or a transient not-mergeable state just after the base moved. Neither `conflict` nor `mergeable` holds on null, nor on any `mergeable_state` other than `dirty` with `mergeable` false. `reconcile_pull` then reads again a few seconds apart, a bounded number of times, as the keeper's evaluation does, and then re-plans itself with a `not_before` and leaves the waits open.
+- **Stale heads.** A suite or run for an older head never fires anything, since the guard reads the current head. A wait registered at one head and judged after the head moved is judged at the new head.
+- **Trust.** An event carries no trust judgement. A pipeline that acts on who reviewed uses a human call, such as `approve_pr`, whose `who` checks the reviewer, and the keeper's merge judges its own guards. A wait's `approved` only moves the run on to such a call or to the merge.
+- **The refusal artefact.** For `checks_failed`, `conflict` and `changes_requested`, the wait outputs the `refusal` artefact that the refusal trigger's `{ provided: refusal }` gives for the same event, so a mitigation reads it as a recovery pipeline does.
+- **Refusal events.** `checks_failed`, `conflict` and `changes_requested` name the same states as the `pr` trigger's refusal events ([6.8](#68-triggers)), so a wait and a refusal trigger react to the same state, which a wait's precedence over the trigger relies on.
 
 ## Check runs of a call site
 
@@ -394,12 +441,12 @@ There is no round variable, because counters are written and never read ([6.4](#
 ## Load-time parameters
 
 - **Declaration.** An action declares its load-time parameters under `params`, each as `{ type: string }` or `{ type: action, outputs: { <name>: <kind>, … } }`.
-- **Values.** A call site gives values under `params`: a string, an action name, a `$setting.<path>` reference, or, at a built-in's threshold parameter, an integer. Inside the action, `$param.<name>` stands for the value, and the loader substitutes every `$param.<name>` before any check.
+- **Values.** A call site gives values under `params`: a string, an action name, a `$setting.<path>` reference, at a built-in's threshold parameter an integer, or, at `await_event`'s `events` parameter, a list of event names (planned, [#2409](https://github.com/mintswarm/mintswarm/issues/2409); [Built-in actions](#built-in-actions)). Inside the action, `$param.<name>` stands for the value, and the loader substitutes every `$param.<name>` before any check.
 - **The type check.**
   - A parameter of `type: string` takes only a scalar string, or a `$setting.<path>` it carries on into call-site arguments only. A `$setting` given to a parameter that reaches a `who`, a placeholder or a `with` binding, directly or by being passed on to another action's parameter that does, is a `param_form` error in phase 3, and so is one given to a `type: action` parameter.
   - A parameter of `type: action` takes a name that resolves to an action whose outputs include every declared output with its kind.
   - A `$param.<name>` of `type: action` may appear only as a built-in's action-valued argument.
-  - Every call-site value is a string, built-in calls included, except an integer at a built-in's threshold parameter. A namespace action's `type: action` parameter takes only a literal action name, never a `$param.<name>`.
+  - Every call-site value is a string, built-in calls included, except an integer at a built-in's threshold parameter and a list of event names at `await_event`'s `events` parameter (planned, [#2409](https://github.com/mintswarm/mintswarm/issues/2409)). A namespace action's `type: action` parameter takes only a literal action name, never a `$param.<name>`.
 - **Undeclared parameters.** A value given for a parameter the called action does not declare, a `$param.<name>` its action does not declare, and any `$param.<name>` in a pipeline are load errors.
 - **Expansion.** After substitution, the loader expands each pipeline into its call-path table: one row per call site of the pipeline's call list and, through each sequence it calls, of that sequence's call list, keyed by absolute call path and holding the called action with its call site's values substituted. The calls in a call site's chains are expanded with it, at any depth. Such a call may call the site's action again, as `{ call: a, outcome: { again: [{ call: a, as: retry }] } }` does, and is loaded in full at its own path (`p/a/retry`), with the calls of its own chains, because the chain belongs to the definition that holds the site, not to the action. Only a call through which an action's own definition leads back to that action is cut; phase 6 refuses those definitions (`invocation_cycle`), so no compiled program holds a cut call.
 - **Expansion limits.** One load expands at most 2,000 calls, counted over all its pipelines: every call of the call-path table and of the chains held with it, built-in calls and the calls of a trigger's `limit.exceeded` chain included. The 2,001st is `too_many_calls`. A call nests at most 24 calls deep below its pipeline, a call of a sequence's call list or of a chain counting as one level each; the 25th level is `nested_too_deep`. Each error names the call where the limit is passed, and the expansion stops there.
@@ -734,18 +781,18 @@ The rules below are normative for the types, the loader and the engine.
   - `outcomes`: names beyond its own routing keys;
   - optionally `evidence: { subject, pass }`: the input or provider its result judges, and the outcomes that make that result review evidence ([6.6](#66-passes-revisions-and-evidence));
   - `before` and `after` hooks, an outcome map, `on_status` and `rewind`.
-- **Load-time parameters** (`params`) are strings, or actions for built-ins only: an action-valued parameter ends only in a built-in's argument. A built-in's mode or threshold argument may also be a `$setting.<path>` reference, and a threshold an integer ([Load-time parameters](#load-time-parameters)). They are distinct from inputs, which are artefacts.
+- **Load-time parameters** (`params`) are strings, or actions for built-ins only, or an event list for `await_event` (planned, [#2409](https://github.com/mintswarm/mintswarm/issues/2409)): an action-valued parameter ends only in a built-in's argument. A built-in's mode or threshold argument may also be a `$setting.<path>` reference, and a threshold an integer ([Load-time parameters](#load-time-parameters)). They are distinct from inputs, which are artefacts.
 - **Known outcomes** are the action's own outcome-map keys plus its declared `outcomes`, and for a `command` the outcomes of its `exit_codes`.
   - An action that has none of these has only `done`.
   - `default` is a reserved routing key, never an outcome.
   - A sequence's outcomes are derived from its reachable `exit`s, plus `done`. Phase 4 ([The `check` tool](#the-check-tool)) collects every `exit` written in the chains of its call sites, and in the chains of the calls in those chains, without descending into a nested sequence's own call list; reachability is phase 8's.
-  - A built-in's outcomes are its signature's.
+  - A built-in's outcomes are its signature's, and an `await_event` call's are the events it names; the others cannot occur (planned, [#2409](https://github.com/mintswarm/mintswarm/issues/2409)).
 - **Every invocation returns a result:**
   - a `status`: `complete`, `failed`, `suspended` or `cannot_proceed`;
   - an `outcome`, meaningful only when the status is `complete`;
   - its artefacts.
 - A runtime outcome outside the known set is a protocol error and becomes `failed`.
-- `suspended` is a pause while the invocation waits for a person's answer or for children. It is never caught, and the same invocation resumes afterwards.
+- `suspended` is a pause while the invocation waits for a person's answer, for children, or for an external event (the last planned, [#2411](https://github.com/mintswarm/mintswarm/issues/2411)). It is never caught, and the same invocation resumes afterwards.
 - `failed` reaches `on_status` only after the engine's retries are spent (`ATTEMPT_CAP`).
 
 ### 6.2 Routing
@@ -1013,7 +1060,7 @@ If every job's executor returns, every automatic execution reaches completion, f
   - skips and `skip_to` jumps;
   - accepting `skip`s in `exceeded` chains ([6.4](#64-loops-and-termination));
   - exits and status handlers;
-  - timeout chains that end in a control expression, which leave the human call's outputs absent ([6.9](#69-timeouts-and-interpolation));
+  - timeout chains that end in a control expression, which leave the human call's or the event wait's outputs absent (the event wait planned, [#2411](https://github.com/mintswarm/mintswarm/issues/2411); [6.9](#69-timeouts-and-interpolation));
   - optional outputs and `required_when`.
 
   The failover restart ([6.6](#66-passes-revisions-and-evidence)) adds no path, because it runs again call sites that the normal path already contains.
@@ -1240,9 +1287,14 @@ external_pr:                           # planned (#1418)
   - A sequence it calls has a frame of its own. In that sequence's call list, at any depth, `skip`, `skip_to`, `restart` and `exit` act in the sequence's frame and stay legal, while `stop` and `rematch` are refused, because there is no run to act on.
 - **`concurrency: { per: work_item | pr, group: <name>, cancel_on: [head_moved, closed] }`.** `per: work_item` scopes ownership to the work item, which is the issue that opened the PR. The engine is planned to apply these rules:
   - The work item's implementation run, its recovery runs and its comment-triggered runs share ownership. A run takes it when admitted and releases it when it ends, and the lease epoch fences every write of the run. Ownership is granted under the job queue's lock and fenced like job leases: the owner row is kept across release, and each grant raises its epoch, which only grows ([The Postgres store](job-queue.md#the-postgres-store)).
-  - A run suspended at a human call or at `await_children` yields ownership to comment-triggered runs only. PR-triggered runs still wait, so a recovery run never moves a head under a pending PR approval.
+  - A run suspended at a human call, at `await_children` or at an event wait (the last planned, [#2415](https://github.com/mintswarm/mintswarm/issues/2415)) yields ownership to comment-triggered runs only. PR-triggered runs still wait, so a recovery run never moves a head under a pending PR approval.
   - While it has yielded, the run plans no jobs. Its suspended job stays blocked, and any write under its old epoch is refused. An answer or a completion of the children that arrives meanwhile is recorded against the suspended invocation.
   - When the comment-triggered run ends, the yielding run takes ownership back under a new lease epoch, and only then resumes from the recorded answer or completion.
+  - At an event wait (planned, [#2415](https://github.com/mintswarm/mintswarm/issues/2415)), only review events are recorded against the wait while the run has yielded ([Pull request reconciliation](item-dag.md#pull-request-reconciliation)). On resume, a recorded review event ends the wait from the record, as a recorded answer resumes a human call, since a later read cannot judge an occurrence again. With nothing recorded, the check at the start of the wait runs again: its `since` and `known_reviews` are kept, and a state event that held while the run had yielded fires only if it still holds.
+  - **A wait wins over a trigger** (planned, [#2416](https://github.com/mintswarm/mintswarm/issues/2416)). When a refusal event (`checks_failed`, `conflict` or `changes_requested`) arises on a PR whose owning run has an unblocked event wait naming that event, the wait takes it: the trigger admits no run, records nothing pending, and the event does not count against the trigger's `limit`.
+  - **An event the wait does not name** (planned, [#2416](https://github.com/mintswarm/mintswarm/issues/2416)) is recorded as pending, oldest first, as the rule below records an event that arrives while another run owns the work item. The wait's timeout steps bound how long it stays pending, and on release it is checked again against the PR's current state.
+  - **Handled events** (planned, [#2416](https://github.com/mintswarm/mintswarm/issues/2416)). When a wait ends with an event, a pending PR event of the same name on the same PR is dropped and logged as handled.
+  - The refusal triggers stay as the fallback: a PR refused after its run has ended, or by an event that no wait named, starts its recovery pipeline.
   - An event that arrives while another run owns the work item is recorded as pending, oldest first. On release each is checked again against the subject's current state, and duplicates are coalesced: a PR event is dropped and logged when the PR has merged or closed or its head has moved past the event's head, and a comment event when the comment was deleted, the issue was closed, the issue no longer matches the trigger's type and labels, or the author no longer holds the named action.
 
   Planned ([#1418](https://github.com/mintswarm/mintswarm/issues/1418)), per-PR concurrency:
@@ -1257,13 +1309,14 @@ external_pr:                           # planned (#1418)
 
 ### 6.9 Timeouts and interpolation
 
-- **Timeouts on a human call site** are an ordered list of steps, each `{ after: <duration>, then: [<chain>] }`.
-  - Durations ([Durations](#durations)) count in plane time from when the human call's interaction job is unblocked, once its `before` hooks have ended.
+- **Timeouts on a human call site or an `await_event` call site** are an ordered list of steps, each `{ after: <duration>, then: [<chain>] }`. On an `await_event` call site they are planned with [#2411](https://github.com/mintswarm/mintswarm/issues/2411), and the single `timeout:` form is refused there (`timeout_form`, planned, [#2409](https://github.com/mintswarm/mintswarm/issues/2409)).
+  - Durations ([Durations](#durations)) count in plane time from when the call's own job is unblocked, once its `before` hooks have ended: the human call's interaction job, or the event wait's job, from its listener's `since` ([The Postgres store](job-queue.md#the-postgres-store)).
   - Each step fires once, when its duration has passed and the call is still waiting. A step whose duration passes while an earlier step's chain runs fires when that chain has ended.
   - A step runs its chain, for example `escalate`, or `post_comment` to another person.
-  - The wait goes on unless the chain ends in a control expression. If it does, the expression acts at the human call site as any routing chain would, and the human call's outputs are then absent ([6.5](#65-binding-and-definite-assignment)).
-  - A `restart` in the chain, written there or issued by a call in it, ends the wait as soon as it acts, also when the guard cancels it or the barrier refuses it ([6.3](#63-control-expressions); planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). No answer can then reach the call.
+  - The wait goes on unless the chain ends in a control expression. If it does, the expression acts at the call site as any routing chain would, and the call's outputs are then absent ([6.5](#65-binding-and-definite-assignment)).
+  - A `restart` in the chain, written there or issued by a call in it, ends the wait as soon as it acts, also when the guard cancels it or the barrier refuses it ([6.3](#63-control-expressions); planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). No answer or event can then reach the call.
   - Later steps chain the escalation, each firing after its own duration.
+  - An event that ends an event wait while one of its timeout chains runs ends that chain first, as a person's answer does at a human call (planned, [#2411](https://github.com/mintswarm/mintswarm/issues/2411)).
   - Steps follow the same guard and reset rules as other chains ([6.4](#64-loops-and-termination)).
 
   ```yaml
