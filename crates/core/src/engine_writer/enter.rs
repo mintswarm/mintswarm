@@ -173,6 +173,8 @@ impl<B: BlobStore> EngineWriter<B> {
                 issue: facts.clone(),
                 lineage: &lineage,
                 previous: loaded.state.previous.as_ref(),
+                // The writer loads no subject yet (#2412).
+                subject: None,
                 pin: &pin.job,
                 jobs: &loaded.state.jobs,
                 resources: &loaded.state.resources,

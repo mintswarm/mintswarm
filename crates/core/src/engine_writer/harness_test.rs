@@ -363,6 +363,7 @@ impl World {
                         },
                         lineage: &earlier,
                         previous: loaded.state.previous.as_ref(),
+                        subject: None,
                         pin: &entering,
                         jobs: &loaded.state.jobs,
                         resources: &loaded.state.resources,

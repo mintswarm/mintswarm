@@ -856,6 +856,8 @@ fn insert(
             assessment,
             timeouts,
             timeout,
+            // The event wait's listener is written with its queue kind (#2412).
+            wait: _,
         } => {
             if let FrameRef::New(index) = frame
                 && *index >= plan.frames.len()

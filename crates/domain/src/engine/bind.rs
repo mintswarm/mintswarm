@@ -378,12 +378,12 @@ impl<'a> Call<'a> {
 
     /// The revisions that this call's first result names as read; `None` when it has no result.
     /// A lost attempt is none, and neither is the status of a call that was never bound. A
-    /// refused `restart`, an assessment the loader does not expand, or a call that a failover
-    /// failed at `ATTEMPT_CAP`, that names no revision is none either: the call was never bound,
-    /// or read no revision, and binding it now gives the same. The causes of a run's end and of a run's entry, an uncaught status, a hand-over, a
-    /// lineage match and an unmatched entry, and that of a failed rewind stand only on
-    /// escalations and never on a call's result, so they read as bound, as a status without a
-    /// cause does.
+    /// refused `restart`, an assessment the loader does not expand, a call that a failover failed
+    /// at `ATTEMPT_CAP`, or an `await_event` call that cannot wait, that names no revision is none
+    /// either: the call was never bound, or read no revision, and binding it now gives the same.
+    /// The causes of a run's end and of a run's entry, an uncaught status, a hand-over, a lineage
+    /// match and an unmatched entry, and that of a failed rewind stand only on escalations and
+    /// never on a call's result, so they read as bound, as a status without a cause does.
     fn recorded(&self, view: &RunView<'a>) -> Result<Option<&'a [RevisionRef]>, BindError> {
         let result = view.results().find(|result| {
             let bound = match result.end {
@@ -393,7 +393,10 @@ impl<'a> Call<'a> {
                     Some(
                         Cause::CrossesMerge { .. }
                         | Cause::UnexpandedAssessment { .. }
-                        | Cause::HomeLost,
+                        | Cause::HomeLost
+                        | Cause::NoSubject
+                        | Cause::UnsupportedEvent { .. }
+                        | Cause::ForeignPr { .. },
                     ) => !result.read.is_empty(),
                     Some(
                         Cause::Uncaught { .. }

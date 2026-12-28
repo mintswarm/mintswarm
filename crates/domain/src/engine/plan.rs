@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::bind::Bound;
 use super::revision::{PlannedRevision, RevisionKey, Validity};
 use super::state::{Cause, Closing, EnteredBy, FrameState, Owner, RecordedResult, RunEnding};
+use super::subject::EventWait;
 use crate::ids::{FrameId, JobId, ResourceId, RevId, RunId};
 use crate::pipeline::builtins::Executor;
 use crate::pipeline::load::{CallPlace, Sha256};
@@ -156,12 +157,15 @@ pub enum PlannedWork {
         worktree: bool,
         /// Whether it is the assessment of a `check_verdict` call.
         assessment: bool,
-        /// The durations of a human call's timeout steps, in the order of its call site's
-        /// `timeouts`, each step unfired; empty for any other call.
+        /// The durations of a waiting call's timeout steps, a human call's or an event wait's, in
+        /// the order of its call site's `timeouts`, each step unfired; empty for any other call.
         timeouts: Vec<Duration>,
         /// The attempt timeout of an agent or a command call, its call site's `timeout`; `None`
         /// when the site sets none, and for any other call.
         timeout: Option<Duration>,
+        /// What the own job of an `await_event` call waits for: its source, its subject and its
+        /// events in the call site's order; `None` for any other job.
+        wait: Option<EventWait>,
     },
     /// An `answer` interaction.
     Answer,
@@ -212,10 +216,10 @@ pub enum PayloadChange {
     Late,
     /// The assessment of the job's `check_verdict` call has ended with a verdict, by its sha256.
     Verdict(Sha256),
-    /// The timeout step at this index, counted from 0, of the job's human call has fired, and is
-    /// never due again.
+    /// The timeout step at this index, counted from 0, of the job's waiting call has fired, and
+    /// is never due again.
     Fired(usize),
-    /// A status has left a timeout chain of the job's human call: whatever deletes the call
+    /// A status has left a timeout chain of the job's waiting call: whatever deletes the call
     /// deletes it as `deadline`.
     TimedOut,
 }
@@ -266,7 +270,7 @@ pub struct Deletion {
 /// Why a live job is deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeletionReason {
-    /// A timeout chain ended the wait of a human call, however the chain ended it.
+    /// A timeout chain ended the wait of a waiting call, however the chain ended it.
     Deadline,
     /// Every other case, the interactions that go with a deleted job included.
     Withdrawn,
