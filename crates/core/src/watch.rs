@@ -10,7 +10,10 @@
 //! from a repository no project names. The same load fills the project's [`AdmissionSettings`] in a [`ProjectAdmission`],
 //! whose lookup is [`AdmissionLookup::NotLoaded`] until then. A `github_app_authorization`
 //! `revoked` delivery to the sign-in App's path ([`Ingest::ingest_from`]) awaits its
-//! [`AuthorisationRevoked`] hook, which revokes the sender's GitHub link.
+//! [`AuthorisationRevoked`] hook, which revokes the sender's GitHub link, and a `member`,
+//! `membership`, `organization` or `team` delivery to that path that [`membership_change`] reads
+//! awaits its [`MembershipChanged`] hook, which ends the sessions an organisation admitted on a
+//! removal and drops RepoRole entries.
 //!
 //! [`merge_refused::event`] turns a merge refusal the keeper posted into a `plane.merge_refused`
 //! plane event, which the keeper's evaluation appends through an [`appender`]'s
@@ -28,6 +31,11 @@
 //! [`link_changed::event`] is the `availability.link_changed` event ([`LINK_CHANGED_KIND`]) of
 //! an identity whose GitHub link changed: each link write that changes a link appends it in its
 //! own transaction, and the watch service shows it only to that identity's sessions.
+//! [`role_changed::event`] is the `availability.role_changed` event ([`ROLE_CHANGED_KIND`]) of a
+//! repository whose roles may have changed, appended in the transaction that drops its RepoRole
+//! entries. [`item_availability::event`] is the `availability.item_changed` event
+//! ([`AVAILABILITY_ITEM_CHANGED_KIND`]) of an item whose labels, assignees or state changed,
+//! which [`Ingest`] appends after the item's delivery.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -65,13 +73,16 @@ pub mod directive_pending;
 mod filter;
 mod github;
 mod ingest;
+pub mod item_availability;
 pub(crate) mod item_events;
 pub mod job_changed;
 mod job_log_follower;
 pub mod link_changed;
+mod membership;
 mod memory;
 pub mod merge_refused;
 pub(crate) mod postgres;
+pub mod role_changed;
 mod service;
 mod store;
 mod subscribe;
@@ -86,18 +97,21 @@ pub use github::{
 };
 pub use ingest::{
     APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AuthorisationRevoked, HandOff, Ingest, IngestError,
-    InstallationChanges, authorisation_revoked, installation_change,
+    InstallationChanges, MembershipChanged, authorisation_revoked, installation_change,
 };
+pub use item_availability::AVAILABILITY_ITEM_CHANGED_KIND;
 pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
 pub use job_changed::JOB_CHANGED_KIND;
 pub use job_log_follower::{JOB_LOG_BATCH, JOB_LOG_TICK, JobLogFollower, JobLogReport};
 pub use link_changed::LINK_CHANGED_KIND;
+pub use membership::{MembershipChange, membership_change};
 pub use memory::MemoryWatchLog;
 pub use merge_refused::{MERGE_REFUSED_KIND, PlaneEvent, PlaneEvents, appender};
 pub use postgres::{
     LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, PRUNE_CHUNK_DEFAULT, PgWatchLog, PgWatchLogError,
     WATCH_LOG_LOCK_KEY,
 };
+pub use role_changed::ROLE_CHANGED_KIND;
 pub use service::{
     GRPC_KEEPALIVE, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, PROTOCOL_MINOR, PRUNE_INTERVAL,
     WatchService, follow_head, prune_periodically, serve_grpc,

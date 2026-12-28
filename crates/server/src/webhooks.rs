@@ -76,6 +76,10 @@ pub const KEEPER_SUBSCRIBED: [&str; 12] = [
     "sub_issues",
 ];
 
+/// The events the envoy App subscribes to so far: the membership and collaborator events, which
+/// need the Members organisation permission at read (#634 decisions 17 and 18).
+pub const ENVOY_SUBSCRIBED: [&str; 4] = ["member", "membership", "organization", "team"];
+
 /// The App role a delivery's path names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -112,11 +116,12 @@ impl App {
     }
 
     /// The events the App is expected to send: [`APP_LEVEL`], and for the keeper
-    /// [`KEEPER_SUBSCRIBED`].
+    /// [`KEEPER_SUBSCRIBED`], for the envoy [`ENVOY_SUBSCRIBED`].
     pub fn expected(self) -> impl Iterator<Item = &'static str> {
         let subscribed: &[&str] = match self {
             Self::Keeper => &KEEPER_SUBSCRIBED,
-            Self::Bee | Self::Envoy => &[],
+            Self::Envoy => &ENVOY_SUBSCRIBED,
+            Self::Bee => &[],
         };
         APP_LEVEL.iter().chain(subscribed).copied()
     }

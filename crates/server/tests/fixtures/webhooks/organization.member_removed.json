@@ -1,0 +1,69 @@
+{
+  "action": "member_removed",
+  "installation": {
+    "id": 5000001,
+    "node_id": "MDIzOkludGVncmF0aW9uSW5zdGFsbGF0aW9uNTAwMDAwMQ=="
+  },
+  "membership": {
+    "organization_url": "https://api.github.com/orgs/placeholder-org",
+    "role": "member",
+    "state": "active",
+    "url": "https://api.github.com/orgs/placeholder-org/memberships/person",
+    "user": {
+      "avatar_url": "https://avatars.githubusercontent.com/u/1000001?v=4",
+      "events_url": "https://api.github.com/users/person/events{/privacy}",
+      "followers_url": "https://api.github.com/users/person/followers",
+      "following_url": "https://api.github.com/users/person/following{/other_user}",
+      "gists_url": "https://api.github.com/users/person/gists{/gist_id}",
+      "gravatar_id": "",
+      "html_url": "https://github.com/person",
+      "id": 1000001,
+      "login": "person",
+      "node_id": "U_placeholder1000001",
+      "organizations_url": "https://api.github.com/users/person/orgs",
+      "received_events_url": "https://api.github.com/users/person/received_events",
+      "repos_url": "https://api.github.com/users/person/repos",
+      "site_admin": false,
+      "starred_url": "https://api.github.com/users/person/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/person/subscriptions",
+      "type": "User",
+      "url": "https://api.github.com/users/person",
+      "user_view_type": "public"
+    }
+  },
+  "organization": {
+    "avatar_url": "https://avatars.githubusercontent.com/u/2000001?v=4",
+    "description": "",
+    "events_url": "https://api.github.com/orgs/placeholder-org/events",
+    "hooks_url": "https://api.github.com/orgs/placeholder-org/hooks",
+    "id": 2000001,
+    "issues_url": "https://api.github.com/orgs/placeholder-org/issues",
+    "login": "placeholder-org",
+    "members_url": "https://api.github.com/orgs/placeholder-org/members{/member}",
+    "node_id": "O_placeholder2000001",
+    "public_members_url": "https://api.github.com/orgs/placeholder-org/public_members{/member}",
+    "repos_url": "https://api.github.com/orgs/placeholder-org/repos",
+    "url": "https://api.github.com/orgs/placeholder-org"
+  },
+  "sender": {
+    "avatar_url": "https://avatars.githubusercontent.com/u/1000002?v=4",
+    "events_url": "https://api.github.com/users/org-admin/events{/privacy}",
+    "followers_url": "https://api.github.com/users/org-admin/followers",
+    "following_url": "https://api.github.com/users/org-admin/following{/other_user}",
+    "gists_url": "https://api.github.com/users/org-admin/gists{/gist_id}",
+    "gravatar_id": "",
+    "html_url": "https://github.com/org-admin",
+    "id": 1000002,
+    "login": "org-admin",
+    "node_id": "U_placeholder1000002",
+    "organizations_url": "https://api.github.com/users/org-admin/orgs",
+    "received_events_url": "https://api.github.com/users/org-admin/received_events",
+    "repos_url": "https://api.github.com/users/org-admin/repos",
+    "site_admin": false,
+    "starred_url": "https://api.github.com/users/org-admin/starred{/owner}{/repo}",
+    "subscriptions_url": "https://api.github.com/users/org-admin/subscriptions",
+    "type": "User",
+    "url": "https://api.github.com/users/org-admin",
+    "user_view_type": "public"
+  }
+}

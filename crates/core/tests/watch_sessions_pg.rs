@@ -2,8 +2,9 @@
 //! `tonic::Request` metadata and an injected clock: every RPC refused without a valid session
 //! and served with one; an open `Subscribe` stream ending with `UNAUTHENTICATED` when its
 //! session is revoked, reaches its absolute expiry or fails its admission re-check, whether its
-//! client reads or not; and a stream keeping its session from idling out while it stays open. No
-//! real credential or network is used.
+//! client reads or not, or when the organisation that admitted it removes its person through
+//! the membership hook; and a stream keeping its session from idling out while it stays open.
+//! No real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -16,13 +17,14 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ProviderKind, ProviderSettings};
-use mintswarm_core::auth_service::{AuthServiceImpl, Clock};
+use mintswarm_core::auth_service::{AuthServiceImpl, Clock, MembershipChanges};
 use mintswarm_core::auth_store::{login_tokens, sessions};
 use mintswarm_core::ext::PgTx;
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{
-    AppendOutcome, Cursor, MemoryWatchLog, Retention, WEBHOOK_KIND, WatchLog, WatchService,
+    AppendOutcome, Cursor, MembershipChange, MemoryWatchLog, Retention, WEBHOOK_KIND, WatchLog,
+    WatchService, membership_change,
 };
 use mintswarm_domain::auth::{LoginToken, Session, SessionLimits, TokenHash};
 use mintswarm_domain::ids::ProviderId;
@@ -643,5 +645,44 @@ async fn an_open_stream_ends_when_its_identity_is_disabled() {
         .execute("UPDATE mintswarm.identities SET disabled = true", &[])
         .await
         .expect("the identity is disabled");
+    assert_unauthenticated(&mut stream).await;
+}
+
+/// The change of the documented `organization` `member_removed` delivery,
+/// `tests/fixtures/webhooks/organization.member_removed.json`.
+fn removal() -> MembershipChange {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/webhooks/organization.member_removed.json");
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let payload = serde_json::from_slice(&bytes).expect("the fixture is JSON");
+    membership_change("organization", &payload).expect("a removal")
+}
+
+#[tokio::test]
+async fn an_open_stream_ends_when_the_admitting_organisation_removes_its_person() {
+    let world = setup().await;
+    let token = world.session_of(TOKEN).await;
+    let session = world.stored(&token).await;
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.sessions SET github_user = 1000001, github_login = 'person', \
+             admitted_organisation = 'Placeholder-Org' WHERE id = $1",
+            &[&session.id.0],
+        )
+        .await
+        .expect("the session holds the admission facts");
+    let mut stream = world.open_stream(&token).await;
+    let id = world.append().await;
+    assert!(matches!(
+        next_message(&mut stream).await,
+        subscribe_response::Message::Event(event) if event.id == id.to_string()
+    ));
+
+    let effects = MembershipChanges::new(["placeholder-org/widgets".to_owned()])
+        .apply(&world.pool, &removal(), world.clock.now())
+        .await
+        .expect("the removal applies");
+    assert_eq!(effects.revoked, 1);
     assert_unauthenticated(&mut stream).await;
 }
