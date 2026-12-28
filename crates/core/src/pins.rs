@@ -377,7 +377,7 @@ pub enum PinError {
 }
 
 /// A read error's class.
-fn read_class(error: &RepoReadError) -> &'static str {
+pub(crate) fn read_class(error: &RepoReadError) -> &'static str {
     match error {
         RepoReadError::RateLimited { .. } => "read_rate_limited",
         RepoReadError::Inaccessible => "read_inaccessible",
