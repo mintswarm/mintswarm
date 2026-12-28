@@ -74,6 +74,7 @@ mod directive_feed;
 mod directive_feed_test;
 mod ingest;
 mod permission;
+mod question_set;
 
 pub use directive_feed::RunnerDirectiveFeed;
 pub use ingest::{EventError, FailedEvent, Ingested, NeedBlobs, ObservedEvent, RecordMeta};

@@ -46,6 +46,9 @@ message ConnectRequest {
     // Asks the plane to answer a shell command the stage's policy neither
     // allows nor denies (#630 design §10).
     mintswarm.job.v1.PermissionRequest permission_request = 13;
+    // Puts a stage's question set to a person: its blocking questions and
+    // its assumptions (#926 design §6.1).
+    QuestionSetRequest question_set_request = 14;
   }
 }
 
@@ -87,6 +90,9 @@ message ConnectResponse {
     // A person's later answer to a permission request, for a kept worker that
     // holds the prompt call open (#630 design §9).
     mintswarm.job.v1.PermissionAnswered permission_answered = 13;
+    // Answers a question-set request: the set the plane opened, or why it
+    // refused it (#926 design §6.1).
+    QuestionSetAcknowledgement question_set_acknowledgement = 14;
   }
 }
 
@@ -1050,6 +1056,88 @@ message HeadRecorded {
   bool recorded = 2;
   // A human-readable explanation when the plane did not record it.
   string detail = 3;
+}
+
+// A stage's question set, sent by the runner for a person to answer its
+// blocking questions and to review its assumptions (#926 design §6.1). The
+// plane answers it with a `QuestionSetAcknowledgement`; an answer reaches the
+// runner only through a claim or a grant, never as a message of its own.
+message QuestionSetRequest {
+  // The runner's id for this request, a UUIDv7 unique within the attempt; the
+  // acknowledgement echoes it, and a resend under it gets the first
+  // acknowledgement again.
+  string request_id = 1;
+  // The job's id.
+  string job_id = 2;
+  // The attempt's id.
+  string attempt_id = 3;
+  // The attempt's lease epoch: the fence the request carries.
+  uint64 lease_epoch = 4;
+  // The asking agent, as the pinned definitions name it.
+  string agent = 5;
+  // The questions, each of any kind; never empty.
+  repeated Question questions = 6;
+}
+
+// The plane's acknowledgement of a question-set request (#926 design §6.1).
+message QuestionSetAcknowledgement {
+  // The request's `request_id`.
+  string request_id = 1;
+
+  // What the plane did with the request.
+  oneof result {
+    // The plane opened the set.
+    QuestionSetOpened opened = 2;
+    // The plane refused the set and wrote nothing.
+    QuestionSetRefused refused = 3;
+  }
+}
+
+// The set the plane opened for a question-set request.
+message QuestionSetOpened {
+  // The set's short reference within its work item, for example `s3`.
+  string reference = 1;
+  // The short references of the set's assumptions, in the request's order,
+  // for example `s3/q2`.
+  repeated string assumptions = 2;
+  // Whether the set holds a blocking question: the runner suspends the
+  // attempt exactly when it does.
+  bool blocks = 3;
+}
+
+// Why the plane refused a question-set request; nothing was written.
+message QuestionSetRefused {
+  // Why.
+  QuestionSetRefusal reason = 1;
+  // Every violation of the questions; present exactly when the reason is
+  // `VIOLATIONS`.
+  repeated QuestionSetViolation violations = 2;
+}
+
+// Why a question-set request was refused.
+enum QuestionSetRefusal {
+  // Not set; never sent.
+  QUESTION_SET_REFUSAL_UNSPECIFIED = 0;
+  // The questions break the question rules; the agent corrects them and asks
+  // again.
+  QUESTION_SET_REFUSAL_VIOLATIONS = 1;
+  // The fence is not current or not the runner's, the request does not name
+  // the fenced job, its stage or a UUID request id, or it names a request id
+  // the job already used for a request of another kind.
+  QUESTION_SET_REFUSAL_STALE_FENCE = 2;
+}
+
+// One violation of a question-set request's questions.
+message QuestionSetViolation {
+  // The question's id, as the request gave it.
+  string question_id = 1;
+  // The option's id, when the violation is an option's; empty otherwise.
+  string option_id = 2;
+  // The rule's stable name, for example `missing_recommendation`, or `field`
+  // for a field rule.
+  string rule = 3;
+  // The violation, for the agent to correct its questions from.
+  string message = 4;
 }
 
 // The runner's full set of probe results, sent whenever they change (design

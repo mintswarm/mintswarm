@@ -28,11 +28,14 @@ use mintswarm_proto::runner::v1::{
     LocationTarget, MemoryStoreLocation, MemoryStoreTarget, NeedBlobs, NoWork,
     OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
     PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectLocation,
-    ProjectRepository, PushBinding, PushParameters, Reauthenticate, Reauthenticated, Resend,
-    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StepJob, StepKind,
-    SuspendReason, Telemetry, assignment, claim_result, connect_request, connect_response,
-    credential_request, credential_response, credential_target, directive, hello_ack, lease_state,
-    permission_change_file, probe_result, step_job, usage,
+    ProjectRepository, PushBinding, PushParameters, Question, QuestionKind, QuestionOption,
+    QuestionRecommendation, QuestionSetAcknowledgement, QuestionSetOpened, QuestionSetRefusal,
+    QuestionSetRefused, QuestionSetRequest, QuestionSetViolation, QuestionShape, Reauthenticate,
+    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
+    StepJob, StepKind, SuspendReason, Telemetry, assignment, claim_result, connect_request,
+    connect_response, credential_request, credential_response, credential_target, directive,
+    hello_ack, lease_state, permission_change_file, probe_result, question_set_acknowledgement,
+    step_job, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;
@@ -335,6 +338,39 @@ fn permission_request() -> PermissionRequest {
     }
 }
 
+/// A question-set request of one assumption.
+fn question_set_request() -> QuestionSetRequest {
+    let option = |id: &str, recommended: u32, selected: bool| QuestionOption {
+        id: id.to_owned(),
+        label: format!("Option {id}"),
+        consequence: "It follows.".to_owned(),
+        trade_off: None,
+        recommended: Some(recommended),
+        selected: Some(selected),
+    };
+    QuestionSetRequest {
+        request_id: "0194c1a2-0000-7000-8000-000000000009".to_owned(),
+        job_id: "job-7".to_owned(),
+        attempt_id: "attempt-2".to_owned(),
+        lease_epoch: 4,
+        agent: "implement".to_owned(),
+        questions: vec![Question {
+            id: "q1".to_owned(),
+            kind: QuestionKind::Assumption.into(),
+            question: "Which file?".to_owned(),
+            why: "It decides the layout.".to_owned(),
+            shape: QuestionShape::One.into(),
+            options: vec![option("a", 80, true), option("b", 20, false)],
+            recommendation: Some(QuestionRecommendation {
+                answer: None,
+                reason: "It is simpler.".to_owned(),
+                confidence: None,
+            }),
+            references: Vec::new(),
+        }],
+    }
+}
+
 /// An allow similar answer with its prefix rule.
 fn permission_answer() -> PermissionAnswer {
     PermissionAnswer {
@@ -546,6 +582,7 @@ fn request_bodies() -> Vec<connect_request::Body> {
             shape_kept: true,
         }),
         connect_request::Body::PermissionRequest(permission_request()),
+        connect_request::Body::QuestionSetRequest(question_set_request()),
     ]
 }
 
@@ -615,6 +652,16 @@ fn response_bodies() -> Vec<connect_response::Body> {
             lease_epoch: 4,
             answer: Some(permission_answer()),
         }),
+        connect_response::Body::QuestionSetAcknowledgement(QuestionSetAcknowledgement {
+            request_id: "0194c1a2-0000-7000-8000-000000000009".to_owned(),
+            result: Some(question_set_acknowledgement::Result::Opened(
+                QuestionSetOpened {
+                    reference: "s3".to_owned(),
+                    assumptions: vec!["s3/q1".to_owned()],
+                    blocks: false,
+                },
+            )),
+        }),
     ]
 }
 
@@ -633,6 +680,7 @@ fn request_number(body: &connect_request::Body) -> u8 {
         connect_request::Body::Telemetry(_) => 11,
         connect_request::Body::HeadPushed(_) => 12,
         connect_request::Body::PermissionRequest(_) => 13,
+        connect_request::Body::QuestionSetRequest(_) => 14,
     }
 }
 
@@ -652,6 +700,7 @@ fn response_number(body: &connect_response::Body) -> u8 {
         connect_response::Body::HeadRecorded(_) => 11,
         connect_response::Body::PermissionAcknowledgement(_) => 12,
         connect_response::Body::PermissionAnswered(_) => 13,
+        connect_response::Body::QuestionSetAcknowledgement(_) => 14,
     }
 }
 
@@ -665,7 +714,7 @@ fn first_tag(encoded: &[u8]) -> u8 {
 fn connect_request_cases_have_the_design_numbers() {
     let bodies = request_bodies();
     let numbers: Vec<u8> = bodies.iter().map(request_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14]);
     for body in bodies {
         let n = request_number(&body);
         let request = ConnectRequest { body: Some(body) };
@@ -680,7 +729,7 @@ fn connect_request_cases_have_the_design_numbers() {
 fn connect_response_cases_have_the_design_numbers() {
     let bodies = response_bodies();
     let numbers: Vec<u8> = bodies.iter().map(response_number).collect();
-    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     for body in bodies {
         let n = response_number(&body);
         let response = ConnectResponse { body: Some(body) };
@@ -2139,4 +2188,80 @@ fn permission_messages_carry_the_contract_fields() {
     let decoded = PermissionAnswer::decode(answer.encode_to_vec().as_slice()).expect("decodes");
     assert_eq!(decoded, answer);
     assert_eq!(decoded.decision(), PermissionDecision::AllowSimilar);
+}
+
+#[test]
+fn question_set_messages_carry_the_contract_fields() {
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.QuestionSetRequest"),
+        [
+            "request_id",
+            "job_id",
+            "attempt_id",
+            "lease_epoch",
+            "agent",
+            "questions",
+        ]
+    );
+    // The questions are the one `Question` of `events.proto`.
+    let questions = message("QuestionSetRequest")
+        .get_field_by_name("questions")
+        .expect("QuestionSetRequest has questions");
+    assert!(questions.is_list());
+    assert_eq!(message_type(&questions), "mintswarm.runner.v1.Question");
+    assert_eq!(
+        message("Question").parent_file().name(),
+        "mintswarm/runner/v1/events.proto"
+    );
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.QuestionSetAcknowledgement"),
+        ["request_id", "opened", "refused"]
+    );
+    assert_eq!(
+        oneof_cases("mintswarm.runner.v1.QuestionSetAcknowledgement", "result"),
+        ["opened", "refused"]
+    );
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.QuestionSetOpened"),
+        ["reference", "assumptions", "blocks"]
+    );
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.QuestionSetRefused"),
+        ["reason", "violations"]
+    );
+    assert_eq!(
+        enum_values("mintswarm.runner.v1.QuestionSetRefusal"),
+        [
+            "QUESTION_SET_REFUSAL_UNSPECIFIED",
+            "QUESTION_SET_REFUSAL_VIOLATIONS",
+            "QUESTION_SET_REFUSAL_STALE_FENCE",
+        ]
+    );
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.QuestionSetViolation"),
+        ["question_id", "option_id", "rule", "message"]
+    );
+
+    // Each message round-trips.
+    let request = question_set_request();
+    let decoded = QuestionSetRequest::decode(request.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, request);
+    let refused = QuestionSetAcknowledgement {
+        request_id: request.request_id.clone(),
+        result: Some(question_set_acknowledgement::Result::Refused(
+            QuestionSetRefused {
+                reason: QuestionSetRefusal::Violations.into(),
+                violations: vec![QuestionSetViolation {
+                    question_id: "q1".to_owned(),
+                    option_id: String::new(),
+                    rule: "missing_recommendation".to_owned(),
+                    message: "q1: a recommended or assumption question needs a recommendation"
+                        .to_owned(),
+                }],
+            },
+        )),
+    };
+    let decoded =
+        QuestionSetAcknowledgement::decode(refused.encode_to_vec().as_slice()).expect("decodes");
+    assert_eq!(decoded, refused);
 }

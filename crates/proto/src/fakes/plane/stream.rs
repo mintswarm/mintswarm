@@ -536,7 +536,9 @@ impl Session {
                 let runner = state.ledger.runner(&stream.runner_id);
                 runner.capabilities_updates.push(update);
             }),
-            Body::Telemetry(_) | Body::PermissionRequest(_) => self.checked(|_| {}),
+            Body::Telemetry(_) | Body::PermissionRequest(_) | Body::QuestionSetRequest(_) => {
+                self.checked(|_| {})
+            }
         }
     }
 
