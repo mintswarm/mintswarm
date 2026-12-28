@@ -9,6 +9,7 @@ mod landing_bundle;
 mod location;
 mod push;
 mod read;
+mod repo_stores;
 mod retry;
 mod shape;
 mod snapshot;

@@ -2,6 +2,8 @@
 //! its repository before any store read, reads an in-tree path at a commit, lists a path with the
 //! kinds of its entries, and serves the
 //! project config loader, whose view of a transitional `config.yaml` is that file's config.
+//! Through the runner's stores it reads an out-of-tree location at its own commit, fetched from
+//! a local TLS git server, where the checkout reader refuses it.
 
 use std::path::Path;
 
@@ -10,14 +12,19 @@ use mintswarm_config::{
     load_project_setup, load_repo_config,
 };
 use mintswarm_domain::digest::sha256_hex;
-use mintswarm_domain::hosting::RepoReadError;
+use mintswarm_domain::hosting::{GitHost, Host, RepoReadError};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::{Location, ProjectRecord};
-use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
+use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath, Token};
+use mintswarm_proto::runner::v1::{LocationRole, ProjectLocation};
 use tempfile::TempDir;
 
-use super::super::{GitLocationReader, GitStore};
-use super::{SETUP_LOCATION, fixture_command, run_fixture, setup_yaml, text, write_setup};
+use super::super::{GitHostSettings, GitLocationReader, GitStore, RepoStores};
+use super::tls::TlsGitServer;
+use super::{
+    SETUP_LOCATION, commit_with, fixture_command, fixture_git, git_probe, run_fixture, setup_yaml,
+    text, write_setup,
+};
 
 /// A config whose view must equal it: `tracker.kind` is the record's and no fixed-name block is
 /// empty.
@@ -308,4 +315,95 @@ fn load(store: &GitStore, commit: &RevId) -> Result<ProjectConfig, ProjectConfig
         settings: commit.clone(),
     };
     block_on(load_project_config(&reader, &record, &pins, None))
+}
+
+/// A bare repository at `dir` with `settings.yaml` holding `body` committed on
+/// `mintswarm-settings`; the commit.
+fn settings_repository(dir: &Path, body: &str) -> RevId {
+    run_fixture(
+        fixture_command(None),
+        &["init", "--bare", "--quiet", dir.to_str().unwrap()],
+        b"",
+    );
+    let blob = text(&run_fixture(
+        fixture_command(Some(dir)),
+        &["hash-object", "-w", "--stdin"],
+        body.as_bytes(),
+    ));
+    let entry = format!("100644 blob {blob}\tsettings.yaml\n");
+    let tree = text(&run_fixture(
+        fixture_command(Some(dir)),
+        &["mktree"],
+        entry.as_bytes(),
+    ));
+    let commit = commit_with(dir, &tree, &[], b"settings\n", None, 1_795_564_800);
+    fixture_git(
+        dir,
+        &[
+            "update-ref",
+            "refs/heads/mintswarm-settings",
+            commit.0.as_str(),
+        ],
+    );
+    commit
+}
+
+#[test]
+fn an_out_of_tree_location_is_read_at_its_commit_through_its_store() {
+    let remote = TempDir::new().unwrap();
+    let bare = remote.path().join("settings.git");
+    let commit = settings_repository(&bare, "kind: settings\n");
+    let server = TlsGitServer::start(&bare, "acme/settings");
+    let host = GitHostSettings {
+        host: GitHost::parse(&server.host()).unwrap(),
+        ca_file: Some(server.root()),
+    };
+    let runner = TempDir::new().unwrap();
+    let settings = ProjectLocation {
+        remote: server.url("acme/settings"),
+        git_ref: "mintswarm-settings".to_owned(),
+        path: String::new(),
+    };
+    let mut log = Vec::new();
+    let stores = RepoStores::ensure(
+        runner.path(),
+        &git_probe(Some("2.45.0")),
+        &host,
+        &[],
+        None,
+        Some(&settings),
+        &mut log,
+    );
+    let fetched = stores
+        .fetch(LocationRole::Settings, Token::new("unused"))
+        .unwrap();
+    assert_eq!(fetched, commit);
+    assert!(runner.path().join("repos/acme--settings.git").is_dir());
+
+    let location = Location {
+        host: Host::Github,
+        repository: "acme/settings".to_owned(),
+        git_ref: BranchName("mintswarm-settings".to_owned()),
+        path: String::new(),
+        installation_id: None,
+    };
+    // The checkout reader of the code repository refuses it.
+    let dir = TempDir::new().unwrap();
+    let (store, _) = scratch(dir.path(), &[(&config_path(), CONFIG)]);
+    let record = record();
+    let checkout = GitLocationReader::new(&store, &record.repositories()[0]);
+    assert_eq!(
+        read(&checkout, &location, &commit, "settings.yaml"),
+        Err(RepoReadError::OutOfRepository)
+    );
+
+    let reader = GitLocationReader::through_stores(&stores);
+    assert_eq!(
+        read(&reader, &location, &commit, "settings.yaml"),
+        Ok(Some(b"kind: settings\n".to_vec()))
+    );
+    assert_eq!(
+        list(&reader, &location, &commit, "").unwrap().files,
+        [RepoPath(b"settings.yaml".to_vec())]
+    );
 }

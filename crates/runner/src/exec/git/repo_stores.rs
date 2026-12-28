@@ -125,6 +125,8 @@ struct Held {
 struct Code {
     /// The repo key, as the answer gives it.
     key: String,
+    /// The repository, as its owner record holds it.
+    identity: String,
     /// The remote, parsed on the git host.
     parsed: Option<RemoteRepository>,
     /// Its store in [`RepoStores::stores`], or why it has none.
@@ -294,6 +296,7 @@ impl RepoStores {
             let store = set.ensure_code(runner_dir, git, repository, identity, &identities, log);
             set.code.push(Code {
                 key: repository.repo_key.clone(),
+                identity: identity.clone(),
                 parsed,
                 store,
             });
@@ -471,7 +474,10 @@ impl RepoStores {
             .iter()
             .find(|code| code.key.eq_ignore_ascii_case(key.as_str()))
         {
-            let holder = format!("the repo key of the code repository `{}`", code.key);
+            let holder = format!(
+                "the repo key `{}` of the code repository {}",
+                code.key, code.identity
+            );
             note(
                 log,
                 format_args!(
