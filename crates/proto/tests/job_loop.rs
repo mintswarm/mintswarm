@@ -397,10 +397,11 @@ fn an_unspecified_kind_has_no_executor() {
 }
 
 /// The kinds of the engine's calls, each with the executor its kind fixes.
-const CALL_KINDS: [(Kind, Executor); 4] = [
+const CALL_KINDS: [(Kind, Executor); 5] = [
     (Kind::Job(JobKind::AgentCall), Executor::Runner),
     (Kind::Job(JobKind::CommandCall), Executor::Runner),
     (Kind::Job(JobKind::BuiltinCall), Executor::Unspecified),
+    (Kind::Job(JobKind::EventWait), Executor::External),
     (
         Kind::Interaction(InteractionKind::HumanCall),
         Executor::Interactive,

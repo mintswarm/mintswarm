@@ -127,6 +127,7 @@ fn the_call_kinds_read_back_by_name() {
         ("JOB_KIND_COMMAND_CALL", Kind::Job(JobKind::CommandCall)),
         ("JOB_KIND_BUILTIN_CALL", Kind::Job(JobKind::BuiltinCall)),
         ("JOB_KIND_CANCEL_PATH", Kind::Job(JobKind::CancelPath)),
+        ("JOB_KIND_EVENT_WAIT", Kind::Job(JobKind::EventWait)),
         (
             "INTERACTION_KIND_HUMAN_CALL",
             Kind::Interaction(InteractionKind::HumanCall),

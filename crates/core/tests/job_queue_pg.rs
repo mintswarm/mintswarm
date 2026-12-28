@@ -992,6 +992,7 @@ async fn call_kinds_keep_the_executor_they_are_given() {
         (Kind::Job(JobKind::BuiltinCall), Executor::Plane),
         (Kind::Job(JobKind::BuiltinCall), Executor::Runner),
         (Kind::Job(JobKind::BuiltinCall), Executor::External),
+        (Kind::Job(JobKind::EventWait), Executor::External),
         (
             Kind::Interaction(InteractionKind::HumanCall),
             Executor::Interactive,
@@ -5085,9 +5086,9 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                           VALUES ($1, $2, 1, $3, 'a', 1, 'plane:x', now(), now(), \
                           'ATTEMPT_OUTCOME_KIND_SUCCEEDED') RETURNING id";
     // The job kinds `reconcile_pull`, `priority_read`, `agent_call`, `command_call`,
-    // `builtin_call` and `cancel_path` and the interaction kinds `permission`, `human_call`,
-    // `assumption`, `review_request` and `notice` postdate the job kind names migration, which has
-    // no old name for them.
+    // `builtin_call`, `cancel_path` and `event_wait` and the interaction kinds `permission`,
+    // `human_call`, `assumption`, `review_request` and `notice` postdate the job kind names
+    // migration, which has no old name for them.
     let kinds: Vec<Kind> = specified::<JobKind>()
         .filter(|kind| {
             !matches!(
@@ -5098,6 +5099,7 @@ async fn old_kinds_counters_and_escalations_migrate_to_the_generated_names() {
                     | JobKind::CommandCall
                     | JobKind::BuiltinCall
                     | JobKind::CancelPath
+                    | JobKind::EventWait
             )
         })
         .map(Kind::Job)
