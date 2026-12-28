@@ -141,6 +141,7 @@ mintswarm/
 │   │   ├── console-mcp.md        # console MCP launch and tools
 │   │   ├── control-api.md        # Control API services and rules
 │   │   ├── field-maps.md         # field-role drift state
+│   │   ├── harness-adapters.md   # the runner's harness adapters
 │   │   ├── item-dag.md           # the work-item DAG store
 │   │   ├── job-log.md            # the plane's history log
 │   │   ├── job-queue.md          # the job DAG model
