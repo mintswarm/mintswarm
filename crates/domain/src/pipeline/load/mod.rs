@@ -362,6 +362,16 @@ pub enum LoadErrorCode {
     ActionOutputs,
     /// An outcome key the called action cannot return.
     UnknownOutcome,
+    /// An event list call site, as `await_event`'s, whose `events` is missing or empty.
+    NoEvents,
+    /// A name in an event list outside the event catalogue.
+    UnknownEvent,
+    /// A name an event list gives twice.
+    DuplicateEvent,
+    /// An outcome key of an event list call site that its `events` does not name.
+    UnnamedEvent,
+    /// A single `timeout:` on an event list call site, which takes step-list `timeouts`.
+    TimeoutForm,
     /// A human action's `who` that names no tracker action of the context.
     UnknownTrackerAction,
     /// A cross-run ref that a candidate origin pipeline lacks or types otherwise, or that has no
@@ -498,6 +508,11 @@ impl LoadErrorCode {
             LoadErrorCode::UnknownInput => "unknown_input",
             LoadErrorCode::ActionOutputs => "action_outputs",
             LoadErrorCode::UnknownOutcome => "unknown_outcome",
+            LoadErrorCode::NoEvents => "no_events",
+            LoadErrorCode::UnknownEvent => "unknown_event",
+            LoadErrorCode::DuplicateEvent => "duplicate_event",
+            LoadErrorCode::UnnamedEvent => "unnamed_event",
+            LoadErrorCode::TimeoutForm => "timeout_form",
             LoadErrorCode::UnknownTrackerAction => "unknown_tracker_action",
             LoadErrorCode::CrossRunRef => "cross_run_ref",
             LoadErrorCode::UnknownSetting => "unknown_setting",

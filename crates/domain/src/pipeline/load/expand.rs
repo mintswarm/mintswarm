@@ -332,19 +332,38 @@ fn json_type(value: &Value) -> &'static str {
     }
 }
 
-/// Whether `call` is a built-in whose parameter `param` is a threshold.
-fn builtin_threshold(namespace: &Namespace, call: &Name, param: &Name) -> bool {
+/// Whether `call` is a built-in, not shadowed by a namespace action, whose parameter `param` is
+/// of type `ty`.
+fn builtin_param_of(namespace: &Namespace, call: &Name, param: &Name, ty: ParamType) -> bool {
     !namespace.actions.contains_key(call)
         && builtins::signature(call.as_str()).is_some_and(|signature| {
             signature
                 .params
                 .iter()
-                .any(|sig| sig.name == param.as_str() && sig.ty == ParamType::Threshold)
+                .any(|sig| sig.name == param.as_str() && sig.ty == ty)
         })
 }
 
-/// Checks every call site's values: each a string, a `$setting.<path>`, or a non-negative
-/// integer at a built-in's threshold parameter; and for a namespace action every declared
+/// Whether `call` is a built-in whose parameter `param` is a threshold.
+fn builtin_threshold(namespace: &Namespace, call: &Name, param: &Name) -> bool {
+    builtin_param_of(namespace, call, param, ParamType::Threshold)
+}
+
+/// Whether `call` is a built-in whose parameter `param` is an event list.
+fn builtin_events(namespace: &Namespace, call: &Name, param: &Name) -> bool {
+    builtin_param_of(namespace, call, param, ParamType::Events)
+}
+
+/// Whether `value` is a list of strings, the empty list included.
+fn string_list(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+/// Checks every call site's values: each a string, a `$setting.<path>`, a non-negative
+/// integer at a built-in's threshold parameter, or a list of strings at a built-in's event list
+/// parameter, as `await_event`'s `events`; and for a namespace action every declared
 /// parameter given, none undeclared, a `type: action` parameter given a literal name, and no
 /// `$setting` given to a parameter that reaches a text slot.
 fn check_values(
@@ -365,15 +384,20 @@ fn check_values(
         for (param, value) in &site.params {
             if let ParamArg::Other(value) = value
                 && !(value.as_u64().is_some() && builtin_threshold(namespace, call, param))
+                && !(string_list(value) && builtin_events(namespace, call, param))
             {
-                findings.push(errors, error(
-                    LoadErrorCode::ParamForm,
-                    format!(
-                        "the value of `{param}` is {}, but a load-time value is a string, or an \
-                         integer at a built-in's threshold",
-                        json_type(value)
+                findings.push(
+                    errors,
+                    error(
+                        LoadErrorCode::ParamForm,
+                        format!(
+                            "the value of `{param}` is {}, but a load-time value is a string, an \
+                         integer at a built-in's threshold, or a list of event names at a \
+                         built-in's event list",
+                            json_type(value)
+                        ),
                     ),
-                ));
+                );
             }
         }
         let Some(defined) = namespace.actions.get(call) else {
