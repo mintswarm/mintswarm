@@ -231,7 +231,7 @@ fn displaced_path(path: &Path) -> PathBuf {
 /// What opening a store for a repository came to.
 enum Opened {
     /// The store, recorded for the repository.
-    Store(GitStore),
+    Store(Box<GitStore>),
     /// An existing store recorded for another repository, which is left as it is.
     Recorded(String),
 }
@@ -260,7 +260,7 @@ fn open_or_create(
         store
     };
     store.set_git_host(host.clone());
-    Ok(Opened::Store(store))
+    Ok(Opened::Store(Box::new(store)))
 }
 
 impl RepoStores {
@@ -357,7 +357,7 @@ impl RepoStores {
             error.to_string()
         };
         let store = match open_or_create(&path, git, &self.host, identity) {
-            Ok(Opened::Store(store)) => store,
+            Ok(Opened::Store(store)) => *store,
             Ok(Opened::Recorded(recorded)) if identities.contains(&recorded) => {
                 let why = format!(
                     "the store {} holds the code repository {recorded}",
@@ -391,7 +391,7 @@ impl RepoStores {
                     ),
                 );
                 match open_or_create(&path, git, &self.host, identity) {
-                    Ok(Opened::Store(store)) => store,
+                    Ok(Opened::Store(store)) => *store,
                     Ok(Opened::Recorded(recorded)) => {
                         return Err(format!("the store {} holds {recorded}", path.display()));
                     }
@@ -518,7 +518,7 @@ impl RepoStores {
                 self.stores.push(Held {
                     key,
                     repository: identity,
-                    store,
+                    store: *store,
                 });
                 Serving::Store(self.stores.len() - 1)
             }
