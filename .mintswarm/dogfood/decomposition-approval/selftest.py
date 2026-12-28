@@ -821,7 +821,8 @@ CRASH_MARKER = "third-party text that must not show"
 
 
 def load_floor_module(name: str):
-    """floor.py loaded in-process under `name`."""
+    """floor.py loaded in-process under `name`, writing no bytecode."""
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to the floor
     spec = importlib.util.spec_from_file_location(name, FLOOR)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
