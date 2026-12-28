@@ -1,5 +1,8 @@
 //! Runs `mintswarm-server check` on fixtures written into a temporary directory: each of the
-//! eight checks passing, each broken in turn, `--write`, and the inputs it cannot use.
+//! eight checks passing, each broken in turn, `--write`, and the inputs it cannot use. Also the
+//! project setup check: a config whose merge names the keeper manifest's App passes, a manifest
+//! naming another App and a setup that does not load are findings, and the option without both
+//! the config and the manifest exits 2.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -616,4 +619,93 @@ fn unusable_runs_exit_2() {
     assert_unusable(&["--config".as_ref(), missing.as_os_str()]);
     fixtures.put("config.yaml", [0xff, 0xfe, b'a']);
     assert_unusable(&["--config".as_ref(), config.as_os_str()]);
+}
+
+/// A project setup with one code repository, `widgets`, both locations at `acme/widgets`
+/// `.mintswarm`.
+const SETUP: &str = "project: widgets
+repositories:
+  - { repo_key: widgets, repo: acme/widgets, work_branch: main }
+trackers:
+  - { tracker_key: widgets, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: main, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: main, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: widgets
+";
+
+/// The fixtures with `setup.yaml`, and a config whose merge names the fixture manifest's App,
+/// `keeper`.
+fn project_fixtures() -> Fixtures {
+    let fixtures = Fixtures::new();
+    fixtures.put(
+        "config.yaml",
+        REPO_CONFIG.replace("apps: [mintswarm-dev-keeper]", "apps: [keeper]"),
+    );
+    fixtures.put("setup.yaml", SETUP);
+    fixtures
+}
+
+/// Runs the check of the config, the manifest and the project setup.
+fn run_project(fixtures: &Fixtures) -> Output {
+    check(&[
+        "--config".as_ref(),
+        fixtures.path("config.yaml").as_os_str(),
+        "--keeper-manifest".as_ref(),
+        fixtures.path("keeper.json").as_os_str(),
+        "--project-setup".as_ref(),
+        fixtures.path("setup.yaml").as_os_str(),
+    ])
+}
+
+#[test]
+fn a_config_whose_merge_names_the_manifest_s_app_passes_the_project_setup() {
+    let output = run_project(&project_fixtures());
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}, stderr: {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn a_manifest_naming_another_app_is_a_project_setup_finding() {
+    let fixtures = project_fixtures();
+    fixtures.put(
+        "keeper.json",
+        json!({ "name": "other-keeper", "default_events": KEEPER_SUBSCRIBED }).to_string(),
+    );
+    assert_finding(&run_project(&fixtures), "project-setup");
+}
+
+#[test]
+fn a_project_setup_that_does_not_load_is_a_finding() {
+    let fixtures = project_fixtures();
+    fixtures.put("setup.yaml", "project: widgets\n");
+    assert_finding(&run_project(&fixtures), "project-setup");
+}
+
+#[test]
+fn a_project_setup_without_its_config_and_manifest_exits_2() {
+    let fixtures = project_fixtures();
+    let config = fixtures.path("config.yaml");
+    let manifest = fixtures.path("keeper.json");
+    let setup = fixtures.path("setup.yaml");
+    assert_unusable(&[
+        "--config".as_ref(),
+        config.as_os_str(),
+        "--project-setup".as_ref(),
+        setup.as_os_str(),
+    ]);
+    assert_unusable(&[
+        "--keeper-manifest".as_ref(),
+        manifest.as_os_str(),
+        "--project-setup".as_ref(),
+        setup.as_os_str(),
+    ]);
+    assert_unusable(&["--project-setup".as_ref(), setup.as_os_str()]);
 }
