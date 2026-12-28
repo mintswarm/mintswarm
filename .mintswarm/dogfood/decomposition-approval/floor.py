@@ -51,7 +51,15 @@ of the base config, the verdict (`clean` or `hit`), each rule's result and
 reasons, and the rules not evaluated (the child rules after a
 `children-block` hit). Exit 0 when clean, 1 on a hit, 2 on unusable input or
 an unexpected error, a frontmatter tool that does not start included, with
-no verdict left behind.
+no verdict left behind. Unusable input prints one `floor.py: ` line with the
+reason; an unexpected error prints one fixed line naming only its class
+(`floor.py: internal error: unexpected <class>`).
+
+Every message is the floor's own, in the wording of `mintswarm-runner tool
+decomposition-floor`: an operating system error or a failure to load the plan
+floor is caught where it occurs and re-raised as a fixed cause `from` it,
+never shown. The domain errors come from .mintswarm/dogfood/errors.py, loaded
+by path.
 """
 
 import hashlib
@@ -62,6 +70,32 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+
+def load_errors():
+    """errors.py from the directory above this script, loaded by path without writing bytecode.
+
+    Run as a script, a failure prints a fixed line and exits 2; imported by another tool, it raises
+    ImportError."""
+    written = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to errors.py
+    try:
+        path = Path(__file__).resolve().parent.parent / "errors.py"
+        spec = importlib.util.spec_from_file_location("msw_dogfood_errors", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        if __name__ == "__main__":
+            print("floor.py: cannot load errors.py", file=sys.stderr)
+            sys.exit(2)
+        raise ImportError("cannot load errors.py") from exc
+    finally:
+        sys.dont_write_bytecode = written
+    return module
+
+
+errors = load_errors()
 
 HERE = Path(__file__).resolve().parent
 PLAN_FLOOR = HERE / ".." / "plan-approval" / "floor.py"
@@ -94,11 +128,11 @@ CRITERION = re.compile(r"([0-9]+)[.)](?:[ \t]|$)")
 P = None  # the plan floor module, once loaded
 
 
-class InputError(Exception):
+class InputError(errors.DomainError):
     """Unusable input: exit 2, no verdict."""
 
 
-class BlockError(Exception):
+class BlockError(errors.DomainError):
     """The children-block rule is a hit; the message is its reason."""
 
 
@@ -108,7 +142,7 @@ def remove_stale_verdict() -> None:
     except FileNotFoundError:
         pass
     except OSError as exc:
-        raise InputError(f"cannot delete the stale verdict {VERDICT}: {exc}") from exc
+        raise InputError(f"cannot delete the stale verdict {VERDICT}") from exc
 
 
 def load_plan_floor():
@@ -121,8 +155,7 @@ def load_plan_floor():
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     except Exception as exc:
-        message = " ".join(str(exc).split())
-        raise InputError(f"cannot load the plan floor {path}: {type(exc).__name__}: {message}") from exc
+        raise InputError(f"cannot load the plan floor {path}") from exc
     return module
 
 
@@ -375,8 +408,8 @@ def coverage_reasons(issue: str, decomposition: str) -> list:
         if not numbers:
             raise P.DocumentError("the issue document: '## Acceptance criteria' holds no numbered criterion")
         _, coverage = P.section(P.document_lines(decomposition), "Coverage", "the decomposition")
-    except P.DocumentError as exc:
-        return [str(exc)]
+    except P.DocumentError as error:
+        return [error.message]
     start = next((i for i, line in enumerate(coverage) if line.strip()), len(coverage))
     table = []
     for line in coverage[start:]:
@@ -425,8 +458,8 @@ def conclude(text: str, issue: str, components: list) -> tuple:
     frontmatter = read_frontmatter(text)
     try:
         children = read_children(frontmatter)
-    except BlockError as exc:
-        record("children-block", [str(exc)])
+    except BlockError as error:
+        record("children-block", [error.message])
         skipped = list(CHILD_RULES)
     else:
         record("children-block", [])
@@ -438,8 +471,8 @@ def conclude(text: str, issue: str, components: list) -> tuple:
         record("external-waits", wait_reasons(children))
         try:
             sections = child_sections(text)
-        except P.DocumentError as exc:
-            record("child-sections", [str(exc)])
+        except P.DocumentError as error:
+            record("child-sections", [error.message])
             record("section-layout", [])
         else:
             record("child-sections", section_reasons(children, sections))
@@ -477,7 +510,10 @@ def floor(argv: list) -> int:
         "rules": results,
         "not_evaluated": skipped,
     }
-    P.write_verdict(verdict)
+    try:
+        P.write_verdict(verdict)
+    except OSError as exc:
+        raise InputError(f"cannot write the verdict {VERDICT}") from exc
     for r in results:
         line = f"{r['result']:7} {r['rule']}"
         if r["reasons"]:
@@ -491,15 +527,14 @@ def main(argv: list) -> int:
     try:
         return floor(argv)
     except Exception as exc:  # a crash must never read as a hit or clean
-        message = " ".join(str(exc).split())
         try:
             os.unlink(VERDICT)
         except Exception:  # the handler itself must always end in exit 2
             pass
         if isinstance(exc, InputError) or (P is not None and isinstance(exc, P.InputError)):
-            print(f"floor.py: {message}", file=sys.stderr)
+            print(f"floor.py: {exc.message}", file=sys.stderr)
         else:
-            print(f"floor.py: unexpected error: {type(exc).__name__}: {message}", file=sys.stderr)
+            print(errors.crash_line("floor.py", exc), file=sys.stderr)
         return 2
 
 
