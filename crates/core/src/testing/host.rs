@@ -3,16 +3,39 @@
 //! the reads of one file. A missing
 //! document is a file the test never put, or removed, and a listing gives the files and the
 //! entries of other kinds the test put.
+//!
+//! It is a [`ProjectProbeHost`] too: the held Apps, the installations per App and repository,
+//! the repository facts, the issues-readable answers, the issue types per owner and the labels
+//! per repository are set by the test, and so are failures per probe read and repository. Every
+//! probe read is logged as a [`ProbeCall`] with its credential.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use std::collections::BTreeMap;
+
 use mintswarm_domain::hosting::RepoReadError;
-use mintswarm_domain::ids::RevId;
+use mintswarm_domain::ids::{InstallationId, RevId};
+use mintswarm_domain::project::AppRole;
 use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
+use mintswarm_github::{IssuesReadable, RepoInstallation};
 
 use crate::pins::{HostedRepo, PinHost};
+use crate::probe::{Credential, ProbeRead, ProjectProbeHost, RepositoryFacts};
+
+/// One probe read the fake answered, failed ones included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeCall {
+    /// The read.
+    pub read: ProbeRead,
+    /// The repository read, as the probe named it.
+    pub repository: String,
+    /// The App the read went as.
+    pub app: AppRole,
+    /// The credential it went with; `None` for an installation read, made with the App's JWT.
+    pub credential: Option<Credential>,
+}
 
 /// What the fake holds.
 #[derive(Debug, Default)]
@@ -29,12 +52,33 @@ struct State {
     file_failures: HashMap<(String, String, Vec<u8>), RepoReadError>,
     /// The reads answered, failed ones included.
     calls: usize,
+    /// The roles of the Apps whose keys are held, in order.
+    held_apps: Vec<AppRole>,
+    /// The installations by App and repository, folded.
+    installations: HashMap<(AppRole, String), RepoInstallation>,
+    /// The repository facts by repository, folded.
+    facts: HashMap<String, RepositoryFacts>,
+    /// The issues-readable answers by repository, folded.
+    issues_readable: HashMap<String, IssuesReadable>,
+    /// The issue types by owner, folded.
+    issue_types: HashMap<String, Vec<String>>,
+    /// The labels by repository, folded.
+    labels: HashMap<String, Vec<String>>,
+    /// The error a probe read of one repository answers with, by read and repository, folded.
+    probe_failures: HashMap<(ProbeRead, String), RepoReadError>,
+    /// The probe reads answered, in order.
+    probe_calls: Vec<ProbeCall>,
 }
 
 /// A [`PinHost`] whose heads, files and failures the test sets. A head that is not set reads
 /// as [`RepoReadError::Inaccessible`], as a missing branch does on a real host; a file that is
 /// not set reads as absent. A listing of a commit that is no head and holds no entry is
 /// [`RepoReadError::Inaccessible`] too. Repositories compare in ASCII lower case.
+///
+/// As a [`ProjectProbeHost`], an installation that is not set reads as none, as a 404 does on a
+/// real host, and the facts, the issues-readable answer, the issue types and the labels of a
+/// repository that are not set read as [`RepoReadError::Inaccessible`]. A credentialed head read
+/// answers from the heads [`FakeHost::set_head`] sets.
 #[derive(Debug, Default)]
 pub struct FakeHost {
     state: Mutex<State>,
@@ -130,6 +174,112 @@ impl FakeHost {
     pub fn calls(&self) -> usize {
         self.state().calls
     }
+
+    /// Holds the keys of the Apps of `apps`, tried in that order.
+    pub fn set_held_apps(&self, apps: &[AppRole]) {
+        self.state().held_apps = apps.to_vec();
+    }
+
+    /// Installs the App of role `app` on `repository` as installation `id`, granted
+    /// `permissions`, each a name and its level.
+    pub fn set_installation(
+        &self,
+        app: AppRole,
+        repository: &str,
+        id: i64,
+        permissions: &[(&str, &str)],
+    ) {
+        let permissions: BTreeMap<String, String> = permissions
+            .iter()
+            .map(|(name, level)| ((*name).to_owned(), (*level).to_owned()))
+            .collect();
+        self.state().installations.insert(
+            (app, repository.to_ascii_lowercase()),
+            RepoInstallation {
+                id: InstallationId(id),
+                permissions,
+            },
+        );
+    }
+
+    /// Removes the installation of the App of role `app` on `repository`, so it reads as none.
+    pub fn remove_installation(&self, app: AppRole, repository: &str) {
+        self.state()
+            .installations
+            .remove(&(app, repository.to_ascii_lowercase()));
+    }
+
+    /// Sets whether `repository` has issues enabled.
+    pub fn set_has_issues(&self, repository: &str, has_issues: bool) {
+        self.state().facts.insert(
+            repository.to_ascii_lowercase(),
+            RepositoryFacts { has_issues },
+        );
+    }
+
+    /// Sets whether the issues of `repository` can be listed.
+    pub fn set_issues_readable(&self, repository: &str, readable: IssuesReadable) {
+        self.state()
+            .issues_readable
+            .insert(repository.to_ascii_lowercase(), readable);
+    }
+
+    /// Sets the issue types of the account `owner`.
+    pub fn set_issue_types(&self, owner: &str, names: &[&str]) {
+        self.state().issue_types.insert(
+            owner.to_ascii_lowercase(),
+            names.iter().map(|name| (*name).to_owned()).collect(),
+        );
+    }
+
+    /// Sets the labels of `repository`.
+    pub fn set_labels(&self, repository: &str, names: &[&str]) {
+        self.state().labels.insert(
+            repository.to_ascii_lowercase(),
+            names.iter().map(|name| (*name).to_owned()).collect(),
+        );
+    }
+
+    /// Fails every probe read `read` of `repository` with `error`; for [`ProbeRead::IssueTypes`],
+    /// the read through `repository` of its owner's types.
+    pub fn fail_probe_read(&self, read: ProbeRead, repository: &str, error: RepoReadError) {
+        self.state()
+            .probe_failures
+            .insert((read, repository.to_ascii_lowercase()), error);
+    }
+
+    /// The probe reads answered so far, in order, failed ones included.
+    pub fn probe_calls(&self) -> Vec<ProbeCall> {
+        self.state().probe_calls.clone()
+    }
+}
+
+impl State {
+    /// Logs the probe read `read` of `repo` as `app` with `credential`, and gives the error it
+    /// answers with, when one is set.
+    fn probe_call(
+        &mut self,
+        read: ProbeRead,
+        repo: &HostedRepo,
+        app: AppRole,
+        credential: Option<&Credential>,
+    ) -> Result<(), RepoReadError> {
+        self.calls += 1;
+        self.probe_calls.push(ProbeCall {
+            read,
+            repository: repo.repository.clone(),
+            app,
+            credential: credential.cloned(),
+        });
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let key = (read, repo.repository.to_ascii_lowercase());
+        match self.probe_failures.get(&key) {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
 }
 
 impl PinHost for FakeHost {
@@ -202,5 +352,118 @@ impl PinHost for FakeHost {
         }
         let dir = RepoPath(dir.as_bytes().to_vec());
         Ok(Listing::of_entries(&dir, entries))
+    }
+}
+
+impl ProjectProbeHost for FakeHost {
+    fn held_apps(&self) -> Vec<AppRole> {
+        self.state().held_apps.clone()
+    }
+
+    async fn installation(
+        &self,
+        app: AppRole,
+        repo: &HostedRepo,
+    ) -> Result<Option<RepoInstallation>, RepoReadError> {
+        let mut state = self.state();
+        state.probe_call(ProbeRead::Installation, repo, app, None)?;
+        let key = (app, repo.repository.to_ascii_lowercase());
+        Ok(state.installations.get(&key).cloned())
+    }
+
+    async fn branch_head_with(
+        &self,
+        repo: &HostedRepo,
+        branch: &BranchName,
+        credential: &Credential,
+    ) -> Result<RevId, RepoReadError> {
+        let mut state = self.state();
+        state.probe_call(
+            ProbeRead::BranchHead,
+            repo,
+            credential.app,
+            Some(credential),
+        )?;
+        state
+            .heads
+            .get(&(repo.repository.to_ascii_lowercase(), branch.0.clone()))
+            .cloned()
+            .ok_or(RepoReadError::Inaccessible)
+    }
+
+    async fn repository_facts(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<RepositoryFacts, RepoReadError> {
+        let mut state = self.state();
+        state.probe_call(
+            ProbeRead::RepositoryFacts,
+            repo,
+            credential.app,
+            Some(credential),
+        )?;
+        state
+            .facts
+            .get(&repo.repository.to_ascii_lowercase())
+            .copied()
+            .ok_or(RepoReadError::Inaccessible)
+    }
+
+    async fn issues_readable(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<IssuesReadable, RepoReadError> {
+        let mut state = self.state();
+        state.probe_call(
+            ProbeRead::IssuesReadable,
+            repo,
+            credential.app,
+            Some(credential),
+        )?;
+        state
+            .issues_readable
+            .get(&repo.repository.to_ascii_lowercase())
+            .copied()
+            .ok_or(RepoReadError::Inaccessible)
+    }
+
+    async fn issue_types(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<Vec<String>, RepoReadError> {
+        let mut state = self.state();
+        state.probe_call(
+            ProbeRead::IssueTypes,
+            repo,
+            credential.app,
+            Some(credential),
+        )?;
+        let owner = repo
+            .repository
+            .split_once('/')
+            .map_or(repo.repository.as_str(), |(owner, _)| owner)
+            .to_ascii_lowercase();
+        state
+            .issue_types
+            .get(&owner)
+            .cloned()
+            .ok_or(RepoReadError::Inaccessible)
+    }
+
+    async fn labels(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<Vec<String>, RepoReadError> {
+        let mut state = self.state();
+        state.probe_call(ProbeRead::Labels, repo, credential.app, Some(credential))?;
+        state
+            .labels
+            .get(&repo.repository.to_ascii_lowercase())
+            .cloned()
+            .ok_or(RepoReadError::Inaccessible)
     }
 }
