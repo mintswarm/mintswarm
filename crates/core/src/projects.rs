@@ -1,6 +1,7 @@
 //! The plane's projects (design #892 §4.7): [`ProjectRoutes`], the one map from a repository to
 //! the project that names it, and [`reconcile`], which writes the project records of
-//! `mintswarm.yaml` into the `projects` table and its child tables.
+//! `mintswarm.yaml` into the `projects` table and its child tables, and [`stored_trackers`],
+//! which reads back the trackers `project_trackers` holds, each with its role.
 //!
 //! A project names repositories in several roles: its code repositories, its trackers' locators,
 //! its factory definitions and settings locations, and its memory store. Every repository it
@@ -17,8 +18,10 @@ use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
 
 mod reconcile;
+mod trackers;
 
 pub use reconcile::{ReconcileError, Reconciled, reconcile};
+pub use trackers::{StoredTracker, StoredTrackersError, stored_trackers};
 
 /// Two projects name one repository, in any of their roles.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

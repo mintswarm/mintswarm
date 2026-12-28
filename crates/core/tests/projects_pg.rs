@@ -12,12 +12,15 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::load_plane_config;
 use mintswarm_core::plane;
-use mintswarm_core::projects::{ReconcileError, Reconciled, SharedRepository, reconcile};
+use mintswarm_core::projects::{
+    ReconcileError, Reconciled, SharedRepository, StoredTracker, StoredTrackersError, reconcile,
+    stored_trackers,
+};
 use mintswarm_core::testing::pg;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_domain::hosting::Host;
-use mintswarm_domain::ids::{InstallationId, ProjectId};
-use mintswarm_domain::project::{AppRole, Installation, ProjectRecord};
+use mintswarm_domain::ids::{InstallationId, ProjectId, TrackerKey};
+use mintswarm_domain::project::{AppRole, Installation, ProjectRecord, TrackerRole};
 use mintswarm_domain::tracker::Login;
 use tokio_postgres::{Client, Config, NoTls};
 
@@ -524,6 +527,45 @@ async fn a_target_and_a_role_are_stored_and_a_changed_target_is_written() {
     assert_eq!(again, Reconciled::default());
     assert_eq!(snapshot(&client).await, stored);
     assert_eq!(row_versions(&client).await, versions, "no row is written");
+}
+
+#[tokio::test]
+async fn the_stored_trackers_read_back_with_their_roles() {
+    let (db, _client, pool) = migrated().await;
+    reconcile(&pool, &targeted_records("acme--widgets"))
+        .await
+        .expect("reconciles");
+    let stored = stored_trackers(db.config()).await.expect("reads");
+    let tracker = |key: &str, locator: &str, role| StoredTracker {
+        project_id: id("widgets"),
+        tracker_key: TrackerKey::new(key).expect("a tracker key"),
+        kind: Host::Github,
+        locator: locator.to_owned(),
+        role,
+    };
+    assert_eq!(
+        stored,
+        [
+            tracker("acme--gadgets", "acme/gadgets", TrackerRole::Tracking),
+            tracker("acme--widgets", "acme/widgets", TrackerRole::Tracking),
+            tracker("upstream", "other/upstream", TrackerRole::Source),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_stored_trackers_of_a_store_nobody_listens_on_are_refused() {
+    let config: Config = "host=127.0.0.1 port=1 user=nobody dbname=none connect_timeout=5"
+        .parse()
+        .expect("a connection string");
+    let error = stored_trackers(&config).await.expect_err("nothing listens");
+    assert!(
+        matches!(
+            error,
+            StoredTrackersError::Connect(_) | StoredTrackersError::Unanswered(_)
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
