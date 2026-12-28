@@ -217,6 +217,7 @@ pub mod decomposition_floor;
 pub mod dependencies;
 pub mod fact;
 pub mod field;
+pub(crate) mod field_ids;
 pub mod frontmatter;
 pub mod gate_launch;
 pub mod gate_paths;

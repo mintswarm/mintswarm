@@ -35,7 +35,8 @@ use std::path::Path;
 
 use mintswarm_config::{
     CONFIG_FILE, DocumentKind, DocumentSource, LocationKind, LocationReader, Pins, ProjectConfig,
-    ProjectConfigError, RepoView, SETUP_FILE, Scope, load_project_config, load_project_setup,
+    ProjectConfigError, RepoView, SETUP_FILE, Scope, TrackerMapping, load_project_config,
+    load_project_setup, load_tracker_mapping,
 };
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
@@ -159,6 +160,31 @@ pub(crate) fn checkout_view<'c>(
     config
         .view(&repository.repo_key)
         .ok_or_else(|| format!("the project config has no view of {}", repository.repo_key))
+}
+
+/// The typed mapping of the project's tracker on `repo` at `base`, for `tool field` and `tool
+/// issue file`: the record from the setup file at `base` in `store`, and the mapping read through
+/// the git location reader over the checkout's repository in `store`. Refused, as its message: a
+/// setup file or checkout repository that cannot be had, a `repo` that is no tracker's, and a
+/// mapping that does not load or type.
+pub(crate) async fn tracker_mapping_at(
+    store: &GitStore,
+    base: &RevId,
+    repo: &str,
+) -> Result<TrackerMapping, String> {
+    let record = record_at(store, base, &base.0).map_err(|error| error.at(&base.0))?;
+    let repository = checkout_repository(&record)?;
+    let tracker = record
+        .trackers()
+        .iter()
+        .find(|tracker| tracker.locator.eq_ignore_ascii_case(repo))
+        .ok_or_else(|| format!("--repo {repo} is the repository of no tracker of the project"))?;
+    let reader = GitLocationReader::new(store, repository);
+    let mapping = load_tracker_mapping(&reader, &record, &tracker.tracker_key, base)
+        .await
+        .map_err(|error| format!("the tracker mapping at the base: {error}"))?;
+    TrackerMapping::from_document(mapping.typed())
+        .map_err(|error| format!("{} at the base: {error}", mapping.source().name))
 }
 
 /// Both pins at `commit`.
