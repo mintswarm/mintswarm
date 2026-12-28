@@ -4416,3 +4416,20 @@ terms:
     kind: "project"
     see: ["intake trust", "tracker key", "installation token", "RepoRole cache"]
     refs: ["docs/architecture/project-trackers.md#intake-trust"]
+
+  - term: "tracking tracker"
+    definition: >-
+      A tracker with the tracking role: mintswarm reads it and writes to it, and only its items,
+      comments and approvals feed admission, steers, approvals and decision records.
+    kind: "project"
+    see: ["tracker", "decision tracker"]
+    refs: ["docs/architecture/project-trackers.md#roles-and-targets"]
+
+  - term: "source tracker"
+    definition: >-
+      A tracker with the source role: mintswarm only reads it, its items become work only
+      through a tracking item that refers to them, and its content is never a decision or a
+      steer.
+    kind: "project"
+    see: ["tracker", "source handle"]
+    refs: ["docs/architecture/project-trackers.md#roles-and-targets"]
