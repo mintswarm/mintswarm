@@ -488,19 +488,25 @@ pub(super) fn read_pids(dir: &Path, name: &str) -> Vec<i32> {
     }
 }
 
-/// [`read_pids`] without blocking the runtime's thread.
+/// [`read_pids`] without blocking the runtime's thread, within the same 10 s.
 pub(super) async fn pids_of(dir: &Path, name: &str) -> Vec<i32> {
     let path = dir.join(name);
-    loop {
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && text.ends_with('\n')
-        {
-            return text
-                .split_whitespace()
-                .map(|pid| pid.parse().unwrap())
-                .collect();
+    let read = async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && text.ends_with('\n')
+            {
+                return text
+                    .split_whitespace()
+                    .map(|pid| pid.parse().unwrap())
+                    .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    match tokio::time::timeout(Duration::from_secs(10), read).await {
+        Ok(pids) => pids,
+        Err(_) => panic!("{} never appeared", path.display()),
     }
 }
 
