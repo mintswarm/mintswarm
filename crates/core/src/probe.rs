@@ -217,6 +217,7 @@ pub async fn probe_project<H: ProjectProbeHost>(
     let mut report = ProbeReport::default();
     let coverage = coverage::coverage(record, &mut reads, &mut report.failures).await;
     let heads = documents::location_refs(record, &mut reads, &coverage, &mut report).await;
-    let _documents = documents::documents(record, host, &heads, apps, &mut report).await;
+    let documents = documents::documents(record, host, &heads, apps, &mut report).await;
+    trackers::trackers(record, &mut reads, &coverage, &documents, &mut report).await;
     report
 }
