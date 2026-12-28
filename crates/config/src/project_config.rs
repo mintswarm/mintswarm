@@ -15,7 +15,12 @@
 //! repository's documents then go through the repository config's checks together, as one disjoint
 //! union, never an overlay. Intake trust is checked in `trust.yaml`, and the actions in
 //! `settings.yaml` `actions` and the repository settings documents, which name App roles.
-//! [`load_tracker_mapping`] reads and checks one tracker's mapping alone. [`load_formatters`] and
+//! [`load_tracker_mapping`] reads and checks one tracker's mapping alone.
+//! [`read_project_settings`] is the settings-only read: it reads and checks the settings
+//! documents of one settings commit alone, reading no path outside the settings location, and
+//! gives a [`ProjectSettings`]. [`read_component_names`] is the definitions-only read of the
+//! component names at one definitions commit. The full load builds on the same read and check
+//! stages as both. [`load_formatters`] and
 //! [`document_formatters`] are the formatter-only entry points: they read and check
 //! `pipeline.gates.format` of its one home document alone.
 //!
@@ -33,13 +38,14 @@
 //! ([`split`]), which a project with one repository and one tracker only may do; the settings
 //! split yields the mapping `default`, `trust.yaml` and, through the slug-to-role pairs the
 //! caller passes, the actions. Without pairs, actions that name an App slug stay unmapped, and
-//! reading them fails naming the slug. Both entry points decide by one rule whether a settings
-//! commit is read so: when it holds no `settings.yaml` but a `config.yaml`, whatever `mappings/`
-//! holds.
+//! reading them fails naming the slug. [`load_project_config`], [`load_tracker_mapping`] and
+//! [`read_project_settings`] decide by one rule whether a settings commit is read so: when it
+//! holds no `settings.yaml` but a `config.yaml`, whatever `mappings/` holds.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::time::Duration;
 
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::RepoReadError;
@@ -62,7 +68,8 @@ use crate::homes::{
 };
 use crate::mapping::is_section_form;
 use crate::schema::{
-    check_format_section, check_intake_trust, check_mapping, check_role_actions, mapping,
+    check_deadmission_grace, check_format_section, check_intake_trust, check_mapping,
+    check_role_actions, mapping,
 };
 use crate::{Error, Formatter, IntakeTrust, Path, RepoConfig, RoleActionTable, parse_yaml};
 
@@ -208,11 +215,11 @@ impl RepoView {
     }
 }
 
-/// A project's config, read and checked by [`load_project_config`].
+/// The settings half of a project's config, as [`ProjectConfig`] and [`ProjectSettings`] hold
+/// it: the settings documents of one settings commit, checked, with the intake trust and the
+/// actions they give.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProjectConfig {
-    definitions: Document<DefinitionsDocument>,
-    repositories: Vec<(RepoKey, Document<RepositoryDocument>)>,
+struct SettingsHalf {
     settings: Document<SettingsDocument>,
     mappings: Vec<(MappingName, Document<MappingDocument>)>,
     tracker_mappings: Vec<(TrackerKey, MappingName)>,
@@ -221,6 +228,129 @@ pub struct ProjectConfig {
     actions: Result<RoleActionTable, ProjectConfigError>,
     repository_settings: Vec<(RepoKey, OptionalDocument<RepositorySettingsDocument>)>,
     repository_actions: Result<Vec<(RepoKey, RoleActionTable)>, ProjectConfigError>,
+}
+
+impl SettingsHalf {
+    fn mapping(&self, name: &MappingName) -> Option<&Document<MappingDocument>> {
+        self.mappings
+            .iter()
+            .find(|(mapping_name, _)| mapping_name == name)
+            .map(|(_, document)| document)
+    }
+
+    fn mapping_of(&self, key: &TrackerKey) -> Option<&Document<MappingDocument>> {
+        self.tracker_mappings
+            .iter()
+            .find(|(tracker_key, _)| tracker_key == key)
+            .and_then(|(_, name)| self.mapping(name))
+    }
+
+    fn actions(&self) -> Result<&RoleActionTable, ProjectConfigError> {
+        self.actions.as_ref().map_err(Clone::clone)
+    }
+
+    fn repository_actions(
+        &self,
+        key: &RepoKey,
+    ) -> Result<Option<&RoleActionTable>, ProjectConfigError> {
+        let actions = self.repository_actions.as_ref().map_err(Clone::clone)?;
+        Ok(actions
+            .iter()
+            .find(|(repo_key, _)| repo_key == key)
+            .map(|(_, table)| table))
+    }
+
+    fn repository_settings(&self, key: &RepoKey) -> Option<&Document<RepositorySettingsDocument>> {
+        self.repository_settings
+            .iter()
+            .find(|(repo_key, _)| repo_key == key)
+            .and_then(|(_, optional)| optional.document.as_ref())
+    }
+}
+
+/// Generates the public accessors of the settings half on a type that holds it in its
+/// `settings` field, so that [`ProjectConfig`] and [`ProjectSettings`] give the same documents
+/// under the same names.
+macro_rules! settings_accessors {
+    () => {
+        /// `settings.yaml`.
+        pub fn settings(&self) -> &Document<SettingsDocument> {
+            &self.settings.settings
+        }
+
+        /// The tracker mappings, one per mapping name the trackers name, in the order the
+        /// record's trackers first name them.
+        pub fn mappings(&self) -> &[(MappingName, Document<MappingDocument>)] {
+            &self.settings.mappings
+        }
+
+        /// The tracker mapping named `name`, when a tracker names it.
+        pub fn mapping(&self, name: &MappingName) -> Option<&Document<MappingDocument>> {
+            self.settings.mapping(name)
+        }
+
+        /// The tracker mapping the tracker keyed `key` names.
+        pub fn mapping_of(&self, key: &TrackerKey) -> Option<&Document<MappingDocument>> {
+            self.settings.mapping_of(key)
+        }
+
+        /// `trust.yaml`, when the settings location holds it or it was split from `config.yaml`.
+        pub fn trust(&self) -> Option<&Document<TrustDocument>> {
+            self.settings.trust.document.as_ref()
+        }
+
+        /// `trust.yaml` with its name and path, present or absent.
+        pub fn trust_document(&self) -> &OptionalDocument<TrustDocument> {
+            &self.settings.trust
+        }
+
+        /// The intake trust of `trust.yaml`, trusting nothing when the document or its `ingest`
+        /// is absent.
+        pub fn intake_trust(&self) -> &IntakeTrust {
+            &self.settings.intake_trust
+        }
+
+        /// The project actions of `settings.yaml` `actions`, trusting no one when absent; an
+        /// [`ProjectConfigError::UnmappedApp`] when they were split from `config.yaml` without a
+        /// pair for an App slug they name.
+        pub fn actions(&self) -> Result<&RoleActionTable, ProjectConfigError> {
+            self.settings.actions()
+        }
+
+        /// The actions of the repository keyed `key`, from its repository settings document,
+        /// trusting no one when the document is absent; `None` for a key the project has no
+        /// repository of, and an [`ProjectConfigError::UnmappedApp`] as for `actions`.
+        pub fn repository_actions(
+            &self,
+            key: &RepoKey,
+        ) -> Result<Option<&RoleActionTable>, ProjectConfigError> {
+            self.settings.repository_actions(key)
+        }
+
+        /// The repository settings document of the repository keyed `key`, when it is present.
+        pub fn repository_settings(
+            &self,
+            key: &RepoKey,
+        ) -> Option<&Document<RepositorySettingsDocument>> {
+            self.settings.repository_settings(key)
+        }
+
+        /// The repository settings documents, one per code repository in the record's order,
+        /// each with its name and path, present or absent.
+        pub fn repository_settings_documents(
+            &self,
+        ) -> &[(RepoKey, OptionalDocument<RepositorySettingsDocument>)] {
+            &self.settings.repository_settings
+        }
+    };
+}
+
+/// A project's config, read and checked by [`load_project_config`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectConfig {
+    definitions: Document<DefinitionsDocument>,
+    repositories: Vec<(RepoKey, Document<RepositoryDocument>)>,
+    settings: SettingsHalf,
     ceiling: OptionalDocument<Ceiling>,
     files: Vec<SingleFile>,
     views: Vec<(RepoKey, RepoView)>,
@@ -245,89 +375,7 @@ impl ProjectConfig {
             .map(|(_, document)| document)
     }
 
-    /// `settings.yaml`.
-    pub fn settings(&self) -> &Document<SettingsDocument> {
-        &self.settings
-    }
-
-    /// The tracker mappings, one per mapping name the trackers name, in the order the record's
-    /// trackers first name them.
-    pub fn mappings(&self) -> &[(MappingName, Document<MappingDocument>)] {
-        &self.mappings
-    }
-
-    /// The tracker mapping named `name`, when a tracker names it.
-    pub fn mapping(&self, name: &MappingName) -> Option<&Document<MappingDocument>> {
-        self.mappings
-            .iter()
-            .find(|(mapping_name, _)| mapping_name == name)
-            .map(|(_, document)| document)
-    }
-
-    /// The tracker mapping the tracker keyed `key` names.
-    pub fn mapping_of(&self, key: &TrackerKey) -> Option<&Document<MappingDocument>> {
-        self.tracker_mappings
-            .iter()
-            .find(|(tracker_key, _)| tracker_key == key)
-            .and_then(|(_, name)| self.mapping(name))
-    }
-
-    /// `trust.yaml`, when the settings location holds it or it was split from `config.yaml`.
-    pub fn trust(&self) -> Option<&Document<TrustDocument>> {
-        self.trust.document.as_ref()
-    }
-
-    /// `trust.yaml` with its name and path, present or absent.
-    pub fn trust_document(&self) -> &OptionalDocument<TrustDocument> {
-        &self.trust
-    }
-
-    /// The intake trust of `trust.yaml`, trusting nothing when the document or its `ingest` is
-    /// absent.
-    pub fn intake_trust(&self) -> &IntakeTrust {
-        &self.intake_trust
-    }
-
-    /// The project actions of `settings.yaml` `actions`, trusting no one when absent; an
-    /// [`ProjectConfigError::UnmappedApp`] when they were split from `config.yaml` without a
-    /// pair for an App slug they name.
-    pub fn actions(&self) -> Result<&RoleActionTable, ProjectConfigError> {
-        self.actions.as_ref().map_err(Clone::clone)
-    }
-
-    /// The actions of the repository keyed `key`, from its repository settings document,
-    /// trusting no one when the document is absent; `None` for a key the project has no
-    /// repository of, and an [`ProjectConfigError::UnmappedApp`] as for
-    /// [`ProjectConfig::actions`].
-    pub fn repository_actions(
-        &self,
-        key: &RepoKey,
-    ) -> Result<Option<&RoleActionTable>, ProjectConfigError> {
-        let actions = self.repository_actions.as_ref().map_err(Clone::clone)?;
-        Ok(actions
-            .iter()
-            .find(|(repo_key, _)| repo_key == key)
-            .map(|(_, table)| table))
-    }
-
-    /// The repository settings document of the repository keyed `key`, when it is present.
-    pub fn repository_settings(
-        &self,
-        key: &RepoKey,
-    ) -> Option<&Document<RepositorySettingsDocument>> {
-        self.repository_settings
-            .iter()
-            .find(|(repo_key, _)| repo_key == key)
-            .and_then(|(_, optional)| optional.document.as_ref())
-    }
-
-    /// The repository settings documents, one per code repository in the record's order, each
-    /// with its name and path, present or absent.
-    pub fn repository_settings_documents(
-        &self,
-    ) -> &[(RepoKey, OptionalDocument<RepositorySettingsDocument>)] {
-        &self.repository_settings
-    }
+    settings_accessors!();
 
     /// The project's ceiling: the one `ceiling.yaml` holds, or the open ceiling when the file is
     /// absent.
@@ -363,6 +411,25 @@ impl ProjectConfig {
             .iter()
             .find(|(repo_key, _)| repo_key == key)
             .map(|(_, view)| view)
+    }
+}
+
+/// A project's settings alone, read and checked by [`read_project_settings`] at one settings
+/// commit: the same documents, intake trust and actions [`ProjectConfig`] gives, and the
+/// de-admission grace of `settings.yaml`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSettings {
+    settings: SettingsHalf,
+    deadmission_grace: Duration,
+}
+
+impl ProjectSettings {
+    settings_accessors!();
+
+    /// The de-admission grace, `pipeline.deadmission_grace_seconds` of `settings.yaml`, 600
+    /// seconds when absent.
+    pub fn deadmission_grace(&self) -> Duration {
+        self.deadmission_grace
     }
 }
 
@@ -786,8 +853,8 @@ enum DefinitionsShape {
     Transitional { path: String, bytes: Vec<u8> },
 }
 
-/// How the definitions commit of `at` is read, the one rule the full load and
-/// [`load_formatters`] follow: from its documents when it holds `definitions.yaml`; from
+/// How the definitions commit of `at` is read, the one rule [`load_project_config`],
+/// [`read_component_names`] and [`load_formatters`] follow: from its documents when it holds `definitions.yaml`; from
 /// `config.yaml` when it holds that file alone; and refused with `definitions.yaml` missing when
 /// it holds neither.
 async fn definitions_shape<R: LocationReader>(
@@ -901,7 +968,8 @@ enum SettingsShape {
     Transitional(Box<Transitional>),
 }
 
-/// How the settings commit of `at` is read, the one rule both entry points follow: from its
+/// How the settings commit of `at` is read, the one rule [`load_project_config`],
+/// [`load_tracker_mapping`] and [`read_project_settings`] follow: from its
 /// documents when it holds `settings.yaml`; split from `config.yaml` when it holds that file
 /// alone, whatever `mappings/` holds, under the one-repository, one-tracker rule; and refused
 /// with `settings.yaml` missing when it holds neither. The split takes the slug-to-role pairs
@@ -1161,6 +1229,239 @@ fn finish<T: DeserializeOwned>(raw: Raw) -> Result<Document<T>, ProjectConfigErr
     })
 }
 
+/// The home checks of `definitions.yaml` and the repository files.
+fn check_definitions_homes(
+    definitions: &Raw,
+    repositories: &[Raw],
+) -> Result<(), ProjectConfigError> {
+    check_document(definitions, DocumentKind::Definitions)?;
+    for repository in repositories {
+        check_document(repository, DocumentKind::Repository)?;
+    }
+    Ok(())
+}
+
+/// Each declared component name, with the name of the repository file that declares it.
+type Declared<'a> = BTreeMap<String, &'a str>;
+
+/// The component names the repository files declare, each with the name of the file that
+/// declares it, and every declaration; a name two files declare is refused.
+fn declared_components(
+    repositories: &[Raw],
+) -> Result<(Declared<'_>, Map<String, Value>), ProjectConfigError> {
+    let mut declared: Declared<'_> = BTreeMap::new();
+    let mut all_components = Map::new();
+    for repository in repositories {
+        for (name, value) in components(&repository.value).into_iter().flatten() {
+            if let Some(first) = declared.get(name) {
+                return Err(ProjectConfigError::DuplicateComponent {
+                    name: name.clone(),
+                    first: (*first).to_owned(),
+                    second: repository.source.name.clone(),
+                });
+            }
+            declared.insert(name.clone(), &repository.source.name);
+            all_components.insert(name.clone(), value.clone());
+        }
+    }
+    Ok((declared, all_components))
+}
+
+/// Refuses a component declaration of the repository files that is not a mapping.
+fn check_declarations(repositories: &[Raw]) -> Result<(), ProjectConfigError> {
+    for repository in repositories {
+        let Some(value) = repository.value.get("components") else {
+            continue;
+        };
+        let at = Path::root().key("components");
+        let document_error = |error| ProjectConfigError::Document {
+            document: repository.source.name.clone(),
+            error,
+        };
+        for (name, entry) in mapping(value, &at).map_err(document_error)? {
+            mapping(entry, &at.key(name)).map_err(document_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// The project actions, or the slug that leaves them unmapped.
+type ActionsResult = Result<RoleActionTable, ProjectConfigError>;
+
+/// Each repository's actions, or the slug that leaves them unmapped.
+type RepositoryActionsResult = Result<Vec<(RepoKey, RoleActionTable)>, ProjectConfigError>;
+
+/// The settings documents of one settings commit, read and parsed, before their checks.
+struct SettingsRaw {
+    shape: SettingsShape,
+    settings: Raw,
+    trust: Option<Raw>,
+    repository_settings: Vec<(RepoKey, Option<Raw>)>,
+    repository_unmapped: Option<UnmappedApp>,
+    tracker_mappings: Vec<(TrackerKey, MappingName)>,
+    mappings: Vec<(MappingName, Raw)>,
+}
+
+/// Reads the settings commit of `at` by [`settings_shape`]: `settings.yaml`, `trust.yaml`, each
+/// repository's settings document and each mapping the trackers name, once each, splitting
+/// `config.yaml` with the slug-to-role pairs `apps` when the commit holds that file alone.
+async fn read_settings<R: LocationReader>(
+    at: &At<'_, R>,
+    project: &ProjectRecord,
+    apps: Option<&[(String, AppRole)]>,
+) -> Result<SettingsRaw, ProjectConfigError> {
+    let shape = settings_shape(at, project, apps).await?;
+    let settings = shape.settings(at)?;
+    let trust = shape.trust(at).await?;
+    let mut repository_settings = Vec::with_capacity(project.repositories().len());
+    let mut repository_unmapped = None;
+    for repository in project.repositories() {
+        let raw = match shape.repository_settings(at, &repository.repo_key).await? {
+            Ok(raw) => raw,
+            Err(app) => {
+                repository_unmapped = Some(app);
+                None
+            }
+        };
+        repository_settings.push((repository.repo_key.clone(), raw));
+    }
+    let mut tracker_mappings = Vec::with_capacity(project.trackers().len());
+    let mut mappings: Vec<(MappingName, Raw)> = Vec::new();
+    for tracker in project.trackers() {
+        tracker_mappings.push((tracker.tracker_key.clone(), tracker.mapping.clone()));
+        if mappings.iter().all(|(name, _)| *name != tracker.mapping) {
+            let raw = shape
+                .mapping(at, &tracker.tracker_key, &tracker.mapping)
+                .await?;
+            mappings.push((tracker.mapping.clone(), raw));
+        }
+    }
+    Ok(SettingsRaw {
+        shape,
+        settings,
+        trust,
+        repository_settings,
+        repository_unmapped,
+        tracker_mappings,
+        mappings,
+    })
+}
+
+impl SettingsRaw {
+    /// The home checks of `settings.yaml`, the mappings, `trust.yaml` and the repository
+    /// settings documents.
+    fn check_homes(&self) -> Result<(), ProjectConfigError> {
+        check_document(&self.settings, DocumentKind::Settings)?;
+        for (_, mapping) in &self.mappings {
+            check_document(mapping, DocumentKind::Mapping)?;
+        }
+        if let Some(trust) = &self.trust {
+            check_document(trust, DocumentKind::Trust)?;
+        }
+        for raw in self
+            .repository_settings
+            .iter()
+            .filter_map(|(_, raw)| raw.as_ref())
+        {
+            check_document(raw, DocumentKind::RepositorySettings)?;
+        }
+        Ok(())
+    }
+
+    /// The checked intake trust of `trust.yaml`, the project actions and each repository's
+    /// actions, the actions an [`ProjectConfigError::UnmappedApp`] when a split left them
+    /// unmapped.
+    fn trust_and_actions(
+        &self,
+    ) -> Result<(IntakeTrust, ActionsResult, RepositoryActionsResult), ProjectConfigError> {
+        let intake_trust = match self.trust.as_ref().and_then(|raw| raw.value.get("ingest")) {
+            Some(ingest) => {
+                check_intake_trust(ingest, &Path::root().key("ingest")).map_err(|error| {
+                    ProjectConfigError::Document {
+                        document: DocumentKind::Trust.template().to_owned(),
+                        error,
+                    }
+                })?
+            }
+            None => IntakeTrust::default(),
+        };
+        let actions = match self.shape.unmapped() {
+            Some(app) => Err(unmapped(app)),
+            None => Ok(actions_of(&self.settings, DocumentKind::Settings)?),
+        };
+        let repository_actions = match &self.repository_unmapped {
+            Some(app) => Err(unmapped(app)),
+            None => {
+                let mut tables = Vec::with_capacity(self.repository_settings.len());
+                for (key, raw) in &self.repository_settings {
+                    let table = match raw {
+                        Some(raw) => actions_of(raw, DocumentKind::RepositorySettings)?,
+                        None => RoleActionTable::default(),
+                    };
+                    tables.push((key.clone(), table));
+                }
+                Ok(tables)
+            }
+        };
+        Ok((intake_trust, actions, repository_actions))
+    }
+
+    /// The section checks of each mapping.
+    fn check_mapping_sections(&self) -> Result<(), ProjectConfigError> {
+        for (_, mapping) in &self.mappings {
+            check_mapping_sections(mapping)?;
+        }
+        Ok(())
+    }
+
+    /// The typed settings half, `location` being the settings location: `settings.yaml`, the
+    /// mappings, `trust.yaml` and the repository settings documents, in that order, with the
+    /// intake trust and the actions [`SettingsRaw::trust_and_actions`] gave.
+    fn finish(
+        self,
+        location: &Location,
+        intake_trust: IntakeTrust,
+        actions: ActionsResult,
+        repository_actions: RepositoryActionsResult,
+    ) -> Result<SettingsHalf, ProjectConfigError> {
+        let trust_name = DocumentKind::Trust.template();
+        Ok(SettingsHalf {
+            settings: finish(self.settings)?,
+            mappings: self
+                .mappings
+                .into_iter()
+                .map(|(name, raw)| Ok((name, finish(raw)?)))
+                .collect::<Result<_, ProjectConfigError>>()?,
+            tracker_mappings: self.tracker_mappings,
+            trust: OptionalDocument {
+                name: trust_name.to_owned(),
+                path: RepoPath(under(location, trust_name).into_bytes()),
+                document: self.trust.map(finish).transpose()?,
+            },
+            intake_trust,
+            actions,
+            repository_settings: self
+                .repository_settings
+                .into_iter()
+                .map(|(key, raw)| {
+                    let name = repository_settings_name(&key);
+                    let path = RepoPath(under(location, &name).into_bytes());
+                    let document = raw.map(finish).transpose()?;
+                    Ok((
+                        key,
+                        OptionalDocument {
+                            name,
+                            path,
+                            document,
+                        },
+                    ))
+                })
+                .collect::<Result<_, ProjectConfigError>>()?,
+            repository_actions,
+        })
+    }
+}
+
 /// Reads and checks a project's config: its documents at `pins` of its definitions and settings
 /// locations, through `reads`. `apps` are the slug-to-role pairs a settings split from
 /// `config.yaml` maps the App slugs of `tracker.actions` through.
@@ -1220,36 +1521,7 @@ pub async fn load_project_config<R: LocationReader>(
     };
     let (definitions, repositories) = read_definitions(&definitions_at, project).await?;
     let ceiling = read_ceiling(&definitions_at).await?;
-    let shape = settings_shape(&settings_at, project, apps).await?;
-    let settings = shape.settings(&settings_at)?;
-    let trust_name = DocumentKind::Trust.template();
-    let trust = shape.trust(&settings_at).await?;
-    let mut repository_settings = Vec::with_capacity(project.repositories().len());
-    let mut repository_unmapped = None;
-    for repository in project.repositories() {
-        let raw = match shape
-            .repository_settings(&settings_at, &repository.repo_key)
-            .await?
-        {
-            Ok(raw) => raw,
-            Err(app) => {
-                repository_unmapped = Some(app);
-                None
-            }
-        };
-        repository_settings.push((repository.repo_key.clone(), raw));
-    }
-    let mut tracker_mappings = Vec::with_capacity(project.trackers().len());
-    let mut mappings: Vec<(MappingName, Raw)> = Vec::new();
-    for tracker in project.trackers() {
-        tracker_mappings.push((tracker.tracker_key.clone(), tracker.mapping.clone()));
-        if mappings.iter().all(|(name, _)| *name != tracker.mapping) {
-            let raw = shape
-                .mapping(&settings_at, &tracker.tracker_key, &tracker.mapping)
-                .await?;
-            mappings.push((tracker.mapping.clone(), raw));
-        }
-    }
+    let settings = read_settings(&settings_at, project, apps).await?;
     let mut files = Vec::with_capacity(SINGLE_FILES.len() + STAGE_FILES.len());
     for name in SINGLE_FILES.into_iter().chain(STAGE_FILES) {
         let (path, bytes) = definitions_at.read(name).await?;
@@ -1263,99 +1535,26 @@ pub async fn load_project_config<R: LocationReader>(
         });
     }
 
-    check_document(&definitions, DocumentKind::Definitions)?;
-    for repository in &repositories {
-        check_document(repository, DocumentKind::Repository)?;
-    }
+    check_definitions_homes(&definitions, &repositories)?;
     if let Some(ceiling) = &ceiling {
         check_document(ceiling, DocumentKind::Ceiling)?;
     }
-    check_document(&settings, DocumentKind::Settings)?;
-    for (_, mapping) in &mappings {
-        check_document(mapping, DocumentKind::Mapping)?;
-    }
-    if let Some(trust) = &trust {
-        check_document(trust, DocumentKind::Trust)?;
-    }
-    for raw in repository_settings
-        .iter()
-        .filter_map(|(_, raw)| raw.as_ref())
-    {
-        check_document(raw, DocumentKind::RepositorySettings)?;
-    }
+    settings.check_homes()?;
+    let (intake_trust, actions, repository_actions) = settings.trust_and_actions()?;
 
-    // Intake trust and the actions.
-    let intake_trust = match trust.as_ref().and_then(|raw| raw.value.get("ingest")) {
-        Some(ingest) => {
-            check_intake_trust(ingest, &Path::root().key("ingest")).map_err(|error| {
-                ProjectConfigError::Document {
-                    document: DocumentKind::Trust.template().to_owned(),
-                    error,
-                }
-            })?
-        }
-        None => IntakeTrust::default(),
-    };
-    let actions = match shape.unmapped() {
-        Some(app) => Err(unmapped(app)),
-        None => Ok(actions_of(&settings, DocumentKind::Settings)?),
-    };
-    let repository_actions = match &repository_unmapped {
-        Some(app) => Err(unmapped(app)),
-        None => {
-            let mut tables = Vec::with_capacity(repository_settings.len());
-            for (key, raw) in &repository_settings {
-                let table = match raw {
-                    Some(raw) => actions_of(raw, DocumentKind::RepositorySettings)?,
-                    None => RoleActionTable::default(),
-                };
-                tables.push((key.clone(), table));
-            }
-            Ok(tables)
-        }
-    };
-
-    // Component names, unique across the repository files.
-    let mut declared: BTreeMap<String, &str> = BTreeMap::new();
-    let mut all_components = Map::new();
-    for repository in &repositories {
-        for (name, value) in components(&repository.value).into_iter().flatten() {
-            if let Some(first) = declared.get(name) {
-                return Err(ProjectConfigError::DuplicateComponent {
-                    name: name.clone(),
-                    first: (*first).to_owned(),
-                    second: repository.source.name.clone(),
-                });
-            }
-            declared.insert(name.clone(), &repository.source.name);
-            all_components.insert(name.clone(), value.clone());
-        }
-    }
-    let settings_components = components(&settings.value).cloned().unwrap_or_default();
+    let (declared, all_components) = declared_components(&repositories)?;
+    let settings_raw = &settings.settings;
+    let settings_components = components(&settings_raw.value).cloned().unwrap_or_default();
     if let Some(name) = settings_components
         .keys()
         .find(|name| !declared.contains_key(*name))
     {
         return Err(ProjectConfigError::UnknownComponent {
-            document: settings.source.name.clone(),
+            document: settings_raw.source.name.clone(),
             name: name.clone(),
         });
     }
-
-    // A declaration that is not a mapping is refused before any union.
-    for repository in &repositories {
-        let Some(value) = repository.value.get("components") else {
-            continue;
-        };
-        let at = Path::root().key("components");
-        let document_error = |error| ProjectConfigError::Document {
-            document: repository.source.name.clone(),
-            error,
-        };
-        for (name, entry) in mapping(value, &at).map_err(document_error)? {
-            mapping(entry, &at.key(name)).map_err(document_error)?;
-        }
-    }
+    check_declarations(&repositories)?;
 
     // Each repository's documents, checked together.
     let mut union_components = all_components;
@@ -1367,14 +1566,14 @@ pub async fn load_project_config<R: LocationReader>(
                 into,
                 from.clone(),
                 &Path::root().key("components").key(name),
-                &settings.source.name,
+                &settings_raw.source.name,
             )?;
         }
     }
     let mut unions = Vec::with_capacity(repositories.len());
     for repository in &repositories {
         let mut union = Map::new();
-        for raw in [&definitions, repository, &settings] {
+        for raw in [&definitions, repository, settings_raw] {
             let Value::Object(mut map) = normalise(&raw.value) else {
                 continue;
             };
@@ -1403,16 +1602,14 @@ pub async fn load_project_config<R: LocationReader>(
                 | DocumentKind::Mapping
                 | DocumentKind::Trust
                 | DocumentKind::RepositorySettings
-                | DocumentKind::Ceiling => settings.source.name.clone(),
+                | DocumentKind::Ceiling => settings_raw.source.name.clone(),
             };
             return Err(ProjectConfigError::Document { document, error });
         }
         unions.push(union);
     }
 
-    for (_, mapping) in &mappings {
-        check_mapping_sections(mapping)?;
-    }
+    settings.check_mapping_sections()?;
 
     // Each repository's view, built once every check has passed.
     let mut views = Vec::with_capacity(repositories.len());
@@ -1421,13 +1618,17 @@ pub async fn load_project_config<R: LocationReader>(
         let Some(tracker) = tracker_of(project, code) else {
             continue;
         };
-        let Some((_, mapping)) = mappings.iter().find(|(name, _)| *name == tracker.mapping) else {
+        let Some((_, mapping)) = settings
+            .mappings
+            .iter()
+            .find(|(name, _)| *name == tracker.mapping)
+        else {
             continue;
         };
         let sources = vec![
             definitions.source.clone(),
             repository.source.clone(),
-            settings.source.clone(),
+            settings_raw.source.clone(),
             mapping.source.clone(),
         ];
         views.push((
@@ -1447,36 +1648,12 @@ pub async fn load_project_config<R: LocationReader>(
             .zip(repositories)
             .map(|(key, raw)| Ok((key, finish(raw)?)))
             .collect::<Result<_, ProjectConfigError>>()?,
-        settings: finish(settings)?,
-        mappings: mappings
-            .into_iter()
-            .map(|(name, raw)| Ok((name, finish(raw)?)))
-            .collect::<Result<_, ProjectConfigError>>()?,
-        tracker_mappings,
-        trust: OptionalDocument {
-            name: trust_name.to_owned(),
-            path: RepoPath(under(project.settings(), trust_name).into_bytes()),
-            document: trust.map(finish).transpose()?,
-        },
-        intake_trust,
-        actions,
-        repository_settings: repository_settings
-            .into_iter()
-            .map(|(key, raw)| {
-                let name = repository_settings_name(&key);
-                let path = RepoPath(under(project.settings(), &name).into_bytes());
-                let document = raw.map(finish).transpose()?;
-                Ok((
-                    key,
-                    OptionalDocument {
-                        name,
-                        path,
-                        document,
-                    },
-                ))
-            })
-            .collect::<Result<_, ProjectConfigError>>()?,
-        repository_actions,
+        settings: settings.finish(
+            project.settings(),
+            intake_trust,
+            actions,
+            repository_actions,
+        )?,
         ceiling: OptionalDocument {
             name: ceiling_name.to_owned(),
             path: RepoPath(under(project.definitions(), ceiling_name).into_bytes()),
@@ -1485,6 +1662,82 @@ pub async fn load_project_config<R: LocationReader>(
         files,
         views,
     })
+}
+
+/// Reads and checks a project's settings alone: its settings documents at the settings commit
+/// `settings`, through `reads`, reading no path outside the settings location. `apps` are the
+/// slug-to-role pairs a split from `config.yaml` maps the App slugs of `tracker.actions` through,
+/// as for [`load_project_config`].
+///
+/// The commit is read by the rule [`load_project_config`] follows: `settings.yaml`, the mapping
+/// each tracker names, `trust.yaml` and each repository's `repository-settings/<repo-key>.yaml`
+/// from their own files when it holds `settings.yaml`, and split from `config.yaml` when it holds
+/// that file alone. The documents go through the checks of the full load that need no
+/// definitions: the home checks, the intake trust, the actions and the mapping sections, through
+/// the same code, so that both refuse such a fault with the same error. It then checks
+/// `pipeline.deadmission_grace_seconds` of `settings.yaml`, as the repository config does, an
+/// error naming `settings.yaml`. The component and union checks, which need the definitions,
+/// stay in [`load_project_config`], so a commit this read accepts may still be refused there.
+pub async fn read_project_settings<R: LocationReader>(
+    reads: &R,
+    project: &ProjectRecord,
+    settings: &RevId,
+    apps: Option<&[(String, AppRole)]>,
+) -> Result<ProjectSettings, ProjectConfigError> {
+    let at = At {
+        reads,
+        kind: LocationKind::Settings,
+        location: project.settings(),
+        commit: settings,
+    };
+    let raw = read_settings(&at, project, apps).await?;
+    raw.check_homes()?;
+    let (intake_trust, actions, repository_actions) = raw.trust_and_actions()?;
+    raw.check_mapping_sections()?;
+    let key = "deadmission_grace_seconds";
+    let pipeline = normalise(&raw.settings.value).get("pipeline").cloned();
+    let value = pipeline.as_ref().and_then(|pipeline| pipeline.get(key));
+    let deadmission_grace = check_deadmission_grace(value, &Path::root().key("pipeline").key(key))
+        .map_err(|error| ProjectConfigError::Document {
+            document: raw.settings.source.name.clone(),
+            error,
+        })?;
+    Ok(ProjectSettings {
+        settings: raw.finish(
+            project.settings(),
+            intake_trust,
+            actions,
+            repository_actions,
+        )?,
+        deadmission_grace,
+    })
+}
+
+/// Reads and checks a project's component names alone: those its repository files declare at
+/// the definitions commit `definitions`, through `reads`, reading no path outside the
+/// definitions location, in ascending order.
+///
+/// The commit is read by the rule [`load_project_config`] follows: `definitions.yaml` and the
+/// repository files when it holds `definitions.yaml`, and split from `config.yaml` when it holds
+/// that file alone. Through the same code as there, the home checks of those documents are
+/// applied, a name two repository files declare is refused, and so is a declaration that is not
+/// a mapping.
+pub async fn read_component_names<R: LocationReader>(
+    reads: &R,
+    project: &ProjectRecord,
+    definitions: &RevId,
+) -> Result<Vec<String>, ProjectConfigError> {
+    let at = At {
+        reads,
+        kind: LocationKind::Definitions,
+        location: project.definitions(),
+        commit: definitions,
+    };
+    let (definitions, repositories) = read_definitions(&at, project).await?;
+    check_definitions_homes(&definitions, &repositories)?;
+    let (declared, _) = declared_components(&repositories)?;
+    check_declarations(&repositories)?;
+    Ok(declared.into_keys().collect())
 }
 
 /// The actions block of `raw`, a document of kind `document` whose homes are checked, trusting
