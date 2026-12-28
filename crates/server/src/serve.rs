@@ -231,6 +231,10 @@ pub enum ServeError {
     /// `apps.sign-in.client_id`, or a GitHub client cannot be built.
     #[error(transparent)]
     GitHubLogin(GitHubLoginError),
+    /// The availability loader's GitHub clients, the envoy's user-token installation reads and
+    /// the keeper's CODEOWNERS reads, cannot be built.
+    #[error("cannot build the availability loader's GitHub clients")]
+    Availability(#[source] ClientError),
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
@@ -1325,14 +1329,13 @@ impl AvailabilitySetup {
     ///
     /// # Errors
     ///
-    /// [`ServeError::GitHubLogin`] with [`GitHubLoginError::Client`] when a client cannot be
-    /// built.
+    /// [`ServeError::Availability`] when a client cannot be built.
     pub fn of(
         config: &PlaneConfig,
         keeper_tokens: Option<&Arc<TokenClient>>,
     ) -> Result<Self, ServeError> {
-        let failed = |error| ServeError::GitHubLogin(GitHubLoginError::Client(error));
-        let reads = UserInstallationReads::new(&config.github.api).map_err(failed)?;
+        let reads =
+            UserInstallationReads::new(&config.github.api).map_err(ServeError::Availability)?;
         let mut codeowners: BTreeMap<ProjectId, Arc<dyn CodeOwnersAt>> = BTreeMap::new();
         if let Some(tokens) = keeper_tokens {
             for project in &config.projects {
@@ -1341,7 +1344,7 @@ impl AvailabilitySetup {
                 };
                 let reader =
                     KeeperCodeOwners::new(&config.github.api, Arc::clone(tokens), &repository)
-                        .map_err(failed)?;
+                        .map_err(ServeError::Availability)?;
                 codeowners.insert(project.id().clone(), Arc::new(reader));
             }
         }
