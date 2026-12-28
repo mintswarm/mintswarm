@@ -4406,3 +4406,13 @@ terms:
     see: ["shape rule", "settings-only read"]
     refs: ["crates/config/src/project_config.rs"]
     symbols: ["read_component_names"]
+
+  - term: "collaborator permission cache"
+    definition: >-
+      The control plane's record, in its database, of a person's permission on a project's
+      tracker, keyed by project, tracker key and login, read with that tracker's installation
+      token on a miss and fresh for 15 minutes, a 404 stored as no access and a failed read
+      stored as nothing.
+    kind: "project"
+    see: ["intake trust", "tracker key", "installation token", "RepoRole cache"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]
