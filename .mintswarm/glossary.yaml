@@ -4341,3 +4341,11 @@ terms:
     kind: "project"
     see: ["transitional split", "App role"]
     refs: ["crates/config/src/homes.rs"]
+
+  - term: "idempotency key"
+    definition: >-
+      The key a filing writes into an issue's body as a hidden marker, by which a later or
+      retried filing finds that issue among the bee's issues and returns it instead of filing
+      again.
+    kind: "project"
+    see: ["create probe", "bee"]
