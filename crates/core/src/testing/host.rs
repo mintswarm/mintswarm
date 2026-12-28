@@ -102,6 +102,13 @@ impl FakeHost {
         );
     }
 
+    /// Removes the head of `branch` of `repository`, so it reads as a missing branch does.
+    pub fn remove_head(&self, repository: &str, branch: &str) {
+        self.state()
+            .heads
+            .remove(&(repository.to_ascii_lowercase(), branch.to_owned()));
+    }
+
     /// Puts `text` at `path` in `commit` of `repository`.
     pub fn put_file(&self, repository: &str, commit: &str, path: &str, text: &str) {
         self.state().files.insert(
