@@ -14,7 +14,9 @@
 //!   `refresh_failed`, and appends the identity's `availability.link_changed` in the caller's
 //!   transaction when it changes the link. It serves a refused refresh here, and a refresh
 //!   GitHub answers with `incorrect_client_credentials` from a client that holds no client
-//!   secret, which only linking again recovers; the write path
+//!   secret: a pair GitHub refreshes only with the secret, which a device link replaces, or a
+//!   client GitHub does not accept, which breaks every link at its next refresh until the
+//!   setting is fixed and each person links again; the write path
 //!   ([`user_writes`](crate::user_writes)) calls it for a 401 to a write made with the user
 //!   token. The same answer to a client that holds the secret points to the plane's own
 //!   settings and stays `UNAVAILABLE`.
