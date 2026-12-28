@@ -475,7 +475,8 @@ string_form!(
 
 /// A call site's load-time value as written: a `$setting.<path>` reference, any other string read
 /// as a [`ParamValue`], or any other value, kept as written so that phase 3 can admit it where a
-/// built-in takes an integer threshold and refuse it elsewhere at its call path.
+/// built-in takes an integer threshold or a list of event names, as `await_event`'s `events`, and
+/// refuse it elsewhere at its call path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamArg {
     /// A string: `$param.<name>`, or the value itself.
@@ -483,7 +484,8 @@ pub enum ParamArg {
     /// `$setting.<path>`, which only a built-in's mode or threshold parameter takes.
     Setting(SettingRef),
     /// Any value that is not a string, which phase 3 admits only as a non-negative integer at a
-    /// built-in's threshold parameter.
+    /// built-in's threshold parameter, or as a list of strings at a built-in's event list
+    /// parameter, as `await_event`'s `events`.
     Other(serde_json::Value),
 }
 
@@ -520,7 +522,7 @@ impl JsonSchema for ParamArg {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A call site's load-time value as written: a load-time value, a `$setting.<path>` reference, or any other value. Phase 3 refuses any value that is not a string, except an integer at a built-in threshold parameter.",
+            "description": "A call site's load-time value as written: a load-time value, a `$setting.<path>` reference, or any other value. Phase 3 refuses any value that is not a string, except an integer at a built-in threshold parameter and a list of event names at a built-in event list parameter, as `await_event`'s `events`.",
             "anyOf": [
                 generator.subschema_for::<ParamValue>(),
                 generator.subschema_for::<SettingRef>(),

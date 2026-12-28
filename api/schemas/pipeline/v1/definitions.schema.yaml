@@ -279,7 +279,7 @@ $defs:
         default: ~
         description: "The attempt timeout of an agent or `command` call."
       timeouts:
-        description: The timeout steps of a human call.
+        description: "The timeout steps of a human call or an `await_event` call."
         items:
           $ref: "#/$defs/TimeoutStep"
         type: array
@@ -853,7 +853,7 @@ $defs:
       - $ref: "#/$defs/SettingRef"
       - not:
           type: string
-    description: "A call site's load-time value as written: a load-time value, a `$setting.<path>` reference, or any other value. Phase 3 refuses any value that is not a string, except an integer at a built-in threshold parameter."
+    description: "A call site's load-time value as written: a load-time value, a `$setting.<path>` reference, or any other value. Phase 3 refuses any value that is not a string, except an integer at a built-in threshold parameter and a list of event names at a built-in event list parameter, as `await_event`'s `events`."
   ParamDecl:
     description: "A load-time parameter declaration, internally tagged on `type`."
     oneOf:
@@ -1083,11 +1083,11 @@ $defs:
     type: string
   TimeoutStep:
     additionalProperties: false
-    description: "One step of a human call's `timeouts`."
+    description: "One step of a human or `await_event` call's `timeouts`."
     properties:
       after:
         $ref: "#/$defs/Duration"
-        description: How long after the interaction job starts the step fires.
+        description: "How long after the call's own job, an interaction or an event wait, is unblocked it fires."
       then:
         $ref: "#/$defs/Chain"
         description: The chain it runs.
