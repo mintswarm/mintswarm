@@ -6,12 +6,12 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::IdentityId;
+use mintswarm_domain::interaction::question_set::{
+    Decision, Role, SetQuestion, decide, question_reference, set_reference,
+};
 use mintswarm_domain::interaction::{
     AnswerRefusal, Answerer, AskKind, FoundInteraction, InteractionEnding, RecordedEnding,
     answerable,
-};
-use mintswarm_domain::interaction::question_set::{
-    Decision, Role, SetQuestion, decide, question_reference, set_reference,
 };
 use mintswarm_domain::ownership::Client;
 

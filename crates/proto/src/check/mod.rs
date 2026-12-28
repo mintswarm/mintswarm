@@ -39,9 +39,8 @@ mod stage;
 mod wire;
 
 pub use stage::{
-    QuestionViolation, SetViolation, confidence, has_recommendation, normalise_label,
-    option_named, question_set_violations, selection, stage_header, stage_question,
-    stage_questions,
+    QuestionViolation, SetViolation, confidence, has_recommendation, normalise_label, option_named,
+    question_set_violations, selection, stage_header, stage_question, stage_questions,
 };
 
 /// A message that is checked when it is received.

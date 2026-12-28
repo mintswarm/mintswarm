@@ -1021,7 +1021,11 @@ fn question_set_violations_lists_every_violation_in_order() {
                 "missing_recommendation",
                 "q1: a recommended or assumption question needs a recommendation: rated options, or an open answer",
             ),
-            set_violation("q1", "assumption_open", "q1: an assumption cannot have shape open"),
+            set_violation(
+                "q1",
+                "assumption_open",
+                "q1: an assumption cannot have shape open"
+            ),
             set_violation(
                 "q2",
                 SetViolation::FIELD,
@@ -1058,7 +1062,11 @@ fn question_set_violations_lists_every_violation_in_order() {
 fn a_set_violation_has_a_wire_form() {
     let violation = SetViolation {
         option_id: Some("a".to_owned()),
-        ..set_violation("q3", "duplicate_option_id", "q3: option id \"a\" is not unique")
+        ..set_violation(
+            "q3",
+            "duplicate_option_id",
+            "q3: option id \"a\" is not unique",
+        )
     };
     let wire = violation.to_wire();
     assert_eq!(
@@ -1075,7 +1083,12 @@ fn a_set_violation_has_a_wire_form() {
             "q3: option id \"a\" is not unique",
         )
     );
-    assert_eq!(set_violation("q1", "empty_why", "q1: why is empty").to_wire().option_id, "");
+    assert_eq!(
+        set_violation("q1", "empty_why", "q1: why is empty")
+            .to_wire()
+            .option_id,
+        ""
+    );
 }
 
 #[test]

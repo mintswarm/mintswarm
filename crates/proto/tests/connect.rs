@@ -30,11 +30,12 @@ use mintswarm_proto::runner::v1::{
     PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, ProjectLocation,
     ProjectRepository, PushBinding, PushParameters, Question, QuestionKind, QuestionOption,
     QuestionRecommendation, QuestionSetAcknowledgement, QuestionSetOpened, QuestionSetRefusal,
-    QuestionSetRefused, QuestionSetRequest, QuestionSetViolation, QuestionShape, Reauthenticate, Reauthenticated, Resend,
-    RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob, StepJob, StepKind,
-    SuspendReason, Telemetry, assignment, claim_result, connect_request, connect_response,
-    credential_request, credential_response, credential_target, directive, hello_ack, lease_state,
-    permission_change_file, probe_result, question_set_acknowledgement, step_job, usage,
+    QuestionSetRefused, QuestionSetRequest, QuestionSetViolation, QuestionShape, Reauthenticate,
+    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
+    StepJob, StepKind, SuspendReason, Telemetry, assignment, claim_result, connect_request,
+    connect_response, credential_request, credential_response, credential_target, directive,
+    hello_ack, lease_state, permission_change_file, probe_result, question_set_acknowledgement,
+    step_job, usage,
 };
 use prost::Message;
 use std::collections::BTreeMap;

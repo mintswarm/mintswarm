@@ -19,8 +19,8 @@ use crate::runner::v1::{
     DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
     Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
     InputRef, KeepRoundKind, LocationRole, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
-    ProjectLocation, ProjectRepository, PutBlobRequest, QuestionSetAcknowledgement,
-    QuestionSetRefusal, QuestionSetRequest, PutBlobResponse, RegisterRequest,
+    ProjectLocation, ProjectRepository, PutBlobRequest, PutBlobResponse,
+    QuestionSetAcknowledgement, QuestionSetRefusal, QuestionSetRequest, RegisterRequest,
     RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest,
     StatBlobsResponse, StepJob, StepKind, SuspendReason, assignment, claim_result, connect_request,
     connect_response, credential_request, credential_response, credential_target, directive,
@@ -717,7 +717,9 @@ fn question_set_acknowledgement(at: &At<'_>, m: &QuestionSetAcknowledgement) -> 
             let at = at.child("result.refused");
             let reason = at.required::<QuestionSetRefusal>("reason", refused.reason)?;
             match reason {
-                QuestionSetRefusal::Violations => at.non_empty("violations", &refused.violations)?,
+                QuestionSetRefusal::Violations => {
+                    at.non_empty("violations", &refused.violations)?
+                }
                 _ if !refused.violations.is_empty() => {
                     return Err(at.fail("violations", Rule::Exclusive));
                 }
