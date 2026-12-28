@@ -1,17 +1,24 @@
 //! Criterion 1 of `engine::step`, from its own crate: the step's signature takes everything it
-//! reads as an argument, the lost-home and cancel inputs among them, and its sources name no
+//! reads as an argument, the run's pull request and the lost-home and cancel inputs among them, and its sources name no
 //! clock, id source, random source or I/O.
 
 #![cfg(test)]
 
-use mintswarm_domain::engine::{EscalationAnswer, Finished, Planned, PreviousRun, RunState, step};
+use mintswarm_domain::engine::{
+    EscalationAnswer, Finished, Planned, PreviousRun, RunState, Subject, step,
+};
 use mintswarm_domain::ids::JobId;
 use mintswarm_domain::pipeline::load::CompiledProgram;
 
 #[test]
 fn the_step_reads_no_clock_id_source_or_io() {
-    let _: fn(&CompiledProgram, &RunState, Option<&PreviousRun>, &Finished) -> Result<Planned, _> =
-        step;
+    let _: fn(
+        &CompiledProgram,
+        &RunState,
+        Option<&PreviousRun>,
+        Option<&Subject>,
+        &Finished,
+    ) -> Result<Planned, _> = step;
     // The lost-home input names only the job that waited for the home: nothing else it reads
     // comes from outside the step's arguments.
     let _ = Finished::HomeLost {
@@ -35,6 +42,7 @@ fn the_step_reads_no_clock_id_source_or_io() {
         include_str!("../src/engine/failover.rs"),
         include_str!("../src/engine/cancel.rs"),
         include_str!("../src/engine/run_end.rs"),
+        include_str!("../src/engine/subject.rs"),
     ];
     let tokens = [
         "std::time",

@@ -817,6 +817,7 @@ fn default_job(body: &FrameId, run: u32) -> NewJob {
             assessment: false,
             timeouts: Vec::new(),
             timeout: None,
+            wait: None,
         },
         attempts: 0,
     }
@@ -1706,6 +1707,7 @@ pub(super) fn released_once(drive: &Drive<'_>, what: &str) {
                     assessment: false,
                     timeouts: Vec::new(),
                     timeout: None,
+                    wait: None,
                 },
                 "{what}"
             );

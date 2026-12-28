@@ -250,6 +250,7 @@ impl Case {
             issue: self.issue.clone(),
             lineage: &self.lineage,
             previous: self.previous.as_ref(),
+            subject: None,
             pin: &pin,
             jobs: &self.jobs,
             resources: &self.resources,

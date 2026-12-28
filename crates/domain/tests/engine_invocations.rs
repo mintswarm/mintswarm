@@ -239,6 +239,7 @@ impl<'p> Run<'p> {
             program: self.program,
             state: &self.state,
             opening: None,
+            subject: None,
             finished: self.finished.as_ref(),
         };
         rule(invocations, &mut self.plan)
