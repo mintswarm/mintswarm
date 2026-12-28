@@ -29,9 +29,10 @@ use super::subscribe::{
     Subscription, heartbeat_period,
 };
 use super::{
-    Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, ITEM_CHANGED_KIND, JOB_CHANGED_KIND,
-    LINK_CHANGED_KIND, MERGE_REFUSED_KIND, PULL_CHANGED_KIND, Retention, StoreFailure,
-    WEBHOOK_KIND, WatchLog, is_v7, parse_hyphenated,
+    AVAILABILITY_ITEM_CHANGED_KIND, Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap,
+    ITEM_CHANGED_KIND, JOB_CHANGED_KIND, LINK_CHANGED_KIND, MERGE_REFUSED_KIND,
+    PULL_CHANGED_KIND, ROLE_CHANGED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog, is_v7,
+    parse_hyphenated,
 };
 use crate::auth_service::{Caller, SessionCheck};
 
@@ -56,7 +57,9 @@ pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 pub const PROTOCOL_MINOR: u32 = 8;
 
 /// The kinds the plane produces: `GetServerInfo` reports them, and the watch feed carries them.
-/// An `availability.link_changed` event reaches only its own identity's sessions.
+/// An `availability.link_changed` event reaches only its own identity's sessions;
+/// `availability.role_changed` and `availability.item_changed` reach every session, as the
+/// `github.webhook` events of the same repositories and items do.
 const PRODUCED_KINDS: &[&str] = &[
     WEBHOOK_KIND,
     MERGE_REFUSED_KIND,
@@ -65,6 +68,8 @@ const PRODUCED_KINDS: &[&str] = &[
     DIRECTIVE_PENDING_KIND,
     JOB_CHANGED_KIND,
     LINK_CHANGED_KIND,
+    ROLE_CHANGED_KIND,
+    AVAILABILITY_ITEM_CHANGED_KIND,
 ];
 
 /// The watch service's RPCs, `Subscribe`, `ListWatchEvents`, `GetWatchEvent` and
