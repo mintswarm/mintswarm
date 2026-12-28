@@ -2174,6 +2174,179 @@ fn approvals_are_off_until_switched_on() {
     );
 }
 
+/// A source tracker's locator, which the record never lets be the decision tracker's.
+const SOURCE: &str = "up/widgets";
+
+/// [`normalised`]'s delivery, its subject moved to `repository`.
+fn normalised_in(
+    repository: &str,
+    action: &str,
+    number: u64,
+    actor: &str,
+    payload: Value,
+    label: Option<&str>,
+) -> Normalised {
+    let mut delivery = normalised(action, number, actor, payload, label);
+    if let Some(subject) = delivery.event.subject.as_mut() {
+        subject.repository = repository.to_owned();
+    }
+    delivery
+}
+
+/// The four deliveries on issue 7 of a repository that admit, approve or steer.
+struct Deliveries {
+    /// A `plan approved` label set by the maintainer.
+    approved: Normalised,
+    /// A `queued` label set by the bee, the labels mode's pick-up.
+    queued_label: Normalised,
+    /// A comment.
+    comment: Normalised,
+    /// A `field_added` to `queued` by the bee, the field mode's pick-up.
+    queued_field: Normalised,
+}
+
+fn deliveries(repository: &'static str) -> Deliveries {
+    Deliveries {
+        approved: normalised_in(
+            repository,
+            "labeled",
+            7,
+            MAINTAINER,
+            json!({}),
+            Some("msw-state:plan approved"),
+        ),
+        queued_label: normalised_in(
+            repository,
+            "labeled",
+            7,
+            BOT,
+            json!({}),
+            Some("msw-state:queued"),
+        ),
+        comment: Normalised {
+            event: webhook_event(
+                "issue_comment",
+                "created",
+                ItemKind::Issue,
+                side(repository, 7),
+                None,
+            ),
+            payload: b"{}".to_vec(),
+        },
+        queued_field: normalised_in(
+            repository,
+            "field_added",
+            7,
+            BOT,
+            field_added("msw-state", QUEUED),
+            None,
+        ),
+    }
+}
+
+/// The hand-off of `repository` under `source`, with approvals on.
+fn hand_off_in(repository: &str, source: &FieldSource) -> StateSync {
+    StateSync::new(
+        idle_queue(),
+        ProjectId("p".to_owned()),
+        repository.to_owned(),
+        source,
+        Login(KEEPER.to_owned()),
+    )
+    .with_approvals()
+}
+
+#[test]
+fn a_source_items_label_comment_and_approval_give_no_pick_up_or_approvals_entry() {
+    let sources = || vec![SOURCE.to_owned()];
+    let labels = hand_off_in(REPO, &labels_source()).with_source_repositories(sources());
+    let field = hand_off_in(REPO, &field_source()).with_source_repositories(sources());
+    let source = deliveries(SOURCE);
+    for delivery in [
+        &source.approved,
+        &source.queued_label,
+        &source.comment,
+        &source.queued_field,
+    ] {
+        assert!(entries_of(labels.reduce(delivery)).is_empty());
+        assert!(entries_of(field.reduce(delivery)).is_empty());
+    }
+
+    // The tracked repository's items give what they give without a source tracker.
+    let tracked = deliveries(REPO);
+    assert_eq!(entries_of(labels.reduce(&tracked.approved)).len(), 1);
+    assert_eq!(entries_of(labels.reduce(&tracked.comment)).len(), 1);
+    assert_eq!(
+        entries_of(labels.reduce(&tracked.queued_label)),
+        [(IssueNumber(7), Entry::triggered(Vec::new()))]
+    );
+    assert_eq!(
+        entries_of(field.reduce(&tracked.queued_field)),
+        [(IssueNumber(7), Entry::triggered(Vec::new()))]
+    );
+}
+
+#[test]
+fn the_source_guard_withholds_what_the_same_hand_off_gives_without_it() {
+    // A hand-off whose repository is the source's own locator, which the record refuses, so
+    // that the guard is the only difference.
+    let source = deliveries(SOURCE);
+    let labels = hand_off_in(SOURCE, &labels_source());
+    let field = hand_off_in(SOURCE, &field_source());
+    assert_eq!(entries_of(labels.reduce(&source.approved)).len(), 1);
+    assert_eq!(entries_of(labels.reduce(&source.comment)).len(), 1);
+    assert_eq!(
+        entries_of(labels.reduce(&source.queued_label)),
+        [(IssueNumber(7), Entry::triggered(Vec::new()))]
+    );
+    assert_eq!(
+        entries_of(field.reduce(&source.queued_field)),
+        [(IssueNumber(7), Entry::triggered(Vec::new()))]
+    );
+
+    // The locators are compared ignoring ASCII case.
+    let labels = labels.with_source_repositories(vec![SOURCE.to_ascii_uppercase()]);
+    let field = field.with_source_repositories(vec![SOURCE.to_owned()]);
+    for delivery in [&source.approved, &source.comment, &source.queued_label] {
+        assert!(entries_of(labels.reduce(delivery)).is_empty());
+    }
+    assert!(entries_of(field.reduce(&source.queued_field)).is_empty());
+    // The item is still reconciled.
+    let items: Vec<_> = labels
+        .reduce(&source.queued_label)
+        .into_iter()
+        .map(|target| target.item)
+        .collect();
+    assert_eq!(
+        items,
+        [mintswarm_domain::item_graph::ItemRef::new(
+            SOURCE,
+            IssueNumber(7)
+        )]
+    );
+}
+
+#[test]
+fn a_source_subjects_dependency_side_in_the_tracked_repository_still_reconciles() {
+    let delivery = Normalised {
+        event: webhook_event(
+            "issue_dependencies",
+            "blocked_by_added",
+            ItemKind::Issue,
+            side(SOURCE, 3),
+            Some((side(REPO, 7), side(SOURCE, 3))),
+        ),
+        payload: b"{}".to_vec(),
+    };
+    let plain = hand_off_in(REPO, &labels_source());
+    let guarded =
+        hand_off_in(REPO, &labels_source()).with_source_repositories(vec![SOURCE.to_owned()]);
+    let targets = guarded.reduce(&delivery);
+    let tracked = mintswarm_domain::item_graph::ItemRef::new(REPO, IssueNumber(7));
+    assert!(targets.iter().any(|target| target.item == tracked));
+    assert_eq!(targets, plain.reduce(&delivery));
+}
+
 #[tokio::test]
 async fn an_evaluator_with_approvals_off_runs_state_sync_only() {
     let fake = Arc::new(tracker());

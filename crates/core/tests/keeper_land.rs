@@ -193,7 +193,8 @@ enum SpecMode {
         address: Vec<u64>,
         review: Vec<u64>,
     },
-    Glossary,
+    /// A glossary PR; `issue_sources` false for a repository that is a source tracker's.
+    Glossary { issue_sources: bool },
 }
 
 /// Everything the fake is seeded with, and the request.
@@ -321,7 +322,9 @@ fn record(kind: &str, title: &str, digest: &str) -> String {
 /// A glossary PR that passes every glossary condition, citing comment `source`.
 fn glossary_citing(source: u64) -> Spec {
     let mut spec = passing();
-    spec.mode = SpecMode::Glossary;
+    spec.mode = SpecMode::Glossary {
+        issue_sources: true,
+    };
     spec.pull.number = PrNumber(GLOSSARY_PR);
     spec.pull.branch = BranchName(format!("mintswarm-glossary/{GLOSSARY_PR}"));
     spec.pull.created_at = "2026-11-23T12:00:00Z".to_owned();
@@ -433,7 +436,7 @@ fn seed(spec: &Spec) -> FakeTracker {
     }
     let artefacts_on = match &spec.mode {
         SpecMode::Issue { issue, .. } => IssueNumber(*issue),
-        SpecMode::Glossary => IssueNumber(pr.0),
+        SpecMode::Glossary { .. } => IssueNumber(pr.0),
     };
     for (number, body) in &spec.artifacts {
         fake.add_artifact(
@@ -483,7 +486,7 @@ async fn land_on(fake: &FakeTracker, spec: &Spec) -> Result<Report, LandError<Fa
         SpecMode::Issue {
             address, review, ..
         } => (address.clone(), review.clone()),
-        SpecMode::Glossary => (Vec::new(), Vec::new()),
+        SpecMode::Glossary { .. } => (Vec::new(), Vec::new()),
     };
     let mode = match &spec.mode {
         SpecMode::Issue { issue, .. } => Mode::Issue {
@@ -491,7 +494,9 @@ async fn land_on(fake: &FakeTracker, spec: &Spec) -> Result<Report, LandError<Fa
             address: &address,
             review: &review,
         },
-        SpecMode::Glossary => Mode::Glossary,
+        SpecMode::Glossary { issue_sources } => Mode::Glossary {
+            issue_sources: *issue_sources,
+        },
     };
     let request = Request {
         repo: &spec.repo,
@@ -1446,6 +1451,76 @@ fn glossary_cases() -> Vec<Case> {
                 spec
             },
             Expect::Refused(&[Reason::SourceNotSingle]),
+        ),
+        (
+            "--glossary on a source tracker's repository refuses a source on an issue",
+            || {
+                let mut spec = glossary_citing(782);
+                spec.mode = SpecMode::Glossary {
+                    issue_sources: false,
+                };
+                spec
+            },
+            Expect::Refused(&[Reason::SourceNotSingle]),
+        ),
+        (
+            "--glossary on a source tracker's repository refuses an issue's comment cited as a \
+             pull request's",
+            || {
+                let mut spec = glossary_citing(782);
+                spec.mode = SpecMode::Glossary {
+                    issue_sources: false,
+                };
+                spec.pull.body = spec.pull.body.replace(
+                    &format!("/issues/{SOURCE_ISSUE}#"),
+                    &format!("/pull/{SOURCE_ISSUE}#"),
+                );
+                spec
+            },
+            Expect::Refused(&[Reason::SourceNotSingle]),
+        ),
+        (
+            "--glossary on a source tracker's repository refuses a source on another pull request \
+             than the one cited",
+            || {
+                let mut spec = glossary_citing(782);
+                spec.mode = SpecMode::Glossary {
+                    issue_sources: false,
+                };
+                spec.pull.body = spec.pull.body.replace(
+                    &format!("/issues/{SOURCE_ISSUE}#"),
+                    &format!("/pull/{SOURCE_ISSUE}#"),
+                );
+                for source in &mut spec.sources {
+                    source.url = format!(
+                        "https://github.com/{REPO}/pull/8#issuecomment-{}",
+                        source.id
+                    );
+                }
+                spec
+            },
+            Expect::Refused(&[Reason::SourceNotSingle]),
+        ),
+        (
+            "--glossary on a source tracker's repository lands on a source on a pull request",
+            || {
+                let mut spec = glossary_citing(782);
+                spec.mode = SpecMode::Glossary {
+                    issue_sources: false,
+                };
+                spec.pull.body = spec.pull.body.replace(
+                    &format!("/issues/{SOURCE_ISSUE}#"),
+                    &format!("/pull/{SOURCE_ISSUE}#"),
+                );
+                for source in &mut spec.sources {
+                    source.url = format!(
+                        "https://github.com/{REPO}/pull/{SOURCE_ISSUE}#issuecomment-{}",
+                        source.id
+                    );
+                }
+                spec
+            },
+            Expect::Merged,
         ),
         (
             "--glossary refuses a source comment that does not exist",
