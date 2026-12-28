@@ -152,6 +152,7 @@ mintswarm/
 │   │   ├── project-trackers.md   # tracker roles and mappings
 │   │   ├── projects.md           # project record and routing
 │   │   ├── repository-layout.md  # where each thing goes
+│   │   ├── runner-layout.md      # the runner directory's stores
 │   │   ├── runner-protocol.md    # runner ⇄ plane protocol
 │   │   ├── runner-registry.md    # registered runners and tokens
 │   │   ├── session-plugin.md     # the dogfood session plugin
