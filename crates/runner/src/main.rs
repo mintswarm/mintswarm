@@ -32,6 +32,7 @@ use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::ancestor_decisions;
 use mintswarm_runner::tool::dependencies::{new_packages, prefetch, screen};
 use mintswarm_runner::tool::field;
+use mintswarm_runner::tool::issue;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::landing_decision;
 use mintswarm_runner::tool::landing_facts;
@@ -429,6 +430,18 @@ enum Tool {
         override_usage = "mintswarm-runner tool field --worktree DIR <name> set <value> --issue N --base COMMIT --repo OWNER/NAME"
     )]
     Field {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// File one issue as the bee, once for an idempotency key: prints `N URL`, exits 0 when it
+    /// filed the issue and 3 when one of the bee's issues already carried the key
+    #[command(
+        name = "issue",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool issue --worktree DIR file --title TEXT --body-file FILE --key KEY --base COMMIT --repo OWNER/NAME [--kind design|plan|implementation|goal|idea] [--labels A,B] [--components X,Y] [--milestone N] [--fields FILE] [--closed completed|not_planned|duplicate] [--duplicate-of N] [--since YYYY-MM-DDTHH:MM:SSZ]"
+    )]
+    Issue {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -1214,6 +1227,19 @@ fn main() -> ExitCode {
                 &mut io::stdout().lock(),
                 &mut io::stderr(),
             )
+        }
+        Command::Tool(Tool::Issue { .. }) => {
+            // 0 filed, 3 found, 1 a failure once requests started, 2 unusable input
+            let (argv, worktree) = or_exit!(worker("issue"));
+            let code = issue::run(
+                &argv,
+                &worktree,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr(),
+            );
+            return ExitCode::from(code);
         }
         Command::Tool(Tool::IntakeTrust { .. }) => {
             let (argv, worktree) = or_exit!(worker("intake-trust"));

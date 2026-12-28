@@ -1,7 +1,7 @@
 //! Writes to issue content as an App's installation, design §6.3–§6.4: a `+1` reaction on a
 //! comment, a comment's edited body, an artifact created or its body updated, an issue created
-//! with its type, labels and an optional milestone ([`IssueWrites::create_issue`]), an issue's
-//! assignees added or
+//! with its labels and an optional type and milestone ([`IssueWrites::create_issue`]), an issue
+//! read back as a create answers ([`IssueWrites::read_issue`]), an issue's assignees added or
 //! removed, an issue's type set, an issue closed or reopened ([`IssueWrites::set_issue_state`]),
 //! an issue closed with a reason and, for a duplicate, the issue it duplicates
 //! ([`IssueWrites::close_issue`]), and an issue's links added: a blocker
@@ -241,15 +241,16 @@ fn closed_issue(reply: &Reply) -> Result<ClosedIssue, WriteError> {
 /// again after 5 s and after 10 s more, three reads in all.
 pub const LISTING_WAITS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
 
-/// An issue to create: its title, body, labels, the name of its GitHub type, and an optional
-/// milestone number, sent only when set.
+/// An issue to create: its title, body and labels, and an optional GitHub type name and milestone
+/// number, each sent only when set.
 #[derive(Clone, Copy, Debug)]
 pub struct NewIssue<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub labels: &'a [String],
-    /// The name of the issue's GitHub type.
-    pub type_name: &'a str,
+    /// The name of the issue's GitHub type, `None` for none; sent only when set, as the milestone
+    /// is.
+    pub type_name: Option<&'a str>,
     /// The number of the milestone to put the issue in, `None` for none; sent only when set.
     pub milestone: Option<u64>,
 }
@@ -667,8 +668,8 @@ impl IssueWrites {
     /// Creates the issue `issue` once, with its type, labels and optional milestone, as a create
     /// whose probe finds it among the issues `creator` opened, and returns it as GitHub answers.
     ///
-    /// The POST to `issues` sends the title, the body, the labels and the type's name, and the
-    /// milestone's number only when it is set. After an
+    /// The POST to `issues` sends the title, the body and the labels, and the type's name and the
+    /// milestone's number only when each is set. After an
     /// attempt that may have landed, the probe lists
     /// `issues?creator=<creator>&state=all&sort=created&direction=desc`, one page of
     /// [`PER_PAGE`]: exactly one issue with the title and the body sent is the landed attempt,
@@ -691,8 +692,10 @@ impl IssueWrites {
             "title": issue.title,
             "body": issue.body,
             "labels": issue.labels,
-            "type": issue.type_name,
         });
+        if let Some(type_name) = issue.type_name {
+            body["type"] = Value::from(type_name);
+        }
         if let Some(milestone) = issue.milestone {
             body["milestone"] = Value::from(milestone);
         }
@@ -706,6 +709,21 @@ impl IssueWrites {
         let gate: Gate<'_> = Box::new(move || Box::pin(self.grant()));
         let created = self.rest.create(&path, token, &body, probe, gate).await;
         let reply = self.success(created)?;
+        let value = json(&reply)?;
+        created_issue(&value).ok_or_else(|| unexpected(&reply))
+    }
+
+    /// The issue `issue` as a create answers: its number, database id, URL, type, labels and
+    /// milestone, read with one `GET issues/N`. A 404 is [`WriteError::NotFound`], a 403 that is
+    /// not a rate limit [`WriteError::Refused`], and an answer of another shape
+    /// [`WriteError::Unexpected`]. Reads take no grant.
+    pub async fn read_issue(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+    ) -> Result<CreatedIssue, WriteError> {
+        let path = self.issue_path(issue.0);
+        let reply = self.success(self.rest.get(&path, token, None).await)?;
         let value = json(&reply)?;
         created_issue(&value).ok_or_else(|| unexpected(&reply))
     }
