@@ -26,6 +26,7 @@ use mintswarm_core::state_sync::queue::{
     Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
+use mintswarm_core::testing::handles::{tracker_key, tracking_handles};
 use mintswarm_core::testing::tracker::{
     FakeCall, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
 };
@@ -749,14 +750,19 @@ where
     let blobs = Arc::new(MemoryBlobs::new());
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
-    let evaluator = Evaluator::new(Arc::clone(&fake), Arc::clone(&blobs), settings())
-        .with_approvals()
-        .with_sink(Arc::new(move |line: &str| {
-            sink_lines
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str(line).unwrap());
-        }));
+    let evaluator = Evaluator::new(
+        tracking_handles(Arc::clone(&fake)),
+        tracker_key(),
+        Arc::clone(&blobs),
+        settings(),
+    )
+    .with_approvals()
+    .with_sink(Arc::new(move |line: &str| {
+        sink_lines
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(line).unwrap());
+    }));
     Rig {
         fake,
         blobs,
@@ -826,7 +832,11 @@ async fn two_deliveries_for_one_issue_make_one_evaluation() {
     seed(&fake, 7, true, PLANNING, &[(3, true), (4, true)]);
     let rig = rig(fake);
     let entry = delivered(&[link_event("added", 7, 3), link_event("added", 7, 4)], 7);
-    let evaluated = rig.evaluator.run(IssueNumber(7), &entry).await;
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(7), &entry)
+        .await
+        .expect("the tracker is tracking");
     let lines = rig.lines();
     assert_eq!(lines.len(), 1);
     assert_eq!(
@@ -864,7 +874,8 @@ async fn a_close_fans_out_to_the_blocked_issues_in_the_repository() {
     let evaluated = rig
         .evaluator
         .run(IssueNumber(3), &delivered(&[issues_event("closed", 3)], 3))
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert_eq!(
         evaluated.fan_out,
         vec![(
@@ -891,7 +902,11 @@ async fn a_repeat_or_a_sweep_needs_no_settle_repeat() {
     seed(&fake, 6, true, PLANNING, &[]);
     let rig = rig(fake);
     for entry in [repeat(false), Entry::of(Cause::Sweep)] {
-        let evaluated = rig.evaluator.run(IssueNumber(6), &entry).await;
+        let evaluated = rig
+            .evaluator
+            .run(IssueNumber(6), &entry)
+            .await
+            .expect("the tracker is tracking");
         assert_eq!(evaluated.settle, None, "{entry:?}");
         assert!(!evaluated.retry);
     }
@@ -899,7 +914,11 @@ async fn a_repeat_or_a_sweep_needs_no_settle_repeat() {
     assert_eq!(lines[0]["repeat"], true);
     assert_eq!(lines[1]["cause"], "sweep");
     // A pull request's cause runs no evaluator yet.
-    let evaluated = rig.evaluator.run(IssueNumber(6), &Entry::pull()).await;
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(6), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
     assert_eq!(evaluated.settle, None);
     assert_eq!(rig.all_lines().len(), 2);
 }
@@ -923,13 +942,15 @@ async fn a_deferred_or_failed_evaluation_is_tried_again() {
             IssueNumber(5),
             &delivered(&[link_event("removed", 5, 3)], 5),
         )
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert!(deferred.retry);
     assert_eq!(deferred.settle, None, "a deferral settles nothing");
     let failed = rig
         .evaluator
         .run(IssueNumber(9), &entry(triggered(&[]), false))
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert!(failed.retry);
     let outcomes: Vec<Value> = rig
         .lines()
@@ -1186,7 +1207,8 @@ async fn a_failed_fan_out_keeps_its_mark_for_the_settle_repeat() {
     let evaluated = rig
         .evaluator
         .run(IssueNumber(3), &delivered(&[issues_event("closed", 3)], 3))
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert!(evaluated.fan_out.is_empty());
     assert!(!evaluated.retry);
     assert_eq!(
@@ -1202,7 +1224,11 @@ async fn a_failed_fan_out_keeps_its_mark_for_the_settle_repeat() {
     let (base, _) = completion(evaluated.settle, None, now(), SETTLE);
     let repeat_entry = Entry::from_payload(&base, now() + SETTLE).entry;
     assert_eq!(repeat_entry, repeat(true));
-    let again = rig.evaluator.run(IssueNumber(3), &repeat_entry).await;
+    let again = rig
+        .evaluator
+        .run(IssueNumber(3), &repeat_entry)
+        .await
+        .expect("the tracker is tracking");
     assert_eq!(again.fan_out.len(), 1);
     assert_eq!(again.settle, None);
     assert_eq!(rig.lines()[1]["repeat"], true);
@@ -1358,10 +1384,15 @@ async fn a_childs_close_plans_its_parent_which_closes() {
     let child = rig
         .evaluator
         .run(IssueNumber(8), &delivered(&[issues_event("closed", 8)], 8))
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert!(!child.retry);
     assert_eq!(child.fan_out, vec![(IssueNumber(7), Entry::children())]);
-    let parent = rig.evaluator.run(IssueNumber(7), &Entry::children()).await;
+    let parent = rig
+        .evaluator
+        .run(IssueNumber(7), &Entry::children())
+        .await
+        .expect("the tracker is tracking");
     assert!(!parent.retry);
     assert_eq!(
         parent_writes(&rig.fake.writes(), 7),
@@ -1383,7 +1414,11 @@ async fn a_childs_close_plans_its_parent_which_closes() {
     let again = Entry::from_payload(&base, now() + SETTLE).entry;
     assert!(again.children);
     let writes = rig.fake.writes().len();
-    let repeated = rig.evaluator.run(IssueNumber(7), &again).await;
+    let repeated = rig
+        .evaluator
+        .run(IssueNumber(7), &again)
+        .await
+        .expect("the tracker is tracking");
     assert!(!repeated.retry);
     assert_eq!(rig.fake.writes().len(), writes);
 }
@@ -1403,12 +1438,21 @@ async fn closing_the_parent_releases_the_issue_it_alone_blocks() {
     let child = rig
         .evaluator
         .run(IssueNumber(8), &delivered(&[issues_event("closed", 8)], 8))
-        .await;
+        .await
+        .expect("the tracker is tracking");
     let (parent_number, parent_entry) = child.fan_out[0].clone();
-    let parent = rig.evaluator.run(parent_number, &parent_entry).await;
+    let parent = rig
+        .evaluator
+        .run(parent_number, &parent_entry)
+        .await
+        .expect("the tracker is tracking");
     let released = entry(triggered(&[(7, BlockerChangeKind::Closed)]), false);
     assert_eq!(parent.fan_out, vec![(IssueNumber(9), released.clone())]);
-    let blocked = rig.evaluator.run(IssueNumber(9), &released).await;
+    let blocked = rig
+        .evaluator
+        .run(IssueNumber(9), &released)
+        .await
+        .expect("the tracker is tracking");
     assert!(!blocked.retry);
     assert_eq!(
         rig.fake.field(&IssueNumber(9), &field_source()).as_deref(),
@@ -1429,7 +1473,11 @@ async fn a_failed_done_write_after_the_close_finishes_on_retry() {
     );
     fake.fail_next_field_write(&IssueNumber(7), FieldError::Transport("down".to_owned()));
     let rig = rig(fake);
-    let first = rig.evaluator.run(IssueNumber(7), &Entry::children()).await;
+    let first = rig
+        .evaluator
+        .run(IssueNumber(7), &Entry::children())
+        .await
+        .expect("the tracker is tracking");
     assert!(first.retry);
     assert!(
         first.fan_out.is_empty(),
@@ -1439,7 +1487,11 @@ async fn a_failed_done_write_after_the_close_finishes_on_retry() {
     assert_eq!(rig.lines()[0]["outcome"], "failed");
 
     // The queue retries the same entry: the parent reads closed, and `done` is written.
-    let retried = rig.evaluator.run(IssueNumber(7), &Entry::children()).await;
+    let retried = rig
+        .evaluator
+        .run(IssueNumber(7), &Entry::children())
+        .await
+        .expect("the tracker is tracking");
     assert!(!retried.retry);
     assert_eq!(
         parent_writes(&rig.fake.writes(), 7),
@@ -1467,9 +1519,14 @@ async fn a_reopened_child_plans_its_closed_parent_which_reopens() {
             IssueNumber(8),
             &delivered(&[issues_event("reopened", 8)], 8),
         )
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert_eq!(child.fan_out, vec![(IssueNumber(7), Entry::children())]);
-    let parent = rig.evaluator.run(IssueNumber(7), &Entry::children()).await;
+    let parent = rig
+        .evaluator
+        .run(IssueNumber(7), &Entry::children())
+        .await
+        .expect("the tracker is tracking");
     assert!(!parent.retry);
     assert_eq!(parent_writes(&rig.fake.writes(), 7), [IMPLEMENTING, "Open"]);
     assert_eq!(issue_of(&rig.fake, 7).state, "open");
@@ -1481,7 +1538,8 @@ async fn a_reopened_child_plans_its_closed_parent_which_reopens() {
             IssueNumber(7),
             &delivered(&[issues_event("reopened", 7)], 7),
         )
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert_eq!(rig.fake.writes().len(), writes);
     assert_eq!(
         rig.fake.field(&IssueNumber(7), &field_source()).as_deref(),
@@ -1568,7 +1626,10 @@ async fn state_sync_runs_before_approvals_for_one_number() {
     fake.add_comment(&IssueNumber(4), comment_on(11, 4, MAINTAINER, 5, "approve"));
     let rig = rig(fake);
     let entry = delivered(&[issues_event("closed", 4), comment_event(4)], 4);
-    rig.evaluator.run(IssueNumber(4), &entry).await;
+    rig.evaluator
+        .run(IssueNumber(4), &entry)
+        .await
+        .expect("the tracker is tracking");
 
     let lines: Vec<Value> = rig
         .all_lines()
@@ -1598,7 +1659,8 @@ async fn an_awaiting_issue_with_an_approve_writes_its_decision() {
     let evaluated = rig
         .evaluator
         .run(IssueNumber(4), &delivered(&[comment_event(4)], 4))
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert_eq!(evaluated.settle, None, "approvals alone settle nothing");
 
     assert!(rig.lines().is_empty());
@@ -1647,7 +1709,11 @@ async fn a_deferred_entry_with_an_approvals_cause_is_still_judged() {
     fake.script_field_changes(&IssueNumber(5), field_source(), moves);
     let rig = rig(fake);
     let entry = delivered(&[link_event("removed", 5, 3), comment_event(5)], 5);
-    let evaluated = rig.evaluator.run(IssueNumber(5), &entry).await;
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(5), &entry)
+        .await
+        .expect("the tracker is tracking");
     assert!(evaluated.retry);
 
     let outcomes: Vec<Value> = rig
@@ -1708,7 +1774,10 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
     fake.add_comment(&IssueNumber(9), comment_on(11, 9, MAINTAINER, 5, "help"));
     let rig = rig(fake);
     let entry = delivered(&[comment_event(9)], 9);
-    rig.evaluator.run(IssueNumber(9), &entry).await;
+    rig.evaluator
+        .run(IssueNumber(9), &entry)
+        .await
+        .expect("the tracker is tracking");
     assert_eq!(rig.approvals_lines()[0]["judged"][0]["verdict"], "help");
     assert_eq!(rig.approvals_lines()[0]["wrote"], json!(["answer"]));
     assert_eq!(rig.fake.permission_reads(), 0);
@@ -1716,7 +1785,10 @@ async fn the_owner_and_role_are_read_only_for_an_approve() {
 
     rig.fake
         .add_comment(&IssueNumber(9), comment_on(12, 9, MAINTAINER, 6, "approve"));
-    rig.evaluator.run(IssueNumber(9), &entry).await;
+    rig.evaluator
+        .run(IssueNumber(9), &entry)
+        .await
+        .expect("the tracker is tracking");
     let lines = rig.approvals_lines();
     // The help is answered, so only the approve is judged again.
     assert_eq!(lines[1]["judged"].as_array().map(Vec::len), Some(1));
@@ -1746,7 +1818,11 @@ async fn a_failed_artefact_read_retries_the_evaluation() {
     let rig = rig(fake);
     let entry = delivered(&[comment_event(4)], 4);
 
-    let evaluated = rig.evaluator.run(IssueNumber(4), &entry).await;
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(4), &entry)
+        .await
+        .expect("the tracker is tracking");
     assert!(evaluated.retry);
     let lines = rig.approvals_lines();
     assert_eq!(lines[0]["outcome"], "failed", "{}", lines[0]);
@@ -1757,7 +1833,11 @@ async fn a_failed_artefact_read_retries_the_evaluation() {
 
     rig.fake
         .serve_artifact_reads(&IssueNumber(4), PLAN_ARTIFACT);
-    let evaluated = rig.evaluator.run(IssueNumber(4), &entry).await;
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(4), &entry)
+        .await
+        .expect("the tracker is tracking");
     assert!(!evaluated.retry);
     let lines = rig.approvals_lines();
     assert_eq!(lines[1]["outcome"], "judged", "{}", lines[1]);
@@ -1777,10 +1857,22 @@ async fn a_failed_answer_is_posted_once_by_the_second_evaluation() {
     fake.fail_next_call(FakeCall::PostComment);
     let rig = rig(fake);
     let entry = delivered(&[comment_event(4)], 4);
-    assert!(rig.evaluator.run(IssueNumber(4), &entry).await.retry);
+    assert!(
+        rig.evaluator
+            .run(IssueNumber(4), &entry)
+            .await
+            .expect("the tracker is tracking")
+            .retry
+    );
     assert_eq!(posts(&rig.fake.writes(), 4), 0);
     for _ in 0..2 {
-        assert!(!rig.evaluator.run(IssueNumber(4), &entry).await.retry);
+        assert!(
+            !rig.evaluator
+                .run(IssueNumber(4), &entry)
+                .await
+                .expect("the tracker is tracking")
+                .retry
+        );
         assert_eq!(posts(&rig.fake.writes(), 4), 1);
     }
 }
@@ -1802,7 +1894,8 @@ async fn a_listed_number_with_no_artefact_is_answered() {
     let evaluated = rig
         .evaluator
         .run(IssueNumber(4), &delivered(&[comment_event(4)], 4))
-        .await;
+        .await
+        .expect("the tracker is tracking");
     assert!(!evaluated.retry);
     let lines = rig.approvals_lines();
     assert_eq!(lines[0]["retry"], false);
@@ -2087,16 +2180,24 @@ async fn an_evaluator_with_approvals_off_runs_state_sync_only() {
     seed(&fake, 4, false, AWAITING_APPROVAL, &[]);
     let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink_lines = Arc::clone(&lines);
-    let evaluator = Evaluator::new(Arc::clone(&fake), Arc::new(MemoryBlobs::new()), settings())
-        .with_sink(Arc::new(move |line: &str| {
-            sink_lines
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str(line).unwrap());
-        }));
+    let evaluator = Evaluator::new(
+        tracking_handles(Arc::clone(&fake)),
+        tracker_key(),
+        Arc::new(MemoryBlobs::new()),
+        settings(),
+    )
+    .with_sink(Arc::new(move |line: &str| {
+        sink_lines
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(line).unwrap());
+    }));
     let entry = delivered(&[issues_event("closed", 4), comment_event(4)], 4);
     assert!(entry.approvals.is_some());
-    evaluator.run(IssueNumber(4), &entry).await;
+    evaluator
+        .run(IssueNumber(4), &entry)
+        .await
+        .expect("the tracker is tracking");
     let evaluators: Vec<Value> = lines
         .lock()
         .unwrap()
@@ -2244,7 +2345,8 @@ async fn a_pull_entry_runs_the_keeper_to_a_merge() {
     let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink_lines = Arc::clone(&lines);
     let evaluator = Evaluator::new(
-        Arc::clone(&fake),
+        tracking_handles(Arc::clone(&fake)),
+        tracker_key(),
         Arc::new(MemoryBlobs::new()),
         keeper_settings(),
     )
@@ -2260,7 +2362,10 @@ async fn a_pull_entry_runs_the_keeper_to_a_merge() {
             .unwrap()
             .push(serde_json::from_str(line).unwrap());
     }));
-    let evaluated = evaluator.run(IssueNumber(40), &Entry::pull()).await;
+    let evaluated = evaluator
+        .run(IssueNumber(40), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
     assert!(!evaluated.retry, "{:?}", lines.lock().unwrap());
 
     let lines = lines.lock().unwrap().clone();
@@ -2289,7 +2394,8 @@ async fn a_pull_entry_posts_skipped_on_a_persons_pull_request_into_the_work_bran
     let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink_lines = Arc::clone(&lines);
     let evaluator = Evaluator::new(
-        Arc::clone(&fake),
+        tracking_handles(Arc::clone(&fake)),
+        tracker_key(),
         Arc::new(MemoryBlobs::new()),
         keeper_settings(),
     )
@@ -2305,7 +2411,10 @@ async fn a_pull_entry_posts_skipped_on_a_persons_pull_request_into_the_work_bran
             .unwrap()
             .push(serde_json::from_str(line).unwrap());
     }));
-    let evaluated = evaluator.run(IssueNumber(41), &Entry::pull()).await;
+    let evaluated = evaluator
+        .run(IssueNumber(41), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
     assert!(!evaluated.retry, "{:?}", lines.lock().unwrap());
     let lines = lines.lock().unwrap().clone();
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -2331,12 +2440,16 @@ async fn without_the_keeper_a_pull_entry_runs_nothing() {
     let fake = Arc::new(tracker());
     seed_ready_pull(&fake, 40, 4);
     let evaluator = Evaluator::new(
-        Arc::clone(&fake),
+        tracking_handles(Arc::clone(&fake)),
+        tracker_key(),
         Arc::new(MemoryBlobs::new()),
         keeper_settings(),
     )
     .with_approvals();
-    let evaluated = evaluator.run(IssueNumber(40), &Entry::pull()).await;
+    let evaluated = evaluator
+        .run(IssueNumber(40), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
     assert!(!evaluated.retry);
     assert!(fake.writes().is_empty(), "{:?}", fake.writes());
 }
@@ -2357,17 +2470,23 @@ async fn a_command_created_before_commands_since_is_left_unanswered() {
         let sink_lines = Arc::clone(&lines);
         let mut settings = settings();
         settings.commands_since = Some(since.to_owned());
-        let evaluator = Evaluator::new(Arc::clone(&fake), Arc::new(MemoryBlobs::new()), settings)
-            .with_approvals()
-            .with_sink(Arc::new(move |line: &str| {
-                sink_lines
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_str(line).unwrap());
-            }));
+        let evaluator = Evaluator::new(
+            tracking_handles(Arc::clone(&fake)),
+            tracker_key(),
+            Arc::new(MemoryBlobs::new()),
+            settings,
+        )
+        .with_approvals()
+        .with_sink(Arc::new(move |line: &str| {
+            sink_lines
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(line).unwrap());
+        }));
         evaluator
             .run(IssueNumber(4), &Entry::approvals(ApprovalCause::Triggered))
-            .await;
+            .await
+            .expect("the tracker is tracking");
 
         let lines = lines.lock().unwrap().clone();
         assert_eq!(lines.len(), 1, "{since}: {lines:?}");
@@ -2394,7 +2513,8 @@ fn keeper_rig(
 ) -> Evaluator<FakeTracker, MemoryBlobs> {
     let sink_lines = Arc::clone(lines);
     let evaluator = Evaluator::new(
-        Arc::clone(fake),
+        tracking_handles(Arc::clone(fake)),
+        tracker_key(),
         Arc::new(MemoryBlobs::new()),
         keeper_settings(),
     )
@@ -2461,7 +2581,10 @@ async fn a_refused_pipeline_pull_request_is_appended_once_as_a_plane_event() {
     let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
     let evaluator = keeper_rig(&fake, Some(appender(Arc::clone(&store))), &lines);
 
-    let evaluated = evaluator.run(IssueNumber(42), &Entry::pull()).await;
+    let evaluated = evaluator
+        .run(IssueNumber(42), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
     assert!(!evaluated.retry, "{:?}", lines.lock().unwrap());
     let events = merge_refusals(&store).await;
     assert_eq!(events.len(), 1, "{events:?}");
@@ -2487,7 +2610,10 @@ async fn a_refused_pipeline_pull_request_is_appended_once_as_a_plane_event() {
     assert_eq!(lines.lock().unwrap()[0]["plane_event"], "appended");
 
     // The same facts again: the keeper posts nothing, so nothing is appended.
-    let evaluated = evaluator.run(IssueNumber(42), &Entry::pull()).await;
+    let evaluated = evaluator
+        .run(IssueNumber(42), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
     assert!(!evaluated.retry);
     assert_eq!(merge_refusals(&store).await.len(), 1);
     let lines = lines.lock().unwrap().clone();
@@ -2508,7 +2634,10 @@ async fn a_failed_append_is_reported_and_not_retried() {
     let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
     let evaluator = keeper_rig(&fake, Some(failing), &lines);
 
-    let evaluated = evaluator.run(IssueNumber(42), &Entry::pull()).await;
+    let evaluated = evaluator
+        .run(IssueNumber(42), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
     assert!(!evaluated.retry, "a failed append fails nothing");
     assert_eq!(tries.load(Ordering::SeqCst), 1);
     let lines = lines.lock().unwrap().clone();
@@ -2522,7 +2651,10 @@ async fn a_refusal_without_an_appender_is_reported_off() {
     seed_refused_pull(&fake, 42, 4);
     let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
     let evaluator = keeper_rig(&fake, None, &lines);
-    evaluator.run(IssueNumber(42), &Entry::pull()).await;
+    evaluator
+        .run(IssueNumber(42), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
     assert_eq!(lines.lock().unwrap()[0]["plane_event"], "off");
 }
 
@@ -2539,7 +2671,10 @@ async fn a_wait_before_the_landing_check_is_set_back_is_a_line_of_its_own() {
     fake.pause_check_posts(Duration::from_secs(600));
     let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
     let evaluator = keeper_rig(&fake, None, &lines);
-    evaluator.run(IssueNumber(40), &Entry::pull()).await;
+    evaluator
+        .run(IssueNumber(40), &Entry::pull())
+        .await
+        .expect("the tracker is tracking");
 
     let lines = lines.lock().unwrap().clone();
     assert_eq!(lines.len(), 2, "{lines:?}");

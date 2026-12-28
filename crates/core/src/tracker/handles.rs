@@ -28,6 +28,7 @@ pub enum TrackingError {
 }
 
 /// One tracker of the registry: where it is, its role and its handle, when one was built.
+#[derive(Debug)]
 struct Entry<T> {
     kind: Host,
     locator: String,
@@ -36,6 +37,7 @@ struct Entry<T> {
 }
 
 /// One project's trackers by tracker key, each with its role and an optional handle.
+#[derive(Debug)]
 pub struct TrackerHandles<T> {
     entries: BTreeMap<TrackerKey, Entry<T>>,
 }

@@ -15,6 +15,7 @@ use mintswarm_core::approvals::trigger::{ApprovalCause, Sender};
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::queue::{Entry, Evaluator};
+use mintswarm_core::testing::handles::{tracker_key, tracking_handles};
 use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::{
@@ -819,14 +820,22 @@ async fn approvals_on_a_closed_issue_write_nothing() {
         let fake = Arc::new(closed_after_approval(21, reason));
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&lines);
-        let evaluator = Evaluator::new(Arc::clone(&fake), Arc::new(MemoryBlobs::new()), settings())
-            .with_approvals()
-            .with_sink(Arc::new(move |line: &str| {
-                sink.lock()
-                    .unwrap()
-                    .push(serde_json::from_str::<Value>(line).unwrap());
-            }));
-        evaluator.run(IssueNumber(21), &Entry::swept()).await;
+        let evaluator = Evaluator::new(
+            tracking_handles(Arc::clone(&fake)),
+            tracker_key(),
+            Arc::new(MemoryBlobs::new()),
+            settings(),
+        )
+        .with_approvals()
+        .with_sink(Arc::new(move |line: &str| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str::<Value>(line).unwrap());
+        }));
+        evaluator
+            .run(IssueNumber(21), &Entry::swept())
+            .await
+            .expect("the tracker is tracking");
         assert!(fake.writes().is_empty(), "{reason}");
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 2, "{reason}");
