@@ -12,9 +12,10 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_server::webhooks::{
-    APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, Deliveries, DeliveryLog, Limits, PATH,
-    Receiver, Secret, SecretError, SecretSource, ServeError, Stopped, Verdict, Writer, bind,
-    delivery_line, load_secret, log_line, parse_signature, router, serve, unexpected_line, verify,
+    APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, Deliveries, DeliveryLog, ENVOY_SUBSCRIBED,
+    Limits, PATH, Receiver, Secret, SecretError, SecretSource, ServeError, Stopped, Verdict,
+    Writer, bind, delivery_line, load_secret, log_line, parse_signature, router, serve,
+    unexpected_line, verify,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -1090,6 +1091,27 @@ fn app_level_events_are_expected_from_every_role() {
         ),
         None
     );
+}
+
+#[test]
+fn the_membership_events_are_expected_from_the_envoy_only() {
+    assert_eq!(
+        ENVOY_SUBSCRIBED,
+        ["member", "membership", "organization", "team"]
+    );
+    for event in ENVOY_SUBSCRIBED {
+        assert_eq!(
+            unexpected_line("t", App::Envoy, Some("d"), Some(event)),
+            None,
+            "{event}"
+        );
+        for app in [App::Bee, App::Keeper] {
+            assert!(
+                unexpected_line("t", app, Some("d"), Some(event)).is_some(),
+                "{app:?} {event}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
