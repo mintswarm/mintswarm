@@ -9,7 +9,8 @@
 //! 3. no link: `no_link`; a `refresh_failed` or `revoked` link: `link_broken`;
 //! 4. a role below the endpoint row's least role: `insufficient_role`;
 //! 5. the trust: merge, which no person is offered (N2), and an approval that the project's
-//!    `tracker.actions` row does not count the person for: `not_trusted`. No other action has a
+//!    `tracker.actions` row does not count the person for: `not_trusted`; an approval refused
+//!    only because the owner's role cannot write: `insufficient_role`. No other action has a
 //!    trust row, since the table decides whether an action counts, not whether the plane
 //!    performs it (§9 input 5);
 //! 6. the App's grants: `app_permission_missing` when no envoy installation covers the
@@ -43,7 +44,7 @@ use mintswarm_github::Permissions;
 use mintswarm_proto::auth::v1::{
     ActionAvailability, ActionKind, AvailabilityReason, AvailabilityState, LinkState,
 };
-use mintswarm_rules::approver::{IssueOwner, issue_approver};
+use mintswarm_rules::approver::{IssueOwner, NotApprover, issue_approver};
 
 use crate::action_endpoints::{self, Endpoint};
 
@@ -268,8 +269,13 @@ pub fn decide(facts: &Facts, action: ActionKind, target: &Target) -> Option<Acti
     if !role.at_least(row.role) {
         return open(AvailabilityReason::InsufficientRole);
     }
-    if !row.offered_to_person || !trusted(facts, action, target, role)? {
+    if !row.offered_to_person {
         return open(AvailabilityReason::NotTrusted);
+    }
+    match trusted(facts, action, target, role)? {
+        Counted::Yes => {}
+        Counted::No => return open(AvailabilityReason::NotTrusted),
+        Counted::RoleTooLow => return open(AvailabilityReason::InsufficientRole),
     }
     let grants = facts.grants.as_ref()?;
     if (row.permissions)().outside(grants).is_some() {
@@ -304,28 +310,45 @@ pub fn decide_all(
         .collect()
 }
 
+/// Whether the trust table counts a person for an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counted {
+    /// The person counts, or the action has no trust row.
+    Yes,
+    /// The row does not count the person: not the issue's owner, a bot, or a row that trusts
+    /// no person.
+    No,
+    /// The person is the one the row counts, but their role cannot write to the repository.
+    RoleTooLow,
+}
+
 /// Whether the trust table counts the person for `action` on `target`, with `role`: for the
 /// three approvals, the project's row, an `issue_owner` row through [`issue_approver`] with the
-/// item's owner, and an item whose owner was not read counting no one; true for every action
-/// without a trust row. `None` for an approval when the project's settings have not loaded.
-fn trusted(facts: &Facts, action: ActionKind, target: &Target, role: RepoRole) -> Option<bool> {
+/// item's owner, and an item whose owner was not read counting no one; [`Counted::RoleTooLow`]
+/// when the owner's role alone refuses them; [`Counted::Yes`] for every action without a trust
+/// row. `None` for an approval when the project's settings have not loaded.
+fn trusted(facts: &Facts, action: ActionKind, target: &Target, role: RepoRole) -> Option<Counted> {
     let decision = match action {
         ActionKind::ApproveDesign => Action::ApproveDesign,
         ActionKind::ApprovePlan => Action::ApprovePlan,
         ActionKind::ApproveDecomposition => Action::ApproveDecomposition,
-        _ => return Some(true),
+        _ => return Some(Counted::Yes),
     };
     let trust = facts.trust.as_ref()?;
     let Some(login) = &facts.login else {
-        return Some(false);
+        return Some(Counted::No);
     };
     Some(match trust.get(decision).people {
         People::IssueOwner => match target {
             Target::Item {
                 owner: Some(owner), ..
-            } => issue_approver(login, false, owner, role).is_ok(),
-            _ => false,
+            } => match issue_approver(login, false, owner, role) {
+                Ok(_) => Counted::Yes,
+                Err(NotApprover::NoWriteAccess(_)) => Counted::RoleTooLow,
+                Err(NotApprover::Bot | NotApprover::NotOwner) => Counted::No,
+            },
+            _ => Counted::No,
         },
-        People::Codeowners | People::None => false,
+        People::Codeowners | People::None => Counted::No,
     })
 }

@@ -188,7 +188,7 @@ fn a_non_interactive_session_is_hidden_for_every_action() {
 #[test]
 fn each_reason_comes_from_its_own_input() {
     type Flip = fn(&mut Facts);
-    let rows: [(&str, Flip, ActionKind, AvailabilityReason); 7] = [
+    let rows: [(&str, Flip, ActionKind, AvailabilityReason); 8] = [
         (
             "no link",
             |facts| facts.link = None,
@@ -218,6 +218,12 @@ fn each_reason_comes_from_its_own_input() {
             |facts| facts.login = Some(Login("hubot".to_owned())),
             ActionKind::ApprovePlan,
             AvailabilityReason::NotTrusted,
+        ),
+        (
+            "an approval by the owner with a role that cannot write",
+            |facts| facts.role = Some(RepoRole::Read),
+            ActionKind::ApprovePlan,
+            AvailabilityReason::InsufficientRole,
         ),
         (
             "a grant without the row's permission",
