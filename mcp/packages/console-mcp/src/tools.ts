@@ -257,6 +257,16 @@ const getEvent: Tool = {
 
 const methods = ObserveService.method;
 
+/** What the item and pull request tools say of the `availability` each one carries. */
+const AVAILABILITY =
+  "Each item or pull request carries availability: per action, its state. " +
+  "AVAILABILITY_STATE_ACT: the plane performs the action as the person. " +
+  "AVAILABILITY_STATE_CONFIRM: a fresh sign-in is needed first. " +
+  "AVAILABILITY_STATE_OPEN_ON_GITHUB: the person performs it on GitHub at url, the fallback URL. " +
+  "AVAILABILITY_STATE_HIDDEN: not offered, as for a non-interactive session. " +
+  "reason comes with open_on_github and hidden, and url only with open_on_github. " +
+  "An absent availability means not evaluated, as for a signed-out session, not that nothing is offered.";
+
 /** The observe tools the console MCP serves, by name. */
 export const TOOLS: Readonly<Record<string, Tool>> = {
   list_projects: tool(
@@ -266,22 +276,26 @@ export const TOOLS: Readonly<Record<string, Tool>> = {
   ),
   list_items: tool(
     methods.listItems,
-    "Lists a project's work items, newest update first and filtered by state, kind or waiter, through ObserveService.ListItems.",
+    "Lists a project's work items, newest update first and filtered by state, kind or waiter, through ObserveService.ListItems. " +
+      AVAILABILITY,
     (client, request) => client.listItems(request),
   ),
   get_item: tool(
     methods.getItem,
-    "Returns one work item by its issue number, with its state and linked pull requests, through ObserveService.GetItem.",
+    "Returns one work item by its issue number, with its state and linked pull requests, through ObserveService.GetItem. " +
+      AVAILABILITY,
     (client, request) => client.getItem(request),
   ),
   list_pulls: tool(
     methods.listPulls,
-    "Lists a project's pull requests, filtered by repository, phase or linked item, through ObserveService.ListPulls.",
+    "Lists a project's pull requests, filtered by repository, phase or linked item, through ObserveService.ListPulls. " +
+      AVAILABILITY,
     (client, request) => client.listPulls(request),
   ),
   get_pull: tool(
     methods.getPull,
-    "Returns one pull request by its repository and number, through ObserveService.GetPull.",
+    "Returns one pull request by its repository and number, through ObserveService.GetPull. " +
+      AVAILABILITY,
     (client, request) => client.getPull(request),
   ),
   tail_events: tailEvents,

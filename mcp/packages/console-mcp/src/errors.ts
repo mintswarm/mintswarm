@@ -1,5 +1,6 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
+import { ActionRefusalSchema } from "@gen/mintswarm/auth/v1/availability_pb";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 /** The `ErrorInfo` domain of the Control API's errors. */
@@ -71,18 +72,44 @@ export function refusalOf(error: unknown): Refusal {
     : { code, reason: found, message: connectError.rawMessage };
 }
 
+/** The `ErrorInfo` reason of a refused write, which carries an `ActionRefusal` detail. */
+export const ACTION_REFUSED = "ACTION_REFUSED";
+
+/**
+ * The fallback URL of a refused write: the `url` of the first `ActionRefusal` detail of a
+ * `PERMISSION_DENIED` status the plane sent with the reason `ACTION_REFUSED`, when it is not
+ * empty; undefined for any other thrown value.
+ */
+export function fallbackUrl(error: unknown): string | undefined {
+  const connectError = ConnectError.from(error);
+  if (
+    !connectError.isWireError ||
+    connectError.code !== Code.PermissionDenied ||
+    reason(connectError) !== ACTION_REFUSED
+  ) {
+    return undefined;
+  }
+  const url = connectError.findDetails(ActionRefusalSchema)[0]?.url ?? "";
+  return url === "" ? undefined : url;
+}
+
 /** What a result says when the plane refused the call's session: an `UNAUTHENTICATED` failure. */
 export const LOGIN_HINT = "log in again with the login tool";
 
 /**
  * The line for a thrown value: `CODE: REASON: message` for a status the plane sent, with the
  * reason left out when it carries none, and `CODE: message` for a failure of the call itself. An
- * `UNAUTHENTICATED` line ends with `; ` and `LOGIN_HINT`.
+ * `UNAUTHENTICATED` line ends with `; ` and `LOGIN_HINT`, and a refused write's with
+ * `; fallback URL ` and its `fallbackUrl`.
  */
 function thrownLine(error: unknown): string {
   const { code, reason: found, message } = refusalOf(error);
   const line = found === undefined ? `${code}: ${message}` : `${code}: ${found}: ${message}`;
-  return ConnectError.from(error).code === Code.Unauthenticated ? `${line}; ${LOGIN_HINT}` : line;
+  if (ConnectError.from(error).code === Code.Unauthenticated) {
+    return `${line}; ${LOGIN_HINT}`;
+  }
+  const url = fallbackUrl(error);
+  return url === undefined ? line : `${line}; fallback URL ${url}`;
 }
 
 /** A failed result: one `isError` text block. */
