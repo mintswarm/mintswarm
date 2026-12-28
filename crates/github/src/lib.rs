@@ -93,6 +93,11 @@
 //! history is complete, and the last editor, last edit time and creation time.
 //! [`GitHubReads::read_team_members`] reads every member of a team of the repository's owner,
 //! bots included, in the host's order, with [`GitHubReads::team_permissions`].
+//! For the project probe, [`GitHubReads::read_has_issues`] reads whether the repository has
+//! issues enabled, [`GitHubReads::read_issues_readable`] whether its issues can be listed, as
+//! [`IssuesReadable`], and [`GitHubReads::read_issue_types`] and [`GitHubReads::read_labels`]
+//! the names of its owner's issue types and of its labels, with
+//! [`GitHubReads::project_permissions`] and [`GitHubReads::issue_type_permissions`].
 //! [`MembershipReads`] tells a member of the repository's owner from an external login, never
 //! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
 //! check run by name on a head commit with a [`CheckRunContent`], or updates the one the same App
@@ -175,6 +180,7 @@ mod limit;
 mod membership;
 mod merges;
 mod meter;
+mod project_reads;
 mod pull_commits;
 mod pull_request;
 mod pull_state;
@@ -233,6 +239,7 @@ pub use merges::{MergeClient, MergeError};
 pub use meter::{CORE_RESOURCE, GRAPHQL_RESOURCE, Meter, Metered, Quota};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
+pub use project_reads::IssuesReadable;
 pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
 pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};
