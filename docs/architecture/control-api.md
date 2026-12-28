@@ -144,7 +144,7 @@ A release's `result` is one of `published`, a `Published` with exactly one of `a
 
 ### The action record
 
-The `actions` table, from the migration `20261214195034_actions`, holds one row per committed write: an acknowledgement that granted a lease, a release that failed the job, a `DraftTicket` that stored or changed a ticket draft, or a `SubmitTicket` that filed one. It is written in the same transaction as that effect, under the job queue's lock, so a write that rolls back records none. A row holds:
+The `actions` table, from the migration `20261214195034_actions`, holds one row per committed write: an acknowledgement that granted a lease, a release that failed the job, a `DraftTicket` that stored or changed a ticket draft, or a `SubmitTicket` that filed one, and `Respond`'s reply to an item's question sets (planned: `PgReplies::respond` in [`crates/core/src/reply.rs`](../../crates/core/src/reply.rs) writes it, and [#1625](https://github.com/mintswarm/mintswarm/issues/1625) serves the RPC; see [replies](job-queue.md#replies)). It is written in the same transaction as that effect, under the job queue's lock, so a write that rolls back records none. A row holds:
 
 - `identity`, the caller's session, `session:<uuid>`, until [#1654](https://github.com/mintswarm/mintswarm/issues/1654) authenticates callers;
 - `client`, the `x-mintswarm-client` header, `console-mcp` from the console MCP, `cli` from the CLI, NULL when the call names none;
