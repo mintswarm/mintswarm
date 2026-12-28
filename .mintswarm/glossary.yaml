@@ -3939,3 +3939,20 @@ terms:
     see: ["lease", "plane time"]
     not: ["affinity grace"]
     refs: ["docs/architecture/job-queue.md#leases-and-fences"]
+
+  - term: "location store"
+    definition: >-
+      The runner's bare store, under repos/ in the runner directory, of a location repository
+      that is not one of the project's code repositories. It is keyed by owner--name in lower
+      case, read from the location's remote, and is not created when that key equals a code
+      repository's repo key, ignoring case.
+    kind: "project"
+    see: ["location", "repo key", "runner directory"]
+    refs: ["crates/runner/src/exec/git/store.rs"]
+
+  - term: "change branch"
+    definition: >-
+      A branch the bee pushes to a location's repository to carry one proposed change, from
+      which a pull request into the location's ref is opened.
+    kind: "project"
+    see: ["location", "memory change branch", "bee"]
