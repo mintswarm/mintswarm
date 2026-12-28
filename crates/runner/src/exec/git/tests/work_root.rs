@@ -184,7 +184,8 @@ impl World {
 
     /// Commits A and B: B adds, modifies and deletes files, sets an executable bit, retargets a
     /// symlink, turns a file into a symlink, a file into a directory and a directory into a
-    /// file, and empties a directory by deletions.
+    /// file, empties a directory by deletions, and turns a symlink into a directory holding the
+    /// names its target holds.
     fn moves(&self) -> (RevId, RevId) {
         let fx = &self.fx;
         let file = |data: &[u8]| blob(fx, data);
@@ -198,6 +199,9 @@ impl World {
             ],
         );
         let emptied = mktree(fx, &[("100644", "blob", &file(b"x\n"), b"x")]);
+        let foo = file(b"fn foo() {}\n");
+        let lib = mktree(fx, &[("100644", "blob", &foo, b"foo.rs")]);
+        let vendor = mktree(fx, &[("040000", "tree", &lib, b"lib")]);
         let a = mktree(
             fx,
             &[
@@ -210,6 +214,8 @@ impl World {
                 ("100644", "blob", &file(b"file\n"), b"f2d"),
                 ("040000", "tree", &pair, b"d2f"),
                 ("040000", "tree", &emptied, b"emptied"),
+                ("040000", "tree", &vendor, b"vendor"),
+                ("120000", "blob", &file(b"vendor/lib"), b"lib"),
             ],
         );
         let inner = mktree(fx, &[("100644", "blob", &file(b"i\n"), b"inner.txt")]);
@@ -224,6 +230,8 @@ impl World {
                 ("040000", "tree", &inner, b"f2d"),
                 ("100644", "blob", &file(b"now a file\n"), b"d2f"),
                 ("100644", "blob", &file(b"added\n"), b"added.txt"),
+                ("040000", "tree", &vendor, b"vendor"),
+                ("040000", "tree", &lib, b"lib"),
             ],
         );
         (
@@ -443,10 +451,46 @@ fn move_matches_a_fresh_tree() {
 }
 
 #[test]
+fn move_renames_by_case() {
+    let world = World::new();
+    let fx = &world.fx;
+    let hello = blob(fx, b"hello\n");
+    let inner = mktree(fx, &[("100644", "blob", &blob(fx, b"a\n"), b"a")]);
+    let upper = hostile(
+        fx,
+        &world.store,
+        "upper",
+        &mktree(
+            fx,
+            &[
+                ("100644", "blob", &hello, b"README"),
+                ("040000", "tree", &inner, b"Dir"),
+            ],
+        ),
+    );
+    let lower = hostile(
+        fx,
+        &world.store,
+        "lower",
+        &mktree(
+            fx,
+            &[
+                ("100644", "blob", &hello, b"readme"),
+                ("040000", "tree", &inner, b"dir"),
+            ],
+        ),
+    );
+    let (_, mut tree) = world.tree("case", &upper);
+    move_tree(&world.store, &mut tree, &lower).unwrap();
+    assert_eq!(tree.parent, lower);
+    assert_eq!(walk(&tree.path), expected(&world.store, &lower));
+}
+
+#[test]
 fn move_refuses_local_changes() {
     let world = World::new();
     let (a, b) = world.moves();
-    let cases: [(&str, &LocalEdit); 7] = [
+    let cases: [(&str, &LocalEdit); 8] = [
         ("modified", &|tree| {
             std::fs::write(tree.join("mod.txt"), b"local\n").unwrap();
         }),
@@ -469,6 +513,10 @@ fn move_refuses_local_changes() {
         }),
         ("empty-at", &|tree| {
             std::fs::create_dir(tree.join("added.txt")).unwrap();
+        }),
+        // A second name of a removed file, at a path B adds, is not the removed entry.
+        ("hard-link", &|tree| {
+            std::fs::hard_link(tree.join("gone.txt"), tree.join("added.txt")).unwrap();
         }),
     ];
     for (name, change) in cases {
@@ -541,7 +589,26 @@ fn move_refuses_unsafe_paths() {
             ],
         ),
     );
+    let beside = hostile(
+        fx,
+        &world.store,
+        "beside",
+        &mktree(
+            fx,
+            &[
+                ("100644", "blob", &x, b"a"),
+                ("040000", "tree", &inner, b"a"),
+            ],
+        ),
+    );
     let outside_before = walk(&outside);
+
+    let (_, mut tree) = world.tree("beside", &a);
+    let before = walk(&tree.path);
+    let result = move_tree(&world.store, &mut tree, &beside);
+    assert!(matches!(result, Err(GitError::UnsafePath(_))), "{result:?}");
+    assert_eq!(walk(&tree.path), before);
+    assert_eq!(tree.parent, a);
 
     let (_, mut tree) = world.tree("dotdot", &a);
     let before = walk(&tree.path);

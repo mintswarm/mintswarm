@@ -71,9 +71,10 @@ The walk reports how many files it cloned and how many it copied, symlinks and g
 
 `move_tree` takes a writable tree to a later commit in place, by the diff between the two with renames off, and refuses a read-only tree. It checks every path the diff touches before its first write, so a refused move leaves the tree as it was:
 
-- every path must be a safe tree path, as a snapshot's are;
+- every path must be a safe tree path, as a snapshot's are, and no new entry may lie under another new entry;
 - a path the move removes or replaces is refused as unsafe when a directory above it on disk is a symlink or anything but a directory, and as a local change when its type, executable bit, bytes or link target differ from the old commit's, or when it is a gitlink's directory that is not empty;
-- a path the move adds is refused as unsafe when a directory above it on disk is a symlink or a file the move does not remove. Its own entry must be absent, removed by the move, or a directory that holds removed paths alone: it and each directory under it hold at least one, and its every other entry is one. Anything else there is a local change.
+- a path the move adds is refused as unsafe when a directory above it on disk is a symlink or a file the move does not remove. Under an entry the move removes, such as a symlink that becomes a directory, nothing more is looked up. Otherwise its own entry must be absent, removed by the move, or a directory that holds removed paths alone: it and each directory under it hold at least one, and its every other entry is one. Anything else there is a local change;
+- an entry on disk counts as removed when it is at a removed path, or when it has the device and inode of a removed path's entry and is a directory or has one link only. This is what a file system that ignores case shows when a commit renames `README` to `readme`.
 
 It then removes the removed paths deepest first, removes the directories that left empty, leaves first, and writes the new entries in path order with the clone's modes, replacing each file rather than writing through it, and sets the tree's parent to the new commit. Paths the diff does not touch keep their local changes.
 

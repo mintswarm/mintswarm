@@ -3,16 +3,21 @@
 //!
 //! Every check runs before the first write, so a refused move leaves the tree as it was:
 //!
-//! - Every path the diff names must be a safe tree path, as a snapshot's are.
+//! - Every path the diff names must be a safe tree path, as a snapshot's are, and no new entry
+//!   may lie under another new entry.
 //! - A path the move removes or replaces (the old side of a change) is refused as unsafe when
 //!   any directory above it on disk is a symlink or anything but a directory, and as a local
 //!   change when its type, executable bit, bytes or link target differ from the old commit's, or
 //!   when it is a gitlink's directory that is not empty.
 //! - A path the move adds (the new side of an addition or of a type change) is refused as unsafe
-//!   when a directory above it on disk is a symlink or a file the move does not remove, and its
-//!   own entry must be absent, removed by the move, or a directory the removals clear: one that,
-//!   with each directory under it, holds at least one removed path, and whose every other entry
-//!   is a removed path.
+//!   when a directory above it on disk is a symlink or a file the move does not remove. Under an
+//!   entry the move removes, nothing is looked up, since that entry goes first. Otherwise its own
+//!   entry must be absent, removed by the move, or a directory the removals clear: one that, with
+//!   each directory under it, holds at least one removed path, and whose every other entry is a
+//!   removed path.
+//! - An entry on disk counts as removed when it is at a removed path, or when it has the device
+//!   and inode of a removed path's entry and is a directory or has one link only: what a file
+//!   system that ignores case shows at `readme` when `README` is renamed by case alone.
 //!
 //! The writes then remove the removed paths deepest first, remove the directories the removals
 //! left empty, leaves first, and write the new entries in path order, never through a link.
@@ -22,7 +27,7 @@ use std::ffi::OsStr;
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use mintswarm_domain::ids::RevId;
@@ -117,7 +122,14 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
         }
     }
 
-    // The unsafe paths first, before anything is read from the store.
+    // The unsafe paths first, before anything is read from the store. No new entry may lie
+    // under another, since every new entry is a file, a symlink or a gitlink.
+    let new_paths: BTreeSet<&[u8]> = news.iter().map(|(new, _)| new.path).collect();
+    for (new, _) in &news {
+        if ancestors(new.path).any(|ancestor| new_paths.contains(ancestor)) {
+            return Err(GitError::UnsafePath(shown(new.path)));
+        }
+    }
     for old in &olds {
         for ancestor in ancestors(old.path) {
             match entry(root, ancestor)? {
@@ -127,18 +139,32 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
             }
         }
     }
-    for (new, replaces) in &news {
-        if *replaces {
-            continue;
+    // Every directory above a removed path is a directory, so its entry is read without
+    // following a link.
+    let mut removed = Removed::new(removed);
+    for path in removed.paths.clone() {
+        if let Some(meta) = entry(root, &path)? {
+            removed.record(&meta);
         }
-        for ancestor in ancestors(new.path) {
-            match entry(root, ancestor)? {
-                Some(meta) if meta.is_dir() => {}
-                Some(_) if removed.contains(ancestor) => break,
-                Some(_) => return Err(GitError::UnsafePath(shown(new.path))),
-                None => break,
+    }
+    // Whether each new entry lies under a path the removals clear, so that nothing is there.
+    let mut under_removed = Vec::with_capacity(news.len());
+    for (new, replaces) in &news {
+        let mut under = false;
+        if !*replaces {
+            for ancestor in ancestors(new.path) {
+                match entry(root, ancestor)? {
+                    Some(meta) if meta.is_dir() => {}
+                    Some(meta) if removed.holds(ancestor, &meta) => {
+                        under = true;
+                        break;
+                    }
+                    Some(_) => return Err(GitError::UnsafePath(shown(new.path))),
+                    None => break,
+                }
             }
         }
+        under_removed.push(under);
     }
 
     let ids: Vec<&RevId> = olds
@@ -166,7 +192,7 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
         }
     }
     let mut writes = Vec::new();
-    for (new, replaces) in &news {
+    for ((new, replaces), under) in news.iter().zip(under_removed) {
         let data = if new.has_blob() {
             Some(next_blob()?)
         } else {
@@ -179,10 +205,11 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
         {
             return Err(GitError::UnsafePath(shown(new.path)));
         }
-        if !*replaces && !removed.contains(new.path) {
+        if !*replaces && !under && !removed.paths.contains(new.path) {
             let path = root.join(OsStr::from_bytes(new.path));
             match entry(root, new.path)? {
                 None => {}
+                Some(meta) if removed.holds(new.path, &meta) => {}
                 Some(meta) if meta.is_dir() => {
                     if !cleared(&path, new.path, &removed)? {
                         return Err(GitError::LocalChange(shown(new.path)));
@@ -195,6 +222,7 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
     }
 
     // Every check passed: remove, prune, then write.
+    let removed = removed.paths;
     let mut removals: Vec<&Vec<u8>> = removed.iter().collect();
     removals.sort_by_key(|path| std::cmp::Reverse(depth(path)));
     for path in removals {
@@ -230,6 +258,39 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
         write(root, &new, replaces, data.as_deref())?;
     }
     Ok(())
+}
+
+/// The paths the move removes, and the device and inode of each one's entry on disk.
+///
+/// A file system that ignores case finds a removed `README` at an added `readme`; the entry is
+/// the removed one when its device and inode are, and it is a directory or has one link only, so
+/// no other name of the tree shares it.
+struct Removed {
+    paths: BTreeSet<Vec<u8>>,
+    identities: BTreeSet<(u64, u64)>,
+}
+
+impl Removed {
+    fn new(paths: BTreeSet<Vec<u8>>) -> Removed {
+        Removed {
+            paths,
+            identities: BTreeSet::new(),
+        }
+    }
+
+    /// Record the entry of a removed path, unless another name may share it.
+    fn record(&mut self, meta: &std::fs::Metadata) {
+        if meta.is_dir() || meta.nlink() == 1 {
+            self.identities.insert((meta.dev(), meta.ino()));
+        }
+    }
+
+    /// Whether the entry `meta` at the tree path `path` is one the removals delete.
+    fn holds(&self, path: &[u8], meta: &std::fs::Metadata) -> bool {
+        self.paths.contains(path)
+            || ((meta.is_dir() || meta.nlink() == 1)
+                && self.identities.contains(&(meta.dev(), meta.ino())))
+    }
 }
 
 /// The ancestors of a tree path, shallowest first, without the root.
@@ -304,7 +365,7 @@ fn matches_old(root: &Path, old: &Side<'_>, data: Option<&[u8]>) -> Result<bool,
 /// Whether the removals and the pruning clear the directory `dir`, at the tree path `path`: it
 /// and each directory under it hold at least one removed path, and every other entry under it is
 /// a removed path. Links are never followed.
-fn cleared(dir: &Path, path: &[u8], removed: &BTreeSet<Vec<u8>>) -> Result<bool, GitError> {
+fn cleared(dir: &Path, path: &[u8], removed: &Removed) -> Result<bool, GitError> {
     let mut holds = false;
     let entries = std::fs::read_dir(dir).map_err(io(format!("cannot read {}", dir.display())))?;
     for child in entries {
@@ -312,13 +373,13 @@ fn cleared(dir: &Path, path: &[u8], removed: &BTreeSet<Vec<u8>>) -> Result<bool,
         let mut child_path = path.to_vec();
         child_path.push(b'/');
         child_path.extend_from_slice(child.file_name().as_bytes());
-        if removed.contains(&child_path) {
-            holds = true;
-            continue;
-        }
         let full = child.path();
         let meta = std::fs::symlink_metadata(&full)
             .map_err(io(format!("cannot read {}", full.display())))?;
+        if removed.holds(&child_path, &meta) {
+            holds = true;
+            continue;
+        }
         if !meta.is_dir() || !cleared(&full, &child_path, removed)? {
             return Ok(false);
         }
