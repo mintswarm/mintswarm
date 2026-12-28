@@ -867,6 +867,110 @@ fn assert_refused_early(outcome: &Outcome) {
     assert!(outcome.requests.is_empty(), "{:?}", outcome.summary());
 }
 
+/// A setup file in which [`REPO`] is the code repository and the locator of the source tracker
+/// `upstream`, whose target is the tracking decision tracker `home` on `acme/home`.
+fn source_setup_file(home: &Home) -> PathBuf {
+    let path = home.path().join("source-project-setup.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "project: widgets\n\
+             repositories:\n  - {{ repo_key: widgets, repo: {REPO}, work_branch: develop }}\n\
+             trackers:\n  - {{ tracker_key: home, repo: acme/home, mapping: default }}\n  \
+             - {{ tracker_key: upstream, repo: {REPO}, role: source, mapping: default, target: home }}\n\
+             locations:\n  definitions: {{ repo: {REPO}, ref: develop, path: \".mintswarm\" }}\n  \
+             settings: {{ repo: {REPO}, ref: develop, path: \".mintswarm\" }}\n\
+             memories: {{ backend: github-branch, repo: {REPO}, branch: mem }}\n\
+             decision_tracker: home\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn a_source_trackers_repository_is_refused_before_anything_is_minted() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let setup = source_setup_file(&home);
+    for request in [
+        land::Request {
+            setup: setup.clone(),
+            ..request(&home, &repository)
+        },
+        land::Request {
+            setup: setup.clone(),
+            ..judged_request(&home, &repository)
+        },
+        land::Request {
+            setup: setup.clone(),
+            repo: REPO.to_uppercase(),
+            ..request(&home, &repository)
+        },
+    ] {
+        let server = Responder::start().await;
+        let outcome = run(&home, &server, &request).await;
+        assert_refused_early(&outcome);
+        assert!(
+            outcome.stderr.contains("`upstream`"),
+            "stderr {:?}",
+            outcome.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_glossary_landing_on_a_source_trackers_repository_is_not_refused_by_its_role() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    let request = land::Request {
+        setup: source_setup_file(&home),
+        issue: None,
+        glossary: true,
+        dry_run: true,
+        ..request(&home, &repository)
+    };
+    let outcome = run(&home, &server, &request).await;
+    assert!(
+        !outcome.stderr.contains("source tracker"),
+        "stderr {:?}",
+        outcome.stderr
+    );
+    // It got past the setup and the config: its first request reached GitHub.
+    assert!(!outcome.requests.is_empty(), "{:?}", outcome.summary());
+}
+
+#[tokio::test]
+async fn a_source_tracker_elsewhere_does_not_stop_a_landing() {
+    let home = Home::new();
+    home.put_keeper();
+    let repository = repository();
+    let server = Responder::start().await;
+    script_passing(&server, SHA);
+    let setup = setup_file(&home);
+    let text = std::fs::read_to_string(&setup).unwrap().replace(
+        "mapping: default }\n",
+        "mapping: default }\n  \
+         - { tracker_key: upstream, repo: up/widgets, role: source, mapping: default, target: issues }\n",
+    );
+    let path = home.path().join("elsewhere-project-setup.yaml");
+    std::fs::write(&path, text).unwrap();
+    let request = land::Request {
+        setup: path,
+        dry_run: true,
+        ..request(&home, &repository)
+    };
+    let outcome = run(&home, &server, &request).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        format!("#{PR} at {SHA} passes every check; nothing merged (--dry-run)\n")
+    );
+}
+
 #[tokio::test]
 async fn every_usage_error_exits_2_with_nothing_minted() {
     let home = Home::new();

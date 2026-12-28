@@ -43,7 +43,9 @@
 //! refused (the kill switch), or reaching GitHub failed or GitHub refused. Exit 2 for a bad
 //! argument, an unusable setup file, a refused keeper or bee config, a `--base` naming no
 //! revision or no usable config, a keeper slug not in merge.apps, with `--judged` a config that
-//! gives no judged landing policy, and any other refusal before GitHub is reached. No token is
+//! gives no judged landing policy, outside `--glossary` a `--repo` that the setup names as a
+//! source tracker's repository (no issue, steer or landing decision record is read from a source
+//! tracker), and any other refusal before GitHub is reached. No token is
 //! ever printed.
 
 use std::ffi::OsString;
@@ -64,7 +66,9 @@ use mintswarm_core::keeper::landing_success::{OnWait, RestoreWait};
 use mintswarm_core::keeper::threads::Answered;
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::project::TrackerRole;
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, TokenError};
 use tokio::sync::mpsc;
@@ -149,6 +153,16 @@ enum CommandError {
     },
     #[error("the project setup {} names no repository {repo}", path.display())]
     NoRepository { path: PathBuf, repo: String },
+    #[error(
+        "the project setup {} names {repo} as the source tracker `{tracker}`: tool land reads no \
+         issue, steer or landing decision record from a source tracker",
+        path.display()
+    )]
+    SourceTracker {
+        path: PathBuf,
+        repo: String,
+        tracker: String,
+    },
     #[error(transparent)]
     Keeper(#[from] KeeperTrackerError),
     #[error("cannot read .mintswarm/config.yaml at '{base}' in {}", dir.display())]
@@ -404,7 +418,7 @@ async fn act(
     if !request.retry_delay.is_finite() || request.retry_delay < 0.0 {
         return Err(CommandError::Delay);
     }
-    let setup = repository_setup(request)?;
+    let setup = repository_setup(request, !request.glossary)?;
     let required_ci = setup.required_ci();
     let work_branch = setup.work_branch;
     let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
@@ -498,8 +512,10 @@ async fn act(
 }
 
 /// The setup of `--repo` in the setup file, with its work branch and required CI checks, the
-/// repository compared ignoring ASCII case.
-fn repository_setup(request: &Request) -> Result<ProjectSetup, CommandError> {
+/// repository compared ignoring ASCII case. When `reads_issue`, a `--repo` that is the locator
+/// of one of the record's GitHub source trackers, compared ignoring ASCII case, is refused: a
+/// source tracker's issues, steers and landing decision records are never read.
+fn repository_setup(request: &Request, reads_issue: bool) -> Result<ProjectSetup, CommandError> {
     let path = &request.setup;
     let text = std::fs::read_to_string(path).map_err(|source| CommandError::ReadSetup {
         path: path.clone(),
@@ -515,6 +531,19 @@ fn repository_setup(request: &Request) -> Result<ProjectSetup, CommandError> {
             path: path.clone(),
             source,
         })?;
+    if reads_issue
+        && let Some(source) = record.trackers().iter().find(|tracker| {
+            tracker.role == TrackerRole::Source
+                && tracker.kind == Host::Github
+                && tracker.locator.eq_ignore_ascii_case(&request.repo)
+        })
+    {
+        return Err(CommandError::SourceTracker {
+            path: path.clone(),
+            repo: request.repo.clone(),
+            tracker: source.tracker_key.to_string(),
+        });
+    }
     record
         .repositories()
         .iter()
