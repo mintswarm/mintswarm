@@ -1,6 +1,6 @@
 # Runner layout
 
-The runner directory is the directory a runner daemon, `mintswarm-runner run`, owns: its config, its identity, its local store, its socket and the git stores of the repositories it works on. This document describes the stores under `repos/`: which repositories get one, how they are keyed, and what a location that cannot have one does. The job tools socket under `run/` is in [job-tools.md](job-tools.md), and the answers that name the repositories are in the [runner protocol](runner-protocol.md).
+The runner directory is the directory a runner daemon, `mintswarm-runner run`, owns: its config, its identity, its local store, its socket and the git stores of the repositories it works on. This document describes the stores under `repos/`: which repositories get one, how they are keyed, and what a location that cannot have one does; and the [work roots](#work-roots) under `worktrees/`, where each work item's trees and files live. The job tools socket under `run/` is in [job-tools.md](job-tools.md), and the answers that name the repositories are in the [runner protocol](runner-protocol.md).
 
 ## Where it lives
 
@@ -8,7 +8,8 @@ The runner directory is the directory a runner daemon, `mintswarm-runner run`, o
 - [`crates/runner/src/exec/git/store.rs`](../../crates/runner/src/exec/git/store.rs): `GitStore::create` and `open`, which make and check one store, and `store_path`.
 - [`crates/runner/src/daemon/repo_stores.rs`](../../crates/runner/src/daemon/repo_stores.rs): `StoreTask`, the daemon's task that rebuilds the set at each adoption and fetches each location's ref.
 - [`crates/runner/src/exec/git/location.rs`](../../crates/runner/src/exec/git/location.rs): `GitLocationReader::through_stores`, which reads a location through the store of its repository.
-- [`crates/runner/src/exec/git/tests/repo_stores.rs`](../../crates/runner/src/exec/git/tests/repo_stores.rs), [`crates/runner/src/exec/git/tests/location.rs`](../../crates/runner/src/exec/git/tests/location.rs) and [`crates/runner/tests/daemon.rs`](../../crates/runner/tests/daemon.rs): the tests, on temporary runner directories, against a local TLS git server, and through the daemon.
+- [`crates/runner/src/exec/git/work_root.rs`](../../crates/runner/src/exec/git/work_root.rs): `WorkRoot`, with `create`, `remove` and `clone_tree`, `WorkName`, and beneath it `clone.rs`, the clone walk with `CloneMode` and `CloneReport`, and `move_tree.rs`, `move_tree`.
+- [`crates/runner/src/exec/git/tests/repo_stores.rs`](../../crates/runner/src/exec/git/tests/repo_stores.rs), [`crates/runner/src/exec/git/tests/location.rs`](../../crates/runner/src/exec/git/tests/location.rs), [`crates/runner/src/exec/git/tests/work_root.rs`](../../crates/runner/src/exec/git/tests/work_root.rs) and [`crates/runner/tests/daemon.rs`](../../crates/runner/tests/daemon.rs): the tests, on temporary runner directories, against a local TLS git server, and through the daemon.
 
 ## The stores
 
@@ -50,7 +51,37 @@ At each adoption, for each location that has a store, the store task requests an
 
 Stores are never deleted, displaced ones included.
 
+## Work roots
+
+A work root is `worktrees/<work>/` in the runner directory, and holds everything one work item makes:
+
+- `repos/<repo-key>/`: a writable tree of a commit of that repository;
+- `inputs/`, `outputs/`, `scratch/`, `harness/` and `tools/`, created empty.
+
+`<work>` is a name the caller gives, such as a job id, checked as one path component as a repo key is: never empty, never starting with `.`, and with no `/` or NUL. `WorkRoot::create` makes `worktrees/` with mode 0700 when it is missing, refuses a root that already exists, and builds the new root with mode 0700 and its directories with 0755 in a temporary sibling that it renames into place, so a failed create leaves nothing.
+
+`WorkRoot::clone_tree` fills an empty `repos/<repo-key>/` from the commit's read-only snapshot under `snapshots/<repo-key>/<commit>`, pinned in the runner's snapshot cache only while the walk runs. The walk never follows a symlink:
+
+- each regular file is cloned copy-on-write, with `fclonefileat` on Apple systems and `FICLONE` on Linux;
+- a clone the file system refuses (`ENOTSUP`, `EOPNOTSUPP`, `EXDEV`, `ENOTTY` or `EINVAL`) becomes a copy of that file, and any other failure empties `repos/<repo-key>/` again;
+- symlinks are recreated from their targets and gitlinks become empty directories;
+- files get mode 0644, or 0755 when executable, and directories 0755.
+
+The walk reports how many files it cloned and how many it copied, symlinks and gitlinks not counted, and returns the tree as a writable `Workspace` whose parent is the commit. `CloneMode::CopyOnly` copies every file without trying a clone.
+
+`move_tree` takes a writable tree to a later commit in place, by the diff between the two with renames off, and refuses a read-only tree. It checks every path the diff touches before its first write, so a refused move leaves the tree as it was:
+
+- every path must be a safe tree path, as a snapshot's are, and no new entry may lie under another new entry;
+- a path the move removes or replaces is refused as unsafe when a directory above it on disk is a symlink or anything but a directory, and as a local change when its type, executable bit, bytes or link target differ from the old commit's, or when it is a gitlink's directory that is not empty;
+- a path the move adds is refused as unsafe when a directory above it on disk is a symlink or a file the move does not remove. Under an entry the move removes, such as a symlink that becomes a directory, nothing more is looked up. Otherwise its own entry must be absent, removed by the move, or a directory that holds removed paths alone: it and each directory under it hold at least one, and its every other entry is one. Anything else there is a local change;
+- an entry on disk counts as removed when it is at a removed path, or when it has the device and inode of a removed path's entry and is a directory or has one link only. This is what a file system that ignores case shows when a commit renames `README` to `readme`. Each removed entry stands for one new name only, so a commit that keeps `README` as a symlink and adds `readme` is refused there as a local change. A commit that adds `README` and `readme` from nothing cannot be written on such a file system at all, by a move or by a snapshot.
+
+It then removes the removed paths deepest first, removes the directories that left empty, leaves first, and writes the new entries in path order with the clone's modes, replacing each file rather than writing through it, and sets the tree's parent to the new commit. Paths the diff does not touch keep their local changes.
+
+`WorkRoot::remove` removes the root and everything in it, making each directory writable first and never following a symlink; a missing root is not an error. The job loop that creates and removes roots is planned.
+
 ## Decisions
 
 - Locations come in `RegisterResponse` and `HelloAccepted`, and a location on a code repository's branch shares that repository's store, while a store of a separate repository is held but not listed: [#914, maintainer answers to q1 and q2](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8119728069).
 - The store per location repository, its derived key and the clash rule: [#914's approved decomposition](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8120591393), child `location-stores` ([#2366](https://github.com/mintswarm/mintswarm/issues/2366)).
+- Work roots under `worktrees/<work>/`, their trees cloned from snapshots with a copy as the fallback, moved in place and removed with the root: [#683's approved decomposition](https://github.com/mintswarm/mintswarm/issues/683#issuecomment-7234811895), child `work-roots` ([#689](https://github.com/mintswarm/mintswarm/issues/689)).
