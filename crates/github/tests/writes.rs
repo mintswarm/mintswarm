@@ -838,6 +838,7 @@ fn created_issue() -> CreatedIssue {
         url: "https://github.com/mintswarm/mintswarm/issues/601".to_owned(),
         type_name: Some("Task".to_owned()),
         labels: new_issue_labels(),
+        milestone: None,
     }
 }
 
@@ -849,12 +850,21 @@ fn creating(responder: &Responder) -> IssueWrites {
 }
 
 async fn create(client: &IssueWrites) -> Result<CreatedIssue, WriteError> {
+    create_in(client, None).await
+}
+
+/// Creates the test issue in the milestone numbered `milestone`, or in none.
+async fn create_in(
+    client: &IssueWrites,
+    milestone: Option<u64>,
+) -> Result<CreatedIssue, WriteError> {
     let labels = new_issue_labels();
     let issue = NewIssue {
         title: ISSUE_TITLE,
         body: ISSUE_BODY,
         labels: &labels,
         type_name: "Task",
+        milestone,
     };
     client
         .create_issue(&token(), &issue, &Login(CREATOR.to_owned()))
@@ -878,11 +888,41 @@ async fn an_issue_is_created_with_its_type_and_labels() {
     let requests = responder.requests();
     assert_eq!(methods(&requests), ["POST"]);
     assert_eq!(requests[0].path, ISSUES_PATH);
+    let sent = body(&requests[0]);
+    assert_eq!(
+        sent,
+        serde_json::json!({
+            "title": ISSUE_TITLE, "body": ISSUE_BODY,
+            "labels": ["mintswarm", "component:core"], "type": "Task",
+        })
+    );
+    assert!(sent.get("milestone").is_none(), "{sent}");
+}
+
+#[tokio::test]
+async fn an_issue_is_created_with_its_type_labels_and_milestone() {
+    let responder = Responder::start().await;
+    let mut reply = created_reply(601, ISSUE_TITLE, ISSUE_BODY);
+    reply["milestone"] =
+        serde_json::json!({ "id": 14_000_032, "number": 32, "title": "[MVP] Filing" });
+    responder.reply(201, reply.to_string());
+    let client = creating(&responder);
+    assert_eq!(
+        create_in(&client, Some(32)).await,
+        Ok(CreatedIssue {
+            milestone: Some(32),
+            ..created_issue()
+        })
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST"]);
+    assert_eq!(requests[0].path, ISSUES_PATH);
     assert_eq!(
         body(&requests[0]),
         serde_json::json!({
             "title": ISSUE_TITLE, "body": ISSUE_BODY,
             "labels": ["mintswarm", "component:core"], "type": "Task",
+            "milestone": 32,
         })
     );
 }

@@ -1,6 +1,7 @@
 //! Writes to issue content as an App's installation, design §6.3–§6.4: a `+1` reaction on a
 //! comment, a comment's edited body, an artifact created or its body updated, an issue created
-//! with its type and labels ([`IssueWrites::create_issue`]), an issue's assignees added or
+//! with its type, labels and an optional milestone ([`IssueWrites::create_issue`]), an issue's
+//! assignees added or
 //! removed, an issue's type set, an issue closed or reopened ([`IssueWrites::set_issue_state`]),
 //! and an issue's links added: a blocker
 //! ([`IssueWrites::add_blocked_by`]) and a sub-issue ([`IssueWrites::add_sub_issue`]).
@@ -128,7 +129,8 @@ fn state_body(state: IssueState) -> Value {
 /// again after 5 s and after 10 s more, three reads in all.
 pub const LISTING_WAITS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
 
-/// An issue to create: its title, body, labels and the name of its GitHub type.
+/// An issue to create: its title, body, labels, the name of its GitHub type, and an optional
+/// milestone number, sent only when set.
 #[derive(Clone, Copy, Debug)]
 pub struct NewIssue<'a> {
     pub title: &'a str,
@@ -136,6 +138,8 @@ pub struct NewIssue<'a> {
     pub labels: &'a [String],
     /// The name of the issue's GitHub type.
     pub type_name: &'a str,
+    /// The number of the milestone to put the issue in, `None` for none; sent only when set.
+    pub milestone: Option<u64>,
 }
 
 /// An issue as GitHub answered its create, or as the probe found it.
@@ -150,6 +154,8 @@ pub struct CreatedIssue {
     pub type_name: Option<String>,
     /// The names of the labels GitHub holds, in its order.
     pub labels: Vec<String>,
+    /// The number of the milestone GitHub holds, `None` when it holds none.
+    pub milestone: Option<u64>,
 }
 
 /// The artifacts of one issue that carry one name, as a paged list found them.
@@ -435,10 +441,11 @@ impl IssueWrites {
         Ok(())
     }
 
-    /// Creates the issue `issue` once, with its type and labels, as a create whose probe finds it
-    /// among the issues `creator` opened, and returns it as GitHub answers.
+    /// Creates the issue `issue` once, with its type, labels and optional milestone, as a create
+    /// whose probe finds it among the issues `creator` opened, and returns it as GitHub answers.
     ///
-    /// The POST to `issues` sends the title, the body, the labels and the type's name. After an
+    /// The POST to `issues` sends the title, the body, the labels and the type's name, and the
+    /// milestone's number only when it is set. After an
     /// attempt that may have landed, the probe lists
     /// `issues?creator=<creator>&state=all&sort=created&direction=desc`, one page of
     /// [`PER_PAGE`]: exactly one issue with the title and the body sent is the landed attempt,
@@ -447,8 +454,9 @@ impl IssueWrites {
     /// never sent again and the call ends in [`WriteError::Exhausted`]. A 403 that is not a rate
     /// limit is [`WriteError::Refused`]. Each attempt takes a grant.
     ///
-    /// GitHub drops a type or a label it cannot set without an error, so the caller compares the
-    /// answer's [`CreatedIssue::type_name`] and [`CreatedIssue::labels`] with what it sent.
+    /// GitHub drops a type, a label or a milestone it cannot set without an error, so the caller
+    /// compares the answer's [`CreatedIssue::type_name`], [`CreatedIssue::labels`] and
+    /// [`CreatedIssue::milestone`] with what it sent.
     pub async fn create_issue(
         &self,
         token: &Token,
@@ -456,12 +464,15 @@ impl IssueWrites {
         creator: &Login,
     ) -> Result<CreatedIssue, WriteError> {
         let path = format!("{}/issues", self.repo_path());
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "title": issue.title,
             "body": issue.body,
             "labels": issue.labels,
             "type": issue.type_name,
         });
+        if let Some(milestone) = issue.milestone {
+            body["milestone"] = Value::from(milestone);
+        }
         let (title, text) = (issue.title, issue.body);
         self.limiter
             .first_grant(self.rest.total(), "POST", &path)
@@ -812,9 +823,14 @@ fn artifact_of(value: &Value, reply: &Reply) -> Result<Artifact, WriteError> {
     })
 }
 
-/// The issue a create answers with, or a listing entry: its number, id, URL, type and labels;
-/// `None` when any of them is missing or of another shape.
+/// The issue a create answers with, or a listing entry: its number, id, URL, type, labels and
+/// milestone; `None` when any of them but the type and the milestone is missing, or any is of
+/// another shape.
 fn created_issue(value: &Value) -> Option<CreatedIssue> {
+    let milestone = match value.get("milestone") {
+        None | Some(Value::Null) => None,
+        Some(milestone) => Some(milestone.get("number")?.as_u64()?),
+    };
     let type_name = match value.get("type") {
         None | Some(Value::Null) => None,
         Some(kind) => Some(kind.get("name")?.as_str()?.to_owned()),
@@ -834,6 +850,7 @@ fn created_issue(value: &Value) -> Option<CreatedIssue> {
         url: value.get("html_url")?.as_str()?.to_owned(),
         type_name,
         labels,
+        milestone,
     })
 }
 
