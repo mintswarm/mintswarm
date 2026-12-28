@@ -47,7 +47,9 @@
 //! providers it serves, the token login provider among them, the login and session RPCs, and the
 //! session check every guarded handler calls first. [`app_keys`] reads the bee's and the
 //! keeper's private keys from the SecretStore entries `apps` names, and builds their token
-//! clients from them.
+//! clients from them. [`trust_permissions`] is intake trust's collaborator permission cache: a
+//! person's permission on a project's tracker, read with the tracker's installation token and
+//! kept for 15 minutes.
 
 pub mod action_endpoints;
 mod api_write;
@@ -95,5 +97,6 @@ pub mod state_sync;
 pub mod store;
 pub mod testing;
 pub mod tracker;
+pub mod trust_permissions;
 pub mod warnings;
 pub mod watch;
