@@ -13,7 +13,8 @@
 //! [`load`] is the pipeline loader: it checks a project's documents and their imported pipeline
 //! packs in numbered phases over one intermediate representation. [`schema`] compiles a custom
 //! kind's JSON Schema 2020-12 frontmatter schema, never retrieving a reference, and validates
-//! frontmatter values against it. [`testing`], behind the
+//! frontmatter values against it. [`ahead`] walks a compiled program from a run's active frames
+//! for an agent call still ahead ([`agent_call_ahead`]). [`testing`], behind the
 //! `test-fixtures` feature, simulates a call list's loop counters for tests.
 
 use std::fmt;
@@ -108,6 +109,7 @@ macro_rules! string_form {
 
 pub mod action;
 pub mod agent;
+pub mod ahead;
 pub mod builtins;
 pub mod call;
 pub mod check;
@@ -127,6 +129,7 @@ pub use action::{
     ParamDecl, StatusKey, StatusMap, Who, WorkState,
 };
 pub use agent::{Agent, CustomKind, FrontmatterDecl, KindFormat};
+pub use ahead::{ActiveFrame, agent_call_ahead};
 pub use call::{CallSite, Chain, ChainEntry, Reset, RoundsEntry, TimeoutStep};
 pub use check::{CheckConclusion, CheckName, CheckSpec};
 pub use document::{
