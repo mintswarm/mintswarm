@@ -42,6 +42,8 @@ const TABLES: &[(&str, &[&str])] = &[
             "outcome",
             "output_sha256",
             "transcript_blob",
+            "boot_id",
+            "leader_started",
         ],
     ),
     (
@@ -295,4 +297,36 @@ fn the_outbox_refuses_an_unknown_state() {
         [],
     );
     assert!(inserted.is_err());
+}
+
+#[test]
+fn an_attempt_at_version_4_gains_empty_group_columns() {
+    let (_tmp, runner_dir) = fresh_runner_dir();
+    drop(open(&runner_dir, OutboxMode::Live).unwrap());
+    let database = runner_dir.join("runner.sqlite");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", database.display()));
+    }
+    let conn = Connection::open(&database).unwrap();
+    for script in &MIGRATIONS[..4] {
+        conn.execute_batch(script).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 4).unwrap();
+    conn.execute(
+        "INSERT INTO attempts (attempt_id, job_id, pgid) VALUES ('a-1', 'job-1', 42)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let store = open(&runner_dir, OutboxMode::Live).unwrap();
+    let row: (i64, Option<String>, Option<String>) = store
+        .conn
+        .query_row(
+            "SELECT pgid, boot_id, leader_started FROM attempts WHERE attempt_id = 'a-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (42, None, None));
+    assert_eq!(SCHEMA_VERSION, 5);
 }

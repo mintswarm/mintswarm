@@ -1,5 +1,6 @@
 //! Tests of the runner's local store: the runner directory, its lock and opening it.
 
+mod attempts;
 mod blobs;
 mod leases;
 mod link_outbox;
