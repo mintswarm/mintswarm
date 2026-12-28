@@ -1635,6 +1635,7 @@ fn a_refusing_rule_changes_nothing() {
             assessment: false,
             timeouts: Vec::new(),
             timeout: None,
+            wait: None,
         },
         attempts: 0,
     });

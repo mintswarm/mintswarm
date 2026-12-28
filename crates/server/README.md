@@ -373,10 +373,11 @@ mintswarm-server check --config .mintswarm/config.yaml \
   --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md \
   --stage-result-schema api/schemas/runner/v1/stage_result.schema.json \
   --frontmatter-schemas api/schemas/runner/v1/frontmatter \
-  --data-schemas api/schemas/runner/v1/data --openapi api/openapi
+  --data-schemas api/schemas/runner/v1/data --openapi api/openapi \
+  --project-setup .mintswarm/dogfood/project-setup.yaml
 ```
 
-Each flag names one file, or for `--frontmatter-schemas`, `--data-schemas` and `--openapi` one directory, and runs its own check, which reads only that path; at least one is required.
+Each flag names one file, or for `--frontmatter-schemas`, `--data-schemas` and `--openapi` one directory, and runs its own check, which reads only that path, except that `--project-setup` also reads the `--config` and `--keeper-manifest` files, which it requires; at least one is required.
 
 | Flag | The file must |
 | --- | --- |
@@ -388,6 +389,7 @@ Each flag names one file, or for `--frontmatter-schemas`, `--data-schemas` and `
 | `--frontmatter-schemas` | hold, as a directory, one `<kind>.schema.json` per artefact kind with frontmatter, each byte for byte the schema the descriptors generate, and no other `*.schema.json` |
 | `--data-schemas` | hold, as a directory, one `<data_kind>.schema.json` per data shape, a message carrying the `data_kind` option, each byte for byte the schema the descriptors generate, and no other `*.schema.json` |
 | `--openapi` | hold, as a directory, `mintswarm.control.v1.openapi.json`, byte for byte the OpenAPI document of the `mintswarm.control.v1` routes the descriptors generate, and no other `*.json` |
+| `--project-setup` | load as a project setup, with `--config` and `--keeper-manifest` beside it, and give every code repository its repository settings document `repository-settings/<repo-key>.yaml` once the `--config` file, served as the `config.yaml` of both of the setup's locations, is loaded through the transitional split with the pair of the `--keeper-manifest` `name` and the keeper role |
 
 Each finding is one line on stdout, `<flag>: <message>`, and the run exits 1. With no finding it prints nothing and exits 0. A file that cannot be read, a text input that is not UTF-8, or a schema or an OpenAPI document that does not generate exits 2 with the reason on stderr, as do usage errors.
 
@@ -414,12 +416,13 @@ stdout carries the token and a newline, nothing else, so callers capture it into
 ## Posting a comment as the keeper
 
 ```sh
-mintswarm-server comment --repo OWNER/NAME --issue N --body-file PATH [--marker steer] [--key KEY] [--external]
+mintswarm-server comment --repo OWNER/NAME (--config PATH | --project-setup PATH) --issue N --body-file PATH [--marker steer] [--key KEY] [--external]
 ```
 
 `comment` posts the body file's text as one comment on an issue or a pull request as the keeper, the control plane's App, and prints the comment's URL.
 
 - `--repo OWNER/NAME`: the repository.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `--issue N`: the issue's number, 1 or more. A pull request's comments are its issue's, so a PR number is passed as `--issue`.
 - `--body-file PATH`: the comment's body, UTF-8 and not blank, posted as it is.
 - `--marker steer`: opens the body with the line `<!-- mintswarm: steer -->` and a newline, unless the body's first line, trimmed, already is it, so the line is never doubled. Approval records already carry their own marker lines and are posted without `--marker`.
@@ -433,7 +436,7 @@ A body with a key line, such as a decision record's `<!-- mintswarm: answer <id>
 stdout carries the comment's URL and a newline, nothing else. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: the comment was posted, and its URL is on stdout.
-- `2`: refused before GitHub is reached: a bad argument, a body file that cannot be read, is not UTF-8 or is blank, a body the marker guard refuses under `--external`, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, a body file that cannot be read, is not UTF-8 or is blank, a body the marker guard refuses under `--external`, records that refuse the repository as [the record options](#the-record-options) say, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
 - `1`: a failure while reaching GitHub or answered by it, such as a request whose retries ran out or an error status, or an attempt that may have landed and could not be confirmed. Nothing is on stdout, and one `mintswarm-server comment: ` line on stderr says why.
 
 Two exit-1 lines say the comment was posted and give its URL. A comment by another login than the keeper's means the config's slug does not match the App that posted it, so the config needs fixing. A URL that could not be written to stdout means only the output was lost. Do not post the comment again after either.
@@ -596,11 +599,11 @@ The keeper's App config is checked as `comment` checks it. The project config is
 ## Assigning and releasing an issue's owner as the keeper
 
 ```sh
-mintswarm-server assign --repo OWNER/NAME [--base COMMIT] N REASON
-mintswarm-server release --repo OWNER/NAME N REASON
+mintswarm-server assign --repo OWNER/NAME (--config PATH | --project-setup PATH) [--base COMMIT] N REASON
+mintswarm-server release --repo OWNER/NAME (--config PATH | --project-setup PATH) N REASON
 ```
 
-`assign` assigns issue `N` to the people it waits on, as the keeper, and prints their logins. `release` removes the assignments the plane made on it. `N` is the issue's number, 1 or more, and `REASON` is one of the eight assignment reasons:
+`assign` assigns issue `N` to the people it waits on, as the keeper, and prints their logins. `release` removes the assignments the plane made on it. Both check `--repo` against the project records `--config` or `--project-setup` gives, exactly one of them, before anything is sent ([the record options](#the-record-options)). `N` is the issue's number, 1 or more, and `REASON` is one of the eight assignment reasons:
 
 - `plan`, `design`, `decomposition`, `needs_input`, `external_steps` and `escalation` wait on the issue's owner. `assign` assigns the issue's author, or for a bot-filed issue the author of the nearest ancestor up its parent chain that a person filed, the same owner the approvals evaluator assigns. An issue with neither is unowned, and `assign` assigns its root code owners: the individual logins of the last CODEOWNERS rule whose pattern covers every path (`*`, `**` or `/**`), read at `--base`, a full commit id, with teams, e-mail owners and bots left out. A login already assigned is not assigned again.
 - `pr` and `merge` wait on the code owners `#358` chooses, which does not exist yet. `assign` refuses them before any key is read or request sent.
@@ -611,8 +614,19 @@ The keeper's App config is found and checked as for [`comment`](#posting-a-comme
 On success `assign` prints each login assigned and a newline on stdout, and `release` prints nothing. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: done; for `assign`, the logins assigned are on stdout.
-- `2`: refused before GitHub is reached: a bad argument, a `--base` that is not a full commit id among them, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, a `--base` that is not a full commit id among them, `assign` with `pr` or `merge` (the line names `#358` and says nothing was sent), records that refuse the repository as [the record options](#the-record-options) say, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server assign: ` or `mintswarm-server release: ` line on stderr says why.
 - `1`: anything else: a failure while reaching GitHub or answered by it; an unowned issue without `--base`, whose line names the issue, says no one was assigned and that `--base` is needed; an unowned issue whose CODEOWNERS at `--base` names no root code owners, whose line names the issue and says no one was assigned; an unowned issue with a `--base` GitHub does not show, whose line names the commit; an owner walk that loops or ends at a login that is not valid; GitHub leaving an assignee unchanged, as it does for a login it cannot assign; or a login that could not be written to stdout after the assignment. Nothing is on stdout, and one line on stderr says why.
+
+## The record options
+
+`assign`, `release` and `comment` write to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). They take exactly one of two options; giving both is a usage error, exit 2:
+
+- `--project-setup PATH`: one project setup file, such as `.mintswarm/dogfood/project-setup.yaml`, read as `load_project_setup` reads it, and its project record.
+- `--config PATH`: the plane's `mintswarm.yaml`: the `projects` it holds, and the trackers its `database` holds in `project_trackers`, each with its role. The store is read once, waiting at most 30 s for the connection and the answer.
+
+`--repo` is matched, ignoring ASCII case, against the locators of the records' GitHub trackers, and the write handle is taken from that project's handle registry by the tracker's key. A tracker the records name as a source is refused with its key, as is a locator the config and the store name with different roles. A repository the records name only as a code repository, such as the one a pull request is in, is written as one.
+
+Each of these exits 2 with nothing sent and one line on stderr: neither option given; a file that cannot be read or does not load; a config whose `database` is not a connection string, or whose store cannot be reached; a repository the records do not name; and a source tracker's repository, whose line names the tracker's key.
 
 ## Requesting review as the keeper
 

@@ -228,8 +228,8 @@ impl<'a> Endings<'a> {
     /// owns to its call's frame ([`Endings::end_interaction`]).
     ///
     /// An escalation, a `cancelled` interaction and a human call of a rewind chain that block it
-    /// stay. A job deleted twice keeps one deletion, and `deadline` wins over `withdrawn`. A human
-    /// call that a status has left a timeout chain of, as its live job or the plan marks it, is
+    /// stay. A job deleted twice keeps one deletion, and `deadline` wins over `withdrawn`. A
+    /// waiting call, a human call or an event wait, that a status has left a timeout chain of, as its live job or the plan marks it, is
     /// deleted as `deadline` whatever `reason` says, and so is one deleted as what blocks it.
     pub fn end_job(
         &self,

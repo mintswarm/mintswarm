@@ -21,6 +21,7 @@ use mintswarm_core::state_sync::queue::{Entry, Evaluator};
 use mintswarm_core::state_sync::report;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::{Outcome, Settings};
+use mintswarm_core::testing::handles::{tracker_key, tracking_handles};
 use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::watch::{Normalised, WEBHOOK_KIND};
 use mintswarm_domain::field::{
@@ -209,14 +210,19 @@ fn plane(fake: FakeTracker, status: StatusMode) -> Plane {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink_lines = Arc::clone(&lines);
     let blobs = Arc::new(MemoryBlobs::new());
-    let evaluator = Evaluator::new(Arc::clone(&fake), blobs, settings(status))
-        .with_approvals()
-        .with_sink(Arc::new(move |line: &str| {
-            sink_lines
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str(line).unwrap());
-        }));
+    let evaluator = Evaluator::new(
+        tracking_handles(Arc::clone(&fake)),
+        tracker_key(),
+        blobs,
+        settings(status),
+    )
+    .with_approvals()
+    .with_sink(Arc::new(move |line: &str| {
+        sink_lines
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(line).unwrap());
+    }));
     Plane {
         fake,
         evaluator,
@@ -290,7 +296,11 @@ impl Plane {
         while !self.jobs.is_empty() {
             let (issue, payload, attempts) = self.jobs.remove(0);
             let decoded = Entry::from_payload(&payload, now);
-            let evaluated = self.evaluator.run(issue.clone(), &decoded.entry).await;
+            let evaluated = self
+                .evaluator
+                .run(issue.clone(), &decoded.entry)
+                .await
+                .expect("the tracker is tracking");
             for (blocked, entry) in evaluated.fan_out {
                 self.plan(blocked, &entry);
             }

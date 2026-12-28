@@ -9,7 +9,13 @@
 //!   work-item DAG, the code repositories' pull listing and the projects' admission settings; a
 //!   job of a project not loaded yet fails its attempt and is retried.
 //! - [`load_projects`] reads the id of each project whose trust loop has loaded its settings,
-//!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], sets its
+//!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], and its
+//!   handle registry ([`TrackerHandles`]) from its record's trackers: a handle for each GitHub
+//!   tracker, the decision tracker's the one just built, and every tracker's role kept whether
+//!   or not its handle was built, a failed build of any other tracker leaving that handle out
+//!   with a `handle_off` line. The evaluators and the effect entry take their write handle from
+//!   the registry by the decision tracker's key on every run, and the sweep and the priority
+//!   reads take it from [`TrackerHandles::tracking`] once. It sets its
 //!   effect, sweep and commit entries in the tables, and, with `tracker.state`, its evaluators and
 //!   hand-off, says so with a `loaded` line, and plans its start sweep. A project whose settings
 //!   hold no `tracker.state` gets one `off` line and a reconcile-only hand-off
@@ -78,15 +84,16 @@ use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
+use mintswarm_core::tracker::handles::TrackerHandles;
 use mintswarm_core::tracker::{BlockersListing, CheckRunPosts, ReadFailure};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, PlaneEvents, ProjectAdmission,
     ProjectSenders, WatchLog, appender,
 };
-use mintswarm_domain::hosting::RepoReads;
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::hosting::{Host, RepoReads};
+use mintswarm_domain::ids::{IssueNumber, ProjectId, TrackerKey};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{ProjectRecord, Tracker};
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, FieldHistory,
     Fields, Issues, LabelHistory, Links, Login, Reactions, Statuses, TrackerBase,
@@ -460,6 +467,10 @@ pub struct Tracked {
     /// The project's code repositories hosted on GitHub, `owner/name`, as
     /// [`crate::serve::code_repositories`] gives them.
     pub code_repositories: Vec<String>,
+    /// The key of the project's decision tracker, whose locator is `repository`.
+    pub decision_tracker: TrackerKey,
+    /// The project's trackers, each with its role, which its handle registry is built from.
+    pub trackers: Vec<Tracker>,
 }
 
 /// What [`load_projects`] needs beside the loaded-project channel.
@@ -588,8 +599,8 @@ pub async fn load_projects_after<P, S>(
 /// Builds the state-sync of each project whose id `loaded` gives, until the channel closes.
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
-/// builder, and sets its effect entry, sweep (over its code repositories), commit entry and swept
-/// entry in the tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
+/// builder, builds its handle registry from its trackers as the module says, and sets its effect
+/// entry, sweep (over its code repositories), commit entry and swept entry in the tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
 /// keeper's skipped poster with the built bee logins, and a `skipped_poster_off` line when there
 /// are none, and the keeper's plane events appended through [`Tables::plane_events`] when it is
 /// set) and hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
@@ -644,6 +655,8 @@ pub async fn load_projects<P>(
             work_branch,
             required_ci,
             code_repositories,
+            decision_tracker,
+            trackers,
         }) = setup.repositories.get(&project)
         else {
             off("the project tracks no GitHub repository".to_owned());
@@ -668,11 +681,38 @@ pub async fn load_projects<P>(
                 continue;
             }
         };
+        let handles = Arc::new(TrackerHandles::from_trackers(trackers, |tracker| {
+            if &tracker.tracker_key == decision_tracker {
+                return Some(Arc::clone(&built.tracker));
+            }
+            if tracker.kind != Host::Github {
+                return None;
+            }
+            match setup.builder.build(&tracker.locator, &settings) {
+                Ok(other) => Some(other.tracker),
+                Err(error) => {
+                    report(&Report::StateSync {
+                        project: project.0.clone(),
+                        event: "handle_off",
+                        error: Some(format!("the tracker `{}`: {error}", tracker.tracker_key)),
+                    });
+                    None
+                }
+            }
+        }));
+        let decision = match handles.tracking(decision_tracker) {
+            Ok(decision) => decision,
+            Err(error) => {
+                reconcile_only(error.to_string());
+                continue;
+            }
+        };
         let tables = &setup.tables;
         tables.effects.set(
             &project,
             EffectProject {
-                tracker: Arc::clone(&built.tracker),
+                trackers: Arc::clone(&handles),
+                tracker_key: decision_tracker.clone(),
                 state: settings.state.clone(),
             },
         );
@@ -680,7 +720,7 @@ pub async fn load_projects<P>(
             &project,
             SweepProject {
                 repository: repository.clone(),
-                listing: Arc::clone(&built.tracker),
+                listing: Arc::clone(&decision),
                 store: Arc::clone(&built.store),
                 trust: settings.trust.clone(),
                 code_repositories: code_repositories.clone(),
@@ -691,21 +731,15 @@ pub async fn load_projects<P>(
             .commits
             .set(&project, (repository.clone(), Arc::clone(&built.store)));
         tables.swept.set(&project, ());
-        start_priority_reads(
-            &setup,
-            &project,
-            repository,
-            Arc::clone(&built.tracker),
-            &report,
-        )
-        .await;
+        start_priority_reads(&setup, &project, repository, decision, &report).await;
         let Some(state) = settings.state.clone() else {
             reconcile_only("tracker.state is absent".to_owned());
             start_sweep(&setup, &project, &report).await;
             continue;
         };
         let evaluator = Evaluator::new(
-            Arc::clone(&built.tracker),
+            handles,
+            decision_tracker.clone(),
             built.blobs,
             Settings {
                 repository: repository.clone(),

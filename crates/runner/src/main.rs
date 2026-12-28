@@ -32,6 +32,7 @@ use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::ancestor_decisions;
 use mintswarm_runner::tool::dependencies::{new_packages, prefetch, screen};
 use mintswarm_runner::tool::field;
+use mintswarm_runner::tool::issue;
 use mintswarm_runner::tool::keep_round;
 use mintswarm_runner::tool::landing_decision;
 use mintswarm_runner::tool::landing_facts;
@@ -433,6 +434,18 @@ enum Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
+    /// File one issue as the bee, once for an idempotency key: prints `N URL`, exits 0 when it
+    /// filed the issue and 3 when one of the bee's issues already carried the key
+    #[command(
+        name = "issue",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool issue --worktree DIR file --title TEXT --body-file FILE --key KEY --base COMMIT --repo OWNER/NAME [--kind design|plan|implementation|goal|idea] [--labels A,B] [--components X,Y] [--milestone N] [--fields FILE] [--closed completed|not_planned|duplicate] [--duplicate-of N] [--since YYYY-MM-DDTHH:MM:SSZ]"
+    )]
+    Issue {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
     /// Say whether an issue is eligible for work and write the text judged: it carries a trusted
     /// label that a trusted actor set, by the config at the base, and only trusted actors edited
     /// its title and body since; with --parent-text, judge and write its parent's text too. Exits
@@ -588,21 +601,24 @@ enum Tool {
     },
     /// Append one fact, as JSON from --json or stdin, to the fact journal and print its id
     /// (append, with --repo --issue --base filling its item from the issue), write a stage run's
-    /// spans from its transcript (end), record a decision's request and wait (request), the
-    /// decision taken and its human wait span (decision), or an item's root span (root)
+    /// spans from its transcript (end), write reconstructed stage runs for the transcripts of runs
+    /// with no end (sweep, which reads MSW_TOKEN too), record a decision's request and wait
+    /// (request), the decision taken and its human wait span (decision), or an item's root span
+    /// (root)
     #[command(
         name = "fact",
         disable_help_flag = true,
         override_usage = "mintswarm-runner tool fact append [--json TEXT]\n       \
                           mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT]\n       \
                           mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH\n       \
+                          mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME --base COMMIT [--since DATE]\n       \
                           mintswarm-runner tool fact request --repo OWNER/NAME --issue N --kind K --stage S [--stage S ...] [--url U] [--time RFC3339] [--where github|session]\n       \
                           mintswarm-runner tool fact decision --repo OWNER/NAME --issue N --kind K --stage S [--stage S ...] [--url U] [--request-url R] --time RFC3339 --actor-kind A --actor LOGIN --verdict V [--where github|session]\n       \
                           mintswarm-runner tool fact --worktree DIR root --repo OWNER/NAME --issue N --base COMMIT --outcome merged|decomposed|closed --end RFC3339 [--landed-by PR] [--require-kind KIND]"
     )]
     Fact {
-        /// `append ...`, `end ...`, `request ...`, `decision ...` or `root ...`, checked by the
-        /// tool itself
+        /// `append ...`, `end ...`, `sweep ...`, `request ...`, `decision ...` or `root ...`,
+        /// checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1212,6 +1228,19 @@ fn main() -> ExitCode {
                 &mut io::stderr(),
             )
         }
+        Command::Tool(Tool::Issue { .. }) => {
+            // 0 filed, 3 found, 1 a failure once requests started, 2 unusable input
+            let (argv, worktree) = or_exit!(worker("issue"));
+            let code = issue::run(
+                &argv,
+                &worktree,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr(),
+            );
+            return ExitCode::from(code);
+        }
         Command::Tool(Tool::IntakeTrust { .. }) => {
             let (argv, worktree) = or_exit!(worker("intake-trust"));
             intake_trust::run(
@@ -1348,8 +1377,8 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Fact { .. }) => {
-            // end, root and append --repo require --worktree and the others refuse it, so the
-            // tool decides
+            // end, sweep, root and append --repo require --worktree and the others refuse it, so
+            // the tool decides
             let (argv, worktree) = or_exit!(split_worktree("fact"));
             let home = std::env::var_os("HOME");
             let journal =

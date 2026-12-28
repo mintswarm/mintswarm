@@ -17,6 +17,10 @@
 //! formatter-only entry points: they read and check `pipeline.gates.format` of its one home
 //! document alone. A loaded project config gives each code repository's checked
 //! config as a [`RepoView`], and [`TrackerMapping`] types a mapping's sections.
+//! [`role_installation`] resolves an App role for a code repository through the project's
+//! installation of that role on the repository's account, [`unresolved_roles`] returns each App
+//! role a loaded config's actions name that resolves to nothing as an [`UnresolvedRole`], and
+//! [`missing_repository_settings`] the code repositories with no repository settings document.
 //!
 //! [`read_definitions`] and [`read_packs`] read a definitions directory and a directory of
 //! pipeline packs into the pipeline loader's input. [`LoadContextFromConfig`] and
@@ -36,6 +40,7 @@
 //! it, and the repository config is then checked as the dogfood floors check it.
 
 mod activity;
+mod app_roles;
 mod cla;
 mod disk;
 mod documents;
@@ -61,6 +66,9 @@ mod yaml;
 use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
+pub use app_roles::{
+    UnresolvedRole, missing_repository_settings, role_installation, unresolved_roles,
+};
 pub use cla::{Cla, ClaVersion, document_holds_line};
 pub use disk::{DiskError, list_disk};
 pub use documents::{

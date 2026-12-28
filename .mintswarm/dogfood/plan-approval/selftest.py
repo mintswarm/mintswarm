@@ -258,6 +258,15 @@ Checks:
   record, a screen record given twice or with an empty value, a missing
   `yq` and a record path that is a directory exit 2, print nothing
   to stdout and leave no record, even a stale one;
+- decision record errors, under both implementations, each exit 2 with
+  nothing on stdout, exactly one stderr line and no `.decision.*` file
+  left: a record path that is a directory, and read-only outputs with a
+  stale record, are `cannot delete the stale record
+  .mintswarm/job/outputs/decision.json` after the prefix, the directory
+  kept empty and the stale record's bytes unchanged; read-only outputs
+  without one are `cannot write the record
+  .mintswarm/job/outputs/decision.json`, with no record; the read-only
+  cases are skipped as root;
 - decision and the screen: in `shadow` mode a two-package record gives a
   `dependency-screen` hit and, right after the Floor row, one Package row
   per declared package with its version, status, disqualifiers (advisory
@@ -303,21 +312,47 @@ Checks:
   mode, a missing or non-UTF-8 file in either mode, and in `plan` mode a
   plan without frontmatter or with only a prose `## Size`, without a size
   or a footprint (failed too), with a lower-case or unknown size or four
-  reasons, and an analysis exit 2 with nothing on stdout; and the clean
-  base sized 4XL in its frontmatter is clean on every floor rule;
+  reasons, and an analysis exit 2 with nothing on stdout, and so do a
+  directory, `--help`, a plan whose estimated_lines is below its
+  production_lines and a complete plan with a footprint but no size; and
+  the clean base sized 4XL in its frontmatter is clean on every floor rule;
+- size parity, under both implementations: `$MSW_RUST_BIN tool size` runs
+  beside size.py on every failing input above, the exit-2 inputs and the
+  exit-1 analyses, and both give the same exit code, the same stdout and
+  the same stderr once `size.py: ` and `size: ` are dropped and each
+  tool's usage line is one placeholder; the missing file, the directory,
+  the not UTF-8 plan and the CRLF analysis give their exact lines (`no
+  such file`, `read failed`, `not UTF-8 text`, `the document does not
+  open with a --- line`);
+- size runner reasons: with MSW_RUST_BIN at a sandbox stub runner that
+  exits 1 with no stderr, prints `x` or prints `[]`, size.py prints exactly
+  `unusable size: ` and the reason (exit 1) in analysis mode, and
+  `size.py: the plan's frontmatter is not usable: ` and the reason (exit 2)
+  in plan mode: `the runner gave no reason`, `the runner printed no JSON`,
+  `the runner printed no JSON object`; no size.py line of these runs or
+  of the parity runs names the frontmatter as not usable twice;
+- crash lines, under both implementations: decision.py and size.py,
+  loaded in-process with `run` raising a RuntimeError and decision.py's
+  record in the sandbox, return 2 and print exactly
+  `decision.py: internal error: unexpected RuntimeError` or
+  `size.py: internal error: unexpected RuntimeError`, without the
+  exception's text;
 - standard library: every import of floor.py, decision.py, size.py and
   selftest.py is in the standard library.
-- source: floor.py's source has no `{exc}`, `{exc!`, `exc.msg`,
-  `str(exc)` or `.stderr.decode`, so no exception's text or program's
-  error output reaches what it prints.
+- source: floor.py's and decision.py's sources have no `{exc}`, `{exc!`,
+  `exc.msg`, `str(exc)` or `.stderr.decode`, so no exception's text or
+  program's error output reaches what they print; size.py's has none but
+  `.stderr.decode`, which passes on only the runner's own line.
 
 Prints one `ok` or `FAIL` line per check and exits 0 only when all passed.
 """
 
 import ast
+import contextlib
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -3889,23 +3924,47 @@ def check_decision_unusable(sb: Sandbox, d: Decider) -> None:
             f"exit {proc.returncode}: {proc.stderr.strip()}",
         )
 
+    outputs = record.parent
+    stale = f"{DECISION_PREFIX}cannot delete the stale record {RECORD}"
+    unwritten = f"{DECISION_PREFIX}cannot write the record {RECORD}"
+
+    def exact_line(name: str, proc, line: str, kept: bool) -> None:
+        T.check(
+            f"decision {name}: exit 2, nothing on stdout, exactly {line!r}, no temporary record left",
+            proc.returncode == 2
+            and proc.stdout == ""
+            and proc.stderr.splitlines() == [line]
+            and kept
+            and not list(outputs.glob(".decision.*")),
+            f"exit {proc.returncode}, stdout {proc.stdout!r}: {proc.stderr.strip()}",
+        )
+
     record.unlink(missing_ok=True)
     record.mkdir()
     try:
         proc = sb.exec(args(), script=DECISION)
-        T.check(
-            "decision record a directory: exit 2, one-line error, no record written",
-            proc.returncode == 2
-            and len(proc.stderr.strip().splitlines()) == 1
-            and "Traceback" not in proc.stderr
-            and record.is_dir()
-            and not any(record.iterdir())
-            and not list(record.parent.glob(".decision.*"))
-            and proc.stdout == "",
-            f"exit {proc.returncode}: {proc.stderr.strip()}",
-        )
+        exact_line("record a directory", proc, stale, record.is_dir() and not any(record.iterdir()))
     finally:
         shutil.rmtree(record, ignore_errors=True)
+
+    if os.geteuid() == 0:
+        print("ok   decision record errors: read-only outputs skipped, running as root")
+        return
+    held = b'{"stale": true}\n'
+    record.write_bytes(held)
+    outputs.chmod(0o555)
+    try:
+        proc = sb.exec(args(), script=DECISION)
+        exact_line("read-only outputs, stale record", proc, stale, record.read_bytes() == held)
+    finally:
+        outputs.chmod(0o755)
+    record.unlink()
+    outputs.chmod(0o555)
+    try:
+        proc = sb.exec(args(), script=DECISION)
+        exact_line("read-only outputs, no stale record", proc, unwritten, not record.exists())
+    finally:
+        outputs.chmod(0o755)
 
 
 def check_decision(sb: Sandbox, commits: dict) -> None:
@@ -4587,10 +4646,51 @@ def check_stdlib() -> None:
 
 
 def check_no_exception_text_in_source() -> None:
-    """floor.py puts no exception's text and no program's error output into what it prints."""
-    source = FLOOR.read_text(encoding="utf-8")
-    found = [pattern for pattern in EXCEPTION_TEXT if re.search(pattern, source)]
-    T.check("source: floor.py embeds no exception text or error output", not found, f"found {found}")
+    """floor.py and decision.py put no exception's text and no program's error output into what they print;
+    size.py no exception's text, passing on only the runner's own line."""
+    runner_line = r"\.stderr\.decode"
+    for script, patterns, what in (
+        (FLOOR, EXCEPTION_TEXT, "no exception text or error output"),
+        (DECISION, EXCEPTION_TEXT, "no exception text or error output"),
+        (SIZE, tuple(pattern for pattern in EXCEPTION_TEXT if pattern != runner_line), "no exception text"),
+    ):
+        source = script.read_text(encoding="utf-8")
+        found = [pattern for pattern in patterns if re.search(pattern, source)]
+        T.check(f"source: {script.name} embeds {what}", not found, f"found {found}")
+
+
+# The text of the exception the crash checks raise, which no crash line may show.
+CRASH_MARKER = "third-party text that must not show"
+
+
+def raise_marked(*_args, **_kwargs):
+    raise RuntimeError(CRASH_MARKER)
+
+
+def crash_run(main, argv: list) -> tuple:
+    """(return value, stderr) of main(argv), its stderr captured."""
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code = main(argv)
+    return code, err.getvalue()
+
+
+def check_crash_lines(sb: Sandbox) -> None:
+    """decision.py's and size.py's catch-alls print one fixed line naming the class and return 2, run in-process
+    with `run` raising; decision.py's record points into the sandbox, so nothing in the checkout is deleted."""
+    decision = load_module("msw_crash_decision", DECISION)
+    decision.RECORD = sb.tmp / "crash" / "decision.json"
+    decision.run = raise_marked
+    size = load_module("msw_crash_size", SIZE)
+    size.run = raise_marked
+    for name, module in (("decision.py", decision), ("size.py", size)):
+        code, err = crash_run(module.main, [])
+        line = f"{name}: internal error: unexpected RuntimeError"
+        T.check(
+            f"crash: {name} prints {line!r} and returns 2, without the exception's text",
+            code == 2 and err.splitlines() == [line] and CRASH_MARKER not in err,
+            f"returned {code}: {err!r}",
+        )
 
 
 # --- sizes ----------------------------------------------------------------
@@ -4669,13 +4769,105 @@ def check_size_bands() -> None:
     )
 
 
-def run_size(sb: Sandbox, name: str, args: list, content=None):
-    """size.py run as `sys.executable -I`, on the content written under cases/ when given."""
+def run_size(sb: Sandbox, name: str, args: list, content=None, env: dict = None):
+    """size.py run as `sys.executable -I`, on the content written under cases/ when given, in the sandbox's
+    environment unless given."""
     if content is not None:
         args = [*args, sb.write_plan(f"size {name}", content)]
     return subprocess.run(
-        [sys.executable, "-I", str(SIZE), *args], cwd=sb.repo, env=sb.env, capture_output=True, text=True
+        [sys.executable, "-I", str(SIZE), *args],
+        cwd=sb.repo,
+        env=sb.env if env is None else env,
+        capture_output=True,
+        text=True,
     )
+
+
+def run_tool_size(sb: Sandbox, args: list):
+    """`$MSW_RUST_BIN tool size`, the port of size.py, with these arguments in the sandbox."""
+    return subprocess.run(
+        [os.environ["MSW_RUST_BIN"], "tool", "size", *args], cwd=sb.repo, env=sb.env, capture_output=True, text=True
+    )
+
+
+# Each tool's own usage line, which the size comparison replaces with one placeholder.
+SIZE_USAGES = (
+    "usage: size.py analysis PATH | size.py plan PATH",
+    "usage: mintswarm-runner tool size analysis PATH | mintswarm-runner tool size plan PATH",
+)
+NOT_USABLE_TWICE = "frontmatter is not usable"
+
+
+def size_message(stderr: str, prefix: str) -> list:
+    """A size tool's stderr lines without its prefix, its usage line replaced with a placeholder."""
+    lines = []
+    for line in stderr.splitlines():
+        line = line[len(prefix) :] if line.startswith(prefix) else line
+        for usage in SIZE_USAGES:
+            line = line.replace(usage, "<usage>")
+        lines.append(line)
+    return lines
+
+
+def once_only(proc) -> bool:
+    """No line size.py printed names the frontmatter as not usable more than once."""
+    return all(line.count(NOT_USABLE_TWICE) <= 1 for line in (proc.stdout + proc.stderr).splitlines())
+
+
+def compare_size(sb: Sandbox, name: str, args: list):
+    """size.py and tool size on the same failing input: the same exit code, stdout and message; size.py's run."""
+    python = run_size(sb, name, args)
+    rust = run_tool_size(sb, args)
+    same = (
+        python.returncode == rust.returncode
+        and python.stdout == rust.stdout
+        and size_message(python.stderr, "size.py: ") == size_message(rust.stderr, "size: ")
+    )
+    T.check(
+        f"size parity: {name}: size.py prints what tool size prints",
+        same and once_only(python),
+        f"size.py exit {python.returncode} {python.stdout!r} {python.stderr!r}; "
+        f"tool size exit {rust.returncode} {rust.stdout!r} {rust.stderr!r}",
+    )
+    return python
+
+
+def stub_runner(sb: Sandbox, name: str, body: str) -> str:
+    """An executable `#!/bin/sh` runner under the sandbox, its body `body`."""
+    directory = sb.tmp / "stub-runners"
+    directory.mkdir(exist_ok=True)
+    path = directory / name
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def check_size_runner_reasons(sb: Sandbox) -> None:
+    """size.py's own reasons for a runner that gives no reason, no JSON or no JSON object, in both modes; tool size
+    reads the frontmatter in-process and has no counterpart."""
+    analysis = sb.write_plan("size runner analysis", size_analysis())
+    plan = sb.write_plan("size runner plan", size_plan())
+    stubs = (
+        ("the runner gave no reason", "exit 1"),
+        ("the runner printed no JSON", "echo x"),
+        ("the runner printed no JSON object", "echo '[]'"),
+    )
+    for n, (reason, body) in enumerate(stubs):
+        env = dict(sb.env, MSW_RUST_BIN=stub_runner(sb, f"runner-{n}", body))
+        proc = run_size(sb, reason, ["analysis", analysis], env=env)
+        line = f"unusable size: {reason}"
+        T.check(
+            f"size analysis: {reason}: exit 1, exactly {line!r}",
+            proc.returncode == 1 and proc.stderr == "" and proc.stdout.splitlines() == [line] and once_only(proc),
+            f"exit {proc.returncode}, stdout {proc.stdout!r}, stderr {proc.stderr!r}",
+        )
+        proc = run_size(sb, reason, ["plan", plan], env=env)
+        line = f"size.py: the plan's frontmatter is not usable: {reason}"
+        T.check(
+            f"size plan: {reason}: exit 2, exactly {line!r}",
+            proc.returncode == 2 and proc.stdout == "" and proc.stderr.splitlines() == [line] and once_only(proc),
+            f"exit {proc.returncode}, stdout {proc.stdout!r}, stderr {proc.stderr!r}",
+        )
 
 
 def expect_size(sb: Sandbox, name: str, mode: str, content, code: int, out: list = None) -> None:
@@ -4737,6 +4929,18 @@ def check_size_cli(sb: Sandbox) -> None:
     unusable += [
         (f"plan {name}", ["plan", sb.write_plan(f"size {name}", plan)]) for name, plan in unusable_plan_sizes()
     ]
+    unusable += [
+        ("a directory", ["plan", "cases"]),
+        ("--help", ["--help"]),
+        (
+            "estimated_lines below production_lines",
+            ["plan", sb.write_plan("size estimated below", size_plan(footprint=eight_keys(6, estimated_lines=5)))],
+        ),
+        (
+            "a complete plan with a footprint but no size",
+            ["plan", sb.write_plan("size footprint no size", plan_text(size=OMIT))],
+        ),
+    ]
     for name, args in unusable:
         proc = run_size(sb, name, args)
         T.check(
@@ -4744,6 +4948,23 @@ def check_size_cli(sb: Sandbox) -> None:
             proc.returncode == 2 and proc.stdout == "" and len(proc.stderr.splitlines()) == 1,
             f"exit {proc.returncode}, stdout {proc.stdout!r}, stderr {proc.stderr!r}",
         )
+    shown = {}
+    for name, args in unusable:
+        shown[name] = compare_size(sb, name, args)
+    for name, analysis in malformed_analysis_sizes():
+        shown[f"analysis {name}"] = compare_size(sb, f"analysis {name}", ["analysis", sb.write_plan(name, analysis)])
+    pinned = (
+        ("missing file", "stderr", "size.py: cannot read cases/no-such-plan.md: no such file"),
+        ("a directory", "stderr", "size.py: cannot read cases: read failed"),
+        ("not UTF-8", "stderr", None),
+        ("analysis CRLF", "stdout", "unusable size: the document does not open with a --- line"),
+    )
+    not_utf8 = next(args[1] for name, args in unusable if name == "not UTF-8")
+    for name, stream, line in pinned:
+        line = f"size.py: cannot read {not_utf8}: not UTF-8 text" if line is None else line
+        got = getattr(shown[name], stream).splitlines()
+        T.check(f"size: {name}: exactly {line!r}", got == [line], repr(got))
+    check_size_runner_reasons(sb)
 
 
 def check_size_floor(r: Runner) -> None:
@@ -4871,6 +5092,7 @@ def main() -> int:
         check_object_store(sb, commits)
         check_size_floor(runner)
         check_size_cli(sb)
+        check_crash_lines(sb)
     if RUST:
         skip_under_rust(
             "glob semantics",

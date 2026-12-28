@@ -5,8 +5,9 @@
 //!
 //! A call's hooks are planned ahead in two batches, each job blocked by the one before it through
 //! a `pipeline` edge: its `before` hooks with its own work, and its `after` hooks once that work
-//! has ended. A batch stops before a call whose own work is a sequence, or whose binding fails,
-//! and goes on when the jobs before the stop have ended. The own work of a `check_verdict` call in
+//! has ended. A batch stops before a call whose own work is a sequence, whose binding fails, or
+//! that is an `await_event` call that cannot wait ([`super::subject`]), and goes on when the jobs
+//! before the stop have ended. The own work of a `check_verdict` call in
 //! the mode `judged` or `shadow` is two jobs at the call's place, its assessment's and then its
 //! own.
 //!
@@ -26,6 +27,7 @@ use super::results::charged_attempts;
 use super::state::{
     Cause, InteractionKind, LiveJob, LiveWork, PreviousRun, ReportedFact, ResultEnd, RunState,
 };
+use super::subject::{Subject, Waits, event_wait, is_await_event};
 use super::view::{RunView, ViewError};
 use crate::ids::JobId;
 use crate::pipeline::action::{Action, ActionImpl};
@@ -55,6 +57,9 @@ pub struct Invocations<'a> {
     pub state: &'a RunState,
     /// The opening run, which `origin_run` reads; `None` when there is none.
     pub opening: Option<&'a PreviousRun>,
+    /// The run's pull request, which an `await_event` call waits on; `None` when the run has
+    /// none.
+    pub subject: Option<&'a Subject>,
     /// The job whose end the step handles; `None` when it handles none. [`Invocations::advance`]
     /// refuses the end of any other job.
     pub finished: Option<&'a JobId>,
@@ -153,6 +158,9 @@ pub enum InvocationError {
     /// The assessment job ended with an outcome but no `verdict` output to hand to its call's
     /// waiting job.
     NoVerdict(JobId),
+    /// The bound `pr` of an `await_event` call is no `pr_ref` revision that the subject resolves:
+    /// one of this content sha256, or, for `None`, an input bound to no revision.
+    UnresolvedPr(Option<Sha256>),
 }
 
 impl fmt::Display for InvocationError {
@@ -178,6 +186,14 @@ impl fmt::Display for InvocationError {
             }
             InvocationError::NoVerdict(job) => {
                 write!(f, "the assessment {job:?} ended with no `verdict` output")
+            }
+            InvocationError::UnresolvedPr(Some(sha256)) => write!(
+                f,
+                "the subject resolves no pull request for the bound `pr` {}",
+                sha256.0
+            ),
+            InvocationError::UnresolvedPr(None) => {
+                write!(f, "the bound `pr` is no revision")
             }
         }
     }
@@ -260,7 +276,8 @@ enum Stop {
     End,
     /// Before the own work of a sequence.
     Sequence(CallPlace),
-    /// At a call that cannot be made, which has the status `failed` with this cause.
+    /// At a call that cannot be made, which has the status `failed` with this cause: its binding
+    /// fails, its assessment is not expanded, or it is an `await_event` call that cannot wait.
     Failed(CallPlace, Cause),
 }
 
@@ -285,11 +302,11 @@ impl<'a> Invocations<'a> {
     /// first, then its own work, each job blocked by the one before it, every job blocking the
     /// item's `release`, and the first one waiting for a `prepare` that is live or planned.
     ///
-    /// The walk stops before the own work of a sequence and before a call whose binding fails, and
-    /// goes on past a hook's own work to the next element of the batch around it. When nothing
-    /// could be planned before the stop, it gives [`Advanced::Enter`] for a sequence, and records
-    /// the status of a call that cannot be made, which then goes where that call's routing sends
-    /// it. A `check_verdict` call whose assessment the loader does not expand fails before any of
+    /// The walk stops before the own work of a sequence, before a call whose binding fails and
+    /// before an `await_event` call that cannot wait, and goes on past a hook's own work to the
+    /// next element of the batch around it. When nothing could be planned before the stop, it
+    /// gives [`Advanced::Enter`] for a sequence, and records the status of a call that cannot be
+    /// made, which then goes where that call's routing sends it. A `check_verdict` call whose assessment the loader does not expand fails before any of
     /// its hooks.
     pub fn plan_call(
         &self,
@@ -760,6 +777,16 @@ impl<'a> Invocations<'a> {
                             });
                         }
                     };
+                    let wait = match event_wait(&placed, &bound, self.subject)? {
+                        Waits::No => None,
+                        Waits::Wait(wait) => Some(wait),
+                        Waits::Fails(cause) => {
+                            return Ok(Walked {
+                                stop: Stop::Failed(place, cause),
+                                last,
+                            });
+                        }
+                    };
                     let attempts = charged_attempts(&self.view(plan), frame, &place);
                     let assessment = self.assessment(&placed)?;
                     if let Some(Assessment::Job(executor, worktree)) = assessment {
@@ -772,6 +799,7 @@ impl<'a> Invocations<'a> {
                             assessment: true,
                             timeouts: Vec::new(),
                             timeout: None,
+                            wait: None,
                         };
                         last = Some(self.insert(plan, work, attempts, last));
                     }
@@ -786,6 +814,7 @@ impl<'a> Invocations<'a> {
                         assessment: false,
                         timeouts,
                         timeout,
+                        wait,
                     };
                     last = Some(self.insert(plan, work, attempts, last));
                     match self.next(plan, frame, &place)? {
@@ -870,12 +899,13 @@ impl<'a> Invocations<'a> {
             }),
             Stop::Failed(place, cause) => {
                 let read = match &cause {
-                    Cause::UnexpandedAssessment { .. } => {
-                        match bind(&self.view(plan), frame, &place)? {
-                            Binding::Bound(bound) => bound.read(),
-                            Binding::Failed(_) => Vec::new(),
-                        }
-                    }
+                    Cause::UnexpandedAssessment { .. }
+                    | Cause::NoSubject
+                    | Cause::UnsupportedEvent { .. }
+                    | Cause::ForeignPr { .. } => match bind(&self.view(plan), frame, &place)? {
+                        Binding::Bound(bound) => bound.read(),
+                        Binding::Failed(_) => Vec::new(),
+                    },
                     _ => Vec::new(),
                 };
                 let path = self.placed(plan, frame, &place)?.path;
@@ -1068,10 +1098,14 @@ pub(super) fn executor_of(placed: &PlacedCall<'_>) -> Result<(Executor, bool), I
     }
 }
 
-/// What the own job of `placed` carries of its call site's timeouts: for a human call the
-/// durations of its timeout steps, in order, and for an agent or a command call its attempt
-/// timeout. A built-in carries neither.
+/// What the own job of `placed` carries of its call site's timeouts: for a waiting call, a human
+/// call or an `await_event` call, the durations of its timeout steps, in order, and for an agent
+/// or a command call its attempt timeout. Any other built-in carries neither.
 fn timeouts_of(placed: &PlacedCall<'_>) -> (Vec<Duration>, Option<Duration>) {
+    if is_await_event(placed) {
+        let steps = placed.site.timeouts.iter().map(|step| step.after).collect();
+        return (steps, None);
+    }
     match placed
         .occurrence
         .action

@@ -51,14 +51,18 @@
 //! [`CommentClient::post_keyed`]. [`IssueWrites`] reacts `+1` to a comment, edits a comment,
 //! creates an artifact, updates one, publishes one by name with
 //! [`IssueWrites::create_or_update_artifact`] (update the one artifact with the name, or create
-//! it), creates an issue with its type and labels once, probing its creator's listing with
-//! [`IssueWrites::create_issue`], adds and removes an issue's assignees, and adds a blocker or a
+//! it), creates an issue with its labels and optional type once, probing its creator's listing with
+//! [`IssueWrites::create_issue`], reads an issue back as a create answers with
+//! [`IssueWrites::read_issue`], adds and removes an issue's assignees, and adds a blocker or a
 //! sub-issue to an issue,
 //! answering a link already there as [`LinkWrite::Present`] and never reparenting a sub-issue,
 //! each attempt budgeted by the same limiter. An
 //! artifact name that is blank or holds a colon or a comma is [`WriteError::InvalidName`] before
 //! any request, two artifacts with one name are [`WriteError::DuplicateName`] with nothing
-//! written, and a 403 that is not a rate limit is [`WriteError::Refused`].
+//! written, and a 403 that is not a rate limit is [`WriteError::Refused`]. [`IssueFiling`] files
+//! an issue once for an idempotency key over those writes and [`FieldClient`]: it finds an issue
+//! that already carries the key, retries a create of unknown outcome only when none does, and
+//! checks the type, labels, milestone, field values and close GitHub keeps.
 //!
 //! [`LabelWrites`] adds labels to an issue or a pull request and removes one, with a token its
 //! caller passes per call, and returns the item's label names as GitHub answers, with no event
@@ -93,6 +97,11 @@
 //! history is complete, and the last editor, last edit time and creation time.
 //! [`GitHubReads::read_team_members`] reads every member of a team of the repository's owner,
 //! bots included, in the host's order, with [`GitHubReads::team_permissions`].
+//! For the project probe, [`GitHubReads::read_has_issues`] reads whether the repository has
+//! issues enabled, [`GitHubReads::read_issues_readable`] whether its issues can be listed, as
+//! [`IssuesReadable`], and [`GitHubReads::read_issue_types`] and [`GitHubReads::read_labels`]
+//! the names of its owner's issue types and of its labels, with
+//! [`GitHubReads::project_permissions`] and [`GitHubReads::issue_type_permissions`].
 //! [`MembershipReads`] tells a member of the repository's owner from an external login, never
 //! external for a bot, with the permissions its owner's kind needs. [`CheckRunWrites`] creates a
 //! check run by name on a head commit with a [`CheckRunContent`], or updates the one the same App
@@ -161,6 +170,7 @@ mod envoy;
 mod etag;
 mod field_history;
 mod fields;
+mod filing;
 mod git_data;
 mod identity;
 mod installations;
@@ -175,6 +185,7 @@ mod limit;
 mod membership;
 mod merges;
 mod meter;
+mod project_reads;
 mod pull_commits;
 mod pull_request;
 mod pull_state;
@@ -217,6 +228,9 @@ pub use corpus_reads::{
 pub use edit_history::EditHistoryReads;
 pub use envoy::{ENVOY_CONFIG_VAR, EnvoyConfig, EnvoyConfigError};
 pub use fields::{FieldClient, FieldPass, FieldRefusal};
+pub use filing::{
+    Closed, FieldIds, Filed, Filing, FilingError, IssueFiling, Outcome, ResolveFuture,
+};
 pub use git_data::{EMPTY_TREE, GitDataError, GitDataWrites};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use installations::{UserInstallation, UserInstallationReads};
@@ -233,6 +247,7 @@ pub use merges::{MergeClient, MergeError};
 pub use meter::{CORE_RESOURCE, GRAPHQL_RESOURCE, Meter, Metered, Quota};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 pub use mintswarm_domain::tracker::{KindSource, Kinds};
+pub use project_reads::IssuesReadable;
 pub use pull_commits::{MAX_PR_COMMITS, PullCommitReads, PullCommits};
 pub use pull_request::PullRequestReads;
 pub use pull_state::{PullStateWrites, ReopenOutcome};

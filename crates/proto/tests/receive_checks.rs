@@ -24,9 +24,9 @@ use mintswarm_proto::runner::v1::{
     Checkpoint, CheckpointFile, Claim, ClaimRefusalReason, ClaimRefused, ClaimResult,
     CommitParameters, ConnectRequest, ConnectResponse, Credential, CredentialDenialReason,
     CredentialFence, CredentialRequest, CredentialResponse, CredentialTarget, Denied, Directive,
-    DirectiveDisposition, DirectiveReceipt, EventBatch, Facts, FetchBinding, GateCommand,
-    GateResult, GatesParameters, GetBlobHeader, GetBlobRequest, GetBlobResponse, GoAway,
-    GoAwayReason, Goodbye, GoodbyeReason, Harness, HeadPushed, HeadRecorded, Heartbeat,
+    DirectiveDisposition, DirectiveReceipt, EventBatch, Facts, FetchBinding, FieldBinding,
+    GateCommand, GateResult, GatesParameters, GetBlobHeader, GetBlobRequest, GetBlobResponse,
+    GoAway, GoAwayReason, Goodbye, GoodbyeReason, Harness, HeadPushed, HeadRecorded, Heartbeat,
     HeartbeatAck, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
     HelloRepository, InputRef, KeepRoundKind, KeepRoundParameters, LandingFactsParameters, Lease,
     LeaseState, LoadSummary, LocationRole, LocationTarget, MemoryStoreLocation, MemoryStoreTarget,
@@ -38,10 +38,10 @@ use mintswarm_proto::runner::v1::{
     QuestionShape, Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse,
     Repository, Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings,
     StageJob, StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
-    SuspendReason, Telemetry, Usage, Warning, assignment, connect_request, connect_response,
-    credential_request, credential_response, credential_target, directive, get_blob_response,
-    hello_ack, lease_state, permission_change_file, probe_result, progress, put_blob_request,
-    question_set_acknowledgement, runner_event, step_job, usage,
+    SuspendReason, Telemetry, TrackerBinding, Usage, Warning, assignment, connect_request,
+    connect_response, credential_request, credential_response, credential_target, directive,
+    field_binding, get_blob_response, hello_ack, lease_state, permission_change_file, probe_result,
+    progress, put_blob_request, question_set_acknowledgement, runner_event, step_job, usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -406,6 +406,7 @@ fn stage_job() -> StageJob {
         inputs: vec![input()],
         policy_sha256: sha(),
         item_rules: vec![prefix_allow(), raw_deny()],
+        tracker: None,
     }
 }
 
@@ -592,6 +593,7 @@ fn step_job() -> StepJob {
         head: None,
         inputs: vec![input()],
         parameters: Some(step_job::Parameters::Gates(gates_parameters())),
+        tracker: None,
     }
 }
 
@@ -852,6 +854,62 @@ fn step_assignment() -> Assignment {
         attempt_number: 1,
         api_key: None,
     }
+}
+
+/// A tracker binding with one field-mode and one labels-mode entry.
+fn tracker_binding() -> TrackerBinding {
+    TrackerBinding {
+        tracker_key: "mintswarm".to_owned(),
+        mapping_name: "default".to_owned(),
+        fields: [
+            (
+                "size".to_owned(),
+                FieldBinding {
+                    mode: Some(field_binding::Mode::Field(field_binding::Field {
+                        id: "IFSS_kwDO1".to_owned(),
+                    })),
+                },
+            ),
+            (
+                "priority".to_owned(),
+                FieldBinding {
+                    mode: Some(field_binding::Mode::Labels(field_binding::Labels {})),
+                },
+            ),
+        ]
+        .into(),
+    }
+}
+
+/// No receive check reads the tracker binding: its oneof keeps an id to field mode, so a full
+/// binding, an empty one and one whose entry sets no mode are all accepted unchanged.
+#[test]
+fn a_tracker_binding_is_left_unchecked() {
+    let stage = |tracker| Assignment {
+        work: Some(assignment::Work::Stage(StageJob {
+            tracker: Some(tracker),
+            ..stage_job()
+        })),
+        ..stage_assignment()
+    };
+    let step = |tracker| Assignment {
+        work: Some(assignment::Work::Step(StepJob {
+            tracker: Some(tracker),
+            ..step_job()
+        })),
+        ..step_assignment()
+    };
+    accepted(granted(vec![
+        stage(tracker_binding()),
+        step(tracker_binding()),
+    ]));
+    accepted(granted(vec![stage(TrackerBinding::default())]));
+    accepted(granted(vec![step(TrackerBinding::default())]));
+    let no_mode = TrackerBinding {
+        fields: [("size".to_owned(), FieldBinding { mode: None })].into(),
+        ..tracker_binding()
+    };
+    accepted(granted(vec![stage(no_mode.clone()), step(no_mode)]));
 }
 
 /// A `ClaimResult` that grants `assignments`.

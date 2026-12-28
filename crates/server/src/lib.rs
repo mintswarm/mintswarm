@@ -9,7 +9,8 @@
 //! prints alone on stdout. [`comment`] posts a body from a file as one comment as the keeper,
 //! which the `comment` subcommand does, printing the comment's URL. [`assign`] assigns an
 //! issue to its owner, or releases the plane's assignments, as the keeper, which the `assign`
-//! and `release` subcommands do. [`request_review`] requests a pull request's review from a
+//! and `release` subcommands do; they and [`comment`] resolve their repository against the
+//! project records [`records`] loads from `--config` or `--project-setup`. [`request_review`] requests a pull request's review from a
 //! covering set of its code owners, as the keeper, which the `request-review` subcommand does.
 //! [`pr`] reads a pull request's PR snapshot, [`label`] adds a
 //! label with the re-add rule or removes one, and [`check_run`] sets a check run on a pull
@@ -51,6 +52,7 @@ pub mod land;
 pub mod login_tokens;
 pub mod pr;
 pub mod reclassify;
+pub mod records;
 pub mod request_review;
 pub mod review;
 pub mod secret;

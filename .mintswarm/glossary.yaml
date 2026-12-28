@@ -746,9 +746,9 @@ terms:
   - term: "tracker key"
     definition: >-
       A tracker's key within its project, one path component like a repo key, which names the
-      tracker's settings file and the project's decision tracker.
+      tracker in the project record and as the project's decision tracker.
     kind: "project"
-    see: ["tracker"]
+    see: ["tracker", "tracker mapping"]
     refs: ["crates/domain/src/ids.rs"]
     symbols: ["TrackerKey"]
 
@@ -4187,3 +4187,175 @@ terms:
     kind: "project"
     see: ["human call", "event wait", "timeout step"]
     refs: ["docs/architecture/pipeline-engine.md#timeouts"]
+
+  - term: "tracker binding"
+    definition: >-
+      The tracker a stage or step job works against, as the job carries it: the tracker key, the
+      mapping name and, for each field the mapping names, its field mode and, when that is
+      field, the field's resolved id. The rest of the mapping is read at the item's settings
+      commit.
+    kind: "project"
+    see: ["tracker key", "tracker mapping", "field mode", "pin"]
+    refs: ["docs/architecture/runner-protocol.md#work"]
+    symbols: ["TrackerBinding", "FieldBinding"]
+
+  - term: "tracker mapping"
+    definition: >-
+      A named factory setting kept at the settings location as mappings/<mapping-name>.yaml,
+      holding how a tracker's kinds, components, states, verdicts, short title and fields are
+      read and written. Each tracker in the project record names the mapping it uses.
+    kind: "project"
+    see: ["tracker", "field role"]
+    refs: ["docs/architecture/project-trackers.md#the-mapping-document"]
+    symbols: ["TrackerMapping", "MappingName"]
+
+  - term: "field mode"
+    definition: >-
+      How a tracker holds a mapped field: field, as a tracker field whose id the plane resolves
+      from its name, or labels, as one label per option following a pattern, with no id.
+    kind: "project"
+    see: ["tracker mapping", "field role"]
+    refs: ["crates/domain/src/field.rs"]
+    symbols: ["FieldSource"]
+
+  - term: "fact sweep"
+    definition: >-
+      The pass of mintswarm-runner tool fact sweep over the stage transcripts that writes a
+      reconstructed stage run for each eligible run with no end in the fact journal, closing
+      started runs with outcome unknown and rebuilding runs that never recorded a start.
+    kind: "project"
+    see: ["stage run", "fact journal", "provenance gap"]
+    not: ["sweep"]
+    refs: ["docs/architecture/metrics.md"]
+
+  - term: "provenance gap"
+    definition: >-
+      A name in a fact's mintswarm.provenance.gaps for something the fact could not record or
+      recover, such as start_unrecorded, trigger_unknown, round_unknown, outcome_unknown or
+      label_inferred.
+    kind: "project"
+    see: ["fact", "coverage"]
+    refs: ["docs/architecture/metrics.md#provenance"]
+
+  - term: "source handle"
+    definition: >-
+      The read-only handle the plane gets for a source tracker: it reads an issue, the issues
+      ready to be picked up and a comment, and has no write method and no way to reach the
+      write-capable tracker inside it.
+    kind: "project"
+    see: ["tracker", "handle registry"]
+    refs: ["docs/architecture/projects.md"]
+    symbols: ["SourceTracker"]
+
+  - term: "handle registry"
+    definition: >-
+      A project's table of its trackers by tracker key, built from its project record, each with
+      its role and, where one was built, its handle: a source handle for any tracker with one,
+      the write-capable tracker for a tracking tracker's key, and the source write refusal for a
+      source tracker's key.
+    kind: "project"
+    see: ["source handle", "source write refusal", "tracker key", "project record"]
+    refs: ["docs/architecture/projects.md"]
+    symbols: ["TrackerHandles", "TrackingError"]
+
+  - term: "source write refusal"
+    definition: >-
+      The typed error a request for a source tracker's write handle gets, naming the tracker
+      key. A plane job that meets it is refused under the never-retry class, and a keeper
+      command exits with its refusal class.
+    kind: "project"
+    see: ["handle registry", "never-retry class"]
+    symbols: ["SourceWriteRefused"]
+
+  - term: "never-retry class"
+    definition: >-
+      The class of a plane job failure that refuses the job whatever its retries: the attempt
+      counts, the job's refused_at is set, and the job is never taken, retried, re-opened or
+      revived by coalescing again.
+    kind: "project"
+    refs: ["docs/architecture/job-queue.md#retries"]
+    symbols: ["RetryClass", "AttemptFailure"]
+
+  - term: "project record"
+    definition: >-
+      The plane's checked description of one project: its owner, code repositories, trackers
+      with their roles and targets, installations, locations, memory store, decision tracker,
+      mode and weight.
+    kind: "project"
+    see: ["project", "tracker", "project setup file"]
+    refs: ["docs/architecture/projects.md#the-record"]
+    symbols: ["ProjectRecord", "ProjectDraft"]
+
+  - term: "record options"
+    definition: >-
+      The options --config and --project-setup, exactly one of which the keeper's assign,
+      release and comment commands take: the project records the command resolves its repository
+      against, from the plane's config and its store, or from one project setup file.
+    kind: "project"
+    see: ["project record", "project setup file", "handle registry"]
+    refs: ["crates/server/README.md"]
+
+  - term: "domain error"
+    definition: >-
+      An error a dogfood tool or its Rust port raises whose message is the tool's own text;
+      where it stands for a third-party error (decoder, operating system, library), it is raised
+      from that error without the error's text.
+    kind: "project"
+    refs: [".mintswarm/dogfood/errors.py"]
+    symbols: ["DomainError"]
+
+  - term: "repository settings document"
+    definition: >-
+      The factory settings document repository-settings/<repo-key>.yaml at a project's settings
+      location, one per code repository, holding the actions that act on that repository,
+      approve_pr and merge, by App role.
+    kind: "project"
+    see: ["factory settings", "repo key", "App role"]
+    refs: ["docs/architecture/project-trackers.md", "crates/config/src/documents.rs"]
+    symbols: ["RepositorySettingsDocument"]
+
+  - term: "transitional split"
+    definition: >-
+      The loader's reading of today's single config.yaml as a project's documents, divided by
+      the home table, with each App slug in its actions replaced by the role the caller's
+      slug-to-role pairs give it.
+    kind: "project"
+    see: ["repository settings document", "App role"]
+    refs: ["crates/config/src/homes.rs", "crates/config/src/project_config.rs"]
+    symbols: ["split"]
+
+  - term: "unresolved App role"
+    definition: >-
+      An App role named in an action that has no installation of that role on a code
+      repository's account in the project record, so that the action trusts no App on that
+      repository.
+    kind: "project"
+    see: ["App role", "project record", "repository settings document"]
+    refs: ["crates/domain/src/project.rs"]
+
+  - term: "slug-to-role pair"
+    definition: >-
+      A pairing of a deployed App's slug with the App role it plays, which the plane takes from
+      its App configuration and mintswarm-server check from the keeper manifest's name, and
+      which the transitional split uses to name the App by role.
+    kind: "project"
+    see: ["transitional split", "App role"]
+    refs: ["crates/config/src/homes.rs"]
+
+  - term: "idempotency key"
+    definition: >-
+      The key a filing writes into an issue's body as a hidden marker, by which a later or
+      retried filing finds that issue among the bee's issues and returns it instead of filing
+      again.
+    kind: "project"
+    see: ["create probe", "bee"]
+
+  - term: "broken-link transition"
+    definition: >-
+      The one change of a GitHub link from active to refresh_failed, made when GitHub refuses
+      the link's refresh or answers a call made with its user token with 401, which appends the
+      identity's availability.link_changed in the same transaction.
+    kind: "project"
+    see: ["GitHub link", "user token"]
+    refs: ["docs/architecture/authentication.md#the-github-link"]
+    symbols: ["mark_link_broken"]

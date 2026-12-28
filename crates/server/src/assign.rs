@@ -12,6 +12,10 @@
 //! removes the assignments the keeper's or a bee's bot login or App made, keeping those a person
 //! made. The keeper's App config is refused when it is missing, has no usable slug, or is the
 //! bee's, and an inherited `MSW_TOKEN` is never read.
+//!
+//! Before anything is sent, the repository is resolved against the project records the record
+//! options give ([`crate::records`]): with neither `--config` nor `--project-setup`, for a
+//! repository the records do not name, and for a source tracker's, the command is refused.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -24,6 +28,7 @@ use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{AssignmentReason, Assignments, Login};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, is_commit_id};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached.
@@ -64,6 +69,8 @@ pub struct Request {
     /// The commit `assign` reads an unowned issue's root code owners at, as given; `None` when
     /// not given.
     pub base: Option<String>,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// The reasons on the command line, one per [`AssignmentReason`], in snake case.
@@ -122,6 +129,8 @@ enum AssignCommandError {
     #[error("--base must be a full commit id, not '{0}'")]
     Base(String),
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error("#{issue} has no owner, and no one was assigned")]
     Owner {
@@ -159,6 +168,7 @@ impl AssignCommandError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Repo(_) | Self::CodeOwners(_) | Self::Base(_) => REFUSED,
+            Self::Records(_) => REFUSED,
             Self::Keeper(error) if error.before_request() => REFUSED,
             Self::Keeper(_)
             | Self::Owner { .. }
@@ -176,7 +186,8 @@ impl AssignCommandError {
 /// when done; otherwise writes nothing more to `stdout` and one `mintswarm-server assign: ` or
 /// `mintswarm-server release: ` line to `stderr`, and gives [`REFUSED`] for a bad argument (a
 /// `--base` that is not a full commit id among them), an `assign` with a `pr` or `merge`
-/// reason, or a refusal before GitHub is reached, and [`FAILED`] for anything else, an unowned
+/// reason, records that refuse the repository ([`RecordError`]), a source tracker's among them,
+/// or a refusal before GitHub is reached, and [`FAILED`] for anything else, an unowned
 /// issue with no `--base` or no root code owners at it among them.
 pub async fn run(
     action: Action,
@@ -214,13 +225,22 @@ async fn act(
         Some(base) if !is_commit_id(base) => return Err(AssignCommandError::Base(base.clone())),
         base => base.clone().map(RevId),
     };
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let records = request.records.load(&lookup).await?;
+    let keeper = records
+        .keeper_handle(&request.repo, || {
+            KeeperClient::new(owner, repo, source, lookup, key_env)
+        })
+        .map_err(|error| match error {
+            HandleError::Record(error) => AssignCommandError::Records(error),
+            HandleError::Build(error) => AssignCommandError::Keeper(error),
+        })?;
+    let keeper = &*keeper;
     let number = IssueNumber(request.issue);
     match action {
         Action::Assign => {
             let issue = keeper.read_issue(number).await?;
             let had_base = base.is_some();
-            let logins = assign_owner(&keeper, &issue, None, base, request.reason)
+            let logins = assign_owner(keeper, &issue, None, base, request.reason)
                 .await
                 .map_err(|error| match error {
                     ApproverError::Tracker(error) => AssignCommandError::Keeper(error),

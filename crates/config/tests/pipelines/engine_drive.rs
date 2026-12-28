@@ -16,7 +16,7 @@ use mintswarm_domain::engine::{
     FrameRef, FrameState, InteractionKind, Invocations, JobEnd, JobRef, JobResult, LiveJob,
     LiveWork, NewFrame, NewResource, Owner, PayloadChange, Plan, PlaneTime, Planned, PlannedWork,
     PreviousRun, RecordedResult, ReportedFact, Resource, Revision, RevisionKey, RunEnding,
-    RunState, StepError, TimeoutClock, Validity, due, step,
+    RunState, StepError, Subject, TimeoutClock, Validity, due, step,
 };
 use mintswarm_domain::ids::{FrameId, JobId, ResourceId, RevId, RunId};
 use mintswarm_domain::pipeline::builtins;
@@ -149,6 +149,8 @@ pub(super) struct Drive<'p> {
     pub(super) program: &'p CompiledProgram,
     pub(super) state: RunState,
     pub(super) opening: Option<PreviousRun>,
+    /// The run's pull request, which the drive gives every step; `None` by default.
+    pub(super) subject: Option<Subject>,
     /// The ending the run closed with, once a plan closes it.
     pub(super) closed: Option<RunEnding>,
     /// The kept jobs that wait to be re-opened.
@@ -166,8 +168,8 @@ pub(super) struct Drive<'p> {
     /// Whether [`Drive::run`] goes on ending ready jobs while the run is closing, until a plan
     /// closes it.
     pub(super) past_closing: bool,
-    /// The human calls' own jobs that the drive leaves waiting, as for a person who does not
-    /// answer.
+    /// The waiting calls' own jobs that the drive leaves waiting, as for a person who does not
+    /// answer or an event that does not come.
     pub(super) held: BTreeSet<JobId>,
     /// The timeout steps the drive fired.
     pub(super) fired: usize,
@@ -247,12 +249,23 @@ impl<'p> Drive<'p> {
     /// Starts a run of `pipeline`: plans its first site, entering the frames of sequence calls
     /// that stand first, as the run's entry would.
     pub(super) fn start(program: &'p CompiledProgram, pipeline: &str, script: Script) -> Drive<'p> {
+        Drive::start_on(program, pipeline, script, None)
+    }
+
+    /// Starts a run of `pipeline` as [`Drive::start`] does, whose pull request is `subject`.
+    pub(super) fn start_on(
+        program: &'p CompiledProgram,
+        pipeline: &str,
+        script: Script,
+        subject: Option<Subject>,
+    ) -> Drive<'p> {
         let chaos = script.chaos.map(Lcg);
         let clock = script.timeouts.map(Lcg);
         let mut drive = Drive {
             program,
             state: empty_state(pipeline),
             opening: None,
+            subject,
             closed: None,
             kept: BTreeSet::new(),
             bindings: BTreeMap::new(),
@@ -292,6 +305,7 @@ impl<'p> Drive<'p> {
                 program: self.program,
                 state: &self.state,
                 opening: self.opening.as_ref(),
+                subject: self.subject.as_ref(),
                 finished: None,
             };
             let advanced = invocations
@@ -478,12 +492,13 @@ impl<'p> Drive<'p> {
     /// back from its JSON, asserts that the three agree, and applies a plan.
     pub(super) fn step(&mut self, finished: Finished) -> Result<Planned, StepError> {
         let opening = self.opening.as_ref();
-        let first = step(self.program, &self.state, opening, &finished);
+        let subject = self.subject.as_ref();
+        let first = step(self.program, &self.state, opening, subject, &finished);
         let cloned = self.state.clone();
-        let second = step(self.program, &cloned, opening, &finished);
+        let second = step(self.program, &cloned, opening, subject, &finished);
         let text = serde_json::to_string(&self.state).unwrap();
         let back: RunState = serde_json::from_str(&text).unwrap();
-        let third = step(self.program, &back, opening, &finished);
+        let third = step(self.program, &back, opening, subject, &finished);
         assert_eq!(first, second, "a step on a clone");
         assert_eq!(first, third, "a step on the state read back");
         if let Ok(Planned::Plan(plan)) = &first {

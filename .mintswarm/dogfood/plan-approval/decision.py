@@ -226,13 +226,18 @@ config, plan mode `human`, assessment arguments the mode refuses or lacks,
 an empty, repeated or unknown component name, an unreadable plan,
 issue document, analysis or screen record, git or yq missing or failing
 (reading the history too), a record that cannot be deleted or written, or
-any unexpected error. A missing
+any unexpected error, which prints one fixed line naming only its class
+(`decision.py: internal error: unexpected <class>`). A missing
 or unusable verdict or assessment is not unusable input: it gives a record
 with that layer unusable. The interpreter itself exits 1 when it crashes
 outside main(), so exit 0 counts only together with a record whose
 `decision` is `auto`; exit 2 never comes with a valid record, and exit 2 or
-no record counts as `human`. Standard library only, apart from running git
-and yq through floor.py's helpers."""
+no record counts as `human`. Every message is the script's own, in the
+wording of `mintswarm-runner tool plan-decision`: an operating system error
+is caught where it occurs and re-raised as a fixed cause `from` it, never
+shown. The domain errors come from .mintswarm/dogfood/errors.py, loaded by
+path. Standard library only, apart from running git and yq through floor.py's
+helpers."""
 
 import hashlib
 import importlib.util
@@ -245,6 +250,31 @@ import tempfile
 import unicodedata
 from pathlib import Path
 from types import ModuleType
+
+
+def load_errors():
+    """errors.py from the directory above this script, loaded by path without writing bytecode.
+
+    Run as a script, a failure prints a fixed line and exits 2; imported by another tool, it raises
+    ImportError."""
+    written = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to errors.py
+    try:
+        path = Path(__file__).resolve().parent.parent / "errors.py"
+        spec = importlib.util.spec_from_file_location("msw_dogfood_errors", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        if __name__ == "__main__":
+            print("decision.py: cannot load errors.py", file=sys.stderr)
+            sys.exit(2)
+        raise ImportError("cannot load errors.py") from exc
+    finally:
+        sys.dont_write_bytecode = written
+    return module
+
+
+errors = load_errors()
 
 RECORD = Path(".mintswarm/job/outputs/decision.json")
 VERDICT = Path(".mintswarm/job/outputs/floor.json")
@@ -322,7 +352,7 @@ ASSESSMENT_REFUSED = "mode dangerously-auto runs no assessment"
 floor: ModuleType  # floor.py, set by main() before anything uses it
 
 
-class InputError(Exception):
+class InputError(errors.DomainError):
     """Unusable input: exit 2, no record."""
 
 
@@ -917,7 +947,7 @@ TERM_KINDS = ("domain", "project")
 REGULAR_MODES = ("100644", "100755")
 
 
-class GlossaryError(Exception):
+class GlossaryError(errors.DomainError):
     """A glossary entry or glossary file that is not usable."""
 
 
@@ -1193,7 +1223,7 @@ def write_record(record: dict) -> None:
         RECORD.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".decision.", suffix=".json", dir=RECORD.parent)
     except OSError as exc:
-        raise InputError(f"cannot write the record {RECORD}: {exc}") from exc
+        raise InputError(f"cannot write the record {RECORD}") from exc
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             out.write(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
@@ -1204,7 +1234,7 @@ def write_record(record: dict) -> None:
         except OSError:
             pass
         if isinstance(exc, OSError):
-            raise InputError(f"cannot write the record {RECORD}: {exc}") from exc
+            raise InputError(f"cannot write the record {RECORD}") from exc
         raise
 
 
@@ -1224,7 +1254,7 @@ def run(argv: list) -> int:
     try:
         remove(RECORD)
     except OSError as exc:
-        raise InputError(f"cannot delete the stale record {RECORD}: {exc}") from exc
+        raise InputError(f"cannot delete the stale record {RECORD}") from exc
     args = parse_args(argv)
     try:
         with floor.job_object_store({"base": args["base"]}) as (store, commits):
@@ -1241,8 +1271,8 @@ def run(argv: list) -> int:
                 plan, issue, analysis, args["components"], cfg, commit, store, screen, analysis_record, plan_record
             )
             glossary = glossary_files(commit, store)
-    except floor.InputError as exc:
-        raise InputError(str(exc)) from exc
+    except floor.InputError as error:
+        raise InputError(error.message) from error
     mode = cfg["mode"]
     plan_sha = sha256(plan)
     documents = {
@@ -1305,16 +1335,15 @@ def main(argv: list) -> int:
     try:
         floor = load_floor()
         return run(argv)
-    except InputError as exc:
-        print(f"decision.py: {exc}", file=sys.stderr)
+    except InputError as error:
+        print(f"decision.py: {error.message}", file=sys.stderr)
         return 2
     except Exception as exc:  # a crash must never read as a decision
         try:
             remove(RECORD)
         except Exception:  # the handler itself must always end in exit 2
             pass
-        message = " ".join(str(exc).split())
-        print(f"decision.py: unexpected error: {type(exc).__name__}: {message}", file=sys.stderr)
+        print(errors.crash_line("decision.py", exc), file=sys.stderr)
         return 2
 
 

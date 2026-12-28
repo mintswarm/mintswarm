@@ -14,6 +14,10 @@
 //! over the loaded documents of a config without a ceiling. Also
 //! `stage_capabilities` over the stage files of a loaded config, and `ceiling.yaml`, read from its
 //! own file beside the documents or the transitional `config.yaml` and refused without content.
+//! Also the App-role resolver over a record's installations: a role with no installation on the
+//! repository's account, one only role-less, on another account or of another role, is
+//! unresolved, one installed on the account in any case resolves, and unmapped actions are an
+//! error; and the repository settings document check, naming the repo key of a missing document.
 
 #![cfg(test)]
 
@@ -27,19 +31,24 @@ use mintswarm_config::{
     Action, Document, DocumentKind, HomeError, IntakeTrust, LoadContextFromConfig, LocationKind,
     LocationReader, MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
     REQUIRED_OPTIONS, RepoConfig, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE,
-    StageDefinitionError, TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp, leaf_paths,
-    load_formatters, load_project_config, load_project_setup, load_repo_config,
-    load_tracker_mapping, normalise, parse_yaml, split, stage_capabilities,
+    StageDefinitionError, TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp,
+    UnresolvedRole, leaf_paths, load_formatters, load_project_config, load_project_setup,
+    load_repo_config, load_tracker_mapping, missing_repository_settings, normalise, parse_yaml,
+    role_installation, split, stage_capabilities, unresolved_roles,
 };
 use mintswarm_domain::digest::sha256_hex;
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::hosting::RepoReadError;
-use mintswarm_domain::ids::{MappingName, RepoKey, RevId, TrackerKey};
+use mintswarm_domain::ids::{InstallationId, MappingName, RepoKey, RevId, TrackerKey};
 use mintswarm_domain::permissions::{Capability, Ceiling};
 use mintswarm_domain::pipeline::load::{
     ContextCeiling, DocumentSet, LoadContext, LoadInput, RepositorySettings, ResolvedSettings,
     compile,
 };
-use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
+use mintswarm_domain::project::{
+    AppRole, Installation, Location, ProjectDraft, ProjectParts, ProjectRecord,
+};
+use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{Entry, EntryKind, Listing, RepoPath};
 use serde_json::{Map, Value, json};
 
@@ -2784,4 +2793,104 @@ fn a_transitional_config_with_a_ceiling_or_permissions_block_is_refused() {
         let text = refused_in(&reader, &project, "config.yaml", block);
         assert!(text.contains(home), "{text}");
     }
+}
+
+/// `one_repo`, its repository `a` at `o/a`, with `installations`, each `(account, role)` on
+/// GitHub, built through `ProjectDraft::new`.
+fn one_repo_installed(installations: &[(&str, Option<AppRole>)]) -> ProjectRecord {
+    let base = one_repo();
+    let parts = ProjectParts {
+        id: base.id().clone(),
+        name: base.name().to_owned(),
+        owner: base.owner().cloned(),
+        mode: base.mode(),
+        weight: base.weight(),
+        repositories: base.repositories().to_vec(),
+        trackers: base.trackers().to_vec(),
+        installations: installations
+            .iter()
+            .zip(1..)
+            .map(|((account, role), id)| Installation {
+                host: Host::Github,
+                id: InstallationId(id),
+                account: Login((*account).to_owned()),
+                role: *role,
+            })
+            .collect(),
+        definitions: base.definitions().clone(),
+        settings: Some(base.settings().clone()),
+        memories: base.memories().clone(),
+        decision_tracker: base.decision_tracker().clone(),
+    };
+    ProjectDraft::new(parts)
+        .expect("a valid draft")
+        .into_record()
+        .expect("a settings location")
+}
+
+/// The repository settings document of `a` trusting the keeper to merge.
+const KEEPER_MERGE: &str = "actions:\n  merge: { people: none, apps: [keeper] }\n";
+
+/// The App roles `record`'s split documents leave unresolved, `a`'s merge naming the keeper.
+fn unresolved_for(record: &ProjectRecord) -> Vec<UnresolvedRole> {
+    let reader = with_settings_files(record, &[("repository-settings/a.yaml", KEEPER_MERGE)]);
+    let config = load(&reader, record).expect("the documents load");
+    unresolved_roles(record, &config).expect("mapped actions")
+}
+
+#[test]
+fn a_role_with_no_installation_of_it_on_the_account_is_unresolved() {
+    let unresolved = vec![UnresolvedRole {
+        action: Action::Merge,
+        repo_key: repo_key("a"),
+        role: AppRole::Keeper,
+    }];
+    for installations in [
+        &[][..],
+        &[("o", None)][..],
+        &[("elsewhere", Some(AppRole::Keeper))][..],
+        &[("o", Some(AppRole::Bee))][..],
+    ] {
+        let record = one_repo_installed(installations);
+        assert_eq!(unresolved_for(&record), unresolved, "{installations:?}");
+    }
+}
+
+#[test]
+fn a_role_installed_on_the_account_resolves_in_any_case() {
+    for account in ["o", "O"] {
+        let record = one_repo_installed(&[("o-other", None), (account, Some(AppRole::Keeper))]);
+        assert_eq!(unresolved_for(&record), [], "{account}");
+        let repository = &record.repositories()[0];
+        assert_eq!(
+            role_installation(&record, repository, AppRole::Keeper).map(|found| &found.account),
+            Some(&Login(account.to_owned()))
+        );
+        assert_eq!(role_installation(&record, repository, AppRole::Bee), None);
+    }
+}
+
+#[test]
+fn unmapped_actions_are_an_error_not_no_roles() {
+    let record = one_repo_installed(&[("o", Some(AppRole::Keeper))]);
+    let config = load(&config_only(&record), &record).expect("config.yaml loads");
+    assert!(
+        matches!(
+            unresolved_roles(&record, &config),
+            Err(ProjectConfigError::UnmappedApp { .. })
+        ),
+        "{:?}",
+        unresolved_roles(&record, &config)
+    );
+}
+
+#[test]
+fn a_missing_repository_settings_document_names_its_repo_key() {
+    let project = one_repo();
+    let config = load(&with_settings_files(&project, &[]), &project).expect("the documents load");
+    assert_eq!(missing_repository_settings(&config), [repo_key("a")]);
+
+    let reader = with_settings_files(&project, &[("repository-settings/a.yaml", KEEPER_MERGE)]);
+    let config = load(&reader, &project).expect("the documents load");
+    assert_eq!(missing_repository_settings(&config), []);
 }

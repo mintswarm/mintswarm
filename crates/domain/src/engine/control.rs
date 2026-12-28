@@ -168,11 +168,11 @@ impl Walk<'_> {
         }
     }
 
-    /// A control expression in a timeout chain ends the wait of the human call whose chain holds
+    /// A control expression in a timeout chain ends the wait of the waiting call whose chain holds
     /// it, before it acts, however it then acts: the call's own job ends through `end_job` as
-    /// `deadline`, its assignment goes to its frame, and what blocks it is withdrawn. A `stop` or
-    /// a `rematch` in a frame that a call of a timeout chain entered, at any depth, ends that
-    /// human call's wait the same way, since it ends the run.
+    /// `deadline`, a human call's assignment goes to its frame, and what blocks it is withdrawn. A
+    /// `stop` or a `rematch` in a frame that a call of a timeout chain entered, at any depth, ends
+    /// that waiting call's wait the same way, since it ends the run.
     fn end_timed_calls(
         &self,
         plan: &mut Plan,

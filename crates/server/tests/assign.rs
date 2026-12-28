@@ -6,7 +6,9 @@
 //! owners, and on a login GitHub drops. `release` removes the assignments the keeper or the bee made and
 //! keeps those a person made, whatever the reason. Every request goes with the keeper's minted
 //! token, an inherited `MSW_TOKEN` is ignored, a keeper config that is the bee's is refused, and
-//! no secret leaks.
+//! no secret leaks. Both refuse, with no request, a repository their records name as a source,
+//! a run with neither `--config` nor `--project-setup`, and a `--config` whose store nobody
+//! listens on.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -21,8 +23,10 @@ use mintswarm_domain::tracker::AssignmentReason;
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_server::assign::{self, Action, FAILED, REFUSED};
+use mintswarm_server::records::RecordArgs;
 use support::{
-    BEE_SLUG, Home, KEEPER_SLUG, assert_no_leak, pem_body, private_key, script_mint, windows,
+    BEE_SLUG, Home, KEEPER_SLUG, NO_DATABASE, Named, assert_no_leak, pem_body, private_key,
+    put_plane_config, put_project_setup, script_mint, windows,
 };
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
@@ -139,7 +143,7 @@ async fn run(
     run_at(home, server, action, reason, vars, None).await
 }
 
-/// [`run`] with `base` as `--base`.
+/// [`run`] with `base` as `--base`, and a project setup naming [`REPO`] as tracking.
 async fn run_at(
     home: &Home,
     server: &Responder,
@@ -148,11 +152,29 @@ async fn run_at(
     vars: &[(&str, OsString)],
     base: Option<&str>,
 ) -> Outcome {
+    let records = RecordArgs {
+        config: None,
+        project_setup: Some(put_project_setup(home.path(), REPO, Named::Tracking)),
+    };
+    run_with(home, server, action, reason, vars, base, records).await
+}
+
+/// [`run_at`] with `records` as the record options.
+async fn run_with(
+    home: &Home,
+    server: &Responder,
+    action: Action,
+    reason: AssignmentReason,
+    vars: &[(&str, OsString)],
+    base: Option<&str>,
+    records: RecordArgs,
+) -> Outcome {
     let request = assign::Request {
         repo: REPO.to_owned(),
         issue: 7,
         reason,
         base: base.map(str::to_owned),
+        records,
     };
     let vars: HashMap<&str, OsString> = vars.iter().cloned().collect();
     let lookup = |name: &str| vars.get(name).cloned();
@@ -903,4 +925,66 @@ async fn an_unowned_issue_at_a_known_base_without_codeowners_keeps_its_line() {
         "{:?}",
         outcome.requests
     );
+}
+
+/// The record options that refuse [`REPO`] before any request, each with what it is.
+fn refusing_records(home: &Home) -> Vec<(&'static str, RecordArgs, &'static str)> {
+    let dir = home.path().join("source");
+    std::fs::create_dir_all(&dir).expect("the directory is created");
+    vec![
+        (
+            "a source record",
+            RecordArgs {
+                config: None,
+                project_setup: Some(put_project_setup(&dir, REPO, Named::Source)),
+            },
+            "`upstream` is a source tracker",
+        ),
+        (
+            "no record option",
+            RecordArgs::default(),
+            "give --config or --project-setup",
+        ),
+        (
+            "a store nobody listens on",
+            RecordArgs {
+                config: Some(put_plane_config(home.path(), REPO, NO_DATABASE)),
+                project_setup: None,
+            },
+            "the stored trackers could not be read",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn assign_and_release_refuse_a_source_and_a_missing_or_unreachable_record() {
+    let home = home();
+    for action in [Action::Assign, Action::Release] {
+        for (what, records, says) in refusing_records(&home) {
+            let server = Responder::start().await;
+            script_issue(&server, OWNER);
+            script_assign(&server, OWNER);
+            let outcome = run_with(
+                &home,
+                &server,
+                action,
+                AssignmentReason::NeedsInput,
+                &[],
+                None,
+                records,
+            )
+            .await;
+            assert_failed(&outcome, action, REFUSED, what);
+            assert!(
+                outcome.stderr.contains(says),
+                "{what}: {:?}",
+                outcome.stderr
+            );
+            assert!(
+                outcome.requests.is_empty(),
+                "{what}: {:?}",
+                outcome.requests
+            );
+        }
+    }
 }

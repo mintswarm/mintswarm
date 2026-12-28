@@ -15,9 +15,10 @@ use mintswarm_config::{
     AWAITING_APPROVAL, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
 };
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef, FieldSource};
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, TrackerKey};
 use mintswarm_domain::interaction::InteractionEnding;
-use mintswarm_domain::queue::{Retries, RetryDecision};
+use mintswarm_domain::project::TrackerRole;
+use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_domain::tracker::{
     AssignmentReason, Assignments, Fields, Issue, IssueType, Login, TrackerBase,
 };
@@ -25,7 +26,7 @@ use mintswarm_github::AssignedEvent;
 use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    Edge, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+    Edge, Fenced, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope, NewWorkItem, RetrySettings,
     ServiceScope, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, InteractionKind, JobKind, WorkItemKind};
@@ -43,6 +44,7 @@ use crate::state_sync::queue::PENDING_RETRY;
 use crate::testing::pg::silent::{Last, Relay, bounded, pool};
 use crate::testing::pg::{self, TestDatabase};
 use crate::testing::tracker::{FakeCall, FakeTracker, FakeTrackerError, FakeWrite};
+use crate::tracker::handles::TrackerHandles;
 
 const PROJECT: &str = "p";
 const BOT: &str = "widgets-plane[bot]";
@@ -52,6 +54,11 @@ const RETRIES: Retries = Retries {
     max_attempts: 5,
     backoff_seconds: 0,
 };
+
+/// The key of the project's tracker.
+fn tracker_key() -> TrackerKey {
+    TrackerKey::new("octo--widgets").expect("a tracker key")
+}
 
 /// What only the read of the interactions that assign someone holds.
 const ASSIGNING_READ: &str = "i.assigned_logins, o.interaction_id IS NULL";
@@ -363,6 +370,12 @@ struct World {
 impl World {
     /// The world of a project with `tracker.state` when `stateful`.
     async fn new(stateful: bool) -> Self {
+        Self::with_role(stateful, TrackerRole::Tracking).await
+    }
+
+    /// The world of a project with `tracker.state` when `stateful`, whose tracker key has
+    /// `role` in its handle registry.
+    async fn with_role(stateful: bool, role: TrackerRole) -> Self {
         let (db, _) = pg::migrated_database(migrations::embedded())
             .await
             .expect("the test database is migrated");
@@ -390,7 +403,12 @@ impl World {
         projects.set(
             &ProjectId(PROJECT.to_owned()),
             EffectProject {
-                tracker: Arc::clone(&tracker),
+                trackers: Arc::new(TrackerHandles::new([(
+                    tracker_key(),
+                    role,
+                    Some(Arc::clone(&tracker)),
+                )])),
+                tracker_key: tracker_key(),
                 state: stateful.then(state_settings),
             },
         );
@@ -857,6 +875,36 @@ async fn an_unanswered_read_of_the_interactions_changes_nothing() {
     let ran = bounded(world.handler_on(&queue).run(taken.job)).await;
     assert!(ran.is_err());
     assert_eq!(world.tracker.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_project_whose_tracker_is_a_source_refuses_the_job_for_good() {
+    let world = World::with_role(true, TrackerRole::Source).await;
+    world.open(&["ann"]).await;
+    let taken = world.take().await;
+    let id = taken.job.id.clone();
+    let failure = world
+        .handler()
+        .run(taken.job)
+        .await
+        .expect_err("a source write is refused");
+    assert_eq!(failure.class, RetryClass::Never);
+    let decision = world
+        .queue
+        .fail(taken.fence, failure, Value::Null, RETRIES)
+        .await
+        .expect("the job fails");
+    assert_eq!(decision, Fenced::Accepted(RetryDecision::Refuse));
+    let job = id.0.parse::<i64>().expect("a decimal id");
+    let attempts = format!("SELECT count(*) FROM mintswarm.job_attempts WHERE job_id = {job}");
+    assert_eq!(world.count(&attempts).await, 1, "one attempt is logged");
+    let refused =
+        format!("SELECT count(*) FROM mintswarm.jobs WHERE id = {job} AND refused_at IS NOT NULL");
+    assert_eq!(world.count(&refused).await, 1, "refused_at is set");
+    world.make_due().await;
+    assert!(take(&world.queue, "b").await.is_none(), "never taken again");
+    assert_eq!(world.tracker.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(world.tracker.inner.writes(), []);
 }
 
 #[tokio::test]

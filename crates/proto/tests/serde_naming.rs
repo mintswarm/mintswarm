@@ -79,6 +79,7 @@ fn writes_every_field_under_its_proto_name() {
         }],
         policy_sha256: "cd".into(),
         item_rules: vec![],
+        tracker: None,
     };
     assert_eq!(
         to_value(&stage).expect("writes"),
@@ -98,6 +99,7 @@ fn writes_every_field_under_its_proto_name() {
             "inputs": [{"path": "issue.md", "sha256": "ab", "size": 3}],
             "policy_sha256": "cd",
             "item_rules": [],
+            "tracker": null,
         })
     );
 
@@ -133,6 +135,7 @@ fn writes_every_field_under_its_proto_name() {
                 "keep_round": null,
                 "landing_facts": null,
                 "permission_change": null,
+                "tracker": null,
             },
             "lease": null,
             "checkpoint": null,
@@ -562,6 +565,7 @@ fn a_stored_step_job_round_trips() {
             "keep_round": null,
             "landing_facts": null,
             "permission_change": null,
+            "tracker": null,
         })
     );
 }
@@ -602,8 +606,74 @@ fn a_stored_stage_job_round_trips() {
             "inputs": [{"path": "issue.md", "sha256": "d".repeat(64), "size": 0}],
             "policy_sha256": "",
             "item_rules": [],
+            "tracker": null,
         })
     );
+}
+
+/// A stored tracker binding, as the plane writes it, with `size` in field mode and `priority`
+/// in labels mode.
+fn stored_tracker_binding() -> Value {
+    json!({
+        "tracker_key": "mintswarm",
+        "mapping_name": "default",
+        "fields": {
+            "priority": {"field": null, "labels": {}},
+            "size": {"field": {"id": "IFSS_kwDO1"}, "labels": null},
+        },
+    })
+}
+
+/// A stage job and a step job, each with a tracker binding holding one field-mode and one
+/// labels-mode entry, read, write back in full and pass the JSON round trip unchanged.
+#[test]
+fn stage_and_step_jobs_with_a_tracker_binding_round_trip_in_serde_naming() {
+    let stage_sample = json!({
+        "job_id": "j-1",
+        "attempt_id": "a-1",
+        "issue": 1179,
+        "components": ["api"],
+        "stage": "implement",
+        "harness": "claude",
+        "model": "opus",
+        "effort": null,
+        "base": "b".repeat(40),
+        "instructions": "c".repeat(40),
+        "artefact": "handoff",
+        "round": 1,
+        "inputs": [],
+        "policy_sha256": "",
+        "item_rules": [],
+        "tracker": stored_tracker_binding(),
+    });
+    let written = round_trip::<StageJob>(&stage_sample);
+    assert_eq!(written, stage_sample);
+    let stage: StageJob = from_value(&stage_sample, Read::Strict).expect("the sample reads");
+    let again: StageJob = from_value(&to_value(&stage).expect("the job writes"), Read::Strict)
+        .expect("the write-back reads");
+    assert_eq!(again, stage);
+
+    let step_sample = json!({
+        "job_id": "j-2",
+        "attempt_id": "a-2",
+        "step": "gates",
+        "base": "a".repeat(40),
+        "head": null,
+        "inputs": [],
+        "push": null,
+        "gates": null,
+        "commit": null,
+        "keep_round": null,
+        "landing_facts": null,
+        "permission_change": null,
+        "tracker": stored_tracker_binding(),
+    });
+    let written = round_trip::<StepJob>(&step_sample);
+    assert_eq!(written, step_sample);
+    let step: StepJob = from_value(&step_sample, Read::Strict).expect("the sample reads");
+    let again: StepJob = from_value(&to_value(&step).expect("the job writes"), Read::Strict)
+        .expect("the write-back reads");
+    assert_eq!(again, step);
 }
 
 /// A stored heartbeat budget: a list of limits with Z-form timestamps, as the runner writes

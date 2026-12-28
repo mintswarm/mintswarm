@@ -301,10 +301,10 @@ The built-in catalogue is closed in code. The signatures of the built-ins in the
   - **What it refuses.** There, a posting built-in (`post_comment`, `post_review` or `set_check_run`) refuses, as `failed`, a body, line comment or summary text holding a line that opens `<!-- mintswarm:`, other than the marker the built-in adds itself. Fenced blocks are no exception.
   - **Where it does not apply.** Records, packages and steers that the factory posts on its own subjects carry their own marker lines and are not formatted from untrusted data, so `post_comment` posts them as today.
   - It is the backstop behind [escaping on entry](#escaping-and-printing).
-- **`await_event`** waits inside the run until one of the external events its `events` param names holds for its PR, and ends with that event as its outcome. Planning and running the call are planned with [#2411](https://github.com/mintswarm/mintswarm/issues/2411).
+- **`await_event`** waits inside the run until one of the external events its `events` param names holds for its PR, and ends with that event as its outcome. Running the call, its job in the queue and its end by an event, is planned with [#2412](https://github.com/mintswarm/mintswarm/issues/2412) and [#2414](https://github.com/mintswarm/mintswarm/issues/2414).
   - Its executor is `External`, as for an observed fact, with no worktree and no fixed state. The call is carried out as an event wait job that no one leases ([The engine's calls](job-queue.md#work-items-and-jobs)), and the invocation waits at it as `suspended` ([6.1](#61-actions-and-results)).
-  - A bound `pr` must name the run's own PR. When `pr` is unbound, the call acts on the run's PR, as a built-in made for a PR does.
-  - At planning, a run with no PR records the call `failed` with the cause `no_subject`, and a call naming an event that the PR's [event source](#event-sources) does not give records it `failed` with the cause `unsupported_event`. Its `on_status` routing applies to both (planned, [#2411](https://github.com/mintswarm/mintswarm/issues/2411)).
+  - A bound `pr` must name the run's own PR: one that names another PR records the call `failed` with the cause `foreign_pr` at planning. When `pr` is unbound, the call acts on the run's PR, as a built-in made for a PR does.
+  - At planning, a run with no PR records the call `failed` with the cause `no_subject`, and a call naming an event that the PR's [event source](#event-sources) does not give records it `failed` with the cause `unsupported_event`. Its `on_status` routing applies to both, and to `foreign_pr`.
   - The loader refuses, in phase 4, `events` missing or empty (`no_events`), a name outside the catalogue (`unknown_event`), a name given twice (`duplicate_event`), an outcome-map key of the call site that the call's `events` does not name (`unnamed_event`), and a `timeout:` on the call site (`timeout_form`; [6.9](#69-timeouts-and-interpolation)).
   - Its known outcomes are the events it names ([6.1](#61-actions-and-results)). A named event that the call site does not route falls through to the next call site, which is the happy path.
   - `refusal` is present only on `checks_failed`, `conflict` and `changes_requested`, and absent on every other outcome ([6.5](#65-binding-and-definite-assignment)). It is the artefact that the refusal trigger's `{ provided: refusal }` gives for the same event ([6.8](#68-triggers)), so a mitigation reads it as a recovery pipeline does (planned, [#2414](https://github.com/mintswarm/mintswarm/issues/2414)).
@@ -792,7 +792,7 @@ The rules below are normative for the types, the loader and the engine.
   - an `outcome`, meaningful only when the status is `complete`;
   - its artefacts.
 - A runtime outcome outside the known set is a protocol error and becomes `failed`.
-- `suspended` is a pause while the invocation waits for a person's answer, for children, or for an external event (the last planned, [#2411](https://github.com/mintswarm/mintswarm/issues/2411)). It is never caught, and the same invocation resumes afterwards.
+- `suspended` is a pause while the invocation waits for a person's answer, for children, or for an external event. It is never caught, and the same invocation resumes afterwards.
 - `failed` reaches `on_status` only after the engine's retries are spent (`ATTEMPT_CAP`).
 
 ### 6.2 Routing
@@ -1060,7 +1060,7 @@ If every job's executor returns, every automatic execution reaches completion, f
   - skips and `skip_to` jumps;
   - accepting `skip`s in `exceeded` chains ([6.4](#64-loops-and-termination));
   - exits and status handlers;
-  - timeout chains that end in a control expression, which leave the human call's or the event wait's outputs absent (the event wait planned, [#2411](https://github.com/mintswarm/mintswarm/issues/2411); [6.9](#69-timeouts-and-interpolation));
+  - timeout chains that end in a control expression, which leave the human call's or the event wait's outputs absent ([6.9](#69-timeouts-and-interpolation));
   - optional outputs and `required_when`.
 
   The failover restart ([6.6](#66-passes-revisions-and-evidence)) adds no path, because it runs again call sites that the normal path already contains.
@@ -1309,14 +1309,14 @@ external_pr:                           # planned (#1418)
 
 ### 6.9 Timeouts and interpolation
 
-- **Timeouts on a human call site or an `await_event` call site** are an ordered list of steps, each `{ after: <duration>, then: [<chain>] }`. On an `await_event` call site they are planned with [#2411](https://github.com/mintswarm/mintswarm/issues/2411), and the single `timeout:` form is refused there (`timeout_form`).
+- **Timeouts on a human call site or an `await_event` call site** are an ordered list of steps, each `{ after: <duration>, then: [<chain>] }`. On an `await_event` call site the single `timeout:` form is refused (`timeout_form`).
   - Durations ([Durations](#durations)) count in plane time from when the call's own job is unblocked, once its `before` hooks have ended: the human call's interaction job, or the event wait's job, from its listener's `since` ([The Postgres store](job-queue.md#the-postgres-store)).
   - Each step fires once, when its duration has passed and the call is still waiting. A step whose duration passes while an earlier step's chain runs fires when that chain has ended.
   - A step runs its chain, for example `escalate`, or `post_comment` to another person.
   - The wait goes on unless the chain ends in a control expression. If it does, the expression acts at the call site as any routing chain would, and the call's outputs are then absent ([6.5](#65-binding-and-definite-assignment)).
   - A `restart` in the chain, written there or issued by a call in it, ends the wait as soon as it acts, also when the guard cancels it or the barrier refuses it ([6.3](#63-control-expressions); planned, [#1253](https://github.com/mintswarm/mintswarm/issues/1253)). No answer or event can then reach the call.
   - Later steps chain the escalation, each firing after its own duration.
-  - An event that ends an event wait while one of its timeout chains runs ends that chain first, as a person's answer does at a human call (planned, [#2411](https://github.com/mintswarm/mintswarm/issues/2411)).
+  - An event that ends an event wait while one of its timeout chains runs ends that chain first, as a person's answer does at a human call.
   - Steps follow the same guard and reset rules as other chains ([6.4](#64-loops-and-termination)).
 
   ```yaml

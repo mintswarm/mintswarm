@@ -45,10 +45,10 @@
 //!   set, and the tool prints `short-title: already set`; otherwise it writes the value and
 //!   prints `short-title: <value>`.
 //!
-//! A field-mode id is resolved by name, in this order: the issue's own entry for the field, the
-//! per-account cache `msw-state.py fields resolve` writes (read only here: `MSW_FIELD_CACHE`,
-//! else `$HOME/.config/mintswarm/issue-fields.json`, keyed by the `--repo` owner in any case and
-//! then by field name), then the organisation's fields. When an error calls for it
+//! A field-mode id is resolved by name through [`RunnerFieldIds`], in this order: the issue's own
+//! entry for the field, the per-account cache `msw-state.py fields resolve` writes
+//! (`MSW_FIELD_CACHE`, else `$HOME/.config/mintswarm/issue-fields.json`, keyed by the `--repo`
+//! owner in any case and then by field name), then the organisation's fields. When an error calls for it
 //! ([`FieldError::should_resolve_again`]), the id is resolved once more in a fresh pass, skipping
 //! the one that failed, the check before the write is repeated, and the write is retried once.
 //! Any failure once requests have started exits 1 with one `field: ` line on stderr: no id
@@ -67,40 +67,34 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 
-use mintswarm_config::{
-    RepoConfig, StateSettings, StatusMode, TrackerField, TrackerMapping, load_tracker_mapping,
-};
+use mintswarm_config::{RepoConfig, StateSettings, StatusMode, TrackerField, TrackerMapping};
 use mintswarm_domain::facts::catalogue::{Provenance, ProvenanceKind, ProvenanceSource};
 use mintswarm_domain::facts::{Fact, LogFact, kinds};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::short_title;
-use mintswarm_github::{FieldClient, FieldPass, GitHubFieldCatalogue, StatusClient, Token};
+use mintswarm_github::{FieldClient, FieldPass, StatusClient, Token};
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
-use serde_json::Value;
 
 use super::changed::{failure, setup_error};
 use super::fact;
+use super::field_ids::{RunnerFieldIds, cache_path};
 use super::msw_vcs::checked_base;
 use super::plan_args::{self, Spec};
-use super::project_setup::{checkout_repository, record_at};
+use super::project_setup::tracker_mapping_at;
 use super::run_gates::Env;
 use super::tracker::{read_token, reads, runtime, split_repo};
-use crate::exec::git::{GitError, GitLocationReader, GitStore};
+use crate::exec::git::{GitError, GitStore};
 use crate::journal::{self, JOURNAL_ENV};
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool field --worktree DIR <name> set <value> --issue N --base COMMIT --repo OWNER/NAME";
 
-/// The variable naming the field id cache.
-pub const CACHE_VAR: &str = "MSW_FIELD_CACHE";
-
-/// The field id cache under `$HOME` when [`CACHE_VAR`] is unset.
-const HOME_CACHE: &str = ".config/mintswarm/issue-fields.json";
+pub use super::field_ids::CACHE_VAR;
 
 const SPEC: Spec = Spec {
     required: &["--issue", "--base", "--repo"],
@@ -193,7 +187,7 @@ struct Request<'a> {
     issue: u64,
     token: Token,
     api_base: &'a str,
-    cache: Option<PathBuf>,
+    ids: RunnerFieldIds,
     fields: FieldClient,
     statuses: StatusClient,
 }
@@ -231,7 +225,9 @@ async fn command(
         .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
     let statuses = StatusClient::new(api_base, owner, repo)
         .map_err(|e| Stop::Unusable(format!("--repo: {e}")))?;
-    let mapping = base_mapping(&store, &base, flags.required("--repo")).await?;
+    let mapping = tracker_mapping_at(&store, &base, flags.required("--repo"))
+        .await
+        .map_err(Stop::Unusable)?;
     let role = Role::of(field, &mapping, value)?;
     // Only a state write records a fact, so only `state` reads the config its item needs.
     let config = match field {
@@ -247,13 +243,20 @@ async fn command(
         _ => None,
     };
     let token = read_token(env).map_err(Stop::Unusable)?;
+    let ids = RunnerFieldIds {
+        api_base: api_base.to_owned(),
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        token: token.clone(),
+        cache: cache_path(env),
+    };
     let request = Request {
         owner,
         repo,
         issue,
         token,
         api_base,
-        cache: cache_path(env),
+        ids,
         fields,
         statuses,
     };
@@ -326,39 +329,6 @@ fn base_commit(cwd: &Path, base: &str) -> Result<(GitStore, RevId), Stop> {
     let base =
         checked_base(&checkout.store, base).map_err(|setup| setup_error(&setup, "--base"))?;
     Ok((checkout.store, base))
-}
-
-/// The typed mapping of the project's tracker on `repo` at `base`: the record from the setup
-/// file at `base` in `store`, and the mapping read through the git location reader over the
-/// checkout's repository in `store`.
-async fn base_mapping(store: &GitStore, base: &RevId, repo: &str) -> Result<TrackerMapping, Stop> {
-    let record =
-        record_at(store, base, &base.0).map_err(|error| Stop::Unusable(error.at(&base.0)))?;
-    let repository = checkout_repository(&record).map_err(Stop::Unusable)?;
-    let tracker = record
-        .trackers()
-        .iter()
-        .find(|tracker| tracker.locator.eq_ignore_ascii_case(repo))
-        .ok_or_else(|| {
-            Stop::Unusable(format!(
-                "--repo {repo} is the repository of no tracker of the project"
-            ))
-        })?;
-    let reader = GitLocationReader::new(store, repository);
-    let mapping = load_tracker_mapping(&reader, &record, &tracker.tracker_key, base)
-        .await
-        .map_err(|error| Stop::Unusable(format!("the tracker mapping at the base: {error}")))?;
-    TrackerMapping::from_document(mapping.typed())
-        .map_err(|error| Stop::Unusable(format!("{} at the base: {error}", mapping.source().name)))
-}
-
-/// The field id cache's path: [`CACHE_VAR`] when set and non-empty, else [`HOME_CACHE`] under
-/// `$HOME`, else none.
-fn cache_path(env: Env<'_>) -> Option<PathBuf> {
-    let set = |name| env(name).filter(|value| !value.is_empty());
-    set(CACHE_VAR)
-        .map(PathBuf::from)
-        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(HOME_CACHE)))
 }
 
 /// The role a run writes, with what its block at the base says.
@@ -473,7 +443,12 @@ impl Writer<'_> {
         if let Some(done) = self.precheck(&pass, name).await? {
             return Ok(done);
         }
-        let Some(id) = resolve(&pass, request, self.issue, name, None).await? else {
+        let Some(id) = request
+            .ids
+            .find(&pass, self.issue, name, None)
+            .await
+            .map_err(Stop::Failed)?
+        else {
             return Err(Stop::Failed(format!(
                 "no field id found for {name:?} on #{}: set the field on one issue in GitHub, \
                  then run `msw-state.py fields resolve ISSUE`",
@@ -490,7 +465,12 @@ impl Writer<'_> {
         if let Some(done) = self.precheck(&pass, name).await? {
             return Ok(done);
         }
-        let Some(again) = resolve(&pass, request, self.issue, name, Some(id)).await? else {
+        let Some(again) = request
+            .ids
+            .find(&pass, self.issue, name, Some(id))
+            .await
+            .map_err(Stop::Failed)?
+        else {
             return Err(rejected(name, &error));
         };
         match self.attempt(&pass, Some(again)).await {
@@ -557,74 +537,6 @@ impl Writer<'_> {
     }
 }
 
-/// The id of the field `name`, from the issue's entry, the cache or the organisation, in that
-/// order, skipping `skip`; `None` when no source yields one.
-async fn resolve(
-    pass: &FieldPass<'_>,
-    request: &Request<'_>,
-    issue: u64,
-    name: &str,
-    skip: Option<u64>,
-) -> Result<Option<u64>, Stop> {
-    let other = |id: &u64| Some(*id) != skip;
-    if let Some(id) = pass
-        .issue_field_id(IssueNumber(issue), name)
-        .await
-        .map_err(failed)?
-        .filter(other)
-    {
-        return Ok(Some(id));
-    }
-    if let Some(path) = &request.cache
-        && let Some(id) = cached(path, request.owner, name)?.filter(other)
-    {
-        return Ok(Some(id));
-    }
-    // The bot usually cannot read the organisation's fields; a refusal falls through.
-    let catalogue = GitHubFieldCatalogue::new(
-        request.api_base,
-        request.owner,
-        request.repo,
-        request.token.clone(),
-    )
-    .map_err(|e| Stop::Failed(e.to_string()))?;
-    Ok(catalogue.field_id(name).await.ok().filter(other))
-}
-
-/// The id the cache at `path` holds for `owner`, matched in any case, and the field `name`;
-/// `None` when the file is missing or holds none. A malformed cache is a failure naming it.
-fn cached(path: &Path, owner: &str, name: &str) -> Result<Option<u64>, Stop> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(Stop::Failed(format!(
-                "cannot read the field id cache {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    let malformed = || {
-        Stop::Failed(format!(
-            "the field id cache {} is malformed; fix or remove it",
-            path.display()
-        ))
-    };
-    let cache: Value = serde_json::from_str(&text).map_err(|_| malformed())?;
-    let accounts = cache.as_object().ok_or_else(malformed)?;
-    for ids in accounts.values() {
-        let ids = ids.as_object().ok_or_else(malformed)?;
-        if !ids.values().all(|id| id.as_u64().is_some()) {
-            return Err(malformed());
-        }
-    }
-    Ok(accounts
-        .iter()
-        .find(|(account, _)| account.eq_ignore_ascii_case(owner))
-        .and_then(|(_, ids)| ids.get(name))
-        .and_then(Value::as_u64))
-}
-
 /// Sets the request's issue status to `status` when it is another, and reads it back in a fresh
 /// pass after setting it.
 async fn sync_status(request: &Request<'_>, status: &str) -> Result<(), Stop> {
@@ -667,62 +579,4 @@ fn rejected(name: &str, error: &FieldError) -> Stop {
          field may lack the option, which an organisation admin adds, or the field was \
          recreated, which `msw-state.py fields resolve ISSUE` fixes"
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_cache_is_keyed_by_owner_in_any_case_then_by_field() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("issue-fields.json");
-        assert!(matches!(cached(&path, "acme", "msw-state"), Ok(None)));
-        std::fs::write(
-            &path,
-            r#"{"Acme": {"msw-state": 11, "msw-short-title": 12}}"#,
-        )
-        .unwrap();
-        assert!(matches!(cached(&path, "acme", "msw-state"), Ok(Some(11))));
-        assert!(matches!(
-            cached(&path, "ACME", "msw-short-title"),
-            Ok(Some(12))
-        ));
-        assert!(matches!(cached(&path, "acme", "Effort"), Ok(None)));
-        assert!(matches!(cached(&path, "other", "msw-state"), Ok(None)));
-        for bad in [
-            "[]",
-            "{\"acme\": []}",
-            "{\"acme\": {\"x\": \"1\"}}",
-            "not json",
-        ] {
-            std::fs::write(&path, bad).unwrap();
-            assert!(
-                matches!(cached(&path, "acme", "x"), Err(Stop::Failed(_))),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_cache_path_prefers_its_variable_then_home() {
-        let both = |name: &str| match name {
-            CACHE_VAR => Some(OsString::from("/c/ids.json")),
-            "HOME" => Some(OsString::from("/home/bee")),
-            _ => None,
-        };
-        assert_eq!(cache_path(&both), Some(PathBuf::from("/c/ids.json")));
-        let home = |name: &str| match name {
-            CACHE_VAR => Some(OsString::new()),
-            "HOME" => Some(OsString::from("/home/bee")),
-            _ => None,
-        };
-        assert_eq!(
-            cache_path(&home),
-            Some(PathBuf::from(
-                "/home/bee/.config/mintswarm/issue-fields.json"
-            ))
-        );
-        assert_eq!(cache_path(&|_: &str| None), None);
-    }
 }

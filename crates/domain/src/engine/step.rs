@@ -1,5 +1,5 @@
 //! The engine step: the pure function that takes a compiled program, a run's state with its
-//! opening run, and what has just finished, and gives one plan that runs the run to its next
+//! opening run and its pull request, and what has just finished, and gives one plan that runs the run to its next
 //! wait, as the section "How a step walks" of `docs/architecture/pipeline-engine.md` states it.
 //!
 //! The step works on a plan of its own and gives it only when every rule it calls has agreed, so
@@ -22,6 +22,7 @@ use super::state::RunState;
 use super::state::{
     FrameStatus, InteractionKind, LiveJob, LiveWork, Owner, PreviousRun, ReportedFact, ResultEnd,
 };
+use super::subject::Subject;
 use super::timeout;
 use super::view::{ResourceRef, ViewError};
 use super::walk::{Failed, Item, Walk, hook_holder};
@@ -57,9 +58,9 @@ pub enum Finished {
         /// The answer.
         answer: EscalationAnswer,
     },
-    /// A timeout step of a waiting human call is due ([`super::due`]).
+    /// A timeout step of a waiting call, a human call or an event wait, is due ([`super::due`]).
     Timeout {
-        /// The human call's own job.
+        /// The waiting call's own job.
         job: JobId,
         /// The step, by its index in the call site's `timeouts`, counted from 0.
         step: usize,
@@ -129,9 +130,10 @@ pub enum StepError {
     /// can undo it; `None` names one the plan records.
     Unmade(Option<ResourceId>),
     /// The timeout step is not due by the state: it has fired, the call has no such step, or the
-    /// call does not wait for its answer alone, as [`super::due`] says but for the time.
+    /// call does not wait alone, for its answer or its event, as [`super::due`] says but for the
+    /// time.
     NotDue {
-        /// The human call's own job.
+        /// The waiting call's own job.
         job: JobId,
         /// The step.
         step: usize,
@@ -230,15 +232,17 @@ impl From<PlaceError> for StepError {
     }
 }
 
-/// Runs the run of `state`, whose program is `program` and whose opening run is `opening`, from
-/// what has just `finished` to its next wait, and gives the plan; or, for an answer to an
-/// escalation that nothing waits for while the run is closing, [`Planned::Closing`].
+/// Runs the run of `state`, whose program is `program`, whose opening run is `opening` and whose
+/// pull request is `subject`, from what has just `finished` to its next wait, and gives the plan;
+/// or, for an answer to an escalation that nothing waits for while the run is closing,
+/// [`Planned::Closing`]. An `await_event` call in a run without a `subject` records `failed`.
 ///
 /// The same inputs always give the same result. An error leaves no plan.
 pub fn step(
     program: &CompiledProgram,
     state: &RunState,
     opening: Option<&PreviousRun>,
+    subject: Option<&Subject>,
     finished: &Finished,
 ) -> Result<Planned, StepError> {
     let mut plan = Plan::default();
@@ -246,6 +250,7 @@ pub fn step(
         program,
         state,
         opening,
+        subject,
     };
     match finished {
         Finished::Job(end) => inputs.job(&mut plan, end)?,
@@ -282,6 +287,7 @@ pub(super) struct Inputs<'a> {
     pub(super) program: &'a CompiledProgram,
     pub(super) state: &'a RunState,
     pub(super) opening: Option<&'a PreviousRun>,
+    pub(super) subject: Option<&'a Subject>,
 }
 
 impl<'a> Inputs<'a> {
@@ -293,6 +299,7 @@ impl<'a> Inputs<'a> {
             program: self.program,
             state: self.state,
             opening: self.opening,
+            subject: self.subject,
             finished,
         }
     }
@@ -334,7 +341,7 @@ impl<'a> Inputs<'a> {
             return self.default_rewind(plan, &walk, live, &end, frame, place);
         }
         let ended = matches!(end.result, JobResult::Outcome { .. } | JobResult::Status(_));
-        if ended && !assessment && walk.is_human(plan, &stored, place)? {
+        if ended && !assessment && walk.is_waiting(plan, &stored, place)? {
             self.end_chains(plan, &walk, frame, place)?;
         }
         let mut unknown = None;
@@ -368,8 +375,9 @@ impl<'a> Inputs<'a> {
         self.end_phase(plan, &walk, Some(live), failed)
     }
 
-    /// A person has answered the human call at `place` in `frame` while a timeout chain of it
-    /// runs: the answer ends the wait, and so the chain. Each active frame that a call of the
+    /// The waiting call at `place` in `frame` has ended while a timeout chain of it runs, by a
+    /// person's answer to a human call or an event that ends an event wait: the end ends the
+    /// wait, and so the chain. Each active frame that a call of the
     /// chain entered is abandoned, and each live job of the chain ends through `end_job`: an
     /// unleased one is deleted and a leased one marked late, so that it ends without routing
     /// anything. An escalation the chain raised stays.
@@ -417,10 +425,10 @@ impl<'a> Inputs<'a> {
         Ok(())
     }
 
-    /// A person has answered a human call after a status left its timeout chain, while an
-    /// enclosing handler acts for that status: the answer comes late. Its result is recorded,
-    /// marked late, and routes nothing; what the call owns goes to its frame, where its
-    /// assignment is released. The call jobs it held back, which would go on in the frame the
+    /// A waiting call has ended, by a person's answer to a human call or an event that ends an
+    /// event wait, after a status left its timeout chain, while an enclosing handler acts for that
+    /// status: the end comes late. Its result is recorded, marked late, and routes nothing; what
+    /// the call owns goes to its frame, where a human call's assignment is released. The call jobs it held back, which would go on in the frame the
     /// status left, end through `end_job`, as the frame's ending would end them. The end phase
     /// follows.
     fn timed_out(
@@ -846,7 +854,7 @@ impl<'a> Inputs<'a> {
         Ok(())
     }
 
-    /// The timeout step `step` of the human call whose own job is `job` fires: it is marked fired,
+    /// The timeout step `step` of the waiting call whose own job is `job` fires: it is marked fired,
     /// the job stays as it is, and the step's chain runs from its start at the call's place, with
     /// no finished job. A chain that runs out leaves the call waiting; a control expression in it
     /// ends the call as `deadline` before it acts. The end phase follows. A step that the state
@@ -1429,6 +1437,7 @@ fn insert_default(plan: &mut Plan, chain: &Chain, run: u32) -> usize {
             assessment: false,
             timeouts: Vec::new(),
             timeout: None,
+            wait: None,
         },
         attempts: 0,
     });

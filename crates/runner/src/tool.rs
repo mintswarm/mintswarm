@@ -133,8 +133,10 @@
 //! journal line with `proto::otlp` and appends it through [`crate::journal`], the one journal
 //! writer, printing its id. [`fact::end`], `fact end`, is the second writer through
 //! [`crate::journal`]: it harvests a stage run's transcript and writes the run's stage-run,
-//! phase, turn and tool-call spans, over [`mintswarm_rules::run_facts`]. Both are checked by
-//! `rust-test` rather than a self-test.
+//! phase, turn and tool-call spans, over [`mintswarm_rules::run_facts`]. [`fact::sweep`], `fact
+//! sweep`, writes through [`crate::journal`] over [`mintswarm_rules::run_facts`] too: it closes
+//! and reconstructs, from their transcripts, the stage runs with no end in the journal. All three
+//! are checked by `rust-test` rather than a self-test.
 //!
 //! [`metrics`] has no Python counterpart: `metrics report` reads the fact journal through
 //! [`crate::journal`], writing nothing, and prints a window's figures in Markdown, JSON Lines or
@@ -172,6 +174,13 @@
 //! exits 1 with `refused: issue-not-eligible` or `refused: issue-text-not-accepted`, writing
 //! nothing. It is checked by `rust-test` rather than a self-test.
 //!
+//! [`issue`] has no Python counterpart: `issue file` files one issue as the bee, once for an
+//! idempotency key, over [`mintswarm_github::IssueFiling`], with the kind's type or label from
+//! `tracker.kinds` and the component labels from `tracker.components` at a base commit, and
+//! field ids from [`field_ids`], which it shares with [`field`]. It reads `MSW_TOKEN`, never
+//! mints, prints `N URL` and exits 0 for filed or 3 for found. It is checked by `rust-test`
+//! rather than a self-test.
+//!
 //! [`job_agent`] has no Python counterpart: run by the dogfood session, it binds a stage of a job
 //! on the runner daemon over the job tools socket and writes the git-ignored per-job agent
 //! `.claude/agents/msw-job-<job>--<step>.md`, the stage's agent with the job MCP's tools and its
@@ -188,12 +197,13 @@
 //! directory as its checkout. The worker tools require it: msw-vcs, plan-floor,
 //! decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths,
 //! run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts,
-//! landing-floor, landing-decision, pr, push, field, ship, address, ancestor-decisions, render-agents, job-agent,
+//! landing-floor, landing-decision, pr, push, field, issue, ship, address, ancestor-decisions, render-agents, job-agent,
 //! intake-trust, readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
 //! frontmatter, check, template, prefetch, screen, metrics and wall-clock. corpus, fact and related decide per subcommand:
-//! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
-//! corpus sync, fact request, fact decision, plain fact append and related check refuse it.
+//! corpus seed, fact end, fact sweep, fact root, fact append with `--repo` and related write
+//! require it, and corpus sync, fact request, fact decision, plain fact append and related check
+//! refuse it.
 //! tracker takes it optionally, to name the job whose served-results log records the call. The
 //! runner-wide inputs, `runner.yaml` and the tracker corpus, come from the work directory, the
 //! binary's `--work-dir`, never from a worktree.
@@ -214,6 +224,7 @@ pub mod decomposition_floor;
 pub mod dependencies;
 pub mod fact;
 pub mod field;
+pub(crate) mod field_ids;
 pub mod frontmatter;
 pub mod gate_launch;
 pub mod gate_paths;
@@ -221,6 +232,7 @@ pub mod gate_select;
 pub mod glossary;
 pub mod guideline_pack;
 pub mod intake_trust;
+pub mod issue;
 pub mod job_agent;
 pub mod job_inputs;
 pub mod keep_round;

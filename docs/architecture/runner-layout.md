@@ -55,10 +55,14 @@ Stores are never deleted, displaced ones included.
 
 A work root is `worktrees/<work>/` in the runner directory, and holds everything one work item makes:
 
-- `repos/<repo-key>/`: a writable tree of a commit of that repository;
+- `repos/<repo-key>/`: a writable tree of a commit of that repository. Which repositories get a tree depends on the item's kind:
+  - a design or plan item gets a tree for every repository whose repository file declares one of the item's components, and for no other repository;
+  - an implementation item gets the tree of its one repository only;
 - `inputs/`, `outputs/`, `scratch/`, `harness/` and `tools/`, created empty.
 
 `<work>` is a name the caller gives, such as a job id, checked as one path component as a repo key is: never empty, never starting with `.`, and with no `/` or NUL. `WorkRoot::create` makes `worktrees/` with mode 0700 when it is missing, refuses a root that already exists, and builds the new root with mode 0700 and its directories with 0755 in a temporary sibling that it renames into place, so a failed create leaves nothing.
+
+`item_repos` chooses the trees from the item's kind and components. It reads each component's repository from the `components` of each repository's `repositories/<repo-key>.yaml`, never from a repository's view, which lists every repository's components; the project config loader refuses a component that two repository files declare, so each component has one repository. It refuses an item with no components, a component no repository file declares, and an implementation item whose components span repositories (admission refusing such an item is [#912](https://github.com/mintswarm/mintswarm/issues/912)'s). `WorkRoot::create_for_item` makes the root with exactly those trees. The caller gives a `RepoSource` per repository, its store, its snapshots and the commit, and a repository with no source is refused before anything is made. Every tree is filled in the temporary sibling, and the root is renamed into place only when all are full, so no root appears under its final name half filled. A failed clone or rename removes the temporary, and a failed removal is reported with the path it left.
 
 `WorkRoot::clone_tree` fills an empty `repos/<repo-key>/` from the commit's read-only snapshot under `snapshots/<repo-key>/<commit>`, pinned in the runner's snapshot cache only while the walk runs. The walk never follows a symlink:
 
@@ -80,10 +84,11 @@ The walk reports how many files it cloned and how many it copied, symlinks and g
 
 It then removes the removed paths deepest first, removes the directories that left empty, leaves first, and writes the new entries in path order with the clone's modes, replacing each file rather than writing through it, and sets the tree's parent to the new commit. Paths the diff does not touch keep their local changes.
 
-`WorkRoot::remove` removes the root and everything in it, making each directory writable first and never following a symlink; a missing root is not an error. The job loop that creates and removes roots is planned.
+`WorkRoot::remove` removes the root and everything in it, every tree it holds included, making each directory writable first and never following a symlink; a missing root is not an error. The job loop that creates and removes roots is planned.
 
 ## Decisions
 
 - Locations come in `RegisterResponse` and `HelloAccepted`, and a location on a code repository's branch shares that repository's store, while a store of a separate repository is held but not listed: [#914, maintainer answers to q1 and q2](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8119728069).
 - The store per location repository, its derived key and the clash rule: [#914's approved decomposition](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8120591393), child `location-stores` ([#2366](https://github.com/mintswarm/mintswarm/issues/2366)).
 - Work roots under `worktrees/<work>/`, their trees cloned from snapshots with a copy as the fallback, moved in place and removed with the root: [#683's approved decomposition](https://github.com/mintswarm/mintswarm/issues/683#issuecomment-7234811895), child `work-roots` ([#689](https://github.com/mintswarm/mintswarm/issues/689)).
+- A work root holds a tree for every repository a design or plan item's components belong to, and the tree of its one repository for an implementation item: [#914's approved decomposition](https://github.com/mintswarm/mintswarm/issues/914#issuecomment-8120591393), child `work-root-repos` ([#2368](https://github.com/mintswarm/mintswarm/issues/2368)).
