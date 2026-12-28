@@ -866,6 +866,7 @@ impl Shared {
             | Body::HeadRecorded(_)
             | Body::PermissionAcknowledgement(_)
             | Body::PermissionAnswered(_)
+            | Body::QuestionSetAcknowledgement(_)
             | Body::GoAway(_) => {}
         }
         false

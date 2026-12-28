@@ -354,7 +354,8 @@ impl Session {
             | Body::Capabilities(_)
             | Body::Telemetry(_)
             | Body::CancelClaim(_)
-            | Body::PermissionRequest(_) => true,
+            | Body::PermissionRequest(_)
+            | Body::QuestionSetRequest(_) => true,
         }
     }
 

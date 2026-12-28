@@ -16,8 +16,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::{At, Receive, ReceiveError, Rule, enum_value, full_name};
 use crate::runner::v1::{
-    ArtefactKind, Question, QuestionKind, QuestionOption, QuestionReferenceKind, QuestionShape,
-    StageResult, StageStatus,
+    ArtefactKind, Question, QuestionKind, QuestionOption, QuestionReferenceKind,
+    QuestionSetRequest, QuestionSetViolation, QuestionShape, StageResult, StageStatus,
 };
 
 /// A rule a question or a stage result's questions break. Each names the
@@ -308,6 +308,155 @@ impl fmt::Display for QuestionViolation {
 }
 
 impl std::error::Error for QuestionViolation {}
+
+impl QuestionViolation {
+    /// The violation's stable name: its variant's name in snake case, such as
+    /// `missing_recommendation`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            QuestionViolation::MissingRecommendation { .. } => "missing_recommendation",
+            QuestionViolation::AssumptionOpen { .. } => "assumption_open",
+            QuestionViolation::EmptyQuestion { .. } => "empty_question",
+            QuestionViolation::EmptyWhy { .. } => "empty_why",
+            QuestionViolation::TooFewOptions { .. } => "too_few_options",
+            QuestionViolation::YesNoOptions { .. } => "yes_no_options",
+            QuestionViolation::OpenWithOptions { .. } => "open_with_options",
+            QuestionViolation::DuplicateOptionId { .. } => "duplicate_option_id",
+            QuestionViolation::LabelForm { .. } => "label_form",
+            QuestionViolation::LabelClash { .. } => "label_clash",
+            QuestionViolation::PartlyRated { .. } => "partly_rated",
+            QuestionViolation::SelectionCount { .. } => "selection_count",
+            QuestionViolation::SelectionOutranked { .. } => "selection_outranked",
+            QuestionViolation::RecommendedWithoutReason { .. } => "recommended_without_reason",
+            QuestionViolation::ReasonWithoutRecommended { .. } => "reason_without_recommended",
+            QuestionViolation::AnswerNotOpen { .. } => "answer_not_open",
+            QuestionViolation::OpenRecommendationIncomplete { .. } => {
+                "open_recommendation_incomplete"
+            }
+            QuestionViolation::ConfidenceRange { .. } => "confidence_range",
+            QuestionViolation::DuplicateId { .. } => "duplicate_id",
+            QuestionViolation::NeedsInputWithoutBlocking => "needs_input_without_blocking",
+            QuestionViolation::BlockingNotNeedsInput { .. } => "blocking_not_needs_input",
+        }
+    }
+
+    /// The id of the question the violation names; `None` for the status rule
+    /// of `needs_input`, which concerns the result as a whole.
+    pub fn question(&self) -> Option<&str> {
+        match self {
+            QuestionViolation::MissingRecommendation { id }
+            | QuestionViolation::AssumptionOpen { id }
+            | QuestionViolation::EmptyQuestion { id }
+            | QuestionViolation::EmptyWhy { id }
+            | QuestionViolation::TooFewOptions { id }
+            | QuestionViolation::YesNoOptions { id }
+            | QuestionViolation::OpenWithOptions { id }
+            | QuestionViolation::DuplicateOptionId { id, .. }
+            | QuestionViolation::LabelForm { id, .. }
+            | QuestionViolation::LabelClash { id, .. }
+            | QuestionViolation::PartlyRated { id }
+            | QuestionViolation::SelectionCount { id, .. }
+            | QuestionViolation::SelectionOutranked { id, .. }
+            | QuestionViolation::RecommendedWithoutReason { id }
+            | QuestionViolation::ReasonWithoutRecommended { id }
+            | QuestionViolation::AnswerNotOpen { id }
+            | QuestionViolation::OpenRecommendationIncomplete { id }
+            | QuestionViolation::ConfidenceRange { id, .. }
+            | QuestionViolation::DuplicateId { id }
+            | QuestionViolation::BlockingNotNeedsInput { id, .. } => Some(id),
+            QuestionViolation::NeedsInputWithoutBlocking => None,
+        }
+    }
+
+    /// The id of the option the violation names, when it names one: the shared
+    /// id of `DuplicateOptionId`, the option of `LabelForm` and of a rating's
+    /// `ConfidenceRange`, and the selected option of `SelectionOutranked`.
+    pub fn option(&self) -> Option<&str> {
+        match self {
+            QuestionViolation::DuplicateOptionId { option, .. }
+            | QuestionViolation::LabelForm { option, .. } => Some(option),
+            QuestionViolation::ConfidenceRange {
+                option: Some(option),
+                ..
+            } => Some(option),
+            QuestionViolation::SelectionOutranked { selected, .. } => Some(selected),
+            _ => None,
+        }
+    }
+}
+
+/// One violation of a question set's questions, as the plane returns it to
+/// the asking agent: the question it names, the option when there is one, the
+/// rule's stable name and the text the agent corrects its questions from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetViolation {
+    /// The question's id, as the set gave it; empty when the question has none.
+    pub question_id: String,
+    /// The option's id, when the violation is an option's.
+    pub option_id: Option<String>,
+    /// The rule's stable name: `field` for a field rule, else the
+    /// [`QuestionViolation::name`].
+    pub rule: &'static str,
+    /// The violation's text: the [`ReceiveError`]'s for a field rule, else the
+    /// [`QuestionViolation`]'s.
+    pub message: String,
+}
+
+impl SetViolation {
+    /// The rule name of a field rule.
+    pub const FIELD: &'static str = "field";
+
+    fn of(violation: &QuestionViolation) -> Self {
+        Self {
+            question_id: violation.question().unwrap_or_default().to_owned(),
+            option_id: violation.option().map(str::to_owned),
+            rule: violation.name(),
+            message: violation.to_string(),
+        }
+    }
+
+    /// The violation in its wire form, an empty `option_id` for none.
+    pub fn to_wire(&self) -> QuestionSetViolation {
+        QuestionSetViolation {
+            question_id: self.question_id.clone(),
+            option_id: self.option_id.clone().unwrap_or_default(),
+            rule: self.rule.to_owned(),
+            message: self.message.clone(),
+        }
+    }
+}
+
+/// Every violation of a question set's `questions`, in this order:
+///
+/// 1. each question in turn: first its field rules (an empty `id`, an
+///    unspecified or unknown `kind` or `shape`, an empty option id, an
+///    unspecified or unknown reference kind), each with the rule
+///    [`SetViolation::FIELD`] and the [`ReceiveError`]'s text, under
+///    `mintswarm.runner.v1.QuestionSetRequest` and `questions[i]`; then its
+///    own violations, as [`stage_question`] gives them;
+/// 2. one `DuplicateId` per id that two or more questions share, in order of
+///    first use.
+///
+/// It runs the stage result's question checks without the status rule, which
+/// a set, unlike a result, has no status for.
+pub fn question_set_violations(questions: &[Question]) -> Vec<SetViolation> {
+    let name = full_name::<QuestionSetRequest>();
+    let at = At::root(&name);
+    let mut out = Vec::new();
+    for (index, question) in questions.iter().enumerate() {
+        let mut fields = Vec::new();
+        question_fields(&at.item("questions", index), question, &mut fields);
+        out.extend(fields.into_iter().map(|error| SetViolation {
+            question_id: question.id.clone(),
+            option_id: None,
+            rule: SetViolation::FIELD,
+            message: error.to_string(),
+        }));
+        out.extend(stage_question(question).iter().map(SetViolation::of));
+    }
+    out.extend(duplicate_ids(questions).iter().map(SetViolation::of));
+    out
+}
 
 /// Returns every violation at once; see [`violations`] for the order.
 impl Receive for StageResult {

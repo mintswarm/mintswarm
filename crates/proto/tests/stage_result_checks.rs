@@ -7,8 +7,9 @@
 #![cfg(test)]
 
 use mintswarm_proto::check::{
-    QuestionViolation, Receive, ReceiveError, Rule, confidence, has_recommendation,
-    normalise_label, option_named, selection, stage_header, stage_question, stage_questions,
+    QuestionViolation, Receive, ReceiveError, Rule, SetViolation, confidence, has_recommendation,
+    normalise_label, option_named, question_set_violations, selection, stage_header,
+    stage_question, stage_questions,
 };
 use mintswarm_proto::json;
 use mintswarm_proto::runner::v1::{
@@ -985,6 +986,96 @@ fn stage_questions_lists_the_question_violations_in_order() {
         stage_questions(StageStatus::NeedsInput, &[must_decide("q1")]),
         []
     );
+}
+
+/// A set violation of `question` with no option.
+fn set_violation(question: &str, rule: &'static str, message: &str) -> SetViolation {
+    SetViolation {
+        question_id: question.to_owned(),
+        option_id: None,
+        rule,
+        message: message.to_owned(),
+    }
+}
+
+#[test]
+fn question_set_violations_lists_every_violation_in_order() {
+    // A broken assumption, a question with field rules broken and an id that
+    // another question shares.
+    let mut broken = assumption("q1");
+    broken.shape = QuestionShape::Open.into();
+    broken.options = Vec::new();
+    broken.recommendation = None;
+    let mut unspecified = must_decide("q2");
+    unspecified.kind = 0;
+    unspecified.options[1].id = String::new();
+    let mut duplicate = must_decide("q3");
+    duplicate.options = vec![option("a"), option("a")];
+    let again = assumption("q1");
+    let got = question_set_violations(&[broken, unspecified, duplicate, again]);
+    assert_eq!(
+        got,
+        [
+            set_violation(
+                "q1",
+                "missing_recommendation",
+                "q1: a recommended or assumption question needs a recommendation: rated options, or an open answer",
+            ),
+            set_violation("q1", "assumption_open", "q1: an assumption cannot have shape open"),
+            set_violation(
+                "q2",
+                SetViolation::FIELD,
+                "mintswarm.runner.v1.QuestionSetRequest: questions[1].kind: is unspecified",
+            ),
+            set_violation(
+                "q2",
+                SetViolation::FIELD,
+                "mintswarm.runner.v1.QuestionSetRequest: questions[1].options[1].id: is an empty id",
+            ),
+            SetViolation {
+                option_id: Some("a".to_owned()),
+                ..set_violation(
+                    "q3",
+                    "duplicate_option_id",
+                    "q3: option id \"a\" is not unique",
+                )
+            },
+            set_violation(
+                "q3",
+                "label_clash",
+                "q3: label \"a\" names more than one option after normalisation",
+            ),
+            set_violation("q1", "duplicate_id", "q1: the id is not unique"),
+        ]
+    );
+    // No status rule: a set of assumptions alone, or of blocking questions
+    // alone, keeps every rule.
+    assert_eq!(question_set_violations(&[assumption("q1")]), []);
+    assert_eq!(question_set_violations(&[must_decide("q1")]), []);
+}
+
+#[test]
+fn a_set_violation_has_a_wire_form() {
+    let violation = SetViolation {
+        option_id: Some("a".to_owned()),
+        ..set_violation("q3", "duplicate_option_id", "q3: option id \"a\" is not unique")
+    };
+    let wire = violation.to_wire();
+    assert_eq!(
+        (
+            wire.question_id.as_str(),
+            wire.option_id.as_str(),
+            wire.rule.as_str(),
+            wire.message.as_str(),
+        ),
+        (
+            "q3",
+            "a",
+            "duplicate_option_id",
+            "q3: option id \"a\" is not unique",
+        )
+    );
+    assert_eq!(set_violation("q1", "empty_why", "q1: why is empty").to_wire().option_id, "");
 }
 
 #[test]

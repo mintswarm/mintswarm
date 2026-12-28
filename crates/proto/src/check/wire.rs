@@ -19,12 +19,13 @@ use crate::runner::v1::{
     DirectiveDisposition, GateResult, GetBlobRequest, GetBlobResponse, GoAwayReason, GoodbyeReason,
     Harness, HeldAttempt, Hello, HelloAccepted, HelloAck, HelloRejected, HelloRejectionStatus,
     InputRef, KeepRoundKind, LocationRole, MemoryStoreLocation, PlaneAttemptState, ProbeResult,
-    ProjectLocation, ProjectRepository, PutBlobRequest, PutBlobResponse, RegisterRequest,
+    ProjectLocation, ProjectRepository, PutBlobRequest, QuestionSetAcknowledgement,
+    QuestionSetRefusal, QuestionSetRequest, PutBlobResponse, RegisterRequest,
     RegisterResponse, RunnerEvent, RunnerMode, RunnerState, StageJob, StatBlobsRequest,
     StatBlobsResponse, StepJob, StepKind, SuspendReason, assignment, claim_result, connect_request,
     connect_response, credential_request, credential_response, credential_target, directive,
     get_blob_response, hello_ack, lease_state, permission_change_file, probe_result, progress,
-    put_blob_request, runner_event, step_job,
+    put_blob_request, question_set_acknowledgement, runner_event, step_job,
 };
 
 /// Implements [`Receive`] for `$message` through `$check`, which checks a
@@ -176,7 +177,22 @@ fn connect_request(at: &At<'_>, m: &ConnectRequest) -> Checked {
         Body::PermissionRequest(request) => {
             permission_request(&at.child("body.permission_request"), request)
         }
+        Body::QuestionSetRequest(request) => {
+            question_set_request(&at.child("body.question_set_request"), request)
+        }
     }
+}
+
+/// A question-set request: its request id and fence, the agent, and at least
+/// one question. The questions' own rules are not wire rules: the plane
+/// answers a breach of them with the violations, so the agent corrects them.
+fn question_set_request(at: &At<'_>, m: &QuestionSetRequest) -> Checked {
+    at.id("request_id", &m.request_id)?;
+    at.id("job_id", &m.job_id)?;
+    at.id("attempt_id", &m.attempt_id)?;
+    at.non_zero("lease_epoch", m.lease_epoch)?;
+    at.text("agent", &m.agent)?;
+    at.non_empty("questions", &m.questions)
 }
 
 /// A permission request: its request id and fence, the agent, the command's
@@ -649,6 +665,10 @@ fn connect_response(at: &At<'_>, m: &ConnectResponse) -> Checked {
         Body::PermissionAnswered(answered) => {
             permission_answered(&at.child("body.permission_answered"), answered)
         }
+        Body::QuestionSetAcknowledgement(acknowledgement) => question_set_acknowledgement(
+            &at.child("body.question_set_acknowledgement"),
+            acknowledgement,
+        ),
         Body::Ack(_) | Body::Resend(_) => Ok(()),
     }
 }
@@ -675,6 +695,42 @@ fn permission_answered(at: &At<'_>, m: &PermissionAnswered) -> Checked {
     at.non_zero("lease_epoch", m.lease_epoch)?;
     let answer = at.present("answer", &m.answer)?;
     permission_answer(&at.child("answer"), answer)
+}
+
+/// An acknowledgement of a question-set request: its request id, and the
+/// opened set with its reference and a non-empty reference for each
+/// assumption, or a refusal with a known reason, violations exactly on
+/// `VIOLATIONS`, and a rule and a message on each violation.
+fn question_set_acknowledgement(at: &At<'_>, m: &QuestionSetAcknowledgement) -> Checked {
+    use question_set_acknowledgement::Result;
+    at.id("request_id", &m.request_id)?;
+    match at.present("result", &m.result)? {
+        Result::Opened(opened) => {
+            let at = at.child("result.opened");
+            at.text("reference", &opened.reference)?;
+            for (index, assumption) in opened.assumptions.iter().enumerate() {
+                at.item("assumptions", index).text("", assumption)?;
+            }
+            Ok(())
+        }
+        Result::Refused(refused) => {
+            let at = at.child("result.refused");
+            let reason = at.required::<QuestionSetRefusal>("reason", refused.reason)?;
+            match reason {
+                QuestionSetRefusal::Violations => at.non_empty("violations", &refused.violations)?,
+                _ if !refused.violations.is_empty() => {
+                    return Err(at.fail("violations", Rule::Exclusive));
+                }
+                _ => {}
+            }
+            for (index, violation) in refused.violations.iter().enumerate() {
+                let at = at.item("violations", index);
+                at.text("rule", &violation.rule)?;
+                at.text("message", &violation.message)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Assignments or a `result` case, never both and never neither.

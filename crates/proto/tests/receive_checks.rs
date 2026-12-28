@@ -33,13 +33,15 @@ use mintswarm_proto::runner::v1::{
     NeedBlobs, NoWork, OpenPullRequestBinding, PermissionChangeDelete, PermissionChangeFile,
     PermissionChangeParameters, PlaneAttemptState, PlaneHeldAttempt, ProbeResult, Progress,
     ProjectLocation, ProjectRepository, PushBinding, PushParameters, PutBlobHeader, PutBlobRequest,
-    PutBlobResponse, Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse,
+    PutBlobResponse, Question, QuestionKind, QuestionSetAcknowledgement, QuestionSetOpened,
+    QuestionSetRefusal, QuestionSetRefused, QuestionSetRequest, QuestionSetViolation,
+    QuestionShape, Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse,
     Repository, Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings,
     StageJob, StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
     SuspendReason, Telemetry, Usage, Warning, assignment, connect_request, connect_response,
     credential_request, credential_response, credential_target, directive, get_blob_response,
     hello_ack, lease_state, permission_change_file, probe_result, progress, put_blob_request,
-    runner_event, step_job, usage,
+    question_set_acknowledgement, runner_event, step_job, usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -486,6 +488,68 @@ fn redacted_request() -> PermissionRequest {
     }
 }
 
+/// A question-set request of one open `must_decide` question; the wire
+/// checks read none of the question's own rules.
+fn question_set_request() -> QuestionSetRequest {
+    QuestionSetRequest {
+        request_id: "s1".to_owned(),
+        job_id: "j1".to_owned(),
+        attempt_id: "a1".to_owned(),
+        lease_epoch: 1,
+        agent: "implement".to_owned(),
+        questions: vec![Question {
+            id: "q1".to_owned(),
+            kind: QuestionKind::MustDecide.into(),
+            question: "Which file?".to_owned(),
+            why: "It decides the layout.".to_owned(),
+            shape: QuestionShape::Open.into(),
+            ..Question::default()
+        }],
+    }
+}
+
+/// The acknowledgement of `s1` with `result`.
+fn question_set_acknowledgement(
+    result: Option<question_set_acknowledgement::Result>,
+) -> ConnectResponse {
+    response(connect_response::Body::QuestionSetAcknowledgement(
+        QuestionSetAcknowledgement {
+            request_id: "s1".to_owned(),
+            result,
+        },
+    ))
+}
+
+/// The opened set `s3` with one assumption.
+fn question_set_opened() -> question_set_acknowledgement::Result {
+    question_set_acknowledgement::Result::Opened(QuestionSetOpened {
+        reference: "s3".to_owned(),
+        assumptions: vec!["s3/q2".to_owned()],
+        blocks: true,
+    })
+}
+
+/// A refusal for `reason` with `violations`.
+fn question_set_refused(
+    reason: QuestionSetRefusal,
+    violations: Vec<QuestionSetViolation>,
+) -> question_set_acknowledgement::Result {
+    question_set_acknowledgement::Result::Refused(QuestionSetRefused {
+        reason: reason.into(),
+        violations,
+    })
+}
+
+/// A violation of `q1` with the rule `empty_why`.
+fn set_violation() -> QuestionSetViolation {
+    QuestionSetViolation {
+        question_id: "q1".to_owned(),
+        option_id: String::new(),
+        rule: "empty_why".to_owned(),
+        message: "q1: why is empty".to_owned(),
+    }
+}
+
 /// An answer with `decision`, no message, and `rule`.
 fn answer(decision: PermissionDecision, rule: Option<ItemRule>) -> PermissionAnswer {
     PermissionAnswer {
@@ -887,6 +951,9 @@ fn every_request() -> Vec<ConnectRequest> {
             unclassified_request(),
         )),
         request(connect_request::Body::PermissionRequest(redacted_request())),
+        request(connect_request::Body::QuestionSetRequest(
+            question_set_request(),
+        )),
     ]
 }
 
@@ -1045,6 +1112,15 @@ fn every_response() -> Vec<ConnectResponse> {
         response(connect_response::Body::PermissionAnswered(
             permission_answered(),
         )),
+        question_set_acknowledgement(Some(question_set_opened())),
+        question_set_acknowledgement(Some(question_set_refused(
+            QuestionSetRefusal::Violations,
+            vec![set_violation()],
+        ))),
+        question_set_acknowledgement(Some(question_set_refused(
+            QuestionSetRefusal::StaleFence,
+            Vec::new(),
+        ))),
     ];
     out.extend(
         directives()
@@ -1682,6 +1758,11 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
             command: Some(permission_request::Command::RedactedText(String::new())),
             ..PermissionRequest::default()
         }),
+        Req::QuestionSetRequest(QuestionSetRequest::default()),
+        Req::QuestionSetRequest(QuestionSetRequest {
+            questions: vec![Question::default()],
+            ..QuestionSetRequest::default()
+        }),
     ] {
         let _ = request(body).receive();
     }
@@ -1740,6 +1821,25 @@ fn each_envelope_with_a_default_body_case_returns_without_a_panic() {
         Res::PermissionAnswered(PermissionAnswered {
             answer: Some(PermissionAnswer::default()),
             ..PermissionAnswered::default()
+        }),
+        Res::QuestionSetAcknowledgement(QuestionSetAcknowledgement::default()),
+        Res::QuestionSetAcknowledgement(QuestionSetAcknowledgement {
+            result: Some(question_set_acknowledgement::Result::Opened(
+                QuestionSetOpened {
+                    assumptions: vec![String::new()],
+                    ..QuestionSetOpened::default()
+                },
+            )),
+            ..QuestionSetAcknowledgement::default()
+        }),
+        Res::QuestionSetAcknowledgement(QuestionSetAcknowledgement {
+            result: Some(question_set_acknowledgement::Result::Refused(
+                QuestionSetRefused {
+                    violations: vec![QuestionSetViolation::default()],
+                    ..QuestionSetRefused::default()
+                },
+            )),
+            ..QuestionSetAcknowledgement::default()
         }),
     ] {
         let _ = response(body).receive();
@@ -3388,6 +3488,198 @@ fn a_permission_request_keeps_its_command_shape() {
         },
         "trace",
         Rule::Missing,
+    );
+}
+
+const QUESTION_SET_REQUEST: &str = "body.question_set_request";
+
+#[test]
+fn a_question_set_request_carries_its_fence_and_questions() {
+    let refuses = |m: QuestionSetRequest, field: &str, rule: Rule| {
+        refused(
+            request(connect_request::Body::QuestionSetRequest(m)).receive(),
+            REQUEST,
+            &format!("{QUESTION_SET_REQUEST}.{field}"),
+            rule,
+        );
+    };
+    accepted(request(connect_request::Body::QuestionSetRequest(
+        question_set_request(),
+    )));
+    // A question that breaks its own rules still passes the wire: the plane
+    // answers it with the violations.
+    accepted(request(connect_request::Body::QuestionSetRequest(
+        QuestionSetRequest {
+            questions: vec![Question::default()],
+            ..question_set_request()
+        },
+    )));
+    refuses(
+        QuestionSetRequest {
+            request_id: String::new(),
+            ..question_set_request()
+        },
+        "request_id",
+        Rule::EmptyId,
+    );
+    refuses(
+        QuestionSetRequest {
+            job_id: String::new(),
+            ..question_set_request()
+        },
+        "job_id",
+        Rule::EmptyId,
+    );
+    refuses(
+        QuestionSetRequest {
+            attempt_id: String::new(),
+            ..question_set_request()
+        },
+        "attempt_id",
+        Rule::EmptyId,
+    );
+    refuses(
+        QuestionSetRequest {
+            lease_epoch: 0,
+            ..question_set_request()
+        },
+        "lease_epoch",
+        Rule::Zero,
+    );
+    refuses(
+        QuestionSetRequest {
+            agent: String::new(),
+            ..question_set_request()
+        },
+        "agent",
+        Rule::Missing,
+    );
+    refuses(
+        QuestionSetRequest {
+            questions: Vec::new(),
+            ..question_set_request()
+        },
+        "questions",
+        Rule::Missing,
+    );
+}
+
+#[test]
+fn a_question_set_acknowledgement_is_opened_or_refused() {
+    const AT: &str = "body.question_set_acknowledgement";
+    accepted(question_set_acknowledgement(Some(question_set_opened())));
+    accepted(question_set_acknowledgement(Some(
+        question_set_acknowledgement::Result::Opened(QuestionSetOpened {
+            reference: "s1".to_owned(),
+            assumptions: Vec::new(),
+            blocks: true,
+        }),
+    )));
+    accepted(question_set_acknowledgement(Some(question_set_refused(
+        QuestionSetRefusal::Violations,
+        vec![set_violation()],
+    ))));
+    accepted(question_set_acknowledgement(Some(question_set_refused(
+        QuestionSetRefusal::StaleFence,
+        Vec::new(),
+    ))));
+    let refuses = |result, field: &str, rule: Rule| {
+        refused(
+            question_set_acknowledgement(result).receive(),
+            RESPONSE,
+            &format!("{AT}.{field}"),
+            rule,
+        );
+    };
+    refuses(None, "result", Rule::Missing);
+    refuses(
+        Some(question_set_acknowledgement::Result::Opened(
+            QuestionSetOpened {
+                reference: String::new(),
+                ..QuestionSetOpened::default()
+            },
+        )),
+        "result.opened.reference",
+        Rule::Missing,
+    );
+    refuses(
+        Some(question_set_acknowledgement::Result::Opened(
+            QuestionSetOpened {
+                reference: "s1".to_owned(),
+                assumptions: vec!["s1/q1".to_owned(), String::new()],
+                blocks: false,
+            },
+        )),
+        "result.opened.assumptions[1]",
+        Rule::Missing,
+    );
+    refuses(
+        Some(question_set_refused(
+            QuestionSetRefusal::Unspecified,
+            Vec::new(),
+        )),
+        "result.refused.reason",
+        Rule::Unspecified,
+    );
+    refuses(
+        Some(question_set_acknowledgement::Result::Refused(
+            QuestionSetRefused {
+                reason: 9,
+                violations: Vec::new(),
+            },
+        )),
+        "result.refused.reason",
+        Rule::UnknownValue { raw: 9 },
+    );
+    refuses(
+        Some(question_set_refused(
+            QuestionSetRefusal::Violations,
+            Vec::new(),
+        )),
+        "result.refused.violations",
+        Rule::Missing,
+    );
+    refuses(
+        Some(question_set_refused(
+            QuestionSetRefusal::StaleFence,
+            vec![set_violation()],
+        )),
+        "result.refused.violations",
+        Rule::Exclusive,
+    );
+    refuses(
+        Some(question_set_refused(
+            QuestionSetRefusal::Violations,
+            vec![QuestionSetViolation {
+                rule: String::new(),
+                ..set_violation()
+            }],
+        )),
+        "result.refused.violations[0].rule",
+        Rule::Missing,
+    );
+    refuses(
+        Some(question_set_refused(
+            QuestionSetRefusal::Violations,
+            vec![QuestionSetViolation {
+                message: String::new(),
+                ..set_violation()
+            }],
+        )),
+        "result.refused.violations[0].message",
+        Rule::Missing,
+    );
+    refused(
+        response(connect_response::Body::QuestionSetAcknowledgement(
+            QuestionSetAcknowledgement {
+                request_id: String::new(),
+                result: Some(question_set_opened()),
+            },
+        ))
+        .receive(),
+        RESPONSE,
+        &format!("{AT}.request_id"),
+        Rule::EmptyId,
     );
 }
 
