@@ -116,7 +116,7 @@ impl TxFailure for RunnerLinkError {
 
 /// Locks `runner`'s row `FOR SHARE` in `tx`: [`RunnerLinkError::UnknownRunner`] or
 /// [`RunnerLinkError::Revoked`] unless it is registered and not revoked.
-async fn share_runner(tx: &LockedTx, runner: &RunnerId) -> Result<(), RunnerLinkError> {
+pub(super) async fn share_runner(tx: &LockedTx, runner: &RunnerId) -> Result<(), RunnerLinkError> {
     match PgJobQueue::share_runner_in(tx, runner).await? {
         None => Err(RunnerLinkError::UnknownRunner(runner.clone())),
         Some(true) => Err(RunnerLinkError::Revoked(runner.clone())),
@@ -182,7 +182,7 @@ impl RunnerLink {
 }
 
 /// The fence a request names.
-fn fence_of(attempt: &str, epoch: u64) -> Fence {
+pub(super) fn fence_of(attempt: &str, epoch: u64) -> Fence {
     Fence {
         attempt: AttemptId(attempt.to_owned()),
         lease_epoch: LeaseEpoch(epoch),

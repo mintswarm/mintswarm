@@ -84,6 +84,9 @@ mod notices;
 mod notices_test;
 mod postgres;
 mod presence;
+mod question_sets;
+#[cfg(all(test, feature = "pg-tests"))]
+mod question_sets_test;
 mod review_requests;
 mod rows;
 mod runner_directives;
@@ -129,6 +132,7 @@ pub use notices::{Cleared, NewNotice, OpenNotice, Raised};
 pub(crate) use postgres::{ChargedJob, EndedJob};
 pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
+pub(crate) use question_sets::{SetAsker, SetResult, refused as question_set_refused};
 pub use review_requests::OpenReviewRequest;
 pub(crate) use rows::{capabilities_json, holder_text};
 pub use runner_directives::{RunnerDirectiveDelivery, RunnerReceiptSettled};

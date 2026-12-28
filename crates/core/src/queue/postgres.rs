@@ -310,6 +310,12 @@ pub(super) struct FencedJob {
     asked: Vec<i64>,
 }
 
+/// Why a failed attempt's open assumptions are withdrawn.
+const ATTEMPT_FAILED: &str = "the attempt failed";
+
+/// Why the open assumptions of an attempt whose lease lapsed are withdrawn.
+const LEASE_LAPSED: &str = "the attempt's lease lapsed";
+
 /// How an ended job's interactions end: withdrawn, since it no longer waits for them.
 pub(super) fn job_ended() -> EndingRule {
     EndingRule {
@@ -860,6 +866,14 @@ impl PgJobQueue {
         };
         let mut going = job.asked.clone();
         if !reopened {
+            if job.kind == Kind::Job(JobKind::Release)
+                && let (Some(project), Some(issue)) = (&job.project, job.issue)
+            {
+                let issue = u64::try_from(issue)
+                    .map_err(|_| PgJobQueueError::OutOfRange(format!("issue {issue}")))?;
+                Self::close_assumptions_in(tx, &ProjectId(project.clone()), &IssueNumber(issue))
+                    .await?;
+            }
             going.push(job.key);
         }
         let mut deleted = Deleted::default();
@@ -1040,6 +1054,8 @@ impl PgJobQueue {
             usage,
         )
         .await?;
+        Self::withdraw_assumptions_in(tx, std::slice::from_ref(&fence.attempt.0), ATTEMPT_FAILED)
+            .await?;
         Ok(Fenced::Accepted(decision))
     }
 
@@ -2730,9 +2746,13 @@ impl JobQueue for PgJobQueue {
         let (kinds, maxima, default) = overrides(&retries)?;
         let rows = self
             .locked(async |tx| {
-                tx.query(sql::EXPIRE, &[&kinds, &maxima, &default])
-                    .await
-                    .map_err(Into::into)
+                let rows = tx.query(sql::EXPIRE, &[&kinds, &maxima, &default]).await?;
+                let lapsed = rows
+                    .iter()
+                    .map(|row| get::<String>(row, 2))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Self::withdraw_assumptions_in(tx, &lapsed, LEASE_LAPSED).await?;
+                Ok(rows)
             })
             .await?;
         rows.iter()

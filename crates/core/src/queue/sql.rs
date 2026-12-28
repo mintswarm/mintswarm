@@ -31,9 +31,10 @@
 //! starts. The tests at the end of this file check that rule over
 //! `ALL`, check which statements read which clock, check that only [`PLANE_TIME`], a statement
 //! on its own, reads `now()`, and check that `postgres.rs`, `interactions.rs`, `assignees.rs`,
-//! `locked.rs`, `runner_directives.rs`, the work-item DAG's `item_dag/postgres.rs`, the runner
-//! link's `runner_link.rs` and `runner_link/directive_feed.rs`, and the other files the test
-//! lists hold no SQL text of their own.
+//! `locked.rs`, `question_sets.rs`, `runner_directives.rs`, the work-item DAG's
+//! `item_dag/postgres.rs`, the runner link's `runner_link.rs`, `runner_link/directive_feed.rs`
+//! and `runner_link/question_set.rs`, and the other files the test lists hold no SQL text of
+//! their own.
 //!
 //! Every statement names its tables in full, since pool connections do not set `search_path`.
 
@@ -547,9 +548,55 @@ pub(super) const NEWEST_INTERACTION: &str = "SELECT i.interaction_id FROM mintsw
 pub(super) const NEWEST_ASK: &str =
     "SELECT a.ask_id FROM mintswarm.asks a ORDER BY a.ask_id DESC LIMIT 1";
 
-/// The ask that job `$1` made under request id `$2`; no row when there is none.
+/// The ask that job `$1` made under request id `$2`, its id and its kind; no row when there is
+/// none.
 pub(super) const ASK_FIND: &str =
-    "SELECT a.ask_id FROM mintswarm.asks a WHERE a.job_id = $1 AND a.request_id = $2";
+    "SELECT a.ask_id, a.kind FROM mintswarm.asks a WHERE a.job_id = $1 AND a.request_id = $2";
+
+/// The owner of the issue `$2` of project `$1`, as `item_dag_nodes` holds it for the project's
+/// tracker repository; no row when it has none, or no row there.
+pub(super) const ITEM_OWNER: &str = concat!(
+    "SELECT n.owner FROM mintswarm.projects p \
+     JOIN mintswarm.item_dag_nodes n ON n.project_id = p.project_id AND n.repository = ",
+    tracker_repository!(),
+    " WHERE p.project_id = $1 AND n.issue = $2 AND n.owner IS NOT NULL"
+);
+
+/// What the acknowledgement of the question-set ask `$1` reads: the set's rank by ask id among
+/// the question-set asks of its project and issue, from 1, the question ids of its assumptions
+/// in the order they opened, and whether it opened an `answer` interaction; no row when there
+/// is no such ask.
+pub(super) const QUESTION_SET_ACK: &str = "SELECT \
+     (SELECT count(*) FROM mintswarm.asks b \
+     WHERE b.project_id = a.project_id AND b.issue = a.issue AND b.kind = a.kind \
+     AND b.ask_id <= a.ask_id), \
+     ARRAY(SELECT i.question_id FROM mintswarm.interactions i \
+     WHERE i.ask_id = a.ask_id AND i.kind = 'INTERACTION_KIND_ASSUMPTION' \
+     ORDER BY i.interaction_id), \
+     EXISTS (SELECT 1 FROM mintswarm.interactions i \
+     WHERE i.ask_id = a.ask_id AND i.kind = 'INTERACTION_KIND_ANSWER') \
+     FROM mintswarm.asks a WHERE a.ask_id = $1";
+
+/// The live `assumption` jobs whose asks one of the attempts `$1` made, in order of id.
+pub(super) const ATTEMPT_ASSUMPTIONS: &str = "SELECT j.id FROM mintswarm.asks a \
+     JOIN mintswarm.interactions i ON i.ask_id = a.ask_id \
+     JOIN mintswarm.jobs j ON j.id = i.job_id \
+     WHERE a.attempt_id = ANY($1::text[]) AND i.kind = 'INTERACTION_KIND_ASSUMPTION' \
+     ORDER BY j.id";
+
+/// The live `assumption` jobs of the issue `$2` of project `$1`, in order of id.
+pub(super) const ITEM_OPEN_ASSUMPTIONS: &str = "SELECT j.id FROM mintswarm.interactions i \
+     JOIN mintswarm.jobs j ON j.id = i.job_id \
+     WHERE i.project_id = $1 AND i.issue = $2 AND i.kind = 'INTERACTION_KIND_ASSUMPTION' \
+     ORDER BY j.id";
+
+/// Closes the interactions of the jobs `$1` at the plane's clock: nobody can overrule them any
+/// more. One that is closed already keeps its time.
+pub(super) const CLOSE_INTERACTIONS: &str = concat!(
+    "UPDATE mintswarm.interactions SET closed_at = ",
+    clock!(),
+    " WHERE job_id = ANY($1::bigint[]) AND closed_at IS NULL"
+);
 
 /// Records ask `$1` at the plane's clock: project `$2`, issue `$3`, kind `$4`, the asking job
 /// `$5`, its attempt `$6`, the request id `$7`, the agent `$8` and the request `$9`.
@@ -1009,8 +1056,8 @@ pub(super) const NEXT_PLANE_DUE: &str = concat!(
 
 /// Takes back every expired lease (design 8.4), mirroring `Job::expire`, and logs each lost
 /// attempt as `ATTEMPT_OUTCOME_KIND_LOST`, `AttemptOutcomeKind::Lost`: `$1` and `$2` are the
-/// per-kind overrides' kinds and maxima, `$3` the default `max_attempts`. Gives each job's id and
-/// whether the lost attempt exhausted it.
+/// per-kind overrides' kinds and maxima, `$3` the default `max_attempts`. Gives each job's id,
+/// whether the lost attempt exhausted it, and the lost attempt's id.
 ///
 /// The update checks the lapse again on the row as it stands when it reaches it, so a lease a
 /// concurrent lock-free `renew` has just renewed is kept, and is neither logged nor given.
@@ -1042,8 +1089,8 @@ pub(super) const EXPIRE: &str = concat!(
     clock!(),
     ", 'ATTEMPT_OUTCOME_KIND_LOST', 'null'::jsonb \
      FROM lapsed l JOIN reopened r ON r.id = l.id) \
-     SELECT r.id, r.attempts >= coalesce(o.max_attempts, $3::bigint) \
-     FROM reopened r LEFT JOIN overrides o ON o.kind = r.kind \
+     SELECT r.id, r.attempts >= coalesce(o.max_attempts, $3::bigint), l.lease_attempt \
+     FROM reopened r JOIN lapsed l ON l.id = r.id LEFT JOIN overrides o ON o.kind = r.kind \
      ORDER BY r.id"
 );
 
@@ -1810,6 +1857,11 @@ pub(super) const ALL: &[&str] = &[
     NEWEST_INTERACTION,
     NEWEST_ASK,
     ASK_FIND,
+    ITEM_OWNER,
+    QUESTION_SET_ACK,
+    ATTEMPT_ASSUMPTIONS,
+    ITEM_OPEN_ASSUMPTIONS,
+    CLOSE_INTERACTIONS,
     INSERT_ASK,
     INSERT_INTERACTION,
     NOTICE_BY_KEY,
@@ -2428,10 +2480,12 @@ mod tests {
             include_str!("locked.rs"),
             include_str!("presence.rs"),
             include_str!("transaction.rs"),
+            include_str!("question_sets.rs"),
             include_str!("runner_directives.rs"),
             include_str!("../item_dag/postgres.rs"),
             include_str!("../runner_link.rs"),
             include_str!("../runner_link/directive_feed.rs"),
+            include_str!("../runner_link/question_set.rs"),
             include_str!("../assigner.rs"),
             include_str!("../pins.rs"),
             include_str!("../pins/github.rs"),
