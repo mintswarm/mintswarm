@@ -261,14 +261,17 @@ async fn a_miss_reads_and_a_hit_reads_nothing_more() {
         None
     );
     assert_eq!(reads.calls(), 2, "the list and the envoy's repositories");
-    let again = cache.granted(SECOND, &user_token()).await.unwrap();
+    let again = cache
+        .granted(SECOND, &user_token())
+        .await
+        .expect("the grants read");
     assert!(again.is_some());
     assert_eq!(reads.calls(), 2, "a hit reads nothing");
     assert!(
         cache
             .granted("o/elsewhere", &user_token())
             .await
-            .unwrap()
+            .expect("the grants read")
             .is_none(),
         "no envoy installation covers it"
     );
@@ -283,12 +286,21 @@ async fn an_installation_past_the_ttl_is_read_again() {
     reads.set(vec![installation(9001, ENVOY, &GRANTED)]);
     reads.set_repositories(9001, Some(&[REPO]));
     let cache = grants(&pool, &reads, &clock);
-    cache.granted(REPO, &user_token()).await.unwrap();
+    cache
+        .granted(REPO, &user_token())
+        .await
+        .expect("the grants read");
     clock.advance(APP_GRANTS_TTL - Duration::from_secs(1));
-    cache.granted(REPO, &user_token()).await.unwrap();
+    cache
+        .granted(REPO, &user_token())
+        .await
+        .expect("the grants read");
     assert_eq!(reads.calls(), 2);
     clock.advance(Duration::from_secs(2));
-    cache.granted(REPO, &user_token()).await.unwrap();
+    cache
+        .granted(REPO, &user_token())
+        .await
+        .expect("the grants read");
     assert_eq!(
         reads.calls(),
         4,
@@ -309,7 +321,7 @@ async fn a_repository_a_later_fill_no_longer_lists_expires_although_the_installa
         cache
             .granted(SECOND, &user_token())
             .await
-            .unwrap()
+            .expect("the grants read")
             .is_some()
     );
     // Half a TTL later a miss refills the installation, which no longer lists the second.
@@ -319,14 +331,14 @@ async fn a_repository_a_later_fill_no_longer_lists_expires_although_the_installa
         cache
             .granted("o/elsewhere", &user_token())
             .await
-            .unwrap()
+            .expect("the grants read")
             .is_none()
     );
     assert!(
         cache
             .granted(SECOND, &user_token())
             .await
-            .unwrap()
+            .expect("the grants read")
             .is_some(),
         "its row is still fresh"
     );
@@ -336,7 +348,7 @@ async fn a_repository_a_later_fill_no_longer_lists_expires_although_the_installa
         cache
             .granted(SECOND, &user_token())
             .await
-            .unwrap()
+            .expect("the grants read")
             .is_none(),
         "its row expired, and the read no longer lists it"
     );
@@ -355,9 +367,21 @@ async fn a_refused_installation_beside_a_stored_one_leaves_the_stored_one_hit() 
     reads.set_repositories(9001, None);
     reads.set_repositories(9002, Some(&[REPO]));
     let cache = grants(&pool, &reads, &clock);
-    assert!(cache.granted(REPO, &user_token()).await.unwrap().is_some());
+    assert!(
+        cache
+            .granted(REPO, &user_token())
+            .await
+            .expect("the grants read")
+            .is_some()
+    );
     assert_eq!(reads.calls(), 3);
-    assert!(cache.granted(REPO, &user_token()).await.unwrap().is_some());
+    assert!(
+        cache
+            .granted(REPO, &user_token())
+            .await
+            .expect("the grants read")
+            .is_some()
+    );
     assert_eq!(reads.calls(), 3, "the stored installation is hit");
 }
 
@@ -369,21 +393,27 @@ async fn a_refusal_drops_the_grants_and_the_role_entry() {
     reads.set(vec![installation(9001, ENVOY, &GRANTED)]);
     reads.set_repositories(9001, Some(&[REPO]));
     let cache = grants(&pool, &reads, &clock);
-    cache.granted(REPO, &user_token()).await.unwrap();
+    cache
+        .granted(REPO, &user_token())
+        .await
+        .expect("the grants read");
     let user = GitHubUserId(PERSON_ID);
-    let tx = PgTx::begin(&pool).await.unwrap();
+    let tx = PgTx::begin(&pool).await.expect("a transaction");
     repo_roles::upsert(&tx, REPO, &user, RepoRole::Write, clock.now())
         .await
-        .unwrap();
-    tx.commit().await.unwrap();
+        .expect("the store call succeeds");
+    tx.commit().await.expect("the transaction commits");
     cache.refused(REPO, &user).await.expect("the refusal drops");
-    let tx = PgTx::begin(&pool).await.unwrap();
+    let tx = PgTx::begin(&pool).await.expect("a transaction");
     let roles = repo_roles::fresh_for_user(&tx, &user, &[REPO.to_owned()], at(1))
         .await
-        .unwrap();
-    tx.rollback().await.unwrap();
+        .expect("the store call succeeds");
+    tx.rollback().await.expect("the transaction rolls back");
     assert!(roles.is_empty(), "the role entry is dropped");
-    cache.granted(REPO, &user_token()).await.unwrap();
+    cache
+        .granted(REPO, &user_token())
+        .await
+        .expect("the grants read");
     assert_eq!(reads.calls(), 4, "the grants are read again");
 }
 
@@ -397,10 +427,16 @@ async fn a_suspended_installation_grants_nothing() {
     reads.set(vec![suspended]);
     reads.set_repositories(9001, Some(&[REPO]));
     let cache = grants(&pool, &reads, &clock);
-    let granted = cache.granted(REPO, &user_token()).await.unwrap();
+    let granted = cache
+        .granted(REPO, &user_token())
+        .await
+        .expect("the grants read");
     assert_eq!(granted, Some(Permissions::default()));
     assert_eq!(
-        cache.granted(REPO, &user_token()).await.unwrap(),
+        cache
+            .granted(REPO, &user_token())
+            .await
+            .expect("the grants read"),
         Some(Permissions::default()),
         "the cached suspended installation grants nothing too"
     );
@@ -418,7 +454,11 @@ async fn an_unknown_level_is_missing_and_the_rest_stand() {
     )]);
     reads.set_repositories(9001, Some(&[REPO]));
     let cache = grants(&pool, &reads, &clock);
-    let granted = cache.granted(REPO, &user_token()).await.unwrap().unwrap();
+    let granted = cache
+        .granted(REPO, &user_token())
+        .await
+        .expect("the grants read")
+        .expect("an envoy installation covers it");
     assert_eq!(Permissions::write(["issues"]).outside(&granted), None);
     assert_eq!(
         Permissions::read(["contents"]).outside(&granted),
@@ -440,13 +480,23 @@ async fn a_fill_that_read_before_a_drop_stores_nothing_and_the_next_call_reads_a
             .unwrap_or_else(PoisonError::into_inner) = Some((pool.clone(), 9001));
         let cache = grants(&pool, &reads, &clock);
         assert!(
-            cache.granted(REPO, &user_token()).await.unwrap().is_some(),
+            cache
+                .granted(REPO, &user_token())
+                .await
+                .expect("the grants read")
+                .is_some(),
             "the fill answers from what it read"
         );
         assert_eq!(reads.calls(), 2);
-        cache.granted(REPO, &user_token()).await.unwrap();
+        cache
+            .granted(REPO, &user_token())
+            .await
+            .expect("the grants read");
         assert_eq!(reads.calls(), 4, "the voided fill stored nothing");
-        cache.granted(REPO, &user_token()).await.unwrap();
+        cache
+            .granted(REPO, &user_token())
+            .await
+            .expect("the grants read");
         assert_eq!(reads.calls(), 4, "the next fill stored");
     }
 }
@@ -622,7 +672,7 @@ impl World {
     async fn github_session(&self, identity: &str, linked: bool) -> String {
         let token = format!("session-token-of-{identity}");
         let now = self.clock.now();
-        let tx = PgTx::begin(&self.pool).await.unwrap();
+        let tx = PgTx::begin(&self.pool).await.expect("a transaction");
         identities::insert(
             &tx,
             &Identity {
@@ -633,7 +683,7 @@ impl World {
             },
         )
         .await
-        .unwrap();
+        .expect("the store call succeeds");
         sessions::insert(
             &tx,
             &Session {
@@ -661,7 +711,7 @@ impl World {
             },
         )
         .await
-        .unwrap();
+        .expect("the store call succeeds");
         if linked {
             links::insert(
                 &tx,
@@ -677,15 +727,15 @@ impl World {
                 },
             )
             .await
-            .unwrap();
+            .expect("the store call succeeds");
         }
-        tx.commit().await.unwrap();
+        tx.commit().await.expect("the transaction commits");
         token
     }
 
     /// A token-provider session, opened through `CompleteLogin`, and its Bearer token.
     async fn token_session(&self) -> String {
-        let tx = PgTx::begin(&self.pool).await.unwrap();
+        let tx = PgTx::begin(&self.pool).await.expect("a transaction");
         login_tokens::insert(
             &tx,
             &LoginToken {
@@ -698,8 +748,8 @@ impl World {
             },
         )
         .await
-        .unwrap();
-        tx.commit().await.unwrap();
+        .expect("the store call succeeds");
+        tx.commit().await.expect("the transaction commits");
         let grant = self
             .auth
             .complete_login(Request::new(CompleteLoginRequest {
