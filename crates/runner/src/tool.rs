@@ -133,8 +133,10 @@
 //! journal line with `proto::otlp` and appends it through [`crate::journal`], the one journal
 //! writer, printing its id. [`fact::end`], `fact end`, is the second writer through
 //! [`crate::journal`]: it harvests a stage run's transcript and writes the run's stage-run,
-//! phase, turn and tool-call spans, over [`mintswarm_rules::run_facts`]. Both are checked by
-//! `rust-test` rather than a self-test.
+//! phase, turn and tool-call spans, over [`mintswarm_rules::run_facts`]. [`fact::sweep`], `fact
+//! sweep`, writes through [`crate::journal`] over [`mintswarm_rules::run_facts`] too: it closes
+//! and reconstructs, from their transcripts, the stage runs with no end in the journal. All three
+//! are checked by `rust-test` rather than a self-test.
 //!
 //! [`metrics`] has no Python counterpart: `metrics report` reads the fact journal through
 //! [`crate::journal`], writing nothing, and prints a window's figures in Markdown, JSON Lines or
@@ -192,8 +194,9 @@
 //! intake-trust, readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
 //! frontmatter, check, template, prefetch, screen, metrics and wall-clock. corpus, fact and related decide per subcommand:
-//! corpus seed, fact end, fact root, fact append with `--repo` and related write require it, and
-//! corpus sync, fact request, fact decision, plain fact append and related check refuse it.
+//! corpus seed, fact end, fact sweep, fact root, fact append with `--repo` and related write
+//! require it, and corpus sync, fact request, fact decision, plain fact append and related check
+//! refuse it.
 //! tracker takes it optionally, to name the job whose served-results log records the call. The
 //! runner-wide inputs, `runner.yaml` and the tracker corpus, come from the work directory, the
 //! binary's `--work-dir`, never from a worktree.
