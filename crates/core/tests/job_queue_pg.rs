@@ -2835,6 +2835,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        REPLY_TABLES_DOWN,
+        "the reply tables' down migration",
+    )
+    .await;
     run_migration(&admin, APP_GRANTS_DOWN, "the app grants' down migration").await;
     run_migration(
         &admin,
@@ -3163,6 +3169,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, APP_GRANTS_UP, "the app grants' up migration").await;
+    run_migration(&admin, REPLY_TABLES_UP, "the reply tables' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
