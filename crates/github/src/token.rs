@@ -210,11 +210,13 @@ impl Permissions {
 /// The `permissions()` of every client the plane's installation tokens serve, the keeper's
 /// token client in the control plane: the reads, the record and comment writes, the issue
 /// fields and statuses, the merge, pull request and review writes, the check runs, the labels,
-/// the settings-branch write of #630's settings-change flow, and the team member read of the
-/// review request jobs.
-const PLANE_CLIENTS: [fn() -> Permissions; 13] = [
+/// the settings-branch write of #630's settings-change flow, the team member read of the
+/// review request jobs, and the project probe's repository, label and issue-type reads.
+const PLANE_CLIENTS: [fn() -> Permissions; 15] = [
     crate::reads::GitHubReads::permissions,
     crate::reads::GitHubReads::team_permissions,
+    crate::reads::GitHubReads::project_permissions,
+    crate::reads::GitHubReads::issue_type_permissions,
     crate::repo::GitHubRepoReads::permissions,
     crate::comments::CommentClient::permissions,
     crate::writes::IssueWrites::permissions,
@@ -1073,8 +1075,9 @@ mod tests {
     fn the_plane_set_is_the_union_of_its_clients() {
         assert_eq!(
             plane_installation_permissions(),
-            Permissions::write(["checks", "contents", "issues", "pull_requests"])
-                .and(Permissions::read(["members", "metadata", "statuses"]))
+            Permissions::write(["checks", "contents", "issues", "pull_requests"]).and(
+                Permissions::read(["issue_types", "members", "metadata", "statuses"])
+            )
         );
     }
 
