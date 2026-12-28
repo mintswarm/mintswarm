@@ -280,8 +280,9 @@ impl PgJobQueue {
 
     /// Ends each open assumption of the work item of `project` and `issue` as `closed`, with the
     /// outcome `unreviewed`, and sets its `closed_at`, in the caller's locked transaction: the
-    /// item's `release` completes, and nobody can overrule them any more. Both completions of a
-    /// `release`, leased and on unblocking, call it.
+    /// item's `release` completes, and nobody can overrule them any more. `end_leased_in` calls it
+    /// for a leased `release`, and the completion of a `release` on unblocking will call it too
+    /// (planned, with that completion).
     pub(crate) async fn close_assumptions_in(
         tx: &LockedTx,
         project: &ProjectId,

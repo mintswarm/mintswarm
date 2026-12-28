@@ -1121,8 +1121,9 @@ enum QuestionSetRefusal {
   // The questions break the question rules; the agent corrects them and asks
   // again.
   QUESTION_SET_REFUSAL_VIOLATIONS = 1;
-  // The fence is not current or not the runner's, or the request does not
-  // name the fenced job, its stage or a UUID request id.
+  // The fence is not current or not the runner's, the request does not name
+  // the fenced job, its stage or a UUID request id, or it names a request id
+  // the job already used for a request of another kind.
   QUESTION_SET_REFUSAL_STALE_FENCE = 2;
 }
 
