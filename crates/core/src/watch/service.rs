@@ -30,10 +30,10 @@ use super::subscribe::{
 };
 use super::{
     Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, ITEM_CHANGED_KIND, JOB_CHANGED_KIND,
-    MERGE_REFUSED_KIND, PULL_CHANGED_KIND, Retention, StoreFailure, WEBHOOK_KIND, WatchLog, is_v7,
-    parse_hyphenated,
+    LINK_CHANGED_KIND, MERGE_REFUSED_KIND, PULL_CHANGED_KIND, Retention, StoreFailure,
+    WEBHOOK_KIND, WatchLog, is_v7, parse_hyphenated,
 };
-use crate::auth_service::SessionCheck;
+use crate::auth_service::{Caller, SessionCheck};
 
 /// The most events one `ListWatchEvents` page returns; a larger `limit` is capped to it
 /// (watch.proto, `ListWatchEventsRequest.limit`).
@@ -56,6 +56,7 @@ pub const GRPC_KEEPALIVE: Duration = Duration::from_secs(20);
 pub const PROTOCOL_MINOR: u32 = 8;
 
 /// The kinds the plane produces: `GetServerInfo` reports them, and the watch feed carries them.
+/// An `availability.link_changed` event reaches only its own identity's sessions.
 const PRODUCED_KINDS: &[&str] = &[
     WEBHOOK_KIND,
     MERGE_REFUSED_KIND,
@@ -63,6 +64,7 @@ const PRODUCED_KINDS: &[&str] = &[
     PULL_CHANGED_KIND,
     DIRECTIVE_PENDING_KIND,
     JOB_CHANGED_KIND,
+    LINK_CHANGED_KIND,
 ];
 
 /// The watch service's RPCs, `Subscribe`, `ListWatchEvents`, `GetWatchEvent` and
@@ -70,7 +72,10 @@ const PRODUCED_KINDS: &[&str] = &[
 /// [`SUBSCRIBE_STREAMS_MAX`] `Subscribe` streams are open at once.
 ///
 /// With [`WatchService::with_sessions`], every RPC calls the session check first, and each
-/// open `Subscribe` stream checks its session again while it is open.
+/// open `Subscribe` stream checks its session again while it is open. `Subscribe`,
+/// `ListWatchEvents` and `GetWatchEvent` read with the session's identity as the filter's viewer
+/// ([`Filter::with_viewer`]), so an `availability.link_changed` event reaches only its own
+/// identity, and without sessions none does.
 #[derive(Debug)]
 pub struct WatchService<S> {
     store: Arc<S>,
@@ -111,32 +116,34 @@ impl<S> WatchService<S> {
         self
     }
 
-    /// Checks the session of a request with `metadata`, when the service requires one.
-    async fn authenticate(&self, metadata: &MetadataMap) -> Result<(), Status> {
-        if let Some((check, _)) = &self.sessions {
-            check.authenticate(metadata).await?;
+    /// Checks the session of a request with `metadata`, when the service requires one: its
+    /// caller, `None` when the service requires no session.
+    async fn authenticate(&self, metadata: &MetadataMap) -> Result<Option<Caller>, Status> {
+        match &self.sessions {
+            Some((check, _)) => Ok(Some(check.authenticate(metadata).await?)),
+            None => Ok(None),
         }
-        Ok(())
     }
 
-    /// The session a `Subscribe` stream with `metadata` keeps checking, checked now; `None`
-    /// when the service requires no session.
+    /// The session a `Subscribe` stream with `metadata` keeps checking, checked now, and its
+    /// caller; `None` when the service requires no session.
     async fn stream_session(
         &self,
         metadata: &MetadataMap,
-    ) -> Result<Option<StreamSession>, Status> {
+    ) -> Result<Option<(StreamSession, Caller)>, Status> {
         let Some((check, recheck_max)) = &self.sessions else {
             return Ok(None);
         };
         let hash = SessionCheck::token_hash(metadata)?;
         let caller = check.keep_alive(&hash).await?;
-        Ok(Some(StreamSession {
+        let session = StreamSession {
             check: check.clone(),
             hash,
             absolute_expiry: caller.session.absolute_expiry,
             idle_limit: caller.session.idle_limit,
             recheck_max: *recheck_max,
-        }))
+        };
+        Ok(Some((session, caller)))
     }
 }
 
@@ -186,11 +193,23 @@ pub(super) fn gap_mark(gap: Gap) -> Mark {
 }
 
 /// The filter a request reads with: the watch feed for an absent `filter`, and a present one
-/// validated as the client sent it.
-fn requested_filter(filter: Option<WatchFilter>) -> Result<Filter, Status> {
-    match filter {
-        None => Ok(Filter::feed(PRODUCED_KINDS)),
-        Some(filter) => Ok(Filter::new(filter)?),
+/// validated as the client sent it, seen by `caller`'s identity when there is a caller.
+fn requested_filter(
+    filter: Option<WatchFilter>,
+    caller: Option<&Caller>,
+) -> Result<Filter, Status> {
+    let filter = match filter {
+        None => Filter::feed(PRODUCED_KINDS),
+        Some(filter) => Filter::new(filter)?,
+    };
+    Ok(viewed(filter, caller))
+}
+
+/// `filter` seen by `caller`'s identity, or unchanged, with no viewer, without a caller.
+fn viewed(filter: Filter, caller: Option<&Caller>) -> Filter {
+    match caller {
+        Some(caller) => filter.with_viewer(&caller.identity.id),
+        None => filter,
     }
 }
 
@@ -237,9 +256,9 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         // Before the filter is read or a slot taken, so callers without a session use none.
-        let session = self.stream_session(request.metadata()).await?;
+        let (session, caller) = self.stream_session(request.metadata()).await?.unzip();
         let request = request.into_inner();
-        let filter = requested_filter(request.filter)?;
+        let filter = requested_filter(request.filter, caller.as_ref())?;
         // An empty `after` and an unknown `start_at` read as unset, which is `START_AT_NOW`.
         let start = match request.start {
             Some(subscribe_request::Start::After(after)) if !after.is_empty() => {
@@ -278,9 +297,9 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         &self,
         request: Request<ListWatchEventsRequest>,
     ) -> Result<Response<ListWatchEventsResponse>, Status> {
-        self.authenticate(request.metadata()).await?;
+        let caller = self.authenticate(request.metadata()).await?;
         let request = request.into_inner();
-        let filter = requested_filter(request.filter)?;
+        let filter = requested_filter(request.filter, caller.as_ref())?;
         let after = if request.after.is_empty() {
             None
         } else {
@@ -326,20 +345,20 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         &self,
         request: Request<GetWatchEventRequest>,
     ) -> Result<Response<GetWatchEventResponse>, Status> {
-        self.authenticate(request.metadata()).await?;
+        let caller = self.authenticate(request.metadata()).await?;
         let id = requested_id(&request.into_inner().id)?;
         let page = self
             .store
             .read_after(
                 Some(Cursor::before(self.store.epoch(), id)),
-                &Filter::feed(PRODUCED_KINDS),
+                &viewed(Filter::feed(PRODUCED_KINDS), caller.as_ref()),
                 1,
                 false,
             )
             .await
             .map_err(unavailable)?;
         // The read gives the first event of the feed from `id` on, which is another one when
-        // `id` is pruned, was never stored or is not in the feed.
+        // `id` is pruned, was never stored, is not in the feed or is hidden from the caller.
         let event = page
             .events
             .into_iter()

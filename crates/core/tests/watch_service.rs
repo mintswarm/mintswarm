@@ -12,12 +12,13 @@ use mintswarm_core::keeper::checks::Reason;
 use mintswarm_core::keeper::merge::Refusal;
 use mintswarm_core::watch::{
     AppendOutcome, Cursor, DIRECTIVE_PENDING_KIND, Filter, HEARTBEAT_DEFAULT_SECONDS,
-    HEARTBEAT_MIN_SECONDS, ITEM_CHANGED_KIND, JOB_CHANGED_KIND, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX,
-    MERGE_REFUSED_KIND, MemoryWatchLog, PROTOCOL_MINOR, PRUNE_INTERVAL, PULL_CHANGED_KIND, Page,
-    Pruned, Retention, SUBSCRIBE_STREAMS_MAX, SUBSCRIBE_UNREAD_TIMEOUT, WEBHOOK_KIND, WatchError,
-    WatchLog, WatchService, appender, merge_refused, prune_periodically, serve_grpc, untrusted,
+    HEARTBEAT_MIN_SECONDS, ITEM_CHANGED_KIND, JOB_CHANGED_KIND, LINK_CHANGED_KIND,
+    LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, MERGE_REFUSED_KIND, MemoryWatchLog, PROTOCOL_MINOR,
+    PRUNE_INTERVAL, PULL_CHANGED_KIND, Page, Pruned, Retention, SUBSCRIBE_STREAMS_MAX,
+    SUBSCRIBE_UNREAD_TIMEOUT, WEBHOOK_KIND, WatchError, WatchLog, WatchService, appender,
+    link_changed, merge_refused, prune_periodically, serve_grpc, untrusted,
 };
-use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::ids::{IdentityId, IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::prost_types::Timestamp;
@@ -507,9 +508,11 @@ async fn reported_kinds(client: &mut WatchServiceClient<Channel>) -> Vec<String>
 }
 
 /// Appends one event of each of `kinds`, then a `plane.job` event, which `kinds` must not
-/// hold; returns the ids of the events of `kinds`, in order.
+/// hold; returns the ids of the events of `kinds` a service without sessions shows, in order:
+/// all but the `availability.link_changed` event, which reaches only its own identity.
 async fn append_feed_and_other<S: WatchLog>(store: &S, kinds: &[String]) -> Vec<Uuid> {
     assert!(!kinds.iter().any(|kind| kind == "plane.job"));
+    assert!(kinds.iter().any(|kind| kind == LINK_CHANGED_KIND));
     let mut ids = Vec::with_capacity(kinds.len());
     for kind in kinds {
         let event = WatchEvent {
@@ -517,7 +520,10 @@ async fn append_feed_and_other<S: WatchLog>(store: &S, kinds: &[String]) -> Vec<
             summary: kind.clone(),
             ..WatchEvent::default()
         };
-        ids.push(append(store, event).await);
+        let id = append(store, event).await;
+        if kind != LINK_CHANGED_KIND {
+            ids.push(id);
+        }
     }
     append(store, plane_event()).await;
     ids
@@ -667,7 +673,8 @@ async fn server_info_reports_epoch_retention_and_oldest_cursor() {
             ITEM_CHANGED_KIND,
             PULL_CHANGED_KIND,
             DIRECTIVE_PENDING_KIND,
-            JOB_CHANGED_KIND
+            JOB_CHANGED_KIND,
+            LINK_CHANGED_KIND
         ]
     );
     assert_eq!(empty.protocol_minor, PROTOCOL_MINOR);
@@ -1497,13 +1504,16 @@ async fn get_watch_event_returns_the_event_of_the_id_with_its_text() {
 async fn get_watch_event_answers_every_unreadable_event_alike() {
     let (store, stored, _) = pruned_to_one().await;
     let hidden = WatchEvent {
-        kind: "availability.link_changed".to_owned(),
+        kind: LINK_CHANGED_KIND.to_owned(),
         ..WatchEvent::default()
     };
+    let named = link_changed::event(&IdentityId("identity-a".to_owned()));
     let absent = [
         stored[0],
         stored[1],
         append(&*store, hidden).await,
+        // Hidden from a service without sessions, whatever identity it names.
+        append(&*store, named).await,
         append(&*store, webhook_with(Verdict::Drop, "")).await,
         append(&*store, webhook_with(Verdict::OptIn, "bots")).await,
         // Never stored: an id between the events before and after it.

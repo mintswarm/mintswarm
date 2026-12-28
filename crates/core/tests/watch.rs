@@ -1,5 +1,5 @@
-//! The watch module's shared rules: the filter evaluator, the cursor codec, `next_id`,
-//! `Retention` and the watch log's lock key.
+//! The watch module's shared rules: the filter evaluator with its viewer, the cursor codec,
+//! `next_id`, `Retention` and the watch log's lock key.
 
 #![cfg(test)]
 
@@ -8,7 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_core::migrations::{self, MIGRATION_LOCK_KEY};
 use mintswarm_core::plane::LEADER_LOCK_KEY;
-use mintswarm_core::watch::{Cursor, Filter, Retention, WATCH_LOG_LOCK_KEY, WatchError, next_id};
+use mintswarm_core::watch::{
+    Cursor, Filter, LINK_CHANGED_KIND, Retention, WATCH_LOG_LOCK_KEY, WatchError, link_changed,
+    next_id,
+};
+use mintswarm_domain::ids::IdentityId;
 use mintswarm_proto::watch::v1::{
     Actor, ActorClass, AttributeMatch, Forwarding, ItemRef, Party, PartyMatch, Subject, Verdict,
     WatchEvent, WatchFilter,
@@ -438,6 +442,41 @@ fn filter_applies_phase_2_verdicts() {
         let filter = Filter::new(filter).expect(name);
         assert_eq!(filter.matches(&event), expected, "{name}");
     }
+}
+
+#[test]
+fn a_link_changed_event_matches_only_its_own_viewer() {
+    let a = IdentityId("identity-a".to_owned());
+    let b = IdentityId("identity-b".to_owned());
+    let of_a = link_changed::event(&a);
+    assert_eq!(of_a.kind, LINK_CHANGED_KIND);
+    let bodiless = WatchEvent {
+        kind: LINK_CHANGED_KIND.to_owned(),
+        ..WatchEvent::default()
+    };
+    for values in [&["availability.link_changed"][..], &["availability.*"]] {
+        let filter = Filter::new(kinds(values)).expect("valid filter");
+        assert!(!filter.matches(&of_a), "no viewer sees none: {values:?}");
+        assert!(!filter.matches(&bodiless), "{values:?}");
+        let seen_by_a = filter.clone().with_viewer(&a);
+        assert!(seen_by_a.matches(&of_a), "{values:?}");
+        assert!(!seen_by_a.matches(&bodiless), "{values:?}");
+        let seen_by_b = filter.with_viewer(&b);
+        assert!(!seen_by_b.matches(&of_a), "{values:?}");
+    }
+    // Other kinds are unaffected by the viewer.
+    let github = Filter::new(kinds(&["github.webhook"])).expect("valid filter");
+    assert!(github.matches(&event()));
+    assert!(github.with_viewer(&b).matches(&event()));
+}
+
+#[test]
+fn the_viewer_stays_outside_the_clients_filter() {
+    let filter = Filter::new(kinds(&["availability.*"])).expect("valid filter");
+    let viewed = filter
+        .clone()
+        .with_viewer(&IdentityId("identity-a".to_owned()));
+    assert_eq!(viewed.as_proto(), filter.as_proto());
 }
 
 fn assert_v7(id: &Uuid) {
