@@ -26,9 +26,10 @@
 //! waits ([`LISTING_WAITS`] by default) before it answers that it cannot tell, and the create is
 //! then never sent again.
 //!
-//! A close answers with the state and the reason GitHub then holds, not those it was sent: GitHub
-//! ignores a reason unless the state changes, so an issue already closed may keep its old one,
-//! and the caller compares them.
+//! A close changes the reason of an issue already closed without reopening it. GitHub ignores
+//! `state_reason` unless the state changes, so when the answer to the close keeps another reason,
+//! the close sends the issue's `status` too, which updates the reason as needed. It answers with
+//! the state and the reason GitHub then holds, and the caller compares them with what it sent.
 //!
 //! The recent listing reads the issues list, `issues?creator=...&sort=created`, as the create's
 //! probe does, not the search API, which lags further behind a create.
@@ -183,18 +184,57 @@ fn state_body(state: IssueState) -> Value {
     }
 }
 
+/// The close reason `close` closes with.
+fn close_reason(close: IssueClose) -> CloseReason {
+    match close {
+        IssueClose::Completed => CloseReason::Completed,
+        IssueClose::NotPlanned => CloseReason::NotPlanned,
+        IssueClose::Duplicate { .. } => CloseReason::Duplicate,
+    }
+}
+
+/// `body` with the duplicated issue's id added when `close` is a duplicate.
+fn with_duplicate_target(mut body: Value, close: IssueClose) -> Value {
+    if let IssueClose::Duplicate { of } = close {
+        body["duplicate_issue_id"] = Value::from(of);
+    }
+    body
+}
+
 /// The body of the PATCH that closes an issue as `close`: the state, the reason, and for a
 /// duplicate the duplicated issue's id.
 fn close_body(close: IssueClose) -> Value {
-    match close {
-        IssueClose::Completed => state_body(IssueState::Closed(CloseReason::Completed)),
-        IssueClose::NotPlanned => state_body(IssueState::Closed(CloseReason::NotPlanned)),
-        IssueClose::Duplicate { of } => {
-            let mut body = state_body(IssueState::Closed(CloseReason::Duplicate));
-            body["duplicate_issue_id"] = Value::from(of);
-            body
-        }
-    }
+    with_duplicate_target(state_body(IssueState::Closed(close_reason(close))), close)
+}
+
+/// The body of the PATCH that changes a closed issue's reason to `close`'s through its status:
+/// `Done`, `Not planned` or `Duplicate`, and for a duplicate the duplicated issue's id, which
+/// GitHub requires with `Duplicate`.
+fn status_body(close: IssueClose) -> Value {
+    let status = match close {
+        IssueClose::Completed => "Done",
+        IssueClose::NotPlanned => "Not planned",
+        IssueClose::Duplicate { .. } => "Duplicate",
+    };
+    with_duplicate_target(serde_json::json!({ "status": status }), close)
+}
+
+/// The state and the reason in a close's answer.
+fn closed_issue(reply: &Reply) -> Result<ClosedIssue, WriteError> {
+    let value = json(reply)?;
+    let state = value
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| unexpected(reply))?;
+    let state_reason = match value.get("state_reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) => Some(reason.clone()),
+        Some(_) => return Err(unexpected(reply)),
+    };
+    Ok(ClosedIssue {
+        state: state.to_owned(),
+        state_reason,
+    })
 }
 
 /// The waits between the reads of an issue create's probe: it reads its creator's listing, then
@@ -500,6 +540,10 @@ impl IssueWrites {
     /// Puts `issue` in `state`, with one PATCH to the issue: `{"state": "open"}` to reopen it,
     /// or `{"state": "closed", "state_reason": reason}` to close it, the reason `completed`,
     /// `not_planned` or `duplicate`. An issue already in that state is answered as a change.
+    ///
+    /// It is for toggling an issue between open and closed, and does not read GitHub's answer:
+    /// a close that names the duplicated issue, changes a closed issue's reason, or is checked
+    /// against the reason GitHub holds uses [`close_issue`](IssueWrites::close_issue).
     pub async fn set_issue_state(
         &self,
         token: &Token,
@@ -513,16 +557,32 @@ impl IssueWrites {
         Ok(())
     }
 
-    /// Closes `issue` as `close`, with one PATCH to the issue of
-    /// `{"state": "closed", "state_reason": reason}`, the reason `completed`, `not_planned` or
-    /// `duplicate`, and for a duplicate `"duplicate_issue_id": of` too. It returns the state and
-    /// the reason GitHub answers with.
+    /// Closes `issue` as `close`, also when it is already closed with another reason, without
+    /// reopening it, and returns the state and the reason GitHub then holds. Use it for a close
+    /// with a reason checked against GitHub's answer or with a duplicate target;
+    /// [`set_issue_state`](IssueWrites::set_issue_state) only toggles open and closed.
     ///
-    /// Closing an issue already closed with the same reason leaves it as it is, and the PATCH is
-    /// retried as an idempotent request, each attempt behind a grant. GitHub ignores a reason
-    /// unless the state changes, so an issue already closed with another reason may keep it: the
-    /// caller compares [`ClosedIssue::state_reason`] with what it sent. A 403 that is not a rate
-    /// limit is [`WriteError::Refused`].
+    /// It sends one PATCH to the issue of `{"state": "closed", "state_reason": reason}`, the
+    /// reason `completed`, `not_planned` or `duplicate`, and for a duplicate
+    /// `"duplicate_issue_id": of` too. GitHub's REST reference for updating an issue documents
+    /// `duplicate_issue_id` as "The ID of the issue that this issue duplicates, used when marking
+    /// this issue as a duplicate with `status: Duplicate` or `state_reason: duplicate`"; the
+    /// tests' request and reply fixtures are written by hand to that reference, not recorded
+    /// from a live call.
+    ///
+    /// The same reference says `state_reason` is "Ignored unless `state` is changed", and that
+    /// setting the issue's `status` (`Done`, `Not planned` or `Duplicate`) "also updates `state`
+    /// and `state_reason` as needed". So when the answer holds another reason, as for an issue
+    /// already closed as completed, a second PATCH sends `{"status": status}`, with
+    /// `duplicate_issue_id` for `Duplicate`, which the reference requires, and its answer is
+    /// returned. The state fields go first, so an open issue's close needs no status, and an
+    /// issue already closed with the reason sent takes one PATCH and is left as it is. The
+    /// caller still compares [`ClosedIssue::state_reason`] with what it sent. The duplicate target
+    /// cannot be checked from the answer: [`ClosedIssue`] holds no field for it, and the reference
+    /// documents none in the issue GitHub answers with.
+    ///
+    /// Both PATCHes are idempotent and retried, each attempt behind a grant. A 403 that is not a
+    /// rate limit is [`WriteError::Refused`].
     pub async fn close_issue(
         &self,
         token: &Token,
@@ -530,23 +590,17 @@ impl IssueWrites {
         close: IssueClose,
     ) -> Result<ClosedIssue, WriteError> {
         let path = self.issue_path(issue.0);
+        let reason = reason_name(close_reason(close));
         // Idempotent: the PATCH closes the issue whatever it was, so a retried attempt closes it
         // again.
         let reply = self.patch_json(token, &path, &close_body(close)).await?;
-        let value = json(&reply)?;
-        let state = value
-            .get("state")
-            .and_then(Value::as_str)
-            .ok_or_else(|| unexpected(&reply))?;
-        let state_reason = match value.get("state_reason") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(reason)) => Some(reason.clone()),
-            Some(_) => return Err(unexpected(&reply)),
-        };
-        Ok(ClosedIssue {
-            state: state.to_owned(),
-            state_reason,
-        })
+        let closed = closed_issue(&reply)?;
+        if closed.state_reason.as_deref() == Some(reason) {
+            return Ok(closed);
+        }
+        // Idempotent: the PATCH sets the status whatever it was.
+        let reply = self.patch_json(token, &path, &status_body(close)).await?;
+        closed_issue(&reply)
     }
 
     /// The issues `creator` opened at or after `since`, to the second, newest first, pull requests

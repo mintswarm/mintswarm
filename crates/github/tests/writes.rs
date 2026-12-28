@@ -3,8 +3,9 @@
 //! `mintswarm-dev-bee`'s comment and artifact; only the refusal and the create's reply are
 //! hand-written, as neither was recorded. The link writes, a blocker and a sub-issue, answer with
 //! hand-written replies holding only the fields the writes read, and so does an issue create and
-//! its probe's listing. A close's reply and the recent listing's page are hand-written to GitHub's
-//! documented issue shape, and the duplicate close's body is the one the write sends.
+//! its probe's listing. A close's request and reply, its status change, and the recent listing's
+//! page are hand-written to GitHub's REST reference for updating and listing issues, not recorded
+//! from a live call.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -1068,8 +1069,48 @@ async fn closing_an_already_closed_issue_with_the_same_reason_succeeds() {
 }
 
 #[tokio::test]
-async fn a_closed_issue_keeping_its_old_reason_is_answered_as_github_holds_it() {
+async fn a_closed_issue_is_closed_again_with_another_reason_through_its_status() {
+    let cases = [
+        (
+            IssueClose::Duplicate { of: DUPLICATED_ID },
+            "duplicate",
+            serde_json::json!({ "status": "Duplicate", "duplicate_issue_id": DUPLICATED_ID }),
+        ),
+        (
+            IssueClose::NotPlanned,
+            "not_planned",
+            serde_json::json!({ "status": "Not planned" }),
+        ),
+    ];
+    for (close, reason, status) in cases {
+        let responder = Responder::start().await;
+        // Closed as completed, GitHub keeps that reason on the first PATCH, then takes the
+        // status.
+        responder.reply(200, closed_reply("completed"));
+        responder.reply(200, closed_reply(reason));
+        let (client, _) = client(&responder, single_attempt());
+        assert_eq!(
+            client.close_issue(&token(), ISSUE, close).await,
+            Ok(closed(reason)),
+            "{close:?}"
+        );
+        let requests = responder.requests();
+        assert_eq!(methods(&requests), ["PATCH", "PATCH"], "{close:?}");
+        assert!(requests.iter().all(|request| request.path == ISSUE_PATH));
+        assert_eq!(body(&requests[1]), status, "{close:?}");
+        // Neither PATCH reopens the issue.
+        assert!(
+            requests
+                .iter()
+                .all(|request| body(request)["state"] != "open")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reason_github_keeps_after_the_status_is_answered_as_it_holds_it() {
     let responder = Responder::start().await;
+    responder.reply(200, closed_reply("completed"));
     responder.reply(200, closed_reply("completed"));
     let (client, _) = client(&responder, single_attempt());
     assert_eq!(
@@ -1078,10 +1119,7 @@ async fn a_closed_issue_keeping_its_old_reason_is_answered_as_github_holds_it() 
             .await,
         Ok(closed("completed"))
     );
-    assert_eq!(
-        body(&responder.requests()[0]),
-        serde_json::json!({ "state": "closed", "state_reason": "not_planned" })
-    );
+    assert_eq!(methods(&responder.requests()), ["PATCH", "PATCH"]);
 }
 
 #[tokio::test]
