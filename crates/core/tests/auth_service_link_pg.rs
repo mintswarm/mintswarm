@@ -8,7 +8,11 @@
 //! entry and revoking the grant at best effort, and a link handle never opening a session. Each
 //! login, device link and Unlink that changes a link appends one `availability.link_changed`
 //! for the identity in its transaction, and a refusal, a rolled-back write or an Unlink without
-//! a link appends none. No real credential or network is used.
+//! a link appends none. The revocation hook sets an active or broken link `revoked`, deletes its
+//! entry and appends one event, and changes nothing for a revoked or missing link or another
+//! App's; over the Postgres watch log with the session check, only the revoked identity's
+//! `Subscribe` stream, `ListWatchEvents` page and `GetWatchEvent` show its event, and its stream
+//! and session stay open. No real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -28,14 +32,19 @@ use mintswarm_config::{
 use mintswarm_core::auth_service::repo_roles::{
     RepoRoleCache, RoleRead, RoleReadError, RoleReader,
 };
-use mintswarm_core::auth_service::{AuthServiceImpl, Clock, GitHubLinks, GitHubLogin};
+use mintswarm_core::auth_service::{
+    AuthServiceImpl, Clock, GitHubLinks, GitHubLogin, mark_link_broken,
+};
 use mintswarm_core::auth_store::pre_sessions;
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::watch::LINK_CHANGED_KIND;
+use mintswarm_core::watch::{
+    AppendOutcome, HEARTBEAT_MIN_SECONDS, LINK_CHANGED_KIND, PgWatchLog, Retention, WEBHOOK_KIND,
+    WatchLog as _, WatchService, follow_head,
+};
 use mintswarm_domain::auth::{SecretRef, SessionLimits, TokenHash};
-use mintswarm_domain::ids::{GitHubUserId, ProviderId};
+use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
@@ -51,10 +60,18 @@ use mintswarm_proto::auth::v1::{
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::watch::v1::watch_event::Body;
-use mintswarm_proto::watch::v1::{LinkChanged, WatchEvent};
+use mintswarm_proto::watch::v1::watch_service_server::WatchService as _;
+use mintswarm_proto::watch::v1::{
+    GetWatchEventRequest, LinkChanged, ListWatchEventsRequest, MarkKind, SubscribeRequest,
+    SubscribeResponse, WatchEvent, subscribe_response,
+};
 use prost::Message as _;
 use serde_json::Value;
+use tokio::sync::watch;
+use tokio::time::timeout;
 use tokio_postgres::{Client, NoTls};
+use tonic::codegen::BoxStream;
+use tonic::codegen::tokio_stream::StreamExt as _;
 use tonic::metadata::MetadataValue;
 use tonic::{Code, Request, Status};
 
@@ -1103,4 +1120,365 @@ async fn a_link_handle_never_opens_a_session() {
     assert_code(poll(handle).await, Code::NotFound);
     assert_eq!(world.requests(), requests, "no GitHub request");
     assert_eq!(world.count("sessions").await, sessions);
+}
+
+impl World {
+    /// The links of the sign-in App `app_id` over the world's store, with no code client.
+    fn links_of_app(&self, app_id: i64) -> GitHubLinks {
+        GitHubLinks::new(
+            self.store.clone(),
+            u64::try_from(app_id).expect("the App id is positive"),
+            None,
+        )
+    }
+
+    /// Runs the revocation hook of the sign-in App `app_id` for GitHub user `github_user`.
+    async fn revoke(&self, app_id: i64, github_user: i64) {
+        let hook = self.links_of_app(app_id).revocations(self.pool.clone());
+        hook(u64::try_from(github_user).expect("the user id is positive"))
+            .await
+            .expect("the revocation runs");
+    }
+
+    /// The stored state of `identity`'s link.
+    async fn state_of(&self, identity: &str) -> String {
+        self.admin
+            .query_one(
+                "SELECT state FROM mintswarm.github_links WHERE identity = $1",
+                &[&identity],
+            )
+            .await
+            .expect("the link is stored")
+            .get(0)
+    }
+}
+
+#[tokio::test]
+async fn a_revocation_revokes_an_active_link_and_deletes_its_entry() {
+    let world = setup().await;
+    let token = world.octocat().await;
+    let identity = world.identity_of(&token).await;
+    let name = format!("github-link/{identity}");
+    world.revoke(APP_ID, OCTOCAT_ID).await;
+    assert_eq!(world.state_of(&identity).await, "LINK_STATE_REVOKED");
+    assert!(world.versions(&name).await.is_empty(), "the entry is gone");
+    assert_eq!(
+        world.link_events().await,
+        vec![identity.clone(), identity.clone()],
+        "the login's event, then the revocation's"
+    );
+    world
+        .service
+        .get_session(with_bearer(GetSessionRequest {}, &token))
+        .await
+        .expect("a revocation ends no session");
+    let link = world
+        .service
+        .get_link(with_bearer(GetLinkRequest {}, &token))
+        .await
+        .expect("GetLink answers")
+        .into_inner()
+        .link
+        .expect("the revoked link is shown");
+    assert_eq!(link.state, LinkState::Revoked as i32);
+}
+
+#[tokio::test]
+async fn a_revocation_revokes_a_broken_link() {
+    let world = setup().await;
+    let token = world.octocat().await;
+    let identity = world.identity_of(&token).await;
+    let name = format!("github-link/{identity}");
+    let tx = PgTx::begin(&world.pool)
+        .await
+        .expect("a transaction begins");
+    assert!(
+        mark_link_broken(&tx, &IdentityId(identity.clone()), world.clock.now())
+            .await
+            .expect("the transition runs")
+    );
+    tx.commit().await.expect("it commits");
+    assert_eq!(world.state_of(&identity).await, "LINK_STATE_REFRESH_FAILED");
+
+    world.revoke(APP_ID, OCTOCAT_ID).await;
+    assert_eq!(world.state_of(&identity).await, "LINK_STATE_REVOKED");
+    assert!(world.versions(&name).await.is_empty());
+    assert_eq!(world.link_events().await, vec![identity; 3]);
+}
+
+#[tokio::test]
+async fn a_revocation_of_a_revoked_missing_or_other_app_link_changes_nothing() {
+    let world = setup().await;
+    let token = world.octocat().await;
+    let identity = world.identity_of(&token).await;
+    let name = format!("github-link/{identity}");
+
+    // Another App's revocation, and one of a GitHub user with no link.
+    world.revoke(APP_ID + 1, OCTOCAT_ID).await;
+    world.revoke(APP_ID, 9_999).await;
+    assert_eq!(world.state_of(&identity).await, "LINK_STATE_ACTIVE");
+    assert_eq!(world.versions(&name).await.len(), 1);
+    assert_eq!(world.link_events().await, vec![identity.clone()]);
+
+    // The first revocation changes the link; a redelivered one changes nothing more.
+    world.revoke(APP_ID, OCTOCAT_ID).await;
+    let links = world.links().await;
+    world.revoke(APP_ID, OCTOCAT_ID).await;
+    assert_eq!(world.links().await, links);
+    assert_eq!(world.state_of(&identity).await, "LINK_STATE_REVOKED");
+    assert_eq!(world.link_events().await, vec![identity.clone(), identity]);
+}
+
+/// How long a stream test waits for a message it expects.
+const STREAM_WAIT: Duration = Duration::from_secs(15);
+
+/// How often the streams' head follower polls the watch log.
+const HEAD_POLL: Duration = Duration::from_millis(50);
+
+/// The watch service over the world's Postgres watch log, with the world's session check, its
+/// store, and the head follower that wakes its streams, aborted when dropped.
+struct Watching {
+    service: WatchService<PgWatchLog>,
+    store: Arc<PgWatchLog>,
+    _follower: AbortOnDrop,
+}
+
+/// A task aborted when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl World {
+    /// The watch service of [`Watching`].
+    async fn watching(&self) -> Watching {
+        let pool = Pool::builder(Manager::new(self.db.config().clone(), NoTls))
+            .max_size(4)
+            .wait_timeout(Some(Duration::from_secs(5)))
+            .runtime(Runtime::Tokio1)
+            .build()
+            .expect("the pool settings are valid");
+        let store = Arc::new(PgWatchLog::new(pool).await.expect("the watch log opens"));
+        let (head, watched) = watch::channel(None);
+        let head = Arc::new(head);
+        let follower = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move {
+                let _ = follow_head(store, head, HEAD_POLL, |_| {}).await;
+            }
+        });
+        let retention =
+            Retention::new(Duration::from_secs(7 * 24 * 3600), 10_000).expect("valid retention");
+        let service = WatchService::new(Arc::clone(&store), retention, watched)
+            .with_sessions(self.service.session_check().clone(), Duration::from_secs(1));
+        Watching {
+            service,
+            store,
+            _follower: AbortOnDrop(follower),
+        }
+    }
+}
+
+impl Watching {
+    /// Opens a feed stream at the head for the session `token`, heartbeating every
+    /// `HEARTBEAT_MIN_SECONDS`, and reads its `CAUGHT_UP` mark.
+    async fn subscribe(&self, token: &str) -> BoxStream<SubscribeResponse> {
+        let request = SubscribeRequest {
+            heartbeat_seconds: HEARTBEAT_MIN_SECONDS,
+            ..SubscribeRequest::default()
+        };
+        let mut stream = self
+            .service
+            .subscribe(with_bearer(request, token))
+            .await
+            .expect("the stream opens")
+            .into_inner();
+        assert_eq!(
+            mark_kind(&next_message(&mut stream).await),
+            Some(MarkKind::CaughtUp)
+        );
+        stream
+    }
+
+    /// Appends a webhook event, which every session's feed carries: its id.
+    async fn append_webhook(&self) -> String {
+        let event = WatchEvent {
+            kind: WEBHOOK_KIND.to_owned(),
+            summary: WEBHOOK_KIND.to_owned(),
+            ..WatchEvent::default()
+        };
+        match self
+            .store
+            .append(event, Vec::new(), None, SystemTime::now())
+            .await
+            .expect("the event is appended")
+        {
+            AppendOutcome::Appended(id) => id.to_string(),
+            AppendOutcome::Duplicate => panic!("an append without a delivery is never a duplicate"),
+        }
+    }
+
+    /// The kinds and ids of the filterless `ListWatchEvents` page from the oldest event that the
+    /// session `token` reads.
+    async fn listed(&self, token: &str) -> Vec<(String, String)> {
+        self.service
+            .list_watch_events(with_bearer(ListWatchEventsRequest::default(), token))
+            .await
+            .expect("the list answers")
+            .into_inner()
+            .events
+            .into_iter()
+            .map(|event| (event.kind, event.id))
+            .collect()
+    }
+
+    /// The answer of `GetWatchEvent` of `id` for the session `token`.
+    async fn get(&self, token: &str, id: &str) -> Result<WatchEvent, Status> {
+        self.service
+            .get_watch_event(with_bearer(
+                GetWatchEventRequest { id: id.to_owned() },
+                token,
+            ))
+            .await
+            .map(|response| response.into_inner().event.expect("the event"))
+    }
+}
+
+/// The next message of `stream`, which must come within [`STREAM_WAIT`].
+async fn next_message(stream: &mut BoxStream<SubscribeResponse>) -> subscribe_response::Message {
+    timeout(STREAM_WAIT, stream.next())
+        .await
+        .expect("the stream sends within the wait")
+        .expect("the stream is open")
+        .expect("the stream has not failed")
+        .message
+        .expect("the response carries a message")
+}
+
+/// The mark kind of `message`, if it is a mark.
+fn mark_kind(message: &subscribe_response::Message) -> Option<MarkKind> {
+    match message {
+        subscribe_response::Message::Mark(mark) => MarkKind::try_from(mark.kind).ok(),
+        subscribe_response::Message::Event(_) => None,
+    }
+}
+
+/// The next event of `stream`, skipping heartbeats.
+async fn next_event(stream: &mut BoxStream<SubscribeResponse>) -> WatchEvent {
+    loop {
+        match next_message(stream).await {
+            subscribe_response::Message::Event(event) => return event,
+            message => assert_eq!(mark_kind(&message), Some(MarkKind::Heartbeat)),
+        }
+    }
+}
+
+/// The identity a `availability.link_changed` event names.
+fn named_identity(event: &WatchEvent) -> &str {
+    assert_eq!(event.kind, LINK_CHANGED_KIND);
+    match &event.body {
+        Some(Body::LinkChanged(LinkChanged { identity_id })) => identity_id,
+        other => panic!("a link_changed event carries LinkChanged, not {other:?}"),
+    }
+}
+
+/// A world where A is linked to octocat and B to hubot, each with an interactive session: the
+/// world, A's session token and identity, and B's session token.
+async fn two_linked() -> (World, String, String, String) {
+    let world = setup().await;
+    let a = world.octocat().await;
+    let a_identity = world.identity_of(&a).await;
+    let b = session_token(
+        &world
+            .login_as("hubot", HUBOT_ID, user_token::REFRESHED_TOKEN)
+            .await
+            .expect("hubot logs in"),
+    );
+    assert_ne!(world.identity_of(&b).await, a_identity);
+    (world, a, a_identity, b)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_linked_identitys_stream_receives_its_link_changed() {
+    let (world, a, a_identity, b) = two_linked().await;
+    let watching = world.watching().await;
+    let mut a_stream = watching.subscribe(&a).await;
+    let mut b_stream = watching.subscribe(&b).await;
+
+    world.revoke(APP_ID, OCTOCAT_ID).await;
+    let changed = next_event(&mut a_stream).await;
+    assert_eq!(named_identity(&changed), a_identity);
+    // B's next event is the one appended after the revocation: its link_changed never came.
+    let later = watching.append_webhook().await;
+    let b_next = next_event(&mut b_stream).await;
+    assert_eq!(
+        (b_next.kind.as_str(), b_next.id.as_str()),
+        (WEBHOOK_KIND, later.as_str())
+    );
+    assert_eq!(next_event(&mut a_stream).await.id, later);
+
+    // The pull path and the read by id hide it from B alike.
+    let a_listed = watching.listed(&a).await;
+    let b_listed = watching.listed(&b).await;
+    assert!(
+        a_listed.contains(&(LINK_CHANGED_KIND.to_owned(), changed.id.clone())),
+        "{a_listed:?}"
+    );
+    assert!(
+        b_listed.iter().all(|(_, id)| *id != changed.id),
+        "{b_listed:?}"
+    );
+    assert_eq!(
+        b_listed
+            .iter()
+            .filter(|(kind, _)| kind == LINK_CHANGED_KIND)
+            .count(),
+        1,
+        "only B's own login: {b_listed:?}"
+    );
+    assert_eq!(
+        a_listed
+            .iter()
+            .filter(|(kind, _)| kind == LINK_CHANGED_KIND)
+            .count(),
+        2,
+        "A's login and A's revocation"
+    );
+    let found = watching
+        .get(&a, &changed.id)
+        .await
+        .expect("A reads its own");
+    assert_eq!(named_identity(&found), a_identity);
+    let hidden = watching
+        .get(&b, &changed.id)
+        .await
+        .expect_err("hidden from B");
+    assert_eq!(hidden.code(), Code::NotFound, "{hidden:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_link_leaves_the_identitys_stream_open() {
+    let (world, a, a_identity, _) = two_linked().await;
+    let watching = world.watching().await;
+    let mut stream = watching.subscribe(&a).await;
+
+    world.revoke(APP_ID, OCTOCAT_ID).await;
+    assert_eq!(named_identity(&next_event(&mut stream).await), a_identity);
+    let later = watching.append_webhook().await;
+    assert_eq!(next_event(&mut stream).await.id, later);
+    // Idle now: the stream sends its heartbeat, so it was not ended.
+    let message = next_message(&mut stream).await;
+    assert_eq!(
+        mark_kind(&message),
+        Some(MarkKind::Heartbeat),
+        "{message:?}"
+    );
+    world
+        .service
+        .get_session(with_bearer(GetSessionRequest {}, &a))
+        .await
+        .expect("the session stays valid");
 }

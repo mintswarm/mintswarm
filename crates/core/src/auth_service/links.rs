@@ -18,6 +18,12 @@
 //!   outside any transaction, revokes the grant with the deleted access token at best effort: a
 //!   failed revocation, a plane without the sign-in App's client secret, or an entry that cannot
 //!   be read is logged, and the link is gone all the same.
+//! - **Revocation.** [`GitHubLinks::revoke`] serves a `github_app_authorization` `revoked`
+//!   delivery to the envoy's webhook, through the ingest hook [`GitHubLinks::revocations`]: in
+//!   one transaction it finds the sender's link in the tenant, takes its row lock, sets it
+//!   `revoked`, deletes its entry and appends the identity's `availability.link_changed`. A link
+//!   of another App id, a missing link and one already `revoked` change nothing, so a
+//!   redelivery is a no-op. It never ends a session.
 //! - **Refresh.** The on-demand refresh in `auth_service/link_refresh.rs` reads the entry
 //!   through [`GitHubLinks`]: its store, its link lock wait ([`GitHubLinks::with_lock_wait`])
 //!   and the code client that holds the client secret, and writes the refreshed pair as a new
@@ -39,7 +45,7 @@ use tonic::Status;
 use super::check::{database_unavailable, store_status};
 use crate::auth_store::{AuthStoreError, LINK_LOCK_WAIT, Uniqueness, links};
 use crate::ext::{PgSecretStore, PgTx, SecretStore as _, SecretStoreError, SingleTenant, TenantId};
-use crate::watch::link_changed;
+use crate::watch::{AuthorisationRevoked, link_changed};
 
 /// What the plane serves the GitHub link with: the SecretStore, the sign-in App's id, the
 /// tenant, the sign-in App's user-token client with its client secret, which grant revocation
@@ -138,6 +144,11 @@ pub(crate) fn token_ref(identity: &IdentityId) -> SecretRef {
 /// The stored state of an active link.
 fn active() -> LinkStateName {
     LinkStateName(LinkState::Active.as_str_name().to_owned())
+}
+
+/// The stored state of a revoked link.
+fn revoked() -> LinkStateName {
+    LinkStateName(LinkState::Revoked.as_str_name().to_owned())
 }
 
 impl GitHubLinks {
@@ -308,6 +319,83 @@ impl GitHubLinks {
             tracing::warn!(identity = %identity.0, error = %error, "an unlinked grant was not revoked");
         }
         Ok(())
+    }
+}
+
+impl GitHubLinks {
+    /// Revokes the link of GitHub user `github_user`, whose grant of the sign-in App GitHub
+    /// reported revoked, at `now`: in one transaction on `pool` it finds the link in the
+    /// tenant, takes its row lock, checks the GitHub user id again, writes the state `revoked`,
+    /// deletes its entry and appends the identity's `availability.link_changed`, then commits.
+    /// A link of another App id, a missing link and one already `revoked` change nothing. It
+    /// gives whether it revoked a link.
+    pub(crate) async fn revoke(
+        &self,
+        pool: &deadpool_postgres::Pool,
+        github_user: GitHubUserId,
+        now: SystemTime,
+    ) -> Result<bool, LinkError> {
+        let tx = PgTx::begin(pool).await.map_err(AuthStoreError::Tx)?;
+        let revoked_link = async {
+            let Some(found) =
+                links::find_by_github_user(&tx, &self.tenant, github_user.clone()).await?
+            else {
+                return Ok::<_, LinkError>(false);
+            };
+            if found.app_id != self.app_id || found.state == revoked() {
+                return Ok(false);
+            }
+            let Some(mut link) = links::lock(&tx, &found.identity).await? else {
+                return Ok(false);
+            };
+            if link.github_user != github_user || link.app_id != self.app_id {
+                return Ok(false);
+            }
+            if link.state == revoked() {
+                return Ok(false);
+            }
+            link.state = revoked();
+            links::update(&tx, &link).await?;
+            self.store.delete(&tx, &link.token_ref).await?;
+            link_changed::append(&tx, &link.identity, now).await?;
+            Ok(true)
+        }
+        .await;
+        match revoked_link {
+            Ok(true) => {
+                tx.commit().await.map_err(AuthStoreError::Tx)?;
+                Ok(true)
+            }
+            Ok(false) => {
+                let _ = tx.rollback().await;
+                Ok(false)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// The ingest hook that revokes the link of a `github_app_authorization` `revoked`
+    /// delivery's sender ([`GitHubLinks::revoke`]) on `pool`, at the wall-clock now. A no-op
+    /// logs nothing; a failure is the error's text, which ingest retries and then logs.
+    pub fn revocations(self, pool: deadpool_postgres::Pool) -> AuthorisationRevoked {
+        let links = Arc::new(self);
+        Arc::new(move |github_user| {
+            let links = Arc::clone(&links);
+            let pool = pool.clone();
+            Box::pin(async move {
+                let Ok(user) = i64::try_from(github_user) else {
+                    return Ok(());
+                };
+                links
+                    .revoke(&pool, GitHubUserId(user), SystemTime::now())
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| crate::watch::chain(&error))
+            })
+        })
     }
 }
 
