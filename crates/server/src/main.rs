@@ -31,6 +31,7 @@ use mintswarm_server::land;
 use mintswarm_server::login_tokens;
 use mintswarm_server::pr;
 use mintswarm_server::reclassify;
+use mintswarm_server::records::RecordArgs;
 use mintswarm_server::request_review;
 use mintswarm_server::review;
 use mintswarm_server::secret;
@@ -80,7 +81,10 @@ enum Command {
     /// comment's URL: exit 0 with the URL, 2 for a bad argument, an unusable body file or a
     /// refusal before GitHub is reached, 1 for anything else. With --key, the keeper's comment
     /// carrying the key's marker is edited in place, or left when its body is equal; with
-    /// --external, a body holding another `<!-- mintswarm:` line is refused with exit 2
+    /// --external, a body holding another `<!-- mintswarm:` line is refused with exit 2. The
+    /// repository is first checked against the project records --config or --project-setup
+    /// gives, exactly one of them: with neither, for a repository they do not name, and for a
+    /// source tracker's, it exits 2 with nothing sent
     Comment(CommentArgs),
     /// Read, close or reopen a pull request as the keeper
     Pr(PrArgs),
@@ -110,11 +114,14 @@ enum Command {
     /// them), a pr or merge reason (they assign the code owners #358 chooses, which does not
     /// exist yet), or a refusal before GitHub is reached, 1 for anything else, an issue with no
     /// owner, an unowned issue with no --base or no root code owners at it, and an assignee
-    /// GitHub leaves unchanged among them
+    /// GitHub leaves unchanged among them. The repository is first checked against the project
+    /// records --config or --project-setup gives, exactly one of them: with neither, for a
+    /// repository they do not name, and for a source tracker's, it exits 2 with nothing sent
     Assign(AssignBaseArgs),
     /// Release an issue's assignments that the keeper's or a bee's bot login or App made, keeping
     /// those a person made, whatever REASON, as the keeper: exit 0 when done, 2 for a bad
-    /// argument or a refusal before GitHub is reached, 1 for anything else
+    /// argument, records that refuse the repository as `assign`'s do, or a refusal before
+    /// GitHub is reached, 1 for anything else
     Release(AssignArgs),
     /// Request review of a pull request from a covering set of its code owners as the keeper,
     /// with the config MSW_KEEPER_CONFIG names, and print each login requested on its own line.
@@ -943,6 +950,8 @@ struct CommentArgs {
     /// line other than the key's marker
     #[arg(long)]
     external: bool,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `pr` options.
@@ -1173,6 +1182,8 @@ struct AssignArgs {
     /// Why the issue is assigned or released
     #[arg(value_name = "REASON", value_enum)]
     reason: ReasonArg,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `assign` options: those `release` takes, and the base.
@@ -1881,6 +1892,7 @@ fn run_assign(action: assign::Action, args: AssignArgs, base: Option<String>) ->
         issue: args.issue,
         reason: args.reason.into(),
         base,
+        records: args.records,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
@@ -1944,6 +1956,7 @@ fn run_comment(args: CommentArgs) -> ExitCode {
         marker: args.marker.map(Into::into),
         key: args.key,
         external: args.external,
+        records: args.records,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),

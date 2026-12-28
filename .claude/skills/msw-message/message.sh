@@ -80,7 +80,8 @@ fi
 
 posted=0
 if [ -n "$keeper" ]; then
-    url="$(msw_server comment --repo "$MSW_REPO" --issue "$number" --body-file "$tmp/body.md" --marker steer)" || posted=$?
+    url="$(msw_server comment --repo "$MSW_REPO" --project-setup "$MSW_DOGFOOD/project-setup.yaml" \
+        --issue "$number" --body-file "$tmp/body.md" --marker steer)" || posted=$?
 else
     url="$(msw_comment "$number" "$tmp/comment.md")" || posted=$?
 fi

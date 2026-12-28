@@ -3,14 +3,16 @@
 //! The types hold the fields the pipeline reads; implementations may extend them.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::field::{FieldChange, FieldError, FieldRead, FieldRef};
 use crate::hosting::CodeOwnersFile;
-use crate::ids::{IssueNumber, PrNumber, RevId};
+use crate::ids::{IssueNumber, PrNumber, RevId, TrackerKey};
 use crate::vcs::BranchName;
 
 /// A login on the tracker or code host.
@@ -1368,6 +1370,280 @@ pub trait CodeHost: Send + Sync {
         pr: PrNumber,
     ) -> impl Future<Output = Result<PullRequest, Self::Error>> + Send;
 }
+
+/// The read-only handle the plane gets for a source tracker (design #900, §9.2 layer 1): it
+/// reads an issue, the issues ready to be picked up and a comment, and nothing else.
+///
+/// It wraps a private `Arc<T>` and gives no way to reach it, and it implements no trait, so it
+/// cannot stand where any write capability is required. It reads through the inner value:
+///
+/// ```
+/// use mintswarm_domain::ids::IssueNumber;
+/// use mintswarm_domain::tracker::{CommentReads, Issues, SourceTracker};
+///
+/// async fn read<T: Issues + CommentReads>(source: &SourceTracker<T>) -> Result<(), T::Error> {
+///     let _issue = source.read_issue(IssueNumber(1), None).await?;
+///     let _ready = source.fetch_ready().await?;
+///     let _comment = source.read_comment(1).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Issues`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Issues, SourceTracker};
+///
+/// fn writes<W: Issues>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Links`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Links, SourceTracker};
+///
+/// fn writes<W: Links>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`PullLinks`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{PullLinks, SourceTracker};
+///
+/// fn writes<W: PullLinks>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Statuses`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Statuses, SourceTracker};
+///
+/// fn writes<W: Statuses>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Comments`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Comments, SourceTracker};
+///
+/// fn writes<W: Comments>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Artifacts`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Artifacts, SourceTracker};
+///
+/// fn writes<W: Artifacts>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Assignments`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Assignments, SourceTracker};
+///
+/// fn writes<W: Assignments>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`CommentEdits`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{CommentEdits, SourceTracker};
+///
+/// fn writes<W: CommentEdits>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Fields`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Fields, SourceTracker};
+///
+/// fn writes<W: Fields>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Merges`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Merges, SourceTracker};
+///
+/// fn writes<W: Merges>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`ThreadWrites`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{ThreadWrites, SourceTracker};
+///
+/// fn writes<W: ThreadWrites>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`ReviewApprovals`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{ReviewApprovals, SourceTracker};
+///
+/// fn writes<W: ReviewApprovals>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`ReviewRequests`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{ReviewRequests, SourceTracker};
+///
+/// fn writes<W: ReviewRequests>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Reactions`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Reactions, SourceTracker};
+///
+/// fn writes<W: Reactions>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`CodeHost`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{CodeHost, SourceTracker};
+///
+/// fn writes<W: CodeHost>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+///
+/// A `SourceTracker` is not [`Tracker`]:
+///
+/// ```compile_fail
+/// use mintswarm_domain::tracker::{Tracker, SourceTracker};
+///
+/// fn writes<W: Tracker>(_: &W) {}
+///
+/// fn hand(source: &SourceTracker<()>) {
+///     writes(source);
+/// }
+/// ```
+pub struct SourceTracker<T> {
+    inner: Arc<T>,
+}
+
+impl<T> SourceTracker<T> {
+    /// The read-only handle over `inner`.
+    pub fn new(inner: Arc<T>) -> Self {
+        SourceTracker { inner }
+    }
+}
+
+impl<T: Issues> SourceTracker<T> {
+    /// An issue and its comments since a cursor, as [`Issues::read_issue`].
+    pub async fn read_issue(
+        &self,
+        issue: IssueNumber,
+        since: Option<Cursor>,
+    ) -> Result<IssueRead, T::Error> {
+        self.inner.read_issue(issue, since).await
+    }
+
+    /// The issues ready to be picked up, as [`Issues::fetch_ready`].
+    pub async fn fetch_ready(&self) -> Result<Vec<Issue>, T::Error> {
+        self.inner.fetch_ready().await
+    }
+}
+
+impl<T: CommentReads> SourceTracker<T> {
+    /// The comment `id`, as [`CommentReads::read_comment`].
+    pub async fn read_comment(&self, id: u64) -> Result<Option<Comment>, T::Error> {
+        self.inner.read_comment(id).await
+    }
+}
+
+/// The refusal a request for a source tracker's write handle gets: mintswarm never writes to a
+/// source (design #900). It names the tracker's key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceWriteRefused {
+    key: TrackerKey,
+}
+
+impl SourceWriteRefused {
+    /// The refusal of a write to the source tracker `key`.
+    pub fn new(key: TrackerKey) -> Self {
+        SourceWriteRefused { key }
+    }
+
+    /// The source tracker's key.
+    pub fn key(&self) -> &TrackerKey {
+        &self.key
+    }
+}
+
+impl fmt::Display for SourceWriteRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the tracker `{}` is a source tracker, and mintswarm never writes to it",
+            self.key
+        )
+    }
+}
+
+impl std::error::Error for SourceWriteRefused {}
 
 #[cfg(test)]
 mod tests {

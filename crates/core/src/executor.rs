@@ -97,6 +97,7 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::queue::{PgJobQueue, PgJobQueueError};
+use crate::tracker::handles::TrackingError;
 
 use self::prune::PRUNE_INTERVAL;
 
@@ -188,6 +189,20 @@ pub struct Done {
 /// The future a [`PlaneJobHandler`] returns: [`Done`], or how the job fails: its outcome and,
 /// when the host asked for one, the wait before its next attempt.
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Done, AttemptFailure>> + Send>>;
+
+/// How an attempt whose handler could not resolve its write handle fails: a
+/// [`TrackingError::Refused`] source write is refused under the never-retry class, logged once
+/// with the tracker's key; a [`TrackingError::Unknown`] key, a loading gap a reload can fix,
+/// fails as retryable.
+pub fn tracking_failure(error: &TrackingError) -> AttemptFailure {
+    match error {
+        TrackingError::Refused(refused) => {
+            tracing::warn!(tracker_key = %refused.key(), "{refused}; the job is refused");
+            AttemptFailure::refused(AttemptOutcomeKind::Failed)
+        }
+        TrackingError::Unknown(_) => AttemptFailure::failed(),
+    }
+}
 
 /// Runs plane jobs of one kind.
 pub trait PlaneJobHandler: Send + Sync {

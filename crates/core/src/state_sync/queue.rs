@@ -32,7 +32,10 @@
 //! causes that arrived during the attempt.
 //!
 //! [`EvaluateHandler`] runs each job: it decodes the payload ([`Entry::from_payload`]) and runs
-//! the project's [`Evaluator`], which fans out, then runs state-sync, then approvals when
+//! the project's [`Evaluator`]. The evaluator first takes its write handle from the project's
+//! handle registry ([`TrackerHandles::tracking`]): a tracker key that names a source tracker
+//! refuses the job under the never-retry class ([`tracking_failure`]) before any read or write,
+//! so no evaluator ever writes to a source. It then fans out, then runs state-sync, then approvals when
 //! [`Evaluator::with_approvals`] switches them on. After an entry with an approvals cause it plans
 //! the issue's assignment job when the issue has an open interaction that assigns someone, since
 //! the approvals' release at a decision also removes that person ([`crate::executor::effect`]).
@@ -61,7 +64,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_config::PLAN_APPROVED;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
 use mintswarm_domain::hosting::RepoReads;
-use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, TrackerKey};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_graph::ItemRef;
@@ -85,7 +88,7 @@ use crate::approvals::evaluate as approvals_evaluate;
 use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender};
 use crate::blob::BlobStore;
 use crate::executor::reconcile::pull::reconcile_pull_job;
-use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
+use crate::executor::{Done, HandlerFuture, PlaneJobHandler, tracking_failure};
 use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
 use crate::keeper::evaluate as keeper_evaluate;
 use crate::keeper::land::MergeTokens;
@@ -93,6 +96,7 @@ use crate::keeper::landing_success::{OnWait, RestoreWait};
 use crate::keeper::merge::MergeTracker;
 use crate::keeper::shape::HeadShapes;
 use crate::queue::{PgJobQueue, PgJobQueueError};
+use crate::tracker::handles::{TrackerHandles, TrackingError};
 use crate::tracker::{CheckRunPosts, ReadFailure};
 use crate::watch::{AppendOutcome, Normalised, PlaneEvents, merge_refused};
 
@@ -937,7 +941,7 @@ pub struct SettleNeed {
 }
 
 /// The keeper's evaluation of one pull request, set by [`Evaluator::with_keeper`]: a closure
-/// over the evaluator's tracker, so that only that builder needs the merge capabilities. It
+/// over the evaluator's write handle, so that only that builder needs the merge capabilities. It
 /// takes the evaluator's head shapes store, when it has one, and the sink, which gets a line for
 /// each wait the evaluation starts.
 type KeeperHook = Arc<
@@ -953,7 +957,10 @@ type KeeperHook = Arc<
 /// The evaluators of one repository: one decoded entry at a time, from fresh tracker reads, with
 /// the blob store an approval's listed artefacts are put into.
 pub struct Evaluator<T, B> {
-    tracker: Arc<T>,
+    /// The project's handle registry, which each run takes its write handle from.
+    trackers: Arc<TrackerHandles<T>>,
+    /// The key of the tracker the evaluators read and write, the project's decision tracker.
+    tracker_key: TrackerKey,
     blobs: Arc<B>,
     settings: Settings,
     sink: Sink,
@@ -994,12 +1001,18 @@ where
     T::Error: ReadFailure,
     B: BlobStore,
 {
-    /// The evaluators of `settings.repository` with `tracker` and `blobs`, writing each line as
-    /// a `tracing` event at info, with approvals off. The server's log does not keep that level,
-    /// so `serve` always sets its own sink with [`with_sink`](Self::with_sink).
+    /// The evaluators of `settings.repository` on the tracker `tracker_key` of `trackers`, with
+    /// `blobs`, writing each line as a `tracing` event at info, with approvals off. The server's
+    /// log does not keep that level, so `serve` always sets its own sink with
+    /// [`with_sink`](Self::with_sink).
     ///
     /// `settings.peer_logins` must not repeat `settings.bot`.
-    pub fn new(tracker: Arc<T>, blobs: Arc<B>, settings: Settings) -> Self {
+    pub fn new(
+        trackers: Arc<TrackerHandles<T>>,
+        tracker_key: TrackerKey,
+        blobs: Arc<B>,
+        settings: Settings,
+    ) -> Self {
         debug_assert!(
             !settings
                 .peer_logins
@@ -1008,7 +1021,8 @@ where
             "a peer login repeats the bot's"
         );
         Self {
-            tracker,
+            trackers,
+            tracker_key,
             blobs,
             settings,
             sink: Arc::new(|line: &str| tracing::info!(target: "state_sync", "{line}")),
@@ -1066,7 +1080,8 @@ where
         &self.settings.repository
     }
 
-    /// Runs each evaluator `entry` has a cause for on `issue`, in order: the fan-out, state-sync,
+    /// Takes the write handle from the registry, then runs each evaluator `entry` has a cause
+    /// for on `issue`, in order: the fan-out, state-sync,
     /// then approvals when they are switched on; with approvals off an approvals cause runs
     /// nothing. The PR cause runs the keeper hook, when one is set ([`Evaluator::with_keeper`]),
     /// after approvals; without one it runs nothing. A refusal the keeper posted is then appended
@@ -1074,18 +1089,24 @@ where
     /// `failed` with `plane_event_error` when the append failed, `off` with no appender, and
     /// `null` when the keeper posted no refusal. The evaluation is tried again when state-sync,
     /// approvals or the keeper asks for it; a failed append is not tried again.
-    pub async fn run(&self, issue: IssueNumber, entry: &Entry) -> Evaluated {
+    ///
+    /// A tracker key the registry refuses, a source tracker's, or does not know gives its
+    /// [`TrackingError`] before any read or write.
+    pub async fn run(&self, issue: IssueNumber, entry: &Entry) -> Result<Evaluated, TrackingError> {
+        let tracker = self.trackers.tracking(&self.tracker_key)?;
+        let tracker = &*tracker;
         let mut evaluated = Evaluated {
             retry: false,
             fan_out: Vec::new(),
             settle: None,
         };
         if let Some(cause) = &entry.cause {
-            self.sync(issue.clone(), entry, cause, &mut evaluated).await;
+            self.sync(tracker, issue.clone(), entry, cause, &mut evaluated)
+                .await;
         }
         if let Some(cause) = entry.approvals.filter(|_| self.approvals) {
             let line = approvals_evaluate::evaluate(
-                &*self.tracker,
+                tracker,
                 &*self.blobs,
                 &self.settings,
                 self.work_branch.as_ref(),
@@ -1118,7 +1139,7 @@ where
                 evaluated.retry = true;
             }
         }
-        evaluated
+        Ok(evaluated)
     }
 
     /// Appends the refusal `evaluation` passes out, if any; its `plane_event` value and, for a
@@ -1146,14 +1167,21 @@ where
     /// or made a closed parent `done` under the children mark, it fans out again after the
     /// write, so the issues it blocks and its parent read the new state; the line's
     /// `fan_out_after` says how that went.
-    async fn sync(&self, issue: IssueNumber, entry: &Entry, cause: &Cause, out: &mut Evaluated) {
+    async fn sync(
+        &self,
+        tracker: &T,
+        issue: IssueNumber,
+        entry: &Entry,
+        cause: &Cause,
+        out: &mut Evaluated,
+    ) {
         let fan_out = if entry.fan_out {
-            Some(self.fan_out(&issue).await)
+            Some(self.fan_out(tracker, &issue).await)
         } else {
             None
         };
         let mut evaluation = evaluate(
-            &*self.tracker,
+            tracker,
             &self.settings,
             issue.clone(),
             cause,
@@ -1162,7 +1190,7 @@ where
         )
         .await;
         let after = if evaluation.fan_out_after {
-            Some(self.fan_out(&issue).await)
+            Some(self.fan_out(tracker, &issue).await)
         } else {
             None
         };
@@ -1202,9 +1230,12 @@ where
     /// deliveries out of order give the change the facts show; and the entry of `issue`'s
     /// parent, by its number in the same repository, with the children mark
     /// ([`Entry::children`]).
-    async fn fan_out(&self, issue: &IssueNumber) -> Result<Vec<(IssueNumber, Entry)>, String> {
-        let read = self
-            .tracker
+    async fn fan_out(
+        &self,
+        tracker: &T,
+        issue: &IssueNumber,
+    ) -> Result<Vec<(IssueNumber, Entry)>, String> {
+        let read = tracker
             .read_issue(issue.clone(), None)
             .await
             .map_err(|error| error.to_string())?;
@@ -1213,13 +1244,11 @@ where
         } else {
             BlockerChangeKind::Closed
         };
-        let blocked = self
-            .tracker
+        let blocked = tracker
             .read_dependencies(issue.clone(), Direction::Blocking)
             .await
             .map_err(|error| error.to_string())?;
-        let parent = self
-            .tracker
+        let parent = tracker
             .read_parent(issue.clone())
             .await
             .map_err(|error| error.to_string())?;
@@ -1255,6 +1284,9 @@ where
     /// pass, after approvals, with a merge token the tracker mints for each merge call. `bees`
     /// are the bee's logins the pipeline pull request rule reads; with none, the skipped poster
     /// is off.
+    ///
+    /// The hook is built over the write handle the registry gives now; a tracker key it refuses
+    /// sets no hook, and [`Evaluator::run`] refuses such a key before any cause.
     #[must_use]
     pub fn with_keeper(
         mut self,
@@ -1262,7 +1294,9 @@ where
         required_ci: Vec<String>,
         bees: Vec<Login>,
     ) -> Self {
-        let tracker = Arc::clone(&self.tracker);
+        let Ok(tracker) = self.trackers.tracking(&self.tracker_key) else {
+            return self;
+        };
         let settings = Arc::new(self.settings.clone());
         let work_branch = Arc::new(work_branch);
         let required_ci: Arc<[String]> = required_ci.into();
@@ -1369,7 +1403,9 @@ where
 {
     /// Decodes the job's payload and runs its project's evaluators on its number, then plans the
     /// issue's assignment job after an approvals cause, whether or not the evaluation asks for a
-    /// retry, and the fan-out. The attempt fails for a job of a project the handler does not serve, on a queue
+    /// retry, and the fan-out. The attempt is refused under the never-retry class, before any
+    /// planning, when the project's tracker key is a source's ([`tracking_failure`]). It fails
+    /// for a job of a project the handler does not serve, on a queue
     /// error, when state-sync ended `failed` or `deferred`, and when the approvals line asks for
     /// a `retry`. Otherwise the job completes with
     /// the carry rule over the base its settle state calls for: after a fresh triggered
@@ -1397,7 +1433,10 @@ where
                 .await
                 .map_err(|_| AttemptFailure::failed())?;
             let decoded = Entry::from_payload(&job.payload, now);
-            let evaluated = evaluator.run(issue.clone(), &decoded.entry).await;
+            let evaluated = evaluator
+                .run(issue.clone(), &decoded.entry)
+                .await
+                .map_err(|error| tracking_failure(&error))?;
             if decoded.entry.approvals.is_some() {
                 // After the release, so an interaction stored before this read is seen, and one
                 // stored later plans the job itself.

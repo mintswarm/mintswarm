@@ -4,6 +4,9 @@
 //! [`CheckRunPosts`].
 
 pub mod github;
+pub mod handles;
+#[cfg(test)]
+mod handles_test;
 
 use std::future::Future;
 use std::time::Duration;

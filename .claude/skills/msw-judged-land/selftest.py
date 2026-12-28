@@ -3746,6 +3746,11 @@ def test_record_approval(tmp: Path):
           f"exit {done.returncode}, {done.stderr.strip()[:200]}")  # fmt: skip
 
 
+def project_setup(repo: Path) -> str:
+    """The dogfood's project setup file in the checkout `repo`, as the keeper wrappers pass it to mintswarm-server."""
+    return str(repo.resolve() / ".mintswarm" / "dogfood" / "project-setup.yaml")
+
+
 def record_definitions(log: str) -> list:
     """The --definitions of each `tool approval-record` call in a stub log."""
     calls = [line for line in log.splitlines() if line.startswith("approval-record ")]
@@ -3970,10 +3975,12 @@ def test_keeper_helpers(tmp: Path):
           f"exit {done.returncode}, {lines}, {done.stderr.strip()[-300:]}")  # fmt: skip
     servers = [line for line in lines if line.startswith("server ")]
     base = git(repo, "rev-parse", "HEAD").strip()
-    check("msw_assign passes the repository, the work branch's full commit id, the number and the reason, "
-          "and msw_release the repository, the number and the reason, to mintswarm-server",
-          servers == [f"server assign --repo example/repo --base {base} 1 plan",
-                      "server release --repo example/repo 5 pr"],
+    setup = project_setup(repo)
+    check("msw_assign passes the repository, the project setup file, the work branch's full commit id, the number "
+          "and the reason, and msw_release the repository, the project setup file, the number and the reason, to "
+          "mintswarm-server",
+          servers == [f"server assign --repo example/repo --project-setup {setup} --base {base} 1 plan",
+                      f"server release --repo example/repo --project-setup {setup} 5 pr"],
           str(servers))  # fmt: skip
 
 
@@ -4163,7 +4170,8 @@ def test_land_facts(tmp: Path):
         else:
             ok = merge_facts(calls) and calls[2:] == [want]
         ok = ok and finished_then_branch(log) and not job.exists() and "tool land" not in log
-        ok = ok and "server release --repo example/repo 5 pr\n" in log and "head_branch: deleted" in done.stdout
+        ok = ok and f"server release --repo example/repo --project-setup {project_setup(repo)} 5 pr\n" in log
+        ok = ok and "head_branch: deleted" in done.stdout
         if case == "fact":
             ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
         else:
@@ -4483,7 +4491,8 @@ def test_plan_package_facts(tmp: Path):
         want += ["--url", "https://example.invalid/comment", "--time", "2026-12-03T10:00:00Z"]
         ok = done.returncode == 0 and facts(stub) == [want] and log.endswith("state 1 awaiting approval\n")
         tip = git(repo, "rev-parse", "refs/remotes/origin/feat/1-x").strip()
-        ok = ok and f"server assign --repo example/repo --base {tip} 1 plan\n" in log
+        setup = project_setup(repo)
+        ok = ok and f"server assign --repo example/repo --project-setup {setup} --base {tip} 1 plan\n" in log
         check(f"plan-package with {name} assigns the owner as the keeper, then records the plan request at the package's created_at",
               ok, f"exit {done.returncode}, calls {facts(stub)}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
         mode = "- **Mode `judged`:** decision **human** ([decision](https://example.invalid/decision), [shadow record](https://example.invalid/shadow)).\n"
@@ -4617,7 +4626,8 @@ def test_plan_package_human(tmp: Path):
     written = [line for line in log.splitlines() if line.startswith(("publish", "comment", "as-keeper", "state", "server assign"))]  # fmt: skip
     tip = git(repo, "rev-parse", "refs/remotes/origin/feat/1-x").strip()
     want = ["publish 1 plan.result.json", "publish 1 analysis.result.json", "comment 1", "comment 1",
-            f"server assign --repo example/repo --base {tip} 1 plan", "state 1 awaiting approval"]  # fmt: skip
+            f"server assign --repo example/repo --project-setup {project_setup(repo)} --base {tip} 1 plan",
+            "state 1 awaiting approval"]  # fmt: skip
     check("plan-package under human publishes no assessment or decision, then assigns and sets the state",
           written == want and len(facts(stub)) == 1 and facts(stub)[0][0] == "request", log)  # fmt: skip
     tldr, bound = [json.loads(line) for line in (stub / "packages.jsonl").read_text().splitlines()]
@@ -5722,7 +5732,7 @@ def test_judged_decomposition_facts(tmp: Path):
             ok = ok and "MSW_TOKEN" not in log
             ok = ok and posted_judged(log)
             ok = ok and f"as-keeper msw-state.py verdict set 1 decomp likely-safe --base {base}\n" in log
-            ok = ok and "server release --repo example/repo 1 decomposition\n" in log
+            ok = ok and f"server release --repo example/repo --project-setup {setup} 1 decomposition\n" in log
         else:
             ok = ok and calls == appends and "state 1 escalated" in log and "implementing" not in log
         if refusal:
@@ -6093,7 +6103,7 @@ def test_judged_land_facts(tmp: Path):
             ok = ok and job.exists()
         else:
             ok = ok and merge_facts(calls) and calls[2:] == [want] and finished(log)
-            ok = ok and "server release --repo example/repo 5 pr\n" in log
+            ok = ok and f"server release --repo example/repo --project-setup {project_setup(repo)} 5 pr\n" in log
             ok = ok and not job.exists() and "approved: https://example.invalid/keeper-review" in done.stdout
             if land == "fact":
                 ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
@@ -7627,16 +7637,18 @@ msw_stub_post() {
     echo "$url"
 }
 msw_comment() { msw_stub_log "comment $1"; msw_stub_post bee "$2"; }
-# mintswarm-server comment --repo R --issue N --body-file FILE --marker steer: the marker above FILE, as with_marker
-# of crates/server/src/comment.rs writes it; a blank FILE is refused.
+# mintswarm-server comment --repo R --project-setup SETUP --issue N --body-file FILE --marker steer, SETUP the
+# dogfood's project setup file: the marker above FILE, as with_marker of crates/server/src/comment.rs writes it; a
+# blank FILE is refused.
 msw_server() {
-    [ "$1 $2 $4 $6 ${*:8}" = "comment --repo --issue --body-file --marker steer" ] || msw_fail "unstubbed mintswarm-server $*"
-    msw_stub_log "server comment $5 ${*:8}"
-    grep -q '[^[:space:]]' "$7" || return 2
-    if [ "$(sed -n 1p "$7" | awk '{ $1 = $1; print }')" = "<!-- mintswarm: steer -->" ]; then
-        cat "$7" >"$MSW_STUB/marked.md"
+    [ "$1 $2 $4 $6 $8 ${*:10}" = "comment --repo --project-setup --issue --body-file --marker steer" ] &&
+        [ "$5" = "$MSW_DOGFOOD/project-setup.yaml" ] || msw_fail "unstubbed mintswarm-server $*"
+    msw_stub_log "server comment $7 ${*:10}"
+    grep -q '[^[:space:]]' "$9" || return 2
+    if [ "$(sed -n 1p "$9" | awk '{ $1 = $1; print }')" = "<!-- mintswarm: steer -->" ]; then
+        cat "$9" >"$MSW_STUB/marked.md"
     else
-        { echo "<!-- mintswarm: steer -->"; cat "$7"; } >"$MSW_STUB/marked.md"
+        { echo "<!-- mintswarm: steer -->"; cat "$9"; } >"$MSW_STUB/marked.md"
     fi
     msw_stub_post keeper "$MSW_STUB/marked.md"
 }

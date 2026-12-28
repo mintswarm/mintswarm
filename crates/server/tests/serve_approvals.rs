@@ -522,6 +522,12 @@ impl World {
                     work_branch: BranchName(WORK_BRANCH.to_owned()),
                     required_ci: vec!["gates".to_owned()],
                     code_repositories: vec![],
+                    decision_tracker: record(PROJECT, &[(REPO, WORK_BRANCH)], REPO)
+                        .decision_tracker()
+                        .clone(),
+                    trackers: record(PROJECT, &[(REPO, WORK_BRANCH)], REPO)
+                        .trackers()
+                        .to_vec(),
                 },
             )]),
             commands_since: None,

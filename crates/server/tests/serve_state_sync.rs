@@ -40,13 +40,15 @@ use mintswarm_core::state_sync::{EvaluateHandler, Served};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
+use mintswarm_core::tracker::handles::TrackingError;
 use mintswarm_core::watch::{
     AdmissionSettings, AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission,
     ProjectSenders, Pruned, Retention, Senders, StoreFailure, TrustError, TrustSource,
     WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::field::FieldSource;
-use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
+use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, TrackerKey};
+use mintswarm_domain::project::{Tracker, TrackerRole};
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
@@ -169,6 +171,8 @@ struct FakeBuilder {
     fake: Arc<FakeTracker>,
     /// Whether every build fails, as a tracker that cannot be built does.
     fail: bool,
+    /// The repository whose build fails, when one does.
+    failing: Option<String>,
 }
 
 impl ProjectBuilder for FakeBuilder {
@@ -178,10 +182,10 @@ impl ProjectBuilder for FakeBuilder {
 
     fn build(
         &self,
-        _: &str,
+        repository: &str,
         _: &AdmissionSettings,
     ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
-        if self.fail {
+        if self.fail || self.failing.as_deref() == Some(repository) {
             return Err("the tracker cannot be built".to_owned());
         }
         Ok(Built {
@@ -216,6 +220,10 @@ struct World {
     admission: ProjectAdmission,
     /// Whether the loader's builder fails.
     fail_build: bool,
+    /// The project's trackers, the decision tracker on [`REPO`] first.
+    trackers: Vec<Tracker>,
+    /// The repository whose build alone fails, when one does.
+    failing_build: Option<String>,
     lines: Lines,
     reports: Reports,
     // Held for the world's life: dropping them stops the tasks.
@@ -284,6 +292,8 @@ async fn world() -> World {
         pulls: Arc::new(FakePulls::new()),
         admission: ProjectAdmission::default(),
         fail_build: false,
+        trackers: record(PROJECT, &[(REPO, "main")], REPO).trackers().to_vec(),
+        failing_build: None,
         lines: Lines::default(),
         reports,
         tasks: vec![drained],
@@ -317,6 +327,7 @@ impl World {
             builder: FakeBuilder {
                 fake: Arc::clone(&self.fake),
                 fail: self.fail_build,
+                failing: self.failing_build.clone(),
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
@@ -327,6 +338,8 @@ impl World {
                     work_branch: BranchName("main".to_owned()),
                     required_ci: vec!["gates".to_owned()],
                     code_repositories: vec![REPO.to_owned()],
+                    decision_tracker: decision_tracker(),
+                    trackers: self.trackers.clone(),
                 },
             )]),
             commands_since: None,
@@ -1209,6 +1222,73 @@ async fn a_mark_on_a_reconcile_only_project_plans_its_sweep() {
     assert!(world.relay.marked().is_empty(), "the mark is cleared");
     assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 0);
     assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
+}
+
+/// The key of the project's decision tracker, on [`REPO`].
+fn decision_tracker() -> TrackerKey {
+    TrackerKey::new("acme--widgets").expect("a tracker key")
+}
+
+#[tokio::test]
+async fn a_source_whose_build_fails_loses_its_handle_and_the_project_still_loads() {
+    let mut world = world().await;
+    let mut source = world.trackers[0].clone();
+    source.tracker_key = TrackerKey::new("upstream").expect("a tracker key");
+    source.locator = "up/widgets".to_owned();
+    source.role = TrackerRole::Source;
+    source.target = Some(decision_tracker());
+    world.trackers.push(source);
+    world.failing_build = Some("up/widgets".to_owned());
+    world.load().await;
+    until("the project's loaded line", async || {
+        world
+            .state_sync_reports()
+            .contains(&(PROJECT.to_owned(), "loaded"))
+    })
+    .await;
+    assert_eq!(
+        world.state_sync_reports(),
+        [
+            (PROJECT.to_owned(), "handle_off"),
+            (PROJECT.to_owned(), "skipped_poster_off"),
+            (PROJECT.to_owned(), "loaded")
+        ]
+    );
+    let errors: Vec<String> = world
+        .reports
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(|report| match report {
+            Report::StateSync {
+                event: "handle_off",
+                error,
+                ..
+            } => error.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("`upstream`"), "{errors:?}");
+    let effect = world
+        .tables
+        .effects
+        .get(&project())
+        .expect("an effect entry");
+    assert!(
+        effect
+            .trackers
+            .source(&TrackerKey::new("upstream").unwrap())
+            .is_none()
+    );
+    assert!(matches!(
+        effect
+            .trackers
+            .tracking(&TrackerKey::new("upstream").unwrap()),
+        Err(TrackingError::Refused(_))
+    ));
+    assert!(effect.trackers.tracking(&decision_tracker()).is_ok());
+    assert!(world.tables.evaluators.get(&project()).is_some());
 }
 
 #[tokio::test]

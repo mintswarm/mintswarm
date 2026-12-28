@@ -23,9 +23,14 @@
 //! people again when an approval is awaited. The records stay in the payload until a run
 //! completes, so a partial removal, a failure or a crash loses nobody.
 //!
-//! Every failure may be retried, and an exhausted job is re-opened [`PENDING_RETRY`] later. A job
-//! with an action the handler does not know fails before any read or tracker call, so it waits
-//! for a plane that knows it.
+//! **The write handle is resolved on every run.** Before any read, a run takes the project's
+//! tracker from its handle registry with [`TrackerHandles::tracking`]. A project whose tracker key
+//! is a source tracker's is refused under the never-retry class ([`tracking_failure`]): one
+//! attempt, and the job is never taken again.
+//!
+//! Every other failure may be retried, and an exhausted job is re-opened [`PENDING_RETRY`] later.
+//! A job with an action the handler does not know fails before any read or tracker call, so it
+//! waits for a plane that knows it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,23 +38,26 @@ use std::time::Duration;
 use mintswarm_config::{AWAITING_APPROVAL, StateSettings};
 use mintswarm_domain::assignees::{Changes, ListedInteraction, changes, contains};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead};
-use mintswarm_domain::ids::{IssueNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, ProjectId, TrackerKey};
 use mintswarm_domain::tracker::{AssignmentReason, Assignments, Fields, Login};
 use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, Job, JobScope, ServiceScope, Successors,
 };
 use serde_json::Value;
 
-use super::{Done, HandlerFuture, PlaneJobHandler};
+use super::{Done, HandlerFuture, PlaneJobHandler, tracking_failure};
 use crate::queue::{Asked, PgJobQueue, PgJobQueueError, SYNC_ASSIGNMENT, action, idle_payload};
 use crate::state_sync::Served;
 use crate::state_sync::queue::PENDING_RETRY;
+use crate::tracker::handles::TrackerHandles;
 
 /// What the `effect` handler acts on for one project.
 #[derive(Debug)]
 pub struct EffectProject<T> {
-    /// The tracker of the project's repository.
-    pub tracker: Arc<T>,
+    /// The project's handle registry, which each run takes its tracker from.
+    pub trackers: Arc<TrackerHandles<T>>,
+    /// The key of the tracker the project's assignments are made on, its decision tracker.
+    pub tracker_key: TrackerKey,
     /// The project's `tracker.state`; without it the project awaits no approval on the tracker.
     pub state: Option<StateSettings>,
 }
@@ -92,6 +100,8 @@ struct AssignmentRun<T> {
     project: ProjectId,
     issue: IssueNumber,
     entry: Arc<EffectProject<T>>,
+    /// The write handle [`TrackerHandles::tracking`] gave for this run.
+    tracker: Arc<T>,
 }
 
 impl<T> AssignmentRun<T>
@@ -154,7 +164,6 @@ where
     /// labels. An unset state and one `state` does not configure are not.
     async fn awaits_approval(&self, state: &StateSettings) -> Result<bool, SyncError<T::Error>> {
         let read = self
-            .entry
             .tracker
             .read_field(self.issue.clone(), &state.field_ref())
             .await;
@@ -175,8 +184,7 @@ where
         if people.is_empty() {
             return Ok(());
         }
-        self.entry
-            .tracker
+        self.tracker
             .assign(self.issue.clone(), people, AssignmentReason::NeedsInput)
             .await
             .map_err(SyncError::Tracker)
@@ -188,7 +196,7 @@ where
         if people.is_empty() {
             return Ok(());
         }
-        let tracker = &self.entry.tracker;
+        let tracker = &self.tracker;
         let mut going = tracker
             .own_assignees(self.issue.clone())
             .await
@@ -225,25 +233,34 @@ where
     T: Fields + Assignments + Send + Sync + 'static,
 {
     /// Runs the job's action. The attempt fails for an action the handler does not know, for a job
-    /// of a project it does not serve, and when any step of the run failed; otherwise the job
-    /// completes, carrying only what was written into it during the run.
+    /// of a project it does not serve, and when any step of the run failed; it is refused, before
+    /// any read, when the project's tracker key is a source's. Otherwise the job completes,
+    /// carrying only what was written into it during the run.
     fn run(&self, job: Job) -> HandlerFuture {
         let known = action(&job.payload) == Some(SYNC_ASSIGNMENT);
         let run = match &job.scope {
             JobScope::Service(ServiceScope {
                 project,
                 issue: Some(issue),
-            }) if known => self.projects.get(project).map(|entry| AssignmentRun {
-                queue: self.queue.clone(),
-                project: project.clone(),
-                issue: issue.clone(),
-                entry,
+            }) if known => self.projects.get(project).map(|entry| {
+                entry
+                    .trackers
+                    .tracking(&entry.tracker_key)
+                    .map(|tracker| AssignmentRun {
+                        queue: self.queue.clone(),
+                        project: project.clone(),
+                        issue: issue.clone(),
+                        entry: Arc::clone(&entry),
+                        tracker,
+                    })
             }),
             _ => None,
         };
         Box::pin(async move {
-            let Some(run) = run else {
-                return Err(AttemptFailure::failed());
+            let run = match run {
+                Some(Ok(run)) => run,
+                Some(Err(error)) => return Err(tracking_failure(&error)),
+                None => return Err(AttemptFailure::failed()),
             };
             if !run.sync(&Asked::of(&job.payload)).await {
                 return Err(AttemptFailure::failed());

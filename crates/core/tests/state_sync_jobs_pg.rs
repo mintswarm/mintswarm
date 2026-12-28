@@ -41,6 +41,7 @@ use mintswarm_core::state_sync::queue::{
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
+use mintswarm_core::testing::handles::{source_handles, tracker_key, tracking_handles};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeTrackerError};
 use mintswarm_core::tracker::{BlockersListing, Listing};
@@ -53,7 +54,7 @@ use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{PullKey, reconcile_pull_key};
 use mintswarm_domain::item_dag::{ItemKey, ItemState, reconcile_key};
-use mintswarm_domain::queue::Retries;
+use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue,
@@ -64,7 +65,7 @@ use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    Coalesced, Holder, Job, JobQueue, JobScope, LoggedOutcome, RetrySettings, ServiceScope,
+    Coalesced, Fenced, Holder, Job, JobQueue, JobScope, LoggedOutcome, RetrySettings, ServiceScope,
     Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
@@ -761,7 +762,8 @@ impl World {
         let tracker = Arc::clone(&served.tracker);
         let blobs = Arc::new(MemoryBlobs::new());
         Evaluator::new(
-            Arc::clone(&served.tracker),
+            tracking_handles(Arc::clone(&served.tracker)),
+            tracker_key(),
             blobs,
             settings(served.repository),
         )
@@ -1761,6 +1763,74 @@ async fn a_triggered_evaluation_is_taken_ahead_of_a_sweep_backlog() {
         })
     );
     assert_eq!(taken[0].job.priority, TRIGGERED_PRIORITY);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A source tracker's key.
+
+/// Takes the one ready `evaluate` job, if there is one.
+async fn take_evaluate(world: &World) -> Option<Taken> {
+    world
+        .queue
+        .take(
+            TakeFilter {
+                executor: Executor::Plane,
+                runner: None,
+                kinds: Some(vec![Kind::Job(JobKind::Evaluate)]),
+                limit: 1,
+                retries: retries(),
+            },
+            Holder::Plane("test".to_owned()),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("the take answers")
+        .pop()
+}
+
+#[tokio::test]
+async fn an_evaluation_of_a_project_whose_tracker_is_a_source_is_refused_for_good() {
+    let world = world().await;
+    seed(&world.p.tracker.inner, 4, true, QUEUED, &[(3, true)]);
+    let evaluator = Evaluator::new(
+        source_handles(Arc::clone(&world.p.tracker)),
+        tracker_key(),
+        Arc::new(MemoryBlobs::new()),
+        settings(world.p.repository),
+    )
+    .with_approvals();
+    let handler = EvaluateHandler::new(
+        PgJobQueue::new(pool_on(&world.db)),
+        [(world.p.project.clone(), evaluator)],
+    );
+    plan_at(&world, 4, &Entry::of(added(3)), TRIGGERED_PRIORITY).await;
+    let taken = take_evaluate(&world).await.expect("the job is ready");
+    let id: i64 = taken.job.id.0.parse().expect("a job id is a number");
+    let failure = handler
+        .run(taken.job)
+        .await
+        .expect_err("a source write is refused");
+    assert_eq!(failure.class, RetryClass::Never);
+    let decision = world
+        .queue
+        .fail(taken.fence, failure, Value::Null, retries().default)
+        .await
+        .expect("the job fails");
+    assert_eq!(decision, Fenced::Accepted(RetryDecision::Refuse));
+
+    let attempts = "SELECT count(*) FROM mintswarm.job_attempts WHERE job_id = $1";
+    assert_eq!(world.count(attempts, &[&id]).await, 1, "one attempt");
+    let refused = "SELECT count(*) FROM mintswarm.jobs WHERE id = $1 AND refused_at IS NOT NULL";
+    assert_eq!(world.count(refused, &[&id]).await, 1, "refused_at is set");
+    world
+        .admin
+        .execute("UPDATE mintswarm.jobs SET not_before = now()", &[])
+        .await
+        .expect("the test database answers");
+    assert!(take_evaluate(&world).await.is_none(), "never taken again");
+    assert_eq!(world.p.tracker.inner.issue_reads(), 0, "nothing is read");
+    assert_eq!(world.p.tracker.inner.writes(), [], "nothing is written");
+    assert_eq!(world.jobs("JOB_KIND_EFFECT").await, 0, "no assignment job");
 }
 
 // ---------------------------------------------------------------------------------------------

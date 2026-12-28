@@ -276,3 +276,68 @@ pub fn secret_entry(bytes: &[u8]) -> mintswarm_core::ext::SecretEntry {
         value: mintswarm_github::SecretBytes::new(bytes.to_vec()),
     }
 }
+
+/// How a project setup file of [`put_project_setup`] names a repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    /// As its tracking tracker, the decision tracker, and its code repository.
+    Tracking,
+    /// As a source tracker, whose work goes to a tracking tracker on `octo/home`.
+    Source,
+}
+
+/// Writes a project setup file `project-setup.yaml` under `dir` naming `repo` as `named` says,
+/// with its other repositories, locations and memories on `octo/home`, and gives its path.
+pub fn put_project_setup(dir: &Path, repo: &str, named: Named) -> PathBuf {
+    let (code, trackers, decision) = match named {
+        Named::Tracking => (
+            repo.to_owned(),
+            format!("  - {{ tracker_key: own, repo: {repo} }}\n"),
+            "own",
+        ),
+        Named::Source => (
+            "octo/home".to_owned(),
+            format!(
+                "  - {{ tracker_key: home, repo: octo/home }}\n  - {{ tracker_key: upstream, \
+                 repo: {repo}, role: source, target: home }}\n"
+            ),
+            "home",
+        ),
+    };
+    let text = format!(
+        "project: widgets\n\
+         repositories:\n  - {{ repo_key: code, repo: {code}, work_branch: main }}\n\
+         trackers:\n{trackers}\
+         locations:\n  definitions: {{ repo: octo/home, ref: main, path: .mintswarm }}\n  \
+         settings: {{ repo: octo/home, ref: main, path: .mintswarm }}\n\
+         memories: {{ backend: github-branch, repo: octo/home, branch: mintswarm-memories }}\n\
+         decision_tracker: {decision}\n"
+    );
+    let path = dir.join("project-setup.yaml");
+    std::fs::write(&path, text).expect("cannot write the project setup");
+    path
+}
+
+/// Writes a plane config `mintswarm.yaml` under `dir`, whose one project names `repo` as its
+/// tracking tracker and code repository and whose database is at `url`, and gives its path.
+pub fn put_plane_config(dir: &Path, repo: &str, url: &str) -> PathBuf {
+    let key = repo.replace('/', "--");
+    let text = format!(
+        "listen: 127.0.0.1:8080\n\
+         database:\n  url: {url}\n\
+         secret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    \
+         account: plane\n\
+         projects:\n  - project_id: widgets\n    repositories:\n      - repo_key: {key}\n        \
+         repo: {repo}\n        work_branch: main\n    trackers:\n      - tracker_key: {key}\n        \
+         repo: {repo}\n        mapping: default\n    locations:\n      definitions:\n        \
+         repo: {repo}\n        ref: main\n        path: .mintswarm\n      settings:\n        \
+         repo: {repo}\n        ref: mintswarm-settings\n        path: ''\n    \
+         decision_tracker: {key}\n"
+    );
+    let path = dir.join("mintswarm.yaml");
+    std::fs::write(&path, text).expect("cannot write the plane config");
+    path
+}
+
+/// A database URL nobody listens on.
+pub const NO_DATABASE: &str = "postgres://nobody@127.0.0.1:1/none?connect_timeout=5";

@@ -4,7 +4,10 @@
 //! after an ambiguous attempt, reports a comment by another author as posted, and leaks no
 //! secret on any path; `comment --key` edits the keeper's keyed comment, posts one when there is
 //! none and writes nothing on an equal body, `--external` refuses a foreign marker before any
-//! request, and a record holding another marker posts as before without it; and the base-ref
+//! request, and a record holding another marker posts as before without it; plain, `--key` and
+//! `--external` comments alike refuse, with no request, a repository their records name as a
+//! source, a run with neither `--config` nor `--project-setup`, and a `--config` whose store
+//! nobody listens on, and the binary refuses both options at once; and the base-ref
 //! reader returns a file's text at the commit it is given,
 //! never the worktree's, and lists the files under a directory at one.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -28,9 +31,11 @@ use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::{RetryPolicy, STEER_MARKER};
 use mintswarm_server::comment::{self, FAILED, Marker, REFUSED};
+use mintswarm_server::records::RecordArgs;
 use support::{
-    BEE_APP_ID, BEE_CLIENT, BEE_SLUG, Home, KEEPER_APP_ID, KEEPER_CLIENT, KEEPER_SLUG,
-    assert_no_leak, binary, pem_body, private_key, script_mint, windows,
+    BEE_APP_ID, BEE_CLIENT, BEE_SLUG, Home, KEEPER_APP_ID, KEEPER_CLIENT, KEEPER_SLUG, NO_DATABASE,
+    Named, assert_no_leak, binary, pem_body, private_key, put_plane_config, put_project_setup,
+    script_mint, windows,
 };
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
@@ -92,6 +97,20 @@ struct Case {
     external: bool,
     vars: Vec<(&'static str, OsString)>,
     attempts: u32,
+    records: Records,
+}
+
+/// Where a case's records come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Records {
+    /// A project setup naming the repository as its tracking tracker.
+    Tracking,
+    /// A project setup naming the repository as a source tracker.
+    Source,
+    /// Neither record option.
+    Neither,
+    /// A plane config whose store nobody listens on.
+    Unreachable,
 }
 
 impl Default for Case {
@@ -104,6 +123,7 @@ impl Default for Case {
             external: false,
             vars: Vec::new(),
             attempts: 1,
+            records: Records::Tracking,
         }
     }
 }
@@ -125,6 +145,19 @@ fn source(home: &Home, server: &Responder, attempts: u32) -> MintSource {
 async fn run(home: &Home, server: &Responder, case: &Case) -> Outcome {
     let body_file = home.path().join("body.md");
     std::fs::write(&body_file, &case.body).expect("cannot write the body file");
+    let named = |named| RecordArgs {
+        config: None,
+        project_setup: Some(put_project_setup(home.path(), case.repo, named)),
+    };
+    let records = match case.records {
+        Records::Tracking => named(Named::Tracking),
+        Records::Source => named(Named::Source),
+        Records::Neither => RecordArgs::default(),
+        Records::Unreachable => RecordArgs {
+            config: Some(put_plane_config(home.path(), case.repo, NO_DATABASE)),
+            project_setup: None,
+        },
+    };
     let request = comment::Request {
         repo: case.repo.to_owned(),
         issue: 7,
@@ -132,6 +165,7 @@ async fn run(home: &Home, server: &Responder, case: &Case) -> Outcome {
         marker: case.marker,
         key: case.key.clone(),
         external: case.external,
+        records,
     };
     let vars: HashMap<&str, OsString> = case.vars.iter().cloned().collect();
     let lookup = |name: &str| vars.get(name).cloned();
@@ -372,6 +406,8 @@ fn the_binary_refuses_the_keeper_the_bees_config() {
     let body = home.path().join("body.md");
     std::fs::write(&body, TEXT).expect("cannot write the body file");
     let body = body.to_str().expect("a UTF-8 path").to_owned();
+    let setup = put_project_setup(home.path(), REPO, Named::Tracking);
+    let setup = setup.to_str().expect("a UTF-8 path").to_owned();
     let output = binary(
         &[
             "comment",
@@ -383,6 +419,8 @@ fn the_binary_refuses_the_keeper_the_bees_config() {
             &body,
             "--marker",
             "steer",
+            "--project-setup",
+            &setup,
         ],
         &[("HOME", &home_var), ("MSW_KEEPER_CONFIG", &bee)],
     );
@@ -943,4 +981,63 @@ async fn the_keeper_lists_the_files_under_a_directory_at_a_commit() {
             format!("/repos/octo/widgets/commits/{UNKNOWN}"),
         ]
     );
+}
+
+#[tokio::test]
+async fn every_comment_refuses_a_source_and_a_missing_or_unreachable_record() {
+    let home = Home::new();
+    home.put_keeper();
+    for records in [Records::Source, Records::Neither, Records::Unreachable] {
+        for (form, key, external) in [
+            ("plain", None, false),
+            ("--key", Some("cla".to_owned()), false),
+            ("--external", None, true),
+        ] {
+            let server = Responder::start().await;
+            script_mint(&server, KEEPER_TOKEN);
+            server.reply(201, comment_json(1, &keeper_login(), TEXT).to_string());
+            let case = Case {
+                key,
+                external,
+                records,
+                ..Case::default()
+            };
+            let outcome = run(&home, &server, &case).await;
+            let what = format!("{records:?} {form}");
+            assert_failed(&outcome, REFUSED, &what);
+            assert!(
+                outcome.requests.is_empty(),
+                "{what}: {:?}",
+                outcome.requests
+            );
+        }
+    }
+}
+
+#[test]
+fn the_binary_refuses_both_record_options_at_once() {
+    let home = Home::new();
+    let home_var = home.path().as_os_str().to_owned();
+    let body = home.path().join("body.md");
+    std::fs::write(&body, TEXT).expect("cannot write the body file");
+    let body = body.to_str().expect("a UTF-8 path").to_owned();
+    let setup = put_project_setup(home.path(), REPO, Named::Tracking);
+    let setup = setup.to_str().expect("a UTF-8 path").to_owned();
+    for command in ["comment", "assign", "release"] {
+        let mut args = vec![command, "--repo", REPO];
+        match command {
+            "comment" => args.extend(["--issue", "7", "--body-file", &body]),
+            _ => args.extend(["7", "needs_input"]),
+        }
+        args.extend(["--project-setup", &setup, "--config", &setup]);
+        let output = binary(&args, &[("HOME", &home_var)]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{command}: {stderr:?}");
+        assert!(output.stdout.is_empty(), "{command}");
+        // Refused by the command line, before the command's own refusal line.
+        assert!(
+            !stderr.starts_with(&format!("mintswarm-server {command}: ")),
+            "{command}: {stderr:?}"
+        );
+    }
 }

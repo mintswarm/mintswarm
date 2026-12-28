@@ -1,7 +1,10 @@
 //! `mintswarm-server comment`: posts a UTF-8 body from a file as one comment on an issue or a
 //! pull request, as the keeper, with a token minted in process, and prints the comment's URL on
 //! stdout. The keeper's App config is refused when it is missing, has no usable slug, or is the
-//! bee's, and an inherited `MSW_TOKEN` is never read.
+//! bee's, and an inherited `MSW_TOKEN` is never read. Before anything is sent, the repository is
+//! resolved against the project records the record options give ([`crate::records`]): with
+//! neither `--config` nor `--project-setup`, for a repository the records do not name, and for
+//! a source tracker's, the comment is refused.
 //!
 //! With `--key KEY` the keeper's comment carrying `<!-- mintswarm: KEY -->` is edited in place,
 //! or left when its body is equal, or posted when there is none; with `--external` the marker
@@ -17,6 +20,7 @@ use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, STEER_MARKER};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached.
@@ -57,6 +61,8 @@ pub struct Request {
     /// Whether the comment is a keeper post on an external pull request, under the marker
     /// guard.
     pub external: bool,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `comment` printed no URL.
@@ -75,6 +81,8 @@ enum CommentCommandError {
     #[error("the body file {} is blank", path.display())]
     Blank { path: PathBuf },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error(
         "the comment was posted at {url}, but its URL could not be written to stdout; do not post \
@@ -89,6 +97,7 @@ impl CommentCommandError {
             Self::Repo(_) | Self::Read { .. } | Self::NotText { .. } | Self::Blank { .. } => {
                 REFUSED
             }
+            Self::Records(_) => REFUSED,
             Self::Keeper(error) if error.before_request() => REFUSED,
             Self::Keeper(_) | Self::Write { .. } => FAILED,
         }
@@ -99,7 +108,8 @@ impl CommentCommandError {
 /// `lookup` reading the environment and `key_env` the key store's environment, and writes the
 /// comment's URL and LF to `stdout`. Gives 0 with the URL; otherwise writes nothing to `stdout`
 /// and one `mintswarm-server comment: ` line to `stderr`, and gives [`REFUSED`] for a bad
-/// argument, an unusable body file or a refusal before GitHub is reached, and [`FAILED`] for
+/// argument, an unusable body file, records that refuse the repository ([`RecordError`]), a
+/// source tracker's among them, or a refusal before GitHub is reached, and [`FAILED`] for
 /// anything else. Two [`FAILED`] lines say the comment was posted, with its URL: a comment by
 /// another author than the keeper's bot, and a URL that could not be written to `stdout`.
 /// Neither must be posted again.
@@ -135,7 +145,16 @@ async fn post(
         Some(marker) => with_marker(&body, marker),
         None => body,
     };
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let records = request.records.load(&lookup).await?;
+    let keeper = records
+        .keeper_handle(&request.repo, || {
+            KeeperClient::new(owner, repo, source, lookup, key_env)
+        })
+        .map_err(|error| match error {
+            HandleError::Record(error) => CommentCommandError::Records(error),
+            HandleError::Build(error) => CommentCommandError::Keeper(error),
+        })?;
+    let keeper = &*keeper;
     let url = if request.key.is_some() || request.external {
         keeper
             .post_pr_comment(
