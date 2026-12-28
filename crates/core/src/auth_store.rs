@@ -43,6 +43,7 @@ use tokio_postgres::error::SqlState;
 use crate::ext::PgTxError;
 use crate::limited::{SessionFailure, StatementError};
 use crate::queue::LOCK_WAIT_DEFAULT;
+use crate::watch::PgWatchLogError;
 
 pub mod accepted;
 pub mod actions;
@@ -162,6 +163,10 @@ pub enum AuthStoreError {
         /// The column, as `table.column`.
         column: &'static str,
     },
+    /// The `availability.link_changed` append in the link write's transaction failed, so the
+    /// link write fails with it.
+    #[error("the link change's watch event could not be appended")]
+    WatchLog(#[source] PgWatchLogError),
 }
 
 impl AuthStoreError {
@@ -169,6 +174,7 @@ impl AuthStoreError {
     pub fn may_have_committed(&self) -> bool {
         match self {
             Self::Tx(error) => error.may_have_committed(),
+            Self::WatchLog(error) => error.may_have_committed(),
             Self::UnknownName { .. }
             | Self::Unwritable { .. }
             | Self::Conflict(_)
@@ -198,6 +204,7 @@ impl SessionFailure for AuthStoreError {
     fn keeps_session(&self) -> bool {
         match self {
             Self::Tx(error) => error.keeps_session(),
+            Self::WatchLog(error) => error.keeps_session(),
             Self::UnknownName { .. }
             | Self::Unwritable { .. }
             | Self::Conflict(_)

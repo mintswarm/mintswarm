@@ -1,7 +1,8 @@
 //! `Ingest` and `follow_head` over `MemoryWatchLog` and a scripted store, under paused tokio
 //! time: sender classes, routing by repository, the head that only moves forward, append
 //! retries, the further try after an unanswered append, the drain deadline and a recreated
-//! store, the plane event appender's retries, and the installation hook with its own retries.
+//! store, the plane event appender's retries, the installation hook with its own retries, and
+//! the revocation hook, which only a revoked grant on the sign-in App's path awaits.
 
 #![cfg(test)]
 
@@ -15,10 +16,10 @@ use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
     APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AppendOutcome, Cursor, Filter, Ingest, IngestError,
     InstallationChanges, MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned,
-    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, appender, follow_head,
-    installation_change,
+    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked,
+    follow_head, installation_change,
 };
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::tracker::Login;
 use mintswarm_proto::watch::v1::{ActorClass, WatchEvent, WatchFilter, watch_event};
 use serde_json::json;
@@ -948,4 +949,163 @@ async fn the_hook_is_tried_after_an_append_that_used_its_whole_window() {
         "{outcome:?}"
     );
     assert_eq!(calls.calls(), [9001]);
+}
+
+/// A `github_app_authorization` payload of `action` sent by GitHub user `id`.
+fn authorisation_body(action: &str, id: u64) -> serde_json::Value {
+    json!({
+        "action": action,
+        "sender": { "id": id, "login": "person", "type": "User" },
+    })
+}
+
+/// Delivers a `github_app_authorization` delivery with `payload` through `ingest`, from the App
+/// `app`, or of no known App with `None`.
+async fn deliver_authorisation<S: WatchLog>(
+    ingest: &Ingest<S>,
+    app: Option<AppRole>,
+    delivery: &str,
+    payload: &serde_json::Value,
+) -> Result<AppendOutcome, IngestError<S::Error>> {
+    let body = serde_json::to_vec(payload).expect("serialises");
+    let event = "github_app_authorization";
+    match app {
+        Some(app) => {
+            ingest
+                .ingest_from(app, delivery, event, body, SystemTime::now(), None)
+                .await
+        }
+        None => {
+            ingest
+                .ingest(delivery, event, body, SystemTime::now(), None)
+                .await
+        }
+    }
+}
+
+#[test]
+fn a_revoked_grant_names_its_sender() {
+    let revoked = authorisation_body("revoked", 1_000_001);
+    assert_eq!(
+        authorisation_revoked("github_app_authorization", &revoked),
+        Some(1_000_001)
+    );
+    assert_eq!(authorisation_revoked("installation", &revoked), None);
+    assert_eq!(
+        authorisation_revoked(
+            "github_app_authorization",
+            &authorisation_body("granted", 1_000_001)
+        ),
+        None
+    );
+    assert_eq!(
+        authorisation_revoked(
+            "github_app_authorization",
+            &json!({ "action": "revoked", "sender": { "login": "person" } })
+        ),
+        None
+    );
+    assert_eq!(
+        authorisation_revoked("github_app_authorization", &json!({ "action": "revoked" })),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_stored_or_duplicate_revoked_grant_from_the_envoy_awaits_the_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(0);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_authorisation_revoked(HookCalls::hook(&calls));
+    let revoked = authorisation_body("revoked", 1_000_001);
+    let first = deliver_authorisation(&ingest, Some(AppRole::SignIn), "d-1", &revoked)
+        .await
+        .expect("stored");
+    assert!(matches!(first, AppendOutcome::Appended(_)), "{first:?}");
+    let again = deliver_authorisation(&ingest, Some(AppRole::SignIn), "d-1", &revoked)
+        .await
+        .expect("a duplicate");
+    assert_eq!(again, AppendOutcome::Duplicate);
+    assert_eq!(calls.calls(), [1_000_001, 1_000_001]);
+}
+
+#[tokio::test]
+async fn a_revoked_grant_from_another_app_or_no_app_calls_no_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(0);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_authorisation_revoked(HookCalls::hook(&calls));
+    let revoked = authorisation_body("revoked", 1_000_001);
+    for (delivery, app) in [
+        ("d-1", Some(AppRole::Keeper)),
+        ("d-2", Some(AppRole::Bee)),
+        ("d-3", None),
+    ] {
+        let outcome = deliver_authorisation(&ingest, app, delivery, &revoked).await;
+        assert!(
+            matches!(outcome, Ok(AppendOutcome::Appended(_))),
+            "stored all the same: {outcome:?}"
+        );
+    }
+    assert!(calls.calls().is_empty());
+}
+
+#[tokio::test]
+async fn another_action_or_no_sender_id_calls_no_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(0);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_authorisation_revoked(HookCalls::hook(&calls));
+    let unnamed = json!({ "action": "revoked", "sender": { "login": "person" } });
+    for (delivery, payload) in [
+        ("d-1", authorisation_body("granted", 1_000_001)),
+        ("d-2", unnamed),
+    ] {
+        deliver_authorisation(&ingest, Some(AppRole::SignIn), delivery, &payload)
+            .await
+            .expect("stored");
+    }
+    assert!(calls.calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revocation_hook_that_keeps_failing_is_given_up_and_the_delivery_stays_appended() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(usize::MAX);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_authorisation_revoked(HookCalls::hook(&calls));
+    let started = Instant::now();
+    let outcome = deliver_authorisation(
+        &ingest,
+        Some(AppRole::SignIn),
+        "d-1",
+        &authorisation_body("revoked", 1_000_001),
+    )
+    .await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(started.elapsed(), APPEND_RETRY_FOR);
+    let tries = APPEND_RETRY_FOR.as_secs() / APPEND_RETRY_INTERVAL.as_secs() + 1;
+    assert_eq!(calls.calls().len(), usize::try_from(tries).expect("small"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revocation_hook_that_fails_once_is_retried_a_second_later() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(1);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_authorisation_revoked(HookCalls::hook(&calls));
+    let started = Instant::now();
+    deliver_authorisation(
+        &ingest,
+        Some(AppRole::SignIn),
+        "d-1",
+        &authorisation_body("revoked", 1_000_001),
+    )
+    .await
+    .expect("stored");
+    assert_eq!(calls.calls(), [1_000_001, 1_000_001]);
+    assert_eq!(started.elapsed(), APPEND_RETRY_INTERVAL);
 }

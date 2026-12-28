@@ -109,7 +109,9 @@ pub(super) fn database_unavailable() -> Status {
 /// for a record the store cannot read and for a link state it does not write.
 pub(super) fn store_status(error: &AuthStoreError) -> Status {
     match error {
-        AuthStoreError::Tx(_) | AuthStoreError::LockTimeout => database_unavailable(),
+        AuthStoreError::Tx(_) | AuthStoreError::LockTimeout | AuthStoreError::WatchLog(_) => {
+            database_unavailable()
+        }
         AuthStoreError::Unwritable { .. } => {
             Status::internal("an auth record state is not writable")
         }

@@ -144,8 +144,9 @@ impl<'a> LimitedTx<&'a mut LimitedClient> {
 }
 
 impl<C: BorrowMut<LimitedClient>> LimitedTx<C> {
-    /// The client the transaction runs on.
-    fn client(&self) -> &LimitedClient {
+    /// The client the transaction runs on, for a statement helper that takes a client, such as
+    /// the watch log's in-transaction append.
+    pub(crate) fn client(&self) -> &LimitedClient {
         self.client.borrow()
     }
 

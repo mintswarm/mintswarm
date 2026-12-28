@@ -32,7 +32,12 @@
 //! or when the read fails, with one warning line, the edge uses the web device fallback. With a
 //! github provider served, the `AuthService` also serves the GitHub link
 //! ([`GitHubLinks`](mintswarm_core::auth_service::GitHubLinks)) over the SecretStore, with
-//! `apps.sign-in.id` as the links' App id and that client to revoke grants with.
+//! `apps.sign-in.id` as the links' App id and that client to revoke grants with. With
+//! `apps.sign-in` set, the host's ingest also awaits the revocation hook
+//! ([`GitHubLinks::revocations`](mintswarm_core::auth_service::GitHubLinks::revocations)), on a
+//! pool of its own, for each stored `github_app_authorization` `revoked` delivery to the envoy's
+//! path: it revokes the sender's link and deletes its entry. The drain ingests each delivery as
+//! one of the App its path names, so the hook never runs for the bee's or the keeper's path.
 //!
 //! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
 //! `apps.keeper.private_key` names when there are projects and [`needs_keeper`] holds or
@@ -149,10 +154,10 @@ use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    GitHubTrustSource, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK, JobLogFollower,
-    JobLogReport, PgWatchLog, ProjectAdmission, ProjectSenders, Retention,
-    SESSION_RECHECK_INTERVAL, Senders, TrustReport, TrustSource, WatchLog, WatchService, appender,
-    follow_head, prune_periodically, trust_loop,
+    AuthorisationRevoked, GitHubTrustSource, Ingest, IngestError, InstallationChanges,
+    JOB_LOG_TICK, JobLogFollower, JobLogReport, PgWatchLog, ProjectAdmission, ProjectSenders,
+    Retention, SESSION_RECHECK_INTERVAL, Senders, TrustReport, TrustSource, WatchLog, WatchService,
+    appender, follow_head, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
@@ -934,14 +939,18 @@ impl Drop for DevelopmentTask {
 
 /// What the host hands its ingest beyond the deliveries: the relay, whose hand-off gets each
 /// stored delivery of a project and which marks every loaded project for a sweep on a lost one,
-/// and the installation hook, awaited for each stored delivery of an installation's permission
-/// or repository change (R14), where `serve` drops the envoy's cached grants.
+/// the installation hook, awaited for each stored delivery of an installation's permission
+/// or repository change (R14), where `serve` drops the envoy's cached grants, and the revocation
+/// hook, awaited for each stored `github_app_authorization` `revoked` delivery to the envoy's
+/// path, where `serve` revokes the sender's GitHub link.
 #[derive(Default)]
 pub struct IngestHooks {
     /// The delivery relay.
     pub relay: Option<DeliveryRelay>,
     /// The installation hook.
     pub installation_changes: Option<InstallationChanges>,
+    /// The revocation hook.
+    pub authorisation_revoked: Option<AuthorisationRevoked>,
 }
 
 /// The host task over a store still opening: it races `open` against the queue's close. When
@@ -1018,11 +1027,13 @@ pub async fn host<S: WatchLog + 'static>(
     let hooks = IngestHooks {
         relay,
         installation_changes: None,
+        authorisation_revoked: None,
     };
     host_hooked(store, senders, deliveries, api, retention, hooks, report).await
 }
 
-/// [`host`] with `hooks`: the relay, and the installation hook its ingest awaits.
+/// [`host`] with `hooks`: the relay, and the installation and revocation hooks its ingest
+/// awaits.
 async fn host_hooked<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: ProjectSenders,
@@ -1035,6 +1046,7 @@ async fn host_hooked<S: WatchLog + 'static>(
     let IngestHooks {
         relay,
         installation_changes,
+        authorisation_revoked,
     } = hooks;
     let hand_off = relay.as_ref().map(DeliveryRelay::hand_off);
     let report = Arc::new(marking(report, relay));
@@ -1069,6 +1081,9 @@ async fn host_hooked<S: WatchLog + 'static>(
     }
     if let Some(hook) = installation_changes {
         ingest = ingest.with_installation_changes(hook);
+    }
+    if let Some(hook) = authorisation_revoked {
+        ingest = ingest.with_authorisation_revoked(hook);
     }
     let result = drain(
         &ingest,
@@ -1406,6 +1421,27 @@ impl AvailabilitySetup {
     }
 }
 
+/// The ingest hook that revokes the GitHub link of a revoked grant's sender, on a pool of its
+/// own over `database` that connects when the hook first runs, with the links of
+/// `apps.sign-in.id` over `secret_store`; `None` without `apps.sign-in`, which issues no links.
+///
+/// # Errors
+///
+/// [`ServeError::Start`] when the pool settings are not valid.
+fn authorisation_revoked(
+    config: &PlaneConfig,
+    secret_store: &PgSecretStore,
+    database: &plane::Config,
+) -> Result<Option<AuthorisationRevoked>, ServeError> {
+    let Some(app) = config.apps.get(&AppRole::SignIn) else {
+        return Ok(None);
+    };
+    let pool = plane::open_pool(database)?;
+    Ok(Some(
+        GitHubLinks::new(secret_store.clone(), app.id, None).revocations(pool),
+    ))
+}
+
 /// Where the sign-in App's client secret is kept, and the client it completes: what the edge's
 /// redirect flow exchanges its codes with.
 struct SignInSecret {
@@ -1643,7 +1679,8 @@ async fn drain<S: WatchLog>(
             continue;
         }
         let body = Vec::from(std::mem::take(&mut delivery.body));
-        let ingested = ingest.ingest(
+        let ingested = ingest.ingest_from(
+            delivery.app.role(),
             delivery.delivery.as_deref().unwrap_or_default(),
             delivery.event.as_deref().unwrap_or_default(),
             body,
@@ -2453,6 +2490,7 @@ async fn serve_plane(
     let availability =
         AvailabilitySetup::of(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
     let installation_changes = availability.installation_changes(&database)?;
+    let authorisation_revoked = authorisation_revoked(&config, &secret_store, &database)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
@@ -2727,6 +2765,7 @@ async fn serve_plane(
         IngestHooks {
             relay: Some(relay),
             installation_changes,
+            authorisation_revoked,
         },
         write_report,
     ));

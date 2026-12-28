@@ -182,7 +182,7 @@ impl PgWatchLogError {
 
     /// Whether the session is still healthy after this error, so a `ROLLBACK` can return the
     /// connection to the pool.
-    fn keeps_session(&self) -> bool {
+    pub(crate) fn keeps_session(&self) -> bool {
         match self {
             Self::Postgres(error) | Self::Lock(error) => error.code().is_some(),
             Self::Pool(_) | Self::Unanswered(_) => false,

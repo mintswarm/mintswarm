@@ -1,20 +1,35 @@
-//! The filter evaluator: whether a `WatchEvent` matches a validated `WatchFilter`.
+//! The filter evaluator: whether a `WatchEvent` matches a validated `WatchFilter`, and whether
+//! the filter's viewer may see it.
 
+use mintswarm_domain::ids::IdentityId;
+use mintswarm_proto::watch::v1::watch_event::Body;
 use mintswarm_proto::watch::v1::{ActorClass, Verdict, WatchEvent, WatchFilter};
 
-use super::WatchError;
+use super::{LINK_CHANGED_KIND, WatchError};
 
 /// Either a client's `WatchFilter` that passed validation, or the plane's feed filter of kinds
 /// only (see [`Filter::feed`]). Fields are ANDed and the values within a field ORed; an empty
 /// field matches everything, except `kinds`, which must not be empty in a client's filter.
+///
+/// The filter also holds the viewer the server set ([`Filter::with_viewer`]), outside the
+/// client's `WatchFilter`: an `availability.link_changed` event matches only when it names the
+/// viewer's identity, and never without a viewer.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Filter(WatchFilter);
+pub struct Filter(WatchFilter, Option<String>);
 
 impl Filter {
-    /// Validates `filter`; fails for an empty `kinds` or any malformed value.
+    /// Validates `filter`; fails for an empty `kinds` or any malformed value. It has no viewer.
     pub fn new(filter: WatchFilter) -> Result<Self, WatchError> {
         validate(&filter)?;
-        Ok(Self(filter))
+        Ok(Self(filter, None))
+    }
+
+    /// The filter seen by `identity`, the caller's session identity: its own
+    /// `availability.link_changed` events match, and those of other identities do not.
+    #[must_use]
+    pub fn with_viewer(mut self, identity: &IdentityId) -> Self {
+        self.1 = Some(identity.0.clone());
+        self
     }
 
     /// The watch feed's filter, served to a request without a filter: every kind in `kinds`, the
@@ -30,7 +45,7 @@ impl Filter {
             validate(&filter).is_ok(),
             "the feed kinds {kinds:?} are not a valid filter"
         );
-        Self(filter)
+        Self(filter, None)
     }
 
     /// The client's filter as it sent it, or the feed's kinds-only filter.
@@ -69,6 +84,19 @@ impl Filter {
                     .is_some_and(|v| m.values.is_empty() || m.values.contains(v))
             })
             && self.verdict_passes(event)
+            && self.viewer_sees(event)
+    }
+
+    /// Whether the viewer may see `event`: any event but an `availability.link_changed`, and
+    /// that one only when its body names the viewer's identity.
+    fn viewer_sees(&self, event: &WatchEvent) -> bool {
+        if event.kind != LINK_CHANGED_KIND {
+            return true;
+        }
+        match (&self.1, &event.body) {
+            (Some(viewer), Some(Body::LinkChanged(changed))) => changed.identity_id == *viewer,
+            _ => false,
+        }
     }
 
     /// Phase 2: an opt-in event passes only when its opt-in is included, a dropped one only
