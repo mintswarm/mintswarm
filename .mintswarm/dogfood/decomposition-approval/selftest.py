@@ -52,12 +52,37 @@ Checks:
   arguments, a missing, unreadable or non-UTF-8 document, a base ref that
   does not resolve, no config at the base, `components` not a mapping and
   an MSW_RUST_BIN that is not an executable file;
+- verdict errors, run without the stale verdict `Sandbox.floor` writes,
+  each exit 2 with exactly one stderr line: a verdict path that is a
+  directory, and read-only outputs with a stale verdict, are
+  `floor.py: cannot delete the stale verdict
+  .mintswarm/job/outputs/floor.json`, the directory kept empty and the
+  stale verdict's bytes unchanged; read-only outputs without one are
+  `floor.py: cannot write the verdict .mintswarm/job/outputs/floor.json`,
+  with no verdict; none leaves a `.floor.*` file, and the read-only cases
+  are skipped as root;
+- plan floor load, in-process: with PLAN_FLOOR at a sandbox file that
+  raises a RuntimeError, load_plan_floor raises the floor's InputError
+  with exactly `cannot load the plan floor <resolved path>`, without the
+  exception's text;
+- crash line, in-process: with VERDICT in the sandbox and `floor`
+  raising a RuntimeError, main returns 2 and prints exactly
+  `floor.py: internal error: unexpected RuntimeError`, without the
+  exception's text;
+- source: floor.py's source holds none of the EXCEPTION_TEXT patterns of
+  plan-approval/selftest.py, so no exception's text or program's error
+  output reaches what it prints;
 - no `__pycache__` is left next to either floor.
 """
 
+import ast
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -744,6 +769,125 @@ def check_unusable(sb: Sandbox) -> None:
         )
 
 
+def check_verdict_errors(sb: Sandbox) -> None:
+    """The stale verdict and verdict write failures, run directly so that no stale verdict is written first."""
+    args = ["--decomposition", sb.write("verdict errors", document()), "--issue-document"]
+    args += [sb.write("verdict errors issue", issue_document()), "--base", "base"]
+    verdict = sb.repo / VERDICT
+    outputs = verdict.parent
+    outputs.mkdir(parents=True, exist_ok=True)
+    stale = f"floor.py: cannot delete the stale verdict {VERDICT}"
+    unwritten = f"floor.py: cannot write the verdict {VERDICT}"
+
+    def run():
+        return subprocess.run(
+            [sys.executable, str(FLOOR), *args], cwd=sb.repo, env=sb.env, capture_output=True, text=True
+        )
+
+    def exact_line(name: str, proc, line: str, kept: bool) -> None:
+        T.check(
+            f"{name}: exit 2, exactly {line!r}, no temporary verdict left",
+            proc.returncode == 2 and proc.stderr.splitlines() == [line] and kept and not list(outputs.glob(".floor.*")),
+            f"exit {proc.returncode}: {proc.stderr.strip()}",
+        )
+
+    verdict.unlink(missing_ok=True)
+    verdict.mkdir()
+    try:
+        exact_line("verdict a directory", run(), stale, verdict.is_dir() and not any(verdict.iterdir()))
+    finally:
+        shutil.rmtree(verdict, ignore_errors=True)
+
+    if os.geteuid() == 0:
+        print("ok   verdict errors: read-only outputs skipped, running as root")
+        return
+    held = b'{"stale": true}\n'
+    verdict.write_bytes(held)
+    outputs.chmod(0o555)
+    try:
+        exact_line("read-only outputs, stale verdict", run(), stale, verdict.read_bytes() == held)
+    finally:
+        outputs.chmod(0o755)
+    verdict.unlink()
+    outputs.chmod(0o555)
+    try:
+        exact_line("read-only outputs, no stale verdict", run(), unwritten, not verdict.exists())
+    finally:
+        outputs.chmod(0o755)
+
+
+# The text of the exception the in-process checks raise, which no line may show.
+CRASH_MARKER = "third-party text that must not show"
+
+
+def load_floor_module(name: str):
+    """floor.py loaded in-process under `name`."""
+    spec = importlib.util.spec_from_file_location(name, FLOOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_plan_floor_load(sb: Sandbox) -> None:
+    """A plan floor that fails to load is the floor's InputError with a fixed line, never the failure's text."""
+    module = load_floor_module("msw_decomposition_floor_load")
+    broken = sb.tmp / "broken-plan-floor" / "floor.py"
+    broken.parent.mkdir()
+    broken.write_text(f"raise RuntimeError({CRASH_MARKER!r})\n", encoding="utf-8")
+    module.PLAN_FLOOR = broken
+    line = f"cannot load the plan floor {broken.resolve()}"
+    try:
+        module.load_plan_floor()
+    except module.InputError as error:
+        T.check(
+            f"plan floor load: InputError {line!r}, without the exception's text",
+            error.message == line and CRASH_MARKER not in error.message,
+            repr(error.message),
+        )
+    else:
+        T.check("plan floor load: InputError", False, "load_plan_floor returned")
+
+
+def check_crash_line(sb: Sandbox) -> None:
+    """main's catch-all prints one fixed line naming the class and returns 2; the verdict is in the sandbox."""
+    module = load_floor_module("msw_decomposition_floor_crash")
+    module.VERDICT = sb.tmp / "crash" / "floor.json"
+
+    def raise_marked(*_args, **_kwargs):
+        raise RuntimeError(CRASH_MARKER)
+
+    module.floor = raise_marked
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        code = module.main([])
+    line = "floor.py: internal error: unexpected RuntimeError"
+    T.check(
+        f"crash: floor.py prints {line!r} and returns 2, without the exception's text",
+        code == 2 and err.getvalue().splitlines() == [line] and CRASH_MARKER not in err.getvalue(),
+        f"returned {code}: {err.getvalue()!r}",
+    )
+
+
+def exception_text() -> tuple:
+    """EXCEPTION_TEXT of plan-approval/selftest.py, read from its source."""
+    tree = ast.parse((PLAN_FLOOR_DIR / "selftest.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "EXCEPTION_TEXT" for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise RuntimeError("plan-approval/selftest.py defines no EXCEPTION_TEXT")
+
+
+def check_no_exception_text_in_source() -> None:
+    patterns = exception_text()
+    source = FLOOR.read_text(encoding="utf-8")
+    found = [pattern for pattern in patterns if re.search(pattern, source)]
+    T.check(
+        "source: floor.py embeds no exception text or error output",
+        patterns != () and not found,
+        f"found {found}",
+    )
+
+
 def check_no_bytecode() -> None:
     for directory in (HERE, PLAN_FLOOR_DIR):
         T.check(f"no __pycache__ in {directory.name}", not (directory / "__pycache__").exists())
@@ -782,6 +926,10 @@ def main() -> int:
         check_related(sb)
         check_base_ref(sb)
         check_unusable(sb)
+        check_verdict_errors(sb)
+        check_plan_floor_load(sb)
+        check_crash_line(sb)
+    check_no_exception_text_in_source()
     check_no_bytecode()
     print(f"{T.passed} passed, {T.failed} failed")
     return 0 if T.failed == 0 else 1
