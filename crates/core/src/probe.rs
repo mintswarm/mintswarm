@@ -83,6 +83,8 @@ pub trait ProjectProbeHost: PinHost {
     ) -> impl Future<Output = Result<Option<RepoInstallation>, RepoReadError>> + Send;
 
     /// The commit at the head of `branch` of `repo`, read with `credential`.
+    /// [`RepoReadError::Inaccessible`] stands for a branch the host does not show, which the
+    /// probe reports as a missing ref; a credential that cannot be had is never that error.
     fn branch_head_with(
         &self,
         repo: &HostedRepo,

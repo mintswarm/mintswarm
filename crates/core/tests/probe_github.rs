@@ -308,3 +308,47 @@ async fn a_rate_limited_repository_read_is_rate_limited() {
     );
     assert_eq!(class_of(error), "read_rate_limited");
 }
+
+#[tokio::test]
+async fn a_head_read_whose_mint_fails_is_no_missing_branch() {
+    let github = Responder::start().await;
+    github.reply(
+        422,
+        r#"{"message": "The permissions requested are not granted to this installation."}"#,
+    );
+    let error = host(&github)
+        .branch_head_with(
+            &repo("acme/widgets"),
+            &BranchName("mintswarm-settings".to_owned()),
+            &credential("acme/widgets"),
+        )
+        .await
+        .unwrap_err();
+    assert_ne!(error, RepoReadError::Inaccessible);
+    assert_eq!(class_of(error), "read_unexpected");
+    assert_eq!(
+        sent(&github),
+        [format!(
+            "POST /app/installations/{INSTALLATION}/access_tokens"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn the_repository_read_asks_for_metadata_only() {
+    let github = Responder::start().await;
+    script_mint(&github, "acme/widgets");
+    github.reply(200, json!({ "has_issues": true }).to_string());
+    let facts = host(&github)
+        .repository_facts(&repo("acme/widgets"), &credential("acme/widgets"))
+        .await
+        .unwrap();
+    assert!(facts.has_issues);
+    let requests = github.requests();
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(
+        body.get("permissions"),
+        Some(&json!({ "metadata": "read" })),
+        "{body}"
+    );
+}

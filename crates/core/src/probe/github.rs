@@ -10,9 +10,13 @@
 //! - **Every credentialed read** mints a token from the credential's App for its installation
 //!   and repository ([`TokenClient::token_for_installation`]) and reads through the pin host's
 //!   kept client of the repository read: the head with [`GitHubRepoReads::permissions`], the
-//!   issue types with [`GitHubReads::issue_type_permissions`], and the rest with
+//!   repository's facts with [`FACTS_PERMISSIONS`], `metadata: read` alone, so a location
+//!   repository needs no issues permission, the issue types with
+//!   [`GitHubReads::issue_type_permissions`], and the issues and labels with
 //!   [`GitHubReads::project_permissions`]. A read error is classed as the repository reads class
-//!   theirs.
+//!   theirs. A token that cannot be minted is never [`RepoReadError::Inaccessible`], which a head
+//!   read gives for a missing branch: a rate limit stays one, another transient failure is
+//!   [`RepoReadError::Transport`], and any other failure [`RepoReadError::Unexpected`].
 
 use std::sync::Arc;
 
@@ -78,10 +82,14 @@ impl<T: InstallationTokens> GitHubProbeHost<T> {
                 permissions,
             )
             .await
-            .map_err(|error| mint_error(&error))?;
+            .map_err(|error| credential_mint_error(&error))?;
         Ok((reads, token))
     }
 }
+
+/// The permissions a token for a repository's facts asks for: `GET /repos/{owner}/{repo}`
+/// needs `metadata: read` alone.
+pub const FACTS_PERMISSIONS: [&str; 1] = ["metadata"];
 
 /// The owner and the name of a locator `owner/name`.
 fn split(repository: &str) -> (&str, &str) {
@@ -97,6 +105,15 @@ fn mint_error(error: &TokenError) -> RepoReadError {
             ..
         }) => RepoReadError::RateLimited { retry_after: *wait },
         _ => token_read_error(error),
+    }
+}
+
+/// A credentialed read's token error, classed apart from a missing branch: as [`mint_error`]
+/// classes it, but [`RepoReadError::Unexpected`] in place of [`RepoReadError::Inaccessible`].
+fn credential_mint_error(error: &TokenError) -> RepoReadError {
+    match mint_error(error) {
+        RepoReadError::Inaccessible => RepoReadError::Unexpected,
+        other => other,
     }
 }
 
@@ -192,7 +209,7 @@ impl<T: InstallationTokens> ProjectProbeHost for GitHubProbeHost<T> {
         credential: &Credential,
     ) -> Result<RepositoryFacts, RepoReadError> {
         let (reads, token) = self
-            .reads(repo, credential, &GitHubReads::project_permissions())
+            .reads(repo, credential, &Permissions::read(FACTS_PERMISSIONS))
             .await?;
         let has_issues = reads.read_has_issues(&token).await.map_err(read_error)?;
         Ok(RepositoryFacts { has_issues })
