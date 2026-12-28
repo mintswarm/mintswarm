@@ -1,7 +1,8 @@
 //! The runner's stores under `repos/`: a store per code repository under its repo key and per
 //! other location repository under its derived key, a location on a code repository sharing its
-//! store, the clash, owner record and displacement rules, a remote that does not parse, and a
-//! change branch pushed through a location's store to a local TLS git server.
+//! store, the clash, owner record and displacement rules, a remote that does not parse, a
+//! change branch pushed through a location's store to a local TLS git server, and the code-store
+//! record that [`held_code_stores`] lists.
 //!
 //! Remotes on `github.com` are only parsed, never fetched.
 
@@ -18,7 +19,8 @@ use tempfile::TempDir;
 use super::tls::TlsGitServer;
 use super::{Fixture, fixture_git, git_probe, text};
 use crate::exec::git::{
-    BranchPush, CodeStore, GitHostSettings, GitLocationReader, RepoStoreError, RepoStores,
+    BranchPush, CodeStore, GitHostSettings, GitLocationReader, HeldCodeStore, RepoStoreError,
+    RepoStores, held_code_stores,
 };
 
 /// A code repository keyed `key` at `https://github.com/<repository>.git`.
@@ -124,6 +126,34 @@ impl Runner {
     fn store(&self, name: &str) -> PathBuf {
         self.dir.path().join("repos").join(name)
     }
+
+    /// [`held_code_stores`] of the directory; the log so far is kept.
+    fn held(&mut self) -> Vec<HeldCodeStore> {
+        held_code_stores(self.dir.path(), &git_probe(Some("2.45.0")), &mut self.log)
+    }
+}
+
+/// The code store keyed `key` at `https://github.com/<repository>.git`, on `main` at `head`, as
+/// [`held_code_stores`] lists it.
+fn listed(key: &str, repository: &str, head: &str) -> HeldCodeStore {
+    HeldCodeStore {
+        repo_key: key.parse().unwrap(),
+        remote: format!("https://github.com/{repository}.git"),
+        work_branch: "main".to_owned(),
+        work_branch_head: head.to_owned(),
+    }
+}
+
+/// The value of `key` in the local config of the store at `path`, or `None` when it is not set.
+fn config_key(path: &Path, key: &str) -> Option<String> {
+    let output = super::fixture_command(Some(path))
+        .args(["config", "--local", "--get", key])
+        .output()
+        .unwrap();
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(output.stdout.trim_ascii_end()).into_owned())
 }
 
 /// The owner record of the store at `path`.
@@ -369,7 +399,21 @@ fn a_kept_store_of_a_current_code_repository_is_left_alone() {
     assert_eq!(runner.repos(), ["acme--app.git", "widgets.git"]);
     assert_eq!(record(&store), "github.com/acme/widgets");
     assert!(refs(&store).contains(&fetched));
-    assert_eq!(std::fs::read(store.join("config")).unwrap(), config);
+    // Only its code-store record is cleared: it is no longer a code store of the answer.
+    let without_record = |config: &str| {
+        config
+            .lines()
+            .filter(|line| !line.contains("\tremote = ") && !line.contains("\twork-branch = "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let now = std::fs::read_to_string(store.join("config")).unwrap();
+    assert_eq!(
+        now.lines().collect::<Vec<_>>().join("\n"),
+        without_record(&String::from_utf8(config).unwrap()),
+        "only the code-store record changes"
+    );
+    assert_eq!(config_key(&store, "mintswarm.remote"), None);
     assert_eq!(
         stores.code_stores(),
         [CodeStore {
@@ -451,4 +495,102 @@ fn a_change_branch_reaches_the_locations_remote_through_its_store() {
         )),
         fetched.0
     );
+}
+
+#[test]
+fn ensure_records_each_code_stores_remote_and_work_branch_and_held_code_stores_lists_only_them() {
+    let mut runner = Runner::new();
+    runner.ensure(
+        &[code("app", "o/app"), code("docs", "o/docs")],
+        Some(&on_github("o/app")),
+        Some(&on_github("o/settings")),
+    );
+    assert_eq!(runner.repos(), ["app.git", "docs.git", "o--settings.git"]);
+    for name in ["app.git", "docs.git"] {
+        assert_eq!(
+            config_key(&runner.store(name), "mintswarm.work-branch").as_deref(),
+            Some("main")
+        );
+    }
+    assert_eq!(
+        config_key(&runner.store("app.git"), "mintswarm.remote").as_deref(),
+        Some("https://github.com/o/app.git")
+    );
+    let settings = runner.store("o--settings.git");
+    assert_eq!(config_key(&settings, "mintswarm.remote"), None);
+    assert_eq!(config_key(&settings, "mintswarm.work-branch"), None);
+    assert_eq!(
+        runner.held(),
+        [listed("app", "o/app", ""), listed("docs", "o/docs", "")]
+    );
+    assert_eq!(runner.log(), "");
+}
+
+#[test]
+fn a_store_no_longer_a_code_store_loses_its_record_and_is_not_listed() {
+    let mut runner = Runner::new();
+    runner.ensure(&[code("app", "o/app"), code("docs", "o/docs")], None, None);
+    let docs = runner.store("docs.git");
+    assert!(config_key(&docs, "mintswarm.remote").is_some());
+
+    runner.ensure(&[code("app", "o/app")], None, None);
+    assert_eq!(runner.repos(), ["app.git", "docs.git"]);
+    assert_eq!(config_key(&docs, "mintswarm.remote"), None);
+    assert_eq!(config_key(&docs, "mintswarm.work-branch"), None);
+    assert_eq!(record(&docs), "github.com/o/docs");
+    assert_eq!(runner.held(), [listed("app", "o/app", "")]);
+    let log = runner.log();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("no longer a code store")
+                && line.contains(&docs.display().to_string())),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_store_left_alone_under_another_key_loses_its_record() {
+    let mut runner = Runner::new();
+    runner.ensure(&[code("acme--app", "acme/widgets")], None, None);
+    let store = runner.store("acme--app.git");
+
+    runner.ensure(
+        &[
+            code("widgets", "acme/widgets"),
+            code("acme--app", "acme/other"),
+        ],
+        None,
+        None,
+    );
+    assert_eq!(record(&store), "github.com/acme/widgets");
+    assert_eq!(config_key(&store, "mintswarm.remote"), None);
+    assert_eq!(runner.held(), [listed("widgets", "acme/widgets", "")]);
+}
+
+#[test]
+fn the_work_branch_head_is_the_stores_work_branch_ref_or_empty() {
+    let mut runner = Runner::new();
+    runner.ensure(&[code("app", "o/app"), code("docs", "o/docs")], None, None);
+    let head = plant_ref(&runner.store("app.git"), "refs/heads/main");
+    plant_ref(&runner.store("docs.git"), "refs/heads/other");
+    assert_eq!(
+        runner.held(),
+        [listed("app", "o/app", &head), listed("docs", "o/docs", "")]
+    );
+}
+
+#[test]
+fn a_directory_without_repos_or_with_only_displaced_stores_lists_none() {
+    let mut runner = Runner::new();
+    // No git runs without `repos/`, so a probe no store opens with lists none all the same.
+    let unusable = mintswarm_proto::runner::v1::ProbeResult::default();
+    assert_eq!(
+        held_code_stores(runner.dir.path(), &unusable, &mut runner.log),
+        []
+    );
+
+    runner.ensure(&[code("app", "o/app")], None, None);
+    std::fs::rename(runner.store("app.git"), runner.store("app.git.displaced-1")).unwrap();
+    assert_eq!(runner.held(), []);
+    assert_eq!(runner.log(), "");
 }

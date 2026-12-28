@@ -9,8 +9,9 @@
 //! 2. connects with [`plane_channel::connect`], pinning the CA when a fingerprint was given and
 //!    trusting the web roots otherwise, so a chain without the pinned CA fails before any RPC;
 //! 3. generates the runner's Ed25519 key;
-//! 4. calls `Register` with the registration token, the public key and the machine's facts
-//!    ([`register`]);
+//! 4. calls `Register` with the registration token, the public key, the machine's facts and the
+//!    code stores the directory holds ([`held_code_stores`]), which a claimable directory never
+//!    holds, so none ([`register`]);
 //! 5. only once `Register` succeeded, claims the directory and writes `key.ed25519`, `ca.pem`
 //!    when a CA was pinned, and `runner.yaml` ([`runner_dir::claim_joined`]).
 //!
@@ -33,6 +34,7 @@ use tonic::Code;
 use tonic::transport::Channel;
 use tonic_types::StatusExt as _;
 
+use crate::exec::git::{HeldCodeStore, held_code_stores, unknown_git_probe};
 use crate::plane_channel::{self, ChannelError, Fingerprint, Trust};
 use crate::runner_dir::{self, Joined, RunnerDirError};
 
@@ -259,7 +261,10 @@ pub async fn join(dir: &Path, connection: &ConnectionString) -> Result<String, J
             value: connection.token.clone(),
         }),
         public_key: pair.public_key().as_ref().to_vec(),
-        repositories: Vec::new(),
+        repositories: held_code_stores(dir, &unknown_git_probe(), &mut std::io::stderr())
+            .iter()
+            .map(HeldCodeStore::register_repository)
+            .collect(),
         host: rustix::system::uname()
             .nodename()
             .to_string_lossy()

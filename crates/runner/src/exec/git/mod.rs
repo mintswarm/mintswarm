@@ -50,7 +50,9 @@ pub(crate) use env::remove_dropped_env;
 pub use fresh_store::{FreshStore, FreshStoreError, STORE_PREFIX};
 pub use location::GitLocationReader;
 pub use push::{BranchPush, CommitIdentities};
-pub use repo_stores::{CodeStore, RepoStoreError, RepoStores, derived_key, role_name};
+pub use repo_stores::{
+    CodeStore, HeldCodeStore, RepoStoreError, RepoStores, derived_key, held_code_stores, role_name,
+};
 pub(crate) use retry::redact;
 pub use retry::{FetchFailure, UnrecognisedFailure};
 pub use snapshot::{Pinned, Snapshots, read_blobs, snapshots_path};

@@ -16,6 +16,11 @@
 //! socket. Once the daemon has adopted an answer naming two code repositories and a definitions
 //! location in a third repository, its store task publishes a store for each under `repos/`.
 //!
+//! After the plane restarts, the reconnect `Hello` lists both code stores, each with its remote
+//! and work branch head, and not the location store; a `HelloAccepted` naming another work
+//! branch than the `RegisterResponse` replaces it in the facts; and a reconnect `Hello` rejected
+//! with `repository_mismatch` is followed by one listing no stores, which connects.
+//!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test; the backoff is tens of
 //! milliseconds.
 
@@ -454,6 +459,177 @@ async fn the_daemon_reconnects_after_the_plane_restarts_on_the_same_address() {
     assert_eq!(facts.memory_store, Some(memory_store()));
 }
 
+/// The store `key` under the runner directory `dir`.
+fn code_store(dir: &Path, key: &str) -> PathBuf {
+    dir.join("repos").join(format!("{key}.git"))
+}
+
+/// The real git on the store at `store`, with `args`, giving its trimmed standard output.
+fn store_git(store: &Path, args: &[&str]) -> String {
+    let output = Command::new(real_git())
+        .arg("--git-dir")
+        .arg(store)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Waits, at most [`BOUND`], until the daemon's store task publishes its first set.
+async fn wait_for_stores(daemon: &Daemon) {
+    let mut stores = daemon.repo_stores();
+    tokio::time::timeout(BOUND, stores.wait_for(Option::is_some))
+        .await
+        .expect("the store task publishes within the bound")
+        .unwrap();
+}
+
+/// Stops `plane`, waits until the daemon has lost it, starts `next` on the same address and
+/// waits for the daemon's second connection.
+async fn restart(plane: RunningFakePlane, daemon: &Daemon, next: FakePlane) -> RunningFakePlane {
+    let url = plane.url().to_owned();
+    let addr = url.strip_prefix("http://").unwrap().parse().unwrap();
+    plane.stop().await;
+    wait_for(daemon, "a lost connection", |status| {
+        status.state != SessionState::Connected
+    })
+    .await;
+    let restarted = next.start_at(addr).await.unwrap();
+    assert_eq!(restarted.url(), url);
+    wait_for(daemon, "a second connection", |status| {
+        status.state == SessionState::Connected && status.connections >= 2
+    })
+    .await;
+    restarted
+}
+
+/// A plane of [`seeded`]'s project naming only `repositories`.
+fn seeded_with(repositories: Vec<ProjectRepository>) -> FakePlane {
+    FakePlane::new("acme", repositories)
+        .memory_store(memory_store())
+        .development()
+}
+
+#[tokio::test]
+async fn a_reconnect_hello_lists_both_code_stores_with_their_remote_and_head_and_not_the_location_store()
+ {
+    let definitions = wire::ProjectLocation {
+        remote: "git@github.com:o/defs.git".to_owned(),
+        git_ref: "main".to_owned(),
+        path: ".mintswarm".to_owned(),
+    };
+    let first = seeded()
+        .definitions(definitions.clone())
+        .start_at(([127, 0, 0, 1], 0).into())
+        .await
+        .unwrap();
+    let (plane, _tmp, dir, daemon, _log) = connected_to(first).await;
+    wait_for_stores(&daemon).await;
+    let app = code_store(&dir, "app");
+    let tree = store_git(&app, &["mktree"]);
+    let head = store_git(&app, &["commit-tree", &tree, "-m", "planted"]);
+    store_git(&app, &["update-ref", "refs/heads/main", &head]);
+
+    let restarted = restart(plane, &daemon, seeded().definitions(definitions)).await;
+    let hello = restarted.last_hello(DEV_RUNNER_ID).unwrap();
+    let listed: Vec<(&str, &str, &str)> = hello
+        .repositories
+        .iter()
+        .map(|listed| {
+            (
+                listed.repo_key.as_str(),
+                listed.remote.as_str(),
+                listed.work_branch_head.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("app", "git@github.com:o/app.git", head.as_str()),
+            ("docs", "git@github.com:o/docs.git", ""),
+        ]
+    );
+    assert!(code_store(&dir, "o--defs").is_dir());
+    assert_eq!(daemon.session().state(), SessionState::Connected);
+}
+
+#[tokio::test]
+async fn hello_accepted_with_another_work_branch_replaces_the_registers_one_in_the_facts() {
+    let first = seeded().start_at(([127, 0, 0, 1], 0).into()).await.unwrap();
+    let (plane, _tmp, _dir, daemon, _log) = connected_to(first).await;
+    assert_eq!(plane.dev_calls().register, 1);
+    let named = |facts: &[ProjectRepository]| {
+        facts
+            .iter()
+            .map(|repository| repository.work_branch.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        named(&daemon.session().facts().unwrap().repositories),
+        ["main", "main"]
+    );
+
+    let trunk: Vec<ProjectRepository> = repositories()
+        .into_iter()
+        .map(|repository| ProjectRepository {
+            work_branch: "trunk".to_owned(),
+            ..repository
+        })
+        .collect();
+    let restarted = restart(plane, &daemon, seeded_with(trunk.clone())).await;
+    let facts = daemon.session().facts().unwrap();
+    assert_eq!(facts.repositories, trunk);
+    assert_eq!(named(&facts.repositories), ["trunk", "trunk"]);
+    assert_eq!(restarted.dev_calls().register, 0);
+}
+
+#[tokio::test]
+async fn a_repository_mismatch_on_reconnect_is_followed_by_a_hello_listing_none_that_connects() {
+    let first = seeded().start_at(([127, 0, 0, 1], 0).into()).await.unwrap();
+    let (plane, _tmp, dir, daemon, log) = connected_to(first).await;
+    wait_for_stores(&daemon).await;
+
+    let app_alone: Vec<ProjectRepository> = repositories()
+        .into_iter()
+        .filter(|repository| repository.repo_key == "app")
+        .collect();
+    let restarted = restart(plane, &daemon, seeded_with(app_alone)).await;
+    assert_eq!(daemon.session().state(), SessionState::Connected);
+    let hello = restarted.last_hello(DEV_RUNNER_ID).unwrap();
+    assert!(hello.repositories.is_empty(), "{:?}", hello.repositories);
+    assert!(
+        log.text().contains("REPOSITORY_MISMATCH"),
+        "the reconnect Hello listing docs was rejected: {}",
+        log.text()
+    );
+
+    // The adopted answer makes the store task clear the record of the store of `docs`.
+    let docs = code_store(&dir, "docs");
+    tokio::time::timeout(BOUND, async {
+        loop {
+            let held = Command::new(real_git())
+                .arg("--git-dir")
+                .arg(&docs)
+                .args(["config", "--local", "--get", "mintswarm.remote"])
+                .output()
+                .unwrap();
+            if held.status.code() == Some(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the store task clears the record within the bound");
+}
+
 fn fence() -> wire::CredentialFence {
     wire::CredentialFence {
         job_id: JOB.to_owned(),
@@ -607,6 +783,8 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 #[tokio::test]
 async fn no_credential_token_reaches_the_log_a_debug_or_a_file() {
     let (plane, _tmp, dir, daemon, log) = connected().await;
+    // The store task writes the stores' records; let it settle before the files are read.
+    wait_for_stores(&daemon).await;
     let answers = credential_scenario(&plane, &daemon).await;
 
     let text = log.text();
@@ -621,7 +799,12 @@ async fn no_credential_token_reaches_the_log_a_debug_or_a_file() {
         "{files:?}"
     );
     for file in files {
-        let bytes = std::fs::read(&file).unwrap();
+        // A git lock file may be gone by now.
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => panic!("{}: {error}", file.display()),
+        };
         let found = bytes
             .windows(TOKEN_TEXT.len())
             .any(|window| window == TOKEN_TEXT.as_bytes());

@@ -4,7 +4,7 @@ The runner directory is the directory a runner daemon, `mintswarm-runner run`, o
 
 ## Where it lives
 
-- [`crates/runner/src/exec/git/repo_stores.rs`](../../crates/runner/src/exec/git/repo_stores.rs): `RepoStores`, the store set, with `ensure`, `store_for`, `fetch`, `push_change_branch` and `code_stores`, `derived_key` and `RepoStoreError`.
+- [`crates/runner/src/exec/git/repo_stores.rs`](../../crates/runner/src/exec/git/repo_stores.rs): `RepoStores`, the store set, with `ensure`, `store_for`, `fetch`, `push_change_branch` and `code_stores`, `derived_key`, `RepoStoreError`, and `held_code_stores`, which lists the directory's code stores as `HeldCodeStore`s for `Register` and `Hello`.
 - [`crates/runner/src/exec/git/store.rs`](../../crates/runner/src/exec/git/store.rs): `GitStore::create` and `open`, which make and check one store, and `store_path`.
 - [`crates/runner/src/daemon/repo_stores.rs`](../../crates/runner/src/daemon/repo_stores.rs): `StoreTask`, the daemon's task that rebuilds the set at each adoption and fetches each location's ref.
 - [`crates/runner/src/exec/git/location.rs`](../../crates/runner/src/exec/git/location.rs): `GitLocationReader::through_stores`, which reads a location through the store of its repository.
@@ -26,7 +26,7 @@ When a location's derived key equals a code repository's repo key, ignoring ASCI
 
 ## The owner record
 
-Each store records the repository it holds in the `mintswarm.repository` key of its own config: the folded `host/owner/name`, such as `github.com/acme/config`, or the remote's text when it does not parse. The record holds only the repository, not whether the store was made for a code repository or a location. The store task writes it when it creates a store, and into an existing store that has none.
+Each store records the repository it holds in the `mintswarm.repository` key of its own config: the folded `host/owner/name`, such as `github.com/acme/config`, or the remote's text when it does not parse. The store task writes it when it creates a store, and into an existing store that has none. A code store also records the code repository's remote, as the answer's text, in `mintswarm.remote`, and its work branch in `mintswarm.work-branch`. The store task writes both into each code store of the answer at each adoption, each only when it differs from what is held, and clears both from every other `repos/<key>.git`, a store left alone under another code repository's key included, so a location store never holds them. `Register` and every `Hello` list the stores that hold that record ([runner-protocol.md](runner-protocol.md#session)).
 
 When an existing store is recorded for another repository, one test decides, so that two repositories never share one store, across answers as well as within one:
 
