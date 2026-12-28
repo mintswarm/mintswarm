@@ -2,12 +2,19 @@
 //! work item makes, a writable tree per repository under `repos/<repo-key>/`, and `inputs/`,
 //! `outputs/`, `scratch/`, `harness/` and `tools/`. Removing the root removes all of it.
 //!
+//! Which repositories get a tree is chosen by the item's kind and components ([`item_repos`]):
+//! every repository whose repository file declares one of a design or plan item's components,
+//! and the one repository of an implementation item. [`WorkRoot::create_for_item`] fills each of
+//! those trees in the root's temporary sibling and renames the root into place only when all are
+//! full.
+//!
 //! A tree is filled from a pinned snapshot by [`WorkRoot::clone_tree`], file by file with a
 //! copy-on-write clone where the file system takes one and a copy where it refuses, and moved to
 //! a later commit in place by [`move_tree`], which checks every path it touches before its first
 //! write. [`WorkRoot::empty_tree`] empties a tree again, so that each attempt gets a fresh clone.
 
 pub(super) mod clone;
+pub(super) mod item;
 pub(super) mod move_tree;
 
 use std::ffi::OsStr;
@@ -22,6 +29,7 @@ use super::GitError;
 use super::snapshot::remove_tree;
 
 pub use clone::{CloneMode, CloneReport};
+pub use item::{ItemReposError, ItemRootError, RepoSource, item_repos};
 pub use move_tree::move_tree;
 
 /// The mode of `worktrees/` and of each work root.
@@ -117,6 +125,21 @@ impl WorkRoot {
         name: &WorkName,
         repos: &[RepoKey],
     ) -> Result<WorkRoot, GitError> {
+        let staged = WorkRoot::stage(runner_dir, name, repos)?;
+        staged.finish().inspect_err(|_| {
+            let _ = remove_tree(staged.root.path());
+        })
+    }
+
+    /// Build the work root `name` under `runner_dir` as [`WorkRoot::create`] does, but leave it in
+    /// its temporary sibling: `worktrees/` is created with mode 0700 when missing, an existing
+    /// root is refused, and a failed build removes the temporary. [`Staged::finish`] renames it
+    /// into place.
+    pub(crate) fn stage(
+        runner_dir: &Path,
+        name: &WorkName,
+        repos: &[RepoKey],
+    ) -> Result<Staged, GitError> {
         let parent = runner_dir.join(crate::exec::store::WORKTREES_DIR);
         match DirBuilder::new().mode(PRIVATE_MODE).create(&parent) {
             Ok(()) => {}
@@ -157,18 +180,14 @@ impl WorkRoot {
             .mode(PRIVATE_MODE)
             .create(&temporary)
             .map_err(io(format!("cannot create {}", temporary.display())))?;
-        let built = build(&temporary, repos).and_then(|()| {
-            std::fs::rename(&temporary, &path).map_err(io(format!(
-                "cannot rename {} to {}",
-                temporary.display(),
-                path.display()
-            )))
-        });
-        if let Err(error) = built {
+        if let Err(error) = build(&temporary, repos) {
             let _ = remove_tree(&temporary);
             return Err(error);
         }
-        Ok(WorkRoot { path })
+        Ok(Staged {
+            root: WorkRoot { path: temporary },
+            path,
+        })
     }
 
     /// Remove the work root `name` under `runner_dir` and everything in it, making each directory
@@ -219,6 +238,31 @@ impl WorkRoot {
     /// `tools/`.
     pub fn tools(&self) -> PathBuf {
         self.path.join(TOOLS)
+    }
+}
+
+/// A work root built in its temporary sibling by [`WorkRoot::stage`], not yet in place.
+#[derive(Debug)]
+pub(crate) struct Staged {
+    /// The root at its temporary path, whose trees can be filled before it is renamed.
+    pub(crate) root: WorkRoot,
+    /// The root's final path, `worktrees/<work>`.
+    pub(crate) path: PathBuf,
+}
+
+impl Staged {
+    /// Rename the temporary directory to the root's final path and return the root there. A
+    /// failed rename leaves the temporary for the caller to remove.
+    pub(crate) fn finish(&self) -> Result<WorkRoot, GitError> {
+        let temporary = self.root.path();
+        std::fs::rename(temporary, &self.path).map_err(io(format!(
+            "cannot rename {} to {}",
+            temporary.display(),
+            self.path.display()
+        )))?;
+        Ok(WorkRoot {
+            path: self.path.clone(),
+        })
     }
 }
 
