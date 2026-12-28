@@ -16,15 +16,22 @@ mod snapshot;
 mod store;
 pub(crate) mod tls;
 mod work_root;
+mod work_root_item;
 
 use std::ffi::{OsStr, OsString};
+use std::future::{Future, ready};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use mintswarm_config::LocationReader;
+use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::vcs::{DiffOpts, RefOrId, Remote, RepoPath, RevRange, Vcs};
+use mintswarm_domain::project::Location;
+use mintswarm_domain::vcs::{
+    DiffOpts, EntryKind, Listing, RefOrId, Remote, RepoPath, RevRange, Vcs,
+};
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::{ProbeResult, probe_result};
 use tempfile::TempDir;
@@ -404,6 +411,46 @@ pub(crate) fn write_setup(top: &Path, repo: &str, branch: &str) {
 /// A repository path.
 pub(crate) fn path(bytes: &[u8]) -> RepoPath {
     RepoPath(bytes.to_vec())
+}
+
+/// Runs a load on a runtime of its own.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+/// Files by path, the same at every location and commit, so a path it lists nothing at is absent
+/// everywhere.
+pub(crate) struct MemoryReader(pub(crate) Vec<(String, Vec<u8>)>);
+
+impl LocationReader for MemoryReader {
+    fn read(
+        &self,
+        _: &Location,
+        _: &RevId,
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
+        ready(Ok(self
+            .0
+            .iter()
+            .find(|(name, _)| name.as_bytes() == path.0.as_slice())
+            .map(|(_, bytes)| bytes.clone())))
+    }
+
+    fn list(
+        &self,
+        _: &Location,
+        _: &RevId,
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
+        let entries = self.0.iter().map(|(name, _)| mintswarm_domain::vcs::Entry {
+            path: RepoPath(name.as_bytes().to_vec()),
+            kind: EntryKind::File,
+        });
+        ready(Ok(Listing::of_entries(path, entries)))
+    }
 }
 
 /// Write an executable script.

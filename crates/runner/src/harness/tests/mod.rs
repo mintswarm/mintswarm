@@ -11,16 +11,13 @@ mod recorded;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use std::future::{Future, ready};
-
 use mintswarm_config::{
     CONFIG_FILE, LocationReader, RepoConfig, RepoView, StageDefinitionError, Tier,
     load_project_config, load_project_setup, load_repo_config, parse_stage_definition, parse_yaml,
 };
-use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::project::{Location, ProjectRecord};
-use mintswarm_domain::vcs::{Entry, EntryKind, Listing, RefOrId, Remote, RepoPath, Vcs};
+use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::vcs::{Listing, RefOrId, Remote, RepoPath, Vcs};
 use mintswarm_rules::binding::digest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -30,7 +27,8 @@ use super::render::{
     fragment_text, render, splice,
 };
 use crate::exec::git::tests::{
-    SETUP_LOCATION, fixture_command, git_probe, run_fixture, setup_yaml, text,
+    MemoryReader, SETUP_LOCATION, block_on, fixture_command, git_probe, run_fixture, setup_yaml,
+    text,
 };
 use crate::exec::git::{GitLocationReader, GitStore, store_path};
 
@@ -55,46 +53,6 @@ fn record() -> ProjectRecord {
         .unwrap()
         .into_record()
         .unwrap()
-}
-
-/// Runs a load on a runtime of its own.
-fn block_on<F: Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(future)
-}
-
-/// Files by path, the same at every location and commit, so a path it lists nothing at is absent
-/// everywhere.
-struct MemoryReader(Vec<(String, Vec<u8>)>);
-
-impl LocationReader for MemoryReader {
-    fn read(
-        &self,
-        _: &Location,
-        _: &RevId,
-        path: &RepoPath,
-    ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
-        ready(Ok(self
-            .0
-            .iter()
-            .find(|(name, _)| name.as_bytes() == path.0.as_slice())
-            .map(|(_, bytes)| bytes.clone())))
-    }
-
-    fn list(
-        &self,
-        _: &Location,
-        _: &RevId,
-        path: &RepoPath,
-    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
-        let entries = self.0.iter().map(|(name, _)| Entry {
-            path: RepoPath(name.as_bytes().to_vec()),
-            kind: EntryKind::File,
-        });
-        ready(Ok(Listing::of_entries(path, entries)))
-    }
 }
 
 #[test]
