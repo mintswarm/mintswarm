@@ -4,7 +4,7 @@ The job tools service is the runner's local gRPC service, `JobToolsService` in [
 
 ## Where it lives
 
-- [`crates/runner/src/daemon.rs`](../../crates/runner/src/daemon.rs): `start`, which opens the runner directory, runs the start-up probe before it opens the memory store's clone, opens that clone and the job records, binds the socket and serves the service, `Daemon::shutdown`, `SHUTDOWN_GRACE` and `DaemonError`.
+- [`crates/runner/src/daemon.rs`](../../crates/runner/src/daemon.rs): `start`, which opens the runner directory, runs the start-up probe before it opens the memory store's clone, opens that clone and the job records, binds the socket, spawns the store task that keeps the [runner's stores](runner-layout.md) in step with the session's facts, and serves the service, `Daemon::shutdown`, `SHUTDOWN_GRACE` and `DaemonError`.
 - [`crates/runner/src/daemon/job_tools.rs`](../../crates/runner/src/daemon/job_tools.rs): `JobTools`, the nine methods, the binding metadata, and `ToolsServer`, which binds, serves and removes the socket.
 - [`crates/runner/src/daemon/job_records.rs`](../../crates/runner/src/daemon/job_records.rs): `JobRecords`, the job records and their lock.
 - [`crates/runner/src/memory/save.rs`](../../crates/runner/src/memory/save.rs): `save`, the save path, and `PullRequestHost`, where its pull requests are opened.
@@ -22,7 +22,7 @@ At start the daemon takes the runner directory's lock first, so an entry already
 
 The daemon then binds the socket, sets its mode, and only after that writes its ready line, `mintswarm-runner: running in <dir>`. A client that has read the ready line can connect.
 
-On SIGINT or SIGTERM, `run` stops the server, [the usage poll](runner-protocol.md#the-usage-poll) and the probe timer side by side. It signals them to end and waits at most `SHUTDOWN_GRACE`, 5 seconds, for them together, aborting what is left after that, and removes the socket in both cases. A harness CLI or probe under way is asked to end and killed when it does not, within that grace. It then shuts the runtime down, giving running handlers and their blocking work the same grace, releases the runner directory's lock, and exits with 0. A daemon killed by SIGKILL leaves its socket, and the next start removes it.
+On SIGINT or SIGTERM, `run` aborts the store task and stops the server, [the usage poll](runner-protocol.md#the-usage-poll) and the probe timer side by side. It signals them to end and waits at most `SHUTDOWN_GRACE`, 5 seconds, for them together, aborting what is left after that, and removes the socket in both cases. A harness CLI or probe under way is asked to end and killed when it does not, within that grace. It then shuts the runtime down, giving running handlers and their blocking work the same grace, releases the runner directory's lock, and exits with 0. A daemon killed by SIGKILL leaves its socket, and the next start removes it.
 
 ## The binding metadata
 

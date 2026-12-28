@@ -23,7 +23,11 @@
 //! outbox position on every cycle, with a bearer from the access-token client in a joined one,
 //! heartbeats with the latest limits the polls read and the capabilities' digest, sends a
 //! `CapabilitiesUpdate` when they change, answers credential requests by their `request_id` and
-//! reconnects with backoff, and last serves [`JobTools`] on the socket. The probes and the polls
+//! reconnects with backoff. It then spawns the store task ([`repo_stores::StoreTask`]), which on
+//! each change of the session's facts opens or creates the runner's stores under `repos/` with
+//! the probe's `tool.git` result, fetches each location's ref with an unfenced fetch credential
+//! from the session, and publishes the set ([`Daemon::repo_stores`]), and last serves
+//! [`JobTools`] on the socket. The probes and the polls
 //! run with the environment [`start_with`] is given, the process's for [`start`]. The service's saves open
 //! their pull requests on the runner config's `github.api`, GitHub's API
 //! ([`mintswarm_github::GITHUB_API`]) by default, for the repository the memory store's remote
@@ -42,17 +46,19 @@
 //! blocking task except a memory store fetch, which runs in the clone's own blocking task; the
 //! clone's fetch lock and git's own lock files guard that fetch.
 //!
-//! [`Daemon::shutdown`] stops the server, the usage polls and the probe timer side by side. It
-//! signals them to end, waits at most [`SHUTDOWN_GRACE`] for the serve task, the poll tasks and
-//! the timer task together, aborts what is left after that, and removes the socket. A CLI or
+//! [`Daemon::shutdown`] aborts the store task and stops the server, the usage polls and the probe
+//! timer side by side. It signals them to end, waits at most [`SHUTDOWN_GRACE`] for the serve
+//! task, the poll tasks and the timer task together, aborts what is left after that, and removes
+//! the socket. A CLI or
 //! probe under way is asked to end and killed when it does not, which takes less than the grace.
-//! Dropping the daemon aborts the server, the polls and the timer, which kills such a CLI or
-//! probe at once, and removes the socket as well.
+//! Dropping the daemon aborts the store task, the server, the polls and the timer, which kills
+//! such a CLI or probe at once, and removes the socket as well.
 //!
 //! The daemon writes no journal and no step records, and its log names no token.
 
 pub mod job_records;
 pub mod job_tools;
+pub mod repo_stores;
 pub mod session;
 
 use std::collections::BTreeMap;
@@ -66,7 +72,7 @@ use mintswarm_config::RunnerConfig;
 use mintswarm_domain::facts::catalogue::Harness;
 use tokio::sync::watch;
 
-use crate::exec::git::{GitHostSettings, unknown_git_probe};
+use crate::exec::git::{GitHostSettings, RepoStores, unknown_git_probe};
 use crate::exec::store::Store;
 use crate::harness::usage::{Polls, Setup};
 use crate::memory::save::PullRequestHost;
@@ -76,6 +82,7 @@ use crate::probe::{self, Capabilities, PROBE_INTERVAL, Timer};
 use crate::runner_dir::{self, RunnerDirError, TOOLS_SOCKET};
 use job_records::{JobRecords, RecordError};
 use job_tools::{JobTools, SocketError, ToolsServer};
+use repo_stores::StoreTask;
 use session::{
     Backoff, Credentials, DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP, Session, SessionConfig,
 };
@@ -148,6 +155,8 @@ impl Write for SharedLog {
 #[derive(Debug)]
 pub struct Daemon {
     config: RunnerConfig,
+    // Dropped before the session, which it holds a clone of.
+    stores: StoreTask,
     // Dropped first, so the socket goes before the session and the lock.
     tools: ToolsServer,
     session: Arc<Session>,
@@ -168,17 +177,24 @@ impl Daemon {
         &self.session
     }
 
+    /// A receiver of the runner's stores under `repos/`, as the store task last published them:
+    /// `None` until the first set is built.
+    pub fn repo_stores(&self) -> watch::Receiver<Option<Arc<RepoStores>>> {
+        self.stores.stores()
+    }
+
     /// The job tools socket's path.
     pub fn socket(&self) -> &Path {
         self.tools.path()
     }
 
-    /// Stops the job tools server, the usage polls and the probe timer side by side: signals
-    /// them to end, waits at most [`SHUTDOWN_GRACE`] for the serve task, the poll tasks and the
-    /// timer task together and aborts what is left after that, which stops accepting and kills a
-    /// CLI or probe still running, and removes the socket in both cases. Handlers still running
+    /// Aborts the store task, and stops the job tools server, the usage polls and the probe timer
+    /// side by side: signals them to end, waits at most [`SHUTDOWN_GRACE`] for the serve task,
+    /// the poll tasks and the timer task together and aborts what is left after that, which stops
+    /// accepting and kills a CLI or probe still running, and removes the socket in both cases. Handlers still running
     /// on their connections' tasks end with the runtime.
     pub async fn shutdown(&mut self) {
+        self.stores.abort();
         tokio::join!(
             self.tools.shutdown(SHUTDOWN_GRACE),
             self.polls.shutdown(SHUTDOWN_GRACE),
@@ -240,13 +256,9 @@ pub fn start_with(
         .cloned()
         .unwrap_or_else(unknown_git_probe);
     let held = Arc::new(Mutex::new(store));
-    let clone = StoreClone::open(
-        dir,
-        &git,
-        &GitHostSettings::from_config(&config, dir),
-        log.clone(),
-    )
-    .map_err(DaemonError::MemoryStore)?;
+    let host = GitHostSettings::from_config(&config, dir);
+    let clone =
+        StoreClone::open(dir, &git, &host, log.clone()).map_err(DaemonError::MemoryStore)?;
     let records = JobRecords::open(dir, Arc::clone(&held)).map_err(DaemonError::Records)?;
     let socket = dir.join(TOOLS_SOCKET);
     let listener = ToolsServer::bind(&socket).map_err(DaemonError::Socket)?;
@@ -277,7 +289,8 @@ pub fn start_with(
         publish,
         log.clone(),
     );
-    let session = Arc::new(Session::spawn(session_config, log));
+    let session = Arc::new(Session::spawn(session_config, log.clone()));
+    let stores = StoreTask::spawn(dir.to_path_buf(), git, host, Arc::clone(&session), log);
     let service = JobTools::new(
         Arc::clone(&session),
         Arc::new(clone),
@@ -288,6 +301,7 @@ pub fn start_with(
     let tools = ToolsServer::serve(&socket, listener, service);
     Ok(Daemon {
         config,
+        stores,
         tools,
         session,
         polls,
