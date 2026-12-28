@@ -1317,3 +1317,47 @@ async fn an_answer_to_a_yielded_run_resumes_after_the_other_run() {
     assert!(asking.outcome(sets[1].0).await.is_some());
     assert!(!asking.live(&sets[1].1).await);
 }
+
+#[tokio::test]
+async fn a_blank_message_counts_as_none() {
+    let asking = Asking::new().await;
+    asking.opens(vec![rated("q1")]).await;
+    let rows = asking.rows().await;
+    for blank in ["", "  "] {
+        let refusal = asking
+            .refused(
+                &ann(),
+                Reply {
+                    message: Some(blank.to_owned()),
+                    ..Reply::default()
+                },
+            )
+            .await;
+        assert_eq!(
+            refusal,
+            RespondRefusal::Invalid(vec![ReplyFault {
+                reference: None,
+                kind: FaultKind::EmptyReply
+            }]),
+            "{blank:?}"
+        );
+        assert_eq!(asking.rows().await, rows);
+    }
+    let answer = asking
+        .accepted(
+            &ann(),
+            Reply {
+                entries: vec![answer(1, "q1", &["Option a"], None)],
+                message: Some("  ".to_owned()),
+                run: None,
+            },
+        )
+        .await;
+    assert_eq!(answer.message, None);
+    assert_eq!(
+        asking
+            .count("SELECT count(*) FROM mintswarm.steer_messages")
+            .await,
+        0
+    );
+}

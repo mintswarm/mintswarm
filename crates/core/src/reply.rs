@@ -452,7 +452,7 @@ impl<B: BlobStore> PgReplies<B> {
 
         // The message's run, then the item it needs.
         let mut message_for: Option<Option<RunId>> = None;
-        if reply.message.is_some() {
+        if reply.message_text().is_some() {
             let live = match issue {
                 Some(issue) => live_runs_in(client, project, issue).await?,
                 None => Vec::new(),
@@ -557,7 +557,7 @@ impl<B: BlobStore> PgReplies<B> {
         }
 
         // 6. The message, and the sender's draft.
-        let message = match (&reply.message, message_for) {
+        let message = match (reply.message_text(), message_for) {
             (Some(body), Some(run)) => Some(self.write_message_in(tx, request, body, run).await?),
             _ => None,
         };

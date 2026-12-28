@@ -33,6 +33,16 @@ pub struct Reply {
     pub run: Option<RunId>,
 }
 
+impl Reply {
+    /// The message, when there is one that is not empty or only white space: a blank message
+    /// counts as none, as blank answer text does.
+    pub fn message_text(&self) -> Option<&str> {
+        self.message
+            .as_deref()
+            .filter(|message| !message.trim().is_empty())
+    }
+}
+
 /// One entry of a reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -266,11 +276,11 @@ impl Source {
 }
 
 /// The faults of `reply` that need no question: a repeated reference, `investigate` beside
-/// answers of its set, and a reply with neither an entry nor a message. Each fault is given once,
+/// answers of its set, and a reply with neither an entry nor a message, a blank message counting as none. Each fault is given once,
 /// in the order of the entries.
 pub fn structure_faults(reply: &Reply) -> Vec<ReplyFault> {
     let mut faults = Vec::new();
-    if reply.entries.is_empty() && reply.message.is_none() {
+    if reply.entries.is_empty() && reply.message_text().is_none() {
         faults.push(ReplyFault {
             reference: None,
             kind: FaultKind::EmptyReply,
@@ -361,10 +371,9 @@ pub fn trim(draft: &Reply, sent: &Reply) -> Option<Reply> {
         .filter(|entry| !gone.contains(&entry.reference()))
         .cloned()
         .collect();
-    let (message, run) = if sent.message.is_some() {
-        (None, None)
-    } else {
-        (draft.message.clone(), draft.run.clone())
+    let (message, run) = match (sent.message_text(), draft.message_text()) {
+        (None, Some(message)) => (Some(message.to_owned()), draft.run.clone()),
+        _ => (None, None),
     };
     (!entries.is_empty() || message.is_some()).then_some(Reply {
         entries,

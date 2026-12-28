@@ -397,6 +397,48 @@ mod reply {
     }
 
     #[test]
+    fn a_blank_message_counts_as_none() {
+        for blank in ["", "  ", "\n\t"] {
+            let reply = Reply {
+                message: Some(blank.to_owned()),
+                ..Reply::default()
+            };
+            assert_eq!(reply.message_text(), None, "{blank:?}");
+            assert_eq!(
+                structure_faults(&reply),
+                [ReplyFault {
+                    reference: None,
+                    kind: FaultKind::EmptyReply
+                }],
+                "{blank:?}"
+            );
+            let draft = Reply {
+                entries: vec![answer(1, "q1", &["a"])],
+                message: Some("Kept.".to_owned()),
+                run: None,
+            };
+            let sent = Reply {
+                entries: vec![answer(1, "q1", &["a"])],
+                message: Some(blank.to_owned()),
+                run: None,
+            };
+            assert_eq!(
+                trim(&draft, &sent),
+                Some(Reply {
+                    message: Some("Kept.".to_owned()),
+                    ..Reply::default()
+                }),
+                "a blank message sends none: {blank:?}"
+            );
+        }
+        let message = Reply {
+            message: Some(" Go on. ".to_owned()),
+            ..Reply::default()
+        };
+        assert_eq!(message.message_text(), Some(" Go on. "));
+    }
+
+    #[test]
     fn a_named_live_run_takes_the_message() {
         let live = [run("a"), run("b")];
         assert_eq!(
