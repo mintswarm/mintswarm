@@ -3987,3 +3987,22 @@ terms:
     kind: "project"
     see: ["question set", "assumption"]
     refs: ["docs/architecture/runner-protocol.md"]
+
+  - term: "work root"
+    definition: >-
+      The directory worktrees/<work>/ in the runner directory that holds everything one work
+      item makes: a writable tree per repository under repos/<repo-key>/, and inputs/, outputs/,
+      scratch/, harness/ and tools/. Removing it removes all of that.
+    kind: "project"
+    see: ["runner directory", "repo key", "work item", "snapshot"]
+    refs: ["docs/architecture/runner-layout.md", "crates/runner/src/exec/store/mod.rs"]
+
+  - term: "snapshot"
+    definition: >-
+      A read-only tree of one commit, written from the runner's store under
+      snapshots/<repo-key>/<commit> with no .git, and held in the runner's cache while a clone
+      pins it or while it is the work head.
+    kind: "project"
+    see: ["repo key", "runner directory", "work root"]
+    refs: ["crates/runner/src/exec/git/snapshot.rs"]
+    symbols: ["Snapshots", "Pinned"]
