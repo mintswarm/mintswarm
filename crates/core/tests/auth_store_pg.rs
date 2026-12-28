@@ -9,7 +9,9 @@
 //! the device logins, consumed once, with their sealed code redacted, and a web device login's
 //! user code and verification URL; the pre-sessions' provider, their unlocked read and their
 //! sweep of the used and expired; and the RepoRole cache's entries, fresh by their read time
-//! and invalidated one by one.
+//! and invalidated one by one; and the envoy's grants cache, whose stores yield to a raised
+//! drop epoch, whose refused installations go without raising it, whose drops wait for a store
+//! holding the epoch lock, and whose answers need a fresh repository row and installation row.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::auth_store::{
-    AuthStoreError, Consumed, LINK_LOCK_WAIT, Uniqueness, accepted, actions, bindings,
+    AuthStoreError, Consumed, LINK_LOCK_WAIT, Uniqueness, accepted, actions, app_grants, bindings,
     device_logins, host_confirmations, identities, links, login_tokens, pre_sessions, repo_roles,
     sessions,
 };
@@ -1752,4 +1754,214 @@ async fn the_sweep_deletes_the_device_login_paired_with_a_swept_pre_session() {
     );
     tx.rollback().await.expect("the transaction rolls back");
     assert_eq!(count(&admin, "device_logins").await, 2);
+}
+
+/// An envoy installation `installation` granted issues `write`, covering `repositories`.
+fn filled(installation: u64, repositories: &[&str]) -> app_grants::Filled {
+    app_grants::Filled {
+        grant: app_grants::Grant {
+            installation,
+            app_id: 3003,
+            suspended: false,
+            permissions: [("issues".to_owned(), "write".to_owned())].into(),
+        },
+        repositories: repositories.iter().map(|name| (*name).to_owned()).collect(),
+    }
+}
+
+/// The epoch, read in a transaction of its own.
+async fn grant_epoch(pool: &Pool) -> i64 {
+    let tx = begin(pool).await;
+    let epoch = app_grants::epoch(&tx).await.expect("the epoch reads");
+    tx.rollback().await.expect("the transaction rolls back");
+    epoch
+}
+
+/// The installations covering `repository` read after `since`.
+async fn grants_of(pool: &Pool, repository: &str, since: SystemTime) -> Vec<u64> {
+    let tx = begin(pool).await;
+    let grants = app_grants::for_repository(&tx, repository, since)
+        .await
+        .expect("the grants read");
+    tx.rollback().await.expect("the transaction rolls back");
+    grants.iter().map(|grant| grant.installation).collect()
+}
+
+/// Stores `installations` and `refused` under `read_epoch` at `at`, committed.
+async fn store_grants(
+    pool: &Pool,
+    installations: &[app_grants::Filled],
+    refused: &[u64],
+    read_epoch: i64,
+    at: SystemTime,
+) -> bool {
+    let tx = begin(pool).await;
+    let wrote = app_grants::store(&tx, installations, refused, read_epoch, at)
+        .await
+        .expect("the store runs");
+    tx.commit().await.expect("the transaction commits");
+    wrote
+}
+
+#[tokio::test]
+async fn a_grants_store_with_an_unchanged_epoch_writes_and_reads_back() {
+    let (_db, pool, _admin) = setup().await;
+    let epoch = grant_epoch(&pool).await;
+    assert_eq!(epoch, 0, "the migration seeds the epoch at 0");
+    assert!(store_grants(&pool, &[filled(9001, &["Acme/Widgets"])], &[], epoch, now()).await);
+    let tx = begin(&pool).await;
+    let grants = app_grants::for_repository(&tx, "acme/WIDGETS", at(1_799_999_999))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(grants, vec![filled(9001, &[]).grant]);
+    assert_eq!(grant_epoch(&pool).await, 0, "a store raises nothing");
+}
+
+#[tokio::test]
+async fn a_grants_store_after_a_raised_epoch_writes_nothing() {
+    let (_db, pool, admin) = setup().await;
+    let noted = grant_epoch(&pool).await;
+    let tx = begin(&pool).await;
+    assert!(!app_grants::drop_installation(&tx, 9001).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(grant_epoch(&pool).await, noted + 1);
+    assert!(!store_grants(&pool, &[filled(9001, &["acme/widgets"])], &[], noted, now()).await);
+    assert_eq!(count(&admin, "app_grants").await, 0);
+    assert_eq!(count(&admin, "app_grant_repositories").await, 0);
+}
+
+#[tokio::test]
+async fn refused_installations_are_removed_and_the_epoch_stays() {
+    let (_db, pool, admin) = setup().await;
+    let epoch = grant_epoch(&pool).await;
+    assert!(
+        store_grants(
+            &pool,
+            &[
+                filled(9001, &["acme/widgets"]),
+                filled(9002, &["acme/gadgets"])
+            ],
+            &[],
+            epoch,
+            now(),
+        )
+        .await
+    );
+    assert!(
+        store_grants(
+            &pool,
+            &[filled(9001, &["acme/widgets"])],
+            &[9002],
+            epoch,
+            now()
+        )
+        .await
+    );
+    assert_eq!(grant_epoch(&pool).await, epoch);
+    assert_eq!(count(&admin, "app_grants").await, 1);
+    assert!(grants_of(&pool, "acme/gadgets", at(1)).await.is_empty());
+    assert_eq!(grants_of(&pool, "acme/widgets", at(1)).await, vec![9001]);
+}
+
+#[tokio::test]
+async fn a_drop_waits_for_a_store_holding_the_epoch_lock_and_removes_what_it_wrote() {
+    let (_db, pool, admin) = setup().await;
+    let epoch = grant_epoch(&pool).await;
+    let storing = begin(&pool).await;
+    assert!(
+        app_grants::store(
+            &storing,
+            &[filled(9001, &["acme/widgets"])],
+            &[],
+            epoch,
+            now()
+        )
+        .await
+        .unwrap()
+    );
+    let dropping = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let tx = PgTx::begin(&pool).await.expect("a transaction begins");
+            let dropped = app_grants::drop_installation(&tx, 9001)
+                .await
+                .expect("the drop runs");
+            tx.commit().await.expect("the drop commits");
+            dropped
+        })
+    };
+    // The drop waits on the epoch's row lock while the store holds it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!dropping.is_finished(), "the drop waits for the store");
+    storing.commit().await.expect("the store commits");
+    assert!(dropping.await.expect("the drop task ends"));
+    assert_eq!(count(&admin, "app_grants").await, 0);
+    assert_eq!(count(&admin, "app_grant_repositories").await, 0);
+    assert_eq!(grant_epoch(&pool).await, epoch + 1);
+}
+
+#[tokio::test]
+async fn a_dropped_repository_takes_its_installations_and_raises_the_epoch() {
+    let (_db, pool, admin) = setup().await;
+    let epoch = grant_epoch(&pool).await;
+    assert!(
+        store_grants(
+            &pool,
+            &[
+                filled(9001, &["acme/widgets", "acme/gadgets"]),
+                filled(9002, &["acme/tools"])
+            ],
+            &[],
+            epoch,
+            now(),
+        )
+        .await
+    );
+    let tx = begin(&pool).await;
+    assert!(
+        app_grants::drop_repository(&tx, "ACME/gadgets")
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(grant_epoch(&pool).await, epoch + 1);
+    assert_eq!(count(&admin, "app_grants").await, 1);
+    assert!(grants_of(&pool, "acme/widgets", at(1)).await.is_empty());
+    assert_eq!(grants_of(&pool, "acme/tools", at(1)).await, vec![9002]);
+}
+
+#[tokio::test]
+async fn a_grant_answers_only_with_a_fresh_repository_row_and_a_fresh_installation_row() {
+    let (_db, pool, _admin) = setup().await;
+    let epoch = grant_epoch(&pool).await;
+    let old = at(1_800_000_000);
+    let new = at(1_800_000_600);
+    let since = at(1_800_000_300);
+    // The installation is refilled, but no longer lists gadgets: its row stays old.
+    assert!(
+        store_grants(
+            &pool,
+            &[filled(9001, &["acme/widgets", "acme/gadgets"])],
+            &[],
+            epoch,
+            old,
+        )
+        .await
+    );
+    assert!(store_grants(&pool, &[filled(9001, &["acme/widgets"])], &[], epoch, new).await);
+    assert!(grants_of(&pool, "acme/gadgets", since).await.is_empty());
+    assert_eq!(grants_of(&pool, "acme/widgets", since).await, vec![9001]);
+
+    // The other way round: a fresh repository row of an installation read long ago.
+    let (_db, pool, admin) = setup().await;
+    assert!(store_grants(&pool, &[filled(9002, &["acme/tools"])], &[], epoch, old).await);
+    admin
+        .execute(
+            "UPDATE mintswarm.app_grant_repositories SET read_at = $1",
+            &[&new],
+        )
+        .await
+        .expect("the repository row is updated");
+    assert!(grants_of(&pool, "acme/tools", since).await.is_empty());
 }

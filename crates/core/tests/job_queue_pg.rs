@@ -2700,6 +2700,11 @@ const RUNNER_DIRECTIVES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261227152515_runner_directives.up.sql");
 const RUNNER_DIRECTIVES_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261227152515_runner_directives.down.sql");
+/// The migration that adds the envoy's grants cache.
+const APP_GRANTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261228000051_app_grants.up.sql");
+const APP_GRANTS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261228000051_app_grants.down.sql");
 
 /// The file an operator runs to undo [`PIPELINE_RUNS_UP`], as `docs/architecture/job-queue.md`
 /// says.
@@ -2824,6 +2829,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, APP_GRANTS_DOWN, "the app grants' down migration").await;
     run_migration(
         &admin,
         RUNNER_DIRECTIVES_DOWN,
@@ -3150,6 +3156,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the runner directives' up migration",
     )
     .await;
+    run_migration(&admin, APP_GRANTS_UP, "the app grants' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3825,6 +3832,22 @@ async fn schema_ready_needs_the_runner_directives_table() {
         "the runner directives' up migration",
     )
     .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_app_grants_tables() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, APP_GRANTS_DOWN, "the app grants' down migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, APP_GRANTS_UP, "the app grants' up migration").await;
     queue
         .schema_ready()
         .await

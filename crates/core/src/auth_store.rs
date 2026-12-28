@@ -5,6 +5,7 @@
 //! github login provider's device logins ([`device_logins`]) and the RepoRole cache's entries
 //! ([`repo_roles`]), in the tables of migration `github_login`. Migration `pre_session_provider`
 //! adds a pre-session's login provider and a web device login's user code and verification URL.
+//! Migration `app_grants` adds the envoy's grants cache and its drop epoch ([`app_grants`]).
 //!
 //! - **Transactions.** Every function runs in the caller's [`PgTx`](crate::ext::PgTx), under
 //!   its answer limit, so a GitHub link, its token entry in the SecretStore and the rows written
@@ -45,6 +46,7 @@ use crate::queue::LOCK_WAIT_DEFAULT;
 
 pub mod accepted;
 pub mod actions;
+pub mod app_grants;
 pub mod device_logins;
 pub mod identities;
 pub mod links;
