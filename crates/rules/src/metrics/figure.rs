@@ -15,6 +15,12 @@ pub const NEVER_RECORDED: &str = "never_recorded";
 /// The gap of a contribution whose fact lacks the optional key the figure reads.
 pub const MISSING_KEY: &str = "missing_key";
 
+/// The gap of a time figure whose item depends on an item that has no root yet.
+pub const NO_ROOT: &str = "no_root";
+
+/// The gap of a time figure whose item has no `picked_up` fact.
+pub const NO_PICKUP: &str = "no_pickup";
+
 /// How a figure's value comes from its numerator and denominator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
@@ -31,6 +37,12 @@ pub struct Contribution<'a> {
     pub fact: &'a Fact,
     /// The stage it belongs to, for a figure split by stage.
     pub stage: Option<Stage>,
+    /// The name it belongs to, for a figure split by name: the row's figure is
+    /// `<figure>_<split>`.
+    pub split: Option<String>,
+    /// The instant that places it in a window, in Unix nanoseconds, when the figure's
+    /// attribution takes it from the contribution rather than from the fact.
+    pub at: Option<u64>,
     /// The other facts it rests on, counted in the coverage.
     pub also: Vec<&'a Fact>,
     /// Its part of the numerator, or the gap that leaves it unknown.
@@ -45,6 +57,8 @@ impl<'a> Contribution<'a> {
         Contribution {
             fact,
             stage: None,
+            split: None,
+            at: None,
             also: Vec::new(),
             numerator,
             denominator: 1.0,

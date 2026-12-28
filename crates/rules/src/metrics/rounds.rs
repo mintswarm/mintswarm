@@ -437,7 +437,7 @@ impl Definition for Regressions {
 
 /// One contribution per landed item's root: 1 when a fact `marks` names the item, with those
 /// facts, else 0.
-fn landed<'a>(
+pub(super) fn landed<'a>(
     ledger: &'a Ledger,
     marks: impl Fn(&'a Fact) -> Option<&'a ItemKey>,
 ) -> Vec<Contribution<'a>> {

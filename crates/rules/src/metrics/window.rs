@@ -7,7 +7,9 @@
 //!   to the year of its Thursday, so 2027-01-01 is in `2026-W53`.
 //! - An [`Attribution`] names the fact whose instant places a contribution: a landed item counts
 //!   in the window of its landing, a decision or an intervention in the window it was taken,
-//!   tokens and rounds in the window the run ended, and a tool call in the window it ended.
+//!   tokens and rounds in the window the run ended, a tool call in the window it ended, a
+//!   merged PR in the window of its merge, a confidence score in the window it was scored, and
+//!   a tree of items in the window its last item landed, an instant the contribution carries.
 
 use std::fmt;
 use std::str::FromStr;
@@ -187,6 +189,13 @@ pub enum Attribution {
     RunEnd,
     /// A tool call, at its own end.
     CallEnd,
+    /// A `pr_merged`, at its time.
+    Merge,
+    /// A `confidence_scored`, at its time.
+    Scored,
+    /// A tree's root item, at the instant its contribution carries: the last landing in the
+    /// tree. Without one, the root's end.
+    TreeLanding,
 }
 
 impl Attribution {
@@ -197,6 +206,9 @@ impl Attribution {
             Attribution::Taken => &[FactKind::DecisionTaken, FactKind::Intervention],
             Attribution::RunEnd => &[FactKind::StageRun],
             Attribution::CallEnd => &[FactKind::ToolCall],
+            Attribution::Merge => &[FactKind::PrMerged],
+            Attribution::Scored => &[FactKind::ConfidenceScored],
+            Attribution::TreeLanding => &[FactKind::ItemRoot],
         };
         kinds.contains(&fact.kind()).then(|| fact.instant())
     }
