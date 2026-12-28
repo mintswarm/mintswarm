@@ -4091,3 +4091,44 @@ terms:
       carries no valid result. A second failure ends the attempt as invalid_output.
     kind: "project"
     see: ["harness adapter", "attempt"]
+
+  - term: "decision share"
+    definition: >-
+      The share of pipeline decisions taken by a judge or a rule rather than by a human or a
+      delegated actor, given separately for required and discretionary decisions; mintswarm's
+      headline autonomy figure.
+    kind: "project"
+    see: ["pipeline decision", "figure"]
+    refs: ["docs/architecture/metrics.md#reports"]
+
+  - term: "needed no correction"
+    definition: >-
+      The share of landed work items that had no intervention; an answered question round is a
+      pipeline decision and does not count against it.
+    kind: "project"
+    see: ["intervention", "decision share"]
+    refs: ["docs/architecture/metrics.md#reports"]
+
+  - term: "factory share"
+    definition: >-
+      The share of merged PRs that the factory authored, over all merged PRs.
+    kind: "project"
+    see: ["figure"]
+    refs: ["docs/architecture/metrics.md#reports"]
+
+  - term: "calibration pair"
+    definition: >-
+      A judge's confidence score for a work item paired with what followed it: the verdict of
+      the decision that links to the score, or else the item's next decision of the judge's
+      kind, and a later revert as one more outcome.
+    kind: "project"
+    see: ["band", "assessment"]
+    refs: ["docs/architecture/metrics.md#reports"]
+
+  - term: "pipeline time"
+    definition: >-
+      The time from a work item's picked_up fact, its first dispatch, to its landing, split into
+      stages running, waiting on a human, waiting for a runner and the rest.
+    kind: "project"
+    see: ["stage run", "fact"]
+    refs: ["docs/architecture/metrics.md#reports"]
