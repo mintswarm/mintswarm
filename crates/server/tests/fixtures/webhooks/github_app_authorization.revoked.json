@@ -1,0 +1,24 @@
+{
+  "action": "revoked",
+  "sender": {
+    "avatar_url": "https://avatars.githubusercontent.com/u/1000001?v=4",
+    "events_url": "https://api.github.com/users/person/events{/privacy}",
+    "followers_url": "https://api.github.com/users/person/followers",
+    "following_url": "https://api.github.com/users/person/following{/other_user}",
+    "gists_url": "https://api.github.com/users/person/gists{/gist_id}",
+    "gravatar_id": "",
+    "html_url": "https://github.com/person",
+    "id": 1000001,
+    "login": "person",
+    "node_id": "U_placeholder1000001",
+    "organizations_url": "https://api.github.com/users/person/orgs",
+    "received_events_url": "https://api.github.com/users/person/received_events",
+    "repos_url": "https://api.github.com/users/person/repos",
+    "site_admin": false,
+    "starred_url": "https://api.github.com/users/person/starred{/owner}{/repo}",
+    "subscriptions_url": "https://api.github.com/users/person/subscriptions",
+    "type": "User",
+    "url": "https://api.github.com/users/person",
+    "user_view_type": "public"
+  }
+}
