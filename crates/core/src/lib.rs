@@ -39,6 +39,8 @@
 //! user token (R11), and whether a person is ever offered it. [`availability`] decides each
 //! action's availability for a caller on an item or pull request, with its fallback URLs,
 //! CODEOWNERS ownership at accepted states, the envoy's grants cache and the per-request loader.
+//! [`user_writes`] makes the GitHub writes a person starts with their user token, keeping a user
+//! action record of each.
 //! [`ext`] holds the extension traits, `Tenancy`, `AuthProvider` and `SecretStore`, with their
 //! self-hosted implementations: one tenant, and the encrypted, versioned SecretStore in
 //! Postgres, written in the caller's transaction. [`auth_store`] keeps
@@ -95,5 +97,6 @@ pub mod state_sync;
 pub mod store;
 pub mod testing;
 pub mod tracker;
+pub mod user_writes;
 pub mod warnings;
 pub mod watch;

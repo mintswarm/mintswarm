@@ -12,8 +12,14 @@
 //!   waited for the lock re-reads the version the first committed and makes no GitHub call.
 //! - **The broken-link transition.** [`mark_link_broken`] is the only code that sets a link to
 //!   `refresh_failed`, and appends the identity's `availability.link_changed` in the caller's
-//!   transaction when it changes the link. It serves a refused refresh here; its use for a 401
-//!   on any user-token call is planned (#677).
+//!   transaction when it changes the link. It serves a refused refresh here, and a refresh
+//!   GitHub answers with `incorrect_client_credentials` from a client that holds no client
+//!   secret: a pair GitHub refreshes only with the secret, which a device link replaces, or a
+//!   client GitHub does not accept, which breaks every link at its next refresh until the
+//!   setting is fixed and each person links again; the write path
+//!   ([`user_writes`](crate::user_writes)) calls it for a 401 to a write made with the user
+//!   token. The same answer to a client that holds the secret points to the plane's own
+//!   settings and stays `UNAVAILABLE`.
 //!
 //! A refresh timeout, a lock wait that runs out, or a failed write rolls back, so the stored
 //! refresh token stays. No error, `Debug` output or log carries a token.
@@ -174,6 +180,16 @@ async fn refresh_in(
                 .map_err(|error| store_status(&error))?;
             return Ok(Refreshed::Broken);
         }
+        Err(UserTokenError::IncorrectClientCredentials) if !client.has_client_secret() => {
+            tracing::warn!(
+                identity = %identity.0,
+                "GitHub refused a secretless refresh's client credentials"
+            );
+            mark_link_broken(tx, identity, now)
+                .await
+                .map_err(|error| store_status(&error))?;
+            return Ok(Refreshed::Broken);
+        }
         Err(error) => {
             tracing::warn!(identity = %identity.0, error = %error, "a link's refresh failed");
             return Err(Status::unavailable(
@@ -219,8 +235,9 @@ async fn refresh_in(
 }
 
 /// Sets `identity`'s link to `refresh_failed` in `tx`, the broken-link transition, made when
-/// GitHub refuses the link's refresh, and planned (#677) for a 401 to a call made with its user
-/// token. It is the only code that writes that state.
+/// GitHub refuses the link's refresh, or a secretless one's client credentials, and by the write
+/// path ([`user_writes`](crate::user_writes)) for a 401 to a write made with its user token. It
+/// is the only code that writes that state.
 ///
 /// It takes the link's row lock, which costs nothing when `tx` holds it already, and changes
 /// only an active link: a revoked or missing link is left as it is. When it changes the link it

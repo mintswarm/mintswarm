@@ -39,6 +39,7 @@ use std::sync::Arc;
 use mintswarm_config::{Action, ActionTable, People};
 use mintswarm_domain::auth::ClientKindName;
 use mintswarm_domain::hosting::GitHost;
+use mintswarm_domain::ids::GitHubUserId;
 use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_github::Permissions;
 use mintswarm_proto::auth::v1::{
@@ -151,6 +152,8 @@ pub struct Facts {
     pub link: Option<LinkState>,
     /// The linked GitHub login, the person the trust rows judge.
     pub login: Option<Login>,
+    /// The linked GitHub user id; `None` without a link.
+    pub github_user: Option<GitHubUserId>,
     /// The caller's role on the repository; `None` when it was not read.
     pub role: Option<RepoRole>,
     /// The project's `tracker.actions`; `None` when its settings have not loaded.
@@ -177,6 +180,7 @@ impl fmt::Debug for Facts {
             .field("act_as_user", &self.act_as_user)
             .field("link", &self.link)
             .field("login", &self.login)
+            .field("github_user", &self.github_user)
             .field("role", &self.role)
             .field("trust", &self.trust)
             .field("grants", &self.grants)
@@ -202,6 +206,7 @@ impl Facts {
             act_as_user,
             link: None,
             login: None,
+            github_user: None,
             role: None,
             trust: None,
             grants: None,

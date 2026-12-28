@@ -5,8 +5,9 @@
 //! call, a refresh timeout and a lock wait that runs out answering `UNAVAILABLE` with the stored
 //! refresh token kept, the admitting organisation's membership re-read with the new token, in
 //! one attempt cut off after the refresh timeout, a caller that waited for the lock refused once
-//! its session was ended, the provider's client refreshing without the client secret, and a
-//! non-interactive session refused. The broken-link transition appends one
+//! its session was ended, the provider's client refreshing without the client secret, a
+//! secretless refresh whose client credentials GitHub refuses breaking the link while the same
+//! answer with the secret stays `UNAVAILABLE`, and a non-interactive session refused. The broken-link transition appends one
 //! `availability.link_changed`, and a call on a link already broken appends none. No real
 //! credential or network is used.
 //!
@@ -970,6 +971,53 @@ async fn without_the_client_secret_the_provider_client_refreshes() {
     assert!(
         !refreshes[0].body.contains("client_secret"),
         "the provider's client sends no secret"
+    );
+}
+
+/// GitHub's answer to a refresh whose client credentials it does not accept.
+fn incorrect_client_credentials() -> &'static str {
+    r#"{"error":"incorrect_client_credentials","error_description":"described","error_uri":"https://docs.github.com"}"#
+}
+
+#[tokio::test]
+async fn a_secretless_refresh_with_incorrect_client_credentials_breaks_the_link() {
+    let world = setup(Options {
+        code_client: CodeClient::Absent,
+        ..Options::default()
+    })
+    .await;
+    let token = world.login(user_token::ACCESS_TOKEN).await;
+    let identity = world.identity_of(&token).await;
+    world.near_expiry();
+    world.github.reply(200, incorrect_client_credentials());
+    assert_code(world.user_token(&token).await, Code::FailedPrecondition);
+    assert_eq!(world.refreshes(), 1);
+    assert_eq!(
+        world.link_state(&identity).await,
+        "LINK_STATE_REFRESH_FAILED"
+    );
+    assert_eq!(
+        world.link_events().await,
+        vec![identity.clone(), identity.clone()],
+        "the login's, then the broken-link transition's"
+    );
+    assert!(!world.revoked(&token).await);
+}
+
+#[tokio::test]
+async fn incorrect_client_credentials_with_the_secret_is_unavailable_and_keeps_the_link() {
+    let world = setup(Options::default()).await;
+    let token = world.login(user_token::ACCESS_TOKEN).await;
+    let identity = world.identity_of(&token).await;
+    world.near_expiry();
+    world.github.reply(200, incorrect_client_credentials());
+    assert_code(world.user_token(&token).await, Code::Unavailable);
+    assert_eq!(world.refreshes(), 1);
+    assert_eq!(world.link_state(&identity).await, "LINK_STATE_ACTIVE");
+    assert_eq!(
+        world.link_events().await,
+        vec![identity.clone()],
+        "only the login's"
     );
 }
 
