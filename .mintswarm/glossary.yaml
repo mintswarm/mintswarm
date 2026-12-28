@@ -4252,11 +4252,13 @@ terms:
       A project's table of its trackers by tracker key, built from its project record, each with
       its role and, where one was built, its handle: a source handle for any tracker with one,
       the write-capable tracker for a tracking tracker's key, and the source write refusal for a
-      source tracker's key.
+      source tracker's key. Its module, handles.rs, holds the only builders of write-capable
+      trackers and keeper clients, and every handle it gives passes its written text through the
+      neutraliser.
     kind: "project"
     see: ["source handle", "source write refusal", "tracker key", "project record"]
     refs: ["docs/architecture/projects.md"]
-    symbols: ["TrackerHandles", "TrackingError"]
+    symbols: ["TrackerHandles", "TrackingError", "RegistryKey"]
 
   - term: "source write refusal"
     definition: >-
@@ -4288,9 +4290,9 @@ terms:
 
   - term: "record options"
     definition: >-
-      The options --config and --project-setup, exactly one of which the keeper's assign,
-      release and comment commands take: the project records the command resolves its repository
-      against, from the plane's config and its store, or from one project setup file.
+      The options --config and --project-setup, exactly one of which every keeper command takes:
+      the project records the command resolves its repository against, from the plane's config
+      and its store, or from one project setup file.
     kind: "project"
     see: ["project record", "project setup file", "handle registry"]
     refs: ["crates/server/README.md"]
