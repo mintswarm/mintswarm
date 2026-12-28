@@ -37,9 +37,10 @@ use mintswarm_proto::watch::v1::{
     subscribe_request, subscribe_response,
 };
 use mintswarm_server::serve::{
-    ApiListener, GitHubLoginError, Keeper, Lost, Report, ServeError, ServeSettings, app_key_roles,
-    build_keeper, check_development_runner, check_github_login, development_listen, github_login,
-    host, host_when_open, load_keeper, needs_keeper, router, routes, run, spawn_trust,
+    ApiListener, GitHubLoginError, IngestHooks, Keeper, Lost, Report, ServeError, ServeSettings,
+    app_key_roles, build_keeper, check_development_runner, check_github_login, development_listen,
+    github_login, host, host_when_open, load_keeper, needs_keeper, router, routes, run,
+    spawn_trust,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
@@ -651,7 +652,7 @@ async fn a_close_before_the_store_opens_reports_the_queue_as_undrained() {
         deliveries,
         ApiListener::watch_only(listener),
         retention(),
-        None,
+        IngestHooks::default(),
         collect(&reports),
     ));
     let body = br#"{"zen":"Keep it simple."}"#;

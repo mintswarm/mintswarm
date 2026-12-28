@@ -17,7 +17,10 @@
 //! draft over gRPC and over HTTP JSON, which is refused with its findings. A fifth hosts the
 //! same services with a token login provider and shows, over gRPC on the bound socket, that
 //! `AuthService`'s `ListProviders` answers without a session and its `GetSession` without one is
-//! `UNAUTHENTICATED`, as are the watch's `GetServerInfo`, `ListWatchEvents` and `Subscribe`.
+//! `UNAUTHENTICATED`, as are the watch's `GetServerInfo`, `ListWatchEvents` and `Subscribe`. A
+//! sixth fills the DAG, hosts the same services with the availability loader on, and gets an
+//! item and a pull request over gRPC and over HTTP JSON with the same Bearer token, for a token
+//! login's session and an unlinked github session, which answer the same non-empty availability.
 
 use std::process::{Command, Stdio};
 
@@ -58,16 +61,23 @@ mod pg_tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use mintswarm_config::{
-        ActionTable, PLANNING, ProviderKind, ProviderSettings, REQUIRED_OPTIONS, StateOption,
-        StateSettings, StatusMode, Trust,
+        ActionTable, GitHubAdmission, PLANNING, ProviderKind, ProviderSettings, REQUIRED_OPTIONS,
+        StateOption, StateSettings, StatusMode, Trust,
     };
+    use mintswarm_core::auth_service::repo_roles::{RepoRoleCache, RoleRead, RoleReader};
+    use mintswarm_core::auth_service::{GitHubLogin, system_clock};
+    use mintswarm_core::auth_store::{identities, login_tokens, sessions};
+    use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
+    use mintswarm_core::availability::never_confirm;
+    use mintswarm_core::availability::ownership::NoAcceptedState;
     use mintswarm_core::executor::reconcile::pull::{ReconcilePull, reconcile_pull_job};
     use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
     use mintswarm_core::executor::replan::Replan;
     use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, Timings};
+    use mintswarm_core::ext::PgTx;
     use mintswarm_core::intake::KeeperFilers;
     use mintswarm_core::item_dag::PgItemDag;
     use mintswarm_core::item_dag::trigger::reconcile_job;
@@ -82,28 +92,37 @@ mod pg_tests {
         AdmissionSettings, ITEM_CHANGED_KIND, MemoryWatchLog, PULL_CHANGED_KIND, ProjectAdmission,
         ProjectSenders, Retention, Senders,
     };
-    use mintswarm_domain::auth::SessionLimits;
+    use mintswarm_domain::auth::{
+        ClientKindName, GitHubSessionFacts, Identity, LoginToken, Session, SessionLimits, TokenHash,
+    };
     use mintswarm_domain::field::FieldSource;
     use mintswarm_domain::hosting::GitHost;
-    use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, ProviderId, RevId};
+    use mintswarm_domain::ids::{
+        GitHubUserId, IdentityId, IssueNumber, PrNumber, ProjectId, ProviderId, RevId, SessionId,
+    };
     use mintswarm_domain::item_dag::ItemKey;
     use mintswarm_domain::item_dag::pull::PullKey;
     use mintswarm_domain::tracker::{
-        Dependency, Direction, Issue, IssueType, Kinds, Login, PullDetail,
+        Dependency, Direction, Issue, IssueType, Kinds, Login, PullDetail, RepoRole,
     };
     use mintswarm_domain::vcs::BranchName;
-    use mintswarm_github::RetryPolicy;
+    use mintswarm_github::{RetryPolicy, UserTokenClient};
     use mintswarm_proto::auth::v1::auth_service_client::AuthServiceClient;
-    use mintswarm_proto::auth::v1::{GetSessionRequest, ListProvidersRequest};
+    use mintswarm_proto::auth::v1::complete_login_request::Credentials;
+    use mintswarm_proto::auth::v1::{
+        AvailabilityReason, AvailabilityState, ClientKind, CompleteLoginRequest, GetSessionRequest,
+        ListProvidersRequest,
+    };
+    use mintswarm_proto::common::v1::Secret as ProtoSecret;
     use mintswarm_proto::control::v1::control_service_client::ControlServiceClient;
     use mintswarm_proto::control::v1::intake_service_client::IntakeServiceClient;
     use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
     use mintswarm_proto::control::v1::{
-        AcknowledgeDirectiveRequest, DirectiveState, DraftTicketRequest, GetItemRequest, Item,
-        ListItemsRequest, ListItemsResponse, ListPullsRequest, ListPullsResponse, PullPhase,
-        ReleaseDirectiveResponse, RenewDirectivesResponse, SearchTicketsRequest,
-        SearchTicketsResponse, SubmitTicketRequest, TicketDraft, ValidateTicketResponse,
-        lease_state,
+        AcknowledgeDirectiveRequest, DirectiveState, DraftTicketRequest, GetItemRequest,
+        GetPullRequest, Item, ListItemsRequest, ListItemsResponse, ListPullsRequest,
+        ListPullsResponse, Pull, PullPhase, ReleaseDirectiveResponse, RenewDirectivesResponse,
+        SearchTicketsRequest, SearchTicketsResponse, SubmitTicketRequest, TicketDraft,
+        ValidateTicketResponse, lease_state,
     };
     use mintswarm_proto::job::kind::Kind;
     use mintswarm_proto::job::queue::{
@@ -1232,6 +1251,305 @@ mod pg_tests {
             "the three writes record the client, and the validation and the searches nothing"
         );
 
+        receiver.close_queue();
+        tokio::time::timeout(DEADLINE, hosted)
+            .await
+            .expect("the host stops in time")
+            .expect("the host task ends")
+            .expect("the host stops cleanly");
+    }
+
+    /// The sessions criterion 10's test reads with: a token login named `ci` and an unlinked
+    /// github session of [`MAINTAINER`], whose Bearer token is answered.
+    const CI_TOKEN: &str = "a-static-token-for-the-availability-test";
+    const UNLINKED_TOKEN: &str = "an-unlinked-github-session-token";
+
+    async fn availability_sessions(queue: &PgJobQueue) {
+        let now = SystemTime::now();
+        let tx = PgTx::begin(queue.pool()).await.expect("a transaction");
+        login_tokens::insert(
+            &tx,
+            &LoginToken {
+                name: "ci".to_owned(),
+                provider: ProviderId("token".to_owned()),
+                token_hash: TokenHash::of(CI_TOKEN.as_bytes()),
+                created_at: now,
+                expires_at: now + Duration::from_secs(86_400),
+                revoked_at: None,
+            },
+        )
+        .await
+        .expect("the login token is stored");
+        identities::insert(
+            &tx,
+            &Identity {
+                id: IdentityId("unlinked".to_owned()),
+                display_name: MAINTAINER.to_owned(),
+                created_at: now,
+                disabled: false,
+            },
+        )
+        .await
+        .expect("the identity is stored");
+        sessions::insert(
+            &tx,
+            &Session {
+                id: SessionId("session-unlinked".to_owned()),
+                token_hash: TokenHash::of(UNLINKED_TOKEN.as_bytes()),
+                identity: IdentityId("unlinked".to_owned()),
+                provider: ProviderId("github".to_owned()),
+                client_kind: ClientKindName("CLIENT_KIND_WEB".to_owned()),
+                host: None,
+                created_at: now,
+                last_seen: now,
+                idle_limit: Duration::from_secs(86_400),
+                absolute_expiry: now + Duration::from_secs(7 * 86_400),
+                revoked_at: None,
+                login_fresh_at: Some(now),
+                admin_window_at: None,
+                admin_purpose: None,
+                admitted_at: Some(now),
+                interactive: true,
+                github: Some(GitHubSessionFacts {
+                    user: GitHubUserId(1_001),
+                    login: MAINTAINER.to_owned(),
+                    organisation: None,
+                }),
+            },
+        )
+        .await
+        .expect("the session is stored");
+        tx.commit().await.expect("the sessions commit");
+    }
+
+    /// A role reader that gives every person `admin`; criterion 10's test never reads a role.
+    struct Admins;
+
+    impl RoleReader for Admins {
+        fn read_role<'a>(
+            &'a self,
+            _repository: &'a str,
+            _login: &'a Login,
+            _user: &'a GitHubUserId,
+        ) -> RoleRead<'a> {
+            Box::pin(async { Ok(RepoRole::Admin) })
+        }
+    }
+
+    /// The github login provider's clients, at an address nothing listens on.
+    fn github_login(queue: &PgJobQueue) -> GitHubLogin {
+        GitHubLogin {
+            users: Arc::new(
+                UserTokenClient::new("http://127.0.0.1:9", "http://127.0.0.1:9", "Iv23liTest")
+                    .expect("the client builds"),
+            ),
+            roles: RepoRoleCache::new(
+                queue.pool().clone(),
+                Arc::new(Admins),
+                vec![REPO.to_owned()],
+                system_clock(),
+            ),
+        }
+    }
+
+    /// Item [`BLOCKED`] and pull request [`PULL`] over gRPC with `token` as the Bearer token.
+    async fn availability_over_grpc(addr: SocketAddr, token: &str) -> (Item, Pull) {
+        let mut client = grpc(addr).await;
+        let bearer: tonic::metadata::MetadataValue<_> =
+            format!("Bearer {token}").parse().expect("a header value");
+        let mut request = tonic::Request::new(GetItemRequest {
+            project: PROJECT.to_owned(),
+            number: BLOCKED,
+            view: 0,
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", bearer.clone());
+        let item = client
+            .get_item(request)
+            .await
+            .expect("GetItem is answered")
+            .into_inner();
+        let (owner, repo) = REPO.split_once('/').expect("owner/name");
+        let mut request = tonic::Request::new(GetPullRequest {
+            project: PROJECT.to_owned(),
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            number: PULL,
+        });
+        request.metadata_mut().insert("authorization", bearer);
+        let pull = client
+            .get_pull(request)
+            .await
+            .expect("GetPull is answered")
+            .into_inner();
+        (item, pull)
+    }
+
+    /// `GET path` over HTTP JSON with `token` as the Bearer token, decoded as `name`.
+    async fn http_with_bearer(
+        addr: SocketAddr,
+        path: &str,
+        name: &str,
+        token: &str,
+    ) -> DynamicMessage {
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}{path}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("the API listener answers HTTP");
+        let status = response.status().as_u16();
+        let body = response.text().await.expect("a body");
+        assert_eq!(status, 200, "GET {path}: {body}");
+        let descriptor = mintswarm_proto::descriptor_pool()
+            .expect("the descriptors decode")
+            .get_message_by_name(&format!("mintswarm.control.v1.{name}"))
+            .expect("a Control API message");
+        let mut json = serde_json::Deserializer::from_str(&body);
+        DynamicMessage::deserialize(descriptor, &mut json).expect("ProtoJSON")
+    }
+
+    /// The same two reads over HTTP JSON.
+    async fn availability_over_http(addr: SocketAddr, token: &str) -> (Item, Pull) {
+        let item = http_with_bearer(
+            addr,
+            &format!("/v1/projects/{PROJECT}/items/{BLOCKED}"),
+            "Item",
+            token,
+        )
+        .await;
+        let pull = http_with_bearer(
+            addr,
+            &format!("/v1/projects/{PROJECT}/pulls/{REPO}/{PULL}"),
+            "Pull",
+            token,
+        )
+        .await;
+        (
+            item.transcode_to().expect("an Item"),
+            pull.transcode_to().expect("a Pull"),
+        )
+    }
+
+    /// Criterion 10: `GetItem` and `GetPull` over gRPC and over HTTP JSON, with the same
+    /// Bearer token, answer the same non-empty availability: a token session's hidden for every
+    /// action, and an unlinked session's every write opened on GitHub.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn availability_is_the_same_over_grpc_and_http_json() {
+        let db = database().await;
+        let (admission, senders) = admission_and_senders();
+        fill(&db, tracker(), &admission, &senders).await;
+        let queue = queue_on(&db).await;
+        availability_sessions(&queue).await;
+        let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("bound");
+        let providers = BTreeMap::from([
+            (
+                ProviderId("token".to_owned()),
+                ProviderSettings {
+                    kind: ProviderKind::Token,
+                    session_limits: SessionLimits::default(),
+                },
+            ),
+            (
+                ProviderId("github".to_owned()),
+                ProviderSettings {
+                    kind: ProviderKind::GitHub(GitHubAdmission {
+                        organisations: Vec::new(),
+                        logins: vec![MAINTAINER.to_owned()],
+                        role: None,
+                    }),
+                    session_limits: SessionLimits::default(),
+                },
+            ),
+        ]);
+        let services = async move {
+            let pool = queue.pool().clone();
+            let github = github_login(&queue);
+            let mut services = api_services(
+                queue,
+                admission,
+                GitHost::default(),
+                no_filers(),
+                &providers,
+                Some(github),
+            );
+            let availability = Availability::new(AvailabilityParts::of(
+                pool,
+                &services.auth,
+                AvailabilityRest {
+                    grants: None,
+                    act_as_user: true,
+                    accepted: Arc::new(NoAcceptedState),
+                    codeowners: BTreeMap::new(),
+                    confirm: never_confirm(),
+                    git: GitHost::default(),
+                },
+            ));
+            services.observe = services.observe.with_availability(Arc::new(availability));
+            services
+        };
+        let hosted = tokio::spawn(host(
+            Arc::new(MemoryWatchLog::new()),
+            senders,
+            deliveries,
+            ApiListener::with_api(listener, services),
+            Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
+            None,
+            |_| {},
+        ));
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        let ci = AuthServiceClient::new(channel)
+            .complete_login(CompleteLoginRequest {
+                provider: "token".to_owned(),
+                client_kind: ClientKind::Cli as i32,
+                host: "ci".to_owned(),
+                credentials: Some(Credentials::Token(ProtoSecret {
+                    value: CI_TOKEN.to_owned(),
+                })),
+            })
+            .await
+            .expect("the token login opens a session")
+            .into_inner()
+            .session
+            .and_then(|grant| grant.token)
+            .expect("the grant carries its token")
+            .value;
+        let expected = [
+            (
+                ci.as_str(),
+                AvailabilityState::Hidden,
+                AvailabilityReason::NonInteractiveSession,
+            ),
+            (
+                UNLINKED_TOKEN,
+                AvailabilityState::OpenOnGithub,
+                AvailabilityReason::NoLink,
+            ),
+        ];
+        for (token, state, reason) in expected {
+            let (grpc_item, grpc_pull) = availability_over_grpc(addr, token).await;
+            let (http_item, http_pull) = availability_over_http(addr, token).await;
+            assert_eq!(http_item.availability, grpc_item.availability);
+            assert_eq!(http_pull.availability, grpc_pull.availability);
+            for list in [&grpc_item.availability, &grpc_pull.availability] {
+                assert!(!list.is_empty(), "{token}");
+                for availability in list {
+                    assert_eq!(availability.state, state as i32, "{availability:?}");
+                    assert_eq!(availability.reason, reason as i32, "{availability:?}");
+                }
+            }
+        }
         receiver.close_queue();
         tokio::time::timeout(DEADLINE, hosted)
             .await
