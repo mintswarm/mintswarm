@@ -69,6 +69,7 @@ pub(super) fn default_stage_job(job_id: &str, attempt_id: &str) -> StageJob {
         inputs: Vec::new(),
         policy_sha256: FAKE_POLICY_SHA256.to_owned(),
         item_rules: Vec::new(),
+        tracker: None,
     }
 }
 
