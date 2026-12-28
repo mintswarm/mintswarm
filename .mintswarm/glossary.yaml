@@ -746,9 +746,9 @@ terms:
   - term: "tracker key"
     definition: >-
       A tracker's key within its project, one path component like a repo key, which names the
-      tracker's settings file and the project's decision tracker.
+      tracker in the project record and as the project's decision tracker.
     kind: "project"
-    see: ["tracker"]
+    see: ["tracker", "tracker mapping"]
     refs: ["crates/domain/src/ids.rs"]
     symbols: ["TrackerKey"]
 
@@ -4187,3 +4187,33 @@ terms:
     kind: "project"
     see: ["human call", "event wait", "timeout step"]
     refs: ["docs/architecture/pipeline-engine.md#timeouts"]
+
+  - term: "tracker binding"
+    definition: >-
+      The tracker a stage or step job works against, as the job carries it: the tracker key, the
+      mapping name and, for each field the mapping names, its field mode and, when that is
+      field, the field's resolved id. The rest of the mapping is read at the item's settings
+      commit.
+    kind: "project"
+    see: ["tracker key", "tracker mapping", "field mode", "pin"]
+    refs: ["docs/architecture/runner-protocol.md#work"]
+    symbols: ["TrackerBinding", "FieldBinding"]
+
+  - term: "tracker mapping"
+    definition: >-
+      A named factory setting kept at the settings location as mappings/<mapping-name>.yaml,
+      holding how a tracker's kinds, components, states, verdicts, short title and fields are
+      read and written. Each tracker in the project record names the mapping it uses.
+    kind: "project"
+    see: ["tracker", "field role"]
+    refs: ["docs/architecture/project-trackers.md#the-mapping-document"]
+    symbols: ["TrackerMapping", "MappingName"]
+
+  - term: "field mode"
+    definition: >-
+      How a tracker holds a mapped field: field, as a tracker field whose id the plane resolves
+      from its name, or labels, as one label per option following a pattern, with no id.
+    kind: "project"
+    see: ["tracker mapping", "field role"]
+    refs: ["crates/domain/src/field.rs"]
+    symbols: ["FieldSource"]
