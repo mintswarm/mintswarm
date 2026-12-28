@@ -4167,3 +4167,13 @@ terms:
     kind: "project"
     see: ["attempt", "attempt supervisor"]
     refs: ["crates/runner/src/exec/store/schema.rs"]
+
+  - term: "create probe"
+    definition: >-
+      The read a create of tracker content sends after an attempt that may have landed, before
+      any further attempt, which answers landed with the content it found, not landed, or cannot
+      tell, so that a create is never sent twice.
+    kind: "project"
+    not: ["capability probe"]
+    refs: ["crates/github/src/retry.rs", "crates/github/src/writes.rs"]
+    symbols: ["Probe", "Landing"]
