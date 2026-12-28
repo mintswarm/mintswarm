@@ -7,10 +7,10 @@
 //! the project the event's repository routes to through the
 //! [`ProjectRoutes`](crate::projects::ProjectRoutes), with each project's trust that
 //! [`trust_loop`] loads from its first code repository's work branch. [`Ingest`] drops an event
-//! from a repository no project names. A `github_app_authorization` `revoked` delivery to the
-//! sign-in App's path ([`Ingest::ingest_from`]) awaits its [`AuthorisationRevoked`] hook, which
-//! revokes the sender's GitHub link. The same load fills the project's [`AdmissionSettings`] in a [`ProjectAdmission`],
-//! whose lookup is [`AdmissionLookup::NotLoaded`] until then.
+//! from a repository no project names. The same load fills the project's [`AdmissionSettings`] in a [`ProjectAdmission`],
+//! whose lookup is [`AdmissionLookup::NotLoaded`] until then. A `github_app_authorization`
+//! `revoked` delivery to the sign-in App's path ([`Ingest::ingest_from`]) awaits its
+//! [`AuthorisationRevoked`] hook, which revokes the sender's GitHub link.
 //!
 //! [`merge_refused::event`] turns a merge refusal the keeper posted into a `plane.merge_refused`
 //! plane event, which the keeper's evaluation appends through an [`appender`]'s
