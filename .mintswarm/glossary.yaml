@@ -4443,3 +4443,21 @@ terms:
     see: ["admission", "intake trust", "settings-only read", "definitions-only read"]
     refs: ["crates/core/src/watch/trust.rs"]
     symbols: ["AdmissionSettings", "ProjectAdmission"]
+
+  - term: "source reference"
+    definition: >-
+      A reference in a text the factory writes that GitHub would link to an item of a source
+      tracker: owner/repo#N or an issue or pull URL naming a source repository, or a bare #N or
+      GH-N where bare numbers resolve to a source.
+    kind: "project"
+    see: ["source tracker", "neutraliser"]
+    refs: ["crates/domain/src/source_ref.rs"]
+
+  - term: "neutraliser"
+    definition: >-
+      The domain function that finds the source references in a text the factory is about to
+      write and rewrites them by the rule of the text's surface, into code spans or a removal
+      marker, so that no write links to a source tracker.
+    kind: "project"
+    see: ["source reference", "source tracker"]
+    refs: ["crates/domain/src/source_ref.rs"]
