@@ -1,5 +1,6 @@
 //! `mintswarm-server check`: the live checks of the plane's own files, each reading only the
-//! file it is given. [`run`] checks a repository config's state names against the state rule, a
+//! file it is given, but for the project setup check, which also reads the config and the keeper
+//! manifest. [`run`] checks a repository config's state names against the state rule, a
 //! keeper App manifest's subscriptions against [`KEEPER_SUBSCRIBED`], the authentication doc
 //! against the `mintswarm.auth.v1` contract, the metrics doc's journal line against the OTLP
 //! codec, a stage-result schema file, a directory of frontmatter schemas, a directory of
