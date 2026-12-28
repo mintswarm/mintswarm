@@ -336,8 +336,9 @@ impl RepoRoleCache {
             .map_err(|error| RefreshError::Store(AuthStoreError::Tx(error)))?;
         let cached =
             repo_roles::fresh_for_user(&tx, user, std::slice::from_ref(&repository), since).await;
-        // A read-only transaction: a failed rollback closes the connection, and nothing is lost.
-        let _ = tx.rollback().await;
+        if let Err(error) = tx.rollback().await {
+            tracing::warn!(error = %error, "a role read's transaction did not roll back");
+        }
         if let Some((_, role)) = cached.map_err(RefreshError::Store)?.into_iter().next() {
             return Ok(role);
         }

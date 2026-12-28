@@ -72,7 +72,15 @@
 //!
 //! An item's lifecycle state is its `msw-state` as read, source `TRACKER`, and its components
 //! come from its labels under the project's `tracker.components` pattern, none while the
-//! project's settings have not loaded. The service implements the generated `ObserveService`
+//! project's settings have not loaded.
+//!
+//! With [`ObserveService::with_availability`], `GetItem`, `ListItems`, `GetPull` and `ListPulls`
+//! run the session check when the request carries `authorization`, and fill each item's and
+//! pull's `availability` for that caller from [`crate::availability`], loading the facts once
+//! per repository of the answer. Without the header, with a session the check refuses, or when
+//! an input cannot be read, the read is served all the same with the lists empty, which the
+//! contract reads as not evaluated. The session check here only fills availability: every read
+//! is served with or without a session. The service implements the generated `ObserveService`
 //! trait by forwarding each RPC to its handler; `serve` hosts it.
 
 mod budget;
@@ -82,10 +90,12 @@ mod warnings;
 
 pub use page_token::{TIMESTAMPTZ_MAX_MICROS, TIMESTAMPTZ_MIN_MICROS};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use mintswarm_config::ActionTable;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ConsoleSessionId, IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullState, reconcile_pull_target};
@@ -99,9 +109,14 @@ use mintswarm_proto::job::planner::executor_of;
 use mintswarm_proto::job::queue::{Holder, JobScope, RetrySettings};
 use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus};
 use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_rules::approver::IssueOwner;
+use tonic::metadata::MetadataMap;
 use tonic::{Code, Request, Response, Status};
 use tonic_types::{ErrorDetails, StatusExt};
 
+use crate::auth_service::Caller;
+use crate::availability::load::Availability;
+use crate::availability::{Facts, ITEM_ACTIONS, PULL_ACTIONS, Target, decide_all};
 use crate::executor::Timings;
 use crate::item_dag::{
     ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ListedItem, ListedPull, NodeRef,
@@ -135,6 +150,7 @@ pub struct ObserveService<D, Q> {
     admission: ProjectAdmission,
     git: GitHost,
     liveness: Duration,
+    availability: Option<Arc<Availability>>,
 }
 
 /// A `ListJobs` request's filters, checked: AND across fields, OR within one.
@@ -745,6 +761,118 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             admission,
             git,
             liveness: Timings::default().lease,
+            availability: None,
+        }
+    }
+
+    /// The service filling the availability of the items and pulls it serves to a caller with a
+    /// session, from `availability`.
+    #[must_use]
+    pub fn with_availability(mut self, availability: Arc<Availability>) -> Self {
+        self.availability = Some(availability);
+        self
+    }
+
+    /// The caller of a request with `metadata`, when the service fills availability and the
+    /// session check admits it.
+    async fn availability_caller(&self, metadata: &MetadataMap) -> Option<(&Availability, Caller)> {
+        let availability = self.availability.as_deref()?;
+        let caller = availability.caller(metadata).await?;
+        Some((availability, caller))
+    }
+
+    /// The project's `tracker.actions`, when its settings have loaded.
+    fn trust(&self, project: &ProjectId) -> Option<ActionTable> {
+        match self.admission.get(project) {
+            AdmissionLookup::Loaded(settings) => Some(settings.actions.clone()),
+            AdmissionLookup::NotLoaded => None,
+        }
+    }
+
+    /// Fills the availability of `items`, served from `listed` in the same order, for the
+    /// caller of `metadata`.
+    async fn fill_items(
+        &self,
+        metadata: &MetadataMap,
+        project: &ProjectId,
+        listed: &[&ListedItem],
+        items: &mut [pb::Item],
+    ) {
+        let Some((availability, caller)) = self.availability_caller(metadata).await else {
+            return;
+        };
+        let trust = self.trust(project);
+        let mut loaded: BTreeMap<String, Option<Facts>> = BTreeMap::new();
+        for (listed, item) in listed.iter().zip(items.iter_mut()) {
+            let key = item.repository.to_ascii_lowercase();
+            if !loaded.contains_key(&key) {
+                let facts = availability
+                    .facts(
+                        &caller,
+                        project,
+                        &item.repository,
+                        &ITEM_ACTIONS,
+                        trust.clone(),
+                    )
+                    .await;
+                loaded.insert(key.clone(), facts);
+            }
+            let Some(Some(facts)) = loaded.get(&key) else {
+                continue;
+            };
+            let owner = listed
+                .stored
+                .item
+                .row
+                .provenance
+                .as_ref()
+                .map(|provenance| match &provenance.owner {
+                    Some(owner) => IssueOwner::Person(owner.clone()),
+                    None => IssueOwner::Unowned,
+                });
+            let target = Target::Item {
+                repository: item.repository.clone(),
+                number: item.number,
+                owner,
+            };
+            item.availability = decide_all(facts, &ITEM_ACTIONS, &target).unwrap_or_default();
+        }
+    }
+
+    /// Fills the availability of `pulls` for the caller of `metadata`.
+    async fn fill_pulls(
+        &self,
+        metadata: &MetadataMap,
+        project: &ProjectId,
+        pulls: &mut [pb::Pull],
+    ) {
+        let Some((availability, caller)) = self.availability_caller(metadata).await else {
+            return;
+        };
+        let trust = self.trust(project);
+        let mut loaded: BTreeMap<String, Option<Facts>> = BTreeMap::new();
+        for pull in pulls.iter_mut() {
+            let key = pull.repository.to_ascii_lowercase();
+            if !loaded.contains_key(&key) {
+                let facts = availability
+                    .facts(
+                        &caller,
+                        project,
+                        &pull.repository,
+                        &PULL_ACTIONS,
+                        trust.clone(),
+                    )
+                    .await;
+                loaded.insert(key.clone(), facts);
+            }
+            let Some(Some(facts)) = loaded.get(&key) else {
+                continue;
+            };
+            let target = Target::Pull {
+                repository: pull.repository.clone(),
+                number: pull.number,
+            };
+            pull.availability = decide_all(facts, &PULL_ACTIONS, &target).unwrap_or_default();
         }
     }
 
@@ -861,7 +989,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             closed_at: tracker.and_then(|tracker| tracker.closed_at).map(timestamp),
             reconciled_at: Some(timestamp(stored.reconciled_at)),
             issue_type: row.issue_type.clone().unwrap_or_default(),
-            // Not evaluated: the availability evaluator (#670) fills it.
+            // Filled for a caller with a session by `fill_items`.
             availability: Vec::new(),
         }
     }
@@ -906,7 +1034,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             merged_at: facts.merged_at.map(timestamp),
             closed_at: facts.closed_at.map(timestamp),
             reconciled_at: Some(timestamp(stored.reconciled_at)),
-            // Not evaluated: the availability evaluator (#670) fills it.
+            // Filled for a caller with a session by `fill_pulls`.
             availability: Vec::new(),
         }
     }
@@ -971,7 +1099,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         &self,
         request: Request<pb::ListItemsRequest>,
     ) -> Result<Response<pb::ListItemsResponse>, Status> {
-        let request = request.into_inner();
+        let (metadata, _, request) = request.into_parts();
         let limit = page_size(request.page_size)?;
         let kinds = request
             .kinds
@@ -1023,12 +1151,16 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             ),
             _ => String::new(),
         };
+        let mut items: Vec<pb::Item> = listed
+            .rows
+            .iter()
+            .map(|item| self.item_proto(item, full, components.as_ref()))
+            .collect();
+        let rows: Vec<&ListedItem> = listed.rows.iter().collect();
+        self.fill_items(&metadata, &project, &rows, &mut items)
+            .await;
         Ok(Response::new(pb::ListItemsResponse {
-            items: listed
-                .rows
-                .iter()
-                .map(|item| self.item_proto(item, full, components.as_ref()))
-                .collect(),
+            items,
             next_page_token,
         }))
     }
@@ -1038,7 +1170,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         &self,
         request: Request<pb::GetItemRequest>,
     ) -> Result<Response<pb::Item>, Status> {
-        let request = request.into_inner();
+        let (metadata, _, request) = request.into_parts();
         let project = ProjectId(request.project.clone());
         let not_found = || {
             error(
@@ -1074,11 +1206,11 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             .filter(|item| item.stored.item.row.depth == Depth::Full)
             .ok_or_else(not_found)?;
         let components = self.components(&project);
-        Ok(Response::new(self.item_proto(
-            item,
-            full,
-            components.as_ref(),
-        )))
+        let mut items = [self.item_proto(item, full, components.as_ref())];
+        self.fill_items(&metadata, &project, &[item], &mut items)
+            .await;
+        let [item] = items;
+        Ok(Response::new(item))
     }
 
     /// `ListPulls`: a page of the project's pull requests, newest `updated_at` first.
@@ -1086,7 +1218,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         &self,
         request: Request<pb::ListPullsRequest>,
     ) -> Result<Response<pb::ListPullsResponse>, Status> {
-        let request = request.into_inner();
+        let (metadata, _, request) = request.into_parts();
         let limit = page_size(request.page_size)?;
         let phases = request
             .phases
@@ -1134,12 +1266,14 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             ),
             _ => String::new(),
         };
+        let mut pulls: Vec<pb::Pull> = listed
+            .rows
+            .iter()
+            .map(|pull| self.pull_proto(pull))
+            .collect();
+        self.fill_pulls(&metadata, &project, &mut pulls).await;
         Ok(Response::new(pb::ListPullsResponse {
-            pulls: listed
-                .rows
-                .iter()
-                .map(|pull| self.pull_proto(pull))
-                .collect(),
+            pulls,
             next_page_token,
         }))
     }
@@ -1149,7 +1283,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         &self,
         request: Request<pb::GetPullRequest>,
     ) -> Result<Response<pb::Pull>, Status> {
-        let request = request.into_inner();
+        let (metadata, _, request) = request.into_parts();
         let project = ProjectId(request.project.clone());
         let key = PullKey::new(
             project.clone(),
@@ -1177,7 +1311,10 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             return Err(project_not_found(&project));
         }
         let pull = listed.rows.first().ok_or_else(not_found)?;
-        Ok(Response::new(self.pull_proto(pull)))
+        let mut pulls = [self.pull_proto(pull)];
+        self.fill_pulls(&metadata, &project, &mut pulls).await;
+        let [pull] = pulls;
+        Ok(Response::new(pull))
     }
 
     /// `ListJobs`: a page of the project's live jobs, newest id first.

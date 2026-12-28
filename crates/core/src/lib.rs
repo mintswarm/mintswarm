@@ -33,10 +33,13 @@
 //! review log read over its revisions. [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
 //! [`action_endpoints`] is the action endpoint table: for each `ActionKind`, the `permissions()`
-//! function its endpoint needs, whether the endpoint accepts a user token (R11), and whether a
-//! person is ever offered it. [`ext`] holds the extension traits, `Tenancy`, `AuthProvider` and
-//! `SecretStore`, with their self-hosted implementations: one tenant, and the encrypted,
-//! versioned SecretStore in Postgres, written in the caller's transaction. [`auth_store`] keeps
+//! function its endpoint needs, the least role it is offered to, whether the endpoint accepts a
+//! user token (R11), and whether a person is ever offered it. [`availability`] decides each
+//! action's availability for a caller on an item or pull request, with its fallback URLs,
+//! CODEOWNERS ownership at accepted states, the envoy's grants cache and the per-request loader.
+//! [`ext`] holds the extension traits, `Tenancy`, `AuthProvider` and `SecretStore`, with their
+//! self-hosted implementations: one tenant, and the encrypted, versioned SecretStore in
+//! Postgres, written in the caller's transaction. [`auth_store`] keeps
 //! the plane's auth records, identities, sessions, GitHub links, static login tokens and the
 //! rest, in that transaction too. [`auth_service`] holds the plane's `AuthService`: the login
 //! providers it serves, the token login provider among them, the login and session RPCs, and the
@@ -51,6 +54,7 @@ pub mod approvals;
 pub mod assigner;
 pub mod auth_service;
 pub mod auth_store;
+pub mod availability;
 pub mod blob;
 pub mod cla;
 pub mod control;

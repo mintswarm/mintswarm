@@ -117,6 +117,7 @@ pub use github::{
 pub use link_refresh::{REFRESH_MARGIN, mark_link_broken};
 pub use links::GitHubLinks;
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
+use repo_roles::RepoRoleCache;
 
 use crate::auth_store::{
     AuthStoreError, Consumed, Uniqueness, bindings, device_logins, identities, pre_sessions,
@@ -134,6 +135,7 @@ pub struct AuthServiceImpl {
     clock: Clock,
     random: SystemRandom,
     links: Option<Arc<GitHubLinks>>,
+    roles: Option<RepoRoleCache>,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -182,6 +184,7 @@ impl AuthServiceImpl {
             clock,
             random: SystemRandom::new(),
             links: None,
+            roles: github.map(|github| github.roles),
         }
     }
 
@@ -196,6 +199,11 @@ impl AuthServiceImpl {
     /// The session check the service's guarded RPCs call, for other services to share.
     pub fn session_check(&self) -> &SessionCheck {
         &self.check
+    }
+
+    /// The RepoRole cache the github login providers read, when the plane serves one.
+    pub fn repo_roles(&self) -> Option<&RepoRoleCache> {
+        self.roles.as_ref()
     }
 
     /// The served provider `id` and whether `client_kind` may log in through it.
