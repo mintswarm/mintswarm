@@ -4375,3 +4375,34 @@ terms:
       missing capability with its reason, as the project probe finds them.
     kind: "project"
     see: ["tracker", "project probe"]
+
+  - term: "shape rule"
+    definition: >-
+      The loader's one rule for how a location's commit is read: from its own documents when it
+      holds the kind's project document, definitions.yaml or settings.yaml; by the transitional
+      split of config.yaml when it holds that file alone; and refused, with the project document
+      missing, when it holds neither.
+    kind: "project"
+    see: ["transitional split", "location"]
+    refs: ["crates/config/src/project_config.rs"]
+    symbols: ["settings_shape", "definitions_shape", "SettingsShape", "DefinitionsShape"]
+
+  - term: "settings-only read"
+    definition: >-
+      The loader's read of a project's factory settings documents, settings.yaml, the tracker
+      mappings, trust.yaml and the repository settings documents, at one settings commit,
+      reading no path outside the settings location.
+    kind: "project"
+    see: ["shape rule", "intake trust", "definitions-only read"]
+    refs: ["crates/config/src/project_config.rs"]
+    symbols: ["read_project_settings", "ProjectSettings"]
+
+  - term: "definitions-only read"
+    definition: >-
+      The loader's read of a project's component names from its repository documents, or from
+      config.yaml under the transitional split, at one definitions commit, reading no path
+      outside the definitions location.
+    kind: "project"
+    see: ["shape rule", "settings-only read"]
+    refs: ["crates/config/src/project_config.rs"]
+    symbols: ["read_component_names"]
