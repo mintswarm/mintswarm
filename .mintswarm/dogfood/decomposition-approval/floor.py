@@ -72,7 +72,6 @@ import tempfile
 from pathlib import Path
 
 
-
 def load_errors():
     """errors.py from the directory above this script, loaded by path without writing bytecode.
 
