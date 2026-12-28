@@ -26,10 +26,19 @@
 //! [`Ingest::ingest_from`] on the sign-in App's path, the envoy's. [`Ingest::ingest`] takes a
 //! delivery of no known App, for which no App-specific hook runs.
 //!
-//! Each hook is tried once whatever the append's retries used, then retried every
+//! A membership hook set with [`Ingest::with_membership_changes`] is awaited the same way, on the
+//! sign-in App's path only, for each stored or duplicate `member`, `membership`, `organization`
+//! or `team` delivery that [`membership_change`] reads, with that change.
+//!
+//! On every path, a stored or duplicate `issues` or `pull_request` delivery that
+//! [`item_availability::event`] reads as a change to an item's labels, assignees or state is
+//! followed by that item's `availability.item_changed`, appended through the store with no
+//! delivery key, so a redelivery appends it again. The head moves to it once it is appended.
+//!
+//! Each hook, and the `availability.item_changed` append, is tried once whatever the append's retries used, then retried every
 //! [`APPEND_RETRY_INTERVAL`] within a window of its own of [`APPEND_RETRY_FOR`], racing the
-//! stop's deadline. A hook that still fails is logged once, naming the installation or the
-//! GitHub user id, and the delivery's outcome stands.
+//! stop's deadline. A hook or append that still fails is logged once, naming the installation,
+//! the GitHub user id, the event and action, or the item, and the delivery's outcome stands.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -42,9 +51,10 @@ use mintswarm_domain::project::AppRole;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::membership::{MembershipChange, membership_change};
 use super::service::advance;
 use super::store::{AppendOutcome, StoreFailure, WatchLog};
-use super::{Cursor, Normalised, ProjectSenders, WatchError, normalise};
+use super::{Cursor, Normalised, ProjectSenders, WatchError, chain, item_availability, normalise};
 use crate::projects::Route;
 
 /// How long [`Ingest::ingest`] waits between two tries of an append that failed with a
@@ -137,6 +147,15 @@ pub type InstallationChanges =
 pub type AuthorisationRevoked =
     Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
+/// What [`Ingest`] awaits for a membership or collaborator delivery to the sign-in App's path
+/// that [`membership_change`] reads: given the change, it ends the sessions and drops the
+/// RepoRole entries the change affects. Its error is logged, never returned.
+pub type MembershipChanged = Arc<
+    dyn Fn(MembershipChange) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// The sender's GitHub user id of a delivery of `event` with `payload` that reports a person's
 /// grant of the App revoked: `github_app_authorization` with `revoked` and `sender.id`. `None`
 /// for any other event or action, and for a payload without `sender.id`.
@@ -172,8 +191,8 @@ pub fn installation_change(event: &str, payload: &serde_json::Value) -> Option<u
 }
 
 /// Ingest over the store `S`: the store, the head watch the watch service wakes on, how
-/// senders are classed, per project, the hand-off, the installation hook and the revocation
-/// hook, if any.
+/// senders are classed, per project, the hand-off, the installation hook, the revocation hook
+/// and the membership hook, if any.
 pub struct Ingest<S> {
     store: Arc<S>,
     head: Arc<watch::Sender<Option<Cursor>>>,
@@ -181,6 +200,7 @@ pub struct Ingest<S> {
     hand_off: Option<HandOff>,
     installation_changes: Option<InstallationChanges>,
     authorisation_revoked: Option<AuthorisationRevoked>,
+    membership_changes: Option<MembershipChanged>,
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
@@ -195,6 +215,7 @@ impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
                 "authorisation_revoked",
                 &self.authorisation_revoked.is_some(),
             )
+            .field("membership_changes", &self.membership_changes.is_some())
             .finish()
     }
 }
@@ -214,7 +235,16 @@ impl<S: WatchLog> Ingest<S> {
             hand_off: None,
             installation_changes: None,
             authorisation_revoked: None,
+            membership_changes: None,
         }
+    }
+
+    /// The ingest awaiting `hook` with the change for each stored or duplicate delivery to the
+    /// sign-in App's path that [`membership_change`] reads, routed or naming no repository.
+    #[must_use]
+    pub fn with_membership_changes(mut self, hook: MembershipChanged) -> Self {
+        self.membership_changes = Some(hook);
+        self
     }
 
     /// The ingest awaiting `hook` with the sender's GitHub user id for each stored or duplicate
@@ -271,7 +301,8 @@ impl<S: WatchLog> Ingest<S> {
     }
 
     /// [`Ingest::ingest`] of a delivery that came in on the path of the App `app`: on the
-    /// sign-in App's path, a stored or duplicate revoked grant also awaits the revocation hook.
+    /// sign-in App's path, a stored or duplicate revoked grant also awaits the revocation hook,
+    /// and a membership or collaborator delivery the membership hook.
     pub async fn ingest_from(
         &self,
         app: AppRole,
@@ -330,10 +361,13 @@ impl<S: WatchLog> Ingest<S> {
                     if let (Some(hand_off), Some(project)) = (&self.hand_off, &project) {
                         hand_off(project, &normalised);
                     }
+                    self.item_changed(event, &normalised, at, deadline).await;
                     self.installation_changed(event, &normalised.payload, deadline)
                         .await;
                     if app == Some(AppRole::SignIn) {
                         self.grant_revoked(event, &normalised.payload, deadline)
+                            .await;
+                        self.membership_changed(event, &normalised.payload, deadline)
                             .await;
                     }
                     return Ok(outcome);
@@ -355,7 +389,78 @@ impl<S: WatchLog> Ingest<S> {
     }
 }
 
+impl<S: WatchLog> Ingest<S> {
+    /// Appends the `availability.item_changed` of a stored delivery of `event` normalised as
+    /// `normalised`, at `at`, when [`item_availability::event`] gives one, as [`retried`] does,
+    /// moving the head once it is appended and logging an append that still fails once with
+    /// the item.
+    async fn item_changed(
+        &self,
+        event: &str,
+        normalised: &Normalised,
+        at: SystemTime,
+        deadline: Option<Instant>,
+    ) {
+        let Some(changed) = item_availability::event(event, normalised) else {
+            return;
+        };
+        let appended = retried(deadline, || async {
+            let outcome = self
+                .store
+                .append(changed.clone(), Vec::new(), None, at)
+                .await
+                .map_err(|error| chain(&error))?;
+            if let AppendOutcome::Appended(id) = outcome
+                && let Ok(cursor) = Cursor::new(self.store.epoch(), id)
+            {
+                advance(&self.head, Some(cursor));
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = appended {
+            let subject = changed.subject.unwrap_or_default();
+            tracing::warn!(
+                repository = %subject.repository,
+                number = subject.number,
+                error = %error,
+                "the availability.item_changed of an item could not be appended"
+            );
+        }
+    }
+}
+
 impl<S> Ingest<S> {
+    /// Awaits the membership hook for a stored delivery of `event` with `payload` to the
+    /// sign-in App's path, when one is set and [`membership_change`] reads the delivery, as
+    /// [`retried`] does, logging a hook that still fails once with the event and action.
+    async fn membership_changed(&self, event: &str, payload: &[u8], deadline: Option<Instant>) {
+        let Some(hook) = &self.membership_changes else {
+            return;
+        };
+        if !matches!(event, "member" | "membership" | "organization" | "team") {
+            return;
+        }
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            return;
+        };
+        let Some(change) = membership_change(event, &payload) else {
+            return;
+        };
+        if let Err(error) = retried(deadline, || hook(change.clone())).await {
+            let action = payload
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            tracing::warn!(
+                event,
+                action,
+                error = %error,
+                "the sessions and roles of a membership change could not be updated"
+            );
+        }
+    }
+
     /// Awaits the installation hook for a stored delivery of `event` with `payload`, when one is
     /// set and the delivery is an installation change, as [`retried`] does, logging a hook that
     /// still fails once with the installation's id.

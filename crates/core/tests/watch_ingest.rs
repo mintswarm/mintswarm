@@ -2,7 +2,9 @@
 //! time: sender classes, routing by repository, the head that only moves forward, append
 //! retries, the further try after an unanswered append, the drain deadline and a recreated
 //! store, the plane event appender's retries, the installation hook with its own retries, and
-//! the revocation hook, which only a revoked grant on the sign-in App's path awaits.
+//! the revocation hook, which only a revoked grant on the sign-in App's path awaits, the
+//! membership hook, which only a membership change on that path awaits, and the
+//! `availability.item_changed` that follows an item's labels, assignees or state on every path.
 
 #![cfg(test)]
 
@@ -14,14 +16,15 @@ use mintswarm_config::Trust;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
-    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AppendOutcome, Cursor, Filter, Ingest, IngestError,
-    InstallationChanges, MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned,
+    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AVAILABILITY_ITEM_CHANGED_KIND, AppendOutcome,
+    Cursor, Filter, Ingest, IngestError, InstallationChanges, MembershipChange,
+    MembershipChanged, MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned,
     Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked,
     follow_head, installation_change,
 };
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::tracker::Login;
-use mintswarm_proto::watch::v1::{ActorClass, WatchEvent, WatchFilter, watch_event};
+use mintswarm_proto::watch::v1::{ActorClass, ItemKind, WatchEvent, WatchFilter, watch_event};
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -1108,4 +1111,237 @@ async fn a_revocation_hook_that_fails_once_is_retried_a_second_later() {
     .expect("stored");
     assert_eq!(calls.calls(), [1_000_001, 1_000_001]);
     assert_eq!(started.elapsed(), APPEND_RETRY_INTERVAL);
+}
+
+/// The routes of one project serving `mintswarm/mintswarm`, the item fixtures' repository, and
+/// `placeholder-org/widgets`, the membership fixtures' repository.
+fn fixture_routes() -> ProjectRoutes {
+    ProjectRoutes::new(&[record(
+        "project",
+        &[
+            ("mintswarm/mintswarm", "main"),
+            ("placeholder-org/widgets", "main"),
+        ],
+        "mintswarm/mintswarm",
+    )])
+    .expect("one project")
+}
+
+/// A head watch and the ingest over `store` that moves it, routing [`fixture_routes`].
+fn fixture_ingest<S: WatchLog>(store: &Arc<S>) -> (Ingest<S>, watch::Receiver<Option<Cursor>>) {
+    let (head, watched) = watch::channel(None);
+    let ingest = Ingest::new(
+        Arc::clone(store),
+        Arc::new(head),
+        ProjectSenders::new(senders(), fixture_routes()),
+    );
+    (ingest, watched)
+}
+
+/// The bytes of the delivery `tests/fixtures/webhooks/<name>.json`.
+fn fixture(name: &str) -> Vec<u8> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/webhooks")
+        .join(format!("{name}.json"));
+    std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// Delivers `body` of `event` through `ingest`, from the App `app`, or of no known App with
+/// `None`.
+async fn deliver_from<S: WatchLog>(
+    ingest: &Ingest<S>,
+    app: Option<AppRole>,
+    delivery: &str,
+    event: &str,
+    body: Vec<u8>,
+) -> Result<AppendOutcome, IngestError<S::Error>> {
+    match app {
+        Some(app) => {
+            ingest
+                .ingest_from(app, delivery, event, body, SystemTime::now(), None)
+                .await
+        }
+        None => {
+            ingest
+                .ingest(delivery, event, body, SystemTime::now(), None)
+                .await
+        }
+    }
+}
+
+/// The membership changes a hook was given, in order.
+type Changes = Arc<Mutex<Vec<MembershipChange>>>;
+
+/// A membership hook recording into `changes`, failing never.
+fn membership_hook(changes: &Changes) -> MembershipChanged {
+    let changes = Arc::clone(changes);
+    Arc::new(move |change| {
+        let changes = Arc::clone(&changes);
+        Box::pin(async move {
+            changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(change);
+            Ok(())
+        })
+    })
+}
+
+/// What `changes` holds.
+fn recorded(changes: &Changes) -> Vec<MembershipChange> {
+    changes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+#[tokio::test]
+async fn a_stored_or_duplicate_membership_change_from_the_envoy_awaits_the_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let changes = Changes::default();
+    let (ingest, _head) = fixture_ingest(&store);
+    let ingest = ingest.with_membership_changes(membership_hook(&changes));
+    let removal = MembershipChange::OrganisationRemoval {
+        organisation: "placeholder-org".to_owned(),
+        user: 1_000_001,
+    };
+    let team = MembershipChange::Repository {
+        repository: "placeholder-org/widgets".to_owned(),
+    };
+    for (delivery, event, name) in [
+        ("d-1", "organization", "organization.member_removed"),
+        ("d-1", "organization", "organization.member_removed"),
+        ("d-2", "team", "team.added_to_repository"),
+    ] {
+        deliver_from(
+            &ingest,
+            Some(AppRole::SignIn),
+            delivery,
+            event,
+            fixture(name),
+        )
+        .await
+        .expect("stored or a duplicate");
+    }
+    assert_eq!(recorded(&changes), [removal.clone(), removal, team]);
+}
+
+#[tokio::test]
+async fn a_membership_change_from_another_app_or_no_app_calls_no_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let changes = Changes::default();
+    let (ingest, _head) = fixture_ingest(&store);
+    let ingest = ingest.with_membership_changes(membership_hook(&changes));
+    let mut n = 0;
+    for app in [Some(AppRole::Keeper), Some(AppRole::Bee), None] {
+        for (event, name) in [
+            ("organization", "organization.member_removed"),
+            ("team", "team.added_to_repository"),
+        ] {
+            n += 1;
+            let outcome = deliver_from(&ingest, app, &format!("d-{n}"), event, fixture(name)).await;
+            assert!(
+                matches!(outcome, Ok(AppendOutcome::Appended(_))),
+                "stored all the same: {outcome:?}"
+            );
+        }
+    }
+    assert!(recorded(&changes).is_empty());
+}
+
+#[tokio::test]
+async fn an_unread_membership_delivery_calls_no_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let changes = Changes::default();
+    let (ingest, _head) = fixture_ingest(&store);
+    let ingest = ingest.with_membership_changes(membership_hook(&changes));
+    let mut invited: serde_json::Value =
+        serde_json::from_slice(&fixture("organization.member_removed")).expect("JSON");
+    invited["action"] = json!("member_invited");
+    let body = serde_json::to_vec(&invited).expect("serialises");
+    deliver_from(&ingest, Some(AppRole::SignIn), "d-1", "organization", body)
+        .await
+        .expect("stored");
+    assert!(recorded(&changes).is_empty());
+}
+
+/// The filter of `availability.item_changed` events.
+fn item_changes() -> Filter {
+    Filter::new(WatchFilter {
+        kinds: vec![AVAILABILITY_ITEM_CHANGED_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter")
+}
+
+#[tokio::test]
+async fn an_item_change_appends_its_availability_item_changed_and_moves_the_head() {
+    let cases = [
+        ("issues", "issues.labeled", ItemKind::Issue),
+        ("pull_request", "pull_request.assigned", ItemKind::PullRequest),
+        ("pull_request", "pull_request.closed", ItemKind::PullRequest),
+    ];
+    for (event, name, kind) in cases {
+        let store = Arc::new(MemoryWatchLog::new());
+        let (ingest, watched) = fixture_ingest(&store);
+        let outcome = deliver_from(&ingest, Some(AppRole::Keeper), "d-1", event, fixture(name))
+            .await
+            .expect("stored");
+        let AppendOutcome::Appended(delivered) = outcome else {
+            panic!("{name}: {outcome:?}");
+        };
+        let page = store
+            .read_after(None, &item_changes(), 10, false)
+            .await
+            .expect("the store reads");
+        let [changed] = page.events.as_slice() else {
+            panic!("{name}: {:?}", page.events);
+        };
+        let delivered_event = store
+            .read_after(None, &webhooks(), 10, false)
+            .await
+            .expect("the store reads")
+            .events
+            .into_iter()
+            .next()
+            .expect("the delivery");
+        let from = delivered_event.subject.expect("the delivery's subject");
+        let subject = changed.subject.clone().expect("a subject");
+        assert_eq!(subject.repository, from.repository, "{name}");
+        assert_eq!(subject.repository, "mintswarm/mintswarm", "{name}");
+        assert_eq!(subject.number, from.number, "{name}");
+        assert_eq!(subject.item_kind, i32::from(kind), "{name}");
+        let changed_id = Uuid::parse_str(&changed.id).expect("a UUID");
+        assert!(changed_id > delivered, "{name}: after the delivery");
+        assert_eq!(
+            *watched.borrow(),
+            Some(Cursor::new(store.epoch(), changed_id).expect("a cursor")),
+            "{name}: the head is at the item change"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_duplicate_item_change_appends_again_and_a_comment_appends_none() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, _head) = fixture_ingest(&store);
+    for _ in 0..2 {
+        deliver_from(&ingest, None, "d-1", "issues", fixture("issues.labeled"))
+            .await
+            .expect("stored or a duplicate");
+    }
+    deliver_from(
+        &ingest,
+        None,
+        "d-2",
+        "issue_comment",
+        fixture("issue_comment.created"),
+    )
+    .await
+    .expect("stored");
+    let page = store
+        .read_after(None, &item_changes(), 10, false)
+        .await
+        .expect("the store reads");
+    assert_eq!(page.events.len(), 2, "{:?}", page.events);
 }
