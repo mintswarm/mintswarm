@@ -4236,3 +4236,61 @@ terms:
     kind: "project"
     see: ["fact", "coverage"]
     refs: ["docs/architecture/metrics.md#provenance"]
+
+  - term: "source handle"
+    definition: >-
+      The read-only handle the plane gets for a source tracker: it reads an issue, the issues
+      ready to be picked up and a comment, and has no write method and no way to reach the
+      write-capable tracker inside it.
+    kind: "project"
+    see: ["tracker", "handle registry"]
+    refs: ["docs/architecture/projects.md"]
+    symbols: ["SourceTracker"]
+
+  - term: "handle registry"
+    definition: >-
+      A project's table of its trackers by tracker key, built from its project record, each with
+      its role and, where one was built, its handle: a source handle for any tracker with one,
+      the write-capable tracker for a tracking tracker's key, and the source write refusal for a
+      source tracker's key.
+    kind: "project"
+    see: ["source handle", "source write refusal", "tracker key", "project record"]
+    refs: ["docs/architecture/projects.md"]
+    symbols: ["TrackerHandles", "TrackingError"]
+
+  - term: "source write refusal"
+    definition: >-
+      The typed error a request for a source tracker's write handle gets, naming the tracker
+      key. A plane job that meets it is refused under the never-retry class, and a keeper
+      command exits with its refusal class.
+    kind: "project"
+    see: ["handle registry", "never-retry class"]
+    symbols: ["SourceWriteRefused"]
+
+  - term: "never-retry class"
+    definition: >-
+      The class of a plane job failure that refuses the job whatever its retries: the attempt
+      counts, the job's refused_at is set, and the job is never taken, retried, re-opened or
+      revived by coalescing again.
+    kind: "project"
+    refs: ["docs/architecture/job-queue.md#retries"]
+    symbols: ["RetryClass", "AttemptFailure"]
+
+  - term: "project record"
+    definition: >-
+      The plane's checked description of one project: its owner, code repositories, trackers
+      with their roles and targets, installations, locations, memory store, decision tracker,
+      mode and weight.
+    kind: "project"
+    see: ["project", "tracker", "project setup file"]
+    refs: ["docs/architecture/projects.md#the-record"]
+    symbols: ["ProjectRecord", "ProjectDraft"]
+
+  - term: "record options"
+    definition: >-
+      The options --config and --project-setup, exactly one of which the keeper's assign,
+      release and comment commands take: the project records the command resolves its repository
+      against, from the plane's config and its store, or from one project setup file.
+    kind: "project"
+    see: ["project record", "project setup file", "handle registry"]
+    refs: ["crates/server/README.md"]
