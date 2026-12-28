@@ -89,8 +89,7 @@ pub struct StoredItem {
     pub item: TrackedItem,
     /// The row's version.
     pub version: RowVersion,
-    /// The work-branch commit `tracker.ingest` and `tracker.kinds` were read at; `None` on a
-    /// stub.
+    /// The settings commit the intake trust and the issue kinds were read at; `None` on a stub.
     pub judged_with: Option<String>,
     /// Since when the row has been inadmissible while admitted (D3).
     pub inadmissible_since: Option<SystemTime>,
@@ -133,7 +132,7 @@ impl Mark {
 /// holds none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bookkeeping {
-    /// The work-branch commit the row was judged with, written as given.
+    /// The settings commit the row was judged with, written as given.
     pub judged_with: Option<String>,
     /// How an `Insert` or `Update` changes `inadmissible_since`.
     pub inadmissible_since: Mark,
