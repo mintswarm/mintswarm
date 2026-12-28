@@ -4359,3 +4359,19 @@ terms:
     see: ["GitHub link", "user token"]
     refs: ["docs/architecture/authentication.md#the-github-link"]
     symbols: ["mark_link_broken"]
+
+  - term: "project probe"
+    definition: >-
+      The plane's check of one project's record and locations through the hosting reads, before
+      work starts. It runs every check in one run and gives a verdict that its failures fail and
+      its warnings leave alone, with a serves report for each tracker.
+    kind: "project"
+    see: ["project record", "location", "serves report"]
+    not: ["capability probe", "create probe"]
+
+  - term: "serves report"
+    definition: >-
+      For one tracker of a project, the roles it can serve, among tracking and source, and each
+      missing capability with its reason, as the project probe finds them.
+    kind: "project"
+    see: ["tracker", "project probe"]
