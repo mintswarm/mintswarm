@@ -556,7 +556,8 @@ message FieldBinding {
   // One label per option, following the mapping's pattern; no id.
   message Labels {}
 
-  // The field's mode.
+  // The field's mode. Every entry sets exactly one case; an entry with
+  // neither is malformed for its reader (#1182).
   oneof mode {
     // Field mode: a tracker field, with its resolved id.
     Field field = 1;

@@ -882,7 +882,7 @@ fn tracker_binding() -> TrackerBinding {
 }
 
 /// No receive check reads the tracker binding: its oneof keeps an id to field mode, so a full
-/// binding and an empty one are both accepted unchanged.
+/// binding, an empty one and one whose entry sets no mode are all accepted unchanged.
 #[test]
 fn a_tracker_binding_is_left_unchecked() {
     let stage = |tracker| Assignment {
@@ -905,6 +905,11 @@ fn a_tracker_binding_is_left_unchecked() {
     ]));
     accepted(granted(vec![stage(TrackerBinding::default())]));
     accepted(granted(vec![step(TrackerBinding::default())]));
+    let no_mode = TrackerBinding {
+        fields: [("size".to_owned(), FieldBinding { mode: None })].into(),
+        ..tracker_binding()
+    };
+    accepted(granted(vec![stage(no_mode.clone()), step(no_mode)]));
 }
 
 /// A `ClaimResult` that grants `assignments`.
