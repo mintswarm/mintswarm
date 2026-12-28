@@ -3991,8 +3991,9 @@ terms:
   - term: "work root"
     definition: >-
       The directory worktrees/<work>/ in the runner directory that holds everything one work
-      item makes: a writable tree per repository under repos/<repo-key>/, and inputs/, outputs/,
-      scratch/, harness/ and tools/. Removing it removes all of that.
+      item makes: a writable tree under repos/<repo-key>/ for each repository the item's
+      components belong to, which is one repository for an implementation item, and inputs/,
+      outputs/, scratch/, harness/ and tools/. Removing it removes all of that.
     kind: "project"
     see: ["runner directory", "repo key", "work item", "snapshot"]
     refs: ["docs/architecture/runner-layout.md", "crates/runner/src/exec/store/mod.rs"]
