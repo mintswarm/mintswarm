@@ -485,6 +485,8 @@ message StageJob {
   // The asking agent's item rules for the work item, as the plane holds them
   // at the assignment (#630 design §10).
   repeated mintswarm.job.v1.ItemRule item_rules = 15;
+  // The tracker the job works against; unset until the plane fills it.
+  TrackerBinding tracker = 16;
 }
 
 // One attempt at a step (design §7.2).
@@ -518,6 +520,48 @@ message StepJob {
     LandingFactsParameters landing_facts = 14;
     // For `permission_change`.
     PermissionChangeParameters permission_change = 15;
+  }
+
+  // The tracker the job works against; unset until the plane fills it.
+  TrackerBinding tracker = 7;
+}
+
+// The tracker a stage or step job works against: its key, its mapping's name
+// and, for each field the mapping names, the field's mode and, in field mode,
+// its resolved id.
+//
+// The binding holds no mapping sections and no settings commit: the rest of
+// the mapping is read at the item's settings commit, where the ids and modes
+// are resolved too.
+message TrackerBinding {
+  // The tracker's key within its project.
+  string tracker_key = 1;
+  // The name of the mapping the tracker uses, as in
+  // `mappings/<mapping-name>.yaml`.
+  string mapping_name = 2;
+  // Each field the mapping names, keyed by the mapping's name for it: a field
+  // role's key under `fields`, such as `size`, or the section that holds it,
+  // such as `short_title`.
+  map<string, FieldBinding> fields = 3;
+}
+
+// How the tracker holds one mapped field.
+message FieldBinding {
+  // A tracker field.
+  message Field {
+    // The field's id, resolved by the plane from its name.
+    string id = 1;
+  }
+
+  // One label per option, following the mapping's pattern; no id.
+  message Labels {}
+
+  // The field's mode.
+  oneof mode {
+    // Field mode: a tracker field, with its resolved id.
+    Field field = 1;
+    // Labels mode: labels, with no id.
+    Labels labels = 2;
   }
 }
 
