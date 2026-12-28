@@ -2594,6 +2594,8 @@ mod tests {
             "'mintswarm.sessions'",
             "'mintswarm.login_tokens'",
             "'mintswarm.repo_roles'",
+            "'mintswarm.app_grants'",
+            "'mintswarm.app_grant_epoch'",
             "'mintswarm.directives'",
             "'mintswarm.run_revisions'",
             "'revision_id'",
