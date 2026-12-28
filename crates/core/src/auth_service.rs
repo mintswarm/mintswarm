@@ -67,13 +67,16 @@
 //! login provider in `auth_service/providers.rs`, the github login provider in
 //! `auth_service/github.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
 //! and the broken-link transition in `auth_service/link_refresh.rs`, the RepoRole cache in
-//! `auth_service/repo_roles.rs`, and the HTTP edge's web sign-in flows in `auth_service/web.rs`
+//! `auth_service/repo_roles.rs`, the membership hook, which ends the sessions an organisation
+//! admitted on a removal and drops RepoRole entries, in `auth_service/membership.rs`
+//! ([`MembershipChanges`]), and the HTTP edge's web sign-in flows in `auth_service/web.rs`
 //! ([`web::WebSignIn`]).
 
 mod check;
 mod github;
 mod link_refresh;
 mod links;
+mod membership;
 mod providers;
 pub mod repo_roles;
 pub mod web;
@@ -116,6 +119,7 @@ pub use github::{
 };
 pub use link_refresh::{REFRESH_MARGIN, mark_link_broken};
 pub use links::GitHubLinks;
+pub use membership::{MembershipChanges, MembershipEffects};
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 use repo_roles::RepoRoleCache;
 

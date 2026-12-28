@@ -53,6 +53,13 @@ const REVOKE: &str = "UPDATE mintswarm.sessions \
 const REVOKE_ADMITTED_BY: &str = "UPDATE mintswarm.sessions SET revoked_at = $3::timestamptz \
      WHERE identity = $1::text AND admitted_organisation = $2::text AND revoked_at IS NULL";
 
+/// Revokes at `$3` GitHub user `$1`'s unrevoked sessions whose admitting organisation, its ASCII
+/// letters lowered, is `$2`.
+const REVOKE_MEMBER_OF: &str = "UPDATE mintswarm.sessions SET revoked_at = $3::timestamptz \
+     WHERE github_user = $1::bigint \
+     AND translate(admitted_organisation, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', \
+     'abcdefghijklmnopqrstuvwxyz') = $2::text AND revoked_at IS NULL";
+
 /// Adds `session`. Its client kind is checked before any statement is sent; a session with the
 /// same token hash is [`AuthStoreError::Conflict`] with
 /// [`Uniqueness::SessionToken`](super::Uniqueness::SessionToken).
@@ -143,6 +150,24 @@ pub async fn revoke_admitted_by(
     Ok(tx
         .limited()
         .execute(REVOKE_ADMITTED_BY, &[&identity.0, &organisation, &at])
+        .await?)
+}
+
+/// Revokes at `at` every unrevoked session of the GitHub user `github_user` that
+/// `organisation` admitted, comparing the organisation's name ignoring ASCII case only, keeping
+/// each earlier revocation, and gives how many it revoked.
+pub async fn revoke_member_of(
+    tx: &PgTx,
+    github_user: &GitHubUserId,
+    organisation: &str,
+    at: SystemTime,
+) -> Result<u64, AuthStoreError> {
+    Ok(tx
+        .limited()
+        .execute(
+            REVOKE_MEMBER_OF,
+            &[&github_user.0, &organisation.to_ascii_lowercase(), &at],
+        )
         .await?)
 }
 

@@ -4,7 +4,8 @@
 //!
 //! The role is stored as its snake_case name (`admin`, `maintain`, `write`, `triage`, `read` or
 //! `no_access`); a stored name outside those is [`AuthStoreError::Corrupt`]. Every plane
-//! instance reads the same entries, so [`invalidate`] drops an entry for all of them.
+//! instance reads the same entries, so [`invalidate`], [`drop_for_user`] and
+//! [`drop_repositories`] drop entries for all of them.
 
 use std::time::SystemTime;
 
@@ -28,6 +29,14 @@ const UPSERT: &str = "INSERT INTO mintswarm.repo_roles (repository, github_user,
 /// Deletes the entry of repository `$1` and user `$2`.
 const INVALIDATE: &str =
     "DELETE FROM mintswarm.repo_roles WHERE repository = $1::text AND github_user = $2::bigint";
+
+/// Deletes the entries of user `$1` on the repositories `$2`.
+const DROP_FOR_USER: &str =
+    "DELETE FROM mintswarm.repo_roles WHERE github_user = $1::bigint AND repository = ANY($2::text[])";
+
+/// Deletes every entry of the repositories `$1`.
+const DROP_REPOSITORIES: &str =
+    "DELETE FROM mintswarm.repo_roles WHERE repository = ANY($1::text[])";
 
 /// The entries of `user` on `repositories` read after `since`, each repository in ASCII lower
 /// case, in its order.
@@ -84,6 +93,39 @@ pub async fn invalidate(
         .execute(INVALIDATE, &[&repository.to_ascii_lowercase(), &user.0])
         .await?
         == 1)
+}
+
+/// Deletes the entries of `user` on `repositories`, each in ASCII lower case, so the next
+/// admission reads those roles again, and gives how many it deleted.
+pub async fn drop_for_user(
+    tx: &PgTx,
+    user: &GitHubUserId,
+    repositories: &[String],
+) -> Result<u64, AuthStoreError> {
+    Ok(tx
+        .limited()
+        .execute(DROP_FOR_USER, &[&user.0, &lowered(repositories)])
+        .await?)
+}
+
+/// Deletes every entry of `repositories`, each in ASCII lower case, whoever its user, and gives
+/// how many it deleted.
+pub async fn drop_repositories(
+    tx: &PgTx,
+    repositories: &[String],
+) -> Result<u64, AuthStoreError> {
+    Ok(tx
+        .limited()
+        .execute(DROP_REPOSITORIES, &[&lowered(repositories)])
+        .await?)
+}
+
+/// `repositories`, each in ASCII lower case.
+fn lowered(repositories: &[String]) -> Vec<String> {
+    repositories
+        .iter()
+        .map(|repository| repository.to_ascii_lowercase())
+        .collect()
 }
 
 /// The stored name of `role`.
