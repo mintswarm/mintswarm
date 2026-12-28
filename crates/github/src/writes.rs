@@ -338,6 +338,14 @@ impl IssueWrites {
     /// Reacts `+1` to the issue comment `comment_id`. A comment that already carries this
     /// installation's `+1` keeps that one reaction, and the call succeeds.
     pub async fn react_plus_one(&self, token: &Token, comment_id: u64) -> Result<(), WriteError> {
+        self.react(token, comment_id).await.map(drop)
+    }
+
+    /// Reacts `+1` to the issue comment `comment_id`, as
+    /// [`react_plus_one`](IssueWrites::react_plus_one) does, and returns the `id` of the reaction
+    /// GitHub answers with: the new one, or the one the token's user or installation already
+    /// holds. An answer without an `id` is [`WriteError::Unexpected`].
+    pub async fn react(&self, token: &Token, comment_id: u64) -> Result<u64, WriteError> {
         let path = format!(
             "{}/issues/comments/{comment_id}/reactions",
             self.repo_path()
@@ -352,8 +360,11 @@ impl IssueWrites {
             .rest
             .post_idempotent_gated(&path, token, &serde_json::json!({ "content": "+1" }), gate)
             .await;
-        self.success(sent)?;
-        Ok(())
+        let reply = self.success(sent)?;
+        json(&reply)?
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| unexpected(&reply))
     }
 
     /// Sets the body of the issue comment `comment_id` to `body`, and returns the comment as

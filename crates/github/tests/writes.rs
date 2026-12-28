@@ -126,6 +126,33 @@ fn a_write_token_asks_for_issues_and_pull_requests_write_and_metadata_read() {
 }
 
 #[tokio::test]
+async fn react_returns_the_reaction_id_on_a_new_and_an_existing_reaction() {
+    let responder = Responder::start().await;
+    responder.reply(201, REACTION);
+    responder.reply(200, REACTION);
+    let (client, _) = client(&responder, fast_retries());
+    assert_eq!(client.react(&token(), COMMENT_ID).await, Ok(485_182_647));
+    assert_eq!(client.react(&token(), COMMENT_ID).await, Ok(485_182_647));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, REACTIONS_PATH);
+    }
+}
+
+#[tokio::test]
+async fn react_without_an_id_in_the_answer_is_unexpected() {
+    let responder = Responder::start().await;
+    responder.reply(201, r#"{"content": "+1"}"#);
+    let (client, _) = client(&responder, single_attempt());
+    assert!(matches!(
+        client.react(&token(), COMMENT_ID).await,
+        Err(WriteError::Unexpected { .. })
+    ));
+}
+
+#[tokio::test]
 async fn react_plus_one_succeeds_on_a_new_and_an_existing_reaction() {
     let responder = Responder::start().await;
     // A new reaction, then GitHub's answer to the same POST again: the reaction it holds.
