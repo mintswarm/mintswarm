@@ -319,11 +319,12 @@ describe("the console MCP against a scripted ObserveService", () => {
     fake.reset();
   });
 
-  it("lists the login, observe, directive and ticket tools, each with an object input schema", async () => {
+  it("lists the login, link, observe, directive and ticket tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
       [
         "login",
+        "link",
         ...Object.keys(CASES),
         "tail_events",
         "get_event",
@@ -335,7 +336,7 @@ describe("the console MCP against a scripted ObserveService", () => {
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.inputSchema["additionalProperties"]).toBe(false);
       expect(tool.description).toMatch(
-        tool.name === "login"
+        tool.name === "login" || tool.name === "link"
           ? /AuthService\./
           : DIRECTIVE_TOOL_NAMES.includes(tool.name)
             ? /(Observe|Control)Service\./
@@ -348,6 +349,14 @@ describe("the console MCP against a scripted ObserveService", () => {
     expect(login?.description).toMatch(/relay all three to the person word for word/);
     expect(login?.description).toMatch(/check that the description names their own client/);
     expect(login?.description).toMatch(/replaces the current session token/);
+    expect(tools.map((tool) => tool.name).slice(0, 2)).toEqual(["login", "link"]);
+    const link = tools.find((tool) => tool.name === "link");
+    expect(link?.description).toMatch(/relay both to the person word for word/);
+    expect(link?.inputSchema).toEqual({
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    });
   });
 
   it("names itself console-mcp on every call", async () => {
