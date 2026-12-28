@@ -1,7 +1,9 @@
 //! The action endpoint table: a row for every `ActionKind` value but `Unspecified`, no wildcard
-//! arm and no spelled-out permission, each row's family permission set, and R11 and N2.
+//! arm and no spelled-out permission, each row's family permission set and least role, and R11
+//! and N2.
 
 use mintswarm_core::action_endpoints::{Endpoint, endpoint};
+use mintswarm_domain::tracker::RepoRole;
 use mintswarm_github::{
     CommentClient, FieldClient, IssueWrites, LabelWrites, MergeClient, OrgAdmin, Permissions,
     RepoAdmin, ReviewWrites, SettingsWrites,
@@ -114,6 +116,33 @@ fn each_row_takes_its_family_permission_set() {
     ];
     for (kind, family) in expected {
         assert_eq!((row(kind).permissions)(), family(), "{kind:?}");
+    }
+}
+
+#[test]
+fn each_row_takes_its_least_role() {
+    let expected: [(ActionKind, RepoRole); 18] = [
+        (ActionKind::Comment, RepoRole::Read),
+        (ActionKind::EditComment, RepoRole::Read),
+        (ActionKind::React, RepoRole::Read),
+        (ActionKind::Review, RepoRole::Read),
+        (ActionKind::ApproveDesign, RepoRole::Read),
+        (ActionKind::ApprovePlan, RepoRole::Read),
+        (ActionKind::ApproveDecomposition, RepoRole::Read),
+        (ActionKind::AddLabel, RepoRole::Triage),
+        (ActionKind::RemoveLabel, RepoRole::Triage),
+        (ActionKind::SetField, RepoRole::Triage),
+        (ActionKind::UpdateArtefact, RepoRole::Write),
+        (ActionKind::SettingsWrite, RepoRole::Write),
+        (ActionKind::Merge, RepoRole::Write),
+        (ActionKind::BranchProtection, RepoRole::Admin),
+        (ActionKind::Rulesets, RepoRole::Admin),
+        (ActionKind::RepositorySettings, RepoRole::Admin),
+        (ActionKind::IssueTypes, RepoRole::Admin),
+        (ActionKind::IssueFields, RepoRole::Admin),
+    ];
+    for (kind, role) in expected {
+        assert_eq!(row(kind).role, role, "{kind:?}");
     }
 }
 

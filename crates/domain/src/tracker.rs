@@ -150,6 +150,24 @@ impl RepoRole {
     pub fn can_write(self) -> bool {
         matches!(self, Self::Admin | Self::Maintain | Self::Write)
     }
+
+    /// Whether the role is `min` or above, in the order admin, maintain, write, triage, read
+    /// and no access.
+    pub fn at_least(self, min: Self) -> bool {
+        self.rank() >= min.rank()
+    }
+
+    /// The role's rank, higher for more access.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Admin => 5,
+            Self::Maintain => 4,
+            Self::Write => 3,
+            Self::Triage => 2,
+            Self::Read => 1,
+            Self::NoAccess => 0,
+        }
+    }
 }
 
 /// A login an issue is assigned to, with whether it is a bot as [`is_bot`] decides.
