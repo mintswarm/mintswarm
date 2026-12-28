@@ -295,9 +295,16 @@ async fn a_mismatched_target_sends_nothing() {
     assert!(responder.requests().is_empty());
 }
 
+/// What one write sends, the replies it gets, and the id it gives.
+type Expected = (
+    &'static [&'static str],
+    &'static [(u16, &'static str)],
+    Option<&'static str>,
+);
+
 #[tokio::test]
 async fn each_write_sends_its_endpoint_with_the_user_token_and_returns_its_id() {
-    let expected: [(&[&str], &[(u16, &str)], Option<&str>); 11] = [
+    let expected: [Expected; 11] = [
         (
             &["POST /repos/acme/widgets/issues/7/comments"],
             &[(201, POSTED)],
