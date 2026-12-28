@@ -13,6 +13,12 @@
 //! refusals become [`FieldError::Field`] and every other refusal [`FieldError::Refused`], in
 //! [`classify`] only; transient failures are the retry layer's, and end in
 //! [`FieldError::Exhausted`] when its retries run out.
+//!
+//! A client made [`with_user_refusals`](FieldClient::with_user_refusals), for writes a person
+//! makes with their user token, classifies every reply of its passes, reads and writes alike, with
+//! three refusal forms of its own: a 401, a 403, and a 404 that names neither an option nor a
+//! field. [`FieldClient::refusal`] reads them back as a [`FieldRefusal`]. Every other reply is
+//! classified as any client classifies it, and a client without the mode never has the forms.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -44,6 +50,36 @@ enum Resource {
 
 type Key = (u64, Resource);
 
+/// How GitHub refused a call of a client made
+/// [`with_user_refusals`](FieldClient::with_user_refusals), as [`FieldClient::refusal`] reads it
+/// back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldRefusal {
+    /// A 401: GitHub no longer takes the token.
+    Unauthorised,
+    /// A 403 that is not a rate limit.
+    Forbidden,
+    /// A 404 whose text names neither an option nor a field.
+    NotFound,
+}
+
+/// Which refusal forms [`classify_with`] gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusals {
+    /// The forms every client has.
+    Plain,
+    /// The forms of a person's user token as well: a 401, a 403 and a plain 404 are each
+    /// [`FieldError::Refused`] with a text of its own.
+    User,
+}
+
+/// The text of a user-mode 401 after its endpoint.
+const UNAUTHORISED: &str = "401 unauthorised";
+/// The text of a user-mode 403 after its endpoint.
+const FORBIDDEN: &str = "403 forbidden";
+/// The text of a user-mode plain 404 after its endpoint.
+const NOT_FOUND: &str = "404 not found";
+
 /// Reads and writes role fields on the issues of one repository.
 #[derive(Debug)]
 pub struct FieldClient {
@@ -52,6 +88,8 @@ pub struct FieldClient {
     repo: String,
     /// The last ETag and body of each issue's resources, kept across passes.
     etags: Mutex<EtagCache<Key>>,
+    /// The refusal forms its passes classify replies with.
+    refusals: Refusals,
 }
 
 impl FieldClient {
@@ -65,7 +103,37 @@ impl FieldClient {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             etags: Mutex::new(EtagCache::new(ETAG_CACHE_LIMIT)),
+            refusals: Refusals::Plain,
         })
+    }
+
+    /// The client for writes a person makes with their user token: every reply its passes
+    /// classify, the reads a write makes first among them, gives a 401, a 403 or a 404 that names
+    /// neither an option nor a field as a refusal [`refusal`](Self::refusal) reads back.
+    #[must_use]
+    pub fn with_user_refusals(mut self) -> Self {
+        self.refusals = Refusals::User;
+        self
+    }
+
+    /// The refusal `error` is, when this client was made
+    /// [`with_user_refusals`](Self::with_user_refusals) and `error` is one of its three forms;
+    /// `None` for anything else, and always for a client without the mode.
+    pub fn refusal(&self, error: &FieldError) -> Option<FieldRefusal> {
+        if self.refusals != Refusals::User {
+            return None;
+        }
+        let FieldError::Refused(detail) = error else {
+            return None;
+        };
+        [
+            (UNAUTHORISED, FieldRefusal::Unauthorised),
+            (FORBIDDEN, FieldRefusal::Forbidden),
+            (NOT_FOUND, FieldRefusal::NotFound),
+        ]
+        .into_iter()
+        .find(|(text, _)| detail.ends_with(&format!(": {text}")))
+        .map(|(_, refusal)| refusal)
     }
 
     /// The client retrying with `policy` in place of the default.
@@ -171,7 +239,14 @@ impl FieldPass<'_> {
     /// It is read afresh on each call, through the client the pass's other requests go through, so
     /// one pause after a rate limit holds for all of them.
     pub async fn organisation_field_id(&self, name: &str) -> Result<u64, FieldError> {
-        organisation_field_id(&self.client.rest, &self.token, &self.client.owner, name).await
+        organisation_field_id(
+            &self.client.rest,
+            &self.token,
+            &self.client.owner,
+            name,
+            self.client.refusals,
+        )
+        .await
     }
 
     /// The raw value of the field named `name` on `issue`: the first entry of its
@@ -251,7 +326,7 @@ impl FieldPass<'_> {
             return if reply.status.is_success() || gone {
                 Ok(())
             } else {
-                Err(classify(&reply, Op::Write))
+                Err(self.classify(&reply, Op::Write))
             };
         };
         let body = serde_json::json!({
@@ -264,7 +339,7 @@ impl FieldPass<'_> {
             .post_idempotent(&path, &self.token, &body)
             .await?;
         if !reply.status.is_success() {
-            return Err(classify(&reply, Op::Write));
+            return Err(self.classify(&reply, Op::Write));
         }
         // Whatever the answer holds other than the value written, recreated field aside, is a
         // rejected write, so the caller resolves the field again.
@@ -312,7 +387,7 @@ impl FieldPass<'_> {
                 .post_idempotent(&labels_path, &self.token, &body)
                 .await?;
             if !reply.status.is_success() {
-                return Err(classify(&reply, Op::Write));
+                return Err(self.classify(&reply, Op::Write));
             }
         }
         for label in stale {
@@ -324,7 +399,7 @@ impl FieldPass<'_> {
                 && (reply.after_ambiguous
                     || error_text(&reply.body).contains("label does not exist"));
             if !reply.status.is_success() && !gone {
-                return Err(classify(&reply, Op::Write));
+                return Err(self.classify(&reply, Op::Write));
             }
         }
         Ok(())
@@ -384,10 +459,15 @@ impl FieldPass<'_> {
             }
             body
         } else {
-            return Err(classify(&reply, Op::Read));
+            return Err(self.classify(&reply, Op::Read));
         };
         memo.insert(key, Arc::clone(&body));
         Ok(body)
+    }
+
+    /// A reply that is not a success, classified with the client's refusal forms.
+    fn classify(&self, reply: &Reply, op: Op) -> FieldError {
+        classify_with(reply, op, self.client.refusals)
     }
 
     /// Drops what this pass and the client hold for `issue`, after a write changed it.
@@ -532,7 +612,7 @@ pub(crate) fn checked_pattern(pattern: &str) -> Result<Pattern<'_>, FieldError> 
     Pattern::new(pattern).ok_or(FieldError::Field(FieldFinding::FieldMissing))
 }
 
-/// Whether a request read or wrote, for [`classify`].
+/// Whether a request read or wrote, for [`classify_with`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     Read,
@@ -544,11 +624,23 @@ pub(crate) enum Op {
 /// [`FieldError::Exhausted`]; a server error that did would be [`FieldError::Transport`]. Any
 /// other status is GitHub's final answer, [`FieldError::Refused`].
 pub(crate) fn classify(reply: &Reply, op: Op) -> FieldError {
+    classify_with(reply, op, Refusals::Plain)
+}
+
+/// The error for a reply that is not a success, as [`classify`] gives it, with the refusal forms
+/// of `refusals`: with [`Refusals::User`], a 401, a 403 and a 404 that names neither an option
+/// nor a field are each [`FieldError::Refused`] with a text of its own, on a read and a write
+/// alike. Every other reply is classified as with [`Refusals::Plain`].
+pub(crate) fn classify_with(reply: &Reply, op: Op, refusals: Refusals) -> FieldError {
     let detail = || format!("{}: {}", reply.endpoint, reply.status);
     let text = error_text(&reply.body);
+    let user = |form: &str| FieldError::Refused(format!("{}: {form}", reply.endpoint));
     match reply.status.as_u16() {
         404 | 422 if text.contains("option") => FieldError::Field(FieldFinding::OptionMissing),
         404 | 422 if text.contains("field") => FieldError::Field(FieldFinding::FieldMissing),
+        401 if refusals == Refusals::User => user(UNAUTHORISED),
+        403 if refusals == Refusals::User => user(FORBIDDEN),
+        404 if refusals == Refusals::User => user(NOT_FOUND),
         422 if op == Op::Write => FieldError::Field(FieldFinding::WriteRejected),
         403 => FieldError::Field(match op {
             Op::Write => FieldFinding::WriteRejected,
@@ -567,7 +659,10 @@ mod tests {
 
     use std::sync::Arc;
 
-    use super::{Op, Pattern, Resource, checked_pattern, classify};
+    use super::{
+        FieldClient, FieldRefusal, Op, Pattern, Refusals, Resource, checked_pattern, classify,
+        classify_with,
+    };
     use crate::etag::EtagCache;
     use crate::rest::Reply;
 
@@ -657,6 +752,61 @@ mod tests {
             assert!(is_refused(&classify(&reply(401, ""), op)));
             assert!(is_refused(&classify(&reply(409, "not json"), op)));
         }
+    }
+
+    fn user_client() -> FieldClient {
+        FieldClient::new("http://127.0.0.1:1", "o", "r")
+            .unwrap()
+            .with_user_refusals()
+    }
+
+    #[test]
+    fn user_refusals_give_their_forms_on_reads_and_writes() {
+        let client = user_client();
+        let not_found = r#"{"message":"Not Found"}"#;
+        let forbidden = r#"{"message":"Resource not accessible by personal access token"}"#;
+        for op in [Op::Read, Op::Write] {
+            let refusal = |status, body| {
+                client.refusal(&classify_with(&reply(status, body), op, Refusals::User))
+            };
+            assert_eq!(refusal(401, ""), Some(FieldRefusal::Unauthorised));
+            assert_eq!(refusal(403, forbidden), Some(FieldRefusal::Forbidden));
+            assert_eq!(refusal(404, not_found), Some(FieldRefusal::NotFound));
+        }
+    }
+
+    #[test]
+    fn user_refusals_leave_every_other_reply_as_it_was() {
+        let client = user_client();
+        let rejected = r#"{"message":"Validation Failed"}"#;
+        let field_missing = r#"{"message":"Field not found"}"#;
+        assert_eq!(
+            classify_with(&reply(422, rejected), Op::Write, Refusals::User),
+            field(FieldFinding::WriteRejected)
+        );
+        for op in [Op::Read, Op::Write] {
+            for (status, body) in [(422, rejected), (404, field_missing), (500, "")] {
+                let error = classify_with(&reply(status, body), op, Refusals::User);
+                assert_eq!(client.refusal(&error), None, "{status} on {op:?}");
+            }
+            assert_eq!(
+                classify_with(&reply(404, field_missing), op, Refusals::User),
+                field(FieldFinding::FieldMissing)
+            );
+        }
+    }
+
+    #[test]
+    fn plain_refusals_keep_a_read_403_as_field_missing() {
+        let forbidden = r#"{"message":"Resource not accessible by integration"}"#;
+        assert_eq!(
+            classify_with(&reply(403, forbidden), Op::Read, Refusals::Plain),
+            field(FieldFinding::FieldMissing)
+        );
+        // A client without the mode never reads a refusal form back.
+        let plain = FieldClient::new("http://127.0.0.1:1", "o", "r").unwrap();
+        let unauthorised = classify_with(&reply(401, ""), Op::Write, Refusals::User);
+        assert_eq!(plain.refusal(&unauthorised), None);
     }
 
     #[test]

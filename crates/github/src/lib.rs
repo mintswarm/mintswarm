@@ -216,7 +216,7 @@ pub use corpus_reads::{
 };
 pub use edit_history::EditHistoryReads;
 pub use envoy::{ENVOY_CONFIG_VAR, EnvoyConfig, EnvoyConfigError};
-pub use fields::{FieldClient, FieldPass};
+pub use fields::{FieldClient, FieldPass, FieldRefusal};
 pub use git_data::{EMPTY_TREE, GitDataError, GitDataWrites};
 pub use identity::{BEE_CONFIG_VAR, BotIdentity, BotIdentityError, valid_slug};
 pub use installations::{UserInstallation, UserInstallationReads};
