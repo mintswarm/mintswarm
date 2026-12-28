@@ -4074,3 +4074,20 @@ terms:
     kind: "project"
     see: ["event wait"]
     refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
+
+  - term: "harness adapter"
+    definition: >-
+      The runner's code for one harness that builds a stage's launch, reads the harness's event
+      stream into the final reply, usage and rate-limit signals, builds the corrective turn,
+      interrupts a running session and judges from the harness probe whether the harness can
+      run.
+    kind: "project"
+    see: ["harness", "runner", "corrective turn"]
+    refs: ["docs/architecture/permissions.md#interception"]
+
+  - term: "corrective turn"
+    definition: >-
+      The one extra turn the runner sends a stage session, by resuming it, when its reply
+      carries no valid result. A second failure ends the attempt as invalid_output.
+    kind: "project"
+    see: ["harness adapter", "attempt"]
