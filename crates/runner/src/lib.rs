@@ -1,6 +1,7 @@
 //! The mintswarm runner: the daemon that drives coding-agent harnesses on its own machine.
 //!
-//! It holds the git VCS adapter, `exec::git`, the runner's local state, `exec::store` (the
+//! It holds the git VCS adapter, `exec::git`, the process group a child leads and the order it is
+//! ended in, `exec::process_group`, the runner's local state, `exec::store` (the
 //! locked runner directory, the SQLite database, the blob store, the outbox and leases), the
 //! machine's gate slots and the fair, bounded wait for one, `exec::gate_slots`, the
 //! per-attempt tool directory that serves `msw-vcs` and `msw-tracker` to a stage, `exec::tools`,
@@ -27,10 +28,12 @@
 //! probe engine, which the daemon and `mintswarm-runner probe` run and whose results `Hello`
 //! carries, is [`probe`].
 
-/// The runner's execution side: git, its local store, the gate slots and the stage tools.
+/// The runner's execution side: git, its local store, the gate slots, the stage tools and the
+/// process groups its children lead.
 pub mod exec {
     pub mod gate_slots;
     pub mod git;
+    pub mod process_group;
     pub mod store;
     pub mod tools;
 }

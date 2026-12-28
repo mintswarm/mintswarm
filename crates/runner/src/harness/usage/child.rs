@@ -12,7 +12,7 @@
 //!   output or after [`LAST_READ`]. SIGKILL then goes to the group, and only after that is the
 //!   leader reaped, so the group id cannot be reused before the signal.
 //!
-//! Nothing here blocks the thread, which the daemon shares between all its tasks.
+//! The group itself is [`crate::exec::process_group::Group`]. Nothing here blocks the thread, which the daemon shares between all its tasks.
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -20,14 +20,14 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use rustix::io::Errno;
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
+use rustix::process::Signal;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use super::codex::{Conversation, Step};
 use super::{Exit, Raw, Run, Setup};
+use crate::exec::process_group::Group;
 
 /// The variables a child gets, each only when the setup's environment has it. No token, API key
 /// or variable of mintswarm's own is among them.
@@ -51,9 +51,6 @@ const END_GRACE: Duration = Duration::from_secs(2);
 
 /// How long the output is still read once the leader has exited, and how long reaping may take.
 const LAST_READ: Duration = Duration::from_millis(500);
-
-/// The pause between two checks whether the leader has exited.
-const EXIT_CHECK: Duration = Duration::from_millis(20);
 
 /// Runs `program` with `arguments`, keeping its standard error only when `keep_stderr` or
 /// the setup says so, and holding `talk` over its standard input and output when there is one.
@@ -100,13 +97,7 @@ pub(super) async fn supervise(
         stderr: child.stderr.take(),
         ..Output::default()
     };
-    let mut group = Group {
-        leader: child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw),
-        child,
-    };
+    let mut group = Group::from_child(child);
     if let Some(talk) = &talk {
         say(&mut stdin, talk.opening()).await;
     }
@@ -139,17 +130,17 @@ pub(super) async fn supervise(
     };
 
     drop(stdin);
-    let asked = early.is_some() || !group.ended_within(END_GRACE, &mut output).await;
+    let asked = early.is_some() || !ended_within(&mut group, END_GRACE, &mut output).await;
     if asked {
         group.signal(Signal::TERM);
-        if !group.ended_within(END_GRACE, &mut output).await {
+        if !ended_within(&mut group, END_GRACE, &mut output).await {
             group.signal(Signal::KILL);
         }
     }
     // A left-over child may hold the output open, so its end is not waited for.
     let _ = timeout(LAST_READ, output.drain()).await;
     group.signal(Signal::KILL);
-    let status = group.reap().await;
+    let status = reap(&mut group).await;
     if let Some(talk) = talk {
         while let (None, Some(line)) = (answered, output.line()) {
             if matches!(talk.hear(line), Step::Done) {
@@ -192,70 +183,25 @@ async fn say(stdin: &mut Option<ChildStdin>, messages: &[&str]) {
     }
 }
 
-/// The child and the process group it leads.
-struct Group {
-    child: Child,
-    /// The leader's pid while it is not reaped, and so still names its group.
-    leader: Option<Pid>,
-}
-
-impl Group {
-    /// Signals the whole group. A group that is gone, or whose only process has exited, refuses
-    /// the signal, which leaves nothing to do.
-    fn signal(&self, signal: Signal) {
-        if let Some(leader) = self.leader {
-            let _ = rustix::process::kill_process_group(leader, signal);
-        }
-    }
-
-    /// Waits until the leader has exited, without reaping it. An error means that it cannot be
-    /// waited for, so its pid may name another process and is forgotten.
-    async fn exited(&mut self) -> Result<(), Errno> {
-        let leader = self.leader.ok_or(Errno::CHILD)?;
-        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-        loop {
-            match rustix::process::waitid(WaitId::Pid(leader), options) {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) | Err(Errno::INTR) => sleep(EXIT_CHECK).await,
-                Err(error) => {
-                    self.leader = None;
-                    return Err(error);
-                }
-            }
-        }
-    }
-
-    /// Whether the leader exits within `grace`. Its output is read on meanwhile, so that a full
-    /// pipe does not hold it.
-    async fn ended_within(&mut self, grace: Duration, output: &mut Output) -> bool {
-        let end = Instant::now() + grace;
-        loop {
-            tokio::select! {
-                biased;
-                _ = self.exited() => return true,
-                () = sleep_until(end) => return false,
-                () = output.read(), if output.is_open() => {}
-            }
-        }
-    }
-
-    /// Reaps the leader, after the group's last signal.
-    async fn reap(&mut self) -> Exit {
-        match timeout(LAST_READ, self.child.wait()).await {
-            Ok(Ok(status)) => {
-                self.leader = None;
-                Exit::Status(status.code())
-            }
-            Ok(Err(_)) | Err(_) => Exit::Failed,
+/// Whether the leader of `group` exits within `grace`. Its output is read on meanwhile, so that
+/// a full pipe does not hold it.
+async fn ended_within(group: &mut Group, grace: Duration, output: &mut Output) -> bool {
+    let end = Instant::now() + grace;
+    loop {
+        tokio::select! {
+            biased;
+            _ = group.exited() => return true,
+            () = sleep_until(end) => return false,
+            () = output.read(), if output.is_open() => {}
         }
     }
 }
 
-impl Drop for Group {
-    /// Only a run dropped before its end still has a leader: the daemon went without a shutdown,
-    /// or the shutdown's grace ran out.
-    fn drop(&mut self) {
-        self.signal(Signal::KILL);
+/// Reaps the leader of `group`, after the group's last signal.
+async fn reap(group: &mut Group) -> Exit {
+    match group.reap(LAST_READ).await {
+        Some(status) => Exit::Status(status.code()),
+        None => Exit::Failed,
     }
 }
 
