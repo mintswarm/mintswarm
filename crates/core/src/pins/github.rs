@@ -48,7 +48,7 @@ impl<T: InstallationTokens> GitHubPinHost<T> {
 
     /// The kept reads of `repository`, which is `owner/name`, built when there are none yet. A
     /// failed build is not kept.
-    fn client(
+    pub(crate) fn client(
         &self,
         repository: &str,
         owner: &str,

@@ -4359,3 +4359,60 @@ terms:
     see: ["GitHub link", "user token"]
     refs: ["docs/architecture/authentication.md#the-github-link"]
     symbols: ["mark_link_broken"]
+
+  - term: "project probe"
+    definition: >-
+      The plane's check of one project's record and locations through the hosting reads, before
+      work starts. It runs every check in one run and gives a verdict that its failures fail and
+      its warnings leave alone, with a serves report for each tracker.
+    kind: "project"
+    see: ["project record", "location", "serves report"]
+    not: ["capability probe", "create probe"]
+
+  - term: "serves report"
+    definition: >-
+      For one tracker of a project, the roles it can serve, among tracking and source, and each
+      missing capability with its reason, as the project probe finds them.
+    kind: "project"
+    see: ["tracker", "project probe"]
+
+  - term: "shape rule"
+    definition: >-
+      The loader's one rule for how a location's commit is read: from its own documents when it
+      holds the kind's project document, definitions.yaml or settings.yaml; by the transitional
+      split of config.yaml when it holds that file alone; and refused, with the project document
+      missing, when it holds neither.
+    kind: "project"
+    see: ["transitional split", "location"]
+    refs: ["crates/config/src/project_config.rs"]
+    symbols: ["settings_shape", "definitions_shape", "SettingsShape", "DefinitionsShape"]
+
+  - term: "settings-only read"
+    definition: >-
+      The loader's read of a project's factory settings documents, settings.yaml, the tracker
+      mappings, trust.yaml and the repository settings documents, at one settings commit,
+      reading no path outside the settings location.
+    kind: "project"
+    see: ["shape rule", "intake trust", "definitions-only read"]
+    refs: ["crates/config/src/project_config.rs"]
+    symbols: ["read_project_settings", "ProjectSettings"]
+
+  - term: "definitions-only read"
+    definition: >-
+      The loader's read of a project's component names from its repository documents, or from
+      config.yaml under the transitional split, at one definitions commit, reading no path
+      outside the definitions location.
+    kind: "project"
+    see: ["shape rule", "settings-only read"]
+    refs: ["crates/config/src/project_config.rs"]
+    symbols: ["read_component_names"]
+
+  - term: "collaborator permission cache"
+    definition: >-
+      The control plane's record, in its database, of a person's permission on a project's
+      tracker, keyed by project, tracker key and login, read with that tracker's installation
+      token on a miss and fresh for 15 minutes, a 404 stored as no access and a failed read
+      stored as nothing.
+    kind: "project"
+    see: ["intake trust", "tracker key", "installation token", "RepoRole cache"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]

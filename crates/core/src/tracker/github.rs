@@ -85,6 +85,10 @@ use crate::keeper::land::{MergeTokens, TrackerToken};
 use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use crate::watch::token_read_error;
 
+mod user;
+
+pub use user::{InvalidTarget, USER_WRITE_RETRY, UserWrite, UserWriteError, UserWrites};
+
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
 const FIELD_IDS_STEP: &str = "set the field on one issue by hand so its values show the field's \
      id; see .mintswarm/dogfood/github/README.md, \"Field ids\"";
@@ -462,26 +466,36 @@ impl<T: InstallationTokens> GitHubTracker<T> {
         if let Some(id) = self.ids().get(name).copied() {
             return Ok(id);
         }
-        if let Some(id) = pass.issue_field_id(issue.clone(), name).await? {
-            self.learn(name, id);
-            return Ok(id);
+        let id = resolve_field_id(pass, issue, name).await?;
+        self.learn(name, id);
+        Ok(id)
+    }
+}
+
+/// The id of the field named `name`, read through `pass`: the one `issue`'s values show, else
+/// the organisation's. A refused or fruitless organisation read defers the call: it logs the
+/// operator's step and gives `field_missing`. It holds no id; a caller that keeps them learns the
+/// one it gives.
+pub(super) async fn resolve_field_id(
+    pass: &FieldPass<'_>,
+    issue: &IssueNumber,
+    name: &str,
+) -> Result<u64, FieldError> {
+    if let Some(id) = pass.issue_field_id(issue.clone(), name).await? {
+        return Ok(id);
+    }
+    match pass.organisation_field_id(name).await {
+        Ok(id) => Ok(id),
+        Err(error @ FieldError::Field(FieldFinding::FieldMissing)) => {
+            tracing::warn!(
+                field = name,
+                issue = issue.0,
+                "the field's id is not known and the organisation's field list does not \
+                 give it, so the issue is deferred and nothing is written: {FIELD_IDS_STEP}"
+            );
+            Err(error)
         }
-        match pass.organisation_field_id(name).await {
-            Ok(id) => {
-                self.learn(name, id);
-                Ok(id)
-            }
-            Err(error @ FieldError::Field(FieldFinding::FieldMissing)) => {
-                tracing::warn!(
-                    field = name,
-                    issue = issue.0,
-                    "the field's id is not known and the organisation's field list does not \
-                     give it, so the issue is deferred and nothing is written: {FIELD_IDS_STEP}"
-                );
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
+        Err(error) => Err(error),
     }
 }
 

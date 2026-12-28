@@ -227,7 +227,7 @@ pub use corpus_reads::{
 };
 pub use edit_history::EditHistoryReads;
 pub use envoy::{ENVOY_CONFIG_VAR, EnvoyConfig, EnvoyConfigError};
-pub use fields::{FieldClient, FieldPass};
+pub use fields::{FieldClient, FieldPass, FieldRefusal};
 pub use filing::{
     Closed, FieldIds, Filed, Filing, FilingError, IssueFiling, Outcome, ResolveFuture,
 };

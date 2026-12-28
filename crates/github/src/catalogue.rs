@@ -10,7 +10,7 @@ use mintswarm_domain::field::{
 };
 use mintswarm_domain::retry::RetryPolicy;
 
-use crate::fields::{Op, checked_pattern, classify};
+use crate::fields::{Op, Refusals, checked_pattern, classify, classify_with};
 use crate::rest::{ClientError, Reply, Rest, check_names};
 use crate::secret::Token;
 
@@ -56,7 +56,7 @@ impl GitHubFieldCatalogue {
     /// The id of the organisation's issue field named `name`, or `field_missing` when the
     /// organisation has no field of that name.
     pub async fn field_id(&self, name: &str) -> Result<u64, FieldError> {
-        organisation_field_id(&self.rest, &self.token, &self.owner, name).await
+        organisation_field_id(&self.rest, &self.token, &self.owner, name, Refusals::Plain).await
     }
 
     /// Every option of the organisation's issue field `field_id`, mapped or not.
@@ -118,17 +118,24 @@ impl GitHubFieldCatalogue {
 }
 
 /// The id of the issue field named `name` of the organisation `owner`, read through `rest` with
-/// `token`, or `field_missing` when the organisation has no field of that name.
+/// `token`, or `field_missing` when the organisation has no field of that name. A reply that is
+/// not a success is classified with `refusals`.
 pub(crate) async fn organisation_field_id(
     rest: &Rest,
     token: &Token,
     owner: &str,
     name: &str,
+    refusals: Refusals,
 ) -> Result<u64, FieldError> {
     for page in 1..=MAX_PAGES {
         let path = format!("/orgs/{owner}/issue-fields?per_page={PER_PAGE}&page={page}");
         let bad = || FieldError::Transport(format!("GET {path}: not the expected JSON"));
-        let body = success(&rest.get(&path, token, None).await?)?;
+        let reply = rest.get(&path, token, None).await?;
+        let body = if reply.status.is_success() {
+            reply.json()?
+        } else {
+            return Err(classify_with(&reply, Op::Read, refusals));
+        };
         let fields = body.as_array().ok_or_else(bad)?;
         if let Some(field) = fields
             .iter()

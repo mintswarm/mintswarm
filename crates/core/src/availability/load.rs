@@ -305,7 +305,7 @@ impl Availability {
     }
 }
 
-/// Sets `facts`' link state and login from `link`; `None` for a stored state that is not a
+/// Sets `facts`' link state, login and GitHub user from `link`; `None` for a stored state that is not a
 /// link state, which the store never gives.
 fn set_link(facts: &mut Facts, link: Option<&GitHubLink>) -> Option<()> {
     facts.link = match link {
@@ -319,5 +319,6 @@ fn set_link(facts: &mut Facts, link: Option<&GitHubLink>) -> Option<()> {
         None => None,
     };
     facts.login = link.map(|link| Login(link.login.clone()));
+    facts.github_user = link.map(|link| link.github_user.clone());
     Some(())
 }

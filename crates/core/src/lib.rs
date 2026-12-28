@@ -39,6 +39,8 @@
 //! user token (R11), and whether a person is ever offered it. [`availability`] decides each
 //! action's availability for a caller on an item or pull request, with its fallback URLs,
 //! CODEOWNERS ownership at accepted states, the envoy's grants cache and the per-request loader.
+//! [`user_writes`] makes the GitHub writes a person starts with their user token, keeping a user
+//! action record of each.
 //! [`ext`] holds the extension traits, `Tenancy`, `AuthProvider` and `SecretStore`, with their
 //! self-hosted implementations: one tenant, and the encrypted, versioned SecretStore in
 //! Postgres, written in the caller's transaction. [`auth_store`] keeps
@@ -47,9 +49,11 @@
 //! providers it serves, the token login provider among them, the login and session RPCs, and the
 //! session check every guarded handler calls first. [`app_keys`] reads the bee's and the
 //! keeper's private keys from the SecretStore entries `apps` names, and builds their token
-//! clients from them. [`trust_permissions`] is intake trust's collaborator permission cache: a
-//! person's permission on a project's tracker, read with the tracker's installation token and
-//! kept for 15 minutes.
+//! clients from them. [`probe`] is the project probe: the check of one project's record and
+//! locations through the hosting reads before work starts, every failure reported per check,
+//! with a serves report per tracker. [`trust_permissions`] is intake trust's collaborator
+//! permission cache: a person's permission on a project's tracker, read with the tracker's
+//! installation token and kept for 15 minutes.
 
 pub mod action_endpoints;
 mod api_write;
@@ -85,6 +89,7 @@ pub mod permissions;
 pub mod pins;
 pub mod plane;
 pub mod priority;
+pub mod probe;
 pub mod projects;
 pub mod queue;
 pub mod reclassify;
@@ -98,5 +103,6 @@ pub mod store;
 pub mod testing;
 pub mod tracker;
 pub mod trust_permissions;
+pub mod user_writes;
 pub mod warnings;
 pub mod watch;
