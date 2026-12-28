@@ -151,14 +151,6 @@ The ticket tools draft, check, search for and file tickets as this session, thro
 - **The handle.** It is held in process memory only, and never in a result or a log. A flow past its `expires_at`, or a call naming another provider, begins a new login; a restart loses the handle, and the next call begins a new login.
 - **Signing in again.** A call with no flow held begins a new login also when signed in. The current token stays in use until the new grant replaces it, in memory and in the store, and the earlier session stays open on the plane until its own limits end it.
 
-## Link
-
-`link` links the signed-in mintswarm identity to a GitHub account through `AuthService.BeginLink` and `AuthService.PollDeviceLink`, the device flow of [the GitHub link](authentication.md#the-github-link); the person signs in with [`login`](#login) first. It takes no arguments.
-
-- **Begin.** With no flow held, a call makes one `BeginLink` with `client_kind` `CLIENT_KIND_CONSOLE_MCP` and the host's name. A `device` answer is held and answered `{ "state": "started", "user_code", "verification_url", "interval_seconds", "expires_at" }`, built field by field, never with the handle; the tool's description tells the agent to relay the code and the URL to the person word for word. A link challenge carries no request description, so none is answered; a `description` the plane sends is added, to relay too. A `redirect` answer is refused: the console MCP links only with the device flow. A `device` answer without a handle is refused too, and no flow is held.
-- **Poll.** While a flow is held and has not passed its `expires_at`, a call makes one `PollDeviceLink` with the handle. `pending` answers the challenge again with `"state": "pending"`. The new link forgets the handle and is answered `{ "state": "linked", "link" }`, where `link` is the `Link`'s proto JSON: its `state`, `login` and `github_user_id`, a string. `NOT_FOUND`, `PERMISSION_DENIED`, `ALREADY_EXISTS` and `FAILED_PRECONDITION` forget the handle and answer the error line, and after `NOT_FOUND` the line adds `; the next link call starts a new link`. Any other failure, such as `UNAVAILABLE`, keeps the handle.
-- **The handle.** It is held in process memory only, and never in a result or a log. A flow past its `expires_at`, or a call after `linked`, begins a new link; a restart loses the handle. A link writes nothing to the token store.
-
 ### Storage
 
 The session token is kept by plane origin, in the OS keychain when its tool is on `PATH`, else in a 0600 file:
@@ -183,6 +175,14 @@ On an `UNAUTHENTICATED` answer to any call, a tool's or the background renewal's
 A refused token leaves the store only where an entry still holds it, as far as one process can tell. A token found by a read is used only if it differs from the refused one and no token became current while the store was read, and it is never written back.
 
 The keychain lookup and delete, and the file's read-modify-write, are not atomic across processes, and no lock guards them. Another console MCP's write that lands inside a removal or a file update can be lost, which costs that process a new login; no token is ever exposed.
+
+## Link
+
+`link` links the signed-in mintswarm identity to a GitHub account through `AuthService.BeginLink` and `AuthService.PollDeviceLink`, the device flow of [the GitHub link](authentication.md#the-github-link); the person signs in with [`login`](#login) first. It takes no arguments.
+
+- **Begin.** With no flow held, a call makes one `BeginLink` with `client_kind` `CLIENT_KIND_CONSOLE_MCP` and the host's name. A `device` answer is held and answered `{ "state": "started", "user_code", "verification_url", "interval_seconds", "expires_at" }`, built field by field, never with the handle; the tool's description tells the agent to relay the code and the URL to the person word for word. A link challenge carries no request description, so none is answered; a `description` the plane sends is added, to relay too. A `redirect` answer is refused: the console MCP links only with the device flow. A `device` answer without a handle is refused too, and no flow is held.
+- **Poll.** While a flow is held and has not passed its `expires_at`, a call makes one `PollDeviceLink` with the handle. `pending` answers the challenge again with `"state": "pending"`. The new link forgets the handle and is answered `{ "state": "linked", "link" }`, where `link` is the `Link`'s proto JSON: its `state`, `login` and `github_user_id`, a string. `NOT_FOUND`, `PERMISSION_DENIED`, `ALREADY_EXISTS` and `FAILED_PRECONDITION` forget the handle and answer the error line, and after `NOT_FOUND` the line adds `; the next link call starts a new link`. Any other failure, such as `UNAVAILABLE`, keeps the handle.
+- **The handle.** It is held in process memory only, and never in a result or a log. A flow past its `expires_at`, or a call after `linked`, begins a new link; a restart loses the handle. A link writes nothing to the token store.
 
 ## Session identity
 
