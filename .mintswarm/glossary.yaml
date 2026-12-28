@@ -4039,3 +4039,38 @@ terms:
       A pipeline run of a work item that has not ended.
     kind: "project"
     see: ["pipeline run", "steer message"]
+
+  - term: "external event"
+    definition: >-
+      A change outside the factory that a pipeline can wait for, named by one of the closed set
+      of event names, such as checks_failed, conflict, approved or merged on a pull request.
+    kind: "project"
+    see: ["event source", "event wait", "trigger"]
+    refs: ["docs/architecture/pipelines.md#68-triggers"]
+
+  - term: "event source"
+    definition: >-
+      The code-defined adapter of one tracker kind that gives external events for its subjects:
+      the event names it supports, the state each one holds by, and the deliveries that make the
+      control plane read that state again.
+    kind: "project"
+    see: ["external event", "tracker", "watch log"]
+    refs: ["docs/architecture/project-trackers.md"]
+
+  - term: "event wait"
+    definition: >-
+      A call of the built-in await_event, carried out as a job that no one leases, which waits
+      until one of the external events the call names holds for its pull request and then ends
+      with that event as its outcome.
+    kind: "project"
+    see: ["external event", "event listener", "human call", "call site"]
+    refs: ["docs/architecture/pipelines.md#built-in-actions", "docs/architecture/job-queue.md"]
+
+  - term: "event listener"
+    definition: >-
+      The row that registers an event wait's interest: its job, its pull request, the events it
+      names in call-site order, when it began to wait and the reviews it already knew then. It
+      is deleted with the job.
+    kind: "project"
+    see: ["event wait"]
+    refs: ["docs/architecture/item-dag.md#pull-request-reconciliation"]
