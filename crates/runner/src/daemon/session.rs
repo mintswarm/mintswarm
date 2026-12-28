@@ -7,22 +7,26 @@
 //! never share a connection with `Connect`; it then starts the supervisor, which:
 //!
 //! 1. without [`SessionConfig::credentials`], sends the relaxed `Register`, once per process,
-//!    with only `runner_version` set, retrying with backoff until the call succeeds; its
+//!    with only `runner_version` and the code stores of [`SessionConfig::runner_dir`] set, as
+//!    [`held_code_stores`] lists them, retrying with backoff until the call succeeds; its
 //!    repositories, memory store and definitions and settings locations become the facts when
 //!    the answer passes its receive check.
 //!    A joined runner, with credentials, registered when it joined and skips it: its facts come
 //!    with its first `HelloAccepted`;
 //! 2. opens a stream through the link with its own `Hello`, in the [`SessionConfig::mode`],
 //!    observer by default, carrying the latest probe results and harnesses that
-//!    [`SessionConfig::capabilities`] holds; the link takes the `Hello`'s outbox position from
+//!    [`SessionConfig::capabilities`] holds and the code stores of the runner directory, as
+//!    `Register` lists them, but none after a `repository_mismatch` rejection until a `Hello` is
+//!    accepted; the link takes the `Hello`'s outbox position from
 //!    [`SessionConfig::store`], and with credentials opens `Connect` with a bearer from the
 //!    access-token client ([`TokenSource`]) and sends `Reauthenticate` on the open stream when
 //!    the client's token changes, checked every heartbeat period; without them it connects
 //!    without a bearer, as a development plane allows;
 //! 3. watches the link's stream generations and adopts any generation at or above the one it
 //!    serves, a caller's included: on `Open` it replaces the facts with the ones the
-//!    `HelloAccepted` carries, its locations included, counts the connection and serves the stream, resetting the
-//!    backoff at its first timer heartbeat, once it has stayed open for a heartbeat period;
+//!    `HelloAccepted` carries, its locations included, counts the connection and serves the
+//!    stream, resetting the backoff at its first timer heartbeat, once it has stayed open for a
+//!    heartbeat period;
 //!    on any `Ended` it pauses for the `GoAway`'s `reconnect_after`, as is, when it names one,
 //!    or else for the backoff's next delay, then reopens with its own `Hello` only when that
 //!    generation is still the newest, so it never replaces a caller's stream; on
@@ -58,6 +62,7 @@ pub mod link;
 use std::fmt;
 use std::future::Future;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +81,7 @@ use link::{Generation, LinkSettings, Phase, StreamEnd};
 pub use link::{Link, LinkError};
 
 use crate::daemon::SharedLog;
+use crate::exec::git::{HeldCodeStore, held_code_stores, unknown_git_probe};
 use crate::exec::store::Store;
 use crate::plane_auth::{Clock, RunnerIdentity, SystemClock, TokenSource};
 use crate::probe::{self, Capabilities};
@@ -142,6 +148,9 @@ pub struct SessionConfig {
     /// The joined runner's identity, with which the link takes its access tokens and the
     /// session skips `Register`; none by default, when the runner connects without a token.
     pub credentials: Option<Credentials>,
+    /// The runner directory, whose code stores `Register` and every `Hello` list; none by
+    /// default, when they list none.
+    pub runner_dir: Option<PathBuf>,
 }
 
 /// A joined runner's identity and the clock that measures what remains of its access tokens.
@@ -180,7 +189,7 @@ impl Credentials {
 impl SessionConfig {
     /// A config for the plane at `plane_address`, with this build's version, one worker, and the
     /// default backoff, call timeout, keep-alive and push guard, observer mode, no usage limits,
-    /// no capabilities, no store and no credentials.
+    /// no capabilities, no store, no credentials and no runner directory.
     pub fn new(plane_address: impl Into<String>) -> Self {
         SessionConfig {
             plane_address: plane_address.into(),
@@ -196,6 +205,7 @@ impl SessionConfig {
             push_guard: DEFAULT_PUSH_GUARD,
             store: None,
             credentials: None,
+            runner_dir: None,
         }
     }
 }
@@ -442,6 +452,7 @@ impl Session {
             link: Arc::clone(&link),
             client,
             status,
+            unlisted: false,
         };
         let task = tokio::spawn(supervisor.run());
         Session {
@@ -567,6 +578,9 @@ struct Supervisor {
     /// The plane's client; `None` when its address is not a URL.
     client: Option<RunnerServiceClient<Channel>>,
     status: watch::Sender<Status>,
+    /// Whether the next `Hello`s list no stores: set by a `repository_mismatch` rejection and
+    /// cleared when a `Hello` is accepted.
+    unlisted: bool,
 }
 
 impl Supervisor {
@@ -606,7 +620,7 @@ impl Supervisor {
         }
         let mut generations = self.link.generation();
         let mut own = generations.borrow().number;
-        let hello = self.hello();
+        let hello = self.hello().await;
         self.link.reopen(hello, own).await;
         // The generation whose `Open` was counted, and its heartbeat timer.
         let mut served: Option<u64> = None;
@@ -657,18 +671,33 @@ impl Supervisor {
                 Phase::Ended(end) => {
                     heartbeat = None;
                     self.set_state(SessionState::Connecting);
-                    self.pause(reconnect_delay(end)).await;
-                    let hello = self.hello();
+                    let delay = self.ended(end);
+                    self.pause(delay).await;
+                    let hello = self.hello().await;
                     self.link.reopen(hello, own).await;
                 }
             }
         }
     }
 
-    /// Takes an accepted stream's facts and counts the connection. The backoff is left alone:
-    /// a stream that ends before its first heartbeat, as when its sender cannot read the store,
-    /// does not reset it.
+    /// Takes the end of the stream the session served: after a `repository_mismatch`
+    /// rejection, the `Hello`s list no stores until one is accepted. Gives the pause the end
+    /// names, `None` leaving it to the backoff.
+    fn ended(&mut self, end: StreamEnd) -> Option<Duration> {
+        if end == StreamEnd::Rejected(wire::HelloRejectionStatus::RepositoryMismatch) {
+            self.unlisted = true;
+            self.log(format_args!(
+                "the plane does not accept the listed stores; the next Hello lists none"
+            ));
+        }
+        reconnect_delay(end)
+    }
+
+    /// Takes an accepted stream's facts and counts the connection; the next `Hello`s list the
+    /// stores again. The backoff is left alone: a stream that ends before its first heartbeat,
+    /// as when its sender cannot read the store, does not reset it.
     fn adopt(&mut self, accepted: &wire::HelloAccepted) {
+        self.unlisted = false;
         self.status.send_modify(|status| {
             status.state = SessionState::Connected;
             status.connections += 1;
@@ -717,16 +746,47 @@ impl Supervisor {
         self.link.send_timer_heartbeat(self.heartbeat());
     }
 
-    /// Sends `Register` with only `runner_version`; keeps its facts when the answer passes its
-    /// receive check and no `HelloAccepted` has set any yet.
+    /// The code stores of the runner directory, as [`held_code_stores`] lists them on a
+    /// blocking thread with the latest `tool.git` result; none without a runner directory.
+    async fn listed(&self) -> Vec<HeldCodeStore> {
+        let Some(dir) = self.config.runner_dir.clone() else {
+            return Vec::new();
+        };
+        let git = self
+            .config
+            .capabilities
+            .borrow()
+            .result("tool.git")
+            .cloned()
+            .unwrap_or_else(unknown_git_probe);
+        let mut log = self.log.clone();
+        tokio::task::spawn_blocking(move || held_code_stores(&dir, &git, &mut log))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The relaxed `Register`: only `runner_version` and the code stores of the runner
+    /// directory.
+    async fn register_request(&self) -> wire::RegisterRequest {
+        wire::RegisterRequest {
+            runner_version: self.config.runner_version.clone(),
+            repositories: self
+                .listed()
+                .await
+                .iter()
+                .map(HeldCodeStore::register_repository)
+                .collect(),
+            ..wire::RegisterRequest::default()
+        }
+    }
+
+    /// Sends the relaxed `Register`; keeps its facts when the answer passes its receive check
+    /// and no `HelloAccepted` has set any yet.
     async fn register(
         &mut self,
         client: &mut RunnerServiceClient<Channel>,
     ) -> Result<(), CallFailure> {
-        let request = wire::RegisterRequest {
-            runner_version: self.config.runner_version.clone(),
-            ..wire::RegisterRequest::default()
-        };
+        let request = self.register_request().await;
         let response =
             match tokio::time::timeout(self.config.call_timeout, client.register(request)).await {
                 Ok(Ok(response)) => response.into_inner(),
@@ -756,8 +816,18 @@ impl Supervisor {
     }
 
     /// The session's own `Hello`, in the configured mode, with the latest capabilities, which
-    /// are then seen; the link sets its outbox position.
-    fn hello(&mut self) -> wire::Hello {
+    /// are then seen, and the code stores of the runner directory, none while a
+    /// `repository_mismatch` is unanswered; the link sets its outbox position.
+    async fn hello(&mut self) -> wire::Hello {
+        let repositories = if self.unlisted {
+            Vec::new()
+        } else {
+            self.listed()
+                .await
+                .iter()
+                .map(HeldCodeStore::hello_repository)
+                .collect()
+        };
         let capabilities = self.config.capabilities.borrow_and_update().clone();
         wire::Hello {
             runner_version: self.config.runner_version.clone(),
@@ -772,6 +842,7 @@ impl Supervisor {
             arch: std::env::consts::ARCH.to_owned(),
             harnesses: capabilities.harnesses,
             capabilities: capabilities.results,
+            repositories,
             ..wire::Hello::default()
         }
     }
@@ -828,9 +899,14 @@ fn heartbeat_period(seconds: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use mintswarm_proto::runner::v1::connect_request;
+    use tempfile::TempDir;
 
     use super::*;
+    use crate::exec::git::tests::git_probe;
+    use crate::exec::git::{GitHostSettings, RepoStores};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -861,6 +937,7 @@ mod tests {
             link,
             client: None,
             status,
+            unlisted: false,
         }
     }
 
@@ -1025,12 +1102,129 @@ mod tests {
         // The link sets the outbox epoch before the Hello is sent.
         let hello = wire::Hello {
             outbox_epoch: Uuid::now_v7().to_string(),
-            ..supervisor.hello()
+            ..supervisor.hello().await
         };
         wire::ConnectRequest {
             body: Some(connect_request::Body::Hello(hello)),
         }
         .receive()
         .unwrap();
+    }
+
+    /// The code repository `key` at `git@github.com:o/<key>.git`, on `main`.
+    fn code(key: &str) -> wire::ProjectRepository {
+        wire::ProjectRepository {
+            repo_key: key.to_owned(),
+            remote: format!("git@github.com:o/{key}.git"),
+            work_branch: "main".to_owned(),
+        }
+    }
+
+    /// A runner directory holding the code stores `app` and `docs` and the location store of
+    /// a definitions location in `o/defs`.
+    fn two_code_stores() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        RepoStores::ensure(
+            dir.path(),
+            &git_probe(Some("2.45.0")),
+            &GitHostSettings::default(),
+            &[code("app"), code("docs")],
+            Some(&wire::ProjectLocation {
+                remote: "git@github.com:o/defs.git".to_owned(),
+                git_ref: "main".to_owned(),
+                path: ".mintswarm".to_owned(),
+            }),
+            None,
+            &mut Vec::new(),
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dir.path().join("repos"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["app.git", "docs.git", "o--defs.git"]);
+        dir
+    }
+
+    /// A supervisor listing the code stores of `dir`.
+    fn listing(dir: &Path) -> Supervisor {
+        let mut config = SessionConfig::new("http://127.0.0.1:9");
+        config.runner_dir = Some(dir.to_path_buf());
+        supervisor(config, Backoff::new(MS, MS))
+    }
+
+    /// The repo keys and remotes a `Hello` lists.
+    async fn hello_pairs(supervisor: &mut Supervisor) -> Vec<(String, String)> {
+        supervisor
+            .hello()
+            .await
+            .repositories
+            .into_iter()
+            .map(|listed| (listed.repo_key, listed.remote))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn register_and_hello_list_the_same_stores_of_one_directory() {
+        let dir = two_code_stores();
+        let mut supervisor = listing(dir.path());
+        let register: Vec<(String, String)> = supervisor
+            .register_request()
+            .await
+            .repositories
+            .into_iter()
+            .map(|listed| (listed.repo_key, listed.remote))
+            .collect();
+        let expected = [
+            ("app".to_owned(), "git@github.com:o/app.git".to_owned()),
+            ("docs".to_owned(), "git@github.com:o/docs.git".to_owned()),
+        ];
+        assert_eq!(register, expected);
+        assert_eq!(hello_pairs(&mut supervisor).await, register);
+    }
+
+    #[tokio::test]
+    async fn a_directory_without_stores_lists_none_in_register_or_hello() {
+        let dir = TempDir::new().unwrap();
+        let mut empty = listing(dir.path());
+        assert!(empty.register_request().await.repositories.is_empty());
+        assert!(empty.hello().await.repositories.is_empty());
+
+        // Without a runner directory, nothing is listed either.
+        let mut unset = supervisor(
+            SessionConfig::new("http://127.0.0.1:9"),
+            Backoff::new(MS, MS),
+        );
+        assert!(unset.register_request().await.repositories.is_empty());
+        assert!(unset.hello().await.repositories.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ended_with_a_repository_mismatch_makes_hello_list_none_until_one_is_accepted() {
+        let dir = two_code_stores();
+        let mut supervisor = listing(dir.path());
+        let both = hello_pairs(&mut supervisor).await;
+        assert_eq!(both.len(), 2, "{both:?}");
+
+        assert_eq!(
+            supervisor.ended(StreamEnd::Rejected(
+                wire::HelloRejectionStatus::RepositoryMismatch
+            )),
+            None
+        );
+        assert!(hello_pairs(&mut supervisor).await.is_empty());
+        // A lost stream before one is accepted keeps listing none.
+        assert_eq!(supervisor.ended(StreamEnd::Lost), None);
+        assert!(hello_pairs(&mut supervisor).await.is_empty());
+
+        supervisor.adopt(&wire::HelloAccepted::default());
+        assert_eq!(hello_pairs(&mut supervisor).await, both);
+        // A lost stream leaves the listing as it was.
+        assert_eq!(supervisor.ended(StreamEnd::Lost), None);
+        assert_eq!(hello_pairs(&mut supervisor).await, both);
+        assert_eq!(
+            supervisor.ended(StreamEnd::GoAway(Some(5 * MS))),
+            Some(5 * MS)
+        );
     }
 }
