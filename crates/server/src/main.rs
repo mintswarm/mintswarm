@@ -892,6 +892,16 @@ struct CheckArgs {
     /// document the descriptors generate, and which holds no other `*.json`
     #[arg(long, value_name = "DIR", group = "files")]
     openapi: Option<PathBuf>,
+    /// A project setup file, each of whose code repositories must have its repository settings
+    /// document once --config is loaded through the transitional split with the keeper pair from
+    /// the --keeper-manifest name
+    #[arg(
+        long,
+        value_name = "FILE",
+        group = "files",
+        requires_all = ["config", "keeper_manifest"]
+    )]
+    project_setup: Option<PathBuf>,
     /// Write the stage-result schema to its file, the frontmatter and data-shape schemas into
     /// their directories and the OpenAPI document into its directory, creating directories and
     /// removing stray `*.schema.json` and, in the OpenAPI directory, stray `*.json`, instead of
@@ -899,7 +909,13 @@ struct CheckArgs {
     #[arg(
         long,
         requires = "generated",
-        conflicts_with_all = ["config", "keeper_manifest", "authentication", "metrics"]
+        conflicts_with_all = [
+            "config",
+            "keeper_manifest",
+            "authentication",
+            "metrics",
+            "project_setup"
+        ]
     )]
     write: bool,
 }
@@ -2177,6 +2193,7 @@ fn run_check(args: CheckArgs) -> ExitCode {
         frontmatter_schemas: args.frontmatter_schemas,
         data_schemas: args.data_schemas,
         openapi: args.openapi,
+        project_setup: args.project_setup,
     };
     match check::run(&paths, args.write) {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
