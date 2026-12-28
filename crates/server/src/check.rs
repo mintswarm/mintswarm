@@ -1,24 +1,34 @@
 //! `mintswarm-server check`: the live checks of the plane's own files, each reading only the
-//! file it is given. [`run`] checks a repository config's state names against the state rule, a
+//! file it is given, but for the project setup check, which also reads the config and the keeper
+//! manifest. [`run`] checks a repository config's state names against the state rule, a
 //! keeper App manifest's subscriptions against [`KEEPER_SUBSCRIBED`], the authentication doc
 //! against the `mintswarm.auth.v1` contract, the metrics doc's journal line against the OTLP
 //! codec, a stage-result schema file, a directory of frontmatter schemas, a directory of
 //! data-shape schemas and the Control API's OpenAPI directory against the descriptors, or writes
-//! those generated files.
+//! those generated files. With a project setup file, it also loads the repository config through
+//! the transitional split, with the keeper's slug-to-role pair from the keeper manifest's `name`,
+//! and checks that every code repository of the setup has its repository settings document.
 //!
 //! A rule a file breaks is a [`Finding`]; a file that cannot be read or written, a text input
 //! that is not UTF-8, or a schema or an OpenAPI document that does not generate is an
 //! [`Error`].
 
 use std::fmt;
+use std::future::{Future, ready};
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::{ESCALATED, IMPLEMENTING, load_repo_config};
+use mintswarm_config::{
+    CONFIG_FILE, ESCALATED, IMPLEMENTING, LocationReader, Pins, load_project_config,
+    load_project_setup, load_repo_config, missing_repository_settings,
+};
 use mintswarm_core::state_sync::rule::{
     BlockerChange, BlockerChangeKind, Cause, Children, Facts, decide, open_blockers,
 };
-use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::hosting::RepoReadError;
+use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::tracker::IssueState;
+use mintswarm_domain::vcs::{Entry, EntryKind, Listing, RepoPath};
 use mintswarm_proto::{otlp, schema};
 
 use crate::control_api;
@@ -40,6 +50,11 @@ pub const FRONTMATTER_SCHEMAS: &str = "frontmatter-schemas";
 pub const DATA_SCHEMAS: &str = "data-schemas";
 /// The flag of the Control API's OpenAPI document check.
 pub const OPENAPI: &str = "openapi";
+/// The flag of the repository settings document check over a project setup file.
+pub const PROJECT_SETUP: &str = "project-setup";
+
+/// The commit the project setup check pins both locations at: its reader serves every commit.
+const UNPINNED: &str = "0000000000000000000000000000000000000000";
 
 /// The suffix of every file in a schema directory.
 const SCHEMA_SUFFIX: &str = ".schema.json";
@@ -134,6 +149,10 @@ pub struct Paths {
     /// The directory of the committed Control API OpenAPI document, holding
     /// [`control_api::OPENAPI_FILE`] alone.
     pub openapi: Option<PathBuf>,
+    /// A project setup file, `.mintswarm/dogfood/project-setup.yaml`, whose code repositories
+    /// must each have a repository settings document in [`Paths::config`] loaded through the
+    /// transitional split with the keeper pair from [`Paths::keeper_manifest`].
+    pub project_setup: Option<PathBuf>,
 }
 
 /// A rule a checked file breaks.
@@ -185,6 +204,9 @@ pub enum Error {
     /// The Control API's OpenAPI document does not generate.
     #[error("the OpenAPI document does not generate: {0}")]
     OpenApi(#[from] control_api::Error),
+    /// The runtime the project config load runs on cannot be built.
+    #[error("cannot build a runtime: {0}")]
+    Runtime(std::io::Error),
 }
 
 /// A generated file of a directory: its name and its bytes.
@@ -220,6 +242,17 @@ pub fn run(paths: &Paths, write: bool) -> Result<Vec<Finding>, Error> {
     }
     if let Some(path) = &paths.keeper_manifest {
         findings.extend(check_keeper_manifest(&read_text(path)?));
+    }
+    if let Some(path) = &paths.project_setup {
+        findings.extend(match (&paths.config, &paths.keeper_manifest) {
+            (Some(config), Some(manifest)) => {
+                check_project_setup(&read_text(path)?, &read(config)?, &read_text(manifest)?)?
+            }
+            _ => vec![finding(
+                PROJECT_SETUP,
+                "needs a config and a keeper manifest beside it",
+            )],
+        });
     }
     if let Some(path) = &paths.authentication {
         findings.extend(check_authentication(&read_text(path)?)?);
@@ -431,6 +464,134 @@ fn check_keeper_manifest(text: &str) -> Vec<Finding> {
                  {KEEPER_SUBSCRIBED:?}"
             ),
         )],
+    }
+}
+
+/// Every code repository of the project `setup` holds has its repository settings document,
+/// once `config` is loaded as the `config.yaml` of both its locations, through the transitional
+/// split, with the pair of the keeper `manifest`'s `name` and [`AppRole::Keeper`].
+fn check_project_setup(setup: &str, config: &[u8], manifest: &str) -> Result<Vec<Finding>, Error> {
+    let record = load_project_setup(setup)
+        .map_err(|error| error.to_string())
+        .and_then(|draft| draft.into_record().map_err(|error| error.to_string()));
+    let record = match record {
+        Ok(record) => record,
+        Err(error) => {
+            return Ok(vec![finding(
+                PROJECT_SETUP,
+                format!("does not load: {error}"),
+            )]);
+        }
+    };
+    let name = serde_json::from_str::<serde_json::Value>(manifest)
+        .ok()
+        .and_then(|manifest| manifest.get("name")?.as_str().map(str::to_owned));
+    let Some(name) = name else {
+        return Ok(vec![finding(
+            PROJECT_SETUP,
+            "the keeper manifest has no name to pair with the keeper role",
+        )]);
+    };
+    let reader = OneFileReader::new(&record, config);
+    // The reader serves its one file at any commit, so the pins name none in particular.
+    let pins = Pins {
+        definitions: RevId(UNPINNED.to_owned()),
+        settings: RevId(UNPINNED.to_owned()),
+    };
+    let pairs = [(name, AppRole::Keeper)];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(Error::Runtime)?;
+    let loaded = runtime.block_on(load_project_config(&reader, &record, &pins, Some(&pairs)));
+    let config = match loaded {
+        Ok(config) => config,
+        Err(error) => {
+            return Ok(vec![finding(
+                PROJECT_SETUP,
+                format!("the config does not load through the transitional split: {error}"),
+            )]);
+        }
+    };
+    Ok(missing_repository_settings(&config)
+        .into_iter()
+        .map(|repo_key| {
+            finding(
+                PROJECT_SETUP,
+                format!(
+                    "the code repository {repo_key} has no repository settings document \
+                     repository-settings/{repo_key}.yaml"
+                ),
+            )
+        })
+        .collect())
+}
+
+/// A [`LocationReader`] serving one file as the `config.yaml` of a record's definitions and
+/// settings locations, at any commit, and nothing else.
+struct OneFileReader<'a> {
+    /// Each location's repository with the path of its `config.yaml`.
+    files: Vec<(String, RepoPath)>,
+    /// The file's bytes.
+    bytes: &'a [u8],
+}
+
+impl<'a> OneFileReader<'a> {
+    fn new(record: &ProjectRecord, bytes: &'a [u8]) -> Self {
+        let mut files: Vec<(String, RepoPath)> = Vec::new();
+        for location in [record.definitions(), record.settings()] {
+            let file = (location.repository.clone(), config_path(location));
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        Self { files, bytes }
+    }
+}
+
+/// The path of `config.yaml` under `location`, from its repository's root.
+fn config_path(location: &Location) -> RepoPath {
+    let path = if location.path.is_empty() {
+        CONFIG_FILE.to_owned()
+    } else {
+        format!("{}/{CONFIG_FILE}", location.path)
+    };
+    RepoPath(path.into_bytes())
+}
+
+impl LocationReader for OneFileReader<'_> {
+    fn read(
+        &self,
+        location: &Location,
+        _commit: &RevId,
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
+        let served = self
+            .files
+            .iter()
+            .any(|(repository, file)| *repository == location.repository && file == path);
+        ready(Ok(served.then(|| self.bytes.to_vec())))
+    }
+
+    fn list(
+        &self,
+        location: &Location,
+        _commit: &RevId,
+        path: &RepoPath,
+    ) -> impl Future<Output = Result<Listing, RepoReadError>> + Send {
+        let mut entries = self
+            .files
+            .iter()
+            .filter(|(repository, _)| *repository == location.repository)
+            .map(|(_, file)| Entry {
+                path: file.clone(),
+                kind: EntryKind::File,
+            })
+            .peekable();
+        ready(if entries.peek().is_none() {
+            Err(RepoReadError::Inaccessible)
+        } else {
+            Ok(Listing::of_entries(path, entries))
+        })
     }
 }
 

@@ -373,10 +373,11 @@ mintswarm-server check --config .mintswarm/config.yaml \
   --authentication docs/architecture/authentication.md --metrics docs/architecture/metrics.md \
   --stage-result-schema api/schemas/runner/v1/stage_result.schema.json \
   --frontmatter-schemas api/schemas/runner/v1/frontmatter \
-  --data-schemas api/schemas/runner/v1/data --openapi api/openapi
+  --data-schemas api/schemas/runner/v1/data --openapi api/openapi \
+  --project-setup .mintswarm/dogfood/project-setup.yaml
 ```
 
-Each flag names one file, or for `--frontmatter-schemas`, `--data-schemas` and `--openapi` one directory, and runs its own check, which reads only that path; at least one is required.
+Each flag names one file, or for `--frontmatter-schemas`, `--data-schemas` and `--openapi` one directory, and runs its own check, which reads only that path, except that `--project-setup` also reads the `--config` and `--keeper-manifest` files, which it requires; at least one is required.
 
 | Flag | The file must |
 | --- | --- |
@@ -388,6 +389,7 @@ Each flag names one file, or for `--frontmatter-schemas`, `--data-schemas` and `
 | `--frontmatter-schemas` | hold, as a directory, one `<kind>.schema.json` per artefact kind with frontmatter, each byte for byte the schema the descriptors generate, and no other `*.schema.json` |
 | `--data-schemas` | hold, as a directory, one `<data_kind>.schema.json` per data shape, a message carrying the `data_kind` option, each byte for byte the schema the descriptors generate, and no other `*.schema.json` |
 | `--openapi` | hold, as a directory, `mintswarm.control.v1.openapi.json`, byte for byte the OpenAPI document of the `mintswarm.control.v1` routes the descriptors generate, and no other `*.json` |
+| `--project-setup` | load as a project setup, with `--config` and `--keeper-manifest` beside it, and give every code repository its repository settings document `repository-settings/<repo-key>.yaml` once the `--config` file, served as the `config.yaml` of both of the setup's locations, is loaded through the transitional split with the pair of the `--keeper-manifest` `name` and the keeper role |
 
 Each finding is one line on stdout, `<flag>: <message>`, and the run exits 1. With no finding it prints nothing and exits 0. A file that cannot be read, a text input that is not UTF-8, or a schema or an OpenAPI document that does not generate exits 2 with the reason on stderr, as do usage errors.
 

@@ -1,0 +1,20 @@
+[
+  {
+    "id": 6001,
+    "node_id": "LA_kwDOAAAPoc8AAAABF3c",
+    "url": "https://api.github.com/repos/acme/widgets/labels/mintswarm",
+    "name": "mintswarm",
+    "color": "0e8a16",
+    "default": false,
+    "description": "Picked up by the factory"
+  },
+  {
+    "id": 6002,
+    "node_id": "LA_kwDOAAAPoc8AAAABF3d",
+    "url": "https://api.github.com/repos/acme/widgets/labels/component:core",
+    "name": "component:core",
+    "color": "1d76db",
+    "default": false,
+    "description": null
+  }
+]
