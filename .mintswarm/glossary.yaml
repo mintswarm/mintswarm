@@ -4294,3 +4294,12 @@ terms:
     kind: "project"
     see: ["project record", "project setup file", "handle registry"]
     refs: ["crates/server/README.md"]
+
+  - term: "domain error"
+    definition: >-
+      An error a dogfood tool or its Rust port raises whose message is the tool's own text;
+      where it stands for a third-party error (decoder, operating system, library), it is raised
+      from that error without the error's text.
+    kind: "project"
+    refs: [".mintswarm/dogfood/errors.py"]
+    symbols: ["DomainError"]
