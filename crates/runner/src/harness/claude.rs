@@ -10,6 +10,15 @@
 //! ([`claude_job_agent`]), is the same agent with its own header generator and `name`, the
 //! [`JOB_TOOLS`] after the stage's tools, and an `mcpServers` list holding one inline entry, the
 //! job MCP bound to the job and step.
+//!
+//! The Claude Code adapter is in its submodules: [`pins`], the versions `versions.toml`
+//! validates and the flags each spells; [`stream`], the reader of the stream-json output;
+//! [`launch`], the launch of a stage session; and [`adapter`], the `HarnessAdapter` over them.
+
+pub mod adapter;
+pub mod launch;
+pub mod pins;
+pub mod stream;
 
 use std::io;
 use std::path::Path;
