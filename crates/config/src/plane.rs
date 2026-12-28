@@ -169,6 +169,10 @@ pub struct PlaneConfig {
     /// repository's owners do, in the file's order, empty when absent. Checked at load and not
     /// read yet.
     pub bootstrap_operators: Vec<BootstrapOperator>,
+    /// `act_as_user`: whether the plane acts on GitHub as a linked person, with their user token
+    /// (design #634 §9 input 7). False when absent or null, and then every GitHub action a person
+    /// is offered becomes Open on GitHub.
+    pub act_as_user: bool,
 }
 
 /// One entry of `apps`: an App's identifiers and the SecretStore references to its secrets.
@@ -451,6 +455,7 @@ pub fn load_plane_config(
             "installation",
             "providers",
             "bootstrap_operators",
+            "act_as_user",
         ]
         .contains(&key.as_str())
     }) {
@@ -538,6 +543,16 @@ pub fn load_plane_config(
         None | Some(Value::Null) => BTreeMap::new(),
         Some(value) => apps(value, &root.key("apps"))?,
     };
+    let act_as_user = match map.get("act_as_user") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(act)) => *act,
+        Some(_) => {
+            return Err(Error::schema(
+                &root.key("act_as_user"),
+                "must be true or false",
+            ));
+        }
+    };
     let secret_store = secret_store(map.get("secret_store"), &root.key("secret_store"), &lookup)?;
     let Sections {
         installation,
@@ -559,6 +574,7 @@ pub fn load_plane_config(
         installation,
         providers,
         bootstrap_operators,
+        act_as_user,
     })
 }
 
