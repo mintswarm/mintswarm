@@ -4132,3 +4132,38 @@ terms:
     kind: "project"
     see: ["stage run", "fact"]
     refs: ["docs/architecture/metrics.md#reports"]
+
+  - term: "worker pool"
+    definition: >-
+      The runner's fixed number of workers, set by workers in runner.yaml, each of which runs at
+      most one attempt at a time under an attempt supervisor.
+    kind: "project"
+    see: ["attempt", "attempt supervisor"]
+    not: ["runner mode"]
+    refs: ["crates/config/src/runner.rs"]
+
+  - term: "attempt supervisor"
+    definition: >-
+      The runner's owner of one attempt's harness process. It prepares the attempt's tree and
+      inputs, spawns the adapter's launch in a process group of its own, reads its output,
+      enforces the wall clock and the stall grace, sends the corrective turn and records the
+      outcome.
+    kind: "project"
+    see: ["attempt", "harness adapter", "corrective turn", "stall", "input manifest"]
+    refs: ["docs/architecture/harness-adapters.md#the-trait"]
+
+  - term: "stall"
+    definition: >-
+      An attempt whose harness process group shows no CPU, no I/O and no output. It is suspected
+      after 10 quiet minutes and ended as stalled only after a further 20-minute quiet grace.
+    kind: "project"
+    see: ["attempt supervisor", "attempt"]
+    refs: ["api/proto/mintswarm/runner/v1/events.proto"]
+
+  - term: "input manifest"
+    definition: >-
+      The path and sha256 of each job input written for one attempt, recorded before the harness
+      starts and checked again after it ends.
+    kind: "project"
+    see: ["attempt", "attempt supervisor"]
+    refs: ["crates/runner/src/exec/store/schema.rs"]
