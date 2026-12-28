@@ -12,7 +12,7 @@ The runner directory is the directory a runner daemon, `mintswarm-runner run`, o
 
 ## The stores
 
-Each store is a bare repository at `repos/<key>.git`, with mode 0700, as `GitStore::create` makes it: neither shallow nor partial, with no alternates and no attributes of its own. There is one store per repository, and no repository is in two.
+Each store is a bare repository at `repos/<key>.git`, with mode 0700, as `GitStore::create` makes it: neither shallow nor partial, with no alternates and no attributes of its own. No store holds two repositories. A repository normally has one store; the exception is a current code repository whose store under an earlier key is [left alone](#the-owner-record), which is in two stores until the old one is removed.
 
 The daemon's store task builds the set each time the session adopts a `RegisterResponse` or a `HelloAccepted`, from the answer's repositories and its definitions and settings locations:
 
@@ -31,7 +31,7 @@ Each store records the repository it holds in the `mintswarm.repository` key of 
 When an existing store is recorded for another repository, one test decides, so that two repositories never share one store, across answers as well as within one:
 
 - **For a code repository,** when the recorded repository is not a code repository of the current answer, the store gives way. It is renamed to `repos/<key>.git.displaced-<n>`, with the lowest `<n>` free, so its contents are kept, and the code repository's store is created under the key. A location on the displaced repository then clashes with that code repository, under the clash rule.
-- When the recorded repository is a code repository of the current answer, under any key, the store is left alone, and the code repository now asking for the key gets no store.
+- When the recorded repository is a code repository of the current answer, under any key, the store is left alone, and the code repository now asking for the key gets no store. The recorded repository also gets a store under its current key, so it is in two stores until the old one is removed.
 - **For a location,** the location gives way: it gets no store, and its reads and pushes fail as a clash does.
 
 Each case is logged with both repositories, and a displacement with the new path. Displaced paths do not end in `.git`, so nothing that lists stores by `<key>.git` reads them as stores.
