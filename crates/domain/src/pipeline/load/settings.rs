@@ -149,7 +149,7 @@ pub(super) fn argument(
                     .map(|value| Argument::Mode(Resolved { value, setting })),
                 ParamType::Threshold => threshold_of(value.as_u64(), &shown)
                     .map(|value| Argument::Threshold(Resolved { value, setting })),
-                ParamType::String | ParamType::Action { .. } => return None,
+                ParamType::String | ParamType::Action { .. } | ParamType::Events => return None,
             }
         }
         ParamArg::Text(ParamValue::Value(text)) => {
@@ -167,7 +167,7 @@ pub(super) fn argument(
                         setting: None,
                     })
                 }),
-                ParamType::String | ParamType::Action { .. } => return None,
+                ParamType::String | ParamType::Action { .. } | ParamType::Events => return None,
             }
         }
         ParamArg::Other(value) => {
@@ -185,7 +185,7 @@ pub(super) fn argument(
                         setting: None,
                     })
                 }),
-                ParamType::String | ParamType::Action { .. } => return None,
+                ParamType::String | ParamType::Action { .. } | ParamType::Events => return None,
             }
         }
         ParamArg::Text(ParamValue::Param(_)) => return None,

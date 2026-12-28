@@ -3,18 +3,20 @@
 
 #![cfg(test)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_domain::ArtefactKind;
 use mintswarm_domain::pipeline::builtins::{
     BUILTIN_SIGNATURES, BuiltinSignature, Executor, InputSig, InputType, Inputs, KindRef, Lifetime,
-    Owner, PROVIDER_TABLE, ParamSig, ParamType, ProviderKind, provided_kinds, provider, signature,
+    Owner, PROVIDER_TABLE, ParamSig, ParamType, ProviderKind, known_outcomes, provided_kinds,
+    provider, signature,
 };
 use mintswarm_domain::pipeline::reserved::{
     self, BUILTIN_ACTIONS, PROVIDERS, Reserved, reserved_words,
 };
-use mintswarm_domain::pipeline::{Outcome, WorkState};
+use mintswarm_domain::pipeline::{Name, Outcome, ParamArg, WorkState};
 use mintswarm_domain::projection::LifecycleState;
+use serde_json::json;
 
 #[test]
 fn signature_keys_equal_reserved_builtin_actions() {
@@ -138,7 +140,7 @@ fn builtin_executors_and_worktree_needs() {
         let expected = match entry.name {
             name if on_runner_worktree.contains(&name) => (Executor::Runner, true),
             "index_corpus" => (Executor::Runner, false),
-            "await_children" => (Executor::External, false),
+            "await_children" | "await_event" => (Executor::External, false),
             _ => (Executor::Plane, false),
         };
         assert_eq!((entry.executor, entry.worktree), expected, "{}", entry.name);
@@ -177,6 +179,7 @@ fn render_param(param: &ParamSig) -> String {
         }
         ParamType::Mode => format!("{name} (mode)"),
         ParamType::Threshold => format!("{name} (threshold)"),
+        ParamType::Events => format!("{name} (events)"),
     }
 }
 
@@ -229,10 +232,12 @@ fn render(entry: &BuiltinSignature) -> String {
 /// params, outcomes, fixed state and lifetime. `check_verdict`'s `mode` and `threshold` follow the
 /// #1242 decision that makes them call-site arguments, and its outcome `unsafe` is #2055's.
 /// `add_label` is not in that table: its signature is the one `pipelines.md` plans with #1418.
-const DESIGN_11: [&str; 30] = [
+/// Nor is `await_event`: its row follows #1403's design and its row in `pipelines.md`.
+const DESIGN_11: [&str; 31] = [
     "add_label | - | - | label | done | - | persistent",
     "assign | - | - | reason | done | - | resource, its interaction",
     "await_children | - | - | - | done | implementing | none",
+    "await_event | pr: pr_ref? | refusal: refusal? | events (events) | checks_passed, checks_failed, conflict, mergeable, approved, changes_requested, commented, merged, closed | - | none",
     "build_package | subject: any, floor: floor_record?, verdict: verdict? | package: approval_package | - | done | - | revision",
     "check_external_steps | plan: any<plan_data> | - | - | some, none | - | none",
     "check_review | subject: any|pr_diff | - | - | current, stale | - | none",
@@ -269,6 +274,35 @@ fn design_11_rows() {
         assert_eq!(row, expected);
     }
     assert_eq!(rendered.len(), DESIGN_11.len());
+}
+
+#[test]
+fn builtin_actions_hold_await_event() {
+    assert_eq!(BUILTIN_ACTIONS.len(), 31);
+    assert!(BUILTIN_ACTIONS.contains(&"await_event"));
+}
+
+fn params(entries: &[(&str, serde_json::Value)]) -> BTreeMap<Name, ParamArg> {
+    entries
+        .iter()
+        .map(|(name, value)| {
+            (
+                Name::parse(name).unwrap(),
+                serde_json::from_value(value.clone()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn known_outcomes_narrow_to_the_named_events() {
+    let await_event = signature("await_event").unwrap();
+    let named = params(&[("events", json!(["merged", "nope", "conflict", "merged"]))]);
+    assert_eq!(known_outcomes(await_event, &named), ["merged", "conflict"]);
+    assert!(known_outcomes(await_event, &params(&[])).is_empty());
+    assert!(known_outcomes(await_event, &params(&[("events", json!("merged"))])).is_empty());
+    let merge = signature("merge").unwrap();
+    assert_eq!(known_outcomes(merge, &params(&[])), merge.outcomes);
 }
 
 #[test]
