@@ -18,6 +18,7 @@ use super::plan::{
 };
 use super::state::{Cause, FrameState, LiveJob, LiveWork, Owner, PreviousRun, Resource, RunState};
 use super::step::StepError;
+use super::subject::Subject;
 use super::walk::{Item, Walk};
 use crate::ids::{JobId, RunId};
 use crate::pipeline::load::CompiledProgram;
@@ -37,6 +38,9 @@ pub struct Entry<'a> {
     pub lineage: &'a [LineageRun],
     /// The run a rematch ended, which `previous_run` reads; `None` without a rematch.
     pub previous: Option<&'a PreviousRun>,
+    /// The run's pull request, which an `await_event` call among the first calls waits on; `None`
+    /// when the work item has none.
+    pub subject: Option<&'a Subject>,
     /// The `pin` whose end the entry handles.
     pub pin: &'a JobId,
     /// The work item's live jobs, its `prepare` and `release` among them.
@@ -225,6 +229,7 @@ pub fn entry(program: &CompiledProgram, input: &Entry<'_>) -> Result<Entered, En
         program,
         state: &state,
         opening: None,
+        subject: input.subject,
         finished: Some(input.pin),
     };
     walk.run(

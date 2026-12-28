@@ -1,9 +1,10 @@
-//! A human call's timeouts, as `docs/architecture/pipelines.md` §6.9 and the section "Timeouts"
-//! of `docs/architecture/pipeline-engine.md` state them: when a timeout step falls due, and which
-//! human call a timeout chain belongs to.
+//! A waiting call's timeouts, a human call's or an event wait's, as
+//! `docs/architecture/pipelines.md` §6.9 and the section "Timeouts" of
+//! `docs/architecture/pipeline-engine.md` state them: when a timeout step falls due, and which
+//! waiting call a timeout chain belongs to.
 //!
-//! The due rule reads no clock. The caller gives both times it needs, when the call's interaction
-//! job became unblocked and the time now, as [`PlaneTime`] values; no state or plan holds one.
+//! The due rule reads no clock. The caller gives both times it needs, when the call's own job
+//! became unblocked and the time now, as [`PlaneTime`] values; no state or plan holds one.
 
 use super::plan::{FrameRef, PayloadChange, Plan};
 use super::state::{LiveJob, LiveWork, RunState, TimeoutClock};
@@ -34,10 +35,10 @@ fn seconds(duration: Duration) -> u64 {
     u64::from(duration.amount) * unit
 }
 
-/// The timeout step of the human call `job` that is due at `now`, by its index counted from 0;
-/// `None` when none is.
+/// The timeout step of the waiting call `job`, a human call or an event wait, that is due at
+/// `now`, by its index counted from 0; `None` when none is.
 ///
-/// `unblocked` is when the call's interaction job became unblocked, once its `before` hooks had
+/// `unblocked` is when the call's own job became unblocked, once its `before` hooks had
 /// ended; `None` while it has not. A step is due when it has not fired and its duration has
 /// passed since then, the lowest such index first. No step is due while a live job blocks the
 /// call, for a call that is late, has timed out or is an assessment, or while a timeout chain of
@@ -61,7 +62,7 @@ pub fn due(
         .position(|clock| !clock.fired && unblocked.after(clock.after) <= now))
 }
 
-/// The clocks of the human call `job` while a step of it may fall due, as [`due`] says but for
+/// The clocks of the waiting call `job` while a step of it may fall due, as [`due`] says but for
 /// the time; `None` while none may.
 pub(super) fn waiting<'s>(
     state: &'s RunState,
@@ -146,7 +147,7 @@ pub(super) fn below_timeout(place: &CallPlace, at: &CallPlace) -> bool {
             .is_some_and(|step| matches!(step.chain, PlaceChain::Timeout(_)))
 }
 
-/// The places of the human calls whose timeout chains hold `place` in its own frame, outermost
+/// The places of the waiting calls whose timeout chains hold `place` in its own frame, outermost
 /// first: the place up to each of its `timeout` steps.
 pub(super) fn timed_calls(place: &CallPlace) -> Vec<CallPlace> {
     place
@@ -158,7 +159,7 @@ pub(super) fn timed_calls(place: &CallPlace) -> Vec<CallPlace> {
         .collect()
 }
 
-/// The places of the human calls whose timeout chains hold `frame` through the places that
+/// The places of the waiting calls whose timeout chains hold `frame` through the places that
 /// entered it or a frame above it, each with its frame, innermost first.
 pub(super) fn entering_timed_calls(
     view: &RunView<'_>,
@@ -178,7 +179,7 @@ pub(super) fn entering_timed_calls(
     found
 }
 
-/// The live own job of the human call at `place` in `frame`; `None` when it has none.
+/// The live own job of the waiting call at `place` in `frame`; `None` when it has none.
 pub(super) fn own_job<'s>(
     state: &'s RunState,
     frame: &FrameRef,
@@ -196,7 +197,7 @@ pub(super) fn own_job<'s>(
     })
 }
 
-/// Whether the live job `job` is a human call whose deletion is `deadline`: a status has left a
+/// Whether the live job `job` is a waiting call whose deletion is `deadline`: a status has left a
 /// timeout chain of it, in the state or in the plan.
 pub(super) fn timed_out(job: &LiveJob, plan: &Plan) -> bool {
     let stored = matches!(

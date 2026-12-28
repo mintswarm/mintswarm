@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -453,6 +454,21 @@ pub enum Cause {
     /// and the item stays. It stands only on the escalation the entry raises for it
     /// ([`super::entry()`]).
     Unmatched,
+    /// An `await_event` call in a run that has no pull request to wait on: the caller gave no
+    /// subject ([`super::Subject`]).
+    NoSubject,
+    /// An `await_event` call names an event that its subject's source does not give.
+    UnsupportedEvent {
+        /// The first such event, in the call site's order.
+        event: Name,
+    },
+    /// The bound `pr` of an `await_event` call names a pull request other than the run's own.
+    ForeignPr {
+        /// The repository of the pull request it names, in lower case.
+        repository: String,
+        /// Its number.
+        number: NonZeroU64,
+    },
 }
 
 /// A fact a built-in reported with its result.
@@ -500,11 +516,11 @@ pub enum LiveWork {
         /// Whether it is the assessment of a `check_verdict` call, which stands at the call's
         /// place and blocks the call's own job.
         assessment: bool,
-        /// The clocks of a human call's timeout steps, in the order of its call site's
-        /// `timeouts`; empty for any other call.
+        /// The clocks of a waiting call's timeout steps, a human call's or an event wait's, in the
+        /// order of its call site's `timeouts`; empty for any other call.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         timeouts: Vec<TimeoutClock>,
-        /// Whether a status has left a timeout chain of this human call, so that whatever
+        /// Whether a status has left a timeout chain of this waiting call, so that whatever
         /// deletes the call deletes it as `deadline`.
         #[serde(default, skip_serializing_if = "is_false")]
         timed_out: bool,
@@ -537,8 +553,8 @@ pub enum InteractionKind {
     Cancelled,
 }
 
-/// The clock of one timeout step of a waiting human call: its duration, counted from when the
-/// call's interaction job became unblocked, and whether the step has fired.
+/// The clock of one timeout step of a waiting call: its duration, counted from when the call's
+/// own job became unblocked, and whether the step has fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimeoutClock {

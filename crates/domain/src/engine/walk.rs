@@ -16,6 +16,7 @@ use super::revision::RevisionRef;
 use super::rewind::{self, Chain};
 use super::state::{EnteredBy, FrameState, Owner, PreviousRun, ResultEnd, RunState};
 use super::step::{StepError, is_human_action};
+use super::subject::{Subject, is_await_event};
 use super::timeout;
 use super::view::ResourceRef;
 use super::view::{RunView, ViewError};
@@ -43,6 +44,8 @@ pub(super) struct Walk<'a> {
     pub(super) state: &'a RunState,
     /// The opening run; `None` when there is none.
     pub(super) opening: Option<&'a PreviousRun>,
+    /// The run's pull request, which an `await_event` call waits on; `None` when it has none.
+    pub(super) subject: Option<&'a Subject>,
     /// The job whose end the step handles; `None` when it handles none.
     pub(super) finished: Option<&'a JobId>,
 }
@@ -131,6 +134,7 @@ impl<'a> Walk<'a> {
             program: self.program,
             state: self.state,
             opening: self.opening,
+            subject: self.subject,
             finished: self.finished,
         }
     }
@@ -176,6 +180,18 @@ impl<'a> Walk<'a> {
     ) -> Result<bool, StepError> {
         let placed = self.placed(plan, frame, place)?;
         Ok(is_human_action(placed.occurrence.action.as_ref()))
+    }
+
+    /// Whether the call at `place` in `frame` is a waiting call, whose own job waits for something
+    /// outside the run: a human call, or an `await_event` call.
+    pub(super) fn is_waiting(
+        &self,
+        plan: &Plan,
+        frame: &FrameRef,
+        place: &CallPlace,
+    ) -> Result<bool, StepError> {
+        let placed = self.placed(plan, frame, place)?;
+        Ok(is_human_action(placed.occurrence.action.as_ref()) || is_await_event(&placed))
     }
 
     /// The call list of `frame`.
@@ -425,7 +441,7 @@ impl<'a> Walk<'a> {
     }
 
     /// A status leaves the call list from the call at `place` in `frame`: when that call stands in
-    /// a timeout chain, the human call whose chain it is is marked timed out, once, so that
+    /// a timeout chain, the waiting call whose chain it is is marked timed out, once, so that
     /// whatever deletes it, in this plan or a later one, deletes it as `deadline`.
     fn mark_timed_out(&self, plan: &mut Plan, frame: &FrameRef, place: &CallPlace) {
         for call in timeout::timed_calls(place) {

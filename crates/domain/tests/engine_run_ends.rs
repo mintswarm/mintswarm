@@ -1318,6 +1318,7 @@ fn close_waits_for_a_call_job_the_plan_inserts() {
         assessment: false,
         timeouts: Vec::new(),
         timeout: None,
+        wait: None,
     }));
     let before = planned.plan.clone();
 

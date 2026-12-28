@@ -448,6 +448,9 @@ impl<B: BlobStore> EngineWriter<B> {
             &program,
             &loaded.state,
             loaded.opening.as_ref(),
+            // The writer loads no subject yet (#2412), so an `await_event` call fails with
+            // `no_subject`.
+            None,
             &input.step,
         )
         .map_err(WriterError::Engine)?;
