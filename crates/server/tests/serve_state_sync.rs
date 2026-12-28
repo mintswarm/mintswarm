@@ -42,9 +42,9 @@ use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::tracker::handles::TrackingError;
 use mintswarm_core::watch::{
-    AdmissionSettings, AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission,
-    ProjectSenders, Pruned, Retention, Senders, StoreFailure, TrustError, TrustSource,
-    WEBHOOK_KIND, WatchLog,
+    AdmissionLookup, AdmissionSettings, AppendOutcome, ComponentNames, Cursor, Filter,
+    MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned, Retention, Senders,
+    SettingsAdmission, StoreFailure, TrustError, TrustSource, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, TrackerKey};
@@ -65,7 +65,7 @@ use mintswarm_server::state_sync::{
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 use tokio_postgres::NoTls;
 use tower::ServiceExt;
@@ -129,7 +129,8 @@ fn admission_settings() -> AdmissionSettings {
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         short_title: None,
     }
 }
@@ -204,8 +205,30 @@ impl ProjectBuilder for FakeBuilder {
 struct Loads;
 
 impl TrustSource for Loads {
-    async fn load(&self) -> Result<AdmissionSettings, TrustError> {
-        Ok(admission_settings())
+    async fn settings_head(&self) -> Result<RevId, TrustError> {
+        Ok(admission_settings().settings_commit)
+    }
+
+    async fn read_settings(&self, _commit: &RevId) -> Result<SettingsAdmission, TrustError> {
+        let settings = admission_settings();
+        Ok(SettingsAdmission {
+            trust: settings.trust,
+            kinds: settings.kinds,
+            grace: settings.grace,
+            state: settings.state,
+            short_title: settings.short_title,
+            actions: settings.actions,
+            components: settings.components,
+            commit: settings.settings_commit,
+        })
+    }
+
+    async fn read_components(&self) -> Result<ComponentNames, TrustError> {
+        let settings = admission_settings();
+        Ok(ComponentNames {
+            names: settings.component_names,
+            commit: settings.definitions_commit,
+        })
     }
 }
 
@@ -748,10 +771,12 @@ async fn a_project_is_swept_when_its_trust_loads() {
     let mut world = world().await;
     seed(&world.fake, 3, true, QUEUED, &[]);
     let (loaded, ids) = mpsc::unbounded_channel();
-    // The trust task runs and sends its id before the loader starts, as before the queue opens.
-    trust_task(
+    // The trust task loads and sends its id before the loader starts, as before the queue opens.
+    // It keeps running, so it is spawned and its load waited for.
+    let trust = tokio::spawn(trust_task(
         Loads,
         project(),
+        Arc::new(Notify::new()),
         ProjectSenders::new(
             Senders::new(&Trust::default(), Vec::new()),
             ProjectRoutes::default(),
@@ -759,7 +784,10 @@ async fn a_project_is_swept_when_its_trust_loads() {
         world.admission.clone(),
         loaded,
         |_| {},
-    )
+    ));
+    until("the trust load", async || {
+        matches!(world.admission.get(&project()), AdmissionLookup::Loaded(_))
+    })
     .await;
     world.start_loader(ids);
     let _executor = world
@@ -787,6 +815,7 @@ async fn a_project_is_swept_when_its_trust_loads() {
             (PROJECT.to_owned(), "loaded")
         ]
     );
+    trust.abort();
 }
 
 /// A [`MemoryWatchLog`] whose appends fail permanently.

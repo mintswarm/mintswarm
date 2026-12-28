@@ -64,6 +64,8 @@ const MAINTAINER: &str = "zmij";
 const BEE: &str = "mintswarm-dev-bee[bot]";
 const KEEPER: &str = "keeper[bot]";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+/// The definitions commit, apart from the settings commit [`COMMIT`], which admission records.
+const DEFINITIONS_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
 /// The ending a test's deletions give.
 fn withdrawn() -> EndingRule {
@@ -104,7 +106,8 @@ fn settings(kinds: Kinds) -> AdmissionSettings {
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId(COMMIT.to_owned()),
+        settings_commit: RevId(COMMIT.to_owned()),
+        definitions_commit: RevId(DEFINITIONS_COMMIT.to_owned()),
         short_title: None,
     }
 }
@@ -473,6 +476,7 @@ async fn trusted_typed_open_issue_gets_a_full_admissible_row_and_one_replan() {
     assert!(row.admissible);
     assert!(!row.admitted);
     assert_eq!(stored.judged_with.as_deref(), Some(COMMIT));
+    assert_ne!(stored.judged_with.as_deref(), Some(DEFINITIONS_COMMIT));
     assert_eq!(
         fx.replans().await,
         [(
