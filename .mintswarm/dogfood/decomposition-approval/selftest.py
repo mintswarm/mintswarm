@@ -69,13 +69,13 @@ Checks:
   raising a RuntimeError, main returns 2 and prints exactly
   `floor.py: internal error: unexpected RuntimeError`, without the
   exception's text;
-- source: floor.py's source holds none of the EXCEPTION_TEXT patterns of
-  plan-approval/selftest.py, so no exception's text or program's error
-  output reaches what it prints;
+- source: floor.py's source has none of the EXCEPTION_TEXT patterns of
+  plan-approval/selftest.py, `{exc}`, `{exc!`, `exc.msg`, `str(exc)` or
+  `.stderr.decode`, so no exception's text or program's error output
+  reaches what it prints;
 - no `__pycache__` is left next to either floor.
 """
 
-import ast
 import contextlib
 import hashlib
 import importlib.util
@@ -868,24 +868,14 @@ def check_crash_line(sb: Sandbox) -> None:
     )
 
 
-def exception_text() -> tuple:
-    """EXCEPTION_TEXT of plan-approval/selftest.py, read from its source."""
-    tree = ast.parse((PLAN_FLOOR_DIR / "selftest.py").read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "EXCEPTION_TEXT" for t in node.targets):
-            return ast.literal_eval(node.value)
-    raise RuntimeError("plan-approval/selftest.py defines no EXCEPTION_TEXT")
+# Exception text floor.py must never print, the patterns of plan-approval/selftest.py's EXCEPTION_TEXT.
+EXCEPTION_TEXT = (r"\{exc\}", r"\{exc!", r"exc\.msg", r"str\(exc\)", r"\.stderr\.decode")
 
 
 def check_no_exception_text_in_source() -> None:
-    patterns = exception_text()
     source = FLOOR.read_text(encoding="utf-8")
-    found = [pattern for pattern in patterns if re.search(pattern, source)]
-    T.check(
-        "source: floor.py embeds no exception text or error output",
-        patterns != () and not found,
-        f"found {found}",
-    )
+    found = [pattern for pattern in EXCEPTION_TEXT if re.search(pattern, source)]
+    T.check("source: floor.py embeds no exception text or error output", not found, f"found {found}")
 
 
 def check_no_bytecode() -> None:
