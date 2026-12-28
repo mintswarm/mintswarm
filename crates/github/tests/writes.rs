@@ -865,7 +865,7 @@ async fn create_in(
         title: ISSUE_TITLE,
         body: ISSUE_BODY,
         labels: &labels,
-        type_name: "Task",
+        type_name: Some("Task"),
         milestone,
     };
     client
@@ -899,6 +899,81 @@ async fn an_issue_is_created_with_its_type_and_labels() {
         })
     );
     assert!(sent.get("milestone").is_none(), "{sent}");
+}
+
+#[tokio::test]
+async fn an_issue_created_without_a_type_sends_no_type() {
+    let responder = Responder::start().await;
+    let mut reply = created_reply(601, ISSUE_TITLE, ISSUE_BODY);
+    reply["type"] = serde_json::Value::Null;
+    responder.reply(201, reply.to_string());
+    let client = creating(&responder);
+    let labels = new_issue_labels();
+    let issue = NewIssue {
+        title: ISSUE_TITLE,
+        body: ISSUE_BODY,
+        labels: &labels,
+        type_name: None,
+        milestone: None,
+    };
+    let created = client
+        .create_issue(&token(), &issue, &Login(CREATOR.to_owned()))
+        .await;
+    assert_eq!(
+        created,
+        Ok(CreatedIssue {
+            type_name: None,
+            ..created_issue()
+        })
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["POST"]);
+    assert_eq!(
+        body(&requests[0]),
+        serde_json::json!({
+            "title": ISSUE_TITLE, "body": ISSUE_BODY,
+            "labels": ["mintswarm", "component:core"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn read_issue_returns_the_number_id_url_type_labels_and_milestone() {
+    let responder = Responder::start().await;
+    let mut reply = created_reply(601, ISSUE_TITLE, ISSUE_BODY);
+    reply["milestone"] =
+        serde_json::json!({ "id": 14_000_032, "number": 32, "title": "[MVP] Filing" });
+    responder.reply(200, reply.to_string());
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.read_issue(&token(), IssueNumber(601)).await,
+        Ok(CreatedIssue {
+            milestone: Some(32),
+            ..created_issue()
+        })
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["GET"]);
+    assert_eq!(requests[0].path, "/repos/mintswarm/mintswarm/issues/601");
+}
+
+#[tokio::test]
+async fn read_issue_is_not_found_on_a_404_and_unexpected_on_another_shape() {
+    let responder = Responder::start().await;
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    responder.reply(200, r#"{"number": 601}"#);
+    responder.reply(403, REFUSED);
+    let (client, _) = client(&responder, single_attempt());
+    let token = token();
+    for expected in ["not found", "unexpected", "refused"] {
+        let read = client.read_issue(&token, IssueNumber(601)).await;
+        let matched = match expected {
+            "not found" => matches!(read, Err(WriteError::NotFound { .. })),
+            "unexpected" => matches!(read, Err(WriteError::Unexpected { .. })),
+            _ => matches!(read, Err(WriteError::Refused { .. })),
+        };
+        assert!(matched, "{expected}: {read:?}");
+    }
 }
 
 #[tokio::test]

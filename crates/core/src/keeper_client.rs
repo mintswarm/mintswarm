@@ -792,7 +792,7 @@ impl KeeperClient {
             title: &item.title,
             body: &item.body,
             labels: &item.labels,
-            type_name: name,
+            type_name: Some(name),
             milestone: None,
         };
         let created = self
