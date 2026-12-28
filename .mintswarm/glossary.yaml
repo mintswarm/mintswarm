@@ -4349,3 +4349,13 @@ terms:
       again.
     kind: "project"
     see: ["create probe", "bee"]
+
+  - term: "broken-link transition"
+    definition: >-
+      The one change of a GitHub link from active to refresh_failed, made when GitHub refuses
+      the link's refresh or answers a call made with its user token with 401, which appends the
+      identity's availability.link_changed in the same transaction.
+    kind: "project"
+    see: ["GitHub link", "user token"]
+    refs: ["docs/architecture/authentication.md#the-github-link"]
+    symbols: ["mark_link_broken"]
