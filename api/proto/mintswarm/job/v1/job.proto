@@ -367,6 +367,10 @@ enum JobKind {
   // out: it undoes what the work item owns, needs no worktree, has no call site
   // and blocks `release`.
   JOB_KIND_CANCEL_PATH = 44;
+  // The job of an `await_event` call: an event wait that an observed fact ends,
+  // with executor `EXECUTOR_EXTERNAL`. No one leases it, and its interest is its
+  // listener row.
+  JOB_KIND_EVENT_WAIT = 45;
 }
 
 // The kind of an interaction job: a job that waits for a person, completed by

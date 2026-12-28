@@ -266,10 +266,10 @@ impl Planned {
 
 /// Who takes a job of `kind`: a person for an interaction; a runner for a stage, the steps that
 /// work in the job's worktree (`prepare`, `commit`, `gates`, `push`), the delegated landing steps,
-/// `interpret`, and agent and command calls; an observed fact for the `await_*` jobs; and the
-/// plane for every other job, `pin` among them. `JobKind::Unspecified` has no executor, and the
-/// kind of a built-in call does not fix one, so both give `Executor::Unspecified`; [`job_executor`]
-/// reads a built-in call's executor from the job.
+/// `interpret`, and agent and command calls; an observed fact for the `await_*` jobs and the event
+/// wait job; and the plane for every other job, `pin` among them. `JobKind::Unspecified` has no
+/// executor, and the kind of a built-in call does not fix one, so both give
+/// `Executor::Unspecified`; [`job_executor`] reads a built-in call's executor from the job.
 pub const fn executor_of(kind: Kind) -> Executor {
     match kind {
         Kind::Interaction(_) => Executor::Interactive,
@@ -294,7 +294,7 @@ pub const fn executor_of(kind: Kind) -> Executor {
             | JobKind::Interpret
             | JobKind::AgentCall
             | JobKind::CommandCall => Executor::Runner,
-            JobKind::AwaitClosed | JobKind::AwaitMerged => Executor::External,
+            JobKind::AwaitClosed | JobKind::AwaitMerged | JobKind::EventWait => Executor::External,
             JobKind::Pin
             | JobKind::CancelPath
             | JobKind::Reclassify

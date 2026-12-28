@@ -236,6 +236,19 @@ mod tests {
     }
 
     #[test]
+    fn an_event_wait_is_never_offered() {
+        for executor in [
+            Executor::Unspecified,
+            Executor::Plane,
+            Executor::Runner,
+            Executor::External,
+            Executor::Interactive,
+        ] {
+            assert!(!offers(&call(JobKind::EventWait, executor)), "{executor}");
+        }
+    }
+
+    #[test]
     fn a_runner_built_in_call_keeps_the_other_conditions() {
         let ready = call(JobKind::BuiltinCall, Executor::Runner);
         assert!(
