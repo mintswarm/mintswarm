@@ -46,10 +46,10 @@
 //! gives no judged landing policy, outside `--glossary` a `--repo` that the setup names as a
 //! source tracker's repository (no issue, steer or landing decision record is read from a source
 //! tracker), and any other refusal before GitHub is reached. With `--glossary` on such a
-//! `--repo`, a `Source:` that cites an issue's comment is refused by the land operation's guard,
-//! exit 1 with nothing merged, since the source is read from the PR's body; a `Source:` on a
-//! pull request's comment lands as before. No token is
-//! ever printed.
+//! `--repo`, a `Source:` that cites an issue's comment, or whose comment as read is not on the
+//! pull request it cites, is refused by the land operation's guard, exit 1 with nothing merged,
+//! since the source is read from the PR's body; a `Source:` on a pull request's comment that is
+//! there lands as before. No token is ever printed.
 
 use std::ffi::OsString;
 use std::io::Write;

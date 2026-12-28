@@ -1464,6 +1464,44 @@ fn glossary_cases() -> Vec<Case> {
             Expect::Refused(&[Reason::SourceNotSingle]),
         ),
         (
+            "--glossary on a source tracker's repository refuses an issue's comment cited as a \
+             pull request's",
+            || {
+                let mut spec = glossary_citing(782);
+                spec.mode = SpecMode::Glossary {
+                    issue_sources: false,
+                };
+                spec.pull.body = spec.pull.body.replace(
+                    &format!("/issues/{SOURCE_ISSUE}#"),
+                    &format!("/pull/{SOURCE_ISSUE}#"),
+                );
+                spec
+            },
+            Expect::Refused(&[Reason::SourceNotSingle]),
+        ),
+        (
+            "--glossary on a source tracker's repository refuses a source on another pull request \
+             than the one cited",
+            || {
+                let mut spec = glossary_citing(782);
+                spec.mode = SpecMode::Glossary {
+                    issue_sources: false,
+                };
+                spec.pull.body = spec.pull.body.replace(
+                    &format!("/issues/{SOURCE_ISSUE}#"),
+                    &format!("/pull/{SOURCE_ISSUE}#"),
+                );
+                for source in &mut spec.sources {
+                    source.url = format!(
+                        "https://github.com/{REPO}/pull/8#issuecomment-{}",
+                        source.id
+                    );
+                }
+                spec
+            },
+            Expect::Refused(&[Reason::SourceNotSingle]),
+        ),
+        (
             "--glossary on a source tracker's repository lands on a source on a pull request",
             || {
                 let mut spec = glossary_citing(782);
@@ -1474,6 +1512,12 @@ fn glossary_cases() -> Vec<Case> {
                     &format!("/issues/{SOURCE_ISSUE}#"),
                     &format!("/pull/{SOURCE_ISSUE}#"),
                 );
+                for source in &mut spec.sources {
+                    source.url = format!(
+                        "https://github.com/{REPO}/pull/{SOURCE_ISSUE}#issuecomment-{}",
+                        source.id
+                    );
+                }
                 spec
             },
             Expect::Merged,

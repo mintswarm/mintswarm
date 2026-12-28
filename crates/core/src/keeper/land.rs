@@ -464,9 +464,10 @@ async fn check_glossary<T: LandTracker>(
         Mode::Glossary { issue_sources } => issue_sources,
         Mode::Issue { .. } => true,
     };
-    let Some(id) = glossary::source_id(pull, request.repo, issue_sources, reasons) else {
+    let Some(cited) = glossary::source_id(pull, request.repo, issue_sources, reasons) else {
         return Ok(());
     };
+    let id = cited.id;
     let Ok(Some(comment)) = tracker.read_comment(id).await else {
         reasons.refuse(
             Reason::SourceUnreadable,
@@ -474,6 +475,9 @@ async fn check_glossary<T: LandTracker>(
         );
         return Ok(());
     };
+    if !issue_sources && !glossary::check_on_pull(request.repo, cited, &comment, reasons) {
+        return Ok(());
+    }
     let kind = glossary::source_kind(&comment, request.keeper);
     let role = match &kind {
         SourceKind::Person(login) => Some(tracker.read_permission(login.clone()).await.ok()),
