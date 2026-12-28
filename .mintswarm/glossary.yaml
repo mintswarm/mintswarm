@@ -4006,3 +4006,36 @@ terms:
     see: ["repo key", "runner directory", "work root"]
     refs: ["crates/runner/src/exec/git/snapshot.rs"]
     symbols: ["Snapshots", "Pinned"]
+
+  - term: "reply"
+    definition: >-
+      A person's one answer for a work item or a pull request: answers to some of the item's
+      open question sets by short reference, each set it names settled whole, and an optional
+      message, applied together or not at all.
+    kind: "project"
+    see: ["question set", "item draft", "steer message", "short reference"]
+    not: ["Q&A record"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+
+  - term: "item draft"
+    definition: >-
+      A person's unsent reply for one work item, at most one per person and item. Sending a
+      reply removes the parts it sent, and the draft goes with its work item.
+    kind: "project"
+    see: ["reply"]
+    not: ["ticket draft"]
+
+  - term: "steer message"
+    definition: >-
+      Text a person sends, alone or with a reply, for one live run of a work item, or for none
+      when no run is live or when it is sent on a pull request with no work item, kept until a
+      working call takes it in or its item is left with no job.
+    kind: "project"
+    see: ["steer queue", "live run", "reply"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/926"]
+
+  - term: "live run"
+    definition: >-
+      A pipeline run of a work item that has not ended.
+    kind: "project"
+    see: ["pipeline run", "steer message"]
