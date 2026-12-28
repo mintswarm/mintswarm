@@ -35,10 +35,13 @@ const PRIVATE_MODE: u32 = 0o700;
 const TEMPORARY: &str = ".tmp-";
 
 /// The type bits of a tree entry's mode.
-const TYPE_MASK: u32 = 0o170_000;
-const REGULAR: u32 = 0o100_000;
-const SYMLINK: u32 = 0o120_000;
-const GITLINK: u32 = 0o160_000;
+pub(super) const TYPE_MASK: u32 = 0o170_000;
+/// The type bits of a regular file.
+pub(super) const REGULAR: u32 = 0o100_000;
+/// The type bits of a symlink.
+pub(super) const SYMLINK: u32 = 0o120_000;
+/// The type bits of a gitlink.
+pub(super) const GITLINK: u32 = 0o160_000;
 
 /// Temporaries made by this process, so two never share a name.
 static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
@@ -54,7 +57,7 @@ fn shown(path: &[u8]) -> String {
 }
 
 /// The components of a tree path, refused when one is empty, `.`, `..` or `.git` in any case.
-fn components(path: &[u8]) -> Result<Vec<&[u8]>, GitError> {
+pub(super) fn components(path: &[u8]) -> Result<Vec<&[u8]>, GitError> {
     let parts: Vec<&[u8]> = path.split(|&byte| byte == b'/').collect();
     for part in &parts {
         if part.is_empty()
@@ -485,6 +488,12 @@ impl Snapshots {
     /// The snapshots' directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// How many [`Pinned`] guards are alive, summed over every snapshot the cache holds.
+    #[cfg(test)]
+    pub(super) fn pinned(&self) -> usize {
+        self.state().held.values().map(|held| held.pins).sum()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {

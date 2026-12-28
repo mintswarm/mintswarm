@@ -3,8 +3,9 @@
 //! records, read-only snapshots, the plan floor's, the decomposition floor's and the landing
 //! floor's input bundles and the landing decision's binding, the floors' fresh object store, the
 //! approved shape's range-diff comparison, the runner's stores under `repos/` of the code and
-//! location repositories an answer names, and the location reader the project config loader
-//! reads locations through, on the git command-line tool.
+//! location repositories an answer names, the location reader the project config loader reads
+//! locations through, and the work roots under `worktrees/<work>/` with their writable trees,
+//! cloned from snapshots and moved in place, on the git command-line tool.
 //!
 //! Every git command runs through [`GitStore`]'s command builder, which applies the neutral
 //! environment; nothing else in this module starts git.
@@ -26,6 +27,7 @@ mod snapshot;
 mod store;
 #[cfg(test)]
 pub(crate) mod tests;
+mod work_root;
 
 use std::path::{Path, PathBuf};
 
@@ -57,6 +59,7 @@ pub(crate) use retry::redact;
 pub use retry::{FetchFailure, UnrecognisedFailure};
 pub use snapshot::{Pinned, Snapshots, read_blobs, snapshots_path};
 pub use store::{Checkout, GIT_REQUIREMENT, job_head_ref, store_path};
+pub use work_root::{CloneMode, CloneReport, WorkName, WorkNameError, WorkRoot, move_tree};
 
 /// What went wrong in the git adapter.
 #[derive(Debug, thiserror::Error)]
@@ -161,10 +164,17 @@ pub enum GitError {
         #[source]
         source: std::io::Error,
     },
-    /// A tree path a snapshot does not write: an empty, `.` or `..` component, a `.git` component
-    /// in any case, or an entry under a symlink or a file.
+    /// A tree path a snapshot or a move refuses: an empty, `.` or `..` component, a `.git`
+    /// component in any case, or an entry under a symlink or a file.
     #[error("the tree path `{0}` is refused")]
     UnsafePath(String),
+    /// A path a move touches whose content, mode or type on disk differs from the old commit's,
+    /// or an added path whose existing entry the move would not clear.
+    #[error("the tree path `{0}` has local changes")]
+    LocalChange(String),
+    /// A move asked of a read-only tree.
+    #[error("the tree {0} is read-only")]
+    ReadOnlyTree(PathBuf),
     /// A destination that already exists.
     #[error("{0} already exists")]
     Exists(PathBuf),
