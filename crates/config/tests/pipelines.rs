@@ -4804,6 +4804,8 @@ pipelines:
 mod engine_cancel;
 #[path = "pipelines/engine_drive.rs"]
 mod engine_drive;
+#[path = "pipelines/engine_event_waits.rs"]
+mod engine_event_waits;
 #[path = "pipelines/engine_failover.rs"]
 mod engine_failover;
 #[path = "pipelines/engine_rewinds.rs"]
