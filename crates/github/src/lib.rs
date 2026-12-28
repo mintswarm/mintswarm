@@ -264,4 +264,7 @@ pub use user_token::{
     OwnMembership, PollSleep, REFRESH_TIMEOUT, UserTokenClient, UserTokenError, UserTokens,
 };
 pub use workflow_runs::{WaitingRun, WorkflowRuns};
-pub use writes::{CreatedIssue, IssueWrites, LISTING_WAITS, LinkWrite, NewIssue, WriteError};
+pub use writes::{
+    ClosedIssue, CreatedIssue, IssueClose, IssueWrites, LISTING_WAITS, LinkWrite, NewIssue,
+    RecentIssue, WriteError,
+};

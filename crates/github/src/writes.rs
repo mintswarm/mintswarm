@@ -3,12 +3,15 @@
 //! with its type, labels and an optional milestone ([`IssueWrites::create_issue`]), an issue's
 //! assignees added or
 //! removed, an issue's type set, an issue closed or reopened ([`IssueWrites::set_issue_state`]),
-//! and an issue's links added: a blocker
-//! ([`IssueWrites::add_blocked_by`]) and a sub-issue ([`IssueWrites::add_sub_issue`]).
+//! an issue closed with a reason and, for a duplicate, the issue it duplicates
+//! ([`IssueWrites::close_issue`]), and an issue's links added: a blocker
+//! ([`IssueWrites::add_blocked_by`]) and a sub-issue ([`IssueWrites::add_sub_issue`]). It also
+//! lists the issues a creator opened since a given time ([`IssueWrites::recent_issues`]).
 //!
 //! Every write but a create is safe to repeat: GitHub answers a repeated `+1` with the reaction
 //! it already holds, an edit or an update sets the body whatever it held, setting a type sets it
-//! whatever it was, setting an issue's state sets it whatever it was, and adding a login
+//! whatever it was, setting an issue's state sets it whatever it was, closing an issue with a
+//! reason closes it whatever it was, and adding a login
 //! already assigned or removing one no longer assigned leaves the assignees as they are. So
 //! those writes are retried as idempotent requests. A create repeated after it landed would make
 //! a second artifact, so it is sent as a create with a probe: after an attempt that may have
@@ -23,6 +26,13 @@
 //! waits ([`LISTING_WAITS`] by default) before it answers that it cannot tell, and the create is
 //! then never sent again.
 //!
+//! A close answers with the state and the reason GitHub then holds, not those it was sent: GitHub
+//! ignores a reason unless the state changes, so an issue already closed may keep its old one,
+//! and the caller compares them.
+//!
+//! The recent listing reads the issues list, `issues?creator=...&sort=created`, as the create's
+//! probe does, not the search API, which lags further behind a create.
+//!
 //! A link is sent as a create with a probe too: a blocker probes the issue's blocked-by list for
 //! the blocker's id, and a sub-issue probes the child's parent for the parent's number. GitHub
 //! answers a link that is already there with a 422, so a final 422 asks the probe once: a link
@@ -36,13 +46,14 @@
 //! the item. It is told by its status alone; GitHub's wording is never read.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use serde_json::Value;
 
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
+use mintswarm_domain::time::{format_utc_seconds, parse_utc_seconds};
 use mintswarm_domain::tracker::{Artifact, CloseReason, Comment, IssueState, Login};
 
 use crate::assignees::assignee_logins;
@@ -110,17 +121,78 @@ pub enum LinkWrite {
     Present,
 }
 
+/// How [`IssueWrites::close_issue`] closes an issue: completed, not planned, or as a duplicate of
+/// another issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueClose {
+    /// Closed as completed.
+    Completed,
+    /// Closed as not planned.
+    NotPlanned,
+    /// Closed as a duplicate of another issue.
+    Duplicate {
+        /// The database id of the issue this one duplicates, not its number.
+        of: u64,
+    },
+}
+
+/// An issue's state and reason as GitHub answers a close.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedIssue {
+    /// The state GitHub holds, `closed` after a close.
+    pub state: String,
+    /// The reason GitHub holds, `None` when it holds none.
+    pub state_reason: Option<String>,
+}
+
+/// An issue the recent listing found: its number, id, URL, text, state and creation time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentIssue {
+    pub number: IssueNumber,
+    /// Its database id, which a sub-issue, a blocker link or a duplicate close names.
+    pub id: u64,
+    /// Where people read it.
+    pub url: String,
+    pub title: String,
+    /// Its body, empty when it has none.
+    pub body: String,
+    /// `open` or `closed`, as GitHub holds it.
+    pub state: String,
+    /// Why it was closed, as GitHub holds it, `None` when it holds no reason.
+    pub state_reason: Option<String>,
+    /// When it was created, to the second.
+    pub created_at: SystemTime,
+}
+
+/// GitHub's name of a close reason.
+fn reason_name(reason: CloseReason) -> &'static str {
+    match reason {
+        CloseReason::Completed => "completed",
+        CloseReason::NotPlanned => "not_planned",
+        CloseReason::Duplicate => "duplicate",
+    }
+}
+
 /// The body of the PATCH that puts an issue in `state`.
 fn state_body(state: IssueState) -> Value {
     match state {
         IssueState::Open => serde_json::json!({ "state": "open" }),
         IssueState::Closed(reason) => {
-            let reason = match reason {
-                CloseReason::Completed => "completed",
-                CloseReason::NotPlanned => "not_planned",
-                CloseReason::Duplicate => "duplicate",
-            };
-            serde_json::json!({ "state": "closed", "state_reason": reason })
+            serde_json::json!({ "state": "closed", "state_reason": reason_name(reason) })
+        }
+    }
+}
+
+/// The body of the PATCH that closes an issue as `close`: the state, the reason, and for a
+/// duplicate the duplicated issue's id.
+fn close_body(close: IssueClose) -> Value {
+    match close {
+        IssueClose::Completed => state_body(IssueState::Closed(CloseReason::Completed)),
+        IssueClose::NotPlanned => state_body(IssueState::Closed(CloseReason::NotPlanned)),
+        IssueClose::Duplicate { of } => {
+            let mut body = state_body(IssueState::Closed(CloseReason::Duplicate));
+            body["duplicate_issue_id"] = Value::from(of);
+            body
         }
     }
 }
@@ -441,6 +513,103 @@ impl IssueWrites {
         Ok(())
     }
 
+    /// Closes `issue` as `close`, with one PATCH to the issue of
+    /// `{"state": "closed", "state_reason": reason}`, the reason `completed`, `not_planned` or
+    /// `duplicate`, and for a duplicate `"duplicate_issue_id": of` too. It returns the state and
+    /// the reason GitHub answers with.
+    ///
+    /// Closing an issue already closed with the same reason leaves it as it is, and the PATCH is
+    /// retried as an idempotent request, each attempt behind a grant. GitHub ignores a reason
+    /// unless the state changes, so an issue already closed with another reason may keep it: the
+    /// caller compares [`ClosedIssue::state_reason`] with what it sent. A 403 that is not a rate
+    /// limit is [`WriteError::Refused`].
+    pub async fn close_issue(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        close: IssueClose,
+    ) -> Result<ClosedIssue, WriteError> {
+        let path = self.issue_path(issue.0);
+        // Idempotent: the PATCH closes the issue whatever it was, so a retried attempt closes it
+        // again.
+        let reply = self.patch_json(token, &path, &close_body(close)).await?;
+        let value = json(&reply)?;
+        let state = value
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unexpected(&reply))?;
+        let state_reason = match value.get("state_reason") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(reason)) => Some(reason.clone()),
+            Some(_) => return Err(unexpected(&reply)),
+        };
+        Ok(ClosedIssue {
+            state: state.to_owned(),
+            state_reason,
+        })
+    }
+
+    /// The issues `creator` opened at or after `since`, to the second, newest first, pull requests
+    /// left out.
+    ///
+    /// It reads the issues list, never search:
+    /// `issues?creator=<creator>&state=all&sort=created&direction=desc&since=<since>`,
+    /// [`PER_PAGE`] a page. GitHub's `since` filters by update time, which every issue created
+    /// since then passes, so it only trims the pages. An entry is kept when it is not a pull
+    /// request, its creator's login is `creator`, ignoring ASCII case, and it was created at or
+    /// after `since`; the listing stops at the first entry created before `since`, or at the last
+    /// page. A page that is not a JSON array, an entry without a field the issue needs, or more
+    /// than [`MAX_PAGES`] pages is [`WriteError::Unexpected`], and a 403 that is not a rate limit
+    /// is [`WriteError::Refused`]. Reads take no grant.
+    pub async fn recent_issues(
+        &self,
+        token: &Token,
+        creator: &Login,
+        since: SystemTime,
+    ) -> Result<Vec<RecentIssue>, WriteError> {
+        let since = since
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let mut issues = Vec::new();
+        let mut endpoint = String::new();
+        for number in 1..=MAX_PAGES {
+            let path = self.creator_listing_path(creator, Some(since), number);
+            let reply = self.success(self.rest.get(&path, token, None).await)?;
+            let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&reply.body) else {
+                return Err(unexpected(&reply));
+            };
+            let last = !reply.next_page.unwrap_or(items.len() >= PER_PAGE);
+            for item in &items {
+                let created_at = item
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_utc_seconds)
+                    .ok_or_else(|| unexpected(&reply))?;
+                if created_at < since {
+                    return Ok(issues);
+                }
+                if item.get("pull_request").is_some_and(|pull| !pull.is_null()) {
+                    continue;
+                }
+                let login = item
+                    .get("user")
+                    .and_then(|user| user.get("login"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| unexpected(&reply))?;
+                if !login.eq_ignore_ascii_case(&creator.0) {
+                    continue;
+                }
+                issues.push(recent_issue(item, created_at).ok_or_else(|| unexpected(&reply))?);
+            }
+            if last {
+                return Ok(issues);
+            }
+            endpoint = reply.endpoint;
+        }
+        // More pages than a read takes: an issue created since may be on one not read.
+        Err(WriteError::Unexpected { endpoint })
+    }
+
     /// Creates the issue `issue` once, with its type, labels and optional milestone, as a create
     /// whose probe finds it among the issues `creator` opened, and returns it as GitHub answers.
     ///
@@ -497,11 +666,7 @@ impl IssueWrites {
         title: &str,
         body: &str,
     ) -> Landing {
-        let path = format!(
-            "{}/issues?creator={}&state=all&sort=created&direction=desc&per_page={PER_PAGE}&page=1",
-            self.repo_path(),
-            path_segment(&creator.0)
-        );
+        let path = self.creator_listing_path(creator, None, 1);
         let mut waits = self.listing_waits.iter();
         loop {
             let Ok(reply) = self.success(self.rest.get(&path, token, None).await) else {
@@ -762,6 +927,19 @@ impl IssueWrites {
         format!("{}/issues/{issue}", self.repo_path())
     }
 
+    /// The page `page` of the issues `creator` opened, newest created first, [`PER_PAGE`] a page,
+    /// trimmed to those updated since `since`, in whole seconds, when it is set.
+    fn creator_listing_path(&self, creator: &Login, since: Option<u64>, page: u32) -> String {
+        let since = since.map_or_else(String::new, |since| {
+            format!("&since={}", path_segment(&format_utc_seconds(since)))
+        });
+        format!(
+            "{}/issues?creator={}&state=all&sort=created&direction=desc{since}&per_page={PER_PAGE}&page={page}",
+            self.repo_path(),
+            path_segment(&creator.0)
+        )
+    }
+
     fn artifacts_path(&self, issue: u64) -> String {
         format!("{}/artifacts", self.issue_path(issue))
     }
@@ -851,6 +1029,29 @@ fn created_issue(value: &Value) -> Option<CreatedIssue> {
         type_name,
         labels,
         milestone,
+    })
+}
+
+/// A recent listing's entry created at `created_at`, in seconds since the epoch; `None` when a
+/// field it needs is missing or of another shape.
+fn recent_issue(value: &Value, created_at: u64) -> Option<RecentIssue> {
+    let body = match value.get("body") {
+        None | Some(Value::Null) => String::new(),
+        Some(body) => body.as_str()?.to_owned(),
+    };
+    let state_reason = match value.get("state_reason") {
+        None | Some(Value::Null) => None,
+        Some(reason) => Some(reason.as_str()?.to_owned()),
+    };
+    Some(RecentIssue {
+        number: IssueNumber(value.get("number")?.as_u64()?),
+        id: value.get("id")?.as_u64()?,
+        url: value.get("html_url")?.as_str()?.to_owned(),
+        title: value.get("title")?.as_str()?.to_owned(),
+        body,
+        state: value.get("state")?.as_str()?.to_owned(),
+        state_reason,
+        created_at: UNIX_EPOCH + Duration::from_secs(created_at),
     })
 }
 
