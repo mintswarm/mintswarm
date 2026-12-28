@@ -17,12 +17,13 @@
 //!   removed path.
 //! - An entry on disk counts as removed when it is at a removed path, or when it has the device
 //!   and inode of a removed path's entry and is a directory or has one link only: what a file
-//!   system that ignores case shows at `readme` when `README` is renamed by case alone.
+//!   system that ignores case shows at `readme` when `README` is renamed by case alone. Each
+//!   removed entry stands for one new name only; a second name finding it is a local change.
 //!
 //! The writes then remove the removed paths deepest first, remove the directories the removals
 //! left empty, leaves first, and write the new entries in path order, never through a link.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
@@ -155,7 +156,7 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
             for ancestor in ancestors(new.path) {
                 match entry(root, ancestor)? {
                     Some(meta) if meta.is_dir() => {}
-                    Some(meta) if removed.holds(ancestor, &meta) => {
+                    Some(meta) if removed.claim(ancestor, &meta)? => {
                         under = true;
                         break;
                     }
@@ -205,13 +206,13 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
         {
             return Err(GitError::UnsafePath(shown(new.path)));
         }
-        if !*replaces && !under && !removed.paths.contains(new.path) {
+        if !*replaces && !under {
             let path = root.join(OsStr::from_bytes(new.path));
             match entry(root, new.path)? {
                 None => {}
-                Some(meta) if removed.holds(new.path, &meta) => {}
+                Some(meta) if removed.claim(new.path, &meta)? => {}
                 Some(meta) if meta.is_dir() => {
-                    if !cleared(&path, new.path, &removed)? {
+                    if !cleared(&path, new.path, &mut removed)? {
                         return Err(GitError::LocalChange(shown(new.path)));
                     }
                 }
@@ -260,14 +261,17 @@ pub(crate) fn apply(store: &GitStore, root: &Path, changes: &ChangeSet) -> Resul
     Ok(())
 }
 
-/// The paths the move removes, and the device and inode of each one's entry on disk.
+/// The paths the move removes, the device and inode of each one's entry on disk, and which new
+/// name has claimed each entry.
 ///
 /// A file system that ignores case finds a removed `README` at an added `readme`; the entry is
 /// the removed one when its device and inode are, and it is a directory or has one link only, so
-/// no other name of the tree shares it.
+/// no other name of the tree shares it. One entry stands for one new name only: two new names
+/// that find the same removed entry would be one name on disk.
 struct Removed {
     paths: BTreeSet<Vec<u8>>,
     identities: BTreeSet<(u64, u64)>,
+    claims: BTreeMap<(u64, u64), Vec<u8>>,
 }
 
 impl Removed {
@@ -275,6 +279,7 @@ impl Removed {
         Removed {
             paths,
             identities: BTreeSet::new(),
+            claims: BTreeMap::new(),
         }
     }
 
@@ -285,11 +290,26 @@ impl Removed {
         }
     }
 
-    /// Whether the entry `meta` at the tree path `path` is one the removals delete.
-    fn holds(&self, path: &[u8], meta: &std::fs::Metadata) -> bool {
-        self.paths.contains(path)
-            || ((meta.is_dir() || meta.nlink() == 1)
-                && self.identities.contains(&(meta.dev(), meta.ino())))
+    /// Whether the entry `meta`, found at the tree path `path` while checking a new entry, is
+    /// one the removals delete; it is then claimed for `path`. An entry another name has claimed
+    /// is a local change.
+    fn claim(&mut self, path: &[u8], meta: &std::fs::Metadata) -> Result<bool, GitError> {
+        let identity = (meta.dev(), meta.ino());
+        let removed = self.paths.contains(path)
+            || ((meta.is_dir() || meta.nlink() == 1) && self.identities.contains(&identity));
+        if !removed {
+            return Ok(false);
+        }
+        match self.claims.get(&identity) {
+            Some(claimant) if claimant.as_slice() != path => {
+                Err(GitError::LocalChange(shown(path)))
+            }
+            Some(_) => Ok(true),
+            None => {
+                self.claims.insert(identity, path.to_vec());
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -365,7 +385,7 @@ fn matches_old(root: &Path, old: &Side<'_>, data: Option<&[u8]>) -> Result<bool,
 /// Whether the removals and the pruning clear the directory `dir`, at the tree path `path`: it
 /// and each directory under it hold at least one removed path, and every other entry under it is
 /// a removed path. Links are never followed.
-fn cleared(dir: &Path, path: &[u8], removed: &Removed) -> Result<bool, GitError> {
+fn cleared(dir: &Path, path: &[u8], removed: &mut Removed) -> Result<bool, GitError> {
     let mut holds = false;
     let entries = std::fs::read_dir(dir).map_err(io(format!("cannot read {}", dir.display())))?;
     for child in entries {
@@ -376,7 +396,7 @@ fn cleared(dir: &Path, path: &[u8], removed: &Removed) -> Result<bool, GitError>
         let full = child.path();
         let meta = std::fs::symlink_metadata(&full)
             .map_err(io(format!("cannot read {}", full.display())))?;
-        if removed.holds(&child_path, &meta) {
+        if removed.claim(&child_path, &meta)? {
             holds = true;
             continue;
         }

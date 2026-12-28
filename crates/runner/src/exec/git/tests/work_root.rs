@@ -484,6 +484,39 @@ fn move_renames_by_case() {
     move_tree(&world.store, &mut tree, &lower).unwrap();
     assert_eq!(tree.parent, lower);
     assert_eq!(walk(&tree.path), expected(&world.store, &lower));
+
+    // `README` becomes a symlink and `readme` is added: where case is ignored both new names
+    // find the one removed `README`, and the move is refused before it writes.
+    let both = hostile(
+        fx,
+        &world.store,
+        "both",
+        &mktree(
+            fx,
+            &[
+                ("120000", "blob", &blob(fx, b"Dir/a"), b"README"),
+                ("100644", "blob", &hello, b"readme"),
+                ("040000", "tree", &inner, b"Dir"),
+            ],
+        ),
+    );
+    let probe = fx.dir.path().join("Case-Probe");
+    std::fs::write(&probe, b"").unwrap();
+    let ignores_case = fx.dir.path().join("case-probe").exists();
+    let (_, mut tree) = world.tree("case-both", &upper);
+    let before = walk(&tree.path);
+    let result = move_tree(&world.store, &mut tree, &both);
+    if ignores_case {
+        assert!(
+            matches!(result, Err(GitError::LocalChange(_))),
+            "{result:?}"
+        );
+        assert_eq!(walk(&tree.path), before);
+        assert_eq!(tree.parent, upper);
+    } else {
+        result.unwrap();
+        assert_eq!(walk(&tree.path), expected(&world.store, &both));
+    }
 }
 
 #[test]
