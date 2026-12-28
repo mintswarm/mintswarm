@@ -588,21 +588,24 @@ enum Tool {
     },
     /// Append one fact, as JSON from --json or stdin, to the fact journal and print its id
     /// (append, with --repo --issue --base filling its item from the issue), write a stage run's
-    /// spans from its transcript (end), record a decision's request and wait (request), the
-    /// decision taken and its human wait span (decision), or an item's root span (root)
+    /// spans from its transcript (end), write reconstructed stage runs for the transcripts of runs
+    /// with no end (sweep, which reads MSW_TOKEN too), record a decision's request and wait
+    /// (request), the decision taken and its human wait span (decision), or an item's root span
+    /// (root)
     #[command(
         name = "fact",
         disable_help_flag = true,
         override_usage = "mintswarm-runner tool fact append [--json TEXT]\n       \
                           mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT]\n       \
                           mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH\n       \
+                          mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME --base COMMIT [--since DATE]\n       \
                           mintswarm-runner tool fact request --repo OWNER/NAME --issue N --kind K --stage S [--stage S ...] [--url U] [--time RFC3339] [--where github|session]\n       \
                           mintswarm-runner tool fact decision --repo OWNER/NAME --issue N --kind K --stage S [--stage S ...] [--url U] [--request-url R] --time RFC3339 --actor-kind A --actor LOGIN --verdict V [--where github|session]\n       \
                           mintswarm-runner tool fact --worktree DIR root --repo OWNER/NAME --issue N --base COMMIT --outcome merged|decomposed|closed --end RFC3339 [--landed-by PR] [--require-kind KIND]"
     )]
     Fact {
-        /// `append ...`, `end ...`, `request ...`, `decision ...` or `root ...`, checked by the
-        /// tool itself
+        /// `append ...`, `end ...`, `sweep ...`, `request ...`, `decision ...` or `root ...`,
+        /// checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
     },
@@ -1348,8 +1351,8 @@ fn main() -> ExitCode {
             )
         }
         Command::Tool(Tool::Fact { .. }) => {
-            // end, root and append --repo require --worktree and the others refuse it, so the
-            // tool decides
+            // end, sweep, root and append --repo require --worktree and the others refuse it, so
+            // the tool decides
             let (argv, worktree) = or_exit!(split_worktree("fact"));
             let home = std::env::var_os("HOME");
             let journal =

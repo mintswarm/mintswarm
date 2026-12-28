@@ -1,6 +1,8 @@
 //! `mintswarm-runner tool fact append [--json TEXT] | mintswarm-runner tool fact --worktree DIR end
-//! --run ID --outcome PATH`: `append` appends one fact to the fact journal and prints its id;
-//! `end`, in [`end`], writes a stage run's spans from its transcript.
+//! --run ID --outcome PATH | mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME
+//! --base COMMIT [--since DATE]`: `append` appends one fact to the fact journal and prints its
+//! id; `end`, in [`end`], writes a stage run's spans from its transcript; `sweep`, in [`sweep`],
+//! writes reconstructed stage runs for the transcripts of runs with no end.
 //!
 //! The rest of this page describes `append`.
 //!
@@ -20,14 +22,15 @@
 //! and may remain, so a retry may write it twice, which deduplication on read absorbs.
 //!
 //! [`dispatch`] runs `tool fact end` through [`end`], the writer of a stage run's spans; `tool
-//! fact request` and `tool fact decision` through [`decision`], the writers of a decision's
+//! fact sweep` through [`sweep`], the fact sweep; `tool fact request` and `tool fact decision` through [`decision`], the writers of a decision's
 //! request, its wait, the decision taken and the human wait span; `tool fact root` and `tool fact
 //! append --repo --issue --base` through [`root`], which read the issue from GitHub; and every
-//! other command line through [`run`]. Every writer appends through [`write`], so through
-//! [`journal::append`]. Only `root` and `append --repo` read `MSW_TOKEN`.
+//! other command line through [`run`]. Every writer appends through [`journal::append`], most
+//! through [`write`]. Only `root`, `append --repo` and `sweep` read `MSW_TOKEN`.
 //!
-//! `end`, `root` and `append --repo` work on a job's checkout: they require `--worktree DIR`
-//! before the subcommand, whose repository holds the base commit and whose config `end` reads.
+//! `end`, `sweep`, `root` and `append --repo` work on a job's checkout: they require `--worktree
+//! DIR` before the subcommand, whose repository holds the base commit and whose config `end` and
+//! `sweep` read.
 //! `request`, `decision` and plain `append` only write the journal, and refuse it.
 
 use std::ffi::OsString;
@@ -50,12 +53,14 @@ pub mod decision;
 pub mod end;
 pub mod item;
 pub mod root;
+pub mod sweep;
 
 /// The usage line, printed for wrong arguments to `append` and for an unknown subcommand; it
 /// lists every subcommand, as `main.rs` does.
 pub const USAGE: &str = "usage: mintswarm-runner tool fact append [--json TEXT] | \
                          mintswarm-runner tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT] | \
                          mintswarm-runner tool fact --worktree DIR end --run ID --outcome PATH | \
+                         mintswarm-runner tool fact --worktree DIR sweep --repo OWNER/NAME --base COMMIT [--since DATE] | \
                          mintswarm-runner tool fact request ... | \
                          mintswarm-runner tool fact decision ... | \
                          mintswarm-runner tool fact --worktree DIR root ...";
@@ -82,17 +87,17 @@ pub fn origin() -> Origin {
 pub struct Context<'a> {
     /// What `tool fact end` reads; its journal serves every subcommand.
     pub end: end::Context,
-    /// The job's checkout `--worktree` names: required by `end`, `root` and `append --repo`,
-    /// refused by the others.
+    /// The job's checkout `--worktree` names: required by `end`, `sweep`, `root` and `append
+    /// --repo`, refused by the others.
     pub worktree: Option<PathBuf>,
-    /// The environment, read for `MSW_TOKEN` by `root` and `append --repo` only.
+    /// The environment, read for `MSW_TOKEN` by `root`, `append --repo` and `sweep` only.
     pub env: Env<'a>,
-    /// The GitHub API `root` and `append --repo` read from.
+    /// The GitHub API `root`, `append --repo` and `sweep` read from.
     pub api_base: &'a str,
 }
 
 /// Runs `tool fact` on `argv`, the arguments after `tool fact`: `end ...` through [`end::run`],
-/// `request ...` and `decision ...` through [`decision`], `root ...` and `append` with `--repo`
+/// `sweep ...` through [`sweep::sweep`], `request ...` and `decision ...` through [`decision`], `root ...` and `append` with `--repo`
 /// through [`root`], anything else through [`run`] with `stdin` and the context's journal.
 pub fn dispatch(
     argv: &[OsString],
@@ -112,7 +117,7 @@ pub fn dispatch(
         Some((command, _)) => command.to_str().unwrap_or_default(),
         None => "",
     };
-    let checkout = matches!(subcommand, "end" | "root" | "append --repo");
+    let checkout = matches!(subcommand, "end" | "sweep" | "root" | "append --repo");
     let refusal = match (worktree, checkout) {
         (None, true) => Some(format!(
             "fact {subcommand} works on the job's checkout and needs --worktree DIR"
@@ -141,6 +146,15 @@ pub fn dispatch(
         (Some((command, rest)), Some(worktree)) if command == "end" => {
             end::run(rest, &context.end, worktree, origin, clock, stdout, stderr)
         }
+        (Some((command, rest)), Some(worktree)) if command == "sweep" => sweep::sweep(
+            rest,
+            &context.end,
+            tracker(worktree),
+            origin,
+            clock,
+            stdout,
+            stderr,
+        ),
         (Some((command, rest)), _) if command == "request" => {
             decision::request(rest, journal, origin, clock, stdout, stderr)
         }

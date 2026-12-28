@@ -24,7 +24,11 @@
 //!   use names the phase in effect at its record. A message names the last phase declared in any
 //!   of its records, so the turn that declares a phase belongs to it, even when the marker comes
 //!   after a thinking record; a message that declares none names the phase in effect at its first
-//!   record.
+//!   record;
+//! - the **final reply**: whether the transcript's last `assistant` or `user` record is an
+//!   assistant record whose message holds no `tool_use` block and whose `message.stop_reason` is
+//!   the string `end_turn`. A null or absent `stop_reason`, as a record written mid-message
+//!   carries, is no final reply.
 //!
 //! Only `text` blocks are read for markers, never thinking blocks or tool input, and a marker
 //! inside a fenced block of the text is not read.
@@ -109,6 +113,9 @@ pub struct Harvest {
     pub tool_uses: Vec<ToolUse>,
     /// The declared phases, in order.
     pub phases: Vec<PhaseMark>,
+    /// Whether the last `assistant` or `user` record is an assistant record without a
+    /// `tool_use` block whose `stop_reason` is `end_turn`.
+    pub final_reply: bool,
 }
 
 /// One fact marker: `<!-- mintswarm: fact <kind> <value> -->`.
@@ -173,13 +180,16 @@ pub fn harvest(transcript: &str) -> Harvest {
             out.last = Some(time);
         }
         if is(record.get("type"), "user") {
+            out.final_reply = false;
             pair_results(&record, time, &mut out.tool_uses);
             continue;
         }
         if !is(record.get("type"), "assistant") {
             continue;
         }
-        let Some(message) = object(record.get("message")) else {
+        let message = object(record.get("message"));
+        out.final_reply = message.is_some_and(ends_turn);
+        let Some(message) = message else {
             continue;
         };
         if !is(message.get("role"), "assistant") {
@@ -278,6 +288,15 @@ pub fn harvest(transcript: &str) -> Harvest {
         }
     }
     out
+}
+
+/// Whether an assistant `message` ends its turn: `stop_reason` `end_turn` and no `tool_use`
+/// block.
+fn ends_turn(message: &Object) -> bool {
+    is(message.get("stop_reason"), "end_turn")
+        && !blocks(message)
+            .iter()
+            .any(|block| matches!(block, Value::Object(b) if is(b.get("type"), "tool_use")))
 }
 
 /// Sets the end of each tool use a `tool_result` block of the user `record` answers, when it has

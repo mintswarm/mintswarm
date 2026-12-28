@@ -108,7 +108,9 @@ fn inputs(rules: &Rules) -> RunInputs<'_> {
         fallback_item: Some(item()),
         agent_type: Some("msw-implement".into()),
         meta_model: Some("claude-opus-5-5".into()),
-        outcome: outcome("complete", "handoff", &[]),
+        outcome: Some(outcome("complete", "handoff", &[])),
+        reconstructed: false,
+        label: None,
         rules,
     }
 }
@@ -385,11 +387,11 @@ fn outcome_and_status() {
         ("failed", OutcomeStatus::Failed),
     ] {
         let mut inputs = inputs(&rules);
-        inputs.outcome = outcome(
+        inputs.outcome = Some(outcome(
             status,
             "handoff",
             &["must_decide", "assumption", "assumption", "recommended"],
-        );
+        ));
         let facts = build(MULTI_BLOCK, &inputs);
         let run = &stage_run(&facts).attributes;
         assert_eq!(run.outcome, RunOutcome::Known(expected));
@@ -529,7 +531,7 @@ fn span_value_rules() {
 
     // An address run is msw-implement's, without meta.json too.
     let mut address = inputs(&rules);
-    address.outcome = outcome("complete", "address", &[]);
+    address.outcome = Some(outcome("complete", "address", &[]));
     let facts = build(MULTI_BLOCK, &address);
     assert_eq!(stage_run(&facts).attributes.run.stage, Stage::Address);
     assert_eq!(stage_run(&facts).attributes.agent, "msw-implement");
@@ -687,12 +689,252 @@ const BASE_NEEDS_INPUT_RECORD: &str = r##"{
 fn a_base_saver_record_reads_and_builds_the_run() {
     let rules = rules();
     let mut inputs = inputs(&rules);
-    inputs.outcome = read_record(BASE_NEEDS_INPUT_RECORD).expect("the base record reads");
-    assert_eq!(inputs.outcome.round, 2);
+    let record = read_record(BASE_NEEDS_INPUT_RECORD).expect("the base record reads");
+    assert_eq!(record.round, 2);
+    inputs.outcome = Some(record);
     let facts = build(MULTI_BLOCK, &inputs);
     let run = &stage_run(&facts).attributes;
     assert_eq!(run.outcome, RunOutcome::Known(OutcomeStatus::NeedsInput));
     assert_eq!(run.result.questions, Some(4));
     assert_eq!(run.result.must_decide, Some(2));
     assert_eq!(run.result.assumptions, Some(1));
+}
+
+/// Every span's provenance kind and source.
+fn provenances(facts: &[Fact]) -> Vec<(ProvenanceKind, ProvenanceSource)> {
+    facts
+        .iter()
+        .map(|fact| {
+            let provenance = fact.provenance();
+            (provenance.kind, provenance.source)
+        })
+        .collect()
+}
+
+#[test]
+fn reconstructed_runs_are_reconstructed_from_the_transcript_on_every_span() {
+    let rules = rules();
+    let mut inputs = inputs(&rules);
+    inputs.reconstructed = true;
+    let facts = build(PHASES, &inputs);
+    assert!(facts.len() > 3, "{facts:?}");
+    assert!(
+        provenances(&facts)
+            .iter()
+            .all(|p| *p == (ProvenanceKind::Reconstructed, ProvenanceSource::Transcript)),
+        "{facts:?}"
+    );
+    inputs.reconstructed = false;
+    let facts = build(PHASES, &inputs);
+    assert!(
+        provenances(&facts)
+            .iter()
+            .all(|p| *p == (ProvenanceKind::Live, ProvenanceSource::Tool))
+    );
+}
+
+#[test]
+fn a_started_run_without_an_outcome_is_unknown() {
+    let rules = rules();
+    let mut inputs = inputs(&rules);
+    inputs.started = Some(started(Stage::Review, 3, Trigger::Human, T0 - 30 * SECOND));
+    inputs.fallback_item = None;
+    inputs.outcome = None;
+    inputs.reconstructed = true;
+    let facts = build(MULTI_BLOCK, &inputs);
+    let run = stage_run(&facts);
+    assert_eq!(run.attributes.outcome, RunOutcome::Unknown);
+    assert_eq!(run.attributes.result.questions, None);
+    assert_eq!(run.attributes.result.must_decide, None);
+    assert_eq!(run.attributes.result.assumptions, None);
+    assert_eq!(
+        run.attributes.provenance.gaps,
+        Some(vec![run_facts::OUTCOME_UNKNOWN.to_owned()])
+    );
+    assert_eq!(run.attributes.run.stage, Stage::Review);
+    assert_eq!(run.attributes.run.round, 3);
+    assert_eq!(run.start, T0 - 30 * SECOND);
+    assert_eq!(
+        run.attributes.provenance.kind,
+        ProvenanceKind::Reconstructed
+    );
+}
+
+#[test]
+fn a_label_names_the_stage_of_a_run_without_a_started_record() {
+    let rules = rules();
+    let mut inputs = inputs(&rules);
+    inputs.outcome = None;
+    inputs.reconstructed = true;
+    inputs.agent_type = Some("general-purpose".into());
+    inputs.label = Some(run_facts::Label {
+        stage: Stage::Plan,
+        inferred: false,
+    });
+    let facts = build(MULTI_BLOCK, &inputs);
+    let run = stage_run(&facts);
+    assert_eq!(run.attributes.run.stage, Stage::Plan);
+    assert_eq!(run.attributes.run.round, 0);
+    assert_eq!(run.attributes.run.trigger, Trigger::Pipeline);
+    assert_eq!(run.attributes.outcome, RunOutcome::Unknown);
+    assert_eq!((run.start, run.end), (T0, T0 + 12 * SECOND));
+    assert_eq!(
+        run.attributes.provenance.gaps,
+        Some(vec![
+            "start_unrecorded".into(),
+            "trigger_unknown".into(),
+            "round_unknown".into(),
+            "outcome_unknown".into(),
+        ])
+    );
+
+    inputs.label = Some(run_facts::Label {
+        stage: Stage::Review,
+        inferred: true,
+    });
+    let facts = build(MULTI_BLOCK, &inputs);
+    let run = stage_run(&facts);
+    assert_eq!(run.attributes.run.stage, Stage::Review);
+    assert_eq!(
+        run.attributes.provenance.gaps,
+        Some(vec![
+            "start_unrecorded".into(),
+            "trigger_unknown".into(),
+            "round_unknown".into(),
+            "label_inferred".into(),
+            "outcome_unknown".into(),
+        ])
+    );
+
+    // With an outcome the round is the outcome's, and an address outcome wins over the label.
+    inputs.outcome = Some(outcome("complete", "address", &[]));
+    let facts = build(MULTI_BLOCK, &inputs);
+    let run = stage_run(&facts);
+    assert_eq!(run.attributes.run.stage, Stage::Address);
+    assert_eq!(run.attributes.run.round, 2);
+    assert_eq!(
+        run.attributes.provenance.gaps,
+        Some(vec![
+            "start_unrecorded".into(),
+            "trigger_unknown".into(),
+            "label_inferred".into(),
+        ])
+    );
+}
+
+#[test]
+fn per_job_agent_types_name_their_stage() {
+    assert_eq!(
+        run_facts::stage_of(Some("msw-job-536-fact-sweep--plan")),
+        Some(Stage::Plan)
+    );
+    assert_eq!(run_facts::stage_of(Some("msw-review")), Some(Stage::Review));
+    assert_eq!(
+        run_facts::agent_stage_name("msw-job-j--design-review"),
+        Some("design-review")
+    );
+    assert_eq!(run_facts::stage_of(Some("msw-job-j--design-review")), None);
+    for none in ["msw-job-j", "msw-", "Explore", "general-purpose"] {
+        assert_eq!(run_facts::agent_stage_name(none), None, "{none}");
+    }
+
+    let rules = rules();
+    let mut inputs = inputs(&rules);
+    inputs.agent_type = Some("msw-job-536-fact-sweep--review".into());
+    let facts = build(MULTI_BLOCK, &inputs);
+    assert_eq!(stage_run(&facts).attributes.run.stage, Stage::Review);
+}
+
+#[test]
+fn a_run_built_live_and_reconstructed_has_one_set_of_ids() {
+    let rules = rules();
+    let live = inputs(&rules);
+    let mut rebuilt = inputs(&rules);
+    rebuilt.reconstructed = true;
+    rebuilt.outcome = None;
+    rebuilt.label = Some(run_facts::Label {
+        stage: Stage::Implement,
+        inferred: true,
+    });
+    let ids = |facts: Vec<Fact>| -> Vec<_> {
+        facts
+            .iter()
+            .map(|fact| (fact.kind(), fact.trace_id(), fact.span_id()))
+            .collect()
+    };
+    let live_ids = ids(build(PHASES, &live));
+    assert!(live_ids.len() > 3);
+    assert_eq!(live_ids, ids(build(PHASES, &rebuilt)));
+    assert_eq!(
+        live_ids[0].2,
+        ids::span_id(item().key(), SpanKind::StageRun, &[RUN_ID])
+    );
+}
+
+/// An assistant record with `content` and `stop_reason`.
+fn reply_record(content: Value, stop_reason: Value) -> String {
+    json!({
+        "type": "assistant",
+        "timestamp": "2026-12-01T10:00:01.000Z",
+        "message": {
+            "role": "assistant",
+            "id": "msg_end",
+            "model": "claude-opus-5-5",
+            "content": content,
+            "stop_reason": stop_reason,
+        },
+    })
+    .to_string()
+}
+
+#[test]
+fn a_final_reply_is_a_text_only_end_turn_record_last() {
+    let prompt = json!({
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:00.000Z",
+        "message": { "role": "user", "content": "Go." },
+    })
+    .to_string();
+    let text = json!([{ "type": "text", "text": "Done." }]);
+    let tool = json!([{ "type": "tool_use", "id": "toolu_x", "name": "Read", "input": {} }]);
+    let result = json!({
+        "type": "user",
+        "timestamp": "2026-12-01T10:00:02.000Z",
+        "message": {
+            "role": "user",
+            "content": [{ "type": "tool_result", "tool_use_id": "toolu_x", "content": "ok" }],
+        },
+    })
+    .to_string();
+    let progress =
+        json!({ "type": "progress", "timestamp": "2026-12-01T10:00:03.000Z" }).to_string();
+
+    let ended = [
+        prompt.clone(),
+        reply_record(text.clone(), json!("end_turn")),
+    ]
+    .join("\n");
+    assert!(harvest(&ended).final_reply);
+    // A record of another type after it does not count.
+    assert!(harvest(&[ended.clone(), progress].join("\n")).final_reply);
+
+    let tool_use = [
+        prompt.clone(),
+        reply_record(tool.clone(), json!("end_turn")),
+    ]
+    .join("\n");
+    assert!(!harvest(&tool_use).final_reply);
+    let tool_result = [
+        prompt.clone(),
+        reply_record(tool, json!("tool_use")),
+        result,
+    ]
+    .join("\n");
+    assert!(!harvest(&tool_result).final_reply);
+    let mid_message = [prompt.clone(), reply_record(text.clone(), Value::Null)].join("\n");
+    assert!(!harvest(&mid_message).final_reply);
+    let other_reason = [prompt.clone(), reply_record(text, json!("max_tokens"))].join("\n");
+    assert!(!harvest(&other_reason).final_reply);
+    assert!(!harvest(&prompt).final_reply);
+    assert!(!harvest(MULTI_BLOCK).final_reply);
 }

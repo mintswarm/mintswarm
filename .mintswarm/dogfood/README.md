@@ -64,7 +64,7 @@ Ported tools:
 | `address` | the session's address wrapper | `mintswarm-runner tool address` | `rust-test` |
 | `readiness` | `readiness/check.py` | `mintswarm-runner tool readiness` | `rust-test` |
 | `guideline-pack` | `packs/pack.py check`, `packs/pack.py render` | `mintswarm-runner tool guideline-pack check`, `mintswarm-runner tool guideline-pack render` | `rust-test` |
-| `fact` | none | `mintswarm-runner tool fact append`, `mintswarm-runner tool fact end`, `mintswarm-runner tool fact request`, `mintswarm-runner tool fact decision`, `mintswarm-runner tool fact root` | `rust-test` |
+| `fact` | none | `mintswarm-runner tool fact append`, `mintswarm-runner tool fact end`, `mintswarm-runner tool fact sweep`, `mintswarm-runner tool fact request`, `mintswarm-runner tool fact decision`, `mintswarm-runner tool fact root` | `rust-test` |
 | `metrics` | none | `mintswarm-runner tool metrics report` | `rust-test` |
 | `job-inputs` | none | `mintswarm-runner tool job-inputs` | `rust-test` |
 
@@ -127,8 +127,9 @@ The fact subcommands write the fact journal (`docs/architecture/metrics.md`, "Wh
 - `tool fact decision` takes the same flags, with `--time` required, `[--request-url R]`, `--actor-kind A --actor LOGIN --verdict V`, and records the `decision_taken`, with the judge's latest `confidence_scored` for a plan, decomposition or landing approval, and the human wait span from the request to the decision. With no started run it goes on a placeholder run (`unrecorded-<stage>`, gap `run_unrecorded`); with no recorded request it carries the gap `request_unrecorded`.
 - `tool fact --worktree DIR root --repo OWNER/NAME --issue N --base COMMIT --outcome merged|decomposed|closed --end RFC3339 [--landed-by PR] [--require-kind KIND]` records the item's root span, from the issue's creation to `--end`, with a parent link when the issue has one.
 - `tool fact --worktree DIR append --repo OWNER/NAME --issue N --base COMMIT [--json TEXT]` fills a fact's `item` from the issue, then appends it as plain `append` does.
+- `tool fact --worktree DIR sweep --repo OWNER/NAME --base COMMIT [--since DATE]` is the fact sweep: it writes a reconstructed stage run for each finished subagent transcript with no end in the journal, closing started runs with outcome `unknown` and rebuilding runs with no started record from their dispatch label, their item read from the tracker (`docs/architecture/metrics.md`, "Fact sweep"). It skips a run it cannot build with one `fact sweep: <id>: skipped <reason>` line and still exits 0.
 
-`request` and `decision` read only the journal and need no token, and exit 1 when the journal holds no fact for the item; `root` and `append --repo` read the issue with `issues` read in `MSW_TOKEN`, and the repository config at COMMIT in the checkout `--worktree` names, which `request`, `decision` and plain `append` refuse. Each exits 2 with one `fact <subcommand>: ` line on stderr, after any warnings of that log, for input it cannot use.
+`request` and `decision` read only the journal and need no token, and exit 1 when the journal holds no fact for the item; `root`, `append --repo` and `sweep` read the issue with `issues` read in `MSW_TOKEN`, and the repository config at COMMIT in the checkout `--worktree` names, which `request`, `decision` and plain `append` refuse. Each exits 2 with one `fact <subcommand>: ` line on stderr, after any warnings of that log, for input it cannot use.
 
 ## Intake trust
 
