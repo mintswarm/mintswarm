@@ -18,6 +18,9 @@
 //! repository's account, one only role-less, on another account or of another role, is
 //! unresolved, one installed on the account in any case resolves, and unmapped actions are an
 //! error; and the repository settings document check, naming the repo key of a missing document.
+//! Also `read_project_settings`, the settings-only read, and `read_component_names`, the
+//! definitions-only read of the component names, each over a reader that refuses every path
+//! outside its location, and each giving what the full load gives.
 
 #![cfg(test)]
 
@@ -26,15 +29,17 @@ use std::future::{Future, ready};
 use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use mintswarm_config::{
-    Action, Document, DocumentKind, HomeError, IntakeTrust, LoadContextFromConfig, LocationKind,
-    LocationReader, MappingDocument, People, Pins, ProjectConfig, ProjectConfigError, RECORD_HOMES,
-    REQUIRED_OPTIONS, RepoConfig, RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE,
-    StageDefinitionError, TENETS_FILE, TrackerMapping, TrustPermission, UnmappedApp,
-    UnresolvedRole, leaf_paths, load_formatters, load_project_config, load_project_setup,
-    load_repo_config, load_tracker_mapping, missing_repository_settings, normalise, parse_yaml,
-    role_installation, split, stage_capabilities, unresolved_roles,
+    Action, DEFAULT_DEADMISSION_GRACE, Document, DocumentKind, HomeError, IntakeTrust,
+    LoadContextFromConfig, LocationKind, LocationReader, MappingDocument, People, Pins,
+    ProjectConfig, ProjectConfigError, ProjectSettings, RECORD_HOMES, REQUIRED_OPTIONS, RepoConfig,
+    RoleActionTable, SINGLE_FILES, STAGE_FILES, STAGES_FILE, StageDefinitionError, TENETS_FILE,
+    TrackerMapping, TrustPermission, UnmappedApp, UnresolvedRole, leaf_paths, load_formatters,
+    load_project_config, load_project_setup, load_repo_config, load_tracker_mapping,
+    missing_repository_settings, normalise, parse_yaml, read_component_names,
+    read_project_settings, role_installation, split, stage_capabilities, unresolved_roles,
 };
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::Host;
@@ -2893,4 +2898,456 @@ fn a_missing_repository_settings_document_names_its_repo_key() {
     let reader = with_settings_files(&project, &[("repository-settings/a.yaml", KEEPER_MERGE)]);
     let config = load(&reader, &project).expect("the documents load");
     assert_eq!(missing_repository_settings(&config), []);
+}
+
+/// A reader over `inner` that refuses every read and listing outside `allowed`, its repository
+/// and the path under it, as [`RepoReadError::Inaccessible`], and records every path asked for,
+/// with its repository.
+struct OnlyAt {
+    inner: FakeReader,
+    allowed: Location,
+    asked: Mutex<Vec<(String, String)>>,
+}
+
+impl OnlyAt {
+    fn new(inner: FakeReader, allowed: &Location) -> Self {
+        OnlyAt {
+            inner,
+            allowed: allowed.clone(),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Whether `path` of `location`'s repository lies at the allowed location.
+    fn allows(&self, location: &Location, path: &str) -> bool {
+        location.repository == self.allowed.repository
+            && (self.allowed.path.is_empty()
+                || path == self.allowed.path
+                || path.starts_with(&format!("{}/", self.allowed.path)))
+    }
+
+    /// Records `path` of `location`, and whether it is allowed.
+    fn ask(&self, location: &Location, path: &RepoPath) -> bool {
+        let path = String::from_utf8(path.0.clone()).expect("a UTF-8 path");
+        let allowed = self.allows(location, &path);
+        self.asked
+            .lock()
+            .expect("the asked paths")
+            .push((location.repository.clone(), path));
+        allowed
+    }
+
+    /// Every path asked for, with its repository.
+    fn asked(&self) -> Vec<(String, String)> {
+        self.asked.lock().expect("the asked paths").clone()
+    }
+
+    /// Asserts that every path asked for lies at the allowed location, and that some were.
+    fn assert_only_allowed(&self) {
+        let asked = self.asked();
+        assert!(!asked.is_empty(), "nothing was read");
+        for (repository, path) in &asked {
+            let location = Location {
+                repository: repository.clone(),
+                ..self.allowed.clone()
+            };
+            assert!(self.allows(&location, path), "{repository}: {path}");
+        }
+    }
+}
+
+impl LocationReader for OnlyAt {
+    async fn read(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        if !self.ask(location, path) {
+            return Err(RepoReadError::Inaccessible);
+        }
+        self.inner.read(location, commit, path).await
+    }
+
+    async fn list(
+        &self,
+        location: &Location,
+        commit: &RevId,
+        path: &RepoPath,
+    ) -> Result<Listing, RepoReadError> {
+        if !self.ask(location, path) {
+            return Err(RepoReadError::Inaccessible);
+        }
+        self.inner.list(location, commit, path).await
+    }
+}
+
+fn read_settings_at<R: LocationReader>(
+    reader: &R,
+    project: &ProjectRecord,
+    commit: &str,
+    apps: Option<&[(String, AppRole)]>,
+) -> Result<ProjectSettings, ProjectConfigError> {
+    block_on(read_project_settings(
+        reader,
+        project,
+        &RevId(commit.to_owned()),
+        apps,
+    ))
+}
+
+fn read_settings_with<R: LocationReader>(
+    reader: &R,
+    project: &ProjectRecord,
+    apps: Option<&[(String, AppRole)]>,
+) -> Result<ProjectSettings, ProjectConfigError> {
+    read_settings_at(reader, project, SETTINGS_PIN, apps)
+}
+
+fn component_names<R: LocationReader>(
+    reader: &R,
+    project: &ProjectRecord,
+) -> Result<Vec<String>, ProjectConfigError> {
+    block_on(read_component_names(
+        reader,
+        project,
+        &RevId(DEFINITIONS_PIN.to_owned()),
+    ))
+}
+
+/// A `trust.yaml` that trusts the label `mintswarm` and the author `zmij`.
+const TRUST: &str = "ingest:\n  trusted:\n    labels: [mintswarm]\n    authors: [zmij]\n";
+
+#[test]
+fn settings_read_touches_only_the_settings_location() {
+    let project = one_repo();
+    let pairs = keeper_pairs();
+    let files = with_settings_files(
+        &project,
+        &[
+            ("trust.yaml", TRUST),
+            ("repository-settings/a.yaml", KEEPER_MERGE),
+        ],
+    );
+    for (what, inner) in [("documents", files), ("config.yaml", config_only(&project))] {
+        let reader = OnlyAt::new(inner, project.settings());
+        read_settings_with(&reader, &project, Some(&pairs)).expect(what);
+        reader.assert_only_allowed();
+
+        // The reader does restrict: the full load fails at the definitions location.
+        let error = block_on(load_project_config(
+            &reader,
+            &project,
+            &pins(),
+            Some(&pairs),
+        ))
+        .expect_err("the definitions are refused");
+        let ProjectConfigError::Read { kind, error, .. } = &error else {
+            panic!("not Read: {error}");
+        };
+        assert_eq!(*kind, LocationKind::Definitions, "{what}");
+        assert_eq!(*error, RepoReadError::Inaccessible, "{what}");
+    }
+}
+
+#[test]
+fn settings_read_matches_the_full_load_from_config_yaml() {
+    let project = one_repo();
+    let reader = config_only(&project);
+    let a = repo_key("a");
+    let pairs = keeper_pairs();
+    for apps in [Some(pairs.as_slice()), None] {
+        let alone = read_settings_with(&reader, &project, apps).expect("the settings read");
+        let full = load_with(&reader, &project, apps).expect("config.yaml loads");
+        assert_eq!(alone.intake_trust(), full.intake_trust());
+        assert_eq!(alone.actions(), full.actions());
+        assert_eq!(alone.repository_actions(&a), full.repository_actions(&a));
+        assert_eq!(alone.trust_document(), full.trust_document());
+        assert_eq!(alone.settings(), full.settings());
+        assert_eq!(alone.mappings(), full.mappings());
+    }
+    let alone = read_settings_with(&reader, &project, Some(&pairs)).expect("the settings read");
+    assert_eq!(alone.intake_trust().labels, ["mintswarm"]);
+}
+
+#[test]
+fn settings_read_maps_the_keeper_slug() {
+    let project = one_repo();
+    let reader = config_only(&project);
+    let a = repo_key("a");
+
+    let pairs = keeper_pairs();
+    let alone = read_settings_with(&reader, &project, Some(&pairs)).expect("the settings read");
+    let table = alone
+        .repository_actions(&a)
+        .expect("mapped actions")
+        .expect("repository a");
+    assert_eq!(table.get(Action::Merge).apps, [AppRole::Keeper]);
+
+    // Without pairs the read succeeds, and its actions fail naming the slug.
+    let alone = read_settings_with(&reader, &project, None).expect("the settings read");
+    let full = load(&reader, &project).expect("config.yaml loads");
+    let unmapped = ProjectConfigError::UnmappedApp {
+        document: "config.yaml".to_owned(),
+        slug: KEEPER_SLUG.to_owned(),
+    };
+    assert_eq!(alone.actions(), Err(unmapped.clone()));
+    assert_eq!(alone.repository_actions(&a), Err(unmapped.clone()));
+    assert_eq!(full.repository_actions(&a), Err(unmapped.clone()));
+    assert!(unmapped.to_string().contains(KEEPER_SLUG));
+
+    // Pairs that leave the slug out are refused, as by the full load.
+    let other = other_pairs();
+    let error = read_settings_with(&reader, &project, Some(&other)).expect_err("refused");
+    let full = load_with(&reader, &project, Some(&other)).expect_err("refused");
+    assert_eq!(error, full);
+    assert!(error.to_string().contains(KEEPER_SLUG), "{error}");
+}
+
+#[test]
+fn settings_read_takes_the_documents() {
+    let project = one_repo();
+    let reader = with_settings_files(
+        &project,
+        &[
+            ("trust.yaml", TRUST),
+            ("repository-settings/a.yaml", KEEPER_MERGE),
+        ],
+    );
+    let a = repo_key("a");
+    let alone = read_settings_with(&reader, &project, None).expect("the settings read");
+    let full = load(&reader, &project).expect("the documents load");
+    assert_eq!(alone.settings(), full.settings());
+    assert_eq!(alone.trust_document(), full.trust_document());
+    assert_eq!(alone.intake_trust(), full.intake_trust());
+    assert_eq!(
+        alone.repository_settings_documents(),
+        full.repository_settings_documents()
+    );
+    assert_eq!(alone.repository_settings(&a), full.repository_settings(&a));
+    assert_eq!(alone.actions(), full.actions());
+    assert_eq!(alone.repository_actions(&a), full.repository_actions(&a));
+    assert_eq!(
+        alone.mapping_of(&tracker("issues")),
+        full.mapping_of(&tracker("issues"))
+    );
+    assert_eq!(
+        alone.mapping(&mapping_name("default")),
+        full.mapping(&mapping_name("default"))
+    );
+
+    // Each from its own file.
+    assert_eq!(
+        alone.settings().source().path,
+        RepoPath(b"settings.yaml".to_vec())
+    );
+    assert_eq!(
+        alone.trust().map(|trust| trust.source().path.clone()),
+        Some(RepoPath(b"trust.yaml".to_vec()))
+    );
+    assert_eq!(
+        alone
+            .repository_settings(&a)
+            .map(|document| document.source().path.clone()),
+        Some(RepoPath(b"repository-settings/a.yaml".to_vec()))
+    );
+    assert_eq!(
+        alone
+            .mapping_of(&tracker("issues"))
+            .map(|mapping| mapping.source().path.clone()),
+        Some(RepoPath(b"mappings/default.yaml".to_vec()))
+    );
+    assert_eq!(alone.intake_trust().labels, ["mintswarm"]);
+}
+
+#[test]
+fn settings_read_refuses_a_malformed_trust_like_the_full_load() {
+    let project = one_repo();
+    for trust in [
+        "ingest:\n  trusted:\n    permission: read\n",
+        "actions:\n  merge: { people: none }\n",
+    ] {
+        let reader = with_settings_files(&project, &[("trust.yaml", trust)]);
+        let error = read_settings_with(&reader, &project, None).expect_err("refused");
+        let full = load(&reader, &project).expect_err("refused");
+        assert_eq!(error, full, "{trust}");
+    }
+    let reader = with_settings_files(
+        &project,
+        &[("trust.yaml", "ingest:\n  trusted:\n    permission: read\n")],
+    );
+    let error = read_settings_with(&reader, &project, None).expect_err("refused");
+    let (document, path, _) = document_error(&error);
+    assert_eq!(
+        (document, path),
+        ("trust.yaml", "ingest.trusted.permission")
+    );
+    let reader = with_settings_files(
+        &project,
+        &[("trust.yaml", "actions:\n  merge: { people: none }\n")],
+    );
+    let error = read_settings_with(&reader, &project, None).expect_err("refused");
+    assert!(
+        matches!(
+            &error,
+            ProjectConfigError::Misplaced { document, home: DocumentKind::RepositorySettings, .. }
+                if document == "trust.yaml"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn settings_read_gives_the_deadmission_grace() {
+    let project = one_repo();
+    let grace = |seconds: &str| format!("{SETTINGS}  deadmission_grace_seconds: {seconds}\n");
+
+    let mut reader = documents(&project, &[("a", REPOSITORY)], &grace("45"));
+    reader.put(
+        project.settings(),
+        PINNED_SETTINGS,
+        "settings.yaml",
+        &grace("30"),
+    );
+    reader.put(
+        project.settings(),
+        PINNED_SETTINGS,
+        "mappings/default.yaml",
+        MAPPING,
+    );
+    let at_pin = read_settings_with(&reader, &project, None).expect("the settings read");
+    assert_eq!(at_pin.deadmission_grace(), Duration::from_secs(45));
+    let older =
+        read_settings_at(&reader, &project, PINNED_SETTINGS, None).expect("the settings read");
+    assert_eq!(older.deadmission_grace(), Duration::from_secs(30));
+
+    let reader = documents(&project, &[("a", REPOSITORY)], SETTINGS);
+    let absent = read_settings_with(&reader, &project, None).expect("the settings read");
+    assert_eq!(absent.deadmission_grace(), DEFAULT_DEADMISSION_GRACE);
+
+    // The full load agrees on the grace it accepts.
+    let reader = documents(&project, &[("a", REPOSITORY)], &grace("45"));
+    let full = load(&reader, &project).expect("the documents load");
+    let view = full.view(&repo_key("a")).expect("the view of a");
+    assert_eq!(view.config().deadmission_grace(), Duration::from_secs(45));
+
+    for bad in ["-1", "\"x\""] {
+        let reader = documents(&project, &[("a", REPOSITORY)], &grace(bad));
+        let error = read_settings_with(&reader, &project, None).expect_err("refused");
+        let full = load(&reader, &project).expect_err("refused");
+        assert_eq!(error, full, "{bad}");
+        let (document, path, _) = document_error(&error);
+        assert_eq!(
+            (document, path),
+            ("settings.yaml", "pipeline.deadmission_grace_seconds"),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn full_load_reads_each_settings_document_once() {
+    let project = one_repo();
+    let names = [
+        "settings.yaml",
+        "trust.yaml",
+        "repository-settings/a.yaml",
+        "mappings/default.yaml",
+    ];
+    let reader = with_settings_files(
+        &project,
+        &[
+            ("trust.yaml", TRUST),
+            ("repository-settings/a.yaml", KEEPER_MERGE),
+        ],
+    );
+    load(&reader, &project).expect("the documents load");
+    for name in names {
+        assert_eq!(reader.reads_of(name), 1, "{name}");
+    }
+
+    let reader = with_settings_files(
+        &project,
+        &[
+            ("trust.yaml", TRUST),
+            ("repository-settings/a.yaml", KEEPER_MERGE),
+        ],
+    );
+    read_settings_with(&reader, &project, None).expect("the settings read");
+    for name in names {
+        assert_eq!(reader.reads_of(name), 1, "{name}");
+    }
+}
+
+/// The component names of the repository files `config` loaded, in ascending order.
+fn loaded_names(config: &ProjectConfig) -> Vec<String> {
+    let names: BTreeSet<String> = config
+        .repositories()
+        .iter()
+        .filter_map(|(_, document)| document.value().get("components"))
+        .filter_map(Value::as_object)
+        .flat_map(|components| components.keys().cloned())
+        .collect();
+    names.into_iter().collect()
+}
+
+#[test]
+fn component_names_touch_only_the_definitions_location() {
+    let two = project(&["a", "b"], ("o/a", ".mintswarm"), ("o/s", ""));
+    let web = "components:\n  web:\n    paths: [\"web/**\"]\n";
+    let inner = documents(&two, &[("a", REPOSITORY), ("b", web)], SETTINGS);
+    let reader = OnlyAt::new(inner, two.definitions());
+    assert_eq!(
+        component_names(&reader, &two).expect("the names"),
+        ["api", "web"]
+    );
+    reader.assert_only_allowed();
+
+    let project = one_repo();
+    let reader = OnlyAt::new(config_only(&project), project.definitions());
+    let names = component_names(&reader, &project).expect("the names");
+    assert!(names.iter().any(|name| name == "domain"), "{names:?}");
+    reader.assert_only_allowed();
+
+    for (_, path) in reader.asked() {
+        for settings_name in [
+            "settings.yaml",
+            "trust.yaml",
+            "mappings/default.yaml",
+            "repository-settings/a.yaml",
+        ] {
+            assert!(!path.ends_with(settings_name), "{path}");
+        }
+    }
+}
+
+#[test]
+fn component_names_match_the_full_load() {
+    let project = one_repo();
+    let file = parse_yaml(CONFIG_YAML).expect("the config is YAML");
+    let pairs = keeper_pairs();
+    for (what, reader) in [
+        ("documents", split_documents(&project, &file, &pairs)),
+        ("config.yaml", config_only(&project)),
+    ] {
+        let names = component_names(&reader, &project).expect(what);
+        let full = load_with(&reader, &project, Some(&pairs)).expect(what);
+        assert_eq!(names, loaded_names(&full), "{what}");
+        assert!(!names.is_empty(), "{what}");
+    }
+
+    // A name two repository files declare is refused by both alike.
+    let two = project_with_trackers(
+        &["a", "b"],
+        &[("issues", "default")],
+        ("o/a", ".mintswarm"),
+        ("o/s", ""),
+    );
+    let reader = documents(&two, &[("a", REPOSITORY), ("b", REPOSITORY)], SETTINGS);
+    let error = component_names(&reader, &two).expect_err("refused");
+    assert!(
+        matches!(&error, ProjectConfigError::DuplicateComponent { name, .. } if name == "api"),
+        "{error}"
+    );
+    assert_eq!(error, load(&reader, &two).expect_err("refused"));
 }
