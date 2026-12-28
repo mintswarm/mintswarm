@@ -1,9 +1,10 @@
-//! The subject of an event wait, and the rule that plans an `await_event` call as one, as the
-//! section "Event waits" of `docs/architecture/pipeline-engine.md` states it.
+//! The subject of an event wait, and the rule that plans an `await_event` call as one, as "Event
+//! waits at planning" in the section "How an invocation runs" of
+//! `docs/architecture/pipeline-engine.md` states it.
 //!
 //! The engine reads no store, so the caller gives the run's pull request as a [`Subject`]: the
 //! event source that judges it, the pull request itself, and the pull request each `pr_ref`
-//! revision the call can bind names. [`event_wait`] checks an `await_event` call against it when
+//! revision the call can bind names. `event_wait` checks an `await_event` call against it when
 //! the walk reaches the call's own work, and gives the [`EventWait`] its own job carries, or the
 //! cause of the `failed` status the call records instead.
 
