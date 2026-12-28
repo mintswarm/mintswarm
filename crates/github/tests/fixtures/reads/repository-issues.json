@@ -1,0 +1,20 @@
+{
+  "id": 4001,
+  "node_id": "R_kgDOAAAPoQ",
+  "name": "widgets",
+  "full_name": "acme/widgets",
+  "private": false,
+  "owner": {
+    "login": "acme",
+    "id": 3001,
+    "type": "Organization"
+  },
+  "html_url": "https://github.com/acme/widgets",
+  "default_branch": "main",
+  "has_issues": true,
+  "has_projects": true,
+  "has_wiki": false,
+  "archived": false,
+  "disabled": false,
+  "visibility": "public"
+}

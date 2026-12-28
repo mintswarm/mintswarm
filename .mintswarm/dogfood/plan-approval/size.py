@@ -30,7 +30,14 @@ Exit 2, with one line on stderr and nothing on stdout, on bad arguments,
 an unknown mode, a file that cannot be read or is not UTF-8, a runner that
 cannot be run, in `plan` mode a frontmatter the runner refuses, that is
 another kind's or that holds no footprint or no size, or any unexpected
-error. Standard library only.
+error, which prints one fixed line naming only its class
+(`size.py: internal error: unexpected <class>`).
+
+Every message is the script's own, in the wording of `mintswarm-runner tool
+size`: a read failure is `cannot read PATH: ` and the fixed phrase of
+.mintswarm/dogfood/errors.py, loaded by path, and a frontmatter the runner
+refuses gives the reader's reason from the runner's stderr line, without its
+`frontmatter: PATH: ` prefix. Standard library only.
 """
 
 import importlib.util
@@ -47,12 +54,37 @@ BANDS = ((25, "XS"), (75, "S"), (200, "M"), (500, "L"), (1200, "XL"), (3000, "2X
 MODES = ("analysis", "plan")
 
 
-class UsageError(Exception):
-    pass
+def load_errors():
+    """errors.py from the directory above this script, loaded by path without writing bytecode.
+
+    Run as a script, a failure prints a fixed line and exits 2; imported by another tool, it raises
+    ImportError."""
+    written = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to errors.py
+    try:
+        path = Path(__file__).resolve().parent.parent / "errors.py"
+        spec = importlib.util.spec_from_file_location("msw_dogfood_errors", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        if __name__ == "__main__":
+            print("size.py: cannot load errors.py", file=sys.stderr)
+            sys.exit(2)
+        raise ImportError("cannot load errors.py") from exc
+    finally:
+        sys.dont_write_bytecode = written
+    return module
 
 
-class SizeError(Exception):
-    pass
+errors = load_errors()
+
+
+class UsageError(errors.DomainError):
+    """Unusable input: exit 2, nothing on stdout."""
+
+
+class SizeError(errors.DomainError):
+    """Why a frontmatter holds no usable size: a bare reason, which each mode words in its own line."""
 
 
 def load_floor():
@@ -72,25 +104,32 @@ def floor_size(lines: int) -> str:
 
 
 def shown(path: str, floor) -> dict:
-    """The frontmatter of the document at path, as `tool frontmatter show` prints it; raises SizeError when the
-    runner refuses it, and UsageError when the runner cannot be run."""
+    """The frontmatter of the document at path, as `tool frontmatter show` prints it; raises SizeError with the
+    reason when the runner refuses it, and UsageError when the runner cannot be run.
+
+    The reason is the reader's error, the runner's stderr line without its `frontmatter: PATH: ` prefix, as
+    `tool size` words it; or the script's own when the runner gives no reason or no JSON object."""
     try:
         command = floor.frontmatter_command(path)
-    except floor.InputError as exc:
-        raise UsageError(exc.message) from exc
+    except floor.InputError as error:
+        raise UsageError(error.message) from error
     try:
         shown = subprocess.run(command, capture_output=True)
     except OSError as exc:
         raise UsageError(f"cannot run {command[0]}") from exc
     if shown.returncode != 0:
+        # The runner's own line, the reader's error after `frontmatter: PATH: `: mintswarm text, passed on.
         detail = " ".join(shown.stderr.decode("utf-8", "replace").split())
-        raise SizeError(f"the frontmatter is not usable: {detail}" if detail else "the frontmatter is not usable")
+        prefix = f"frontmatter: {path}: "
+        if detail.startswith(prefix):
+            detail = detail[len(prefix) :]
+        raise SizeError(detail if detail else "the runner gave no reason")
     try:
         frontmatter = json.loads(shown.stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise SizeError("the frontmatter is not usable: the runner printed no JSON") from exc
+        raise SizeError("the runner printed no JSON") from exc
     if not isinstance(frontmatter, dict):
-        raise SizeError("the frontmatter is not usable: the runner printed no JSON object")
+        raise SizeError("the runner printed no JSON object")
     return frontmatter
 
 
@@ -112,9 +151,8 @@ def plan_size(path: str, floor) -> tuple:
     frontmatter or cannot be run, it is another kind's, or it holds no footprint or no size."""
     try:
         frontmatter = shown(path, floor)
-    except SizeError as exc:
-        # shown words it "the frontmatter …"; the plan's reason is "the plan's frontmatter …", as tool size has it.
-        raise UsageError(f"the plan's {str(exc)[len('the '):]}") from exc
+    except SizeError as error:
+        raise UsageError(f"the plan's frontmatter is not usable: {error.message}") from error
     if frontmatter.get("artefact") != "plan":
         raise UsageError(f"the document's artefact is {frontmatter.get('artefact')}, not plan")
     footprint = frontmatter.get("footprint")
@@ -133,17 +171,17 @@ def run(argv: list) -> tuple:
         raise UsageError(USAGE)
     mode, path = argv
     if mode not in MODES:
-        raise UsageError(f"unknown mode {mode!r}; {USAGE}")
+        raise UsageError(f"unknown mode {json.dumps(mode, ensure_ascii=False)}; {USAGE}")
     try:
         Path(path).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise UsageError(f"cannot read {path}: {exc}") from exc
+        raise UsageError(f"cannot read {path}: {errors.read_phrase(exc)}") from exc
     floor = load_floor()
     if mode == "analysis":
         try:
             return 0, [f"size: {analysis_size(path, floor)}"]
-        except SizeError as exc:
-            return 1, [f"unusable size: {exc}"]
+        except SizeError as error:
+            return 1, [f"unusable size: {error.message}"]
     judged, planned = plan_size(path, floor)
     lowest = floor_size(planned)
     if SIZES.index(judged) >= SIZES.index(lowest):
@@ -154,12 +192,11 @@ def run(argv: list) -> tuple:
 def main(argv: list) -> int:
     try:
         code, out = run(argv)
-    except UsageError as exc:
-        print(f"size.py: {exc}", file=sys.stderr)
+    except UsageError as error:
+        print(f"size.py: {error.message}", file=sys.stderr)
         return 2
     except Exception as exc:  # a crash must never read as a size
-        message = " ".join(str(exc).split())
-        print(f"size.py: unexpected error: {type(exc).__name__}: {message}", file=sys.stderr)
+        print(errors.crash_line("size.py", exc), file=sys.stderr)
         return 2
     for line in out:
         print(line)

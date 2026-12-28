@@ -4303,3 +4303,59 @@ terms:
     kind: "project"
     refs: [".mintswarm/dogfood/errors.py"]
     symbols: ["DomainError"]
+
+  - term: "repository settings document"
+    definition: >-
+      The factory settings document repository-settings/<repo-key>.yaml at a project's settings
+      location, one per code repository, holding the actions that act on that repository,
+      approve_pr and merge, by App role.
+    kind: "project"
+    see: ["factory settings", "repo key", "App role"]
+    refs: ["docs/architecture/project-trackers.md", "crates/config/src/documents.rs"]
+    symbols: ["RepositorySettingsDocument"]
+
+  - term: "transitional split"
+    definition: >-
+      The loader's reading of today's single config.yaml as a project's documents, divided by
+      the home table, with each App slug in its actions replaced by the role the caller's
+      slug-to-role pairs give it.
+    kind: "project"
+    see: ["repository settings document", "App role"]
+    refs: ["crates/config/src/homes.rs", "crates/config/src/project_config.rs"]
+    symbols: ["split"]
+
+  - term: "unresolved App role"
+    definition: >-
+      An App role named in an action that has no installation of that role on a code
+      repository's account in the project record, so that the action trusts no App on that
+      repository.
+    kind: "project"
+    see: ["App role", "project record", "repository settings document"]
+    refs: ["crates/domain/src/project.rs"]
+
+  - term: "slug-to-role pair"
+    definition: >-
+      A pairing of a deployed App's slug with the App role it plays, which the plane takes from
+      its App configuration and mintswarm-server check from the keeper manifest's name, and
+      which the transitional split uses to name the App by role.
+    kind: "project"
+    see: ["transitional split", "App role"]
+    refs: ["crates/config/src/homes.rs"]
+
+  - term: "idempotency key"
+    definition: >-
+      The key a filing writes into an issue's body as a hidden marker, by which a later or
+      retried filing finds that issue among the bee's issues and returns it instead of filing
+      again.
+    kind: "project"
+    see: ["create probe", "bee"]
+
+  - term: "broken-link transition"
+    definition: >-
+      The one change of a GitHub link from active to refresh_failed, made when GitHub refuses
+      the link's refresh or answers a call made with its user token with 401, which appends the
+      identity's availability.link_changed in the same transaction.
+    kind: "project"
+    see: ["GitHub link", "user token"]
+    refs: ["docs/architecture/authentication.md#the-github-link"]
+    symbols: ["mark_link_broken"]
