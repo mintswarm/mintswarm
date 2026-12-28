@@ -3956,3 +3956,15 @@ terms:
       which a pull request into the location's ref is opened.
     kind: "project"
     see: ["location", "memory change branch", "bee"]
+
+  - term: "code store"
+    aliases: ["code-repository store"]
+    definition: >-
+      The runner's bare store, at repos/<repo-key>.git in the runner directory, of one of the
+      project's code repositories, under the repo key the plane gives it. It records the
+      repository's remote and work branch beside its owner record, and Register and Hello list
+      it.
+    kind: "project"
+    see: ["location store", "repo key", "runner directory", "work branch"]
+    refs: ["docs/architecture/runner-layout.md"]
+    symbols: ["CodeStore", "HeldCodeStore"]
