@@ -30,7 +30,9 @@
 //! private `api_write` the rules the two services' writes share. [`runs`] holds the pipeline engine's state tables, its runs, frames,
 //! counters, revisions, resources, limits, ownership and pending events, written under the job
 //! queue's lock with every write of a run fenced by its ownership epoch, and the Control API's
-//! review log read over its revisions. [`warnings`] reads the
+//! review log read over its revisions. [`reply`] settles a work item's question sets from one
+//! person's reply in one locked transaction, with the message it carries and the person's drafts.
+//! [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
 //! [`action_endpoints`] is the action endpoint table: for each `ActionKind`, the `permissions()`
 //! function its endpoint needs, the least role it is offered to, whether the endpoint accepts a
@@ -85,6 +87,7 @@ pub mod projects;
 pub mod queue;
 pub mod reclassify;
 pub mod registry;
+pub mod reply;
 pub mod runner_link;
 pub mod runner_service;
 pub mod runs;

@@ -63,6 +63,8 @@
 //!   the data.
 //! - [`command`]: the approve, reject and help commands a comment gives, the hints for near
 //!   misses, and the digest an approval package binds.
+//! - [`reply`]: the text form of a person's reply to an item's question sets, read into the same
+//!   reply as the structured form, with every fault at its line.
 //! - [`approver`]: the tracker issue's owner up its parent chain, whether a sender is its
 //!   approver, and whether a pull request's approvals cover its CODEOWNERS approval groups.
 //! - [`activity`]: the activity a tool call belongs to, by the default and project activity
@@ -110,6 +112,7 @@ pub mod py;
 pub mod readiness;
 pub mod related;
 pub mod render;
+pub mod reply;
 pub mod run_facts;
 pub mod size;
 pub mod template;

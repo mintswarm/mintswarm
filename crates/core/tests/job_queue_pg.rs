@@ -2733,6 +2733,12 @@ const TICKET_DRAFTS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261216201304_ticket_drafts.up.sql");
 const TICKET_DRAFTS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261216201304_ticket_drafts.down.sql");
+const REPLY_TABLES_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261228033110_item_drafts_and_steer_messages.up.sql"
+);
+const REPLY_TABLES_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261228033110_item_drafts_and_steer_messages.down.sql"
+);
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2829,6 +2835,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        REPLY_TABLES_DOWN,
+        "the reply tables' down migration",
+    )
+    .await;
     run_migration(&admin, APP_GRANTS_DOWN, "the app grants' down migration").await;
     run_migration(
         &admin,
@@ -3157,6 +3169,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, APP_GRANTS_UP, "the app grants' up migration").await;
+    run_migration(&admin, REPLY_TABLES_UP, "the reply tables' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3710,6 +3723,27 @@ async fn schema_ready_needs_the_ticket_drafts_table() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, TICKET_DRAFTS_UP, "the ticket drafts' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_reply_tables() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        REPLY_TABLES_DOWN,
+        "the reply tables' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, REPLY_TABLES_UP, "the reply tables' up migration").await;
     queue
         .schema_ready()
         .await
