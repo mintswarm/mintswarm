@@ -60,8 +60,9 @@
 //!   interactive caller's user token, refreshing it on demand under the link's row lock when it
 //!   is within [`REFRESH_MARGIN`] of its expiry, once across replicas, and re-checking the
 //!   admitting organisation's membership. [`mark_link_broken`] is the only code that sets a link
-//!   to `refresh_failed`; it serves a refused refresh, and its use for a 401 on any user-token
-//!   call is planned (#677).
+//!   to `refresh_failed`; it serves a refused refresh, a secretless refresh whose client
+//!   credentials GitHub refuses, and the write path's 401 to a write made with the user token
+//!   ([`user_writes`](crate::user_writes)).
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
 //! login provider in `auth_service/providers.rs`, the github login provider in
