@@ -8,7 +8,7 @@ use mintswarm_proto::runner::v1::{AttemptOutcomeKind, runner_event};
 use mintswarm_rules::output::{RULES, capture};
 
 use super::{World, issue_input, line, outcomes, replies, rule_3_reply, spec, valid_reply};
-use crate::exec::attempt::SupervisorSettings;
+use crate::exec::attempt::{CORRECTIVE_STDERR_LOG, STDERR_LOG, SupervisorSettings};
 
 const WALL_CLOCK: Duration = Duration::from_secs(30);
 
@@ -22,12 +22,27 @@ fn rule_3_fault() -> String {
 #[tokio::test]
 async fn a_rule_3_reply_gets_one_corrective_turn_quoting_the_rule() {
     let world = World::new();
-    let adapter = world.adapter(&replies(&rule_3_reply()), &replies(&valid_reply()));
+    let adapter = world.adapter(
+        &format!("printf 'first turn\\n' >&2\n{}", replies(&rule_3_reply())),
+        &format!(
+            "printf 'corrective turn\\n' >&2\n{}",
+            replies(&valid_reply())
+        ),
+    );
     let spec = spec("a-1", issue_input("issue\n"), WALL_CLOCK);
     let report = world
         .run(&adapter, &spec, &SupervisorSettings::default())
         .await;
 
+    let harness = &world.tree.harness_dir;
+    assert_eq!(
+        std::fs::read_to_string(harness.join(STDERR_LOG)).unwrap(),
+        "first turn\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(harness.join(CORRECTIVE_STDERR_LOG)).unwrap(),
+        "corrective turn\n"
+    );
     let prompts = adapter.prompts();
     assert_eq!(prompts.len(), 2, "{prompts:?}");
     assert_eq!(prompts[0], "review it");

@@ -4,7 +4,8 @@
 //!
 //! - **Output.** Standard output is read line by line into the reader and kept whole. Standard
 //!   error is kept up to the settings' cap, with a count of the bytes dropped, and written to
-//!   `stderr.log` in the harness directory. Every byte of either stream is activity.
+//!   the turn's own log in the harness directory: `stderr.log` for the first turn and
+//!   `stderr-2.log` for the corrective one. Every byte of either stream is activity.
 //! - **The stop ladder.** The adapter's interrupt signal goes to the group; SIGTERM follows when
 //!   the leader has not exited within the interrupt wait, and SIGKILL when it has not exited
 //!   within the term wait.
@@ -32,8 +33,11 @@ use crate::harness::adapter::{HarnessAdapter, Launch, StreamReader, Transcript};
 /// How long the output is still read once the leader has exited, and how long reaping may take.
 const LAST_READ: Duration = Duration::from_millis(500);
 
-/// The file in the harness directory that gets a turn's standard error.
+/// The file in the harness directory that gets the first turn's standard error.
 pub const STDERR_LOG: &str = "stderr.log";
+
+/// The file in the harness directory that gets the corrective turn's standard error.
+pub const CORRECTIVE_STDERR_LOG: &str = "stderr-2.log";
 
 /// Why the supervisor stopped a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +78,7 @@ pub(super) async fn run_turn(
     deadline: Instant,
     settings: &SupervisorSettings,
     shutdown: &watch::Receiver<bool>,
-    harness_dir: &Path,
+    stderr_log: &Path,
     events: &mut dyn FnMut(TurnEvent<'_>),
 ) -> std::io::Result<TurnEnd> {
     let mut command = launch.command();
@@ -147,7 +151,7 @@ pub(super) async fn run_turn(
     group.signal(Signal::KILL);
     let _ = group.reap(LAST_READ).await;
     streams.finish(&mut *reader);
-    write_stderr(harness_dir, &streams);
+    write_stderr(stderr_log, &streams);
     Ok(TurnEnd {
         transcript: reader.finish(),
         stop,
@@ -182,17 +186,16 @@ async fn ended_within(
     }
 }
 
-/// Writes the kept standard error, and the count of the bytes dropped, to the harness
-/// directory. A failed write loses only the log.
-fn write_stderr(harness_dir: &Path, streams: &Streams) {
+/// Writes the kept standard error, and the count of the bytes dropped, to `path`. A failed write
+/// loses only the log.
+fn write_stderr(path: &Path, streams: &Streams) {
     let mut text = streams.stderr_kept.clone();
     if streams.stderr_dropped > 0 {
         text.extend_from_slice(
             format!("\n[{} more bytes dropped]\n", streams.stderr_dropped).as_bytes(),
         );
     }
-    let path = harness_dir.join(STDERR_LOG);
-    if let Err(error) = std::fs::write(&path, text) {
+    if let Err(error) = std::fs::write(path, text) {
         tracing::warn!(path = %path.display(), error = %error, "the harness's stderr was not kept");
     }
 }

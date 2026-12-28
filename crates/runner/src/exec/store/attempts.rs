@@ -31,6 +31,8 @@ pub struct NewAttempt {
     pub model: Option<String>,
     /// The effort, when one is set.
     pub effort: Option<String>,
+    /// The lease epoch its events are fenced by; 0 for a standalone runner.
+    pub lease_epoch: u64,
 }
 
 /// The process group an attempt's harness leads.
@@ -85,6 +87,8 @@ pub struct AttemptRow {
     pub model: Option<String>,
     /// The effort, when one was set.
     pub effort: Option<String>,
+    /// The lease epoch its events are fenced by.
+    pub lease_epoch: Option<u64>,
     /// The harness session's id.
     pub session_id: Option<String>,
     /// Its process group's id.
@@ -119,9 +123,14 @@ pub(super) fn start(
     now_ms: i64,
     attempt: &NewAttempt,
 ) -> Result<(), StoreError> {
+    let lease_epoch = i64::try_from(attempt.lease_epoch).map_err(|_| StoreError::Value {
+        column: "attempts.lease_epoch",
+        value: attempt.lease_epoch.to_string(),
+    })?;
     conn.execute(
-        "INSERT INTO attempts (attempt_id, job_id, step, n, harness, model, effort, started_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO attempts \
+         (attempt_id, job_id, step, n, harness, model, effort, started_at, lease_epoch) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             attempt.attempt_id,
             attempt.job_id,
@@ -130,7 +139,8 @@ pub(super) fn start(
             attempt.harness,
             attempt.model,
             attempt.effort,
-            now_ms
+            now_ms,
+            lease_epoch
         ],
     )
     .map_err(sql("cannot record the attempt's start"))?;
@@ -247,7 +257,7 @@ pub(super) fn record_usage(
 /// The columns [`AttemptRow::from_row`] reads, in its order.
 const COLUMNS: &str = "attempt_id, job_id, step, n, harness, model, effort, session_id, pgid, \
                        boot_id, leader_started, started_at, ended_at, outcome, output_sha256, \
-                       transcript_blob";
+                       transcript_blob, lease_epoch";
 
 impl AttemptRow {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<AttemptRow> {
@@ -268,6 +278,9 @@ impl AttemptRow {
             outcome: row.get(13)?,
             output_sha256: row.get(14)?,
             transcript_blob: row.get(15)?,
+            lease_epoch: row
+                .get::<_, Option<i64>>(16)?
+                .and_then(|epoch| u64::try_from(epoch).ok()),
         })
     }
 }

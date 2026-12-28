@@ -20,10 +20,11 @@
 //! `link_outbox`, one row per link event, keyed by its seq, with its job, if any, and its
 //! encoded payload in the row.
 //!
-//! Migration 5, created 2026-12-28T13:25:18Z, adds `attempts.boot_id` and
-//! `attempts.leader_started`, beyond design §12: the boot the attempt's process group was started
+//! Migration 5, created 2026-12-28T13:25:18Z, adds `attempts.boot_id`, `attempts.leader_started`
+//! and `attempts.lease_epoch`, beyond design §12: the boot the attempt's process group was started
 //! in and its leader's start time, which recovery after a restart compares before it kills a
-//! recorded group, so a reused group id is never killed.
+//! recorded group, so a reused group id is never killed, and the lease epoch the attempt's events
+//! are fenced by, which recovery's `lost` outcome carries too.
 
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -243,11 +244,13 @@ CREATE TABLE link_outbox (
 ) STRICT;
 "#;
 
-/// The boot and the leader's start time of an attempt's process group, created
-/// 2026-12-28T13:25:18Z. Both are opaque text, compared for equality only.
+/// The boot and the leader's start time of an attempt's process group, and the attempt's lease
+/// epoch, created 2026-12-28T13:25:18Z. The boot and the start time are opaque text, compared for
+/// equality only.
 const MIGRATION_5: &str = r#"
 ALTER TABLE attempts ADD COLUMN boot_id TEXT;
 ALTER TABLE attempts ADD COLUMN leader_started TEXT;
+ALTER TABLE attempts ADD COLUMN lease_epoch INTEGER;
 "#;
 
 /// Apply the migrations `conn` has not had, in one transaction, and set its `user_version`.

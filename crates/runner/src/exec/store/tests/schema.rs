@@ -44,6 +44,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "transcript_blob",
             "boot_id",
             "leader_started",
+            "lease_epoch",
         ],
     ),
     (
@@ -319,14 +320,15 @@ fn an_attempt_at_version_4_gains_empty_group_columns() {
     .unwrap();
     drop(conn);
     let store = open(&runner_dir, OutboxMode::Live).unwrap();
-    let row: (i64, Option<String>, Option<String>) = store
+    let row: (i64, Option<String>, Option<String>, Option<i64>) = store
         .conn
         .query_row(
-            "SELECT pgid, boot_id, leader_started FROM attempts WHERE attempt_id = 'a-1'",
+            "SELECT pgid, boot_id, leader_started, lease_epoch FROM attempts \
+             WHERE attempt_id = 'a-1'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
-    assert_eq!(row, (42, None, None));
+    assert_eq!(row, (42, None, None, None));
     assert_eq!(SCHEMA_VERSION, 5);
 }

@@ -67,7 +67,7 @@ pub fn start_time(pid: i32) -> Option<String> {
 }
 
 /// Marks every unfinished attempt in `store` `lost`, with an `AttemptOutcome` link event at
-/// `now`, killing each recorded process group the guard of the module doc lets it.
+/// `now` fenced by the attempt's recorded lease epoch, killing each recorded process group the guard of the module doc lets it.
 pub fn recover(store: &mut Store, now: SystemTime) -> Result<Recovery, StoreError> {
     let boot = boot_id();
     let mut recovery = Recovery::default();
@@ -98,7 +98,7 @@ pub fn recover(store: &mut Store, now: SystemTime) -> Result<Recovery, StoreErro
             tx.append_link_event(&link_event(
                 &job_id,
                 &row.attempt_id,
-                0,
+                row.lease_epoch.unwrap_or(0),
                 now,
                 runner_event::Body::Outcome(AttemptOutcome {
                     kind: AttemptOutcomeKind::Lost.into(),

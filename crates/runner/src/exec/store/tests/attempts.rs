@@ -5,7 +5,8 @@ use mintswarm_domain::facts::catalogue::Tokens;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
 use super::super::{
-    AttemptEnd, AttemptGroup, BlobId, Clock, InputRow, NewAttempt, OutboxMode, Store, outcome_name,
+    AttemptEnd, AttemptGroup, BlobId, Clock, InputRow, NewAttempt, OutboxMode, Store, StoreError,
+    outcome_name,
 };
 use super::{ManualClock, fresh_runner_dir};
 
@@ -25,6 +26,7 @@ fn new_attempt(id: &str) -> NewAttempt {
         harness: "claude".to_owned(),
         model: Some("opus".to_owned()),
         effort: None,
+        lease_epoch: 7,
     }
 }
 
@@ -50,6 +52,7 @@ fn an_attempt_row_goes_from_its_start_through_its_group_to_its_end() {
     assert_eq!(row.model.as_deref(), Some("opus"));
     assert_eq!(row.effort, None);
     assert_eq!(row.started_at, Some(1_000));
+    assert_eq!(row.lease_epoch, Some(7));
     assert_eq!((row.pgid, row.ended_at, row.outcome), (None, None, None));
 
     let group = AttemptGroup {
@@ -156,4 +159,21 @@ fn only_rows_without_an_end_are_unfinished() {
         .map(|row| row.attempt_id)
         .collect();
     assert_eq!(ids, ["a-1", "a-3"]);
+}
+
+#[test]
+fn a_lease_epoch_beyond_sqlite_integers_is_refused() {
+    let (_tmp, _clock, mut store) = store();
+    let attempt = NewAttempt {
+        lease_epoch: u64::MAX,
+        ..new_attempt("a-1")
+    };
+    assert!(matches!(
+        store.start_attempt(&attempt),
+        Err(StoreError::Value {
+            column: "attempts.lease_epoch",
+            ..
+        })
+    ));
+    assert!(store.attempt("a-1").unwrap().is_none());
 }

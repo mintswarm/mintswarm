@@ -100,3 +100,62 @@ async fn a_launch_that_fails_sends_only_start_failed() {
     assert_eq!(row.outcome.as_deref(), Some("failed"));
     assert!(row.ended_at.is_some());
 }
+
+#[tokio::test]
+async fn a_store_failure_after_a_turn_ends_the_row_so_no_restart_kills_its_group() {
+    let world = World::new();
+    // The script waits for `go`, which the test makes once the group is recorded and the link
+    // outbox is gone, so the outcome cannot be recorded.
+    let script = format!(
+        "while [ ! -e \"$FAKE_DIR/go\" ]; do sleep 0.05; done\n{}",
+        super::replies(&super::valid_reply())
+    );
+    let adapter = world.adapter(&script, "");
+    let spec = spec("a-1", issue_input("issue\n"), Duration::from_secs(30));
+    let settings = fast();
+    let break_store = async {
+        loop {
+            let row = world.store.lock().unwrap().attempt("a-1").unwrap();
+            if row.is_some_and(|row| row.pgid.is_some()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let database = world.tmp.path().join("runner").join("runner.sqlite");
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute_batch("DROP TABLE link_outbox;")
+            .unwrap();
+        std::fs::write(world.fake_dir.join("go"), b"").unwrap();
+    };
+    let (ran, ()) = tokio::join!(
+        crate::exec::attempt::run(
+            &spec,
+            &world.tree,
+            &world.tools,
+            &world.store,
+            &adapter,
+            &settings,
+            &world.shutdown,
+        ),
+        break_store,
+    );
+
+    assert!(
+        matches!(ran, Err(crate::exec::attempt::AttemptError::Store(_))),
+        "{ran:?}"
+    );
+    let row = world.row("a-1");
+    assert!(row.pgid.is_some(), "the group was recorded");
+    assert_eq!(row.outcome.as_deref(), Some("failed"));
+    assert!(row.ended_at.is_some());
+    assert!(
+        world
+            .store
+            .lock()
+            .unwrap()
+            .unfinished_attempts()
+            .unwrap()
+            .is_empty()
+    );
+}

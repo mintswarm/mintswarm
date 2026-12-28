@@ -8,12 +8,13 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_proto::runner::v1::{AttemptOutcomeKind, runner_event};
+use mintswarm_proto::runner::v1::{AttemptOutcomeKind, RunnerEvent, runner_event};
+use prost::Message;
 use rustix::process::Pid;
 use tempfile::TempDir;
 
 use super::{KillOnDrop, World, events, fast, issue_input, read_pids, spec, wait_gone};
-use crate::exec::attempt::{WorkerPool, boot_id, recover, start_time};
+use crate::exec::attempt::{AttemptSpec, WorkerPool, boot_id, recover, start_time};
 use crate::exec::store::{AttemptGroup, NewAttempt, OutboxMode, Store, SystemClock};
 
 /// The variable naming the directory [`crash_child`] works in.
@@ -42,7 +43,10 @@ fn crash_child() {
         "sleep 60 &\nprintf '%s %s\\n' \"$$\" \"$!\" > \"$FAKE_DIR/pids\"\nwait\n",
         "",
     );
-    let spec = spec("a-crash", issue_input("issue\n"), Duration::from_secs(120));
+    let spec = AttemptSpec {
+        lease_epoch: 3,
+        ..spec("a-crash", issue_input("issue\n"), Duration::from_secs(120))
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -143,6 +147,15 @@ fn a_restart_kills_the_recorded_group_and_marks_the_attempt_lost() {
     let row = store.attempt("a-crash").unwrap().unwrap();
     assert_eq!(row.outcome.as_deref(), Some("lost"));
     assert!(row.ended_at.is_some());
+    let epochs: Vec<u64> = store
+        .unacked_link_events(1, 100)
+        .unwrap()
+        .into_iter()
+        .map(|event| RunnerEvent::decode(event.payload.as_slice()).unwrap())
+        .filter(|event| event.attempt_id == "a-crash")
+        .map(|event| event.lease_epoch)
+        .collect();
+    assert_eq!(epochs, [3, 3], "the lost outcome keeps the attempt's fence");
     let bodies = events(&store, "a-crash");
     assert!(
         matches!(bodies.as_slice(), [runner_event::Body::Started(_), runner_event::Body::Outcome(outcome)]
@@ -188,6 +201,7 @@ fn a_mismatched_leader_or_boot_is_not_killed() {
                 harness: "fake".to_owned(),
                 model: None,
                 effort: None,
+                lease_epoch: 0,
             })
             .unwrap();
         store

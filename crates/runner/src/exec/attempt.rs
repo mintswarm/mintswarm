@@ -64,7 +64,7 @@ pub use places::{
 };
 pub use pool::WorkerPool;
 pub use recover::{Recovery, boot_id, recover, start_time};
-pub use turn::STDERR_LOG;
+pub use turn::{CORRECTIVE_STDERR_LOG, STDERR_LOG};
 
 /// The thresholds and waits of the supervision.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,11 +282,27 @@ impl Supervisor<'_> {
                     harness: spec.harness.clone(),
                     model: spec.model.clone(),
                     effort: spec.effort.clone(),
+                    lease_epoch: spec.lease_epoch,
                 })?;
                 tx.record_inputs(&spec.job_id, &spec.attempt_id, &rows)
             })
         })?;
 
+        let supervised = self.supervise(&places, &manifest, tool_dir).await;
+        if supervised.is_err() {
+            self.abandon();
+        }
+        supervised
+    }
+
+    /// Runs the turns of an attempt whose row is recorded, and records how it ended.
+    async fn supervise(
+        &self,
+        places: &Places,
+        manifest: &Manifest,
+        tool_dir: Box<dyn OpenTools>,
+    ) -> Result<AttemptReport, AttemptError> {
+        let spec = self.spec;
         let stage = StageLaunch {
             frontmatter: spec.frontmatter.clone(),
             body: spec.body.clone(),
@@ -376,7 +392,7 @@ impl Supervisor<'_> {
         };
         drop(tool_dir);
 
-        let changes = changes(&places.tree, &manifest);
+        let changes = changes(&places.tree, manifest);
         self.finish(&turns, outcome, &reason, captured.as_ref(), &changes)?;
         Ok(AttemptReport {
             outcome,
@@ -386,6 +402,31 @@ impl Supervisor<'_> {
             turns: u32::try_from(turns.len()).unwrap_or(u32::MAX),
             changes,
         })
+    }
+
+    /// Ends the row of an attempt the runner could not record to its end as `failed`, once its
+    /// group is gone: every turn has killed its group and reaped its leader by then. A row left
+    /// unfinished would keep a pgid that a later restart could kill in another group. A store
+    /// that fails again leaves the row as it is.
+    fn abandon(&self) {
+        let ended = self.with_store(|store| {
+            store.end_attempt(
+                &self.spec.attempt_id,
+                &AttemptEnd {
+                    outcome: AttemptOutcomeKind::Failed,
+                    session_id: None,
+                    output_sha256: None,
+                    transcript_blob: None,
+                },
+            )
+        });
+        if let Err(error) = ended {
+            tracing::warn!(
+                attempt = %self.spec.attempt_id,
+                error = %error,
+                "an attempt the runner could not record stays unfinished"
+            );
+        }
     }
 
     /// Runs one turn, recording its group, and on the first turn `AttemptStarted`, as soon as it
@@ -433,7 +474,11 @@ impl Supervisor<'_> {
             deadline,
             self.settings,
             self.shutdown,
-            harness_dir,
+            &harness_dir.join(if first {
+                turn::STDERR_LOG
+            } else {
+                turn::CORRECTIVE_STDERR_LOG
+            }),
             &mut on_event,
         )
         .await;
