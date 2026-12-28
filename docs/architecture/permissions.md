@@ -279,7 +279,7 @@ Not tolerated are `CapabilityBeyondCeiling`, a `BadMatcher` deny, an `Unreadable
 - `--permission-mode default`;
 - `--settings <attempt>/settings.json`, holding the hook and no `permissions.allow`, with setting sources limited to that file (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870); until then `--setting-sources` is empty, so no settings load);
 - no `--allowedTools` and no `--dangerously-skip-permissions`: the tools are offered with `--tools`; and `disableBypassPermissionsMode` in that settings file (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870));
-- `--mcp-config <attempt>/mcp.json --strict-mcp-config`, for the job MCP only;
+- `--mcp-config <attempt>/mcp.json --strict-mcp-config`, for the job MCP only (the job MCP entry planned, [#197](https://github.com/mintswarm/mintswarm/issues/197); until then `mcp.json` holds no server);
 - `--permission-prompt-tool mcp__mintswarm-job__permission_prompt`, a tool left out of the agent's tool list (planned, [#1870](https://github.com/mintswarm/mintswarm/issues/1870));
 - `--agents` with the agent inline and `--agent` naming it, and `--append-system-prompt` with the project instructions.
 

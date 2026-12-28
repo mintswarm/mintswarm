@@ -6,10 +6,10 @@ A harness adapter is the runner's code for one coding-agent harness. It builds a
 
 ## Where it lives
 
-- [`crates/runner/src/harness/adapter.rs`](../../crates/runner/src/harness/adapter.rs): `HarnessAdapter`, `Launch`, `LaunchError`, `StreamReader`, `Transcript`, `Usage`, `RateLimit`, `Availability` and `Unavailable`.
+- [`crates/runner/src/harness/adapter.rs`](../../crates/runner/src/harness/adapter.rs): `HarnessAdapter`, `StageLaunch`, what a stage session is launched with, `Launch`, `LaunchError`, `StreamReader`, `Transcript`, `Usage`, `RateLimit`, `Availability` and `Unavailable`.
 - [`crates/runner/src/harness/claude/pins.rs`](../../crates/runner/src/harness/claude/pins.rs): `Pins`, the validated Claude Code versions and the flag spellings each records, compiled in from [`versions.toml`](../../crates/runner/tests/harness/claude/versions.toml).
 - [`crates/runner/src/harness/claude/stream.rs`](../../crates/runner/src/harness/claude/stream.rs): `ClaudeReader`, the stream-json reader.
-- [`crates/runner/src/harness/claude/launch.rs`](../../crates/runner/src/harness/claude/launch.rs): `StageLaunch` and `build`, the launch of a stage session.
+- [`crates/runner/src/harness/claude/launch.rs`](../../crates/runner/src/harness/claude/launch.rs): `build`, the launch of a stage session.
 - [`crates/runner/src/harness/claude/adapter.rs`](../../crates/runner/src/harness/claude/adapter.rs): `ClaudeAdapter`.
 - [`crates/runner/src/harness/tests/claude_stream.rs`](../../crates/runner/src/harness/tests/claude_stream.rs), [`claude_launch.rs`](../../crates/runner/src/harness/tests/claude_launch.rs) and [`claude_adapter.rs`](../../crates/runner/src/harness/tests/claude_adapter.rs): the replay of the recorded transcripts, the launch's environment and arguments, and the resume, interrupt and availability tests on stand-in binaries.
 
@@ -21,7 +21,7 @@ Supervision, process groups, limits and the spawn under them are planned ([#182]
 
 ## The Claude Code launch
 
-**Environment.** Built from empty: `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR` and `CLAUDE_CONFIG_DIR`, each only when the parent has it, and `PATH` as the attempt's tool directory followed by the parent's `PATH`. Nothing else passes, so no `GH_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `GIT_*`, `MSW_*` or `ANTHROPIC_API_KEY` reaches the session. The session uses the operator's `HOME` or `CLAUDE_CONFIG_DIR` for its login; per-attempt harness homes are planned ([#1019](https://github.com/mintswarm/mintswarm/issues/1019)).
+**Environment.** Built from empty: `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR` and `CLAUDE_CONFIG_DIR`, each only when the parent has it, and `PATH` as the attempt's tool directory followed by the parent's `PATH`; a tool directory that cannot go on `PATH`, such as one holding a `:`, fails the launch. Nothing else passes, so no `GH_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, `GIT_*`, `MSW_*` or `ANTHROPIC_API_KEY` reaches the session. The session uses the operator's `HOME` or `CLAUDE_CONFIG_DIR` for its login; per-attempt harness homes are planned ([#1019](https://github.com/mintswarm/mintswarm/issues/1019)).
 
 **Program.** `claude`, resolved against that `PATH`; a launch without it fails as missing. The worktree is the working directory.
 
@@ -40,7 +40,7 @@ Supervision, process groups, limits and the spawn under them are planned ([#182]
 
 Tools are offered with `--tools` only. No `--allowedTools` and no `--dangerously-skip-permissions` is passed, so in the default permission mode a call to `Bash`, `Edit` or `Write` is denied until the permission hook decides it. Planned ([#1870](https://github.com/mintswarm/mintswarm/issues/1870)): `--settings` with the hook and `disableBypassPermissionsMode`, and `--permission-prompt-tool`. The job MCP entry in `mcp.json` is planned ([#197](https://github.com/mintswarm/mintswarm/issues/197)).
 
-**Plugins.** On Claude Code 2.1.330, with `--safe-mode` and `--setting-sources project,local`, every recorded session still loaded built-in plugins, at most 4, and none from the user configuration directory (`isolation_plugins` in `versions.toml`). On 2.1.348, with `--setting-sources ""`, a planted plugin's hook and MCP server did not load (`outside-plugins`). Neither recording shows that the launch controls which plugins load. A stage session loading exactly the plugins the runner configures for it, with the probe reporting the mechanism per version, is planned; no issue builds it yet.
+**Plugins.** On Claude Code 2.1.330, with `--safe-mode` and `--setting-sources project,local`, every recorded session still loaded built-in plugins, at most 4, and none from the user configuration directory (`isolation_plugins` in `versions.toml`). On 2.1.348, with `--setting-sources ""`, a planted plugin's hook and MCP server did not load (`outside-plugins`). Neither recording shows that the launch controls which plugins load. A stage session loading exactly the plugins the runner configures for it, with the probe reporting the mechanism per version, is planned ([#2418](https://github.com/mintswarm/mintswarm/issues/2418)).
 
 Machine-wide managed settings still load whatever the launch says ([Permissions](permissions.md#interception), `managed-settings`).
 
@@ -50,14 +50,14 @@ Each line is read as a JSON value, and only the fields the adapter uses are take
 
 - `system/init` gives the session id and the CLI version;
 - `rate_limit_event` gives the rate-limit signal, the last one kept;
-- `result` gives the final reply, absent on the error subtypes, the terminal reason, and the usage;
+- `result` gives the final reply, absent on the error subtypes and when `is_error` is true, the terminal reason, and the usage;
 - `assistant` gives nothing; any other kind, and a line that is not JSON, is counted.
 
 **Usage** is the result event's own `usage` and `total_cost_usd`, never a sum of the message usages, as `Tokens` of the facts catalogue: `input` is `input_tokens` with both cache classes added, beside `output`, `cache_read` and `cache_creation`.
 
 **The throttle signal.** A rate-limit signal keeps its status, its limit type and `resetsAt`, read as Unix seconds, `0` or absent being no reset time. It is throttled when the status is `rejected`. No recording holds a throttle, so this reading rests on the event's field names.
 
-**The outcome.** Subtype `success` is succeeded. Otherwise a throttled signal is throttled, `error_during_execution` with terminal reason `aborted_streaming` is cancelled, and anything else, a missing result event included, failed. Nudges through the live stream-json input, and the failure classes, are planned ([#1018](https://github.com/mintswarm/mintswarm/issues/1018)).
+**The outcome.** Subtype `success` without `is_error` is succeeded. Otherwise, a success with an error included, a throttled signal is throttled, `error_during_execution` with terminal reason `aborted_streaming` is cancelled, and anything else, a missing result event included, failed. Nudges through the live stream-json input, and the failure classes, are planned ([#1018](https://github.com/mintswarm/mintswarm/issues/1018)).
 
 ## The corrective turn
 
