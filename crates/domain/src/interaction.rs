@@ -3,11 +3,13 @@
 //! Every interaction but a `capacity` one has a permanent record. It is open while its job is in
 //! the queue, and the transaction that deletes the job writes its [`InteractionEnding`].
 //! [`answerable`] decides whether a person's answer may end it, and [`outcome::decide`] whether
-//! the answer's outcome and text fit what it asks.
+//! the answer's outcome and text fit what it asks. [`reply`] is a person's one reply for an item,
+//! which answers its question sets by short reference, with the faults that need no question.
 
 pub mod notice;
 pub mod outcome;
 pub mod question_set;
+pub mod reply;
 
 use std::time::SystemTime;
 
