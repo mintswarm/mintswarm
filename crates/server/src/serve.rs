@@ -430,7 +430,8 @@ pub enum Report {
         /// The project's id.
         project: String,
         /// What happened: `loaded`, `off` (no evaluator), `skipped_poster_off` (no `apps.bee`,
-        /// so the keeper's skipped poster posts nothing), `hand_off_failed` (a delivery
+        /// so the keeper's skipped poster posts nothing), `handle_off` (a tracker other than the
+        /// decision tracker has no handle, its key and error in `error`), `hand_off_failed` (a delivery
         /// could not be planned, so the project is marked for a sweep) or `sweep_failed` (a sweep
         /// could not be planned, and is tried again).
         event: &'static str,
@@ -1979,7 +1980,8 @@ pub(crate) fn repository_setup(project: &ProjectRecord, repository: &str) -> Opt
 }
 
 /// What the state sync keeps of `project`, which tracks `repository`: the repository, the work
-/// branch and required CI checks of [`repository_setup`], and its code repositories; `None` for
+/// branch and required CI checks of [`repository_setup`], its code repositories, and its
+/// decision tracker's key and trackers, which its handle registry is built from; `None` for
 /// a project with no code repository.
 pub(crate) fn tracked(project: &ProjectRecord, repository: String) -> Option<Tracked> {
     let setup = repository_setup(project, &repository)?;
@@ -1988,6 +1990,8 @@ pub(crate) fn tracked(project: &ProjectRecord, repository: String) -> Option<Tra
         work_branch: setup.work_branch,
         repository,
         code_repositories: code_repositories(project),
+        decision_tracker: project.decision_tracker().clone(),
+        trackers: project.trackers().to_vec(),
     })
 }
 
