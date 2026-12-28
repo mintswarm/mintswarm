@@ -9,12 +9,15 @@
 //!   the kinds name exists on the account; in labels mode every label a section names exists,
 //!   a missing one being a warning when the installation can create it, and a missing
 //!   capability when it cannot. The sections are the kinds, the components over the project's
-//!   components, the state over its options, the two verdicts over the five bands, and each
-//!   field role over its options; `short_title` names no fixed label and is left out.
+//!   components, the state over its options, the two verdicts over the five bands of
+//!   [`BANDS`], and each field role over its options; `short_title` names no fixed label and is
+//!   left out.
 //!
-//! An uncovered tracker gets [`MissingCapability::NotCovered`] for both roles, and a tracker
-//! whose mapping is missing or does not load [`MissingCapability::MappingUnavailable`] for
-//! tracking; each case already has its own failure entry. A tracker whose record role misses
+//! An uncovered tracker gets [`MissingCapability::NotCovered`] for both roles, a source tracker
+//! read with its target's credential gets it for tracking only, having no installation of its
+//! own, and a tracker whose mapping is missing or does not load
+//! [`MissingCapability::MappingUnavailable`] for tracking; each case but the source tracker's
+//! already has its own failure entry, and that one is no failure of its record role. A tracker whose record role misses
 //! any other capability is refused with those reasons.
 
 use mintswarm_config::{MappingDocument, TrackerMapping};
@@ -23,6 +26,7 @@ use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::role::{PriorityRole, Role, SizeRole};
 use mintswarm_domain::tracker::{IssueType, KindSource};
 use mintswarm_github::IssuesReadable;
+use mintswarm_rules::plan_decision::envelope::BANDS;
 use serde_json::Value;
 
 use super::coverage::{Coverage, Covered, Subject};
@@ -32,15 +36,6 @@ use super::{
     ProjectProbeHost, Reads, ServesReport,
 };
 use crate::pins::{HostedRepo, read_class};
-
-/// The band identifiers a verdict section's label pattern is expanded over.
-const BANDS: [&str; 5] = [
-    "blocked",
-    "uncertain",
-    "needs-review",
-    "likely-safe",
-    "safe",
-];
 
 /// The placeholder of the components' label pattern.
 const COMPONENT_PLACEHOLDER: &str = "{name}";
@@ -68,15 +63,18 @@ pub(super) async fn trackers<H: ProjectProbeHost>(
                     },
                 ],
                 Some(covered) => {
-                    let mut missing: Vec<Missing> =
-                        tracking(tracker, reads, covered, documents, report)
-                            .await
-                            .into_iter()
-                            .map(|capability| Missing {
-                                role: TrackerRole::Tracking,
-                                capability,
-                            })
-                            .collect();
+                    let tracking_missing = if covered.borrowed {
+                        vec![MissingCapability::NotCovered]
+                    } else {
+                        tracking(tracker, reads, covered, documents, report).await
+                    };
+                    let mut missing: Vec<Missing> = tracking_missing
+                        .into_iter()
+                        .map(|capability| Missing {
+                            role: TrackerRole::Tracking,
+                            capability,
+                        })
+                        .collect();
                     missing.extend(source(tracker, reads, covered).await.map(|capability| {
                         Missing {
                             role: TrackerRole::Source,
@@ -337,8 +335,9 @@ fn labels_named(
             state.options.iter().map(|option| option.name.as_str()),
         );
     }
-    expand(&mut names, mapping.plan_verdict(), BANDS);
-    expand(&mut names, mapping.decomp_verdict(), BANDS);
+    let bands = || BANDS.iter().map(|band| band.0);
+    expand(&mut names, mapping.plan_verdict(), bands());
+    expand(&mut names, mapping.decomp_verdict(), bands());
     field_labels::<SizeRole>(&mut names, mapping);
     field_labels::<PriorityRole>(&mut names, mapping);
     names

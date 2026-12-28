@@ -13,7 +13,8 @@
 //! - **An entry that names no installation** is covered by the first installation a held key
 //!   reads on its repository, and is otherwise [`ProbeFailure::NotCovered`].
 //! - **A source tracker that names no installation** is left out, and read with its target
-//!   tracker's credential, minted for the target's repository.
+//!   tracker's credential, minted for the target's repository. The credential is marked as
+//!   borrowed: it serves the source read only, so the tracker is not covered for tracking.
 
 use std::collections::HashMap;
 
@@ -43,6 +44,10 @@ pub(super) struct Covered {
     pub(super) credential: Credential,
     /// The installation, with its permissions.
     pub(super) installation: RepoInstallation,
+    /// Whether the credential is borrowed from a source tracker's target: the source tracker
+    /// has no installation of its own, so only its source read is made with the credential, and
+    /// the installation's permissions say nothing about its repository.
+    pub(super) borrowed: bool,
 }
 
 /// What the coverage phase found: the covered subjects.
@@ -197,6 +202,7 @@ pub(super) async fn coverage<H: ProjectProbeHost>(
                             repository: repo.clone(),
                         },
                         installation,
+                        borrowed: false,
                     };
                     coverage.cover(&group, repo, &covered);
                 }
@@ -227,7 +233,8 @@ pub(super) async fn coverage<H: ProjectProbeHost>(
         let Some(target) = &tracker.target else {
             continue;
         };
-        if let Some(covered) = coverage.get(&Subject::Tracker(target.clone())).cloned() {
+        if let Some(mut covered) = coverage.get(&Subject::Tracker(target.clone())).cloned() {
+            covered.borrowed = true;
             coverage
                 .covered
                 .insert(Subject::Tracker(tracker.tracker_key.clone()), covered);
@@ -275,6 +282,7 @@ async fn any_installation<H: ProjectProbeHost>(
                         repository: repo.clone(),
                     },
                     installation,
+                    borrowed: false,
                 });
             }
             Ok(None) => {}

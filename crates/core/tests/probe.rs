@@ -572,11 +572,23 @@ async fn public_source_passes_coverage_with_its_targets_token() {
         .collect();
     assert_eq!(readable.len(), 1);
     assert_eq!(readable[0].credential, Some(keeper_credential(REPO)));
-    assert!(
-        serves_of(&report, &tracker_key("public"))
-            .serves
-            .contains(&TrackerRole::Source)
+    let public = serves_of(&report, &tracker_key("public"));
+    assert_eq!(public.serves, [TrackerRole::Source]);
+    assert_eq!(
+        public.missing,
+        [Missing {
+            role: TrackerRole::Tracking,
+            capability: MissingCapability::NotCovered,
+        }]
     );
+    // Only the source read is made on the public tracker's repository.
+    let reads: Vec<ProbeRead> = host
+        .probe_calls()
+        .into_iter()
+        .filter(|call| call.repository == "other/public")
+        .map(|call| call.read)
+        .collect();
+    assert_eq!(reads, [ProbeRead::IssuesReadable]);
 }
 
 #[tokio::test]
