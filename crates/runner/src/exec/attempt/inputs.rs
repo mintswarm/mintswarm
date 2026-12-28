@@ -25,8 +25,8 @@ const FILE_MODE: u32 = 0o644;
 /// What went wrong with an attempt's inputs.
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {
-    /// A path that is empty, absolute, or holds a component other than a plain name, such as
-    /// `..`.
+    /// A path that is empty, absolute, or holds a segment other than a plain name, such as `.`,
+    /// `..` or an empty one.
     #[error("the input path {0:?} is not a plain relative path")]
     Path(String),
     /// Two inputs at one path, or one input at a path another's directory needs.
@@ -267,10 +267,12 @@ fn hashes(dir: &Path) -> BTreeMap<String, Option<String>> {
 
 /// Refuses a path that is not a plain relative one.
 fn check_path(path: &str) -> Result<(), InputError> {
-    let plain = !path.is_empty()
-        && !path.ends_with('/')
-        && !path.contains("//")
-        && !path.contains('\0')
+    // `Path::components` drops an interior `.`, so the segments are checked as written.
+    let plain = !path.contains('\0')
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
         && Path::new(path)
             .components()
             .all(|part| matches!(part, Component::Normal(_)));

@@ -75,7 +75,17 @@ fn file(path: &str) -> InputFile {
 
 #[test]
 fn input_paths_must_be_plain_and_relative() {
-    for refused in ["", "/etc/passwd", "../x", "a/../b", "./a", "a//b", "a/"] {
+    for refused in [
+        "",
+        "/etc/passwd",
+        "../x",
+        "a/../b",
+        "./a",
+        "a/./b",
+        "a/.",
+        "a//b",
+        "a/",
+    ] {
         assert!(
             matches!(InputSet::new([file(refused)]), Err(InputError::Path(_))),
             "{refused:?}"
