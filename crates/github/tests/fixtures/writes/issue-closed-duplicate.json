@@ -1,0 +1,12 @@
+{
+  "id": 3600000593,
+  "number": 593,
+  "title": "Scratch issue for the write tests",
+  "body": "A scratch issue, closed as a duplicate of #185.",
+  "state": "closed",
+  "state_reason": "duplicate",
+  "html_url": "https://github.com/mintswarm/mintswarm/issues/593",
+  "user": {"login": "mintswarm-dev-bee[bot]", "id": 240000001, "type": "Bot"},
+  "labels": [{"id": 1, "name": "mintswarm"}],
+  "closed_at": "2026-11-26T19:58:02Z"
+}

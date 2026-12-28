@@ -3,7 +3,8 @@
 //! `mintswarm-dev-bee`'s comment and artifact; only the refusal and the create's reply are
 //! hand-written, as neither was recorded. The link writes, a blocker and a sub-issue, answer with
 //! hand-written replies holding only the fields the writes read, and so does an issue create and
-//! its probe's listing.
+//! its probe's listing. A close's reply and the recent listing's page are hand-written to GitHub's
+//! documented issue shape, and the duplicate close's body is the one the write sends.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -16,8 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Artifact, CloseReason, Comment, IssueState, Login};
 use mintswarm_github::{
-    Clock, ContentLimiter, CreatedIssue, Exhausted, Failure, IssueWrites, LISTING_WAITS, LinkWrite,
-    NewIssue, Permissions, RetryPolicy, Token, WriteError,
+    Clock, ClosedIssue, ContentLimiter, CreatedIssue, Exhausted, Failure, IssueClose, IssueWrites,
+    LISTING_WAITS, LinkWrite, NewIssue, Permissions, RecentIssue, RetryPolicy, Token, WriteError,
 };
 use support::{Request, Responder};
 
@@ -998,4 +999,267 @@ async fn a_refused_create_is_refused() {
         })
     );
     assert_eq!(methods(&responder.requests()), ["POST"]);
+}
+
+const CLOSE_DUPLICATE_REQUEST: &str = include_str!("fixtures/writes/close-duplicate-request.json");
+const ISSUE_CLOSED_DUPLICATE: &str = include_str!("fixtures/writes/issue-closed-duplicate.json");
+const RECENT_ISSUES: &str = include_str!("fixtures/writes/recent-issues.json");
+const DUPLICATED_ID: u64 = 3_000_185;
+
+/// An issue reply closed with `reason`.
+fn closed_reply(reason: &str) -> String {
+    serde_json::json!({ "number": 593, "state": "closed", "state_reason": reason }).to_string()
+}
+
+fn closed(reason: &str) -> ClosedIssue {
+    ClosedIssue {
+        state: "closed".to_owned(),
+        state_reason: Some(reason.to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn close_issue_sends_the_reason_and_the_duplicate_target() {
+    let responder = Responder::start().await;
+    responder.reply(200, closed_reply("completed"));
+    responder.reply(200, closed_reply("not_planned"));
+    responder.reply(200, ISSUE_CLOSED_DUPLICATE);
+    let (client, _) = client(&responder, single_attempt());
+    let cases = [
+        (IssueClose::Completed, "completed"),
+        (IssueClose::NotPlanned, "not_planned"),
+        (IssueClose::Duplicate { of: DUPLICATED_ID }, "duplicate"),
+    ];
+    for (close, reason) in cases {
+        assert_eq!(
+            client.close_issue(&token(), ISSUE, close).await,
+            Ok(closed(reason)),
+            "{close:?}"
+        );
+    }
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["PATCH", "PATCH", "PATCH"]);
+    assert!(requests.iter().all(|request| request.path == ISSUE_PATH));
+    assert_eq!(
+        body(&requests[0]),
+        serde_json::json!({ "state": "closed", "state_reason": "completed" })
+    );
+    assert_eq!(
+        body(&requests[1]),
+        serde_json::json!({ "state": "closed", "state_reason": "not_planned" })
+    );
+    let duplicate: serde_json::Value = serde_json::from_str(CLOSE_DUPLICATE_REQUEST).unwrap();
+    assert_eq!(body(&requests[2]), duplicate);
+}
+
+#[tokio::test]
+async fn closing_an_already_closed_issue_with_the_same_reason_succeeds() {
+    let responder = Responder::start().await;
+    // GitHub answers the issue as it holds it: closed as the duplicate it already was.
+    responder.reply(200, ISSUE_CLOSED_DUPLICATE);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client
+            .close_issue(&token(), ISSUE, IssueClose::Duplicate { of: DUPLICATED_ID })
+            .await,
+        Ok(closed("duplicate"))
+    );
+    assert_eq!(methods(&responder.requests()), ["PATCH"]);
+}
+
+#[tokio::test]
+async fn a_closed_issue_keeping_its_old_reason_is_answered_as_github_holds_it() {
+    let responder = Responder::start().await;
+    responder.reply(200, closed_reply("completed"));
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client
+            .close_issue(&token(), ISSUE, IssueClose::NotPlanned)
+            .await,
+        Ok(closed("completed"))
+    );
+    assert_eq!(
+        body(&responder.requests()[0]),
+        serde_json::json!({ "state": "closed", "state_reason": "not_planned" })
+    );
+}
+
+#[tokio::test]
+async fn a_failed_close_is_sent_again() {
+    let responder = Responder::start().await;
+    responder.reply(502, "");
+    responder.reply(200, closed_reply("completed"));
+    let (client, _) = client(&responder, fast_retries());
+    assert_eq!(
+        client
+            .close_issue(&token(), ISSUE, IssueClose::Completed)
+            .await,
+        Ok(closed("completed"))
+    );
+    assert_eq!(methods(&responder.requests()), ["PATCH", "PATCH"]);
+}
+
+#[tokio::test]
+async fn a_refused_close_is_refused() {
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client
+            .close_issue(&token(), ISSUE, IssueClose::Completed)
+            .await,
+        Err(WriteError::Refused {
+            endpoint: format!("PATCH {ISSUE_PATH}")
+        })
+    );
+}
+
+const BEE: &str = "mintswarm-dev-bee[bot]";
+/// 2026-11-26T10:00:00Z.
+const SINCE: u64 = NOW - 2 * 3600;
+const RECENT_PAGE_1: &str = "/repos/mintswarm/mintswarm/issues?creator=mintswarm-dev-bee%5Bbot%5D&state=all&sort=created&direction=desc&since=2026-11-26T10%3A00%3A00Z&per_page=100&page=1";
+const RECENT_PAGE_2: &str = "/repos/mintswarm/mintswarm/issues?creator=mintswarm-dev-bee%5Bbot%5D&state=all&sort=created&direction=desc&since=2026-11-26T10%3A00%3A00Z&per_page=100&page=2";
+
+fn since() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(SINCE)
+}
+
+async fn recent(client: &IssueWrites) -> Result<Vec<RecentIssue>, WriteError> {
+    client
+        .recent_issues(&token(), &Login(BEE.to_owned()), since())
+        .await
+}
+
+/// The entries of [`RECENT_ISSUES`] numbered `numbers`, in its order.
+fn recent_entries(numbers: &[u64]) -> Vec<serde_json::Value> {
+    let page: Vec<serde_json::Value> = serde_json::from_str(RECENT_ISSUES).unwrap();
+    page.into_iter()
+        .filter(|entry| numbers.contains(&entry["number"].as_u64().unwrap()))
+        .collect()
+}
+
+fn recent_612() -> RecentIssue {
+    RecentIssue {
+        number: IssueNumber(612),
+        id: 3_600_000_612,
+        url: "https://github.com/mintswarm/mintswarm/issues/612".to_owned(),
+        title: "Decision: the filing tool keeps one standing decision per issue".to_owned(),
+        body: "Filed by the bee.".to_owned(),
+        state: "open".to_owned(),
+        state_reason: None,
+        created_at: UNIX_EPOCH + Duration::from_secs(SINCE + 5400),
+    }
+}
+
+fn recent_609() -> RecentIssue {
+    RecentIssue {
+        number: IssueNumber(609),
+        id: 3_600_000_609,
+        url: "https://github.com/mintswarm/mintswarm/issues/609".to_owned(),
+        title: "Decision: a decision filed twice".to_owned(),
+        body: String::new(),
+        state: "closed".to_owned(),
+        state_reason: Some("duplicate".to_owned()),
+        created_at: since(),
+    }
+}
+
+#[tokio::test]
+async fn recent_issues_are_the_bots_issues_created_since_newest_first() {
+    let responder = Responder::start().await;
+    responder.reply(200, RECENT_ISSUES);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(recent(&client).await, Ok(vec![recent_612(), recent_609()]));
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["GET"]);
+    assert_eq!(requests[0].path, RECENT_PAGE_1);
+    assert!(!requests[0].path.contains("/search/"));
+}
+
+#[tokio::test]
+async fn recent_issues_read_the_next_page_until_an_older_issue() {
+    let responder = Responder::start().await;
+    let next = format!(r#"<https://api.github.com{RECENT_PAGE_2}>; rel="next""#);
+    responder.reply_with(
+        200,
+        &[("link", &next)],
+        serde_json::Value::Array(recent_entries(&[612, 611])).to_string(),
+    );
+    // The older issue ends the listing, though GitHub names a further page.
+    responder.reply_with(
+        200,
+        &[("link", &next)],
+        serde_json::Value::Array(recent_entries(&[609, 600])).to_string(),
+    );
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(recent(&client).await, Ok(vec![recent_612(), recent_609()]));
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["GET", "GET"]);
+    assert_eq!(requests[0].path, RECENT_PAGE_1);
+    assert_eq!(requests[1].path, RECENT_PAGE_2);
+}
+
+#[tokio::test]
+async fn a_refused_listing_is_refused() {
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        recent(&client).await,
+        Err(WriteError::Refused {
+            endpoint: format!("GET {RECENT_PAGE_1}")
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_403_with_no_message_is_a_refusal() {
+    let responder = Responder::start().await;
+    responder.reply(403, "");
+    responder.reply(403, "");
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client
+            .close_issue(&token(), ISSUE, IssueClose::Completed)
+            .await,
+        Err(WriteError::Refused {
+            endpoint: format!("PATCH {ISSUE_PATH}")
+        })
+    );
+    assert_eq!(
+        recent(&client).await,
+        Err(WriteError::Refused {
+            endpoint: format!("GET {RECENT_PAGE_1}")
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_403_on_a_listing_is_not_a_refusal() {
+    let responder = Responder::start().await;
+    let reset = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 30;
+    responder.reply_with(
+        403,
+        &[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset.to_string()),
+        ],
+        REFUSED,
+    );
+    let (client, _) = client(&responder, single_attempt());
+    let error = recent(&client).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WriteError::Exhausted(Exhausted {
+                last: Failure::RateLimited { .. },
+                ..
+            })
+        ),
+        "{error:?}"
+    );
 }

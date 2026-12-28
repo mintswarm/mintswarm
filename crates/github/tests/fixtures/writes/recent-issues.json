@@ -1,0 +1,63 @@
+[
+  {
+    "id": 3600000612,
+    "number": 612,
+    "title": "Decision: the filing tool keeps one standing decision per issue",
+    "body": "Filed by the bee.",
+    "state": "open",
+    "state_reason": null,
+    "html_url": "https://github.com/mintswarm/mintswarm/issues/612",
+    "user": {"login": "mintswarm-dev-bee[bot]", "id": 240000001, "type": "Bot"},
+    "created_at": "2026-11-26T11:30:00Z",
+    "updated_at": "2026-11-26T11:30:00Z"
+  },
+  {
+    "id": 3600000611,
+    "number": 611,
+    "title": "feat(core): a pull request by the bee",
+    "body": "Not an issue.",
+    "state": "open",
+    "state_reason": null,
+    "html_url": "https://github.com/mintswarm/mintswarm/pull/611",
+    "user": {"login": "mintswarm-dev-bee[bot]", "id": 240000001, "type": "Bot"},
+    "pull_request": {"url": "https://api.github.com/repos/mintswarm/mintswarm/pulls/611"},
+    "created_at": "2026-11-26T11:00:00Z",
+    "updated_at": "2026-11-26T11:00:00Z"
+  },
+  {
+    "id": 3600000610,
+    "number": 610,
+    "title": "An issue a person filed",
+    "body": "Filed by hand.",
+    "state": "open",
+    "state_reason": null,
+    "html_url": "https://github.com/mintswarm/mintswarm/issues/610",
+    "user": {"login": "maintainer", "id": 1000001, "type": "User"},
+    "created_at": "2026-11-26T10:30:00Z",
+    "updated_at": "2026-11-26T10:30:00Z"
+  },
+  {
+    "id": 3600000609,
+    "number": 609,
+    "title": "Decision: a decision filed twice",
+    "body": null,
+    "state": "closed",
+    "state_reason": "duplicate",
+    "html_url": "https://github.com/mintswarm/mintswarm/issues/609",
+    "user": {"login": "mintswarm-dev-bee[bot]", "id": 240000001, "type": "Bot"},
+    "created_at": "2026-11-26T10:00:00Z",
+    "updated_at": "2026-11-26T10:20:00Z"
+  },
+  {
+    "id": 3600000600,
+    "number": 600,
+    "title": "Decision: an older decision",
+    "body": "Filed the day before.",
+    "state": "open",
+    "state_reason": null,
+    "html_url": "https://github.com/mintswarm/mintswarm/issues/600",
+    "user": {"login": "mintswarm-dev-bee[bot]", "id": 240000001, "type": "Bot"},
+    "created_at": "2026-11-25T09:00:00Z",
+    "updated_at": "2026-11-26T10:40:00Z"
+  }
+]
