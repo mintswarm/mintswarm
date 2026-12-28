@@ -769,3 +769,40 @@ fn clones_leave_no_pin() {
         0
     );
 }
+
+#[test]
+fn an_emptied_tree_clones_again_to_exactly_the_snapshot() {
+    let world = World::new();
+    let rev = world.every_kind();
+    let outside = world.fx.dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), b"kept\n").unwrap();
+    let (root, tree) = world.tree("again", &rev);
+    std::fs::write(tree.path.join("README"), b"edited\n").unwrap();
+    std::fs::write(tree.path.join("added.txt"), b"added\n").unwrap();
+    std::fs::remove_file(tree.path.join("extra.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, tree.path.join("escape")).unwrap();
+    std::fs::set_permissions(
+        tree.path.join("dir/deep"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+
+    root.empty_tree(&world.key).unwrap();
+    let emptied = std::fs::symlink_metadata(root.repo(&world.key)).unwrap();
+    assert!(emptied.is_dir());
+    assert_eq!(mode(&emptied), 0o755);
+    assert_eq!(std::fs::read_dir(root.repo(&world.key)).unwrap().count(), 0);
+    assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"kept\n");
+
+    let (workspace, _) = root
+        .clone_tree(
+            &world.snapshots,
+            &world.store,
+            &rev,
+            &world.key,
+            CloneMode::CopyOnly,
+        )
+        .unwrap();
+    assert_eq!(walk(&workspace.path), expected(&world.store, &rev));
+}
