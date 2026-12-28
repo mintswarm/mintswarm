@@ -44,7 +44,7 @@ pub struct CallSite {
     /// Its guard entries, one per restarting call site.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rounds: Vec<RoundsEntry>,
-    /// The timeout steps of a human call.
+    /// The timeout steps of a human call or an `await_event` call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timeouts: Vec<TimeoutStep>,
     /// The attempt timeout of an agent or `command` call.
@@ -422,11 +422,11 @@ pub struct RoundsEntry {
     pub exceeded: Chain,
 }
 
-/// One step of a human call's `timeouts`.
+/// One step of a human or `await_event` call's `timeouts`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TimeoutStep {
-    /// How long after the interaction job starts the step fires.
+    /// How long after the call's own job, an interaction or an event wait, is unblocked it fires.
     pub after: Duration,
     /// The chain it runs.
     pub then: Chain,

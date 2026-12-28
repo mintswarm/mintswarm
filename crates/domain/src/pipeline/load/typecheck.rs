@@ -11,7 +11,11 @@
 //! type or a `$setting.<path>` the context's settings hold with a value of its type, and no
 //! `$setting` at any other built-in parameter; `check_verdict`'s flat `with` against its
 //! assessment's inputs; each `type: action` value's outputs; each outcome key against the called
-//! action's known outcomes; and a human action's substituted `who`. A call phase 3 cut is checked
+//! action's known outcomes; and a human action's substituted `who`. A built-in's event list, as
+//! `await_event`'s `events`, is a non-empty list of catalogue events, each given once, which
+//! narrows the call's known outcomes to the events it names: a missing or empty list is
+//! `no_events`, an unknown name `unknown_event`, a repeat `duplicate_event`, an outcome key it
+//! does not name `unnamed_event`, and a single `timeout:` on its site `timeout_form`. A call phase 3 cut is checked
 //! against its definition, its `$param` `who` taken from the cut site's own values. Each call of a
 //! built-in that takes a mode or a threshold is kept in `ir.verdicts`, both resolved, and each
 //! value a cut call gives, literal or `$setting`, is checked against the built-in parameter types
@@ -54,6 +58,7 @@ use crate::pipeline::builtins::{
     self, BuiltinSignature, InputSig, Inputs, ParamSig, ParamType, ProviderKind,
 };
 use crate::pipeline::call::{CallSite, ChainEntry};
+use crate::pipeline::events::{EVENT_NAMES, Event};
 use crate::pipeline::refs::{
     CallPath, CrossRunRef, InputBinding, ParamArg, ParamValue, SettingRef,
 };
@@ -508,8 +513,20 @@ impl Checker<'_> {
                         }
                     }
                 }
-                let known = signature.outcomes.iter().map(|o| (*o).to_owned()).collect();
-                self.outcomes(o, &known);
+                let known: BTreeSet<String> = builtins::known_outcomes(signature, &o.site.params)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                if let Some(events) = signature
+                    .params
+                    .iter()
+                    .find(|param| param.ty == ParamType::Events)
+                {
+                    self.events(o, events.name);
+                    self.unnamed_events(o, &known);
+                } else {
+                    self.outcomes(o, &known);
+                }
             }
             Called::Instance(action) | Called::Definition(action) => {
                 self.bindings(o, InputsOf::Namespace(&action.inputs), &format!("`{call}`"));
@@ -637,7 +654,8 @@ impl Checker<'_> {
             .then(|| VerdictCall::new(o));
         for param in signature.params {
             let given = o.site.params.keys().any(|name| name.as_str() == param.name);
-            if !param.optional && !given {
+            // A missing event list is `no_events` (`events`).
+            if !param.optional && !given && param.ty != ParamType::Events {
                 self.at(
                     o,
                     LoadErrorCode::MissingParam,
@@ -1091,6 +1109,121 @@ impl Checker<'_> {
                 message,
                 bound,
             });
+        }
+    }
+
+    /// Checks the event list `param` of a built-in call: given and not empty (`no_events`), a list
+    /// of strings (`param_form`; a `$setting` there is already refused), each a catalogue event
+    /// (`unknown_event`) given once (`duplicate_event`), and no single `timeout:` on the site
+    /// (`timeout_form`).
+    fn events(&mut self, o: &Occurrence<'_>, param: &str) {
+        let call = o.site.call.as_str();
+        let value = o
+            .site
+            .params
+            .iter()
+            .find(|(name, _)| name.as_str() == param)
+            .map(|(_, value)| value);
+        match value {
+            None => self.no_events(o, param),
+            Some(ParamArg::Setting(_)) => {}
+            Some(ParamArg::Other(serde_json::Value::Array(items)))
+                if items.iter().all(serde_json::Value::is_string) =>
+            {
+                if items.is_empty() {
+                    self.no_events(o, param);
+                }
+                let mut seen = BTreeSet::new();
+                for name in items.iter().filter_map(serde_json::Value::as_str) {
+                    if Event::parse(name).is_none() {
+                        self.at(
+                            o,
+                            LoadErrorCode::UnknownEvent,
+                            &[call, param, name],
+                            format!(
+                                "the `{param}` of `{call}` names `{name}`, which is no event; \
+                                 the events are {}",
+                                EVENT_NAMES.join(", ")
+                            ),
+                            None,
+                        );
+                    } else if !seen.insert(name) {
+                        self.at(
+                            o,
+                            LoadErrorCode::DuplicateEvent,
+                            &[call, param, name],
+                            format!("the `{param}` of `{call}` names `{name}` more than once"),
+                            None,
+                        );
+                    }
+                }
+            }
+            Some(value) => {
+                let written = match value {
+                    ParamArg::Text(text) => text.to_string(),
+                    ParamArg::Setting(reference) => reference.to_string(),
+                    ParamArg::Other(other) => other.to_string(),
+                };
+                self.at(
+                    o,
+                    LoadErrorCode::ParamForm,
+                    &[call, param, &written],
+                    format!(
+                        "the `{param}` of `{call}` is `{written}`, but it takes a list of event \
+                         names"
+                    ),
+                    None,
+                );
+            }
+        }
+        if let Some(timeout) = &o.site.timeout {
+            let written = timeout.to_string();
+            self.at(
+                o,
+                LoadErrorCode::TimeoutForm,
+                &[call, "timeout", &written],
+                format!("`{call}` takes step-list `timeouts`, never a single `timeout: {written}`"),
+                None,
+            );
+        }
+    }
+
+    /// Refuses the missing or empty event list `param` of `o`'s call.
+    fn no_events(&mut self, o: &Occurrence<'_>, param: &str) {
+        let call = o.site.call.as_str();
+        self.at(
+            o,
+            LoadErrorCode::NoEvents,
+            &[call, param],
+            format!("`{call}` names no event in `{param}`, which takes a non-empty list"),
+            None,
+        );
+    }
+
+    /// Checks each outcome key of an event list call site against the events it names, `known`:
+    /// any other key but `default` is `unnamed_event`.
+    fn unnamed_events(&mut self, o: &Occurrence<'_>, known: &BTreeSet<String>) {
+        let call = o.site.call.as_str();
+        for key in o.site.outcome.keys() {
+            let key = key.as_str();
+            if key == "default" || known.contains(key) {
+                continue;
+            }
+            let listed: Vec<&str> = known.iter().map(String::as_str).collect();
+            self.at(
+                o,
+                LoadErrorCode::UnnamedEvent,
+                &[call, key],
+                format!(
+                    "this `{call}` call does not name the event `{key}`; it names {}",
+                    if listed.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        listed.join(", ")
+                    }
+                ),
+                None,
+            );
         }
     }
 

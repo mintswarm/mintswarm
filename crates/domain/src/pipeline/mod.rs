@@ -8,7 +8,9 @@
 //! untagged choice and no flattening. Kind, action and call names stay strings ([`Name`]): which
 //! kinds and actions exist is the loader's question, not the parser's, and so is the refusal of a
 //! reserved word ([`reserved`]) as an entry name or an `as:` name. [`builtins`] keys the
-//! built-in actions' signatures and the provider table by those reserved names.
+//! built-in actions' signatures and the provider table by those reserved names. [`events`] holds
+//! the closed catalogue of the external events an `await_event` call waits for, with the `github`
+//! source's predicates.
 //!
 //! [`load`] is the pipeline loader: it checks a project's documents and their imported pipeline
 //! packs in numbered phases over one intermediate representation. [`schema`] compiles a custom
@@ -114,6 +116,7 @@ pub mod builtins;
 pub mod call;
 pub mod check;
 pub mod document;
+pub mod events;
 pub mod interpolation;
 pub mod load;
 pub mod refs;

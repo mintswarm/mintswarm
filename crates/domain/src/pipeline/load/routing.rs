@@ -53,6 +53,7 @@ use super::typecheck::{Finding, fold, known_outcomes};
 use super::walk::{self, Called, LimitLevel, Occurrence, Reach};
 use super::{EntryCategory, EntryRef, LoadContext, LoadError, LoadErrorCode, SourceFile};
 use crate::pipeline::action::{Action, ActionImpl, StatusKey};
+use crate::pipeline::builtins;
 use crate::pipeline::call::{CallSite, Chain, ChainEntry};
 use crate::pipeline::refs::CallPath;
 use crate::pipeline::scalar::{Name, Outcome};
@@ -89,7 +90,7 @@ pub struct Route {
 #[non_exhaustive]
 pub struct Routing {
     /// The route of each outcome: a namespace action's known outcomes, a built-in's signature
-    /// outcomes.
+    /// outcomes, narrowed to the events an event list call site names.
     pub outcomes: BTreeMap<Outcome, Route>,
     /// The route of each status `on_status` catches.
     pub statuses: BTreeMap<StatusKey, Route>,
@@ -281,9 +282,8 @@ impl Routes<'_> {
 fn routes_of<'a>(o: &Occurrence<'a>) -> Option<Routes<'a>> {
     let (outcomes, action): (Vec<Outcome>, Option<&'a Action>) = match o.called {
         Called::Builtin(signature) => (
-            signature
-                .outcomes
-                .iter()
+            builtins::known_outcomes(signature, &o.site.params)
+                .into_iter()
                 .filter_map(|outcome| Outcome::parse(outcome).ok())
                 .collect(),
             None,
@@ -923,6 +923,7 @@ mod tests {
                     { "call": "w", "as": "r", "outcome": { "bad": [{ "restart": "w" }] } },
                     { "call": "holder" },
                     { "call": "loops" },
+                    { "call": "await_event", "params": { "events": ["merged", "closed"] } },
                 ],
             },
         });
@@ -952,6 +953,9 @@ mod tests {
                 .get(&o.path, o.site, o.reach, o.limit)
                 .unwrap_or_else(|| panic!("no routing at {}: {o:#?}", o.path));
             let expected: BTreeSet<String> = match o.called {
+                Called::Builtin(signature) if signature.name == "await_event" => {
+                    BTreeSet::from(["merged".to_owned(), "closed".to_owned()])
+                }
                 Called::Builtin(signature) => {
                     signature.outcomes.iter().map(|o| (*o).to_owned()).collect()
                 }
@@ -972,6 +976,10 @@ mod tests {
         assert!(
             kinds(|o| matches!(o.called, Called::Builtin(_))),
             "a built-in"
+        );
+        assert!(
+            kinds(|o| matches!(o.called, Called::Builtin(s) if s.name == "await_event")),
+            "an await_event call"
         );
         assert!(
             kinds(|o| matches!(o.called, Called::Definition(_))),

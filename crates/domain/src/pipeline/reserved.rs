@@ -16,10 +16,11 @@ pub const CONTROL_WORDS: [&str; 9] = [
 ];
 
 /// The built-in actions: the closed catalogue in code, which documents call and never define.
-pub const BUILTIN_ACTIONS: [&str; 30] = [
+pub const BUILTIN_ACTIONS: [&str; 31] = [
     "add_label",
     "assign",
     "await_children",
+    "await_event",
     "build_package",
     "check_external_steps",
     "check_review",

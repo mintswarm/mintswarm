@@ -7,10 +7,14 @@
 //! that job needs the run's worktree, as the engine plans it. [`PROVIDER_TABLE`] gives each provider
 //! the kind it supplies and whether it bears a credential. Both are static data in
 //! [`BUILTIN_ACTIONS`](super::reserved::BUILTIN_ACTIONS) and
-//! [`PROVIDERS`](super::reserved::PROVIDERS) order.
+//! [`PROVIDERS`](super::reserved::PROVIDERS) order. [`known_outcomes`] narrows a call site's
+//! outcomes to the events an [`Events`](ParamType::Events) param names, and [`may_produce`]
+//! tells whether such a call site's `refusal` output can be produced.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use super::events::{EVENT_NAMES, Event};
+use super::{Name, ParamArg};
 use crate::artefact::ArtefactKind;
 use crate::projection::LifecycleState;
 
@@ -87,6 +91,9 @@ pub enum ParamType {
     Mode,
     /// An approval threshold, a literal or a `$setting` reference.
     Threshold,
+    /// A non-empty list of event names from the [`events`](super::events) catalogue, which are
+    /// also the call's outcomes.
+    Events,
 }
 
 /// A load-time parameter of a built-in.
@@ -324,7 +331,7 @@ const REASON: ParamSig = param("reason", ParamType::String, false);
 
 /// The built-in actions' signatures, one per name in
 /// [`BUILTIN_ACTIONS`](super::reserved::BUILTIN_ACTIONS), in its order.
-pub const BUILTIN_SIGNATURES: [BuiltinSignature; 30] = [
+pub const BUILTIN_SIGNATURES: [BuiltinSignature; 31] = [
     sig("add_label")
         .with_params(&[param("label", ParamType::String, false)])
         .with_lifetime(Persistent),
@@ -333,6 +340,13 @@ pub const BUILTIN_SIGNATURES: [BuiltinSignature; 30] = [
         .with_lifetime(Resource(Interaction)),
     sig("await_children")
         .with_state(LifecycleState::Implementing)
+        .observed(),
+    // Its outcomes are the events its `events` param names (`known_outcomes`).
+    sig("await_event")
+        .with_inputs(&[optional_input("pr", &[kind(K::PrRef)])])
+        .with_outputs(&[optional_output("refusal", K::Refusal)])
+        .with_params(&[param("events", ParamType::Events, false)])
+        .with_outcomes(&EVENT_NAMES)
         .observed(),
     sig("build_package")
         .with_inputs(&[
@@ -466,6 +480,61 @@ pub const PROVIDER_TABLE: [ProviderEntry; 14] = [
 /// The signature of the built-in named `name`, `None` for any other name.
 pub fn signature(name: &str) -> Option<&'static BuiltinSignature> {
     BUILTIN_SIGNATURES.iter().find(|entry| entry.name == name)
+}
+
+/// The known outcomes of a call site of the built-in `signature` with `params`. For a built-in
+/// with an [`Events`](ParamType::Events) param, they are the catalogue's events the call site's
+/// list names, in its order, each once, with names outside the catalogue dropped, and none when
+/// the list is missing or not a list of strings; for any other built-in, its signature's outcomes.
+pub fn known_outcomes(
+    signature: &BuiltinSignature,
+    params: &BTreeMap<Name, ParamArg>,
+) -> Vec<&'static str> {
+    let Some(events) = signature
+        .params
+        .iter()
+        .find(|param| param.ty == ParamType::Events)
+    else {
+        return signature.outcomes.to_vec();
+    };
+    let mut known = Vec::new();
+    let named = params
+        .iter()
+        .find(|(name, _)| name.as_str() == events.name)
+        .map(|(_, value)| value);
+    if let Some(ParamArg::Other(serde_json::Value::Array(items))) = named {
+        for item in items {
+            let Some(event) = item.as_str().and_then(Event::parse) else {
+                continue;
+            };
+            if !known.contains(&event.as_str()) {
+                known.push(event.as_str());
+            }
+        }
+    }
+    known
+}
+
+/// Whether a call site of the built-in `signature` with `params` may produce `output`. The
+/// `refusal` output of a built-in with an [`Events`](ParamType::Events) param is produced only
+/// when an event the call site names [carries a refusal](Event::carries_refusal); every other
+/// output may be produced.
+pub fn may_produce(
+    signature: &BuiltinSignature,
+    output: &OutputSig,
+    params: &BTreeMap<Name, ParamArg>,
+) -> bool {
+    let events = signature
+        .params
+        .iter()
+        .any(|param| param.ty == ParamType::Events);
+    if !events || output.name != "refusal" {
+        return true;
+    }
+    known_outcomes(signature, params)
+        .into_iter()
+        .filter_map(Event::parse)
+        .any(Event::carries_refusal)
 }
 
 /// The provider named `name`, `None` for any other name.
