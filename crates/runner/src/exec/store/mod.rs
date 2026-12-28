@@ -1,5 +1,6 @@
 //! The runner's local state, design §12: a locked runner directory, the SQLite database with the
-//! tables of §12, the content-addressed blob store, the per-job outbox, the link outbox of the
+//! tables of §12, the attempts with their input manifests and usage, the content-addressed blob
+//! store, the per-job outbox, the link outbox of the
 //! events the runner owes the plane, leases and the probe results.
 //!
 //! [`Store::open`] takes an exclusive lock on the runner directory and holds it for the store's
@@ -9,6 +10,7 @@
 //! The store is synchronous and owns one SQLite connection. Every time it records is integer
 //! unix milliseconds from the [`Clock`] it was opened with.
 
+mod attempts;
 mod blobs;
 mod leases;
 mod link_outbox;
@@ -25,12 +27,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mintswarm_domain::facts::catalogue::Tokens;
 use mintswarm_proto::runner::v1::{ProbeResult, RunnerEvent};
 use rusqlite::{Connection, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::file_lock::FileLock;
 
+pub use attempts::{AttemptEnd, AttemptGroup, AttemptRow, InputRow, NewAttempt, outcome_name};
 pub use blobs::{BlobId, BlobReader};
 pub use leases::{Lease, LeaseResource};
 pub use link_outbox::{LINK_EVENT_RETENTION, LinkEvent, LinkPosition};
@@ -407,6 +411,62 @@ impl Store {
         self.transaction(|tx| link_outbox::purge(tx.connection(), tx.now_ms(), retention))
     }
 
+    /// Write the row of `attempt`, started now; see [`StoreTx::start_attempt`].
+    pub fn start_attempt(&mut self, attempt: &NewAttempt) -> Result<(), StoreError> {
+        self.transaction(|tx| tx.start_attempt(attempt))
+    }
+
+    /// Record the process group of the attempt `attempt_id`.
+    pub fn set_attempt_group(
+        &mut self,
+        attempt_id: &str,
+        group: &AttemptGroup,
+    ) -> Result<(), StoreError> {
+        self.transaction(|tx| tx.set_attempt_group(attempt_id, group))
+    }
+
+    /// End the row of the attempt `attempt_id` now; see [`StoreTx::end_attempt`].
+    pub fn end_attempt(&mut self, attempt_id: &str, end: &AttemptEnd) -> Result<(), StoreError> {
+        self.transaction(|tx| tx.end_attempt(attempt_id, end))
+    }
+
+    /// Write the input manifest `rows` of the attempt `attempt_id` of `job_id`.
+    pub fn record_inputs(
+        &mut self,
+        job_id: &str,
+        attempt_id: &str,
+        rows: &[InputRow],
+    ) -> Result<(), StoreError> {
+        self.transaction(|tx| tx.record_inputs(job_id, attempt_id, rows))
+    }
+
+    /// The input manifest of the attempt `attempt_id` of `job_id`, by path.
+    pub fn inputs(&self, job_id: &str, attempt_id: &str) -> Result<Vec<InputRow>, StoreError> {
+        attempts::inputs(&self.conn, job_id, attempt_id)
+    }
+
+    /// Write usage row `seq` of the attempt `attempt_id`; see [`StoreTx::record_usage`].
+    pub fn record_usage(
+        &mut self,
+        attempt_id: &str,
+        seq: u32,
+        tokens: &Tokens,
+        cost: f64,
+    ) -> Result<(), StoreError> {
+        self.transaction(|tx| tx.record_usage(attempt_id, seq, tokens, cost))
+    }
+
+    /// The row of the attempt `attempt_id`, if there is one.
+    pub fn attempt(&self, attempt_id: &str) -> Result<Option<AttemptRow>, StoreError> {
+        attempts::attempt(&self.conn, attempt_id)
+    }
+
+    /// The attempts without an end, the ones a runner that stopped without ending them left,
+    /// by start time.
+    pub fn unfinished_attempts(&self) -> Result<Vec<AttemptRow>, StoreError> {
+        attempts::unfinished(&self.conn)
+    }
+
     /// Take the lease on `resource` for `holder`, for `ttl_ms` from now.
     ///
     /// It succeeds only when no live lease on the resource exists, even one `holder` holds;
@@ -511,6 +571,57 @@ impl StoreTx<'_> {
     /// carries. An empty `job_id` is stored as none. The store's [`OutboxMode`] does not apply.
     pub fn append_link_event(&self, event: &RunnerEvent) -> Result<u64, StoreError> {
         link_outbox::append(&self.tx, self.ctx.clock.now_ms(), event)
+    }
+
+    /// Write the row of `attempt`, started at the store clock's time.
+    pub fn start_attempt(&self, attempt: &NewAttempt) -> Result<(), StoreError> {
+        attempts::start(&self.tx, self.ctx.clock.now_ms(), attempt)
+    }
+
+    /// Record the process group of the attempt `attempt_id`: its id, its boot and its leader's
+    /// start time.
+    pub fn set_attempt_group(
+        &self,
+        attempt_id: &str,
+        group: &AttemptGroup,
+    ) -> Result<(), StoreError> {
+        attempts::set_group(&self.tx, attempt_id, group)
+    }
+
+    /// End the row of the attempt `attempt_id` at the store clock's time, with its outcome as
+    /// the kind's snake-case name, its session id when one is given, its output's sha256 and its
+    /// transcript blob.
+    pub fn end_attempt(&self, attempt_id: &str, end: &AttemptEnd) -> Result<(), StoreError> {
+        attempts::end(&self.tx, self.ctx.clock.now_ms(), attempt_id, end)
+    }
+
+    /// Write the input manifest `rows` of the attempt `attempt_id` of `job_id`.
+    pub fn record_inputs(
+        &self,
+        job_id: &str,
+        attempt_id: &str,
+        rows: &[InputRow],
+    ) -> Result<(), StoreError> {
+        attempts::record_inputs(&self.tx, job_id, attempt_id, rows)
+    }
+
+    /// Write usage row `seq` of the attempt `attempt_id` at the store clock's time: `tokens` as
+    /// a JSON object of its classes, and `cost` in US dollars.
+    pub fn record_usage(
+        &self,
+        attempt_id: &str,
+        seq: u32,
+        tokens: &Tokens,
+        cost: f64,
+    ) -> Result<(), StoreError> {
+        attempts::record_usage(
+            &self.tx,
+            self.ctx.clock.now_ms(),
+            attempt_id,
+            seq,
+            tokens,
+            cost,
+        )
     }
 
     /// Record a failure an adapter did not recognise, at the store clock's time: a new

@@ -2054,6 +2054,7 @@ dependencies = [
  "fastembed",
  "flate2",
  "hyper-util",
+ "libc",
  "mintswarm-config",
  "mintswarm-domain",
  "mintswarm-github",

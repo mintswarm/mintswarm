@@ -8,7 +8,7 @@ The runner directory is the directory a runner daemon, `mintswarm-runner run`, o
 - [`crates/runner/src/exec/git/store.rs`](../../crates/runner/src/exec/git/store.rs): `GitStore::create` and `open`, which make and check one store, and `store_path`.
 - [`crates/runner/src/daemon/repo_stores.rs`](../../crates/runner/src/daemon/repo_stores.rs): `StoreTask`, the daemon's task that rebuilds the set at each adoption and fetches each location's ref.
 - [`crates/runner/src/exec/git/location.rs`](../../crates/runner/src/exec/git/location.rs): `GitLocationReader::through_stores`, which reads a location through the store of its repository.
-- [`crates/runner/src/exec/git/work_root.rs`](../../crates/runner/src/exec/git/work_root.rs): `WorkRoot`, with `create`, `remove` and `clone_tree`, `WorkName`, and beneath it `clone.rs`, the clone walk with `CloneMode` and `CloneReport`, and `move_tree.rs`, `move_tree`.
+- [`crates/runner/src/exec/git/work_root.rs`](../../crates/runner/src/exec/git/work_root.rs): `WorkRoot`, with `create`, `remove`, `empty_tree` and `clone_tree`, `WorkName`, and beneath it `clone.rs`, the clone walk with `CloneMode` and `CloneReport`, and `move_tree.rs`, `move_tree`.
 - [`crates/runner/src/exec/git/tests/repo_stores.rs`](../../crates/runner/src/exec/git/tests/repo_stores.rs), [`crates/runner/src/exec/git/tests/location.rs`](../../crates/runner/src/exec/git/tests/location.rs), [`crates/runner/src/exec/git/tests/work_root.rs`](../../crates/runner/src/exec/git/tests/work_root.rs) and [`crates/runner/tests/daemon.rs`](../../crates/runner/tests/daemon.rs): the tests, on temporary runner directories, against a local TLS git server, and through the daemon.
 
 ## The stores
@@ -66,6 +66,8 @@ A work root is `worktrees/<work>/` in the runner directory, and holds everything
 - a clone the file system refuses (`ENOTSUP`, `EOPNOTSUPP`, `EXDEV`, `ENOTTY` or `EINVAL`) becomes a copy of that file, and any other failure empties `repos/<repo-key>/` again;
 - symlinks are recreated from their targets and gitlinks become empty directories;
 - files get mode 0644, or 0755 when executable, and directories 0755.
+
+`WorkRoot::empty_tree` removes `repos/<repo-key>/` without following a symlink and makes it empty again, with mode 0755; the [attempt supervisor](harness-adapters.md#supervision) empties and clones the tree again before each attempt.
 
 The walk reports how many files it cloned and how many it copied, symlinks and gitlinks not counted, and returns the tree as a writable `Workspace` whose parent is the commit. `CloneMode::CopyOnly` copies every file without trying a clone.
 

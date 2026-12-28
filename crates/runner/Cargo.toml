@@ -65,6 +65,12 @@ uuid = { workspace = true }
 # The web roots the plane channel in `src/plane_channel.rs` trusts when no CA is pinned.
 webpki-roots = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The process-group sampler of `src/exec/attempt/sample.rs` (`proc_listpgrppids`, `proc_pid_rusage`)
+# and the boot id and leader start time of `src/exec/attempt/recover.rs` (`sysctlbyname`,
+# `proc_pidinfo`); Linux reads `/proc` instead.
+libc = { workspace = true }
+
 [dev-dependencies]
 # The repository config snapshot, for the harness tests and `tests/plan_approval.rs`; the lib's
 # in-crate tests get the feature too.

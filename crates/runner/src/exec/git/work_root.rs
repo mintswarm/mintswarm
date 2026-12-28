@@ -5,7 +5,7 @@
 //! A tree is filled from a pinned snapshot by [`WorkRoot::clone_tree`], file by file with a
 //! copy-on-write clone where the file system takes one and a copy where it refuses, and moved to
 //! a later commit in place by [`move_tree`], which checks every path it touches before its first
-//! write.
+//! write. [`WorkRoot::empty_tree`] empties a tree again, so that each attempt gets a fresh clone.
 
 pub(super) mod clone;
 pub(super) mod move_tree;
@@ -175,6 +175,15 @@ impl WorkRoot {
     /// writable first and never following a symlink. A missing root is not an error.
     pub fn remove(runner_dir: &Path, name: &WorkName) -> Result<(), GitError> {
         remove_tree(&WorkRoot::path_in(runner_dir, name))
+    }
+
+    /// Empty the tree of `repo`, so that [`WorkRoot::clone_tree`] can fill it afresh: remove
+    /// `repos/<repo-key>/` and everything in it, never following a symlink, and make it again,
+    /// empty, with mode 0755.
+    pub fn empty_tree(&self, repo: &RepoKey) -> Result<(), GitError> {
+        let tree = self.repo(repo);
+        remove_tree(&tree)?;
+        make_dir(&tree)
     }
 
     /// The root's directory.
