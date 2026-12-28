@@ -779,6 +779,7 @@ fn the_fixture_journal_reports_as_committed() {
 
 #[test]
 fn every_figure_has_a_row_in_every_format() {
+    // gate-inputs: crates/runner/tests/fixtures/metrics/**
     let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
     for format in ["md", "jsonl", "csv"] {
         let args = [
