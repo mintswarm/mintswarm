@@ -13,10 +13,15 @@
 //!   its reads and pushes fail with [`RepoStoreError::Unresolved`].
 //!
 //! Each store records the repository it holds in the `mintswarm.repository` key of its own
-//! config: the folded `host/owner/name`, or the remote's text when it does not parse. The record
-//! holds only the repository, not whether the store was made for a code repository or a
-//! location. [`RepoStores::ensure`] writes it when it creates a store, and into an existing store
-//! that has none. An existing store recorded for another repository is handled by one test, so
+//! config: the folded `host/owner/name`, or the remote's text when it does not parse.
+//! [`RepoStores::ensure`] writes it when it creates a store, and into an existing store that has
+//! none. A code store also records the code repository's remote, as the answer's text, in
+//! `mintswarm.remote`, and its work branch in `mintswarm.work-branch`: [`RepoStores::ensure`]
+//! writes both into each code store of the answer, each only when it differs from what is held,
+//! and unsets both in every other `repos/<key>.git`, a store left alone under another code
+//! repository's key included. A location store never has them, and displaced stores are left
+//! as they are. [`held_code_stores`] lists the stores holding that record from the directory
+//! alone, so `Register` and `Hello` list the code stores before any answer as after one. An existing store recorded for another repository is handled by one test, so
 //! that two repositories never share one store, across answers as well as within one:
 //!
 //! - opened for a code repository, when the recorded repository is not a code repository of the
@@ -42,12 +47,20 @@ use mintswarm_domain::hosting::RemoteRepository;
 use mintswarm_domain::ids::{RepoKey, RevId};
 use mintswarm_domain::project::Location;
 use mintswarm_domain::vcs::{BranchName, RefOrId, Remote, Token, Vcs};
-use mintswarm_proto::runner::v1::{LocationRole, ProbeResult, ProjectLocation, ProjectRepository};
+use mintswarm_proto::runner::v1::{
+    self as wire, LocationRole, ProbeResult, ProjectLocation, ProjectRepository,
+};
 
 use super::{BranchPush, GitError, GitHostSettings, GitStore, store_path};
 
 /// The config key of a store's owner record.
 const OWNER_KEY: &str = "mintswarm.repository";
+
+/// The config key of a code store's remote, as the answer gives it.
+const REMOTE_KEY: &str = "mintswarm.remote";
+
+/// The config key of a code store's work branch.
+const WORK_BRANCH_KEY: &str = "mintswarm.work-branch";
 
 /// The suffix of a store renamed aside, before its number.
 const DISPLACED: &str = ".displaced-";
@@ -108,6 +121,38 @@ pub struct CodeStore {
     pub repository: String,
     /// The store's directory.
     pub path: PathBuf,
+}
+
+/// A code store the runner directory holds, as [`held_code_stores`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldCodeStore {
+    /// The store's key, its directory `repos/<repo-key>.git`.
+    pub repo_key: RepoKey,
+    /// The code repository's remote, as the answer that recorded it gave it.
+    pub remote: String,
+    /// The code repository's work branch.
+    pub work_branch: String,
+    /// The commit of the store's `refs/heads/<work branch>`, or empty when it has none.
+    pub work_branch_head: String,
+}
+
+impl HeldCodeStore {
+    /// The store as `Hello` lists it.
+    pub fn hello_repository(&self) -> wire::HelloRepository {
+        wire::HelloRepository {
+            repo_key: self.repo_key.to_string(),
+            remote: self.remote.clone(),
+            work_branch_head: self.work_branch_head.clone(),
+        }
+    }
+
+    /// The store as `Register` lists it.
+    pub fn register_repository(&self) -> wire::Repository {
+        wire::Repository {
+            repo_key: self.repo_key.to_string(),
+            remote: self.remote.clone(),
+        }
+    }
 }
 
 /// One store of the set.
@@ -194,12 +239,9 @@ fn note(log: &mut dyn Write, args: fmt::Arguments<'_>) {
     let _ = writeln!(log, "mintswarm-runner: stores: {args}");
 }
 
-/// The repository the store at `store` records, or `None` when it has no record.
-fn read_record(store: &GitStore) -> Result<Option<String>, GitError> {
-    let output = store.output(
-        store.command(["config", "--local", "--get", OWNER_KEY]),
-        "config",
-    )?;
+/// The value of `key` in the local config of `store`, or `None` when it is not set.
+fn read_key(store: &GitStore, key: &str) -> Result<Option<String>, GitError> {
+    let output = store.output(store.command(["config", "--local", "--get", key]), "config")?;
     match output.status.code() {
         Some(0) => Ok(Some(
             String::from_utf8_lossy(output.stdout.trim_ascii_end()).into_owned(),
@@ -209,11 +251,153 @@ fn read_record(store: &GitStore) -> Result<Option<String>, GitError> {
     }
 }
 
+/// Sets `key` to `value` in the local config of `store`.
+fn write_key(store: &GitStore, key: &str, value: &str) -> Result<(), GitError> {
+    store.git(["config", "--local", key, value]).map(drop)
+}
+
+/// Unsets `key` in the local config of `store`; a key that is not set is left so.
+fn unset_key(store: &GitStore, key: &str) -> Result<(), GitError> {
+    let output = store.output(
+        store.command(["config", "--local", "--unset-all", key]),
+        "config",
+    )?;
+    match output.status.code() {
+        // 5: the key is not set.
+        Some(0 | 5) => Ok(()),
+        _ => Err(super::env::failure("config", &output)),
+    }
+}
+
+/// The repository the store at `store` records, or `None` when it has no record.
+fn read_record(store: &GitStore) -> Result<Option<String>, GitError> {
+    read_key(store, OWNER_KEY)
+}
+
 /// Records `repository` as what `store` holds.
 fn write_record(store: &GitStore, repository: &str) -> Result<(), GitError> {
-    store
-        .git(["config", "--local", OWNER_KEY, repository])
-        .map(drop)
+    write_key(store, OWNER_KEY, repository)
+}
+
+/// Records `repository`'s remote and work branch in its code store `store`, each only when it
+/// differs from what is held; a write that fails is logged, and the store is still served.
+fn write_code_record(store: &GitStore, repository: &ProjectRepository, log: &mut dyn Write) {
+    for (key, value) in [
+        (REMOTE_KEY, repository.remote.as_str()),
+        (WORK_BRANCH_KEY, repository.work_branch.as_str()),
+    ] {
+        let written = read_key(store, key).and_then(|held| {
+            if held.as_deref() == Some(value) {
+                Ok(())
+            } else {
+                write_key(store, key, value)
+            }
+        });
+        if let Err(error) = written {
+            note(
+                log,
+                format_args!(
+                    "the store {} cannot record `{key}` of the code repository `{}`: {error}",
+                    store.path().display(),
+                    repository.repo_key
+                ),
+            );
+        }
+    }
+}
+
+/// The keys of the stores `repos/<key>.git` under `runner_dir`, in no order; displaced stores
+/// and names that are not a repo key followed by `.git` are skipped. A missing `repos/` holds
+/// none, and one that cannot be read is logged and holds none.
+fn store_keys(runner_dir: &Path, log: &mut dyn Write) -> Vec<RepoKey> {
+    let repos = runner_dir.join(crate::exec::store::REPOS_DIR);
+    let entries = match std::fs::read_dir(&repos) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            note(
+                log,
+                format_args!("cannot read {}: {error}", repos.display()),
+            );
+            return Vec::new();
+        }
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let stem = name.to_str()?.strip_suffix(".git")?;
+            RepoKey::new(stem.to_owned()).ok()
+        })
+        .collect()
+}
+
+/// The code stores `runner_dir` holds, each with the remote and work branch it records and the
+/// head of its work branch, sorted by repo key: every `repos/<key>.git` holding a
+/// `mintswarm.remote` record, which [`RepoStores::ensure`] writes only into the code stores of
+/// the latest answer, so a location store of a separate repository is held but never listed.
+/// Stores are opened with the `tool.git` probe result `git`. A missing `repos/` lists none
+/// without running git, and a store that cannot be opened or read is logged to `log` and
+/// skipped.
+pub fn held_code_stores(
+    runner_dir: &Path,
+    git: &ProbeResult,
+    log: &mut dyn Write,
+) -> Vec<HeldCodeStore> {
+    let mut held: Vec<HeldCodeStore> = store_keys(runner_dir, log)
+        .into_iter()
+        .filter_map(|key| {
+            let path = store_path(runner_dir, &key);
+            match held_code_store(&path, key, git) {
+                Ok(store) => store,
+                Err(error) => {
+                    note(
+                        log,
+                        format_args!(
+                            "the store {} is not listed: it cannot be read: {error}",
+                            path.display()
+                        ),
+                    );
+                    None
+                }
+            }
+        })
+        .collect();
+    held.sort_by(|a, b| a.repo_key.cmp(&b.repo_key));
+    held
+}
+
+/// The code store at `path`, keyed `key`, or `None` when it holds no code-store record.
+fn held_code_store(
+    path: &Path,
+    key: RepoKey,
+    git: &ProbeResult,
+) -> Result<Option<HeldCodeStore>, GitError> {
+    let store = GitStore::open(path, git)?;
+    let Some(remote) = read_key(&store, REMOTE_KEY)? else {
+        return Ok(None);
+    };
+    let work_branch = read_key(&store, WORK_BRANCH_KEY)?.unwrap_or_default();
+    let work_branch_head = if work_branch.is_empty() {
+        String::new()
+    } else {
+        let refname = format!("refs/heads/{work_branch}");
+        let output = store.output(
+            store.command(["rev-parse", "--verify", "--quiet", refname.as_str()]),
+            "rev-parse",
+        )?;
+        match output.status.code() {
+            Some(0) => String::from_utf8_lossy(output.stdout.trim_ascii()).into_owned(),
+            Some(1) => String::new(),
+            _ => return Err(super::env::failure("rev-parse", &output)),
+        }
+    };
+    Ok(Some(HeldCodeStore {
+        repo_key: key,
+        remote,
+        work_branch,
+        work_branch_head,
+    }))
 }
 
 /// The first free `<path>.displaced-<n>`, from 1.
@@ -309,7 +493,49 @@ impl RepoStores {
                 set.ensure_location(runner_dir, git, role, location, log);
             }
         }
+        set.clear_code_records(runner_dir, git, log);
         set
+    }
+
+    /// Unsets the code-store record of every `repos/<key>.git` under `runner_dir` that is not a
+    /// code store of this set, logging each store that loses it.
+    fn clear_code_records(&self, runner_dir: &Path, git: &ProbeResult, log: &mut dyn Write) {
+        let code = self.code_stores();
+        for key in store_keys(runner_dir, log) {
+            if code
+                .iter()
+                .any(|store| store.repo_key.as_str().eq_ignore_ascii_case(key.as_str()))
+            {
+                continue;
+            }
+            let path = store_path(runner_dir, &key);
+            let cleared = GitStore::open(&path, git).and_then(|store| {
+                if read_key(&store, REMOTE_KEY)?.is_none() {
+                    return Ok(false);
+                }
+                unset_key(&store, REMOTE_KEY)?;
+                unset_key(&store, WORK_BRANCH_KEY)?;
+                Ok(true)
+            });
+            match cleared {
+                Ok(false) => {}
+                Ok(true) => note(
+                    log,
+                    format_args!(
+                        "the store {} is no longer a code store: its code-store record is cleared",
+                        path.display()
+                    ),
+                ),
+                Err(error) => note(
+                    log,
+                    format_args!(
+                        "the store {} may still be listed as a code store: its code-store record \
+                         cannot be cleared: {error}",
+                        path.display()
+                    ),
+                ),
+            }
+        }
     }
 
     /// The store of one code repository, `identity` its owner record and `identities` those of
@@ -400,6 +626,7 @@ impl RepoStores {
             }
             Err(error) => return Err(unavailable(error, log)),
         };
+        write_code_record(&store, repository, log);
         self.stores.push(Held {
             key,
             repository: identity.to_owned(),
