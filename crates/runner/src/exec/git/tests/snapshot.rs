@@ -6,10 +6,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::vcs::{RefOrId, TreeMode, Vcs, Workspace};
+use mintswarm_domain::vcs::{TreeMode, Vcs, Workspace};
 
 use super::super::{GitError, GitStore, Snapshots, snapshots_path};
-use super::{Fixture, commit_with, fixture_git, run_fixture, text};
+use super::{Fixture, fixture_git, hostile, mktree, run_fixture, text};
 
 /// Every entry under `root`, relative to it, with its metadata, never following a link.
 fn walk(root: &Path) -> Vec<(Vec<u8>, std::fs::Metadata)> {
@@ -198,39 +198,6 @@ fn read_only_snapshot_matches_the_commit() {
         Err(GitError::Unsupported(_))
     ));
     assert!(!other.exists());
-}
-
-/// A root commit of `tree` in the fixture's source, fetched into `store` under
-/// `refs/heads/<branch>`.
-fn hostile(fx: &Fixture, store: &GitStore, branch: &str, tree: &str) -> RevId {
-    let commit = commit_with(&fx.source, tree, &[], b"hostile\n", None, 1_700_001_000);
-    fixture_git(
-        &fx.source,
-        &["update-ref", &format!("refs/heads/{branch}"), &commit.0],
-    );
-    store
-        .fetch(
-            &fx.remote(),
-            &[RefOrId::Ref(format!("refs/heads/{branch}"))],
-            None,
-        )
-        .unwrap();
-    commit
-}
-
-/// A tree of `entries`, each `(mode, type, id, name)`, built with `mktree` in the source.
-fn mktree(fx: &Fixture, entries: &[(&str, &str, &str, &[u8])]) -> String {
-    let mut input = Vec::new();
-    for (mode, kind, id, name) in entries {
-        input.extend_from_slice(format!("{mode} {kind} {id}\t").as_bytes());
-        input.extend_from_slice(name);
-        input.push(0);
-    }
-    text(&run_fixture(
-        super::fixture_command(Some(&fx.source)),
-        &["mktree", "-z", "--missing"],
-        &input,
-    ))
 }
 
 #[test]

@@ -15,6 +15,7 @@ mod shape;
 mod snapshot;
 mod store;
 pub(crate) mod tls;
+mod work_root;
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -328,6 +329,39 @@ pub(super) fn commit_with(
         args.extend(["-p".to_owned(), (*parent).to_owned()]);
     }
     RevId(text(&run_fixture(command, &args, message)))
+}
+
+/// A root commit of `tree` in the fixture's source, fetched into `store` under
+/// `refs/heads/<branch>`.
+pub(super) fn hostile(fx: &Fixture, store: &GitStore, branch: &str, tree: &str) -> RevId {
+    let commit = commit_with(&fx.source, tree, &[], b"hostile\n", None, 1_700_001_000);
+    fixture_git(
+        &fx.source,
+        &["update-ref", &format!("refs/heads/{branch}"), &commit.0],
+    );
+    store
+        .fetch(
+            &fx.remote(),
+            &[RefOrId::Ref(format!("refs/heads/{branch}"))],
+            None,
+        )
+        .unwrap();
+    commit
+}
+
+/// A tree of `entries`, each `(mode, type, id, name)`, built with `mktree` in the source.
+pub(super) fn mktree(fx: &Fixture, entries: &[(&str, &str, &str, &[u8])]) -> String {
+    let mut input = Vec::new();
+    for (mode, kind, id, name) in entries {
+        input.extend_from_slice(format!("{mode} {kind} {id}\t").as_bytes());
+        input.extend_from_slice(name);
+        input.push(0);
+    }
+    text(&run_fixture(
+        fixture_command(Some(&fx.source)),
+        &["mktree", "-z", "--missing"],
+        &input,
+    ))
 }
 
 /// Output as text without its final newline.
