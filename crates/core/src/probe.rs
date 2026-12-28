@@ -213,9 +213,10 @@ pub async fn probe_project<H: ProjectProbeHost>(
     host: &H,
     apps: &[(String, AppRole)],
 ) -> ProbeReport {
-    let _ = apps;
     let mut reads = Reads::new(host);
     let mut report = ProbeReport::default();
-    let _coverage = coverage::coverage(record, &mut reads, &mut report.failures).await;
+    let coverage = coverage::coverage(record, &mut reads, &mut report.failures).await;
+    let heads = documents::location_refs(record, &mut reads, &coverage, &mut report).await;
+    let _documents = documents::documents(record, host, &heads, apps, &mut report).await;
     report
 }
