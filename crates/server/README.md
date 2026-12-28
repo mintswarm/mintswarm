@@ -823,8 +823,8 @@ On a merge it prints `merged #PR at SHA`, then `merge_commit_sha:`, `merged_by:`
 Exit codes:
 
 - `0`: merged, or a dry run passed.
-- `1`: a guard refused, GitHub refused the merge call (the keeper removed from the ruleset's bypass list, the kill switch, among them), or reaching GitHub failed.
-- `2`: a bad argument, an unusable setup file, a refused keeper config or no bee config, a `--base` whose `.mintswarm/config.yaml` cannot be read or does not load, a keeper slug not in its merge.apps, outside `--glossary` an `OWNER/NAME` that the setup names as a source tracker's repository, whose line names the tracker's key (no issue, steer or landing decision record is read from a source tracker), or any other refusal before GitHub is reached. Nothing is minted.
+- `1`: a guard refused, a `--glossary` landing on a source tracker's repository whose `Source:` cites an issue's comment among them (no issue of a source tracker is an approval; a `Source:` on a pull request's comment lands as before), GitHub refused the merge call (the keeper removed from the ruleset's bypass list, the kill switch, among them), or reaching GitHub failed.
+- `2`: a bad argument, an unusable setup file, a refused keeper config or no bee config, a `--base` whose `.mintswarm/config.yaml` cannot be read or does not load, a keeper slug not in its merge.apps, outside `--glossary` an `OWNER/NAME` that the setup names as a source tracker's repository, whose line names the tracker's key (no issue, steer or landing decision record is read from a source tracker; with `--glossary` the `Source:` is read from the pull request's body, so a cited issue comment is refused under `1`), or any other refusal before GitHub is reached. Nothing is minted.
 
 ### Settling a pull request's review threads as the keeper: `tool settle-threads`
 

@@ -8,7 +8,8 @@
 //!   previous path) [`GLOSSARY_FILE`] or under [`GLOSSARY_DIR`];
 //! - its body's first line, trimmed, is [`GLOSSARY_MARKER`], and exactly one line is
 //!   `Source: https://github.com/OWNER/NAME/(issues|pull)/N#issuecomment-ID` naming the
-//!   repository, ignoring ASCII case;
+//!   repository, ignoring ASCII case, and only the `pull` form when the repository is a source
+//!   tracker's locator, whose issues are never an approval;
 //! - that comment exists, was created before the PR, and is either a plan or design approval
 //!   record by the keeper, with the digest line of its kind, or a comment by a person whose
 //!   permission on the repository is admin or maintain. No permission is read for a keeper
@@ -101,8 +102,9 @@ pub(crate) fn check_opening(
 
 /// The comment id the line cites when it is
 /// `Source: https://github.com/OWNER/NAME/(issues|pull)/N#issuecomment-ID` with `OWNER/NAME`
-/// equal to `repo` ignoring ASCII case, and trailing whitespace only.
-fn source_of(line: &str, repo: &str) -> Option<u64> {
+/// equal to `repo` ignoring ASCII case, and trailing whitespace only; the `issues` form only
+/// when `issues` is true.
+fn source_of(line: &str, repo: &str, issues: bool) -> Option<u64> {
     let rest = line.strip_prefix("Source: https://github.com/")?;
     let cited = rest.get(..repo.len())?;
     if !cited.eq_ignore_ascii_case(repo) {
@@ -111,6 +113,7 @@ fn source_of(line: &str, repo: &str) -> Option<u64> {
     let rest = rest.get(repo.len()..)?;
     let rest = rest
         .strip_prefix("/issues/")
+        .filter(|_| issues)
         .or_else(|| rest.strip_prefix("/pull/"))?;
     let (number, rest) = rest.split_once('#')?;
     if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -124,22 +127,33 @@ fn source_of(line: &str, repo: &str) -> Option<u64> {
 }
 
 /// The one source comment glossary PR `pull` cites, or `None`, recording
-/// [`Reason::SourceNotSingle`], when it cites none or more than one of `repo`.
-pub(crate) fn source_id(pull: &PullDetail, repo: &str, reasons: &mut Reasons) -> Option<u64> {
-    let sources: Vec<u64> = pull
-        .body
-        .lines()
-        .filter_map(|line| source_of(line, repo))
+/// [`Reason::SourceNotSingle`], when it cites none or more than one of `repo`. Without
+/// `issue_sources`, for a `repo` that is a source tracker's locator, a comment on an issue is
+/// not cited, and a body that cites one is refused saying so.
+pub(crate) fn source_id(
+    pull: &PullDetail,
+    repo: &str,
+    issue_sources: bool,
+    reasons: &mut Reasons,
+) -> Option<u64> {
+    let lines = || pull.body.lines();
+    let sources: Vec<u64> = lines()
+        .filter_map(|line| source_of(line, repo, issue_sources))
         .collect();
     if let [one] = sources.as_slice() {
-        Some(*one)
-    } else {
-        reasons.refuse(
-            Reason::SourceNotSingle,
-            "the PR body does not cite exactly one Source: comment of this repository",
-        );
-        None
+        return Some(*one);
     }
+    let cites_issue = !issue_sources && lines().any(|line| source_of(line, repo, true).is_some());
+    reasons.refuse(
+        Reason::SourceNotSingle,
+        if cites_issue {
+            "the PR body cites an issue's comment of this repository, which is a source \
+             tracker's: no issue of a source tracker is an approval"
+        } else {
+            "the PR body does not cite exactly one Source: comment of this repository"
+        },
+    );
+    None
 }
 
 /// Whether `comment` is a plan or design approval record by the keeper: its first line names
@@ -248,14 +262,12 @@ mod tests {
     fn a_source_line_names_a_comment_of_the_repository_only() {
         let repo = "acme/widgets";
         let cited = "Source: https://github.com/Acme/Widgets/issues/12#issuecomment-345  ";
-        assert_eq!(source_of(cited, repo), Some(345));
-        assert_eq!(
-            source_of(
-                "Source: https://github.com/acme/widgets/pull/9#issuecomment-7",
-                repo
-            ),
-            Some(7)
-        );
+        assert_eq!(source_of(cited, repo, true), Some(345));
+        let on_pull = "Source: https://github.com/acme/widgets/pull/9#issuecomment-7";
+        assert_eq!(source_of(on_pull, repo, true), Some(7));
+        // Without issue sources, only the pull request form is cited.
+        assert_eq!(source_of(cited, repo, false), None);
+        assert_eq!(source_of(on_pull, repo, false), Some(7));
         for line in [
             "Source: https://github.com/acme/gadgets/issues/12#issuecomment-345",
             "Source: https://github.com/acme/widgets/issues/12#issuecomment-",
@@ -264,7 +276,7 @@ mod tests {
             " Source: https://github.com/acme/widgets/issues/12#issuecomment-1",
             "Source: https://github.com/acme/widgets/issues/12#issuecomment-1x",
         ] {
-            assert_eq!(source_of(line, repo), None, "{line}");
+            assert_eq!(source_of(line, repo, true), None, "{line}");
         }
     }
 

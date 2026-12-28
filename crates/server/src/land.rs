@@ -45,7 +45,10 @@
 //! revision or no usable config, a keeper slug not in merge.apps, with `--judged` a config that
 //! gives no judged landing policy, outside `--glossary` a `--repo` that the setup names as a
 //! source tracker's repository (no issue, steer or landing decision record is read from a source
-//! tracker), and any other refusal before GitHub is reached. No token is
+//! tracker), and any other refusal before GitHub is reached. With `--glossary` on such a
+//! `--repo`, a `Source:` that cites an issue's comment is refused by the land operation's guard,
+//! exit 1 with nothing merged, since the source is read from the PR's body; a `Source:` on a
+//! pull request's comment lands as before. No token is
 //! ever printed.
 
 use std::ffi::OsString;
@@ -418,7 +421,7 @@ async fn act(
     if !request.retry_delay.is_finite() || request.retry_delay < 0.0 {
         return Err(CommandError::Delay);
     }
-    let setup = repository_setup(request, !request.glossary)?;
+    let (setup, on_source) = repository_setup(request)?;
     let required_ci = setup.required_ci();
     let work_branch = setup.work_branch;
     let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
@@ -480,7 +483,9 @@ async fn act(
             address: &request.address,
             review: &request.review,
         },
-        None => Mode::Glossary,
+        None => Mode::Glossary {
+            issue_sources: !on_source,
+        },
     };
     let land_request = LandRequest {
         repo: &request.repo,
@@ -512,10 +517,11 @@ async fn act(
 }
 
 /// The setup of `--repo` in the setup file, with its work branch and required CI checks, the
-/// repository compared ignoring ASCII case. When `reads_issue`, a `--repo` that is the locator
-/// of one of the record's GitHub source trackers, compared ignoring ASCII case, is refused: a
-/// source tracker's issues, steers and landing decision records are never read.
-fn repository_setup(request: &Request, reads_issue: bool) -> Result<ProjectSetup, CommandError> {
+/// repository compared ignoring ASCII case, and whether `--repo` is the locator of one of the
+/// record's GitHub source trackers, compared ignoring ASCII case. Outside `--glossary` such a
+/// `--repo` is refused: a source tracker's issues, steers and landing decision records are
+/// never read. With `--glossary` the land operation then takes no source on an issue.
+fn repository_setup(request: &Request) -> Result<(ProjectSetup, bool), CommandError> {
     let path = &request.setup;
     let text = std::fs::read_to_string(path).map_err(|source| CommandError::ReadSetup {
         path: path.clone(),
@@ -531,12 +537,13 @@ fn repository_setup(request: &Request, reads_issue: bool) -> Result<ProjectSetup
             path: path.clone(),
             source,
         })?;
-    if reads_issue
-        && let Some(source) = record.trackers().iter().find(|tracker| {
-            tracker.role == TrackerRole::Source
-                && tracker.kind == Host::Github
-                && tracker.locator.eq_ignore_ascii_case(&request.repo)
-        })
+    let source = record.trackers().iter().find(|tracker| {
+        tracker.role == TrackerRole::Source
+            && tracker.kind == Host::Github
+            && tracker.locator.eq_ignore_ascii_case(&request.repo)
+    });
+    if let Some(source) = source
+        && !request.glossary
     {
         return Err(CommandError::SourceTracker {
             path: path.clone(),
@@ -548,7 +555,7 @@ fn repository_setup(request: &Request, reads_issue: bool) -> Result<ProjectSetup
         .repositories()
         .iter()
         .find(|repository| repository.repository.eq_ignore_ascii_case(&request.repo))
-        .map(|repository| repository.setup.clone())
+        .map(|repository| (repository.setup.clone(), source.is_some()))
         .ok_or_else(|| CommandError::NoRepository {
             path: path.clone(),
             repo: request.repo.clone(),
