@@ -110,11 +110,6 @@ impl<T> TrackerHandles<T> {
         Some(SourceTracker::new(handle))
     }
 
-    /// The role of the tracker `key`, when the record names it.
-    pub fn role(&self, key: &TrackerKey) -> Option<TrackerRole> {
-        self.entries.get(key).map(|entry| entry.role)
-    }
-
     /// The key of the tracker on `host` at `locator`, such as `owner/name`, ignoring ASCII case.
     pub fn key_for(&self, host: Host, locator: &str) -> Option<&TrackerKey> {
         self.entries
