@@ -78,8 +78,8 @@ pub(crate) mod item_events;
 pub mod job_changed;
 mod job_log_follower;
 pub mod link_changed;
-mod memory;
 mod membership;
+mod memory;
 pub mod merge_refused;
 pub(crate) mod postgres;
 pub mod role_changed;
@@ -111,11 +111,11 @@ pub use postgres::{
     LOCK_IDLE_DEFAULT, LOCK_WAIT_DEFAULT, PRUNE_CHUNK_DEFAULT, PgWatchLog, PgWatchLogError,
     WATCH_LOG_LOCK_KEY,
 };
+pub use role_changed::ROLE_CHANGED_KIND;
 pub use service::{
     GRPC_KEEPALIVE, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, PROTOCOL_MINOR, PRUNE_INTERVAL,
     WatchService, follow_head, prune_periodically, serve_grpc,
 };
-pub use role_changed::ROLE_CHANGED_KIND;
 pub use store::{AppendOutcome, Gap, Page, Pruned, StoreFailure, WatchLog};
 pub use subscribe::{
     HEARTBEAT_DEFAULT_SECONDS, HEARTBEAT_MIN_SECONDS, SESSION_RECHECK_INTERVAL,

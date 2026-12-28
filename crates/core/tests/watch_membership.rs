@@ -147,7 +147,10 @@ fn other_events_actions_and_missing_fields_change_nothing() {
         .expect("organization is an object")
         .remove("login");
     let cases: Vec<(&str, Value)> = vec![
-        ("organization", with_action(removal.clone(), "member_invited")),
+        (
+            "organization",
+            with_action(removal.clone(), "member_invited"),
+        ),
         ("organization", with_action(removal.clone(), "renamed")),
         ("organization", with_action(removal.clone(), "deleted")),
         ("organization", no_user),
@@ -156,13 +159,19 @@ fn other_events_actions_and_missing_fields_change_nothing() {
         ("team", with_action(team.clone(), "created")),
         (
             "team",
-            without(with_action(team.clone(), "added_to_repository"), "repository"),
+            without(
+                with_action(team.clone(), "added_to_repository"),
+                "repository",
+            ),
         ),
         ("team", without(without(team, "repository"), "organization")),
         ("member", without(fixture("member.edited"), "repository")),
         ("member", without(fixture("member.edited"), "member")),
         ("member", with_action(fixture("member.edited"), "invited")),
-        ("membership", without(fixture("membership.removed"), "member")),
+        (
+            "membership",
+            without(fixture("membership.removed"), "member"),
+        ),
         ("issues", fixture("issues.labeled")),
         ("installation", removal),
     ];
@@ -192,7 +201,10 @@ fn role_changed_names_only_its_repository() {
         event.summary,
         "availability.role_changed placeholder-org/widgets"
     );
-    assert!(matches!(event.body, Some(watch_event::Body::RoleChanged(_))));
+    assert!(matches!(
+        event.body,
+        Some(watch_event::Body::RoleChanged(_))
+    ));
 }
 
 /// `body` of `event` normalised with no trust and no routes.
@@ -208,7 +220,11 @@ fn normalised(event: &str, body: Vec<u8>) -> mintswarm_core::watch::Normalised {
 fn item_changed_follows_labels_assignees_and_state() {
     let cases = [
         ("issues", "issues.labeled", ItemKind::Issue),
-        ("pull_request", "pull_request.assigned", ItemKind::PullRequest),
+        (
+            "pull_request",
+            "pull_request.assigned",
+            ItemKind::PullRequest,
+        ),
         ("pull_request", "pull_request.closed", ItemKind::PullRequest),
     ];
     for (event, name, kind) in cases {
@@ -234,7 +250,10 @@ fn item_changed_follows_labels_assignees_and_state() {
             changed.actor.map(|actor| actor.class),
             Some(i32::from(ActorClass::Plane))
         );
-        assert!(matches!(changed.body, Some(watch_event::Body::ItemChanged(_))));
+        assert!(matches!(
+            changed.body,
+            Some(watch_event::Body::ItemChanged(_))
+        ));
     }
 }
 

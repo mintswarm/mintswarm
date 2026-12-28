@@ -16,11 +16,11 @@ use mintswarm_config::Trust;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
-    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AVAILABILITY_ITEM_CHANGED_KIND, AppendOutcome,
-    Cursor, Filter, Ingest, IngestError, InstallationChanges, MembershipChange,
-    MembershipChanged, MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned,
-    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked,
-    follow_head, installation_change,
+    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AVAILABILITY_ITEM_CHANGED_KIND, AppendOutcome, Cursor,
+    Filter, Ingest, IngestError, InstallationChanges, MembershipChange, MembershipChanged,
+    MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned, Retention, Senders,
+    StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked, follow_head,
+    installation_change,
 };
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::tracker::Login;
@@ -1278,7 +1278,11 @@ fn item_changes() -> Filter {
 async fn an_item_change_appends_its_availability_item_changed_and_moves_the_head() {
     let cases = [
         ("issues", "issues.labeled", ItemKind::Issue),
-        ("pull_request", "pull_request.assigned", ItemKind::PullRequest),
+        (
+            "pull_request",
+            "pull_request.assigned",
+            ItemKind::PullRequest,
+        ),
         ("pull_request", "pull_request.closed", ItemKind::PullRequest),
     ];
     for (event, name, kind) in cases {

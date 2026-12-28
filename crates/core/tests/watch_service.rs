@@ -15,9 +15,8 @@ use mintswarm_core::watch::{
     HEARTBEAT_DEFAULT_SECONDS, HEARTBEAT_MIN_SECONDS, ITEM_CHANGED_KIND, JOB_CHANGED_KIND,
     LINK_CHANGED_KIND, LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, MERGE_REFUSED_KIND, MemoryWatchLog,
     PROTOCOL_MINOR, PRUNE_INTERVAL, PULL_CHANGED_KIND, Page, Pruned, ROLE_CHANGED_KIND, Retention,
-    SUBSCRIBE_STREAMS_MAX,
-    SUBSCRIBE_UNREAD_TIMEOUT, WEBHOOK_KIND, WatchError, WatchLog, WatchService, appender,
-    link_changed, merge_refused, prune_periodically, serve_grpc, untrusted,
+    SUBSCRIBE_STREAMS_MAX, SUBSCRIBE_UNREAD_TIMEOUT, WEBHOOK_KIND, WatchError, WatchLog,
+    WatchService, appender, link_changed, merge_refused, prune_periodically, serve_grpc, untrusted,
 };
 use mintswarm_domain::ids::{IdentityId, IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::Login;

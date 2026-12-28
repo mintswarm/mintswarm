@@ -20,9 +20,7 @@ use mintswarm_core::ext::PgTx;
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{MembershipChange, ROLE_CHANGED_KIND, membership_change};
-use mintswarm_domain::auth::{
-    ClientKindName, GitHubSessionFacts, Identity, Session, TokenHash,
-};
+use mintswarm_domain::auth::{ClientKindName, GitHubSessionFacts, Identity, Session, TokenHash};
 use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId, SessionId};
 use mintswarm_domain::tracker::RepoRole;
 use mintswarm_proto::watch::v1::WatchEvent;
@@ -118,7 +116,12 @@ async fn setup() -> World {
         .expect("the identity is stored");
     }
     for (id, identity, user, organisation) in [
-        ("org-admitted", "identity-1", PERSON, Some("Placeholder-Org")),
+        (
+            "org-admitted",
+            "identity-1",
+            PERSON,
+            Some("Placeholder-Org"),
+        ),
         ("other-org", "identity-1", PERSON, Some("other-org")),
         ("login-list", "identity-1", PERSON, None),
         ("role", "identity-1", PERSON, None),
@@ -250,7 +253,9 @@ impl World {
 fn all_but(user: i64, repositories: &[&str]) -> Vec<(String, i64)> {
     all_entries()
         .into_iter()
-        .filter(|(repository, owner)| !(*owner == user && repositories.contains(&repository.as_str())))
+        .filter(|(repository, owner)| {
+            !(*owner == user && repositories.contains(&repository.as_str()))
+        })
         .collect()
 }
 

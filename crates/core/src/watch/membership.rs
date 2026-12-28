@@ -61,11 +61,19 @@ pub fn membership_change(event: &str, payload: &Value) -> Option<MembershipChang
     match (event, action) {
         ("organization", "member_removed") => Some(MembershipChange::OrganisationRemoval {
             organisation: organisation(payload)?,
-            user: payload.get("membership")?.get("user")?.get("id")?.as_u64()?,
+            user: payload
+                .get("membership")?
+                .get("user")?
+                .get("id")?
+                .as_u64()?,
         }),
         ("organization", "member_added") => Some(MembershipChange::OrganisationMember {
             organisation: organisation(payload)?,
-            user: payload.get("membership")?.get("user")?.get("id")?.as_u64()?,
+            user: payload
+                .get("membership")?
+                .get("user")?
+                .get("id")?
+                .as_u64()?,
         }),
         ("membership", "added" | "removed") => Some(MembershipChange::OrganisationMember {
             organisation: organisation(payload)?,

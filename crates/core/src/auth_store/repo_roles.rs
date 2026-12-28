@@ -31,8 +31,7 @@ const INVALIDATE: &str =
     "DELETE FROM mintswarm.repo_roles WHERE repository = $1::text AND github_user = $2::bigint";
 
 /// Deletes the entries of user `$1` on the repositories `$2`.
-const DROP_FOR_USER: &str =
-    "DELETE FROM mintswarm.repo_roles WHERE github_user = $1::bigint AND repository = ANY($2::text[])";
+const DROP_FOR_USER: &str = "DELETE FROM mintswarm.repo_roles WHERE github_user = $1::bigint AND repository = ANY($2::text[])";
 
 /// Deletes every entry of the repositories `$1`.
 const DROP_REPOSITORIES: &str =
@@ -110,10 +109,7 @@ pub async fn drop_for_user(
 
 /// Deletes every entry of `repositories`, each in ASCII lower case, whoever its user, and gives
 /// how many it deleted.
-pub async fn drop_repositories(
-    tx: &PgTx,
-    repositories: &[String],
-) -> Result<u64, AuthStoreError> {
+pub async fn drop_repositories(tx: &PgTx, repositories: &[String]) -> Result<u64, AuthStoreError> {
     Ok(tx
         .limited()
         .execute(DROP_REPOSITORIES, &[&lowered(repositories)])

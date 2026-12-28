@@ -169,17 +169,26 @@ impl MembershipChanges {
     fn plan(&self, change: &MembershipChange) -> Option<Plan> {
         let user = |user: u64| i64::try_from(user).ok().map(GitHubUserId);
         Some(match change {
-            MembershipChange::OrganisationRemoval { organisation, user: id } => Plan::User {
+            MembershipChange::OrganisationRemoval {
+                organisation,
+                user: id,
+            } => Plan::User {
                 user: user(*id)?,
                 revoke: Some(organisation.clone()),
                 repositories: self.owned_by(organisation),
             },
-            MembershipChange::OrganisationMember { organisation, user: id } => Plan::User {
+            MembershipChange::OrganisationMember {
+                organisation,
+                user: id,
+            } => Plan::User {
                 user: user(*id)?,
                 revoke: None,
                 repositories: self.owned_by(organisation),
             },
-            MembershipChange::Collaborator { repository, user: id } => Plan::User {
+            MembershipChange::Collaborator {
+                repository,
+                user: id,
+            } => Plan::User {
                 user: user(*id)?,
                 revoke: None,
                 repositories: self.served_as(repository),

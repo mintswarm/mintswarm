@@ -47,8 +47,14 @@ pub(crate) async fn append(
     repository: &str,
     at: SystemTime,
 ) -> Result<(), AuthStoreError> {
-    append_locked(tx.limited().client(), event(repository), Vec::new(), None, at)
-        .await
-        .map_err(AuthStoreError::WatchLog)?;
+    append_locked(
+        tx.limited().client(),
+        event(repository),
+        Vec::new(),
+        None,
+        at,
+    )
+    .await
+    .map_err(AuthStoreError::WatchLog)?;
     Ok(())
 }
