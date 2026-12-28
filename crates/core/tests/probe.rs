@@ -1010,3 +1010,33 @@ async fn settings_on_work_branch_is_accepted() {
     assert_eq!(report.warnings, []);
     assert!(report.passed());
 }
+
+#[tokio::test]
+async fn two_broken_repository_files_get_one_entry_each() {
+    let record = build(base_parts(&[REPO, GADGETS]));
+    let host = serve_passing(&record);
+    for repository in record.repositories() {
+        put_definition(
+            &host,
+            &record,
+            &format!("repositories/{}.yaml", repository.repo_key),
+            "components: [\n",
+        );
+    }
+    let report = probe(&record, &host).await;
+    assert_eq!(
+        report.failures,
+        [
+            ProbeFailure::DocumentNotLoaded {
+                location: Some(LocationKind::Definitions),
+                document: "repositories/acme--widgets.yaml".to_owned(),
+                class: "invalid_config",
+            },
+            ProbeFailure::DocumentNotLoaded {
+                location: Some(LocationKind::Definitions),
+                document: "repositories/acme--gadgets.yaml".to_owned(),
+                class: "invalid_config",
+            },
+        ]
+    );
+}

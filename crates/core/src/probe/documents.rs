@@ -12,8 +12,10 @@
 //! - **The full load.** One [`load_project_config`] follows. A missing document a presence read
 //!   already reported adds nothing, a duplicate component is
 //!   [`ProbeFailure::DuplicateComponent`], and every other error
-//!   [`ProbeFailure::DocumentNotLoaded`]. A mapping that does not load and that no entry names
-//!   gets its own [`ProbeFailure::DocumentNotLoaded`], so a broken mapping is never silent.
+//!   [`ProbeFailure::DocumentNotLoaded`]. A repository file or a mapping whose presence read
+//!   failed, and whose document no entry names after the full load, gets its own
+//!   [`ProbeFailure::DocumentNotLoaded`], so a broken one is never silent when the full load
+//!   stops earlier.
 //! - **On a load that passes**, each code repository without its repository settings document
 //!   fails, and each App role an action names that resolves to nothing is a warning. On a failed
 //!   load, those checks and the components' label expansion are listed as not run.
@@ -191,17 +193,23 @@ pub(super) async fn documents<H: ProjectProbeHost>(
 ) -> Documents {
     let locations = HostedLocations::new(host);
     let mut reported: Vec<String> = Vec::new();
+    let mut unloaded_files: Vec<ProjectConfigError> = Vec::new();
     match &heads.definitions {
         Some(head) => {
             for repository in record.repositories() {
                 let read = load_formatters(&locations, record, head, &repository.repo_key).await;
                 let document = repository_document(&repository.repo_key);
-                if matches!(&read, Err(ProjectConfigError::Missing { document: missing, .. }) if *missing == document)
-                {
-                    report.failures.push(ProbeFailure::MissingRepositoryFile {
-                        repo_key: repository.repo_key.clone(),
-                    });
-                    reported.push(document);
+                match read {
+                    Err(ProjectConfigError::Missing {
+                        document: missing, ..
+                    }) if missing == document => {
+                        report.failures.push(ProbeFailure::MissingRepositoryFile {
+                            repo_key: repository.repo_key.clone(),
+                        });
+                        reported.push(document);
+                    }
+                    Err(error) => unloaded_files.push(error),
+                    Ok(_) => {}
                 }
             }
         }
@@ -331,10 +339,14 @@ pub(super) async fn documents<H: ProjectProbeHost>(
             report.not_run.extend(after_load(&reason));
         }
     }
-    for (_, state) in &documents.mappings {
-        let MappingState::NotLoaded(error) = state else {
-            continue;
-        };
+    let unloaded_mappings = documents
+        .mappings
+        .iter()
+        .filter_map(|(_, state)| match state {
+            MappingState::NotLoaded(error) => Some(error),
+            _ => None,
+        });
+    for error in unloaded_files.iter().chain(unloaded_mappings) {
         let failure = not_loaded(error);
         let ProbeFailure::DocumentNotLoaded { document, .. } = &failure else {
             continue;
