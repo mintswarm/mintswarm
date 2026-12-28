@@ -2,7 +2,7 @@
 //! parts of pipeline time, landing per item kind, and the tree roll-up.
 
 use mintswarm_rules::metrics::By;
-use mintswarm_rules::metrics::figure::{MISSING_KEY, NEVER_RECORDED, NO_PICKUP, NO_ROOT};
+use mintswarm_rules::metrics::figure::{MISSING_KEY, NEVER_RECORDED, NO_PICKUP};
 
 use super::support::{
     at, created, key, link, of_kind, picked_up, report_of, root, row, spanning, stage_run, wait,
@@ -51,9 +51,27 @@ fn blocked_runs_to_the_blockers_end_or_the_links_removal() {
     assert_eq!(blocked(3), Some(6.0 * HOUR), "to the earlier removal");
     assert_eq!(blocked(7), Some(2.0 * HOUR), "a removed rootless blocker");
     assert_eq!(blocked(9), Some(0.0), "no blockers");
-    let rootless = &row(&report, &key(5), "blocked").value;
-    assert_eq!(rootless.value, None);
-    assert_eq!(rootless.coverage.gaps[NO_ROOT], 1);
+    assert_eq!(
+        blocked(5),
+        Some(4.0 * 24.0 * HOUR),
+        "a rootless blocker still linked blocks until the landing"
+    );
+}
+
+#[test]
+fn a_blocker_closing_after_the_landing_blocks_only_until_the_landing() {
+    let report = report_of(
+        vec![
+            landed(1, "2026-12-02T00:00:00Z"),
+            link(1, "blocked_by", 2, "added", "2026-12-01T01:00:00Z"),
+            root(2, "closed", "2026-12-10T00:00:00Z", None),
+            picked_up(1, "2026-12-01T06:00:00Z"),
+        ],
+        By::Item,
+    );
+    let figure = |name| row(&report, &key(1), name).value.value;
+    assert_eq!(figure("blocked"), Some(24.0 * HOUR), "creation to landing");
+    assert_eq!(figure("waiting_to_start"), Some(0.0));
 }
 
 #[test]

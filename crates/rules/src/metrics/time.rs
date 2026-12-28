@@ -16,7 +16,7 @@ use mintswarm_domain::facts::catalogue::{LinkKind, LinkOp, WaitKind};
 use mintswarm_domain::facts::ids::ItemKey;
 use mintswarm_domain::facts::{Fact, RootFact, kinds};
 
-use super::figure::{Contribution, MISSING_KEY, NO_PICKUP, NO_ROOT, Shape};
+use super::figure::{Contribution, MISSING_KEY, NO_PICKUP, Shape};
 use super::items::{Status, items};
 use super::window::Attribution;
 use super::{Definition, Ledger, landed_roots, stage_runs};
@@ -112,16 +112,17 @@ fn pickups(ledger: &Ledger) -> HashMap<&ItemKey, &Fact> {
         .collect()
 }
 
-/// What an item's blockers come to: when the last stopped blocking it, never before
-/// `creation`, with the facts that rest on, or `no_root` for a blocker still linked that has
-/// no root.
+/// When an item's blockers last stopped blocking it, between its `creation` and its
+/// `landing`, with the facts it rests on. A blocker blocks until its root's end, or the
+/// link's removal when that is earlier, and never past the item's landing, so a blocker still
+/// linked and without a root blocks until the landing.
 fn unblocked<'a>(
     key: &ItemKey,
-    creation: u64,
+    (creation, landing): (u64, u64),
     blockers: &HashMap<&ItemKey, Vec<Link<'a>>>,
     roots: &HashMap<&ItemKey, (&'a Fact, &'a RootFact<kinds::ItemRoot>)>,
-) -> (Result<u64, &'static str>, Vec<&'a Fact>) {
-    let mut latest = Ok(creation);
+) -> (u64, Vec<&'a Fact>) {
+    let mut latest = creation;
     let mut also = Vec::new();
     for link in blockers.get(key).into_iter().flatten() {
         also.extend(link.facts.iter().copied());
@@ -129,18 +130,13 @@ fn unblocked<'a>(
         if let Some((fact, _)) = root {
             also.push(*fact);
         }
-        let end = match (root.map(|(_, r)| r.end), link.removed) {
-            (Some(end), Some(removed)) => Ok(end.min(removed)),
-            (Some(end), None) => Ok(end),
-            (None, Some(removed)) => Ok(removed),
-            (None, None) => Err(NO_ROOT),
-        };
-        latest = match (latest, end) {
-            (Ok(a), Ok(b)) => Ok(a.max(b)),
-            (Err(gap), _) | (_, Err(gap)) => Err(gap),
-        };
+        let end = [root.map(|(_, r)| r.end), link.removed]
+            .into_iter()
+            .flatten()
+            .fold(landing, u64::min);
+        latest = latest.max(end);
     }
-    (latest, also)
+    (latest.min(landing.max(creation)), also)
 }
 
 /// `blocked`: how long a landed item waited on its blockers.
@@ -148,8 +144,9 @@ fn unblocked<'a>(
 /// - **Definition:** the mean, over the landed items, of the time from the item's creation,
 ///   its root's start, to the latest end of its blockers, at least 0 and 0 with none. A
 ///   blocker is the target of a `link_changed` of kind `blocked_by` from the item; it blocks
-///   until its root's end, landed or closed, or until the link's removal when that is earlier.
-///   A blocker still linked without a root leaves the item unknown, with the gap `no_root`.
+///   until its root's end, landed or closed, or until the link's removal when that is earlier,
+///   and never past the item's own landing: a blocker that closes after the item landed, or is
+///   still linked and without a root, blocks until the landing.
 /// - **Numerator:** the sum of those times, in seconds.
 /// - **Denominator:** the landed items.
 /// - **Attribution:** each item at its landing, its root's end.
@@ -182,10 +179,11 @@ impl Definition for Blocked {
         landed_roots(ledger)
             .into_iter()
             .map(|(fact, root)| {
-                let (end, also) = unblocked(root.item.key(), root.start, &blockers, &roots);
+                let (end, also) =
+                    unblocked(root.item.key(), (root.start, root.end), &blockers, &roots);
                 Contribution {
                     also,
-                    ..Contribution::one(fact, end.map(|end| seconds(end - root.start)))
+                    ..Contribution::one(fact, Ok(seconds(end - root.start)))
                 }
             })
             .collect()
@@ -196,8 +194,8 @@ impl Definition for Blocked {
 ///
 /// - **Definition:** the mean, over the landed items, of the time from the later of the item's
 ///   creation and the end of its last blocker, as `blocked` reads them, to its `picked_up`, at
-///   least 0. An item without a `picked_up` is unknown, with the gap `no_pickup`, and one with
-///   a rootless blocker still linked, with the gap `no_root`.
+///   least 0; a blocker's end is capped at the item's landing, as `blocked` caps it. An item
+///   without a `picked_up` is unknown, with the gap `no_pickup`.
 /// - **Numerator:** the sum of those times, in seconds.
 /// - **Denominator:** the landed items.
 /// - **Attribution:** each item at its landing, its root's end.
@@ -232,14 +230,12 @@ impl Definition for WaitingToStart {
             .into_iter()
             .map(|(fact, root)| {
                 let key = root.item.key();
-                let (start, mut also) = unblocked(key, root.start, &blockers, &roots);
+                let (start, mut also) = unblocked(key, (root.start, root.end), &blockers, &roots);
                 let pickup = pickups.get(key).copied();
                 also.extend(pickup);
                 let numerator = match pickup {
                     None => Err(NO_PICKUP),
-                    Some(pickup) => {
-                        start.map(|start| seconds(pickup.instant().saturating_sub(start)))
-                    }
+                    Some(pickup) => Ok(seconds(pickup.instant().saturating_sub(start))),
                 };
                 Contribution {
                     also,

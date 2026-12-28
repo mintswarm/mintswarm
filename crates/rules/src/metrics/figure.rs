@@ -15,9 +15,6 @@ pub const NEVER_RECORDED: &str = "never_recorded";
 /// The gap of a contribution whose fact lacks the optional key the figure reads.
 pub const MISSING_KEY: &str = "missing_key";
 
-/// The gap of a time figure whose item depends on an item that has no root yet.
-pub const NO_ROOT: &str = "no_root";
-
 /// The gap of a time figure whose item has no `picked_up` fact.
 pub const NO_PICKUP: &str = "no_pickup";
 
