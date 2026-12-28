@@ -234,6 +234,21 @@ async fn two_issues_carrying_the_key_fail_with_no_create() {
 }
 
 #[tokio::test]
+async fn a_listing_that_cannot_be_read_fails_the_lookup_with_no_create() {
+    let responder = Responder::start().await;
+    responder.reply(200, r#"{"not": "a page"}"#);
+    let ids = StubIds::new(&[("Effort", 11)]);
+    let error = file(&filing_on(&responder), &ids, &[], None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, FilingError::Lookup { key: found, .. } if found == &key()),
+        "{error:?}"
+    );
+    assert_eq!(creates(&responder.requests()), 0);
+}
+
+#[tokio::test]
 async fn a_body_holding_a_key_marker_is_refused_before_any_request() {
     let responder = Responder::start().await;
     let key = key();

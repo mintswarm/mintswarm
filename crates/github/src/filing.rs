@@ -195,7 +195,8 @@ impl fmt::Display for FilingError {
                 if matches!(source, WriteError::Unexpected { .. }) {
                     write!(
                         f,
-                        "; a listing of more than {} pages needs a later since",
+                        "; a page of the listing is not the expected JSON, or the listing is \
+                         longer than {} pages, which a later since trims",
                         crate::reads::MAX_PAGES
                     )?;
                 }
