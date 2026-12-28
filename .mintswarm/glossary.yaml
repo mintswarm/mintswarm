@@ -4433,3 +4433,13 @@ terms:
     kind: "project"
     see: ["tracker", "source handle"]
     refs: ["docs/architecture/project-trackers.md#roles-and-targets"]
+
+  - term: "admission settings"
+    definition: >-
+      What a project's admission is judged by: its intake trust, issue kinds, de-admission
+      grace, state and short-title locations and component label pattern, read at its settings
+      commit, and its component names, read at its definitions commit.
+    kind: "project"
+    see: ["admission", "intake trust", "settings-only read", "definitions-only read"]
+    refs: ["crates/core/src/watch/trust.rs"]
+    symbols: ["AdmissionSettings", "ProjectAdmission"]
