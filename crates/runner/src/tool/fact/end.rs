@@ -21,8 +21,11 @@
 //! 5. without a started record, takes the item from `<outcome dir>/../inputs/issue.md`, its
 //!    `- **Issue:** #N`, `- **Kind:** K` and `- **Components:** A, B` lines, and the tracker
 //!    host and repository from `git -C <worktree> remote get-url origin`, in https or ssh form;
-//! 6. builds the spans with [`run_facts::build`], by the rules its docs give, and encodes every
-//!    one with [`otlp::encode_line`] before writing any;
+//! 6. builds the spans with [`run_facts::build`], by the rules its docs give, as `live` from
+//!    `tool` with the outcome and no label, and encodes every one with [`otlp::encode_line`]
+//!    before writing any. Without a started record the stage comes from the agent type, which
+//!    [`run_facts::stage_of`] reads as `msw-<stage>` or, for a per-job agent,
+//!    `msw-job-<job>--<stage>`;
 //! 7. appends each line through [`journal::append`], prints the run span's id with a newline and
 //!    exits 0.
 //!
@@ -156,7 +159,11 @@ fn end(
     let transcript_path = find_transcript(context, &args.run)?;
     let transcript = fs::read_to_string(&transcript_path)
         .map_err(|e| Unusable::new(format!("{}: {e}", transcript_path.display())))?;
-    let (agent_type, meta_model) = read_meta(&transcript_path.with_extension("meta.json"));
+    let Meta {
+        agent_type,
+        model: meta_model,
+        ..
+    } = read_meta(&transcript_path.with_extension("meta.json"));
     let started = find_started(&dir, &args.run, stderr)?;
     let outcome_text = fs::read_to_string(&args.outcome)
         .map_err(|e| Unusable::new(format!("{}: {e}", args.outcome.display())))?;
@@ -177,7 +184,9 @@ fn end(
         fallback_item,
         agent_type,
         meta_model,
-        outcome,
+        outcome: Some(outcome),
+        reconstructed: false,
+        label: None,
         rules: &rules,
     };
     let facts = run_facts::build(&harvest(&transcript), &inputs)
@@ -196,8 +205,8 @@ fn end(
         .unwrap_or_default())
 }
 
-/// The directories under `dir`, or none when it cannot be listed.
-fn subdirectories(dir: &Path) -> Vec<PathBuf> {
+/// The directories under `dir`, sorted, or none when it cannot be listed.
+pub(super) fn subdirectories(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -210,17 +219,21 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The transcript root: `CLAUDE_CONFIG_DIR` when it is set and not empty, otherwise
+/// `$HOME/.claude`.
+pub(super) fn transcript_root(context: &Context) -> Result<PathBuf, Unusable> {
+    match (&context.claude_config_dir, &context.home) {
+        (Some(dir), _) if !dir.is_empty() => Ok(PathBuf::from(dir)),
+        (_, Some(home)) if !home.is_empty() => Ok(Path::new(home).join(".claude")),
+        _ => Err(Unusable::new(
+            "no transcript directory: neither CLAUDE_CONFIG_DIR nor HOME is set",
+        )),
+    }
+}
+
 /// The one transcript of agent `id`.
 fn find_transcript(context: &Context, id: &str) -> Result<PathBuf, Unusable> {
-    let root = match (&context.claude_config_dir, &context.home) {
-        (Some(dir), _) if !dir.is_empty() => PathBuf::from(dir),
-        (_, Some(home)) if !home.is_empty() => Path::new(home).join(".claude"),
-        _ => {
-            return Err(Unusable::new(
-                "no transcript directory: neither CLAUDE_CONFIG_DIR nor HOME is set",
-            ));
-        }
-    };
+    let root = transcript_root(context)?;
     let name = format!("agent-{id}.jsonl");
     let found: Vec<PathBuf> = subdirectories(&root.join("projects"))
         .iter()
@@ -242,8 +255,20 @@ fn find_transcript(context: &Context, id: &str) -> Result<PathBuf, Unusable> {
     }
 }
 
-/// `agentType` and `model` of a `meta.json`, each `None` when absent or unreadable.
-fn read_meta(path: &Path) -> (Option<String>, Option<String>) {
+/// What a subagent's `meta.json` says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Meta {
+    /// `agentType`.
+    pub(super) agent_type: Option<String>,
+    /// `model`.
+    pub(super) model: Option<String>,
+    /// `description`, the dispatch description.
+    pub(super) description: Option<String>,
+}
+
+/// `agentType`, `model` and `description` of a `meta.json`, each `None` when absent, empty or
+/// unreadable.
+pub(super) fn read_meta(path: &Path) -> Meta {
     let value: serde_json::Value = fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -255,7 +280,11 @@ fn read_meta(path: &Path) -> (Option<String>, Option<String>) {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
-    (field("agentType"), field("model"))
+    Meta {
+        agent_type: field("agentType"),
+        model: field("model"),
+        description: field("description"),
+    }
 }
 
 /// The run's started record: the last in the newest day file that holds one.
@@ -287,7 +316,7 @@ fn find_started(
 }
 
 /// The defaults below the project's `metrics.activity.rules`.
-fn activity_rules(cwd: &Path) -> Result<Rules, Unusable> {
+pub(super) fn activity_rules(cwd: &Path) -> Result<Rules, Unusable> {
     let defaults = default_activity_rules()
         .map_err(|e| Unusable::new(format!("the default activity rules: {e}")))?;
     let path = cwd.join(CONFIG);
