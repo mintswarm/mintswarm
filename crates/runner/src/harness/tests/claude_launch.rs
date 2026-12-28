@@ -15,9 +15,9 @@ use mintswarm_domain::permissions::Capability;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::harness::adapter::{HarnessAdapter, Launch, LaunchError};
+use crate::harness::adapter::{HarnessAdapter, Launch, LaunchError, StageLaunch};
 use crate::harness::claude::adapter::ClaudeAdapter;
-use crate::harness::claude::launch::{ENVIRONMENT, MCP_FILE, StageLaunch};
+use crate::harness::claude::launch::{ENVIRONMENT, MCP_FILE};
 use crate::harness::claude::pins::Pins;
 
 /// The variables a hostile parent holds beside the allowlisted ones.
@@ -327,4 +327,14 @@ fn a_launch_without_claude_on_the_path_is_missing() {
         .unwrap_err();
     assert!(matches!(error, LaunchError::Missing { .. }), "{error:?}");
     assert!(!Path::new(&world.path("harness").join(MCP_FILE)).exists());
+}
+
+#[test]
+fn a_tool_directory_that_cannot_go_on_the_path_is_refused() {
+    let world = World::new();
+    world.claude("exit 0\n");
+    let mut stage = world.stage(vec![Capability::Read]);
+    stage.tool_dir = world.path("tools:more");
+    let error = world.adapter().launch(&stage).unwrap_err();
+    assert!(matches!(error, LaunchError::Path { .. }), "{error:?}");
 }

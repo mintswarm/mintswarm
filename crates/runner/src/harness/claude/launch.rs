@@ -19,16 +19,14 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use mintswarm_config::StageFrontmatter;
 use serde_json::json;
 
 use super::pins::Pins;
 use super::{AGENT_PREFIX, stage_tools};
-use crate::harness::adapter::{Launch, LaunchError};
+use crate::harness::adapter::{Launch, LaunchError, StageLaunch};
 use crate::harness::render::tier_model;
 
 /// The program a launch runs.
@@ -61,31 +59,6 @@ pub const AGENT: &str = "--agent";
 
 /// The name of the MCP file in the attempt's harness directory.
 pub const MCP_FILE: &str = "mcp.json";
-
-/// What a stage session is launched with.
-#[derive(Clone, Debug)]
-pub struct StageLaunch {
-    /// The stage's frontmatter.
-    pub frontmatter: StageFrontmatter,
-    /// The stage's body, with its fragments spliced in.
-    pub body: String,
-    /// The project instructions, appended to the system prompt.
-    pub instructions: String,
-    /// The prompt of the first turn.
-    pub prompt: String,
-    /// The model, when it overrides the stage's tier.
-    pub model: Option<String>,
-    /// The effort, when one is set.
-    pub effort: Option<String>,
-    /// The turn limit, when one is set.
-    pub max_turns: Option<u32>,
-    /// The worktree the session runs in.
-    pub worktree: PathBuf,
-    /// The attempt's harness directory, which gets the attempt files.
-    pub harness_dir: PathBuf,
-    /// The attempt's tool directory, first on `PATH`.
-    pub tool_dir: PathBuf,
-}
 
 /// The launch of `stage` from the `parent` environment, writing `<harness dir>/mcp.json`.
 pub fn build(
@@ -129,9 +102,9 @@ fn environment(
         .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
         .unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(tool_dir.to_path_buf()).chain(rest)).map_err(
-        |error| LaunchError::Io {
+        |source| LaunchError::Path {
             path: tool_dir.to_path_buf(),
-            source: io::Error::new(io::ErrorKind::InvalidInput, error),
+            source,
         },
     )?;
     env.insert(OsString::from("PATH"), path);

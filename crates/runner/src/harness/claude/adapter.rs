@@ -15,11 +15,11 @@ use std::io;
 use mintswarm_proto::runner::v1::probe_result;
 use rustix::process::{Pid, Signal};
 
-use super::launch::{self, StageLaunch};
+use super::launch;
 use super::pins::Pins;
 use super::stream::ClaudeReader;
 use crate::harness::adapter::{
-    Availability, HarnessAdapter, Launch, LaunchError, StreamReader, Unavailable,
+    Availability, HarnessAdapter, Launch, LaunchError, StageLaunch, StreamReader, Unavailable,
 };
 use crate::probe::Capabilities;
 use crate::probe::harness::{CREDENTIAL_MODE, LOGGED_IN};

@@ -14,11 +14,11 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::SystemTime;
 
+use mintswarm_config::StageFrontmatter;
 use mintswarm_domain::facts::catalogue::Tokens;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use rustix::process::{Pid, Signal};
 
-use super::claude::launch::StageLaunch;
 use crate::probe::Capabilities;
 
 /// One harness's adapter.
@@ -41,6 +41,31 @@ pub trait HarnessAdapter {
 
     /// Sends [`interrupt_signal`](Self::interrupt_signal) to the process `pid`.
     fn interrupt(&self, pid: Pid) -> io::Result<()>;
+}
+
+/// What a stage session is launched with.
+#[derive(Clone, Debug)]
+pub struct StageLaunch {
+    /// The stage's frontmatter.
+    pub frontmatter: StageFrontmatter,
+    /// The stage's body, with its fragments spliced in.
+    pub body: String,
+    /// The project instructions, appended to the system prompt.
+    pub instructions: String,
+    /// The prompt of the first turn.
+    pub prompt: String,
+    /// The model, when it overrides the stage's tier.
+    pub model: Option<String>,
+    /// The effort, when one is set.
+    pub effort: Option<String>,
+    /// The turn limit, when one is set.
+    pub max_turns: Option<u32>,
+    /// The worktree the session runs in.
+    pub worktree: PathBuf,
+    /// The attempt's harness directory, which gets the attempt files.
+    pub harness_dir: PathBuf,
+    /// The attempt's tool directory, first on `PATH`.
+    pub tool_dir: PathBuf,
 }
 
 /// A process to start: its program, arguments, whole environment and working directory.
@@ -89,6 +114,14 @@ pub enum LaunchError {
         path: PathBuf,
         /// What went wrong.
         source: io::Error,
+    },
+    /// The attempt's tool directory cannot go on `PATH`, for example because it holds a `:`.
+    #[error("the tool directory {path} cannot go on PATH: {source}")]
+    Path {
+        /// The tool directory.
+        path: PathBuf,
+        /// Why it cannot.
+        source: std::env::JoinPathsError,
     },
 }
 
