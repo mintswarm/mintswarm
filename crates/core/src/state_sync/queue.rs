@@ -809,7 +809,7 @@ impl StateSync {
     }
 
     /// Whether the delivery's subject is an item of one of the project's source trackers.
-    fn from_source(&self, delivery: &Normalised) -> bool {
+    fn subject_on_source(&self, delivery: &Normalised) -> bool {
         delivery.event.subject.as_ref().is_some_and(|subject| {
             self.source_repositories
                 .iter()
@@ -840,7 +840,7 @@ impl StateSync {
             source: &evaluating.source,
             keeper: &evaluating.keeper,
         };
-        if self.from_source(delivery) {
+        if self.subject_on_source(delivery) {
             return trigger::reduce(delivery, &self.repository, None);
         }
         let mut targets = trigger::reduce(delivery, &self.repository, Some(pick_up));
