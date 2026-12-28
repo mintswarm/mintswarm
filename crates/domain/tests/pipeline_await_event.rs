@@ -15,12 +15,18 @@ use serde_json::{Value, json};
 
 const FILE: &str = "pipelines/a.yaml";
 
-/// A one-document project, [`FILE`], with the agent `g` and a Task pipeline `p` in `implementing`
-/// running `calls`.
+/// A one-document project, [`FILE`], with the agent `g`, the agent action `mitigate` with an
+/// optional `refusal` input, and a Task pipeline `p` in `implementing` running `calls`.
 fn definitions(calls: Value) -> DocumentSet {
     let document = json!({
         "version": 1,
         "agents": { "g": {} },
+        "actions": {
+            "mitigate": {
+                "impl": { "kind": "agent", "agent": "g" },
+                "inputs": { "refusal": { "kind": "refusal", "optional": true } },
+            },
+        },
         "pipelines": {
             "p": {
                 "trigger": { "issue": { "type": "Task" } },
@@ -34,6 +40,14 @@ fn definitions(calls: Value) -> DocumentSet {
         listing: [(FILE.to_owned(), "0".repeat(64))].into(),
         contents: Default::default(),
     }
+}
+
+/// `await_event` on `events`, then `mitigate` reading its `refusal`.
+fn reads_refusal(events: Value) -> Value {
+    json!([
+        await_event(json!({ "params": { "events": events } })),
+        { "call": "mitigate", "with": { "refusal": "await_event:refusal" } },
+    ])
 }
 
 fn run(calls: Value) -> Result<Ir, LoadFailure> {
@@ -217,4 +231,18 @@ fn a_setting_event_list_is_param_form_alone() {
         }))])),
         ["param_form"]
     );
+}
+
+#[test]
+fn a_refusal_read_loads_when_a_named_event_carries_it() {
+    loads(reads_refusal(json!(["conflict"])));
+    loads(reads_refusal(json!(["merged", "checks_failed"])));
+    loads(reads_refusal(json!(["changes_requested"])));
+}
+
+#[test]
+fn a_refusal_read_is_unproduced_when_no_named_event_carries_it() {
+    let failure = run(reads_refusal(json!(["merged", "closed"]))).expect_err("the load fails");
+    assert_eq!(failure.phase, Phase::ASSIGNMENT, "{failure}");
+    assert_eq!(codes(&failure.errors), ["unproduced_input"]);
 }

@@ -8,7 +8,8 @@
 //! the kind it supplies and whether it bears a credential. Both are static data in
 //! [`BUILTIN_ACTIONS`](super::reserved::BUILTIN_ACTIONS) and
 //! [`PROVIDERS`](super::reserved::PROVIDERS) order. [`known_outcomes`] narrows a call site's
-//! outcomes to the events an [`Events`](ParamType::Events) param names.
+//! outcomes to the events an [`Events`](ParamType::Events) param names, and [`may_produce`]
+//! tells whether such a call site's `refusal` output can be produced.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -512,6 +513,28 @@ pub fn known_outcomes(
         }
     }
     known
+}
+
+/// Whether a call site of the built-in `signature` with `params` may produce `output`. The
+/// `refusal` output of a built-in with an [`Events`](ParamType::Events) param is produced only
+/// when an event the call site names [carries a refusal](Event::carries_refusal); every other
+/// output may be produced.
+pub fn may_produce(
+    signature: &BuiltinSignature,
+    output: &OutputSig,
+    params: &BTreeMap<Name, ParamArg>,
+) -> bool {
+    let events = signature
+        .params
+        .iter()
+        .any(|param| param.ty == ParamType::Events);
+    if !events || output.name != "refusal" {
+        return true;
+    }
+    known_outcomes(signature, params)
+        .into_iter()
+        .filter_map(Event::parse)
+        .any(Event::carries_refusal)
 }
 
 /// The provider named `name`, `None` for any other name.
