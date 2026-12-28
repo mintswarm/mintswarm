@@ -19,8 +19,8 @@
 //! hanging CLI delays no heartbeat, and the probe [`probe::Timer`], which probes again every
 //! [`probe::PROBE_INTERVAL`] and publishes the capabilities when the store reports a change. It
 //! spawns the [`session::Session`], which in a bare directory registers once, then opens a
-//! `Connect` stream with an observer `Hello` carrying the latest capabilities and the store's
-//! outbox position on every cycle, with a bearer from the access-token client in a joined one,
+//! `Connect` stream with an observer `Hello` carrying the latest capabilities, the store's
+//! outbox position and the code stores of the runner directory on every cycle, with a bearer from the access-token client in a joined one,
 //! heartbeats with the latest limits the polls read and the capabilities' digest, sends a
 //! `CapabilitiesUpdate` when they change, answers credential requests by their `request_id` and
 //! reconnects with backoff. It then spawns the store task ([`repo_stores::StoreTask`]), which on
@@ -268,6 +268,7 @@ pub fn start_with(
     session_config.backoff = backoff;
     session_config.store = Some(Arc::clone(&held));
     session_config.credentials = credentials;
+    session_config.runner_dir = Some(dir.to_path_buf());
     // A log that cannot be written leaves the daemon running.
     let _ = writeln!(log, "mintswarm-runner: running in {}", dir.display());
     let _ = log.flush();
