@@ -23,6 +23,9 @@
 //! plane event, with the row's kind only when it passes a form check. The [`JobLogFollower`] of
 //! each instance appends them: it reads the job log after a stored checkpoint and commits the
 //! events with the checkpoint's move, so a row gives its event exactly once.
+//! [`link_changed::event`] is the `availability.link_changed` event ([`LINK_CHANGED_KIND`]) of
+//! an identity whose GitHub link changed: each link write that changes a link appends it in its
+//! own transaction, and the watch service shows it only to that identity's sessions.
 //!
 //! An id is a UUIDv7 that increases in commit order: a store calls [`next_id`] while it holds
 //! its append lock. Byte order is id order, both in Rust (`Uuid`'s `Ord`) and in Postgres (a
@@ -63,6 +66,7 @@ mod ingest;
 pub(crate) mod item_events;
 pub mod job_changed;
 mod job_log_follower;
+pub mod link_changed;
 mod memory;
 pub mod merge_refused;
 pub(crate) mod postgres;
@@ -85,6 +89,7 @@ pub use ingest::{
 pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
 pub use job_changed::JOB_CHANGED_KIND;
 pub use job_log_follower::{JOB_LOG_BATCH, JOB_LOG_TICK, JobLogFollower, JobLogReport};
+pub use link_changed::LINK_CHANGED_KIND;
 pub use memory::MemoryWatchLog;
 pub use merge_refused::{MERGE_REFUSED_KIND, PlaneEvent, PlaneEvents, appender};
 pub use postgres::{
