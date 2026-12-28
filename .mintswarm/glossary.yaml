@@ -4217,3 +4217,22 @@ terms:
     see: ["tracker mapping", "field role"]
     refs: ["crates/domain/src/field.rs"]
     symbols: ["FieldSource"]
+
+  - term: "fact sweep"
+    definition: >-
+      The pass of mintswarm-runner tool fact sweep over the stage transcripts that writes a
+      reconstructed stage run for each eligible run with no end in the fact journal, closing
+      started runs with outcome unknown and rebuilding runs that never recorded a start.
+    kind: "project"
+    see: ["stage run", "fact journal", "provenance gap"]
+    not: ["sweep"]
+    refs: ["docs/architecture/metrics.md"]
+
+  - term: "provenance gap"
+    definition: >-
+      A name in a fact's mintswarm.provenance.gaps for something the fact could not record or
+      recover, such as start_unrecorded, trigger_unknown, round_unknown, outcome_unknown or
+      label_inferred.
+    kind: "project"
+    see: ["fact", "coverage"]
+    refs: ["docs/architecture/metrics.md#provenance"]
