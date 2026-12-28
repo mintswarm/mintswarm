@@ -10,6 +10,9 @@ use mintswarm_domain::interaction::{
     AnswerRefusal, Answerer, AskKind, FoundInteraction, InteractionEnding, RecordedEnding,
     answerable,
 };
+use mintswarm_domain::interaction::question_set::{
+    Decision, Role, SetQuestion, decide, question_reference, set_reference,
+};
 use mintswarm_domain::ownership::Client;
 
 #[test]
@@ -231,4 +234,74 @@ fn an_answerer_gives_what_names_them() {
     ] {
         assert_eq!(answerer.into_parts(), parts);
     }
+}
+
+/// A set question `id` of `role`.
+fn set_question(id: &str, role: Role) -> SetQuestion {
+    SetQuestion {
+        id: id.to_owned(),
+        role,
+    }
+}
+
+/// A set of a must-decide, a recommended question and two assumptions, in mixed order.
+fn mixed_set() -> Vec<SetQuestion> {
+    vec![
+        set_question("q1", Role::Blocking),
+        set_question("q2", Role::Assumption),
+        set_question("q3", Role::Blocking),
+        set_question("q4", Role::Assumption),
+    ]
+}
+
+#[test]
+fn a_replay_comes_before_the_violations() {
+    assert_eq!(decide(true, true, &mixed_set()), Decision::Replay);
+    assert_eq!(decide(true, false, &mixed_set()), Decision::Replay);
+    assert!(!Decision::Replay.blocks());
+}
+
+#[test]
+fn violations_refuse_the_set() {
+    assert_eq!(decide(false, true, &mixed_set()), Decision::Violations);
+    assert!(!Decision::Violations.blocks());
+}
+
+#[test]
+fn a_set_opens_its_blocking_questions_together_and_each_assumption_alone() {
+    let decision = decide(false, false, &mixed_set());
+    assert_eq!(
+        decision,
+        Decision::Open {
+            blocking: vec!["q1".to_owned(), "q3".to_owned()],
+            assumptions: vec!["q2".to_owned(), "q4".to_owned()],
+        }
+    );
+    assert!(decision.blocks());
+}
+
+#[test]
+fn a_set_of_assumptions_alone_blocks_nothing() {
+    let decision = decide(
+        false,
+        false,
+        &[
+            set_question("q1", Role::Assumption),
+            set_question("q2", Role::Assumption),
+        ],
+    );
+    assert_eq!(
+        decision,
+        Decision::Open {
+            blocking: Vec::new(),
+            assumptions: vec!["q1".to_owned(), "q2".to_owned()],
+        }
+    );
+    assert!(!decision.blocks());
+}
+
+#[test]
+fn short_references_name_the_set_and_its_questions() {
+    assert_eq!(set_reference(3), "s3");
+    assert_eq!(question_reference(&set_reference(3), "q1"), "s3/q1");
 }

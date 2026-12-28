@@ -7,6 +7,7 @@
 
 pub mod notice;
 pub mod outcome;
+pub mod question_set;
 
 use std::time::SystemTime;
 
