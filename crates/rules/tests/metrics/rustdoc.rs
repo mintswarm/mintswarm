@@ -2,13 +2,19 @@
 //! window and source facts, each as a labelled bullet.
 
 /// The figure modules, by name.
-const SOURCES: [(&str, &str); 3] = [
+const SOURCES: [(&str, &str); 6] = [
     ("tokens", include_str!("../../src/metrics/tokens.rs")),
     ("rounds", include_str!("../../src/metrics/rounds.rs")),
     (
         "tool_calls",
         include_str!("../../src/metrics/tool_calls.rs"),
     ),
+    ("autonomy", include_str!("../../src/metrics/autonomy.rs")),
+    (
+        "confidence",
+        include_str!("../../src/metrics/confidence.rs"),
+    ),
+    ("time", include_str!("../../src/metrics/time.rs")),
 ];
 
 /// The bullets each definition's rustdoc holds.
@@ -68,7 +74,7 @@ fn every_definition_states_its_six_parts() {
             found += 1;
         }
     }
-    assert_eq!(found, 12);
+    assert_eq!(found, 29);
 }
 
 #[test]

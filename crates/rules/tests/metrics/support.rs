@@ -26,6 +26,12 @@ pub fn item(number: u64) -> Value {
     })
 }
 
+/// `value` with its item made of `kind`: `design`, `plan` or `implementation`.
+pub fn of_kind(mut value: Value, kind: &str) -> Value {
+    value["item"]["mintswarm.item.kind"] = json!(kind);
+    value
+}
+
 /// Provenance attributes of `kind`, live or reconstructed.
 pub fn provenance(kind: &str) -> Value {
     let source = if kind == "live" {
@@ -111,7 +117,8 @@ pub fn tool_call(number: u64, run: &str, call: &str, end: &str, source: &str) ->
     })
 }
 
-/// A live root of item `number` with `outcome`, ending at `end`, and a parent link when given.
+/// A live root of item `number` with `outcome`, created a day before `end`, ending at `end`,
+/// and a parent link when given.
 pub fn root(number: u64, outcome: &str, end: &str, parent: Option<u64>) -> Value {
     let end = at(end);
     let mut root = json!({
@@ -148,6 +155,105 @@ pub fn decision(number: u64, run: &str, kind: &str, verdict: &str, time: &str) -
     })
 }
 
+/// `decision`, a `decision_taken`, by an actor of `actor`, `required` or not, with the
+/// `extra` attributes merged in.
+pub fn decided_by(mut value: Value, actor: &str, required: bool, extra: Value) -> Value {
+    value["attributes"]["mintswarm.actor.kind"] = json!(actor);
+    value["attributes"]["mintswarm.decision.required"] = json!(required);
+    for (k, v) in extra.as_object().unwrap() {
+        value["attributes"][k] = v.clone();
+    }
+    value
+}
+
+/// `run` with the stage result's `questions`, `must_decide` and `assumptions` counts.
+pub fn asking(mut run: Value, questions: u32, must_decide: u32, assumptions: u32) -> Value {
+    run["attributes"]["mintswarm.result.questions"] = json!(questions);
+    run["attributes"]["mintswarm.result.must_decide"] = json!(must_decide);
+    run["attributes"]["mintswarm.result.assumptions"] = json!(assumptions);
+    run
+}
+
+/// `run` spanning `start` to `end`, queued at `queued` when given.
+pub fn spanning(mut run: Value, start: &str, end: &str, queued: Option<&str>) -> Value {
+    run["start"] = json!(at(start));
+    run["end"] = json!(at(end));
+    if let Some(queued) = queued {
+        run["attributes"]["mintswarm.run.queued_at"] = json!(at(queued));
+    }
+    run
+}
+
+/// A live `picked_up` of item `number` at `time`.
+pub fn picked_up(number: u64, time: &str) -> Value {
+    json!({
+        "kind": "picked_up",
+        "item": item(number),
+        "time": at(time),
+        "attributes": provenance("live"),
+    })
+}
+
+/// A live `link_changed` from item `number` of `kind` to item `target`, `op` added or removed,
+/// at `time`.
+pub fn link(number: u64, kind: &str, target: u64, op: &str, time: &str) -> Value {
+    json!({
+        "kind": "link_changed",
+        "item": item(number),
+        "time": at(time),
+        "attributes": with("live", json!({
+            "mintswarm.link.kind": kind,
+            "mintswarm.link.target": key(target),
+            "mintswarm.link.op": op,
+        })),
+    })
+}
+
+/// A live `wait` span of `kind` on item `number`, id `id`, from `start` to `end`.
+pub fn wait(number: u64, id: &str, kind: &str, start: &str, end: &str) -> Value {
+    json!({
+        "kind": "wait",
+        "item": item(number),
+        "start": at(start),
+        "end": at(end),
+        "concerns": { "local": [id] },
+        "attributes": with("live", json!({ "mintswarm.wait.kind": kind })),
+    })
+}
+
+/// A live `confidence_scored` of `judge` on run `run` of item `number` at `time`, with `value`
+/// in `band` against `threshold` and the hard `triggers`.
+pub fn scored(
+    number: u64,
+    run: &str,
+    judge: &str,
+    (value, band, threshold): (f64, &str, f64),
+    triggers: &[&str],
+    time: &str,
+) -> Value {
+    let mut fact = json!({
+        "kind": "confidence_scored",
+        "item": item(number),
+        "time": at(time),
+        "concerns": { "span": "stage_run", "local": [run] },
+        "attributes": with("live", json!({
+            "mintswarm.judge": judge,
+            "mintswarm.confidence.value": value,
+            "mintswarm.confidence.band": band,
+            "mintswarm.confidence.threshold": threshold,
+        })),
+    });
+    if !triggers.is_empty() {
+        fact["attributes"]["mintswarm.confidence.hard_triggers"] = json!(triggers);
+    }
+    fact
+}
+
+/// The fact id of `value`, a log, as a decision's `confidence_fact` names it.
+pub fn fact_id(value: &Value) -> String {
+    fact(value.clone()).fact_id().unwrap().to_string()
+}
+
 /// A live steer on item `number`'s root at `time`.
 pub fn intervention(number: u64, time: &str) -> Value {
     json!({
@@ -172,6 +278,13 @@ pub fn pr_merged(number: u64, pr: u64, time: &str) -> Value {
             "mintswarm.pr.authored_by": "factory",
         })),
     })
+}
+
+/// A live `pr_merged` like [`pr_merged`], authored by `author`, `factory` or `human`.
+pub fn pr_merged_by(number: u64, pr: u64, time: &str, author: &str) -> Value {
+    let mut value = pr_merged(number, pr, time);
+    value["attributes"]["mintswarm.pr.authored_by"] = json!(author);
+    value
 }
 
 /// A live `pr_reverted` of item `number`'s PR at `time`.
@@ -227,6 +340,12 @@ pub fn report_of(values: Vec<Value>, by: By) -> Report {
 /// The rows of `report` named `figure`.
 pub fn rows<'a>(report: &'a Report, figure: &str) -> Vec<&'a Row> {
     report.rows.iter().filter(|r| r.figure == figure).collect()
+}
+
+/// `root` created at `start` instead.
+pub fn created(mut root: Value, start: &str) -> Value {
+    root["start"] = json!(at(start));
+    root
 }
 
 /// The one row of `report` named `figure` in group `group`.

@@ -1,5 +1,6 @@
 //! `mintswarm_rules::metrics`: the fold, the per-item view, figures, window attribution, the
-//! token, round and tool-call figures, the renderers, and the figures' rustdoc.
+//! token, round, tool-call, autonomy, confidence and time figures, the renderers, and the
+//! figures' rustdoc.
 
 #![cfg(test)]
 
@@ -8,6 +9,10 @@
 #[path = "metrics/support.rs"]
 mod support;
 
+#[path = "metrics/autonomy.rs"]
+mod autonomy;
+#[path = "metrics/confidence.rs"]
+mod confidence;
 #[path = "metrics/figure.rs"]
 mod figure;
 #[path = "metrics/fold.rs"]
@@ -20,6 +25,8 @@ mod render;
 mod rounds;
 #[path = "metrics/rustdoc.rs"]
 mod rustdoc;
+#[path = "metrics/time.rs"]
+mod time;
 #[path = "metrics/tokens.rs"]
 mod tokens;
 #[path = "metrics/tool_calls.rs"]

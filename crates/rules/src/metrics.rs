@@ -11,27 +11,39 @@
 //!   - [`tokens`]: the token classes per item and stage, and total context;
 //!   - [`rounds`]: review, address and gate rounds, rounds to clean, round-cap stops, reverts
 //!     and regressions;
-//!   - [`tool_calls`]: the share of tool calls whose activity source is `unparsed`.
+//!   - [`tool_calls`]: the share of tool calls whose activity source is `unparsed`;
+//!   - [`autonomy`]: the decision share, needed no correction, the question, answer and
+//!     assumption drill-downs, the leading signals and the factory share;
+//!   - [`confidence`]: the judges' confidence by band, over threshold, hard triggers and
+//!     calibration pairs;
+//!   - [`time`]: blocked, waiting to start, pipeline time and its parts, and the tree roll-up.
 //! - [`render`]: the Markdown, JSON Lines and CSV forms of a [`Report`], each showing every
 //!   figure's age against the report's time.
 //!
 //! [`report`] puts them together: for each group of the window, one [`Row`] per definition in
-//! [`DEFINITIONS`], or per definition and stage for a figure split by stage. A count whose
+//! [`DEFINITIONS`], per definition and stage for a figure split by stage, or per definition and
+//! name for a figure split by name, such as a hard trigger's, whose names are those its
+//! contributions carry. A count whose
 //! source the whole ledger never holds is unknown, with the gap [`figure::NEVER_RECORDED`],
 //! rather than 0. Nothing here reads the journal or the clock; the caller passes the facts and
 //! the report's time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use mintswarm_domain::facts::catalogue::{DecisionVerdict, GateVerdict, Stage, Trigger};
+use mintswarm_domain::facts::catalogue::{
+    Band, DecisionVerdict, GateVerdict, Judge, Stage, Trigger,
+};
 use mintswarm_domain::facts::ids::ItemKey;
-use mintswarm_domain::facts::{Fact, SpanFact, kinds};
+use mintswarm_domain::facts::{Fact, LogFact, RootFact, SpanFact, kinds};
 
+pub mod autonomy;
+pub mod confidence;
 pub mod figure;
 pub mod fold;
 pub mod items;
 pub mod render;
 pub mod rounds;
+pub mod time;
 pub mod tokens;
 pub mod tool_calls;
 pub mod window;
@@ -54,6 +66,12 @@ pub trait Definition: Sync {
 
     /// Whether the figure is reported per stage.
     fn per_stage(&self) -> bool {
+        false
+    }
+
+    /// Whether the figure is reported per name its contributions carry in
+    /// [`Contribution::split`], as `<name>_<split>`.
+    fn per_name(&self) -> bool {
         false
     }
 
@@ -90,9 +108,63 @@ pub static DEFINITIONS: &[&dyn Definition] = &[
     &rounds::Reverts,
     &rounds::Regressions,
     &tool_calls::UnparsedShare,
+    &autonomy::DecisionShare(autonomy::Policy::Required),
+    &autonomy::DecisionShare(autonomy::Policy::Discretionary),
+    &autonomy::NeededNoCorrection,
+    &autonomy::QuestionsPerRound(autonomy::Count::Questions),
+    &autonomy::QuestionsPerRound(autonomy::Count::MustDecide),
+    &autonomy::QuestionsPerItem(autonomy::Count::Questions),
+    &autonomy::QuestionsPerItem(autonomy::Count::MustDecide),
+    &autonomy::Answers(autonomy::AnswerKind::Recommended),
+    &autonomy::Answers(autonomy::AnswerKind::OtherOption),
+    &autonomy::Answers(autonomy::AnswerKind::FreeText),
+    &autonomy::Assumptions(autonomy::Subject::Plan, autonomy::Fate::Confirmed),
+    &autonomy::Assumptions(autonomy::Subject::Plan, autonomy::Fate::Overruled),
+    &autonomy::Assumptions(autonomy::Subject::Plan, autonomy::Fate::Silent),
+    &autonomy::Assumptions(autonomy::Subject::Pr, autonomy::Fate::Confirmed),
+    &autonomy::Assumptions(autonomy::Subject::Pr, autonomy::Fate::Overruled),
+    &autonomy::Assumptions(autonomy::Subject::Pr, autonomy::Fate::Silent),
+    &autonomy::ShadowAgreement(Judge::Plan),
+    &autonomy::ShadowAgreement(Judge::Landing),
+    &autonomy::ShadowAgreement(Judge::Decomposition),
+    &autonomy::RecommendationTaken,
+    &autonomy::FactoryShare,
+    &confidence::ConfidenceBand(Judge::Plan, Band::Safe),
+    &confidence::ConfidenceBand(Judge::Plan, Band::LikelySafe),
+    &confidence::ConfidenceBand(Judge::Plan, Band::NeedsReview),
+    &confidence::ConfidenceBand(Judge::Plan, Band::Uncertain),
+    &confidence::ConfidenceBand(Judge::Plan, Band::Blocked),
+    &confidence::ConfidenceBand(Judge::Landing, Band::Safe),
+    &confidence::ConfidenceBand(Judge::Landing, Band::LikelySafe),
+    &confidence::ConfidenceBand(Judge::Landing, Band::NeedsReview),
+    &confidence::ConfidenceBand(Judge::Landing, Band::Uncertain),
+    &confidence::ConfidenceBand(Judge::Landing, Band::Blocked),
+    &confidence::ConfidenceBand(Judge::Decomposition, Band::Safe),
+    &confidence::ConfidenceBand(Judge::Decomposition, Band::LikelySafe),
+    &confidence::ConfidenceBand(Judge::Decomposition, Band::NeedsReview),
+    &confidence::ConfidenceBand(Judge::Decomposition, Band::Uncertain),
+    &confidence::ConfidenceBand(Judge::Decomposition, Band::Blocked),
+    &confidence::OverThreshold(Judge::Plan),
+    &confidence::OverThreshold(Judge::Landing),
+    &confidence::OverThreshold(Judge::Decomposition),
+    &confidence::HardTriggers(Judge::Plan),
+    &confidence::HardTriggers(Judge::Landing),
+    &confidence::HardTriggers(Judge::Decomposition),
+    &confidence::CalibrationPairs(Judge::Plan),
+    &confidence::CalibrationPairs(Judge::Landing),
+    &confidence::CalibrationPairs(Judge::Decomposition),
+    &time::Blocked,
+    &time::WaitingToStart,
+    &time::PipelineTime(time::Part::Whole),
+    &time::PipelineTime(time::Part::Running),
+    &time::PipelineTime(time::Part::HumanWait),
+    &time::PipelineTime(time::Part::RunnerWait),
+    &time::PipelineTime(time::Part::Other),
+    &time::TreeTime,
 ];
 
-/// One figure of one group, and of one stage for a figure split by stage.
+/// One figure of one group, and of one stage for a figure split by stage. A figure split by name
+/// has its name in `figure`, as `<name>_<split>`, and no stage.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub group: Group,
@@ -108,7 +180,8 @@ pub struct Row {
 pub struct Report {
     pub window: Window,
     pub by: By,
-    /// By group, then in [`DEFINITIONS`] order, a split figure's stages in stage order.
+    /// By group, then in [`DEFINITIONS`] order, a figure split by stage in stage order and a
+    /// figure split by name in name order.
     pub rows: Vec<Row>,
 }
 
@@ -123,7 +196,10 @@ pub fn report(ledger: &Ledger, window: &Window, by: By) -> Report {
             let attribution = definition.attribution();
             let mut buckets: BTreeMap<Group, Vec<Contribution<'_>>> = BTreeMap::new();
             for contribution in definition.contributions(ledger) {
-                let Some(at) = attribution.instant(contribution.fact) else {
+                let Some(at) = contribution
+                    .at
+                    .or_else(|| attribution.instant(contribution.fact))
+                else {
                     continue;
                 };
                 if window.contains(at) {
@@ -141,12 +217,12 @@ pub fn report(ledger: &Ledger, window: &Window, by: By) -> Report {
             Group::Item(key) => statuses.get(key).copied(),
             _ => None,
         };
-        let mut push = |stage, definition: &dyn Definition, value| {
+        let mut push = |stage, figure, value| {
             rows.push(Row {
                 group: group.clone(),
                 status,
                 stage,
-                figure: definition.name(),
+                figure,
                 value,
             });
         };
@@ -167,12 +243,27 @@ pub fn report(ledger: &Ledger, window: &Window, by: By) -> Report {
                 }
                 for (at, of_stage) in by_stage {
                     let value = Figure::of(definition.shape(), &of_stage);
-                    push(Some(Stage::ALL[at]), *definition, value);
+                    push(Some(Stage::ALL[at]), definition.name(), value);
+                }
+            } else if definition.per_name() {
+                let mut by_name: BTreeMap<&str, Vec<&Contribution<'_>>> = BTreeMap::new();
+                for contribution in mine {
+                    if let Some(split) = &contribution.split {
+                        by_name.entry(split).or_default().push(contribution);
+                    }
+                }
+                for (split, of_name) in by_name {
+                    let value = Figure::of(definition.shape(), &of_name);
+                    push(None, format!("{}_{split}", definition.name()), value);
                 }
             } else if *recorded {
-                push(None, *definition, Figure::of(definition.shape(), &mine));
+                push(
+                    None,
+                    definition.name(),
+                    Figure::of(definition.shape(), &mine),
+                );
             } else {
-                push(None, *definition, Figure::never_recorded());
+                push(None, definition.name(), Figure::never_recorded());
             }
         }
     }
@@ -207,4 +298,41 @@ pub(crate) fn spelling<T: serde::Serialize>(value: &T) -> String {
         Ok(serde_json::Value::String(text)) => text,
         _ => String::new(),
     }
+}
+
+/// The `decision_taken` logs of `ledger`, each with its fact.
+pub(crate) fn decisions(
+    ledger: &Ledger,
+) -> impl Iterator<Item = (&Fact, &LogFact<kinds::DecisionTaken>)> {
+    ledger.facts().iter().filter_map(|fact| match fact {
+        Fact::DecisionTaken(log) => Some((fact, log)),
+        _ => None,
+    })
+}
+
+/// The `confidence_scored` logs of `ledger`, each with its fact.
+pub(crate) fn scores(
+    ledger: &Ledger,
+) -> impl Iterator<Item = (&Fact, &LogFact<kinds::ConfidenceScored>)> {
+    ledger.facts().iter().filter_map(|fact| match fact {
+        Fact::ConfidenceScored(log) => Some((fact, log)),
+        _ => None,
+    })
+}
+
+/// The roots of the items of `ledger` that have landed, each with its fact, in ledger order.
+pub(crate) fn landed_roots(ledger: &Ledger) -> Vec<(&Fact, &RootFact<kinds::ItemRoot>)> {
+    let landed: BTreeSet<ItemKey> = items(ledger)
+        .into_iter()
+        .filter(|(_, status)| matches!(status, Status::Landed { .. }))
+        .map(|(key, _)| key)
+        .collect();
+    ledger
+        .facts()
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::ItemRoot(root) if landed.contains(root.item.key()) => Some((fact, root)),
+            _ => None,
+        })
+        .collect()
 }
