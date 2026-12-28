@@ -378,7 +378,7 @@ impl GitHubLinks {
     }
 
     /// The ingest hook that revokes the link of a `github_app_authorization` `revoked`
-    /// delivery's sender ([`GitHubLinks::revoke`]) on `pool`, at the wall-clock now. A no-op
+    /// delivery's sender (`GitHubLinks::revoke`) on `pool`, at the wall-clock now. A no-op
     /// logs nothing; a failure is the error's text, which ingest retries and then logs.
     pub fn revocations(self, pool: deadpool_postgres::Pool) -> AuthorisationRevoked {
         let links = Arc::new(self);
