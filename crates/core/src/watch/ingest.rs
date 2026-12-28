@@ -18,10 +18,18 @@
 //!
 //! An installation hook set with [`Ingest::with_installation_changes`] is awaited for each
 //! stored or duplicate delivery that [`installation_change`] reads as an installation's
-//! permission or repository change (R14), routed or not, with the installation's id. It is tried
-//! once whatever the append's retries used, then retried every [`APPEND_RETRY_INTERVAL`] within
-//! a window of its own of [`APPEND_RETRY_FOR`], racing the stop's deadline. A hook that still
-//! fails is logged once, and the delivery's outcome stands.
+//! permission or repository change (R14), routed or not, with the installation's id.
+//!
+//! A revocation hook set with [`Ingest::with_authorisation_revoked`] is awaited for each stored
+//! or duplicate delivery that [`authorisation_revoked`] reads as a `github_app_authorization`
+//! `revoked` delivery, with the sender's GitHub user id, only when it came in through
+//! [`Ingest::ingest_from`] on the sign-in App's path, the envoy's. [`Ingest::ingest`] takes a
+//! delivery of no known App, for which no App-specific hook runs.
+//!
+//! Each hook is tried once whatever the append's retries used, then retried every
+//! [`APPEND_RETRY_INTERVAL`] within a window of its own of [`APPEND_RETRY_FOR`], racing the
+//! stop's deadline. A hook that still fails is logged once, naming the installation or the
+//! GitHub user id, and the delivery's outcome stands.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -30,6 +38,7 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
+use mintswarm_domain::project::AppRole;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -122,6 +131,25 @@ pub type HandOff = Arc<dyn Fn(&ProjectId, &Normalised) + Send + Sync>;
 pub type InstallationChanges =
     Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 
+/// What [`Ingest`] awaits for a `github_app_authorization` `revoked` delivery to the sign-in
+/// App's path: given the sender's GitHub user id, it revokes that person's GitHub link. Its
+/// error is logged, never returned.
+pub type AuthorisationRevoked =
+    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// The sender's GitHub user id of a delivery of `event` with `payload` that reports a person's
+/// grant of the App revoked: `github_app_authorization` with `revoked` and `sender.id`. `None`
+/// for any other event or action, and for a payload without `sender.id`.
+pub fn authorisation_revoked(event: &str, payload: &serde_json::Value) -> Option<u64> {
+    if event != "github_app_authorization" {
+        return None;
+    }
+    if payload.get("action")?.as_str()? != "revoked" {
+        return None;
+    }
+    payload.get("sender")?.get("id")?.as_u64()
+}
+
 /// The installation id of a delivery of `event` with `payload` that changes an installation's
 /// permissions or repositories (R14): `installation` with `created`, `deleted`, `suspend`,
 /// `unsuspend` or `new_permissions_accepted`, and `installation_repositories` with `added` or
@@ -144,13 +172,15 @@ pub fn installation_change(event: &str, payload: &serde_json::Value) -> Option<u
 }
 
 /// Ingest over the store `S`: the store, the head watch the watch service wakes on, how
-/// senders are classed, per project, the hand-off and the installation hook, if any.
+/// senders are classed, per project, the hand-off, the installation hook and the revocation
+/// hook, if any.
 pub struct Ingest<S> {
     store: Arc<S>,
     head: Arc<watch::Sender<Option<Cursor>>>,
     senders: ProjectSenders,
     hand_off: Option<HandOff>,
     installation_changes: Option<InstallationChanges>,
+    authorisation_revoked: Option<AuthorisationRevoked>,
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
@@ -161,6 +191,10 @@ impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
             .field("senders", &self.senders)
             .field("hand_off", &self.hand_off.is_some())
             .field("installation_changes", &self.installation_changes.is_some())
+            .field(
+                "authorisation_revoked",
+                &self.authorisation_revoked.is_some(),
+            )
             .finish()
     }
 }
@@ -179,7 +213,17 @@ impl<S: WatchLog> Ingest<S> {
             senders,
             hand_off: None,
             installation_changes: None,
+            authorisation_revoked: None,
         }
+    }
+
+    /// The ingest awaiting `hook` with the sender's GitHub user id for each stored or duplicate
+    /// delivery to the sign-in App's path that [`authorisation_revoked`] reads as a revoked
+    /// grant, routed or not.
+    #[must_use]
+    pub fn with_authorisation_revoked(mut self, hook: AuthorisationRevoked) -> Self {
+        self.authorisation_revoked = Some(hook);
+        self
     }
 
     /// The ingest awaiting `hook` with the installation's id for each stored or duplicate
@@ -211,8 +255,40 @@ impl<S: WatchLog> Ingest<S> {
     /// its connection is closed, or committed, and a redelivery is then a duplicate. On
     /// [`AppendOutcome::Appended`] the head moves to the new event, never back. On either
     /// outcome, a delivery whose repository routes to a project then goes to the hand-off.
+    ///
+    /// It is a delivery of no known App: the installation hook runs for it, and no
+    /// App-specific hook does ([`Ingest::ingest_from`]).
     pub async fn ingest(
         &self,
+        delivery: &str,
+        event: &str,
+        body: Vec<u8>,
+        at: SystemTime,
+        deadline: Option<Instant>,
+    ) -> Result<AppendOutcome, IngestError<S::Error>> {
+        self.ingest_as(None, delivery, event, body, at, deadline)
+            .await
+    }
+
+    /// [`Ingest::ingest`] of a delivery that came in on the path of the App `app`: on the
+    /// sign-in App's path, a stored or duplicate revoked grant also awaits the revocation hook.
+    pub async fn ingest_from(
+        &self,
+        app: AppRole,
+        delivery: &str,
+        event: &str,
+        body: Vec<u8>,
+        at: SystemTime,
+        deadline: Option<Instant>,
+    ) -> Result<AppendOutcome, IngestError<S::Error>> {
+        self.ingest_as(Some(app), delivery, event, body, at, deadline)
+            .await
+    }
+
+    /// [`Ingest::ingest`] of a delivery of `app`, `None` for no known App.
+    async fn ingest_as(
+        &self,
+        app: Option<AppRole>,
         delivery: &str,
         event: &str,
         body: Vec<u8>,
@@ -256,6 +332,10 @@ impl<S: WatchLog> Ingest<S> {
                     }
                     self.installation_changed(event, &normalised.payload, deadline)
                         .await;
+                    if app == Some(AppRole::SignIn) {
+                        self.grant_revoked(event, &normalised.payload, deadline)
+                            .await;
+                    }
                     return Ok(outcome);
                 }
                 Some(Err(error)) => error,
@@ -277,10 +357,8 @@ impl<S: WatchLog> Ingest<S> {
 
 impl<S> Ingest<S> {
     /// Awaits the installation hook for a stored delivery of `event` with `payload`, when one is
-    /// set and the delivery is an installation change: one try, unraced, then a retry every
-    /// [`APPEND_RETRY_INTERVAL`] while it begins within [`APPEND_RETRY_FOR`] of the first,
-    /// each wait and try racing `deadline`. A hook that still fails, or that the deadline cuts
-    /// short, is logged once with the installation's id.
+    /// set and the delivery is an installation change, as [`retried`] does, logging a hook that
+    /// still fails once with the installation's id.
     async fn installation_changed(&self, event: &str, payload: &[u8], deadline: Option<Instant>) {
         let Some(hook) = &self.installation_changes else {
             return;
@@ -294,30 +372,68 @@ impl<S> Ingest<S> {
         else {
             return;
         };
-        let give_up = Instant::now() + APPEND_RETRY_FOR;
-        let mut error = match hook(installation).await {
-            Ok(()) => return,
-            Err(error) => error,
-        };
-        while Instant::now() + APPEND_RETRY_INTERVAL <= give_up {
-            if until(deadline, tokio::time::sleep(APPEND_RETRY_INTERVAL))
-                .await
-                .is_none()
-            {
-                break;
-            }
-            match until(deadline, hook(installation)).await {
-                None => break,
-                Some(Ok(())) => return,
-                Some(Err(again)) => error = again,
-            }
+        if let Err(error) = retried(deadline, || hook(installation)).await {
+            tracing::warn!(
+                installation,
+                error = %error,
+                "the cached grants of an installation could not be dropped"
+            );
         }
-        tracing::warn!(
-            installation,
-            error = %error,
-            "the cached grants of an installation could not be dropped"
-        );
     }
+
+    /// Awaits the revocation hook for a stored delivery of `event` with `payload` to the
+    /// sign-in App's path, when one is set and the delivery is a revoked grant, as [`retried`]
+    /// does, logging a hook that still fails once with the GitHub user id.
+    async fn grant_revoked(&self, event: &str, payload: &[u8], deadline: Option<Instant>) {
+        let Some(hook) = &self.authorisation_revoked else {
+            return;
+        };
+        if event != "github_app_authorization" {
+            return;
+        }
+        let Some(github_user) = serde_json::from_slice(payload)
+            .ok()
+            .and_then(|payload| authorisation_revoked(event, &payload))
+        else {
+            return;
+        };
+        if let Err(error) = retried(deadline, || hook(github_user)).await {
+            tracing::warn!(
+                github_user,
+                error = %error,
+                "the GitHub link of a revoked grant could not be revoked"
+            );
+        }
+    }
+}
+
+/// Runs `hook` once, unraced, then again every [`APPEND_RETRY_INTERVAL`] while a try begins
+/// within [`APPEND_RETRY_FOR`] of the first, each wait and try racing `deadline`: `Ok` once a
+/// try succeeds, and the last error when the window or the deadline ends the tries.
+async fn retried<F, Fut>(deadline: Option<Instant>, hook: F) -> Result<(), String>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let give_up = Instant::now() + APPEND_RETRY_FOR;
+    let mut error = match hook().await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    while Instant::now() + APPEND_RETRY_INTERVAL <= give_up {
+        if until(deadline, tokio::time::sleep(APPEND_RETRY_INTERVAL))
+            .await
+            .is_none()
+        {
+            break;
+        }
+        match until(deadline, hook()).await {
+            None => break,
+            Some(Ok(())) => return Ok(()),
+            Some(Err(again)) => error = again,
+        }
+    }
+    Err(error)
 }
 
 /// `future`'s output, or `None` when `deadline` comes first.

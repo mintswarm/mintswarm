@@ -7,7 +7,9 @@
 //! the project the event's repository routes to through the
 //! [`ProjectRoutes`](crate::projects::ProjectRoutes), with each project's trust that
 //! [`trust_loop`] loads from its first code repository's work branch. [`Ingest`] drops an event
-//! from a repository no project names. The same load fills the project's [`AdmissionSettings`] in a [`ProjectAdmission`],
+//! from a repository no project names. A `github_app_authorization` `revoked` delivery to the
+//! sign-in App's path ([`Ingest::ingest_from`]) awaits its [`AuthorisationRevoked`] hook, which
+//! revokes the sender's GitHub link. The same load fills the project's [`AdmissionSettings`] in a [`ProjectAdmission`],
 //! whose lookup is [`AdmissionLookup::NotLoaded`] until then.
 //!
 //! [`merge_refused::event`] turns a merge refusal the keeper posted into a `plane.merge_refused`
@@ -83,8 +85,8 @@ pub use github::{
     untrusted,
 };
 pub use ingest::{
-    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, HandOff, Ingest, IngestError, InstallationChanges,
-    installation_change,
+    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AuthorisationRevoked, HandOff, Ingest, IngestError,
+    InstallationChanges, authorisation_revoked, installation_change,
 };
 pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
 pub use job_changed::JOB_CHANGED_KIND;
