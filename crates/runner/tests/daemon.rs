@@ -13,7 +13,8 @@
 //! The job tools socket is served while the daemon runs, with mode 0600 in a 0700 `run/`; the
 //! binary removes it and exits cleanly on SIGINT and SIGTERM; a stale socket does not stop the
 //! next start, and a directory in its place does. `ProjectFacts` and `Status` are called over the
-//! socket.
+//! socket. Once the daemon has adopted an answer naming two code repositories and a definitions
+//! location in a third repository, its store task publishes a store for each under `repos/`.
 //!
 //! Every wait is bounded by [`BOUND`], which only stops a hung test; the backoff is tens of
 //! milliseconds.
@@ -210,6 +211,31 @@ async fn run_connects_and_holds_the_facts_hello_accepted_carries() {
         text.contains(&format!("connected to {}", plane.url())),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn the_adopted_answer_gives_a_store_per_code_repository_and_location_repository() {
+    let plane = seeded()
+        .definitions(wire::ProjectLocation {
+            remote: "git@github.com:o/defs.git".to_owned(),
+            git_ref: "main".to_owned(),
+            path: ".mintswarm".to_owned(),
+        })
+        .start()
+        .await
+        .unwrap();
+    let (_plane, _tmp, dir, daemon, _log) = connected_to(plane).await;
+    let mut stores = daemon.repo_stores();
+    tokio::time::timeout(BOUND, stores.wait_for(Option::is_some))
+        .await
+        .expect("the store task publishes within the bound")
+        .unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(dir.join("repos"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["app.git", "docs.git", "o--defs.git"]);
 }
 
 /// A child process that is killed and reaped when dropped, unless it was taken.

@@ -698,6 +698,8 @@ fn facts(session_id: Option<&str>, remote: &str) -> Facts {
             work_branch: "main".to_owned(),
         }],
         memory_store: None,
+        definitions: None,
+        settings: None,
     }
 }
 

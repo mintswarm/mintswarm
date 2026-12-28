@@ -2,8 +2,9 @@
 //! push and the checkout reads behind `tool push`'s refusals, the read operations and commit
 //! records, read-only snapshots, the plan floor's, the decomposition floor's and the landing
 //! floor's input bundles and the landing decision's binding, the floors' fresh object store, the
-//! approved shape's range-diff comparison, and the location reader the project config loader
-//! reads a code repository's in-tree locations through, on the git command-line tool.
+//! approved shape's range-diff comparison, the runner's stores under `repos/` of the code and
+//! location repositories an answer names, and the location reader the project config loader
+//! reads locations through, on the git command-line tool.
 //!
 //! Every git command runs through [`GitStore`]'s command builder, which applies the neutral
 //! environment; nothing else in this module starts git.
@@ -18,6 +19,7 @@ mod fresh_store;
 mod location;
 mod push;
 mod read;
+mod repo_stores;
 mod retry;
 mod shape;
 mod snapshot;
@@ -48,6 +50,7 @@ pub(crate) use env::remove_dropped_env;
 pub use fresh_store::{FreshStore, FreshStoreError, STORE_PREFIX};
 pub use location::GitLocationReader;
 pub use push::{BranchPush, CommitIdentities};
+pub use repo_stores::{CodeStore, RepoStoreError, RepoStores, derived_key, role_name};
 pub(crate) use retry::redact;
 pub use retry::{FetchFailure, UnrecognisedFailure};
 pub use snapshot::{Pinned, Snapshots, read_blobs, snapshots_path};

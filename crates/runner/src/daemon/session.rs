@@ -8,7 +8,8 @@
 //!
 //! 1. without [`SessionConfig::credentials`], sends the relaxed `Register`, once per process,
 //!    with only `runner_version` set, retrying with backoff until the call succeeds; its
-//!    repositories and memory store become the facts when the answer passes its receive check.
+//!    repositories, memory store and definitions and settings locations become the facts when
+//!    the answer passes its receive check.
 //!    A joined runner, with credentials, registered when it joined and skips it: its facts come
 //!    with its first `HelloAccepted`;
 //! 2. opens a stream through the link with its own `Hello`, in the [`SessionConfig::mode`],
@@ -20,7 +21,7 @@
 //!    without a bearer, as a development plane allows;
 //! 3. watches the link's stream generations and adopts any generation at or above the one it
 //!    serves, a caller's included: on `Open` it replaces the facts with the ones the
-//!    `HelloAccepted` carries, counts the connection and serves the stream, resetting the
+//!    `HelloAccepted` carries, its locations included, counts the connection and serves the stream, resetting the
 //!    backoff at its first timer heartbeat, once it has stayed open for a heartbeat period;
 //!    on any `Ended` it pauses for the `GoAway`'s `reconnect_after`, as is, when it names one,
 //!    or else for the backoff's next delay, then reopens with its own `Hello` only when that
@@ -291,6 +292,10 @@ pub struct Facts {
     pub repositories: Vec<wire::ProjectRepository>,
     /// The project's memory store, when it has one.
     pub memory_store: Option<wire::MemoryStoreLocation>,
+    /// The project's definitions location, when the answer names one.
+    pub definitions: Option<wire::ProjectLocation>,
+    /// The project's settings location, when the answer names one.
+    pub settings: Option<wire::ProjectLocation>,
 }
 
 /// The session's state, its facts and how many streams the plane has accepted.
@@ -671,6 +676,8 @@ impl Supervisor {
                 session_id: Some(accepted.session_id.clone()),
                 repositories: accepted.repositories.clone(),
                 memory_store: accepted.memory_store.clone(),
+                definitions: accepted.definitions.clone(),
+                settings: accepted.settings.clone(),
             });
         });
     }
@@ -734,6 +741,8 @@ impl Supervisor {
                             session_id: None,
                             repositories: response.repositories,
                             memory_store: response.memory_store,
+                            definitions: response.definitions,
+                            settings: response.settings,
                         });
                     }
                 });
