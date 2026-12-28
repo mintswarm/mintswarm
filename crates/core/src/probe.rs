@@ -213,6 +213,9 @@ pub async fn probe_project<H: ProjectProbeHost>(
     host: &H,
     apps: &[(String, AppRole)],
 ) -> ProbeReport {
-    let _ = (record, Reads::new(host), apps);
-    ProbeReport::default()
+    let _ = apps;
+    let mut reads = Reads::new(host);
+    let mut report = ProbeReport::default();
+    let _coverage = coverage::coverage(record, &mut reads, &mut report.failures).await;
+    report
 }
