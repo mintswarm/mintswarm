@@ -80,6 +80,7 @@ fn writes_every_field_under_its_proto_name() {
         policy_sha256: "cd".into(),
         item_rules: vec![],
         tracker: None,
+        sources: None,
     };
     assert_eq!(
         to_value(&stage).expect("writes"),
@@ -100,6 +101,7 @@ fn writes_every_field_under_its_proto_name() {
             "policy_sha256": "cd",
             "item_rules": [],
             "tracker": null,
+            "sources": null,
         })
     );
 
@@ -136,6 +138,7 @@ fn writes_every_field_under_its_proto_name() {
                 "landing_facts": null,
                 "permission_change": null,
                 "tracker": null,
+                "sources": null,
             },
             "lease": null,
             "checkpoint": null,
@@ -566,6 +569,7 @@ fn a_stored_step_job_round_trips() {
             "landing_facts": null,
             "permission_change": null,
             "tracker": null,
+            "sources": null,
         })
     );
 }
@@ -607,6 +611,7 @@ fn a_stored_stage_job_round_trips() {
             "policy_sha256": "",
             "item_rules": [],
             "tracker": null,
+            "sources": null,
         })
     );
 }
@@ -645,6 +650,7 @@ fn stage_and_step_jobs_with_a_tracker_binding_round_trip_in_serde_naming() {
         "policy_sha256": "",
         "item_rules": [],
         "tracker": stored_tracker_binding(),
+        "sources": null,
     });
     let written = round_trip::<StageJob>(&stage_sample);
     assert_eq!(written, stage_sample);
@@ -667,6 +673,7 @@ fn stage_and_step_jobs_with_a_tracker_binding_round_trip_in_serde_naming() {
         "landing_facts": null,
         "permission_change": null,
         "tracker": stored_tracker_binding(),
+        "sources": null,
     });
     let written = round_trip::<StepJob>(&step_sample);
     assert_eq!(written, step_sample);
@@ -674,6 +681,62 @@ fn stage_and_step_jobs_with_a_tracker_binding_round_trip_in_serde_naming() {
     let again: StepJob = from_value(&to_value(&step).expect("the job writes"), Read::Strict)
         .expect("the write-back reads");
     assert_eq!(again, step);
+}
+
+/// A stage job and a step job, each with stored source references, read, write back in full
+/// and pass the JSON round trip unchanged; a job without the `sources` key reads it as `None`.
+#[test]
+fn stage_and_step_jobs_with_source_refs_round_trip_in_serde_naming() {
+    let stored_sources = json!({
+        "sources": [{"locator": "upstream/repo", "forks": ["mintswarm/repo"]}],
+    });
+    let stage_sample = json!({
+        "job_id": "j-1",
+        "attempt_id": "a-1",
+        "issue": 1194,
+        "components": ["api"],
+        "stage": "implement",
+        "harness": "claude",
+        "model": "opus",
+        "effort": null,
+        "base": "b".repeat(40),
+        "instructions": "c".repeat(40),
+        "artefact": "handoff",
+        "round": 1,
+        "inputs": [],
+        "policy_sha256": "",
+        "item_rules": [],
+        "tracker": null,
+        "sources": stored_sources,
+    });
+    let written = round_trip::<StageJob>(&stage_sample);
+    assert_eq!(written, stage_sample);
+
+    let step_sample = json!({
+        "job_id": "j-2",
+        "attempt_id": "a-2",
+        "step": "gates",
+        "base": "a".repeat(40),
+        "head": null,
+        "inputs": [],
+        "push": null,
+        "gates": null,
+        "commit": null,
+        "keep_round": null,
+        "landing_facts": null,
+        "permission_change": null,
+        "tracker": null,
+        "sources": stored_sources,
+    });
+    let written = round_trip::<StepJob>(&step_sample);
+    assert_eq!(written, step_sample);
+
+    let stage: StageJob =
+        from_value(&json!({"issue": 1194}), Read::Strict).expect("a job without sources reads");
+    assert_eq!(stage.sources, None);
+    let step: StepJob =
+        from_value(&json!({"step": "gates"}), Read::Strict).expect("a job without sources reads");
+    assert_eq!(step.sources, None);
 }
 
 /// A stored heartbeat budget: a list of limits with Z-form timestamps, as the runner writes
