@@ -3,7 +3,17 @@
   "installations": [
     {
       "id": 9001,
-      "account": { "login": "acme", "id": 1, "type": "Organization" },
+      "client_id": "Iv23liAcmeEnvoy0001",
+      "account": {
+        "login": "acme",
+        "id": 1,
+        "node_id": "O_kgDOAAAAAQ",
+        "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4",
+        "html_url": "https://github.com/acme",
+        "type": "Organization",
+        "user_view_type": "public",
+        "site_admin": false
+      },
       "repository_selection": "selected",
       "access_tokens_url": "https://api.github.com/app/installations/9001/access_tokens",
       "repositories_url": "https://api.github.com/installation/repositories",
@@ -20,11 +30,25 @@
       "events": [],
       "created_at": "2026-12-01T10:00:00Z",
       "updated_at": "2026-12-01T10:00:00Z",
-      "single_file_name": null
+      "single_file_name": null,
+      "has_multiple_single_files": false,
+      "single_file_paths": [],
+      "suspended_by": null,
+      "suspended_at": null
     },
     {
       "id": 9002,
-      "account": { "login": "acme", "id": 1, "type": "Organization" },
+      "client_id": "Iv23liAcmeBee000002",
+      "account": {
+        "login": "acme",
+        "id": 1,
+        "node_id": "O_kgDOAAAAAQ",
+        "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4",
+        "html_url": "https://github.com/acme",
+        "type": "Organization",
+        "user_view_type": "public",
+        "site_admin": false
+      },
       "repository_selection": "all",
       "access_tokens_url": "https://api.github.com/app/installations/9002/access_tokens",
       "repositories_url": "https://api.github.com/installation/repositories",
@@ -40,7 +64,11 @@
       "events": ["issues"],
       "created_at": "2026-12-01T10:00:00Z",
       "updated_at": "2026-12-01T10:00:00Z",
-      "single_file_name": null
+      "single_file_name": null,
+      "has_multiple_single_files": false,
+      "single_file_paths": [],
+      "suspended_by": null,
+      "suspended_at": null
     }
   ]
 }

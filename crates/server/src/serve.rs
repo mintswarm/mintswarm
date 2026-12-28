@@ -112,6 +112,10 @@ use mintswarm_core::auth_service::repo_roles::{
 };
 use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{AuthServiceImpl, GitHubLinks, GitHubLogin, system_clock};
+use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
+use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
+use mintswarm_core::availability::never_confirm;
+use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners, NoAcceptedState};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
@@ -145,9 +149,10 @@ use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::watch::{
-    GitHubTrustSource, Ingest, IngestError, JOB_LOG_TICK, JobLogFollower, JobLogReport, PgWatchLog,
-    ProjectAdmission, ProjectSenders, Retention, SESSION_RECHECK_INTERVAL, Senders, TrustReport,
-    TrustSource, WatchLog, WatchService, appender, follow_head, prune_periodically, trust_loop,
+    GitHubTrustSource, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK, JobLogFollower,
+    JobLogReport, PgWatchLog, ProjectAdmission, ProjectSenders, Retention,
+    SESSION_RECHECK_INTERVAL, Senders, TrustReport, TrustSource, WatchLog, WatchService, appender,
+    follow_head, prune_periodically, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
@@ -157,8 +162,8 @@ use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
-    ClientError, Clock, KeyStoreEnv, RetryPolicy, TokenClient, Tools, UserTokenClient,
-    plane_installation_permissions,
+    ClientError, Clock, KeyStoreEnv, RetryPolicy, TokenClient, Tools, UserInstallationReads,
+    UserTokenClient, plane_installation_permissions,
 };
 use mintswarm_proto::auth::v1::auth_service_server::AuthServiceServer;
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
@@ -226,6 +231,10 @@ pub enum ServeError {
     /// `apps.sign-in.client_id`, or a GitHub client cannot be built.
     #[error(transparent)]
     GitHubLogin(GitHubLoginError),
+    /// The availability loader's GitHub clients, the envoy's user-token installation reads and
+    /// the keeper's CODEOWNERS reads, cannot be built.
+    #[error("cannot build the availability loader's GitHub clients")]
+    Availability(#[source] ClientError),
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
@@ -923,9 +932,21 @@ impl Drop for DevelopmentTask {
     }
 }
 
+/// What the host hands its ingest beyond the deliveries: the relay, whose hand-off gets each
+/// stored delivery of a project and which marks every loaded project for a sweep on a lost one,
+/// and the installation hook, awaited for each stored delivery of an installation's permission
+/// or repository change (R14), where `serve` drops the envoy's cached grants.
+#[derive(Default)]
+pub struct IngestHooks {
+    /// The delivery relay.
+    pub relay: Option<DeliveryRelay>,
+    /// The installation hook.
+    pub installation_changes: Option<InstallationChanges>,
+}
+
 /// The host task over a store still opening: it races `open` against the queue's close. When
-/// the store opens first it runs [`host`] with `relay`; when the queue closes first it reports
-/// every queued delivery as undrained, marking every loaded project on `relay` for a sweep, and
+/// the store opens first it runs [`host`] with `hooks`; when the queue closes first it reports
+/// every queued delivery as undrained, marking every loaded project on the relay for a sweep, and
 /// ends, since nothing waits on a store.
 pub async fn host_when_open<S: WatchLog + 'static>(
     open: impl Future<Output = S>,
@@ -933,26 +954,26 @@ pub async fn host_when_open<S: WatchLog + 'static>(
     mut deliveries: Deliveries,
     api: ApiListener,
     retention: Retention,
-    relay: Option<DeliveryRelay>,
+    hooks: IngestHooks,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> Result<(), ServeError> {
     let store = tokio::select! {
         store = open => store,
         _ = deliveries.closing() => {
-            let report = marking(report, relay);
+            let report = marking(report, hooks.relay);
             while let Some(delivery) = deliveries.recv().await {
                 report(&lost(&delivery, Lost::Undrained));
             }
             return Ok(());
         }
     };
-    host(
+    host_hooked(
         Arc::new(store),
         senders,
         deliveries,
         api,
         retention,
-        relay,
+        hooks,
         report,
     )
     .await
@@ -988,12 +1009,33 @@ fn marking(
 pub async fn host<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: ProjectSenders,
-    mut deliveries: Deliveries,
+    deliveries: Deliveries,
     api: ApiListener,
     retention: Retention,
     relay: Option<DeliveryRelay>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> Result<(), ServeError> {
+    let hooks = IngestHooks {
+        relay,
+        installation_changes: None,
+    };
+    host_hooked(store, senders, deliveries, api, retention, hooks, report).await
+}
+
+/// [`host`] with `hooks`: the relay, and the installation hook its ingest awaits.
+async fn host_hooked<S: WatchLog + 'static>(
+    store: Arc<S>,
+    senders: ProjectSenders,
+    mut deliveries: Deliveries,
+    api: ApiListener,
+    retention: Retention,
+    hooks: IngestHooks,
+    report: impl Fn(&Report) + Send + Sync + 'static,
+) -> Result<(), ServeError> {
+    let IngestHooks {
+        relay,
+        installation_changes,
+    } = hooks;
     let hand_off = relay.as_ref().map(DeliveryRelay::hand_off);
     let report = Arc::new(marking(report, relay));
     let (head, watched) = watch::channel(None);
@@ -1024,6 +1066,9 @@ pub async fn host<S: WatchLog + 'static>(
     let mut ingest = Ingest::new(store, head, senders);
     if let Some(hand_off) = hand_off {
         ingest = ingest.with_hand_off(hand_off);
+    }
+    if let Some(hook) = installation_changes {
+        ingest = ingest.with_installation_changes(hook);
     }
     let result = drain(
         &ingest,
@@ -1252,6 +1297,112 @@ pub fn api_services(
             control::session_lease(),
             git,
         ),
+    }
+}
+
+/// What the availability of the Control API's item and pull reads is loaded from, built before
+/// anything connects: the `act_as_user` switch, the envoy's App id `apps.sign-in.id`, the
+/// user-token installation reads on `config.github.api`, and each project's CODEOWNERS reads
+/// through the keeper, at its first code repository. [`AvailabilitySetup::on`] puts it on the
+/// API listener's pool and `AuthService`.
+pub struct AvailabilitySetup {
+    act_as_user: bool,
+    envoy: Option<u64>,
+    reads: Arc<UserInstallationReads>,
+    codeowners: BTreeMap<ProjectId, Arc<dyn CodeOwnersAt>>,
+    git: GitHost,
+}
+
+impl std::fmt::Debug for AvailabilitySetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AvailabilitySetup")
+            .field("act_as_user", &self.act_as_user)
+            .field("envoy", &self.envoy)
+            .field("codeowners", &self.codeowners.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AvailabilitySetup {
+    /// The setup of `config`, its CODEOWNERS reads minting with `keeper_tokens`, none without
+    /// the keeper. It sends no request.
+    ///
+    /// # Errors
+    ///
+    /// [`ServeError::Availability`] when a client cannot be built.
+    pub fn of(
+        config: &PlaneConfig,
+        keeper_tokens: Option<&Arc<TokenClient>>,
+    ) -> Result<Self, ServeError> {
+        let reads =
+            UserInstallationReads::new(&config.github.api).map_err(ServeError::Availability)?;
+        let mut codeowners: BTreeMap<ProjectId, Arc<dyn CodeOwnersAt>> = BTreeMap::new();
+        if let Some(tokens) = keeper_tokens {
+            for project in &config.projects {
+                let Some(repository) = code_repositories(project).into_iter().next() else {
+                    continue;
+                };
+                let reader =
+                    KeeperCodeOwners::new(&config.github.api, Arc::clone(tokens), &repository)
+                        .map_err(ServeError::Availability)?;
+                codeowners.insert(project.id().clone(), Arc::new(reader));
+            }
+        }
+        Ok(Self {
+            act_as_user: config.act_as_user,
+            envoy: config.apps.get(&AppRole::SignIn).map(|app| app.id),
+            reads: Arc::new(reads),
+            codeowners,
+            git: config.github.git.clone(),
+        })
+    }
+
+    /// The ingest hook that drops an installation's cached grants, on a pool of its own over
+    /// `database` that connects when the hook first runs, awaited with no spawned task; `None`
+    /// without `apps.sign-in`, whose grants are never cached.
+    ///
+    /// # Errors
+    ///
+    /// [`ServeError::Start`] when the pool settings are not valid.
+    pub fn installation_changes(
+        &self,
+        database: &plane::Config,
+    ) -> Result<Option<InstallationChanges>, ServeError> {
+        if self.envoy.is_none() {
+            return Ok(None);
+        }
+        let pool = plane::open_pool(database)?;
+        let hook: InstallationChanges = Arc::new(move |installation| {
+            let pool = pool.clone();
+            Box::pin(async move {
+                grants::drop_installation(&pool, installation)
+                    .await
+                    .map_err(|error| chain(&error))
+            })
+        });
+        Ok(Some(hook))
+    }
+
+    /// The loader on `queue`'s pool and `auth`: the envoy's grants cache when `apps.sign-in` is
+    /// set, no accepted state yet, and the hook that never confirms.
+    pub fn on(self, queue: &PgJobQueue, auth: &AuthServiceImpl) -> Availability {
+        let pool = queue.pool().clone();
+        let grants = self.envoy.map(|app_id| {
+            let reads: Arc<dyn InstallationReads> = self.reads;
+            AppGrants::new(pool.clone(), reads, app_id, system_clock())
+        });
+        Availability::new(AvailabilityParts::of(
+            pool,
+            auth,
+            AvailabilityRest {
+                grants,
+                act_as_user: self.act_as_user,
+                accepted: Arc::new(NoAcceptedState),
+                codeowners: self.codeowners,
+                confirm: never_confirm(),
+                git: self.git,
+            },
+        ))
     }
 }
 
@@ -2299,6 +2450,9 @@ async fn serve_plane(
         BeeTokens::from(built.map_err(MintError::AppKey))
     });
     let github = github_login(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
+    let availability =
+        AvailabilitySetup::of(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
+    let installation_changes = availability.installation_changes(&database)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
@@ -2551,10 +2705,13 @@ async fn serve_plane(
                 _ => None,
             };
             let github = github.map(|github| github.on(&queue));
+            let reads_queue = queue.clone();
             let mut services = api_services(queue, admission, git, filers, &providers, github);
             if let Some(links) = links {
                 services.auth = services.auth.with_links(links);
             }
+            let availability = availability.on(&reads_queue, &services.auth);
+            services.observe = services.observe.with_availability(Arc::new(availability));
             edge.serve(services.auth.web_sign_in(installation, code_client));
             services
         }
@@ -2567,7 +2724,10 @@ async fn serve_plane(
             .with_origins(settings.api_origins)
             .with_session_cookie(names.session),
         settings.retention,
-        Some(relay),
+        IngestHooks {
+            relay: Some(relay),
+            installation_changes,
+        },
         write_report,
     ));
 
@@ -2860,7 +3020,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ApiListener, Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task,
+        ApiListener, IngestHooks, Log, Lost, Report, STOP_MARGIN, ServeError, ServeSettings, Task,
         code_repositories, finish, host, host_when_open, run_with_log, tracked,
     };
     use crate::webhooks::{self, DeliveryLog, Limits, Receiver, Secret, SecretSource};
@@ -2994,7 +3154,7 @@ projects:
                 deliveries,
                 ApiListener::watch_only(listener),
                 retention,
-                None,
+                IngestHooks::default(),
                 |_| {},
             )
             .await;

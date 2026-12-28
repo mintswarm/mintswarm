@@ -315,6 +315,44 @@ impl RepoRoleCache {
         }
     }
 
+    /// The role of `login`, user `user`, on `repository`: the cached entry while it is fresh,
+    /// and otherwise one read outside any transaction, stored, and returned.
+    ///
+    /// # Errors
+    ///
+    /// [`RefreshError::Store`] when the cache cannot be read or written, and
+    /// [`RefreshError::Read`] when the role read fails.
+    pub async fn role(
+        &self,
+        user: &GitHubUserId,
+        login: &Login,
+        repository: &str,
+    ) -> Result<RepoRole, RefreshError> {
+        let repository = repository.to_ascii_lowercase();
+        let now = (self.clock)();
+        let since = now.checked_sub(self.ttl).unwrap_or(SystemTime::UNIX_EPOCH);
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|error| RefreshError::Store(AuthStoreError::Tx(error)))?;
+        let cached =
+            repo_roles::fresh_for_user(&tx, user, std::slice::from_ref(&repository), since).await;
+        if let Err(error) = tx.rollback().await {
+            tracing::warn!(error = %error, "a role read's transaction did not roll back");
+        }
+        if let Some((_, role)) = cached.map_err(RefreshError::Store)?.into_iter().next() {
+            return Ok(role);
+        }
+        let role = self
+            .reader
+            .read_role(&repository, login, user)
+            .await
+            .map_err(RefreshError::Read)?;
+        self.store(user, &[(repository, role, (self.clock)())])
+            .await
+            .map_err(RefreshError::Store)?;
+        Ok(role)
+    }
+
     /// Drops the entry of `repository` and `user`, so the next admission reads that role again;
     /// false when there was none.
     ///
@@ -356,20 +394,7 @@ impl RepoRoleCache {
     }
 }
 
-/// Whether `role` is `threshold` or above, in the order admin, maintain, write, triage, read and
-/// no access.
+/// Whether `role` is `threshold` or above, as [`RepoRole::at_least`] orders them.
 pub(super) fn meets(role: RepoRole, threshold: RepoRole) -> bool {
-    rank(role) >= rank(threshold)
-}
-
-/// The rank of `role`, higher for more access.
-fn rank(role: RepoRole) -> u8 {
-    match role {
-        RepoRole::Admin => 5,
-        RepoRole::Maintain => 4,
-        RepoRole::Write => 3,
-        RepoRole::Triage => 2,
-        RepoRole::Read => 1,
-        RepoRole::NoAccess => 0,
-    }
+    role.at_least(threshold)
 }

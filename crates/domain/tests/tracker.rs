@@ -4,8 +4,8 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Artifacts, Assignee, Assignments, CodeOwners, Collaborators, CommentEdits, Comments,
     Dependency, Direction, Fields, Issue, IssueType, Issues, KindSource, Kinds, LabelChange,
-    LabelSetter, LabelSetters, LinkKind, Links, Login, Merges, PullLinks, Reactions, Reviews,
-    SetBy, Statuses, Tracker, TrackerBase, deciding_change, is_bot, is_keeper_app,
+    LabelSetter, LabelSetters, LinkKind, Links, Login, Merges, PullLinks, Reactions, RepoRole,
+    Reviews, SetBy, Statuses, Tracker, TrackerBase, deciding_change, is_bot, is_keeper_app,
     skips_keeper_check,
 };
 
@@ -469,4 +469,21 @@ fn two_reads_of_an_issues_setters_merge_label_by_label() {
     assert_eq!(setters.get("one"), Some(&SetBy::Known(setter("zmij"))));
     assert_eq!(setters.get("TWO"), Some(&SetBy::Unknown));
     assert_eq!(setters.get("three"), None);
+}
+
+#[test]
+fn repo_roles_order_from_admin_down_to_no_access() {
+    let order = [
+        RepoRole::Admin,
+        RepoRole::Maintain,
+        RepoRole::Write,
+        RepoRole::Triage,
+        RepoRole::Read,
+        RepoRole::NoAccess,
+    ];
+    for (i, role) in order.iter().enumerate() {
+        for (j, min) in order.iter().enumerate() {
+            assert_eq!(role.at_least(*min), i <= j, "{role:?} at least {min:?}");
+        }
+    }
 }

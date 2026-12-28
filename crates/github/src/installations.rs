@@ -24,6 +24,9 @@ pub struct UserInstallation {
     /// The permissions the installation was granted, by name, each at its level, such as
     /// `administration` at `write`.
     pub permissions: BTreeMap<String, String>,
+    /// Whether the installation is suspended: the reply's `suspended_at` is set. A suspended
+    /// installation's tokens are refused, so it grants nothing.
+    pub suspended: bool,
 }
 
 impl UserInstallation {
@@ -107,5 +110,8 @@ fn installation(item: &Value, endpoint: &str) -> Result<UserInstallation, ReadEr
         id: u64_at(item, "id", endpoint)?,
         app_id: u64_at(item, "app_id", endpoint)?,
         permissions,
+        suspended: item
+            .get("suspended_at")
+            .is_some_and(|suspended| !suspended.is_null()),
     })
 }

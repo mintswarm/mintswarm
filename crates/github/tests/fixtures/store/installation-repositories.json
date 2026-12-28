@@ -8,9 +8,31 @@
       "name": "widgets",
       "full_name": "acme/widgets",
       "private": false,
-      "owner": { "login": "acme", "id": 1, "type": "Organization" },
+      "owner": {
+        "login": "acme",
+        "id": 1,
+        "node_id": "O_kgDOAAAAAQ",
+        "type": "Organization",
+        "site_admin": false
+      },
+      "html_url": "https://github.com/acme/widgets",
+      "description": null,
+      "fork": false,
+      "url": "https://api.github.com/repos/acme/widgets",
+      "archived": false,
+      "disabled": false,
+      "visibility": "public",
       "default_branch": "master",
-      "permissions": { "admin": true, "push": true, "pull": true }
+      "created_at": "2026-11-01T10:00:00Z",
+      "updated_at": "2026-12-01T10:00:00Z",
+      "pushed_at": "2026-12-01T10:00:00Z",
+      "permissions": {
+        "admin": true,
+        "maintain": true,
+        "push": true,
+        "triage": true,
+        "pull": true
+      }
     },
     {
       "id": 502,
@@ -18,9 +40,31 @@
       "name": "gadgets",
       "full_name": "acme/gadgets",
       "private": true,
-      "owner": { "login": "acme", "id": 1, "type": "Organization" },
+      "owner": {
+        "login": "acme",
+        "id": 1,
+        "node_id": "O_kgDOAAAAAQ",
+        "type": "Organization",
+        "site_admin": false
+      },
+      "html_url": "https://github.com/acme/gadgets",
+      "description": "Gadgets.",
+      "fork": false,
+      "url": "https://api.github.com/repos/acme/gadgets",
+      "archived": false,
+      "disabled": false,
+      "visibility": "private",
       "default_branch": "main",
-      "permissions": { "admin": false, "push": true, "pull": true }
+      "created_at": "2026-11-01T10:00:00Z",
+      "updated_at": "2026-12-01T10:00:00Z",
+      "pushed_at": "2026-12-01T10:00:00Z",
+      "permissions": {
+        "admin": false,
+        "maintain": false,
+        "push": true,
+        "triage": true,
+        "pull": true
+      }
     }
   ]
 }

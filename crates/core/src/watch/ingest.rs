@@ -15,8 +15,16 @@
 //!
 //! A hand-off set with [`Ingest::with_hand_off`] is given each delivery of a routed project once
 //! it is stored or found a duplicate, with the normalised event and its raw payload.
+//!
+//! An installation hook set with [`Ingest::with_installation_changes`] is awaited for each
+//! stored or duplicate delivery that [`installation_change`] reads as an installation's
+//! permission or repository change (R14), routed or not, with the installation's id. It is tried
+//! once whatever the append's retries used, then retried every [`APPEND_RETRY_INTERVAL`] within
+//! a window of its own of [`APPEND_RETRY_FOR`], racing the stop's deadline. A hook that still
+//! fails is logged once, and the delivery's outcome stands.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -108,13 +116,41 @@ pub enum IngestError<E: std::error::Error + 'static> {
 /// delivery. It is called on the ingest path, so it must not wait.
 pub type HandOff = Arc<dyn Fn(&ProjectId, &Normalised) + Send + Sync>;
 
+/// What [`Ingest`] awaits for an installation's permission or repository change: given the
+/// installation's id, it drops whatever the plane caches of that installation's grants. Its
+/// error is logged, never returned.
+pub type InstallationChanges =
+    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
+/// The installation id of a delivery of `event` with `payload` that changes an installation's
+/// permissions or repositories (R14): `installation` with `created`, `deleted`, `suspend`,
+/// `unsuspend` or `new_permissions_accepted`, and `installation_repositories` with `added` or
+/// `removed`. `None` for any other event or action, and for a payload without
+/// `installation.id`.
+pub fn installation_change(event: &str, payload: &serde_json::Value) -> Option<u64> {
+    let action = payload.get("action")?.as_str()?;
+    let listed = match event {
+        "installation" => matches!(
+            action,
+            "created" | "deleted" | "suspend" | "unsuspend" | "new_permissions_accepted"
+        ),
+        "installation_repositories" => matches!(action, "added" | "removed"),
+        _ => false,
+    };
+    if !listed {
+        return None;
+    }
+    payload.get("installation")?.get("id")?.as_u64()
+}
+
 /// Ingest over the store `S`: the store, the head watch the watch service wakes on, how
-/// senders are classed, per project, and the hand-off, if any.
+/// senders are classed, per project, the hand-off and the installation hook, if any.
 pub struct Ingest<S> {
     store: Arc<S>,
     head: Arc<watch::Sender<Option<Cursor>>>,
     senders: ProjectSenders,
     hand_off: Option<HandOff>,
+    installation_changes: Option<InstallationChanges>,
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
@@ -124,6 +160,7 @@ impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
             .field("head", &self.head)
             .field("senders", &self.senders)
             .field("hand_off", &self.hand_off.is_some())
+            .field("installation_changes", &self.installation_changes.is_some())
             .finish()
     }
 }
@@ -141,7 +178,16 @@ impl<S: WatchLog> Ingest<S> {
             head,
             senders,
             hand_off: None,
+            installation_changes: None,
         }
+    }
+
+    /// The ingest awaiting `hook` with the installation's id for each stored or duplicate
+    /// delivery that [`installation_change`] reads as an installation change, routed or not.
+    #[must_use]
+    pub fn with_installation_changes(mut self, hook: InstallationChanges) -> Self {
+        self.installation_changes = Some(hook);
+        self
     }
 
     /// The ingest handing each delivery of a routed project to `hand_off`, once it is appended
@@ -208,6 +254,8 @@ impl<S: WatchLog> Ingest<S> {
                     if let (Some(hand_off), Some(project)) = (&self.hand_off, &project) {
                         hand_off(project, &normalised);
                     }
+                    self.installation_changed(event, &normalised.payload, deadline)
+                        .await;
                     return Ok(outcome);
                 }
                 Some(Err(error)) => error,
@@ -224,6 +272,51 @@ impl<S: WatchLog> Ingest<S> {
                 return Err(IngestError::Undrained);
             }
         }
+    }
+}
+
+impl<S> Ingest<S> {
+    /// Awaits the installation hook for a stored delivery of `event` with `payload`, when one is
+    /// set and the delivery is an installation change: one try, unraced, then a retry every
+    /// [`APPEND_RETRY_INTERVAL`] while it begins within [`APPEND_RETRY_FOR`] of the first,
+    /// each wait and try racing `deadline`. A hook that still fails, or that the deadline cuts
+    /// short, is logged once with the installation's id.
+    async fn installation_changed(&self, event: &str, payload: &[u8], deadline: Option<Instant>) {
+        let Some(hook) = &self.installation_changes else {
+            return;
+        };
+        if !matches!(event, "installation" | "installation_repositories") {
+            return;
+        }
+        let Some(installation) = serde_json::from_slice(payload)
+            .ok()
+            .and_then(|payload| installation_change(event, &payload))
+        else {
+            return;
+        };
+        let give_up = Instant::now() + APPEND_RETRY_FOR;
+        let mut error = match hook(installation).await {
+            Ok(()) => return,
+            Err(error) => error,
+        };
+        while Instant::now() + APPEND_RETRY_INTERVAL <= give_up {
+            if until(deadline, tokio::time::sleep(APPEND_RETRY_INTERVAL))
+                .await
+                .is_none()
+            {
+                break;
+            }
+            match until(deadline, hook(installation)).await {
+                None => break,
+                Some(Ok(())) => return,
+                Some(Err(again)) => error = again,
+            }
+        }
+        tracing::warn!(
+            installation,
+            error = %error,
+            "the cached grants of an installation could not be dropped"
+        );
     }
 }
 

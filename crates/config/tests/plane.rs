@@ -389,6 +389,44 @@ fn minimal_document_has_no_password_and_no_projects() {
 }
 
 #[test]
+fn act_as_user_is_false_when_absent_or_null() {
+    assert!(!load(MINIMAL).expect("loads").act_as_user);
+    assert!(
+        !load(&format!("{MINIMAL}act_as_user: null\n"))
+            .expect("loads")
+            .act_as_user
+    );
+}
+
+#[test]
+fn act_as_user_takes_true_and_false_as_given() {
+    assert!(
+        load(&format!("{MINIMAL}act_as_user: true\n"))
+            .expect("loads")
+            .act_as_user
+    );
+    assert!(
+        !load(&format!("{MINIMAL}act_as_user: false\n"))
+            .expect("loads")
+            .act_as_user
+    );
+}
+
+#[test]
+fn act_as_user_refuses_anything_but_a_boolean() {
+    for value in ["yes-please", "1", "[true]", "{ on: true }"] {
+        let error = schema_error_at(
+            load(&format!("{MINIMAL}act_as_user: {value}\n")),
+            "act_as_user",
+        );
+        assert!(
+            error.to_string().contains("must be true or false"),
+            "{value}: {error}"
+        );
+    }
+}
+
+#[test]
 fn without_the_github_status_block_the_plane_polls_githubstatus_every_minute() {
     let config = load(MINIMAL).expect("loads");
     assert_eq!(config.github_status, GithubStatusSettings::default());

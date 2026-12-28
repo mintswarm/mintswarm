@@ -1,7 +1,7 @@
 //! `Ingest` and `follow_head` over `MemoryWatchLog` and a scripted store, under paused tokio
 //! time: sender classes, routing by repository, the head that only moves forward, append
 //! retries, the further try after an unanswered append, the drain deadline and a recreated
-//! store, and the plane event appender's retries.
+//! store, the plane event appender's retries, and the installation hook with its own retries.
 
 #![cfg(test)]
 
@@ -13,9 +13,10 @@ use mintswarm_config::Trust;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
-    APPEND_RETRY_FOR, AppendOutcome, Cursor, Filter, Ingest, IngestError, MemoryWatchLog,
-    Normalised, Page, PlaneEvent, ProjectSenders, Pruned, Retention, Senders, StoreFailure,
-    WEBHOOK_KIND, WatchLog, appender, follow_head,
+    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AppendOutcome, Cursor, Filter, Ingest, IngestError,
+    InstallationChanges, MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned,
+    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, appender, follow_head,
+    installation_change,
 };
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::tracker::Login;
@@ -743,4 +744,208 @@ async fn a_click_delivery_stores_the_delivery_and_its_facts_only() {
     let head = store.head().await.expect("the store reads");
     assert!(head.is_some());
     assert_eq!(store.oldest().await.expect("the store reads"), head);
+}
+
+/// An installation event's payload for `action` on installation `id`.
+fn installation_body(action: &str, id: u64) -> serde_json::Value {
+    json!({
+        "action": action,
+        "installation": { "id": id, "app_id": 3003, "account": { "login": "acme" } },
+        "sender": { "login": "someone", "type": "User" },
+    })
+}
+
+#[test]
+fn the_seven_r14_event_and_action_pairs_name_their_installation() {
+    for (event, action) in [
+        ("installation", "created"),
+        ("installation", "deleted"),
+        ("installation", "suspend"),
+        ("installation", "unsuspend"),
+        ("installation", "new_permissions_accepted"),
+        ("installation_repositories", "added"),
+        ("installation_repositories", "removed"),
+    ] {
+        assert_eq!(
+            installation_change(event, &installation_body(action, 9001)),
+            Some(9001),
+            "{event} {action}"
+        );
+    }
+}
+
+#[test]
+fn other_events_and_actions_are_no_installation_change() {
+    assert_eq!(
+        installation_change("ping", &json!({ "zen": "Keep it simple." })),
+        None
+    );
+    assert_eq!(
+        installation_change("installation", &installation_body("transferred", 9001)),
+        None
+    );
+    assert_eq!(
+        installation_change("issues", &installation_body("created", 9001)),
+        None
+    );
+    assert_eq!(
+        installation_change("installation", &json!({ "action": "created" })),
+        None
+    );
+}
+
+/// The calls a hook was given, and how many of its first calls fail.
+#[derive(Default)]
+struct HookCalls {
+    calls: Mutex<Vec<u64>>,
+    failures: Mutex<usize>,
+}
+
+impl HookCalls {
+    fn failing(failures: usize) -> Arc<Self> {
+        Arc::new(Self {
+            failures: Mutex::new(failures),
+            ..Self::default()
+        })
+    }
+
+    fn calls(&self) -> Vec<u64> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The hook recording into `calls`.
+    fn hook(calls: &Arc<Self>) -> InstallationChanges {
+        let calls = Arc::clone(calls);
+        Arc::new(move |id| {
+            let calls = Arc::clone(&calls);
+            Box::pin(async move {
+                calls
+                    .calls
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(id);
+                let mut failures = calls
+                    .failures
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *failures > 0 {
+                    *failures -= 1;
+                    Err("a scripted drop failure".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+        })
+    }
+}
+
+/// Delivers an installation event of `action` on installation 9001 through `ingest`.
+async fn deliver_installation<S: WatchLog>(
+    ingest: &Ingest<S>,
+    delivery: &str,
+    event: &str,
+    action: &str,
+) -> Result<AppendOutcome, IngestError<S::Error>> {
+    let body = serde_json::to_vec(&installation_body(action, 9001)).expect("serialises");
+    ingest
+        .ingest(delivery, event, body, SystemTime::now(), None)
+        .await
+}
+
+#[tokio::test]
+async fn a_stored_or_duplicate_installation_change_awaits_the_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(0);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_installation_changes(HookCalls::hook(&calls));
+    for _ in 0..2 {
+        deliver_installation(&ingest, "d-1", "installation", "new_permissions_accepted")
+            .await
+            .expect("stored or a duplicate");
+    }
+    deliver_installation(&ingest, "d-2", "installation_repositories", "removed")
+        .await
+        .expect("stored");
+    assert_eq!(calls.calls(), [9001, 9001, 9001]);
+}
+
+#[tokio::test]
+async fn a_ping_or_an_unlisted_installation_action_calls_no_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(0);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_installation_changes(HookCalls::hook(&calls));
+    let ping = serde_json::to_vec(&json!({ "zen": "Keep it simple." })).expect("serialises");
+    ingest
+        .ingest("d-1", "ping", ping, SystemTime::now(), None)
+        .await
+        .expect("a ping is stored");
+    deliver_installation(&ingest, "d-2", "installation", "transferred")
+        .await
+        .expect("stored");
+    assert!(calls.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_append_calls_no_hook() {
+    let store = Arc::new(ScriptedLog::failing_appends([StoreFailure::Permanent]));
+    let calls = HookCalls::failing(0);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_installation_changes(HookCalls::hook(&calls));
+    let outcome = deliver_installation(&ingest, "d-1", "installation", "suspend").await;
+    assert!(matches!(outcome, Err(IngestError::Store(_))), "{outcome:?}");
+    assert!(calls.calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hook_that_fails_once_is_retried_a_second_later() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(1);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_installation_changes(HookCalls::hook(&calls));
+    let started = Instant::now();
+    let outcome = deliver_installation(&ingest, "d-1", "installation", "deleted").await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(calls.calls(), [9001, 9001]);
+    assert_eq!(started.elapsed(), APPEND_RETRY_INTERVAL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hook_that_keeps_failing_is_given_up_and_the_delivery_stays_appended() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let calls = HookCalls::failing(usize::MAX);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_installation_changes(HookCalls::hook(&calls));
+    let started = Instant::now();
+    let outcome = deliver_installation(&ingest, "d-1", "installation", "unsuspend").await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(started.elapsed(), APPEND_RETRY_FOR);
+    let tries = APPEND_RETRY_FOR.as_secs() / APPEND_RETRY_INTERVAL.as_secs() + 1;
+    assert_eq!(calls.calls().len(), usize::try_from(tries).expect("small"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hook_is_tried_after_an_append_that_used_its_whole_window() {
+    let store = Arc::new(ScriptedLog::slow_failing_appends([(
+        APPEND_RETRY_FOR + Duration::from_secs(5),
+        StoreFailure::Unanswered,
+    )]));
+    let calls = HookCalls::failing(0);
+    let (ingest, _head) = ingest(&store);
+    let ingest = ingest.with_installation_changes(HookCalls::hook(&calls));
+    let outcome = deliver_installation(&ingest, "d-1", "installation", "created").await;
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(calls.calls(), [9001]);
 }

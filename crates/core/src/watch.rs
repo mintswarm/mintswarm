@@ -78,7 +78,10 @@ pub use github::{
     BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,
     untrusted,
 };
-pub use ingest::{APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, HandOff, Ingest, IngestError};
+pub use ingest::{
+    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, HandOff, Ingest, IngestError, InstallationChanges,
+    installation_change,
+};
 pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
 pub use job_changed::JOB_CHANGED_KIND;
 pub use job_log_follower::{JOB_LOG_BATCH, JOB_LOG_TICK, JobLogFollower, JobLogReport};
