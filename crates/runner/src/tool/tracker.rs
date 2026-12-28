@@ -2,7 +2,7 @@
 //! the runtime of one tool run and the reads a tracker tool needs, whether it writes or only
 //! reads, and the keeper's and the bee's logins from their App configs. [`super::artefact`],
 //! [`super::pr`], [`super::field`], [`super::glossary`], [`super::ancestor_decisions`],
-//! [`super::intake_trust`] and [`super::corpus`] use them.
+//! [`super::intake_trust`], [`super::corpus`] and [`super::issue`] use them.
 
 use std::path::{Path, PathBuf};
 
