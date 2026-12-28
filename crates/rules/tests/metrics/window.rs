@@ -4,7 +4,8 @@ use mintswarm_rules::metrics::window::iso_week;
 use mintswarm_rules::metrics::{Attribution, By, Window};
 
 use super::support::{
-    at, december, decision, fact, intervention, pr_reverted, report_of, root, row, rows, stage_run,
+    at, december, decision, fact, intervention, pr_merged, pr_reverted, report_of, root, row, rows,
+    scored, stage_run,
 };
 
 #[test]
@@ -125,4 +126,37 @@ fn runs_count_in_the_window_they_ended() {
     let tokens = rows(&report, "tokens_output");
     assert_eq!(tokens.len(), 1);
     assert_eq!(tokens[0].value.value, Some(5.0));
+}
+
+#[test]
+fn each_new_attribution_reads_only_its_own_kind() {
+    let merge = fact(pr_merged(1, 501, "2026-12-03T10:00:00Z"));
+    let score = fact(scored(
+        1,
+        "a",
+        "landing",
+        (0.9, "safe", 0.8),
+        &[],
+        "2026-12-04T10:00:00Z",
+    ));
+    let landed = fact(root(1, "merged", "2026-12-05T10:00:00Z", None));
+    let run = fact(stage_run(1, "plan", "a", "2026-12-02T10:00:00Z"));
+    let taken = fact(decision(
+        1,
+        "a",
+        "plan_approval",
+        "approved",
+        "2026-12-02T11:00:00Z",
+    ));
+    let all = [&merge, &score, &landed, &run, &taken];
+    for (attribution, own, at_time) in [
+        (Attribution::Merge, &merge, "2026-12-03T10:00:00Z"),
+        (Attribution::Scored, &score, "2026-12-04T10:00:00Z"),
+        (Attribution::TreeLanding, &landed, "2026-12-05T10:00:00Z"),
+    ] {
+        for fact in all {
+            let expected = std::ptr::eq(fact, own).then(|| at(at_time));
+            assert_eq!(attribution.instant(fact), expected, "{attribution:?}");
+        }
+    }
 }
