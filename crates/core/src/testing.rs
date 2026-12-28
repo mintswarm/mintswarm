@@ -3,8 +3,9 @@
 //! specification every [`Store`](crate::store::Store) passes, the blob store specification every
 //! [`BlobStore`](crate::blob::BlobStore) passes, the work-item DAG specification every
 //! [`ItemDag`](crate::item_dag::ItemDag) passes, valid project records, handle registries of one tracker, registered runners, a
-//! scripted [`PinHost`](crate::pins::PinHost) in [`host`], and, behind the `pg-tests` feature,
-//! pinned permission policies and short-lived Postgres instances.
+//! scripted [`PinHost`](crate::pins::PinHost) and
+//! [`ProjectProbeHost`](crate::probe::ProjectProbeHost) in [`host`], and, behind the `pg-tests`
+//! feature, pinned permission policies and short-lived Postgres instances.
 
 pub mod blob;
 pub mod handles;

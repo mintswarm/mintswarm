@@ -49,7 +49,9 @@
 //! providers it serves, the token login provider among them, the login and session RPCs, and the
 //! session check every guarded handler calls first. [`app_keys`] reads the bee's and the
 //! keeper's private keys from the SecretStore entries `apps` names, and builds their token
-//! clients from them.
+//! clients from them. [`probe`] is the project probe: the check of one project's record and
+//! locations through the hosting reads before work starts, every failure reported per check,
+//! with a serves report per tracker.
 
 pub mod action_endpoints;
 mod api_write;
@@ -85,6 +87,7 @@ pub mod permissions;
 pub mod pins;
 pub mod plane;
 pub mod priority;
+pub mod probe;
 pub mod projects;
 pub mod queue;
 pub mod reclassify;
