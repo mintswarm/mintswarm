@@ -331,27 +331,19 @@ pub(super) async fn documents<H: ProjectProbeHost>(
             report.not_run.extend(after_load(&reason));
         }
     }
-    for (key, state) in &documents.mappings {
+    for (_, state) in &documents.mappings {
         let MappingState::NotLoaded(error) = state else {
             continue;
         };
-        let Some(tracker) = record
-            .trackers()
-            .iter()
-            .find(|tracker| tracker.tracker_key == *key)
-        else {
+        let failure = not_loaded(error);
+        let ProbeFailure::DocumentNotLoaded { document, .. } = &failure else {
             continue;
         };
-        let document = mapping_document(&tracker.mapping);
-        let named = report.failures.iter().any(|failure| {
-            matches!(failure, ProbeFailure::DocumentNotLoaded { document: named, .. } if *named == document)
+        let named = report.failures.iter().any(|reported| {
+            matches!(reported, ProbeFailure::DocumentNotLoaded { document: named, .. } if named == document)
         });
         if !named {
-            report.failures.push(ProbeFailure::DocumentNotLoaded {
-                location: Some(LocationKind::Settings),
-                document,
-                class: PinError::Config(error.clone()).class(),
-            });
+            report.failures.push(failure);
         }
     }
     documents
