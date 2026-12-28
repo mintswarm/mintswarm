@@ -489,15 +489,10 @@ impl RepoConfig {
             check_dependencies(block(Stage::Review), &block_path(Stage::Review))?;
         let (review_caps, review_clear) = check_review_at(pipeline, &pipeline_path, block)?;
         let retries = check_retries(pipeline.get("retries"), &pipeline_path.key("retries"))?;
-        let deadmission_grace = match pipeline.get("deadmission_grace_seconds") {
-            None => DEFAULT_DEADMISSION_GRACE,
-            Some(value) => Duration::from_secs(bounded(
-                value,
-                &pipeline_path.key("deadmission_grace_seconds"),
-                0,
-                None,
-            )?),
-        };
+        let deadmission_grace = check_deadmission_grace(
+            pipeline.get("deadmission_grace_seconds"),
+            &pipeline_path.key("deadmission_grace_seconds"),
+        )?;
         let affinity_grace = match pipeline.get("affinity_grace") {
             None => DEFAULT_AFFINITY_GRACE,
             Some(value) => check_affinity_grace(value, &pipeline_path.key("affinity_grace"))?,
@@ -846,6 +841,18 @@ pub(crate) fn known(map: &Map<String, Value>, path: &Path, allowed: &[&str]) -> 
     match map.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(Error::schema(&path.key(key), "unknown key")),
         None => Ok(()),
+    }
+}
+
+/// The de-admission grace `value`, the `pipeline.deadmission_grace_seconds` at `path`: a
+/// non-negative integer of seconds, [`DEFAULT_DEADMISSION_GRACE`] when absent.
+pub(crate) fn check_deadmission_grace(
+    value: Option<&Value>,
+    path: &Path,
+) -> Result<Duration, Error> {
+    match value {
+        None => Ok(DEFAULT_DEADMISSION_GRACE),
+        Some(value) => Ok(Duration::from_secs(bounded(value, path, 0, None)?)),
     }
 }
 
