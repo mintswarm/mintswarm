@@ -5,14 +5,16 @@
 //!   identity's link with [`links::lock`], refuses a link that holds another GitHub user id (the
 //!   same-account check), reads [`links::find_by_github_user`] and refuses a GitHub user id
 //!   another identity holds, so it never aborts the transaction to learn either, and otherwise
-//!   writes a version of the entry `github-link/<identity id>` and inserts or updates the link
-//!   row. A first link is serialised by the unique constraints, not by the row lock, which covers
+//!   writes a version of the entry `github-link/<identity id>`, inserts or updates the link
+//!   row and appends the identity's `availability.link_changed` in the same transaction. A first
+//!   link is serialised by the unique constraints, not by the row lock, which covers
 //!   nothing while the identity has no link: a caller rolls back on a link conflict
 //!   ([`is_link_conflict`]) and runs its transaction once more, whose reads then give the
 //!   refusal.
 //! - **The token pair.** The entry holds the pair as JSON, `access`, `access_expires_at`,
 //!   `refresh` and `refresh_expires_at`, each `null` when GitHub gave none.
-//! - **Unlink.** [`GitHubLinks::unlink`] deletes the link and its entry in one transaction, then,
+//! - **Unlink.** [`GitHubLinks::unlink`] deletes the link and its entry and appends the
+//!   identity's `availability.link_changed` in one transaction, then,
 //!   outside any transaction, revokes the grant with the deleted access token at best effort: a
 //!   failed revocation, a plane without the sign-in App's client secret, or an entry that cannot
 //!   be read is logged, and the link is gone all the same.
@@ -37,6 +39,7 @@ use tonic::Status;
 use super::check::{database_unavailable, store_status};
 use crate::auth_store::{AuthStoreError, LINK_LOCK_WAIT, Uniqueness, links};
 use crate::ext::{PgSecretStore, PgTx, SecretStore as _, SecretStoreError, SingleTenant, TenantId};
+use crate::watch::link_changed;
 
 /// What the plane serves the GitHub link with: the SecretStore, the sign-in App's id, the
 /// tenant, the sign-in App's user-token client with its client secret, which grant revocation
@@ -188,7 +191,8 @@ impl GitHubLinks {
     }
 
     /// Creates or refreshes `identity`'s link to GitHub user `user`, of login `login`, keeping
-    /// `tokens`, in `tx` at `now`, or refuses it storing nothing.
+    /// `tokens`, in `tx` at `now`, appending its `availability.link_changed` in `tx`, or refuses
+    /// it storing nothing and appending nothing.
     pub(crate) async fn store_link(
         &self,
         tx: &PgTx,
@@ -223,6 +227,7 @@ impl GitHubLinks {
         } else {
             links::insert(tx, &self.tenant, &link).await?;
         }
+        link_changed::append(tx, identity, now).await?;
         Ok(LinkOutcome::Stored(link))
     }
 
@@ -244,12 +249,14 @@ impl GitHubLinks {
             .map(proto_link))
     }
 
-    /// Deletes `identity`'s link and its entry in one transaction, then revokes the grant with
-    /// the deleted access token at best effort. With no link it changes nothing.
+    /// Deletes `identity`'s link and its entry and appends its `availability.link_changed` at
+    /// `now`, in one transaction, then revokes the grant with the deleted access token at best
+    /// effort. With no link it changes nothing and appends nothing.
     pub(crate) async fn unlink(
         &self,
         pool: &deadpool_postgres::Pool,
         identity: &IdentityId,
+        now: SystemTime,
     ) -> Result<(), Status> {
         let tx = PgTx::begin(pool)
             .await
@@ -265,6 +272,7 @@ impl GitHubLinks {
             };
             links::delete(&tx, identity).await?;
             self.store.delete(&tx, &link.token_ref).await?;
+            link_changed::append(&tx, identity, now).await?;
             Ok(Some(access))
         }
         .await;

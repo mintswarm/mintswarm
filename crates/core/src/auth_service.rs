@@ -936,7 +936,9 @@ impl AuthService for AuthServiceImpl {
         let Some(links) = &self.links else {
             return Err(links_not_served());
         };
-        links.unlink(&self.pool, &caller.identity.id).await?;
+        links
+            .unlink(&self.pool, &caller.identity.id, (self.clock)())
+            .await?;
         Ok(Response::new(UnlinkResponse {}))
     }
 

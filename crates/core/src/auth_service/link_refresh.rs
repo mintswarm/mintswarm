@@ -11,8 +11,9 @@
 //!   sessions the organisation admitted when the person is no longer a member. A caller that
 //!   waited for the lock re-reads the version the first committed and makes no GitHub call.
 //! - **The broken-link transition.** [`mark_link_broken`] is the only code that sets a link to
-//!   `refresh_failed`. It serves a refused refresh here; its use for a 401 on any user-token
-//!   call is planned (#677).
+//!   `refresh_failed`, and appends the identity's `availability.link_changed` in the caller's
+//!   transaction when it changes the link. It serves a refused refresh here; its use for a 401
+//!   on any user-token call is planned (#677).
 //!
 //! A refresh timeout, a lock wait that runs out, or a failed write rolls back, so the stored
 //! refresh token stays. No error, `Debug` output or log carries a token.
@@ -29,6 +30,7 @@ use super::links::{self as link_entry, GitHubLinks};
 use super::{AuthServiceImpl, Caller, links_not_served};
 use crate::auth_store::{AuthStoreError, links, sessions};
 use crate::ext::{PgTx, SecretStore as _, SecretStoreError};
+use crate::watch::link_changed;
 
 /// How close to its expiry a stored access token is refreshed: 5 minutes, so an action that
 /// takes several GitHub calls does not start with a token about to run out.
@@ -167,7 +169,7 @@ async fn refresh_in(
         Ok(tokens) => tokens,
         Err(UserTokenError::Refused { code }) => {
             tracing::warn!(identity = %identity.0, code, "GitHub refused a link's refresh");
-            mark_link_broken(tx, identity)
+            mark_link_broken(tx, identity, now)
                 .await
                 .map_err(|error| store_status(&error))?;
             return Ok(Refreshed::Broken);
@@ -221,21 +223,31 @@ async fn refresh_in(
 /// token. It is the only code that writes that state.
 ///
 /// It takes the link's row lock, which costs nothing when `tx` holds it already, and changes
-/// only an active link: a revoked or missing link is left as it is. It gives whether it changed
-/// the link.
+/// only an active link: a revoked or missing link is left as it is. When it changes the link it
+/// appends the identity's `availability.link_changed` at `at` in `tx`, so every caller's change
+/// has its event. It gives whether it changed the link.
 ///
 /// # Errors
 ///
 /// [`AuthStoreError::LockTimeout`] when the row lock is not granted within the link lock wait,
-/// and any other failure of the store; the caller rolls back.
-pub async fn mark_link_broken(tx: &PgTx, identity: &IdentityId) -> Result<bool, AuthStoreError> {
+/// [`AuthStoreError::WatchLog`] when the event's append fails, and any other failure of the
+/// store; the caller rolls back.
+pub async fn mark_link_broken(
+    tx: &PgTx,
+    identity: &IdentityId,
+    at: SystemTime,
+) -> Result<bool, AuthStoreError> {
     let Some(link) = links::lock(tx, identity).await? else {
         return Ok(false);
     };
     if link.state.0 != LinkState::Active.as_str_name() {
         return Ok(false);
     }
-    links::set_state(tx, identity, LinkState::RefreshFailed).await
+    let changed = links::set_state(tx, identity, LinkState::RefreshFailed).await?;
+    if changed {
+        link_changed::append(tx, identity, at).await?;
+    }
+    Ok(changed)
 }
 
 /// The `INTERNAL` status of a link entry that cannot be read or holds no pair.

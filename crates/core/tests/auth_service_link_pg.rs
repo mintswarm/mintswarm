@@ -5,8 +5,10 @@
 //! session, a retry after a link conflict updating the held link, `ALREADY_EXISTS` for an
 //! account linked elsewhere, concurrent first links resolving to a refusal, the same-account
 //! check's `PERMISSION_DENIED`, `GetLink` showing no token, `Unlink` deleting the link and its
-//! entry and revoking the grant at best effort, and a link handle never opening a session. No
-//! real credential or network is used.
+//! entry and revoking the grant at best effort, and a link handle never opening a session. Each
+//! login, device link and Unlink that changes a link appends one `availability.link_changed`
+//! for the identity in its transaction, and a refusal, a rolled-back write or an Unlink without
+//! a link appends none. No real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -31,6 +33,7 @@ use mintswarm_core::auth_store::pre_sessions;
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::watch::LINK_CHANGED_KIND;
 use mintswarm_domain::auth::{SecretRef, SessionLimits, TokenHash};
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::tracker::Login;
@@ -47,6 +50,8 @@ use mintswarm_proto::auth::v1::{
     PollDeviceLinkRequest, PollDeviceLoginRequest, SessionGrant, UnlinkRequest,
 };
 use mintswarm_proto::common::v1::Secret;
+use mintswarm_proto::watch::v1::watch_event::Body;
+use mintswarm_proto::watch::v1::{LinkChanged, WatchEvent};
 use prost::Message as _;
 use serde_json::Value;
 use tokio_postgres::{Client, NoTls};
@@ -531,6 +536,33 @@ impl World {
     fn requests(&self) -> usize {
         self.github.requests().len()
     }
+
+    /// The identity of each stored `availability.link_changed` event, in log order.
+    async fn link_events(&self) -> Vec<String> {
+        link_events(&self.admin).await
+    }
+}
+
+/// The identity of each `availability.link_changed` event stored in the watch log `admin`
+/// reads, in log order, decoded from its envelope.
+async fn link_events(admin: &Client) -> Vec<String> {
+    admin
+        .query(
+            "SELECT envelope FROM mintswarm.watch_log WHERE kind = $1 ORDER BY id",
+            &[&LINK_CHANGED_KIND],
+        )
+        .await
+        .expect("the watch log reads")
+        .into_iter()
+        .map(|row| {
+            let envelope: Vec<u8> = row.get(0);
+            let event = WatchEvent::decode(envelope.as_slice()).expect("the envelope decodes");
+            match event.body {
+                Some(Body::LinkChanged(LinkChanged { identity_id })) => identity_id,
+                other => panic!("a link_changed event carries LinkChanged, not {other:?}"),
+            }
+        })
+        .collect()
 }
 
 /// An admin transaction holding an uncommitted `github_links` insert.
@@ -619,7 +651,7 @@ async fn a_device_login_creates_the_link_and_its_entry() {
     assert_eq!(
         world.links().await,
         vec![(
-            identity,
+            identity.clone(),
             OCTOCAT_ID,
             "octocat".to_owned(),
             APP_ID,
@@ -628,6 +660,7 @@ async fn a_device_login_creates_the_link_and_its_entry() {
         )]
     );
     assert_eq!(world.versions(&name).await.len(), 1);
+    assert_eq!(world.link_events().await, vec![identity]);
     let pair = tokens_of(user_token::ACCESS_TOKEN);
     assert_eq!(world.entry_tokens(&name).await, pair);
     for token in &pair {
@@ -654,6 +687,7 @@ async fn a_second_login_refreshes_the_link() {
     let links = world.links().await;
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].5, world.clock.now());
+    assert_eq!(world.link_events().await, vec![identity.clone(), identity]);
 }
 
 #[tokio::test]
@@ -676,6 +710,7 @@ async fn a_failed_session_insert_rolls_back_the_link() {
     assert_eq!(world.count("github_links").await, 0);
     assert_eq!(world.count("secret_versions").await, 0);
     assert_eq!(world.count("sessions").await, 0);
+    assert!(world.link_events().await.is_empty(), "the event rolls back");
 }
 
 #[tokio::test]
@@ -699,6 +734,7 @@ async fn a_failed_link_write_still_opens_the_session() {
         .expect("the session opened");
     assert_eq!(world.count("github_links").await, 0);
     assert_eq!(world.count("secret_versions").await, 0);
+    assert!(world.link_events().await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -854,7 +890,9 @@ async fn linking_an_account_linked_elsewhere_is_already_exists() {
     let handle = world.begin_link(&b).await;
     world.grant(user_token::ACCESS_TOKEN, "octocat", OCTOCAT_ID);
     let refused = World::poll_link(world.service.clone(), b.clone(), handle.clone()).await;
+    let events = world.link_events().await;
     assert_code(refused, Code::AlreadyExists);
+    assert_eq!(world.link_events().await, events, "a refusal emits nothing");
     assert_eq!(world.link_of(&a_identity).await, a_link);
     assert_eq!(world.versions(&a_name).await, a_versions);
     assert_eq!(world.entry_tokens(&a_name).await, a_tokens);
@@ -959,6 +997,11 @@ async fn unlink_deletes_the_link_and_entry_and_revokes_the_grant() {
     world.unlink(&token, 204).await;
     assert_eq!(world.count("github_links").await, 0);
     assert!(world.versions(&name).await.is_empty());
+    assert_eq!(
+        world.link_events().await,
+        vec![identity.clone(), identity.clone()],
+        "the login's event, then Unlink's"
+    );
     let revocations: Vec<_> = world
         .github
         .requests()
@@ -991,6 +1034,33 @@ async fn unlink_deletes_the_link_and_entry_and_revokes_the_grant() {
         .await
         .expect("Unlink without a link answers OK");
     assert_eq!(world.requests(), requests);
+    assert_eq!(
+        world.link_events().await.len(),
+        2,
+        "Unlink without a link emits nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_device_link_emits_link_changed_for_the_identity() {
+    let (world, a_identity, b) = a_linked_b_unlinked().await;
+    let b_identity = world.identity_of(&b).await;
+    let before = world.link_events().await;
+    assert_eq!(
+        before,
+        vec![a_identity, b_identity.clone(), b_identity.clone()],
+        "A's login, B's login and B's Unlink"
+    );
+
+    let handle = world.begin_link(&b).await;
+    world.grant(user_token::ACCESS_TOKEN, "hubot", HUBOT_ID);
+    World::poll_link(world.service.clone(), b.clone(), handle)
+        .await
+        .expect("B links again");
+    let mut expected = before;
+    expected.push(b_identity.clone());
+    assert_eq!(world.link_events().await, expected);
+    assert!(world.link_of(&b_identity).await.is_some());
 }
 
 #[tokio::test]

@@ -6,7 +6,9 @@
 //! refresh token kept, the admitting organisation's membership re-read with the new token, in
 //! one attempt cut off after the refresh timeout, a caller that waited for the lock refused once
 //! its session was ended, the provider's client refreshing without the client secret, and a
-//! non-interactive session refused. No real credential or network is used.
+//! non-interactive session refused. The broken-link transition appends one
+//! `availability.link_changed`, and a call on a link already broken appends none. No real
+//! credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -27,12 +29,15 @@ use mintswarm_config::{
 use mintswarm_core::auth_service::repo_roles::{
     RepoRoleCache, RoleRead, RoleReadError, RoleReader,
 };
-use mintswarm_core::auth_service::{AuthServiceImpl, Caller, Clock, GitHubLinks, GitHubLogin};
+use mintswarm_core::auth_service::{
+    AuthServiceImpl, Caller, Clock, GitHubLinks, GitHubLogin, mark_link_broken,
+};
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::watch::LINK_CHANGED_KIND;
 use mintswarm_domain::auth::{SecretRef, SessionLimits, TokenHash};
-use mintswarm_domain::ids::{GitHubUserId, ProviderId};
+use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::{Request as Sent, Responder};
 use mintswarm_github::test_fixtures::{cla, user_token};
@@ -44,6 +49,9 @@ use mintswarm_proto::auth::v1::{
     BeginLoginRequest, ClientKind, GetSessionRequest, PollDeviceLoginRequest,
 };
 use mintswarm_proto::common::v1::Secret;
+use mintswarm_proto::watch::v1::watch_event::Body;
+use mintswarm_proto::watch::v1::{LinkChanged, WatchEvent};
+use prost::Message as _;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_postgres::{Client, NoTls};
@@ -485,6 +493,27 @@ impl World {
             .get(0)
     }
 
+    /// The identity of each stored `availability.link_changed` event, in log order.
+    async fn link_events(&self) -> Vec<String> {
+        self.admin
+            .query(
+                "SELECT envelope FROM mintswarm.watch_log WHERE kind = $1 ORDER BY id",
+                &[&LINK_CHANGED_KIND],
+            )
+            .await
+            .expect("the watch log reads")
+            .into_iter()
+            .map(|row| {
+                let envelope: Vec<u8> = row.get(0);
+                let event = WatchEvent::decode(envelope.as_slice()).expect("the envelope decodes");
+                match event.body {
+                    Some(Body::LinkChanged(LinkChanged { identity_id })) => identity_id,
+                    other => panic!("a link_changed event carries LinkChanged, not {other:?}"),
+                }
+            })
+            .collect()
+    }
+
     /// The stored state of `identity`'s link.
     async fn link_state(&self, identity: &str) -> String {
         self.admin
@@ -722,6 +751,11 @@ async fn a_refused_refresh_breaks_the_link_and_keeps_the_session() {
     let world = setup(Options::default()).await;
     let token = world.login(user_token::ACCESS_TOKEN).await;
     let identity = world.identity_of(&token).await;
+    assert_eq!(
+        world.link_events().await,
+        vec![identity.clone()],
+        "the login's"
+    );
     world.near_expiry();
     world.github.reply(200, bad_refresh_token());
     assert_code(world.user_token(&token).await, Code::FailedPrecondition);
@@ -729,6 +763,11 @@ async fn a_refused_refresh_breaks_the_link_and_keeps_the_session() {
     assert_eq!(
         world.link_state(&identity).await,
         "LINK_STATE_REFRESH_FAILED"
+    );
+    assert_eq!(
+        world.link_events().await,
+        vec![identity.clone(), identity.clone()],
+        "the broken-link transition emits one event"
     );
     assert!(!world.revoked(&token).await);
     world
@@ -746,8 +785,36 @@ async fn a_broken_link_is_refused_without_a_github_call() {
     world.github.reply(200, bad_refresh_token());
     assert_code(world.user_token(&token).await, Code::FailedPrecondition);
     let sent = world.sent();
+    let events = world.link_events().await;
     assert_code(world.user_token(&token).await, Code::FailedPrecondition);
     assert_eq!(world.sent(), sent);
+    assert_eq!(world.link_events().await, events);
+}
+
+#[tokio::test]
+async fn mark_link_broken_on_a_broken_link_emits_nothing() {
+    let world = setup(Options::default()).await;
+    let token = world.login(user_token::ACCESS_TOKEN).await;
+    let identity = IdentityId(world.identity_of(&token).await);
+    let broken = |at: SystemTime| {
+        let pool = world.pool.clone();
+        let identity = identity.clone();
+        async move {
+            let tx = PgTx::begin(&pool).await.expect("a transaction begins");
+            let changed = mark_link_broken(&tx, &identity, at)
+                .await
+                .expect("the transition runs");
+            tx.commit().await.expect("it commits");
+            changed
+        }
+    };
+    assert!(broken(at(1_800_000_000)).await, "an active link breaks");
+    assert_eq!(
+        world.link_events().await,
+        vec![identity.0.clone(), identity.0.clone()]
+    );
+    assert!(!broken(at(1_800_000_000)).await, "a broken link stays");
+    assert_eq!(world.link_events().await.len(), 2, "and emits nothing");
 }
 
 #[tokio::test]
