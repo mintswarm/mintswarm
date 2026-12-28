@@ -2112,8 +2112,8 @@ terms:
   - term: "question set"
     definition: >-
       The questions a stage puts to a person together, each of the kind must decide, recommended
-      or assumption. A set with a must-decide or recommended question is blocking and suspends
-      the stage, and a set of assumptions alone does not.
+      or assumption. A set with a must-decide or recommended question is blocking and blocks the
+      asking job until a person answers it, and a set of assumptions alone blocks nothing.
     kind: "project"
     see: ["assumption", "interaction job", "auto-acceptance"]
     refs: ["api/proto/mintswarm/runner/v1/events.proto", "crates/proto/src/check/stage.rs"]
@@ -3968,3 +3968,22 @@ terms:
     see: ["location store", "repo key", "runner directory", "work branch"]
     refs: ["docs/architecture/runner-layout.md"]
     symbols: ["CodeStore", "HeldCodeStore"]
+
+  - term: "ask"
+    definition: >-
+      One request a running attempt makes of a person, a question set or a permission request,
+      kept once per asking job and request id. Every interaction the request opens names it.
+    kind: "project"
+    see: ["question set", "interaction job"]
+    refs: ["docs/architecture/job-queue.md#interaction-records"]
+    symbols: ["AskKind", "NewAsk"]
+
+  - term: "short reference"
+    definition: >-
+      The label by which people and stages name one of an item's interactions: s3 for the item's
+      third question set and s3/q1 for its question q1, or c2 for the second among the item's
+      human calls, escalations and cancelled interactions. The number is the rank by id among
+      the item's interactions of that group, computed when read.
+    kind: "project"
+    see: ["question set", "assumption"]
+    refs: ["docs/architecture/runner-protocol.md"]
