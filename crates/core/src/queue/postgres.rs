@@ -551,7 +551,8 @@ impl PgJobQueue {
     /// and the offer rule read, the `item_permission_rules` table of
     /// `20261226113634_item_permission_rules`, the `directives` table of
     /// `20261227152515_runner_directives`, the `app_grants` and `app_grant_epoch` tables of
-    /// `20261228000051_app_grants`, the jobs' statuses stored by their generated `job/v1` names, and the
+    /// `20261228000051_app_grants`, the `item_drafts` and `steer_messages` tables of
+    /// `20261228033110_item_drafts_and_steer_messages`, the jobs' statuses stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.

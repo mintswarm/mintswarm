@@ -503,20 +503,28 @@ pub(super) const UNBLOCKED: &str = "SELECT j.id FROM mintswarm.jobs j WHERE j.id
 pub(super) const DELETE_JOBS: &str =
     "DELETE FROM mintswarm.jobs WHERE id = ANY($1) RETURNING work_item_id";
 
-/// Deletes those of the work items `$1` that are left with no job, and closes the assumptions of
-/// each one's project and issue at the plane's clock: nobody can overrule them any more. One that
-/// is closed already keeps its time.
+/// Deletes those of the work items `$1` that are left with no job, closes the assumptions and
+/// the messages of each one's project and issue at the plane's clock, since nobody can overrule
+/// the ones or take in the others any more, and deletes its drafts. An assumption or a message
+/// that is closed already keeps its time.
 pub(super) const DELETE_EMPTY_WORK_ITEMS: &str = concat!(
     "WITH emptied AS (\
      DELETE FROM mintswarm.work_items w \
      WHERE w.id = ANY($1) \
      AND NOT EXISTS (SELECT 1 FROM mintswarm.jobs j WHERE j.work_item_id = w.id) \
-     RETURNING w.project_id, w.issue) \
-     UPDATE mintswarm.interactions i SET closed_at = ",
+     RETURNING w.project_id, w.issue), \
+     assumptions AS (UPDATE mintswarm.interactions i SET closed_at = ",
     clock!(),
     " FROM emptied e \
      WHERE i.project_id = e.project_id AND i.issue = e.issue \
-     AND i.kind = 'INTERACTION_KIND_ASSUMPTION' AND i.closed_at IS NULL"
+     AND i.kind = 'INTERACTION_KIND_ASSUMPTION' AND i.closed_at IS NULL RETURNING 1), \
+     messages AS (UPDATE mintswarm.steer_messages m SET closed_at = ",
+    clock!(),
+    " FROM emptied e \
+     WHERE m.project_id = e.project_id AND m.issue = e.issue AND m.closed_at IS NULL \
+     RETURNING 1) \
+     DELETE FROM mintswarm.item_drafts d USING emptied e \
+     WHERE d.project_id = e.project_id AND d.issue = e.issue"
 );
 
 /// The jobs a deletion of the jobs `$1` takes: those, the interactions that block them, the ones
@@ -1394,7 +1402,9 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `user_code` column of `device_logins`, which the API listener's `AuthService` and the HTTP
 /// edge read, and `20261226113634_item_permission_rules` the `item_permission_rules` table, and
 /// `20261227152515_runner_directives` the `directives` table, and
-/// `20261228000051_app_grants` the `app_grants` and `app_grant_epoch` tables, is in place: the
+/// `20261228000051_app_grants` the `app_grants` and `app_grant_epoch` tables, and
+/// `20261228033110_item_drafts_and_steer_messages` the `item_drafts` and `steer_messages` tables,
+/// is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
@@ -1407,7 +1417,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `bound_run` and `home_away_since` columns of `jobs`, the `sessions`, `login_tokens` and
 /// `repo_roles` tables, the `provider` column of `pre_sessions`, the `user_code` column of
 /// `device_logins`, the `item_permission_rules` table, the `directives` table, the
-/// `app_grants` and `app_grant_epoch` tables, the
+/// `app_grants` and `app_grant_epoch` tables, the `item_drafts` and `steer_messages` tables, the
 /// `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
@@ -1469,6 +1479,8 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND to_regclass('mintswarm.directives') IS NOT NULL \
      AND to_regclass('mintswarm.app_grants') IS NOT NULL \
      AND to_regclass('mintswarm.app_grant_epoch') IS NOT NULL \
+     AND to_regclass('mintswarm.item_drafts') IS NOT NULL \
+     AND to_regclass('mintswarm.steer_messages') IS NOT NULL \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.pre_sessions') AND attname = 'provider' \
          AND NOT attisdropped) \
@@ -2650,6 +2662,8 @@ mod tests {
             "'mintswarm.repo_roles'",
             "'mintswarm.app_grants'",
             "'mintswarm.app_grant_epoch'",
+            "'mintswarm.item_drafts'",
+            "'mintswarm.steer_messages'",
             "'mintswarm.directives'",
             "'mintswarm.run_revisions'",
             "'revision_id'",
