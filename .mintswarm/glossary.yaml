@@ -3366,11 +3366,11 @@ terms:
 
   - term: "timeout step"
     definition: >-
-      One step of a human call's timeouts: a duration counted from when the call's interaction
+      One step of a waiting call's timeouts: a duration counted from when the call's own job
       became unblocked, and a chain that runs once when that time has passed while the call
       still waits.
     kind: "project"
-    see: ["human call"]
+    see: ["waiting call", "human call", "event wait"]
     refs: ["docs/architecture/pipelines.md#69-timeouts-and-interpolation"]
     symbols: ["TimeoutStep", "TimeoutClock"]
 
@@ -4177,3 +4177,12 @@ terms:
     not: ["capability probe"]
     refs: ["crates/github/src/retry.rs", "crates/github/src/writes.rs"]
     symbols: ["Probe", "Landing"]
+
+  - term: "waiting call"
+    definition: >-
+      A call whose own job waits for something outside the run, a person's answer for a human
+      call or an external event for an event wait, and which alone takes timeout steps and ends
+      as deadline when a timeout chain ends its wait.
+    kind: "project"
+    see: ["human call", "event wait", "timeout step"]
+    refs: ["docs/architecture/pipeline-engine.md#timeouts"]
