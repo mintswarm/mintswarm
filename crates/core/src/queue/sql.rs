@@ -2513,6 +2513,7 @@ mod tests {
             include_str!("../intake.rs"),
             include_str!("../intake/drafts.rs"),
             include_str!("../intake/search.rs"),
+            include_str!("../reply.rs"),
         ]
         .into_iter()
         .flat_map(string_literals)

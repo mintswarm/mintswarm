@@ -97,8 +97,8 @@ pub(super) const INSERT_MESSAGE: &str = concat!(
     ")"
 );
 
-/// Every text above, for the test that each prepares.
-#[cfg(all(test, feature = "pg-tests"))]
+/// Every text above, for the tests below and the test that each prepares.
+#[cfg(test)]
 pub(super) const ALL: &[&str] = &[
     ITEM_SETS,
     HAS_ITEM,
@@ -113,3 +113,63 @@ pub(super) const ALL: &[&str] = &[
     NEWEST_MESSAGE,
     INSERT_MESSAGE,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{ALL, INSERT_MESSAGE, SAVE_DRAFT};
+
+    #[test]
+    fn every_stamp_is_the_kept_clock() {
+        assert!(
+            SAVE_DRAFT.contains(concat!("$4::text::jsonb, ", clock!(), ")")),
+            "{SAVE_DRAFT}"
+        );
+        assert!(
+            SAVE_DRAFT.contains("updated_at = EXCLUDED.updated_at"),
+            "{SAVE_DRAFT}"
+        );
+        assert!(
+            INSERT_MESSAGE.contains(concat!("$10::text, ", clock!(), ")")),
+            "{INSERT_MESSAGE}"
+        );
+        let stamping = [SAVE_DRAFT, INSERT_MESSAGE];
+        for text in ALL {
+            assert!(!text.contains("::timestamptz"), "{text} binds a time");
+            assert_eq!(text.contains(clock!()), stamping.contains(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn no_statement_reads_another_clock() {
+        for text in ALL {
+            let lower = text.to_ascii_lowercase();
+            for other in ["now()", "statement_timestamp()", "clock_timestamp()"] {
+                assert!(!lower.contains(other), "{text} reads {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_statement_names_its_tables_in_full() {
+        for text in ALL {
+            for table in [
+                "asks ",
+                "interactions ",
+                "jobs ",
+                "work_items ",
+                "pipeline_runs ",
+                "work_item_owner ",
+                "run_frames ",
+                "item_drafts ",
+                "steer_messages ",
+            ] {
+                for (at, _) in text.match_indices(table) {
+                    assert!(
+                        text[..at].ends_with("mintswarm."),
+                        "{text} names {table} without its schema"
+                    );
+                }
+            }
+        }
+    }
+}
