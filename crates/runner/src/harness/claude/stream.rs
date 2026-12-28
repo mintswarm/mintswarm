@@ -7,14 +7,15 @@
 //! - `rate_limit_event` gives the rate-limit signal, the last one kept: its status, its limit
 //!   type and `resetsAt` in Unix seconds, 0 or absent meaning no reset time, throttled when the
 //!   status is `rejected`;
-//! - `result` gives the final reply, absent on the error subtypes, the terminal reason, and the
-//!   usage from the result's own `usage` and `total_cost_usd`, never a sum of the message usages;
+//! - `result` gives the final reply, absent on the error subtypes and when `is_error` is true,
+//!   the terminal reason, and the usage from the result's own `usage` and `total_cost_usd`, never
+//!   a sum of the message usages;
 //! - `assistant` is read and gives nothing; any other kind, and a line that is not JSON, is
 //!   counted in `other_events`.
 //!
-//! The outcome: subtype `success` succeeded; otherwise a throttled rate limit is throttled,
-//! `error_during_execution` with terminal reason `aborted_streaming` is cancelled, and anything
-//! else, a missing result included, failed.
+//! The outcome: subtype `success` without `is_error` succeeded. Otherwise, a success with an
+//! error included, a throttled rate limit is throttled, `error_during_execution` with terminal
+//! reason `aborted_streaming` is cancelled, and anything else, a missing result included, failed.
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -45,6 +46,7 @@ pub struct ClaudeReader {
     usage: Option<Usage>,
     rate_limit: Option<RateLimit>,
     subtype: Option<String>,
+    is_error: bool,
     terminal_reason: Option<String>,
     other_events: usize,
 }
@@ -81,7 +83,8 @@ impl ClaudeReader {
 
     fn result(&mut self, event: &Value) {
         self.subtype = text(event, "subtype");
-        self.final_reply = text(event, "result");
+        self.is_error = event.get("is_error").and_then(Value::as_bool) == Some(true);
+        self.final_reply = text(event, "result").filter(|_| !self.is_error);
         self.terminal_reason = text(event, "terminal_reason");
         if self.session_id.is_none() {
             self.session_id = text(event, "session_id");
@@ -111,7 +114,7 @@ impl ClaudeReader {
             .as_ref()
             .is_some_and(|limit| limit.throttled);
         match self.subtype.as_deref() {
-            Some(SUCCESS) => AttemptOutcomeKind::Succeeded,
+            Some(SUCCESS) if !self.is_error => AttemptOutcomeKind::Succeeded,
             _ if throttled => AttemptOutcomeKind::Throttled,
             Some(ERROR_DURING_EXECUTION)
                 if self.terminal_reason.as_deref() == Some(ABORTED_STREAMING) =>

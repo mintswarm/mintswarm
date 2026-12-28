@@ -213,3 +213,25 @@ fn unreadable_and_unknown_lines_are_counted_and_a_missing_result_fails() {
     assert_eq!(transcript.outcome, AttemptOutcomeKind::Failed);
     assert_eq!(transcript.usage, None);
 }
+
+#[test]
+fn a_success_with_an_error_and_a_rejected_signal_is_throttled() {
+    let transcript = replay([
+        r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1767225600}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"result":"Usage limit reached"}"#,
+    ]);
+    assert_eq!(transcript.outcome, AttemptOutcomeKind::Throttled);
+    assert_eq!(transcript.final_reply, None);
+}
+
+#[test]
+fn a_success_with_an_error_alone_failed() {
+    let transcript = replay([
+        r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":0}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: 500"}"#,
+    ]);
+    assert_eq!(transcript.outcome, AttemptOutcomeKind::Failed);
+    assert_eq!(transcript.final_reply, None);
+}
