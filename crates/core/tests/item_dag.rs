@@ -136,6 +136,26 @@ async fn dropped_transaction_leaves_nothing() {
 }
 
 #[tokio::test]
+async fn sources_add_once_and_read_back() {
+    spec::sources_add_once_and_read_back(memory).await;
+}
+
+#[tokio::test]
+async fn sources_need_a_full_row() {
+    spec::sources_need_a_full_row(memory).await;
+}
+
+#[tokio::test]
+async fn sources_survive_a_demotion_and_go_with_the_row() {
+    spec::sources_survive_a_demotion_and_go_with_the_row(memory).await;
+}
+
+#[tokio::test]
+async fn dropped_transaction_leaves_no_sources() {
+    spec::dropped_transaction_leaves_no_sources(memory).await;
+}
+
+#[tokio::test]
 async fn malformed_writes_are_invalid() {
     spec::malformed_writes_are_invalid(memory).await;
 }

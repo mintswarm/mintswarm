@@ -29,12 +29,13 @@ use mintswarm_domain::tracker::RepoRole;
 use mintswarm_proto::watch::v1::WatchEvent;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use super::sources::SourceItem;
 use super::{
     ActiveItem, ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, ListedPull,
     LockedItems, Mark, NodeRef, ProjectQuery, ProjectView, PullQuery, PullStamp, PullWrite,
     StoredItem, StoredPull, TrackedItems, TrackedItemsError, Written, check, check_against,
-    check_pull, item_after, item_order, open_blockers_of, pull_after, pull_order, stub_row,
-    with_edges, written_pull, written_row,
+    check_pull, check_sources, check_sources_depth, item_after, item_order, open_blockers_of,
+    pull_after, pull_order, stub_row, with_edges, written_pull, written_row,
 };
 use crate::store::RowVersion;
 use crate::watch::MemoryWatchLog;
@@ -52,12 +53,14 @@ struct Node {
     reconciled_at: SystemTime,
 }
 
-/// The rows, each row's outgoing edges, the pull rows, and the projects.
+/// The rows, each row's outgoing edges, the pull rows, each row's source items, and the
+/// projects.
 #[derive(Clone, Debug, Default)]
 struct State {
     rows: BTreeMap<ItemKey, Node>,
     edges: BTreeMap<ItemKey, BTreeSet<Edge>>,
     pulls: BTreeMap<PullKey, StoredPull>,
+    sources: BTreeMap<ItemKey, BTreeSet<SourceItem>>,
     projects: BTreeMap<ProjectId, ProjectView>,
 }
 
@@ -413,9 +416,11 @@ impl State {
             .collect()
     }
 
-    /// Deletes `key`'s row with every edge from or to it, as the cascade does, and clears the
-    /// links to it, as the foreign key's `ON DELETE SET NULL` does, raising no version.
+    /// Deletes `key`'s row with every edge from or to it and its source items, as the cascades
+    /// do, and clears the links to it, as the foreign key's `ON DELETE SET NULL` does, raising
+    /// no version.
     fn delete(&mut self, key: &ItemKey) {
+        self.sources.remove(key);
         for pull in self.pulls.values_mut() {
             if pull.row.item.as_ref() == Some(key) {
                 pull.row.item = None;
@@ -744,6 +749,35 @@ impl TrackedItems for MemoryLockedItems {
                 .extend(events.into_iter().map(|event| (event, at)));
         }
         Ok(())
+    }
+
+    async fn add_sources(
+        &mut self,
+        key: &ItemKey,
+        sources: &BTreeSet<SourceItem>,
+    ) -> Result<u64, TrackedItemsError> {
+        check_sources(key, sources)?;
+        let depth = self
+            .state
+            .rows
+            .get(key)
+            .ok_or(TrackedItemsError::NotFound)?
+            .row
+            .depth;
+        check_sources_depth(depth)?;
+        let held = self.state.sources.entry(key.clone()).or_default();
+        let added = sources
+            .iter()
+            .filter(|source| held.insert((*source).clone()))
+            .count();
+        if held.is_empty() {
+            self.state.sources.remove(key);
+        }
+        Ok(u64::try_from(added).unwrap_or(u64::MAX))
+    }
+
+    async fn sources(&mut self, key: &ItemKey) -> Result<BTreeSet<SourceItem>, TrackedItemsError> {
+        Ok(self.state.sources.get(key).cloned().unwrap_or_default())
     }
 }
 

@@ -1045,12 +1045,14 @@ check "mintswarm-dev-bee: no events, no webhook" \
   jq -e '.default_events == [] and (has("hook_attributes") | not)' "$here/manifests/mintswarm-dev-bee.json"
 check "mintswarm-dev-keeper: no hook_attributes: the webhook URL and secret are set by hand in the App's settings" \
   jq -e 'has("hook_attributes") | not' "$here/manifests/mintswarm-dev-keeper.json"
-check "the envoy's permissions are exactly administration write and metadata read" \
-  eq "$(jq -cS .default_permissions "$here/manifests/mintswarm-dev-envoy.json")" '{"administration":"write","metadata":"read"}'
+check "the envoy's permissions are exactly administration, issues and pull_requests write and metadata read" \
+  eq "$(jq -cS .default_permissions "$here/manifests/mintswarm-dev-envoy.json")" '{"administration":"write","issues":"write","metadata":"read","pull_requests":"write"}'
 check "mintswarm-dev-envoy: no events, no webhook" \
   jq -e '.default_events == [] and (has("hook_attributes") | not)' "$here/manifests/mintswarm-dev-envoy.json"
 check "mintswarm-dev-envoy: its description names administration" \
   jq -e '.description | strings | test("administration")' "$here/manifests/mintswarm-dev-envoy.json"
+check "mintswarm-dev-envoy: its description names the sign-in and the attention board" \
+  jq -e '.description | strings | test("sign-in") and test("attention board")' "$here/manifests/mintswarm-dev-envoy.json"
 
 # Helpers for the runs of create.
 cat > "$sandbox/setsid.py" <<'EOF'
