@@ -4511,3 +4511,24 @@ terms:
     see: ["intake trust", "trusted actor", "collaborator permission cache"]
     refs: ["docs/architecture/project-trackers.md#intake-trust"]
     symbols: ["TrustPermission"]
+
+  - term: "project mode"
+    definition: >-
+      How far the factory runs a project, stored per project as observed, owned or released. A
+      reconcile inserts a new project as observed and never changes a stored mode.
+    kind: "project"
+    see: ["project record", "probe hold"]
+    refs: ["docs/architecture/projects.md"]
+    symbols: ["ProjectMode"]
+
+  - term: "probe hold"
+    aliases: ["held project"]
+    definition: >-
+      The plane's keeping of a project out of observed, and from admission and work, while its
+      latest project probe verdict fails or it has none yet, whatever its stored project mode. A
+      probe run that passes lifts it, and a later failing run holds the project again.
+    kind: "project"
+    see: ["project probe", "project mode", "admission"]
+    not: ["held interaction", "held event"]
+    refs: ["docs/architecture/projects.md"]
+    symbols: ["ProbeVerdicts", "probe_loop"]
