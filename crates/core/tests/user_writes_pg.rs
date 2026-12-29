@@ -35,7 +35,9 @@ use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::tracker::github::{UserWrite, UserWrites};
 use mintswarm_core::user_writes::{ACTION_REFUSED, UserWritePath, UserWriteRequest};
-use mintswarm_core::watch::{AdmissionSettings, LINK_CHANGED_KIND, ProjectAdmission};
+use mintswarm_core::watch::{
+    AdmissionSettings, LINK_CHANGED_KIND, ProjectActions, ProjectAdmission,
+};
 use mintswarm_domain::auth::{
     ActionOutcome, ClientKindName, GitHubLink, GitHubSessionFacts, Identity, LinkStateName,
     SecretRef, Session, TokenHash,
@@ -197,10 +199,12 @@ fn settings() -> AdmissionSettings {
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
-        actions: ActionTable::default()
-            .with(Action::ApprovePlan, owner.clone())
-            .with(Action::ApproveDesign, owner.clone())
-            .with(Action::ApproveDecomposition, owner),
+        actions: ProjectActions::uniform(
+            ActionTable::default()
+                .with(Action::ApprovePlan, owner.clone())
+                .with(Action::ApproveDesign, owner.clone())
+                .with(Action::ApproveDecomposition, owner),
+        ),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId(HEAD.to_owned()),

@@ -46,8 +46,8 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeTrackerError};
 use mintswarm_core::tracker::{BlockersListing, Listing};
 use mintswarm_core::watch::{
-    AdmissionSettings, Normalised, ProjectAdmission, ProjectSenders, Senders, WEBHOOK_KIND,
-    untrusted,
+    AdmissionSettings, Normalised, ProjectActions, ProjectAdmission, ProjectSenders, Senders,
+    WEBHOOK_KIND, untrusted,
 };
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
@@ -715,7 +715,7 @@ fn admission() -> ProjectAdmission {
             kinds: Kinds::issue_types([]),
             grace: Duration::from_secs(600),
             state: Some(settings(REPO).state),
-            actions: mintswarm_config::ActionTable::default(),
+            actions: ProjectActions::default(),
             settings_commit: RevId("c".repeat(40)),
             definitions_commit: RevId("c".repeat(40)),
             short_title: None,

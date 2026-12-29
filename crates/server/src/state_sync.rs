@@ -806,7 +806,7 @@ pub async fn load_projects<P>(
                 peer_logins: built.peers,
                 trust: settings.rule(setup.senders.roles(repository)),
                 state: state.clone(),
-                actions: settings.actions.clone(),
+                actions: settings.actions.for_repository(repository).clone(),
                 commands_since: setup.commands_since.clone(),
                 sources: sources.shared(),
             },

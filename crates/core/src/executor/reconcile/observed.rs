@@ -291,7 +291,10 @@ pub(crate) async fn observe<R: PullReads>(
         candidate_head: &candidate.head,
         opened_at,
     };
-    let approve_pr = settings.actions.get(mintswarm_config::Action::ApprovePr);
+    let approve_pr = settings
+        .actions
+        .for_repository(repository)
+        .get(mintswarm_config::Action::ApprovePr);
     let Some(observed) = decide(reviews, against, &groups, &roles, approve_pr) else {
         return Ok("none".to_owned());
     };

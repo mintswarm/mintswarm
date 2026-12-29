@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust, TrustPermission};
+use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_core::control::CLIENT_HEADER;
 use mintswarm_core::intake::{IntakeService, SUBMIT_TICKET_RPC, TicketFiler, TicketFilers};
 use mintswarm_core::migrations;
@@ -33,7 +33,7 @@ use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, PgJobQueue};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_core::tracker::Listing;
-use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
+use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectActions, ProjectAdmission};
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
 use mintswarm_domain::tracker::{
@@ -379,7 +379,7 @@ async fn setup() -> World {
             grace: Duration::from_secs(600),
             state: None,
             short_title: None,
-            actions: ActionTable::default(),
+            actions: ProjectActions::default(),
             components: ComponentLabels::parse("component:{name}"),
             component_names: BTreeSet::from(["core".to_owned(), "docs".to_owned()]),
             settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),

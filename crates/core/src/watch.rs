@@ -130,10 +130,10 @@ pub use subscribe::{
 pub use trust::{
     AdmissionLookup, AdmissionSettings, BEE_CONFIG_VAR, ComponentLabels, ComponentNames,
     KEEPER_CONFIG_VAR, KeeperConfigError, LoadTrustError, LocationTrustSource, PERMANENT_RETRY,
-    ProjectAdmission, ReadTrustError, SETTINGS_CHECK, SettingsAdmission, SettingsMarks,
-    TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, bee_configs, bee_paths,
-    keeper_config, load_admission, load_error, read_admission_components, read_admission_settings,
-    read_error, settings_push, token_error, token_read_error, trust_loop,
+    ProjectActions, ProjectAdmission, ReadTrustError, SETTINGS_CHECK, SettingsAdmission,
+    SettingsMarks, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, bee_configs,
+    bee_paths, keeper_config, load_admission, load_error, read_admission_components,
+    read_admission_settings, read_error, settings_push, token_error, token_read_error, trust_loop,
 };
 
 /// A watch request or value that breaks the shared rules.

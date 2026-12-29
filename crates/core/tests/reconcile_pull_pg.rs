@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust, TrustPermission};
+use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_core::executor::reconcile::TrackerReads;
 use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull, reconcile_pull_job};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -27,7 +27,9 @@ use mintswarm_core::testing::item_dag::{self as spec, PROJECT, full_row};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_core::tracker::{ReadFailure, ReadFailureKind};
-use mintswarm_core::watch::{AdmissionSettings, PULL_CHANGED_KIND, ProjectAdmission};
+use mintswarm_core::watch::{
+    AdmissionSettings, PULL_CHANGED_KIND, ProjectActions, ProjectAdmission,
+};
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
@@ -90,7 +92,7 @@ fn settings() -> AdmissionSettings {
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId(COMMIT.to_owned()),
