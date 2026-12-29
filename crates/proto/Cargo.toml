@@ -86,6 +86,8 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 # Reads the `google.rpc.ErrorInfo` reason of the fake plane's `Register` refusals in
 # `tests/fake_plane.rs`.
 tonic-types = { workspace = true }
+# The temporary journal directories of `tests/journal.rs`.
+tempfile = { workspace = true }
 
 [build-dependencies]
 protox = { workspace = true }
