@@ -3549,17 +3549,18 @@ terms:
     aliases: ["provider definition"]
     definition: >-
       A way of signing in to the control plane that mintswarm.yaml defines under providers, such
-      as github or token, with its admission rule and session limits.
+      as github, oidc or token, with its admission rule and session limits.
     kind: "project"
     see: ["login admission", "session limits", "bootstrap operator"]
     refs: ["docs/architecture/authentication.md"]
 
   - term: "login admission"
     definition: >-
-      A github login provider's rule for who may sign in through it: membership of listed
-      organisations, a login list, or a role of write or higher on a served repository.
+      A login provider's rule for who may sign in through it: for github, membership of listed
+      organisations, a login list, or a role of write or higher on a served repository; for
+      oidc, its claim rule.
     kind: "project"
-    see: ["login provider"]
+    see: ["login provider", "claim rule"]
     not: ["admission"]
     refs: ["docs/architecture/authentication.md"]
 
@@ -3716,10 +3717,11 @@ terms:
 
   - term: "pre-session"
     definition: >-
-      The server-side state of one browser sign-in, link or fresh sign-in flow, keyed by the
-      hash of its cookie, single-use and short-lived.
+      The server-side state of one sign-in, link or fresh sign-in flow, keyed by the hash of a
+      random secret (its cookie, a device link's handle or a loopback redirect's state),
+      single-use and short-lived.
     kind: "project"
-    see: ["mintswarm session"]
+    see: ["mintswarm session", "loopback redirect"]
     refs: ["crates/domain/src/auth.rs"]
     symbols: ["PreSession"]
 
@@ -4739,3 +4741,30 @@ terms:
     kind: "project"
     see: ["action id", "echo"]
     refs: ["docs/architecture/authentication.md#availability", "docs/architecture/control-api.md#rules"]
+
+  - term: "claim rule"
+    definition: >-
+      An oidc login provider's login admission: a mapping of ID token claims to accepted values,
+      any one of which admits, checked at each login.
+    kind: "project"
+    see: ["login admission", "ID token"]
+    not: ["claim"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "ID token"
+    definition: >-
+      The signed JSON Web Token an OpenID Connect issuer returns beside the access token, which
+      states the person's subject, the issuer, the audience, the nonce of the request and other
+      claims.
+    kind: "domain"
+    see: ["claim rule"]
+    refs: ["https://openid.net/specs/openid-connect-core-1_0.html#IDToken"]
+
+  - term: "loopback redirect"
+    definition: >-
+      A redirect sign-in of a native client in which the browser returns the authorisation code
+      to a listener the client opened on 127.0.0.1; the CLI and the console MCP pass the code to
+      the plane with CompleteLogin.
+    kind: "domain"
+    see: ["device flow", "login provider", "pre-session"]
+    refs: ["https://www.rfc-editor.org/rfc/rfc8252#section-7.3", "docs/architecture/authentication.md#messages"]
