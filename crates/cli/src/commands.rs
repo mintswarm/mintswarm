@@ -95,9 +95,10 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 |mut client| async move { client.list_items(request).await },
             )
             .await?;
-            let broken = answer.items.iter_mut().fold(false, |broken, item| {
-                availability::offered(&mut item.availability) || broken
-            });
+            let mut broken = false;
+            for item in &mut answer.items {
+                broken |= availability::offered(&mut item.availability);
+            }
             print_offered(&answer, broken)
         }
         Command::Items(Items::Get { number }) => {
@@ -130,9 +131,10 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 |mut client| async move { client.list_pulls(request).await },
             )
             .await?;
-            let broken = answer.pulls.iter_mut().fold(false, |broken, pull| {
-                availability::offered(&mut pull.availability) || broken
-            });
+            let mut broken = false;
+            for pull in &mut answer.pulls {
+                broken |= availability::offered(&mut pull.availability);
+            }
             print_offered(&answer, broken)
         }
         Command::Pulls(Pulls::Get { repository, number }) => {
