@@ -711,6 +711,7 @@ fn admission() -> ProjectAdmission {
         let settings = AdmissionSettings {
             trust: trust(),
             kinds: Kinds::issue_types([]),
+            item_kinds: Default::default(),
             grace: Duration::from_secs(600),
             state: Some(settings(REPO).state),
             actions: mintswarm_config::ActionTable::default(),

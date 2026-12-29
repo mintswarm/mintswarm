@@ -83,6 +83,7 @@ fn settings() -> AdmissionSettings {
             ..Trust::default()
         },
         kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,

@@ -221,6 +221,7 @@ impl Sweep {
             settings: AdmissionSettings {
                 trust: trust(),
                 kinds: Kinds::issue_types([]),
+                item_kinds: Default::default(),
                 grace: Duration::from_secs(600),
                 state: Some(state(StatusMode::IssueStatus)),
                 actions: ActionTable::default(),

@@ -8,7 +8,8 @@
 //! location, through the settings-only read ([`read_project_settings`]), reading no path outside
 //! that location: the labels and authors of `trust.yaml` `ingest`, the grace of `settings.yaml`,
 //! the kinds, state, short title and component label pattern of the admission tracker's mapping,
-//! and the actions, their App roles mapped back to App slugs through the plane's slug-to-role
+//! the kinds of each tracking tracker's mapping ([`ItemKinds::ByTracker`]), which reconcile
+//! classifies an item by, and the actions, their App roles mapped back to App slugs through the plane's slug-to-role
 //! pairs. [`read_admission_components`] reads the names apart, at one commit of the definitions
 //! location, through the definitions-only read ([`read_component_names`]). Both fail with a
 //! [`ReadTrustError`], which [`read_error`] classes.
@@ -36,7 +37,8 @@
 //!
 //! [`load_admission`] is the repository-config read the board uses: it reads
 //! `.mintswarm/config.yaml` once, at a branch's head, through any [`RepoReads`], and fills every
-//! [`AdmissionSettings`] field from that one read.
+//! [`AdmissionSettings`] field from that one read, its one tracker's kinds classifying every item
+//! ([`ItemKinds::Shared`]).
 //!
 //! [`keeper_config`] finds the keeper App's configuration, through [`KEEPER_CONFIG_VAR`] or
 //! [`AppConfig::keeper_path`], and refuses the bee's. A location's ref is never assumed to be its
@@ -52,14 +54,15 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use mintswarm_config::{
-    Action, ActionTable, ActionTrust, CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, LocationReader,
-    ProjectConfigError, ProjectSettings, RoleActionTable, RoleActionTrust, StateSettings,
-    TrackerMapping, Trust, load_repo_config, read_component_names, read_project_settings,
+    Action, ActionTable, ActionTrust, CONFIG_FILE, DEFINITIONS_DIR, Document, DocumentKind,
+    LocationReader, MappingDocument, ProjectConfigError, ProjectSettings, RoleActionTable,
+    RoleActionTrust, StateSettings, TrackerMapping, Trust, load_repo_config, read_component_names,
+    read_project_settings,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{ProjectId, RevId};
-use mintswarm_domain::project::{AppRole, Location, ProjectRecord, Tracker};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{AppConfig, ConfigError, Kinds, TokenError, valid_slug};
@@ -94,8 +97,12 @@ pub struct AdmissionSettings {
     /// The labels and authors of the intake trust, with the logins of the Apps mintswarm works
     /// as when a [`LocationTrustSource`] read it.
     pub trust: Trust,
-    /// The admission tracker's issue kinds.
+    /// The admission tracker's issue kinds, which classify every item under
+    /// [`ItemKinds::Shared`].
     pub kinds: Kinds,
+    /// Which kinds classify an item: [`kinds`](Self::kinds) for every item, or those of the
+    /// mapping of the item's own tracking tracker.
+    pub item_kinds: ItemKinds,
     /// The de-admission grace.
     pub grace: Duration,
     /// The admission tracker's state settings, `None` when its mapping has none.
@@ -124,6 +131,7 @@ impl AdmissionSettings {
         Self {
             trust: settings.trust,
             kinds: settings.kinds,
+            item_kinds: settings.item_kinds,
             grace: settings.grace,
             state: settings.state,
             short_title: settings.short_title,
@@ -134,6 +142,45 @@ impl AdmissionSettings {
             definitions_commit: names.commit,
         }
     }
+
+    /// The kinds an item of `repository`, `owner/name`, is classified by: [`kinds`](Self::kinds)
+    /// under [`ItemKinds::Shared`], and under [`ItemKinds::ByTracker`] those of the GitHub
+    /// tracking tracker whose locator is `repository`, compared ignoring ASCII case, or `None`
+    /// when no tracking tracker is.
+    pub fn kinds_of(&self, repository: &str) -> Option<&Kinds> {
+        match &self.item_kinds {
+            ItemKinds::Shared => Some(&self.kinds),
+            ItemKinds::ByTracker(trackers) => trackers
+                .iter()
+                .find(|tracker| {
+                    tracker.host == Host::Github && tracker.locator.eq_ignore_ascii_case(repository)
+                })
+                .map(|tracker| &tracker.kinds),
+        }
+    }
+}
+
+/// Which kinds classify a project's items.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum ItemKinds {
+    /// [`AdmissionSettings::kinds`] classifies every item: a repository config, which has one
+    /// tracker.
+    #[default]
+    Shared,
+    /// Each tracking tracker's mapping classifies the items of that tracker, and an item of no
+    /// tracking tracker has no kind: the plane's read of the project's settings.
+    ByTracker(Vec<TrackerKinds>),
+}
+
+/// The kinds of one tracking tracker's mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackerKinds {
+    /// The tracker's host.
+    pub host: Host,
+    /// The tracker's locator, `owner/name` on GitHub.
+    pub locator: String,
+    /// The kinds of the tracker's mapping, none mapped when it has none.
+    pub kinds: Kinds,
 }
 
 /// The admission settings read at one settings commit: every field of [`AdmissionSettings`] but
@@ -144,6 +191,8 @@ pub struct SettingsAdmission {
     pub trust: Trust,
     /// As [`AdmissionSettings::kinds`].
     pub kinds: Kinds,
+    /// As [`AdmissionSettings::item_kinds`].
+    pub item_kinds: ItemKinds,
     /// As [`AdmissionSettings::grace`].
     pub grace: Duration,
     /// As [`AdmissionSettings::state`].
@@ -286,6 +335,7 @@ pub async fn load_admission(
     Ok(AdmissionSettings {
         trust: config.trust().clone(),
         kinds: config.kinds().clone(),
+        item_kinds: ItemKinds::Shared,
         grace: config.deadmission_grace(),
         state: config.state().cloned(),
         short_title: config.short_title().cloned(),
@@ -387,8 +437,10 @@ fn slug_actions(
 ///
 /// The trust is the labels and authors of the intake trust; the grace is `settings.yaml`'s; the
 /// kinds (mapping none, read from issue types, when absent), the state, the short title and the
-/// component label pattern are those of the admission tracker's mapping; and the actions are
-/// mapped from App roles to the App slugs `apps` pairs them with.
+/// component label pattern are those of the admission tracker's mapping; the item kinds are
+/// [`ItemKinds::ByTracker`], with the kinds of each tracking tracker's mapping, a tracking tracker
+/// without a mapping failing as [`ReadTrustError::NoMapping`]; and the actions are mapped from App
+/// roles to the App slugs `apps` pairs them with.
 pub async fn read_admission_settings(
     reads: &impl LocationReader,
     project: &ProjectRecord,
@@ -401,12 +453,22 @@ pub async fn read_admission_settings(
     let mapping = admission_tracker(project)
         .and_then(|tracker| settings.mapping_of(&tracker.tracker_key))
         .ok_or(ReadTrustError::NoMapping)?;
-    let typed = TrackerMapping::from_document(mapping.typed()).map_err(|error| {
-        ReadTrustError::Settings(ProjectConfigError::Document {
-            document: mapping.source().name.clone(),
-            error,
+    let typed = typed_mapping(mapping)?;
+    let trackers = project
+        .trackers()
+        .iter()
+        .filter(|tracker| tracker.role == TrackerRole::Tracking)
+        .map(|tracker| {
+            let mapping = settings
+                .mapping_of(&tracker.tracker_key)
+                .ok_or(ReadTrustError::NoMapping)?;
+            Ok(TrackerKinds {
+                host: tracker.kind,
+                locator: tracker.locator.clone(),
+                kinds: mapping_kinds(&typed_mapping(mapping)?),
+            })
         })
-    })?;
+        .collect::<Result<Vec<_>, ReadTrustError>>()?;
     let intake = settings.intake_trust();
     let trust = Trust {
         labels: intake.labels.clone(),
@@ -416,10 +478,8 @@ pub async fn read_admission_settings(
     let actions = slug_actions(&settings, project, apps).map_err(ReadTrustError::Settings)?;
     Ok(SettingsAdmission {
         trust,
-        kinds: typed
-            .kinds()
-            .cloned()
-            .unwrap_or_else(|| Kinds::issue_types([])),
+        kinds: mapping_kinds(&typed),
+        item_kinds: ItemKinds::ByTracker(trackers),
         grace: settings.deadmission_grace(),
         state: typed.state().cloned(),
         short_title: typed.short_title().cloned(),
@@ -427,6 +487,24 @@ pub async fn read_admission_settings(
         components: mapping.typed().components.as_ref().and_then(labels_of),
         commit: commit.clone(),
     })
+}
+
+/// `mapping` typed, or the settings error naming its document.
+fn typed_mapping(mapping: &Document<MappingDocument>) -> Result<TrackerMapping, ReadTrustError> {
+    TrackerMapping::from_document(mapping.typed()).map_err(|error| {
+        ReadTrustError::Settings(ProjectConfigError::Document {
+            document: mapping.source().name.clone(),
+            error,
+        })
+    })
+}
+
+/// The kinds of `mapping`, none mapped when it has none.
+fn mapping_kinds(mapping: &TrackerMapping) -> Kinds {
+    mapping
+        .kinds()
+        .cloned()
+        .unwrap_or_else(|| Kinds::issue_types([]))
 }
 
 /// The component names at the definitions commit `commit` of `project`'s definitions location,

@@ -375,6 +375,7 @@ async fn setup() -> World {
                 (IssueType::Plan, "Plan".to_owned()),
                 (IssueType::Implementation, "Task".to_owned()),
             ]),
+            item_kinds: Default::default(),
             grace: Duration::from_secs(600),
             state: None,
             short_title: None,

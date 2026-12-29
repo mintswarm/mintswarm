@@ -30,11 +30,12 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeCall, FakeTracker};
 use mintswarm_core::watch::{
-    AdmissionLookup, AdmissionSettings, ITEM_CHANGED_KIND, PULL_CHANGED_KIND, ProjectAdmission,
-    ProjectSenders, Senders, TRANSIENT_RETRY_MIN,
+    AdmissionLookup, AdmissionSettings, ITEM_CHANGED_KIND, ItemKinds, PULL_CHANGED_KIND,
+    ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN, TrackerKinds,
 };
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId};
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::pull::{PullFacts, PullKey, PullRow, PullRowWrite, PullState};
@@ -107,6 +108,7 @@ fn settings(kinds: Kinds) -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
         kinds,
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default(),
@@ -2151,4 +2153,56 @@ async fn an_untrusted_body_records_nothing() {
     fx.run_with(&fx.sourced_handler(), &key(1)).await.unwrap();
     assert_eq!(fx.row(&key(1)).await, None);
     assert!(fx.sources().await.is_empty());
+}
+
+/// The settings whose shared kinds map `Task`, classifying by tracker: [`REPO`]'s mapping maps
+/// `Task` when `repo_maps_task`, and [`ELSEWHERE`]'s when it does not.
+fn by_tracker(repo_maps_task: bool) -> AdmissionSettings {
+    let task = || Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]);
+    let none = || Kinds::issue_types([]);
+    let (repo, elsewhere) = if repo_maps_task {
+        (task(), none())
+    } else {
+        (none(), task())
+    };
+    let entry = |locator: &str, kinds: Kinds| TrackerKinds {
+        host: Host::Github,
+        locator: locator.to_owned(),
+        kinds,
+    };
+    AdmissionSettings {
+        item_kinds: ItemKinds::ByTracker(vec![entry(REPO, repo), entry(ELSEWHERE, elsewhere)]),
+        ..settings(task())
+    }
+}
+
+#[tokio::test]
+async fn admission_follows_the_item_s_tracker_mapping() {
+    let fx = Fixture::new().await;
+    fx.admission.set(&project(), by_tracker(false));
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.expect("a row");
+    let row = &stored.item.row;
+    assert_eq!(row.issue_type.as_deref(), Some("Task"));
+    assert_eq!(row.kind, None, "the item's tracker maps no Task");
+    assert!(!row.admissible);
+    assert!(!row.admitted);
+    assert!(fx.replans().await.is_empty());
+
+    let fx = Fixture::new().await;
+    fx.admission.set(&project(), by_tracker(true));
+    fx.tracker.add_issue(trusted(1));
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.expect("a row");
+    let row = &stored.item.row;
+    assert_eq!(row.kind, Some(NodeKind::Implementation));
+    assert!(row.admissible);
+    assert_eq!(
+        fx.replans().await,
+        [(
+            "replan:p:o/r#1".to_owned(),
+            causes([ReplanCause::Admissible])
+        )]
+    );
 }

@@ -85,6 +85,7 @@ fn admission() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
         kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(60),
         state: Some(state()),
         actions: ActionTable::default(),

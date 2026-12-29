@@ -164,6 +164,7 @@ fn settings(people: People) -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust::default(),
         kinds: Kinds::issue_types([]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default().with(
