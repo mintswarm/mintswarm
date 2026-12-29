@@ -16,9 +16,9 @@
 //! The two POSTs need the CSRF header ([`CSRF_HEADER`]) and answer credentialed CORS for the
 //! public origin's own origin and each `--api-origin`, compared as [`AllowedOrigin`]s; a request
 //! with another `Origin` is `403` `ORIGIN_NOT_ALLOWED`, and one without `Origin` is judged by the
-//! CSRF header alone. Every cookie is `HttpOnly`, `Secure` and `SameSite=Lax`: the session
-//! cookie on `Path=/` with a `Max-Age` to the session's absolute expiry, the pre-session cookie
-//! on `Path=/auth/` for 600 seconds, and a cleared cookie with `Max-Age=0`. A cookie sent more
+//! CSRF header alone. Every cookie is `HttpOnly`, `Secure`, `SameSite=Lax` and on `Path=/`: the
+//! session cookie with a `Max-Age` to the session's absolute expiry, the pre-session cookie for
+//! 600 seconds, and a cleared cookie with `Max-Age=0`. A cookie sent more
 //! than once counts as absent. A refusal is a JSON `google.rpc.Status` with the HTTP status of
 //! its code; until the API services resolve, every route answers `503`. No body carries a
 //! session token.
@@ -223,7 +223,7 @@ async fn callback(
                 Ok(response) => response,
                 Err(refused) => return refusal(&refused),
             };
-            set_cookie(&mut response, &cleared(edge.names.pre_session, "/auth/"));
+            set_cookie(&mut response, &cleared(edge.names.pre_session));
             response
         }
         Err(refused) => refusal(&refused),
@@ -280,7 +280,7 @@ async fn logout(State(edge): State<Edge>, headers: HeaderMap) -> Response {
     let response = match web.logout(only_cookie(&headers, edge.names.session)).await {
         Ok(()) => {
             let mut response = json(StatusCode::OK, &serde_json::json!({}));
-            set_cookie(&mut response, &cleared(edge.names.session, "/"));
+            set_cookie(&mut response, &cleared(edge.names.session));
             response
         }
         Err(refused) => refusal(&refused),
@@ -377,7 +377,7 @@ fn query_refused(rejected: &QueryRejection) -> WebRefusal {
 
 /// Sets the session cookie of `signed` and clears the pre-session cookie on `response`.
 fn signed_in(response: &mut Response, names: &CookieNames, signed: &SignedIn) {
-    set_cookie(response, &cleared(names.pre_session, "/auth/"));
+    set_cookie(response, &cleared(names.pre_session));
     set_cookie(
         response,
         &session_cookie(names.session, signed.session.expose(), signed.lifetime),
@@ -396,7 +396,7 @@ const ATTRIBUTES: &str = "HttpOnly; Secure; SameSite=Lax";
 
 /// The pre-session cookie `name` holding `value`.
 fn pre_session_cookie(name: &str, value: &str) -> String {
-    format!("{name}={value}; Path=/auth/; Max-Age={PRE_SESSION_MAX_AGE}; {ATTRIBUTES}")
+    format!("{name}={value}; Path=/; Max-Age={PRE_SESSION_MAX_AGE}; {ATTRIBUTES}")
 }
 
 /// The session cookie `name` holding `value` for `lifetime`.
@@ -407,9 +407,9 @@ fn session_cookie(name: &str, value: &str, lifetime: Duration) -> String {
     )
 }
 
-/// The cookie `name` on `path`, cleared.
-fn cleared(name: &str, path: &str) -> String {
-    format!("{name}=; Path={path}; Max-Age=0; {ATTRIBUTES}")
+/// The cookie `name` on `/`, cleared.
+fn cleared(name: &str) -> String {
+    format!("{name}=; Path=/; Max-Age=0; {ATTRIBUTES}")
 }
 
 /// `body` as JSON with `status`.
