@@ -134,6 +134,8 @@ fn close_issue_without_a_key(stderr: Stdio) -> Output {
         .args(["tool", "close-issue", "570", "--repo", "octo/widgets"])
         .arg("--setup")
         .arg(&setup)
+        .arg("--project-setup")
+        .arg(&setup)
         .args([
             "--record-url",
             "https://github.com/octo/widgets/issues/570#issuecomment-7712",

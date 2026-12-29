@@ -18,6 +18,7 @@ use mintswarm_core::mint::MintSource;
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_server::reclassify::{self, Common, FAILED, REFUSED};
+use mintswarm_server::records::RecordArgs;
 use support::{Home, KEEPER_SLUG, assert_no_leak, pem_body, private_key, script_mint, windows};
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
@@ -213,6 +214,10 @@ fn common(home: &Home, issue: u64, settings_repo: &str) -> Common {
     std::fs::write(&setup, setup_text(settings_repo)).expect("cannot write the setup file");
     Common {
         repo: REPO.to_owned(),
+        records: RecordArgs {
+            config: None,
+            project_setup: Some(setup.clone()),
+        },
         setup,
         base: BASE.to_owned(),
         issue,

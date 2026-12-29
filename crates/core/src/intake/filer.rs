@@ -5,8 +5,9 @@
 //! project's filer.
 //!
 //! [`KeeperFilers`] files as the keeper, in each project's tracked repository, through a
-//! [`KeeperClient`] built on the keeper's shared token client and kept between submits, so a rate
-//! limit's pause holds for the next one; the fake tracker is the other filer, for tests.
+//! [`KeeperClient`] the registry builds on the keeper's shared token client with the project's
+//! resolved sources, kept between submits, so a rate limit's pause holds for the next one; the
+//! fake tracker is the other filer, for tests.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -20,6 +21,8 @@ use crate::keeper_client::{KeeperClient, KeeperError};
 use crate::mint::MintError;
 use crate::tracker::Listing;
 use crate::tracker::github::GitHubTrackerError;
+use crate::tracker::handles;
+use crate::tracker::sources::ResolvedSources;
 
 /// A tracker a submitted ticket is filed in.
 pub trait TicketFiler: Issues + Links + Listing<Error = <Self as TrackerBase>::Error> {
@@ -103,6 +106,8 @@ struct Keeper {
     bot: Login,
     /// The keeper's bot login, then the bees'.
     own_logins: Vec<Login>,
+    /// Each project's resolved sources; a project without an entry has no filer.
+    sources: BTreeMap<ProjectId, ResolvedSources>,
 }
 
 impl KeeperFilers {
@@ -124,7 +129,10 @@ impl KeeperFilers {
     }
 
     /// The filers filing as the keeper App `app_id`, minting with `tokens`, whose bot login is
-    /// `bot`; the bot and then `bees` are the own logins a release removes.
+    /// `bot`; the bot and then `bees` are the own logins a release removes. Each project's
+    /// filer neutralises what it files with its entry of `sources`; a project without one,
+    /// such as one whose sources could not be resolved, has no filer, so a submit is refused
+    /// as without a keeper.
     #[must_use]
     pub fn with_keeper(
         mut self,
@@ -132,6 +140,7 @@ impl KeeperFilers {
         app_id: u64,
         bot: Login,
         bees: Vec<Login>,
+        sources: BTreeMap<ProjectId, ResolvedSources>,
     ) -> Self {
         let own_logins = std::iter::once(bot.clone()).chain(bees).collect();
         self.keeper = Some(Keeper {
@@ -139,6 +148,7 @@ impl KeeperFilers {
             app_id,
             bot,
             own_logins,
+            sources,
         });
         // A client kept so far files as another keeper, if any.
         self.kept = Arc::default();
@@ -161,6 +171,9 @@ impl TicketFilers for KeeperFilers {
         else {
             return Ok(None);
         };
+        let Some(sources) = keeper.sources.get(project) else {
+            return Ok(None);
+        };
         // A writer only replaces one entry, so a poisoned table is still consistent.
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(kept) = kept.get(project)
@@ -169,7 +182,7 @@ impl TicketFilers for KeeperFilers {
             return Ok(Some(Arc::clone(&kept.client)));
         }
         let (owner, repo) = repository.split_once('/').unwrap_or((repository, ""));
-        let client = KeeperClient::with_tokens(
+        let client = handles::keeper_client(
             owner,
             repo,
             &self.api_base,
@@ -178,6 +191,7 @@ impl TicketFilers for KeeperFilers {
             keeper.app_id,
             keeper.bot.clone(),
             keeper.own_logins.clone(),
+            sources,
         )?
         .with_kinds(kinds.clone())?;
         let client = Arc::new(client);

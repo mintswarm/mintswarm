@@ -66,7 +66,7 @@ delete_head() {
 if [ "$glossary" = 1 ]; then
     head="$(msw_gh pr view "$pr" --json headRefOid --jq .headRefOid)"
     msw_server tool land "$pr" --repo "$MSW_REPO" --setup "$MSW_DOGFOOD/project-setup.yaml" \
-        --base "origin/$MSW_WORK_BRANCH" --sha "$head" --glossary >"$tmp/land" ||
+        --project-setup "$MSW_DOGFOOD/project-setup.yaml" --base "origin/$MSW_WORK_BRANCH" --sha "$head" --glossary >"$tmp/land" ||
         { cat "$tmp/land"; msw_fail "tool land did not merge PR #$pr"; }
     cat "$tmp/land"
     line="$(sed -n 's/^head_branch: //p' "$tmp/land" | head -1)"

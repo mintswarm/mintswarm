@@ -13,6 +13,8 @@ workspace = true
 # explicitly: no self dev-dependency turns it on, so workspace-wide test and lint runs need no
 # Postgres.
 pg-tests = ["dep:tempfile", "dep:rustix"]
+# Test constructors, such as `ResolvedSources::fixture`, that production code never builds with.
+test-fixtures = []
 
 [dependencies]
 base64 = { workspace = true }
@@ -39,6 +41,9 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 hyper-util = { workspace = true }
+# Builds this crate with `test-fixtures` for its own tests and lints; a plain
+# `cargo build -p mintswarm-core` stays without it.
+mintswarm-core = { path = ".", features = ["test-fixtures"] }
 mintswarm-config = { path = "../config", features = ["test-fixtures"] }
 mintswarm-github = { path = "../github", features = ["test-fixtures"] }
 mintswarm-rules = { path = "../rules", features = ["test-fixtures"] }

@@ -98,6 +98,7 @@ fn settings() -> Settings {
         },
         actions: owner_rows(),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 

@@ -23,13 +23,14 @@ use std::path::{Path, PathBuf};
 
 use mintswarm_config::{ProjectConfigError, load_project_setup};
 use mintswarm_core::keeper::review::{ReviewPostError, read_findings, read_texts};
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::project::{ProjectRecord, ProjectRecordError};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, is_commit_id};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached, or of an unusable input.
@@ -59,6 +60,8 @@ pub struct Request {
     pub body_file: PathBuf,
     /// The line texts, a `texts` JSON document; none when absent.
     pub lines: Option<PathBuf>,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `review post` did not finish.
@@ -89,6 +92,8 @@ enum CommandError {
         source: ProjectRecordError,
     },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error(transparent)]
     Post(#[from] ReviewPostError),
@@ -100,6 +105,7 @@ impl CommandError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Repo(_)
+            | Self::Records(_)
             | Self::Commit { .. }
             | Self::Read { .. }
             | Self::NotText { .. }
@@ -195,7 +201,11 @@ async fn post(
         None => Vec::new(),
     };
     let record = record(&request.setup)?;
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<CommandError>)?;
     let posted = keeper
         .post_review(
             PrNumber(request.pr),

@@ -83,6 +83,7 @@ fn settings(status: StatusMode) -> Settings {
         },
         actions: ActionTable::default(),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 
@@ -573,7 +574,7 @@ async fn an_unreadable_blocker_counts_as_open() {
     let posted = posts(&fake.writes(), 6);
     assert_eq!(posted.len(), 1);
     assert!(
-        posted[0].contains(&report::key(&[], 1, REPO)),
+        posted[0].contains(&report::key(&[], 1, REPO, &Default::default())),
         "{}",
         posted[0]
     );

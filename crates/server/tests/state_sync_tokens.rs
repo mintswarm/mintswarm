@@ -19,9 +19,11 @@ use mintswarm_core::state_sync::evaluate::evaluate;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::{Outcome, Settings};
 use mintswarm_core::tracker::github::{GitHubTracker, InstallationTokens};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::AdmissionSettings;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{Permissions, Token, TokenError};
@@ -263,6 +265,7 @@ fn settings() -> Settings {
         state: state(),
         actions: ActionTable::default(),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 
@@ -291,6 +294,7 @@ async fn evaluated(
         &[Login(BEE.to_owned())],
         REPOSITORY,
         &admission(),
+        &ResolvedSources::fixture(SourceRefs::empty()),
     )
     .expect("the tracker is built");
     let evaluation = evaluate(&tracker, &settings(), IssueNumber(7), cause, false, false).await;

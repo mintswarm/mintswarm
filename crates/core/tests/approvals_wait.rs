@@ -125,6 +125,7 @@ fn settings(source: &FieldSource) -> Settings {
             .with(Action::ApproveDesign, owner.clone())
             .with(Action::ApproveDecomposition, owner),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 

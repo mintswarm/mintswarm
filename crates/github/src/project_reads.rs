@@ -3,6 +3,9 @@
 //!
 //! - [`GitHubReads::read_has_issues`] reads `has_issues` from `GET /repos/{owner}/{repo}`
 //!   (<https://docs.github.com/en/rest/repos/repos#get-a-repository>).
+//! - [`GitHubReads::read_fork_parent`] reads `parent.full_name` from the same reply: the
+//!   repository it is a fork of, with a token for [`GitHubReads::fork_parent_permissions`],
+//!   `metadata: read` only.
 //! - [`GitHubReads::read_issues_readable`] lists one issue with
 //!   `GET /repos/{owner}/{repo}/issues?state=all&per_page=1`
 //!   (<https://docs.github.com/en/rest/issues/issues#list-repository-issues>), and tells a list
@@ -47,6 +50,29 @@ impl GitHubReads {
     /// organisation's issue types.
     pub fn issue_type_permissions() -> Permissions {
         Permissions::read(["issue_types"])
+    }
+
+    /// The permissions a token for [`GitHubReads::read_fork_parent`] asks for: reading the
+    /// repository's metadata.
+    pub fn fork_parent_permissions() -> Permissions {
+        Permissions::read(["metadata"])
+    }
+
+    /// The repository this one is a fork of, `owner/name` as `parent.full_name` gives it, or
+    /// `None` when the reply has no `parent`: the repository is not a fork. A `parent` without a
+    /// string `full_name` is [`ReadError::Unexpected`].
+    pub async fn read_fork_parent(&self, token: &Token) -> Result<Option<String>, ReadError> {
+        let path = self.repository_path();
+        let endpoint = format!("GET {path}");
+        let reply = self.get(token, &path).await?;
+        match reply.get("parent") {
+            None | Some(Value::Null) => Ok(None),
+            Some(parent) => parent
+                .get("full_name")
+                .and_then(Value::as_str)
+                .map(|name| Some(name.to_owned()))
+                .ok_or_else(|| unexpected(&endpoint)),
+        }
     }
 
     /// Whether the repository has issues enabled. A reply without a boolean `has_issues` is

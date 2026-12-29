@@ -3,9 +3,11 @@
 //! A note is keyed by the issue's open-blocker set: the open listed blockers and the count of
 //! unlisted ones, which count as open (B17). A note is posted only when the latest keyed note of
 //! the bot shows a different set, so a duplicate delivery, or the second delivery of one link,
-//! posts nothing.
+//! posts nothing. A blocker in one of the project's sources is spelt in the key so that the
+//! neutraliser leaves the key line unchanged, and the key read back is the one posted.
 
 use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{Comment, Comments, Dependency, Login};
 use mintswarm_github::NOTE_MARKER;
 
@@ -16,20 +18,45 @@ use crate::tracker::github::note_key;
 pub const KEY_PREFIX: &str = "<!-- mintswarm: blockers";
 
 /// The key line of a note on an issue whose open listed blockers are `open_listed` and which
-/// has `unreadable` unlisted ones, in `repository`.
+/// has `unreadable` unlisted ones, in `repository`, with the project's `sources`.
 ///
-/// Blockers are sorted by repository and number, written `#N` in `repository` and
-/// `owner/name#N` otherwise, so the same set always spells the same key:
-/// `<!-- mintswarm: blockers open=#12,#15 unreadable=0 -->`, with an empty `open=` when none.
-pub fn key(open_listed: &[Dependency], unreadable: u64, repository: &str) -> String {
+/// Blockers are sorted by repository and number, written `#N` in `repository`, `owner/name:N` in
+/// a source repository and `owner/name#N` otherwise, so the same set always spells the same key:
+/// `<!-- mintswarm: blockers open=#12,#15 unreadable=0 -->`, with an empty `open=` when none. A
+/// source blocker's spelling holds no `#`, no URL and no bare number, so the neutraliser leaves
+/// the key line as it is, and the key read back from the posted note is the one compared.
+pub fn key(
+    open_listed: &[Dependency],
+    unreadable: u64,
+    repository: &str,
+    sources: &SourceRefs,
+) -> String {
+    let names: Vec<String> = sorted(open_listed)
+        .into_iter()
+        .map(|(name, number)| {
+            if is_source(&name, sources) {
+                format!("{name}:{number}")
+            } else {
+                name_of(&name, number, repository)
+            }
+        })
+        .collect();
     format!(
         "{KEY_PREFIX} open={} unreadable={unreadable} -->",
-        names(open_listed, repository).join(",")
+        names.join(",")
     )
 }
 
-/// The blockers' names, sorted and without repeats.
-fn names(blockers: &[Dependency], repository: &str) -> Vec<String> {
+/// Whether `repository` is one of `sources`, compared ASCII case-insensitively.
+fn is_source(repository: &str, sources: &SourceRefs) -> bool {
+    sources
+        .sources()
+        .iter()
+        .any(|source| source.locator.to_string().eq_ignore_ascii_case(repository))
+}
+
+/// The blockers' repositories, lowercased, and numbers, sorted and without repeats.
+fn sorted(blockers: &[Dependency]) -> Vec<(String, u64)> {
     let mut sorted: Vec<(String, u64)> = blockers
         .iter()
         .map(|blocker| (blocker.repository.to_ascii_lowercase(), blocker.number.0))
@@ -37,6 +64,11 @@ fn names(blockers: &[Dependency], repository: &str) -> Vec<String> {
     sorted.sort();
     sorted.dedup();
     sorted
+}
+
+/// The blockers' names, sorted and without repeats.
+fn names(blockers: &[Dependency], repository: &str) -> Vec<String> {
+    sorted(blockers)
         .into_iter()
         .map(|(name, number)| name_of(&name, number, repository))
         .collect()
@@ -79,16 +111,19 @@ pub struct Report<'a> {
     pub unreadable: u64,
     /// The issue's `msw-state` value, which the note leaves as it is.
     pub value: &'a str,
+    /// The project's sources, whose blockers the key line spells as `owner/name:N`.
+    pub sources: &'a SourceRefs,
 }
 
 impl Report<'_> {
     /// The note's key line.
     pub fn key(&self) -> String {
-        key(self.open, self.unreadable, self.repository)
+        key(self.open, self.unreadable, self.repository, self.sources)
     }
 
     /// The note's body: the note marker, the key line, then the changes, the open blockers and
-    /// the unchanged value.
+    /// the unchanged value. Its prose names blockers as [`name_of`] does; the tracker neutralises
+    /// the body as a comment when it posts it.
     pub fn body(&self) -> String {
         let changes: Vec<String> = self
             .changes
@@ -148,6 +183,7 @@ pub async fn post_if_changed<T: Comments>(
 #[cfg(test)]
 mod tests {
     use mintswarm_domain::ids::IssueNumber;
+    use mintswarm_domain::source_ref::{RepoLocator, SourceRefs, SourceRepo};
     use mintswarm_domain::tracker::{Comment, Dependency, Login};
     use mintswarm_github::NOTE_MARKER;
 
@@ -184,21 +220,30 @@ mod tests {
             blocker(REPO, 15),
         ];
         assert_eq!(
-            key(&open, 1, REPO),
+            key(&open, 1, REPO, &SourceRefs::empty()),
             "<!-- mintswarm: blockers open=#12,#15,other/repo#2 unreadable=1 -->"
         );
         assert_eq!(
-            key(&[], 0, REPO),
+            key(&[], 0, REPO, &SourceRefs::empty()),
             "<!-- mintswarm: blockers open= unreadable=0 -->"
         );
     }
 
     #[test]
     fn the_latest_key_is_the_bots_last_blocker_note() {
-        let old = format!("{NOTE_MARKER}\n{}\n", key(&[blocker(REPO, 1)], 0, REPO));
-        let new = format!("{NOTE_MARKER}\n{}\n", key(&[], 0, REPO));
+        let old = format!(
+            "{NOTE_MARKER}\n{}\n",
+            key(&[blocker(REPO, 1)], 0, REPO, &SourceRefs::empty())
+        );
+        let new = format!(
+            "{NOTE_MARKER}\n{}\n",
+            key(&[], 0, REPO, &SourceRefs::empty())
+        );
         let other = format!("{NOTE_MARKER}\n<!-- mintswarm: plan 3 -->\n");
-        let forged = format!("{NOTE_MARKER}\n{}\n", key(&[blocker(REPO, 9)], 0, REPO));
+        let forged = format!(
+            "{NOTE_MARKER}\n{}\n",
+            key(&[blocker(REPO, 9)], 0, REPO, &SourceRefs::empty())
+        );
         let comments = [
             comment("bee[bot]", &old),
             comment("bee[bot]", &new),
@@ -211,5 +256,26 @@ mod tests {
             Some("<!-- mintswarm: blockers open= unreadable=0 -->")
         );
         assert_eq!(latest_key(&comments[2..], &bot), None);
+    }
+
+    #[test]
+    fn a_source_blocker_is_spelt_without_a_reference_and_others_as_before() {
+        let sources = SourceRefs::new(vec![SourceRepo {
+            locator: RepoLocator::parse("Upstream/Widgets").expect("a locator"),
+            forks: Vec::new(),
+        }]);
+        let open = [
+            blocker("upstream/widgets", 5),
+            blocker("other/repo", 2),
+            blocker(REPO, 12),
+        ];
+        assert_eq!(
+            key(&open, 0, REPO, &sources),
+            "<!-- mintswarm: blockers open=#12,other/repo#2,upstream/widgets:5 unreadable=0 -->"
+        );
+        assert_eq!(
+            key(&open[1..], 0, REPO, &sources),
+            key(&open[1..], 0, REPO, &SourceRefs::empty())
+        );
     }
 }

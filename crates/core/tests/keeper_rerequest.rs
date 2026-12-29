@@ -201,6 +201,7 @@ fn settings() -> Settings {
             },
         ),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 
