@@ -113,6 +113,7 @@ fn settings() -> Settings {
         },
         actions: ActionTable::default().with(Action::ApprovePlan, owner),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 

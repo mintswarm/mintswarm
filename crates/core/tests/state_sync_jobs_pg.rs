@@ -518,6 +518,7 @@ fn settings(repository: &str) -> Settings {
         },
         actions: mintswarm_config::ActionTable::default(),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 
