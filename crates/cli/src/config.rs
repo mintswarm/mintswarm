@@ -198,7 +198,10 @@ mod tests {
             .origin()
         };
         assert_eq!(origin("http://127.0.0.1:8788/"), "http://127.0.0.1:8788");
-        assert_eq!(origin("http://Plane.Example:80/x"), "http://plane.example:80");
+        assert_eq!(
+            origin("http://Plane.Example:80/x"),
+            "http://plane.example:80"
+        );
         assert_eq!(origin("http://plane.example"), "http://plane.example");
     }
 
