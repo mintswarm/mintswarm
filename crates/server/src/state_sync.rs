@@ -8,6 +8,10 @@
 //!   handlers on an executor's table before any project has loaded, the sweep's over the
 //!   work-item DAG, the code repositories' pull listing and the projects' admission settings; a
 //!   job of a project not loaded yet fails its attempt and is retried.
+//! - [`LoadedOnce`] announces a project to the loader once its trust has loaded and a probe run
+//!   has passed, whichever comes last, and keeps a mark so the project is announced once. The
+//!   loader keeps the mark of a project it builds, and releases the mark of one it finds held, so
+//!   the project's next passing run announces it again.
 //! - [`load_projects`] reads the id of each project whose trust loop has loaded its settings,
 //!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], and its
 //!   handle registry ([`TrackerHandles`]) from its record's trackers: a handle for each GitHub
@@ -499,6 +503,64 @@ pub struct Tracked {
     pub trackers: Vec<Tracker>,
 }
 
+/// The announcement of each project to the state-sync loader: the sender of the loaded-project
+/// channel, the admission lookup it waits on, and the projects announced and not released. A
+/// clone is a handle on the same marks.
+#[derive(Clone, Debug)]
+pub struct LoadedOnce {
+    loaded: mpsc::UnboundedSender<ProjectId>,
+    admission: ProjectAdmission,
+    announced: Arc<Mutex<BTreeSet<ProjectId>>>,
+}
+
+impl LoadedOnce {
+    /// Announces on `loaded` the projects `admission` finds loaded, its settings set and its
+    /// latest probe verdict passed.
+    pub fn new(loaded: mpsc::UnboundedSender<ProjectId>, admission: ProjectAdmission) -> Self {
+        Self {
+            loaded,
+            admission,
+            announced: Arc::default(),
+        }
+    }
+
+    /// Sends `project`'s id and marks it, when the admission lookup finds it loaded and it is
+    /// not marked; a trust loop offers it once its settings load, a probe loop after each run
+    /// that passes.
+    pub fn offer(&self, project: &ProjectId) {
+        // A writer only inserts or removes one entry, so a poisoned set is still consistent.
+        let mut announced = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.announce(&mut announced, project);
+    }
+
+    /// Drops `project`'s mark, for a project the loader found not loaded, and then sends its id
+    /// again and marks it when the lookup finds it loaded by then, so that a pass that landed
+    /// while the mark was still set is never lost.
+    pub fn release(&self, project: &ProjectId) {
+        let mut announced = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        announced.remove(project);
+        self.announce(&mut announced, project);
+    }
+
+    /// Sends and marks `project` under the lock when it is loaded and not marked.
+    fn announce(&self, announced: &mut BTreeSet<ProjectId>, project: &ProjectId) {
+        if announced.contains(project)
+            || !matches!(self.admission.get(project), AdmissionLookup::Loaded(_))
+        {
+            return;
+        }
+        announced.insert(project.clone());
+        // A closed channel means nothing builds state-sync any more; the settings still hold.
+        let _ = self.loaded.send(project.clone());
+    }
+}
+
 /// What [`load_projects`] needs beside the loaded-project channel.
 pub struct LoadSetup<P: ProjectBuilder> {
     /// Builds each project's tracker and stores.
@@ -507,6 +569,9 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
+    /// The announcement of each project, whose mark the loader releases for a project it finds
+    /// not loaded.
+    pub announced: LoadedOnce,
     /// The repository each project tracks, its work branch and required CI checks, and its code
     /// repositories.
     pub repositories: HashMap<ProjectId, Tracked>,
@@ -645,7 +710,10 @@ pub async fn load_projects_after<P, S>(
 /// or failed gets one `sources_off` line and the same reconcile-only hand-off, and nothing is
 /// built for it; otherwise every tracker of its registry is built with those sources, and its
 /// evaluators' settings carry them. A project with no tracked GitHub repository, or whose
-/// settings have not loaded, gets one `off` line and nothing else.
+/// settings have not loaded, gets one `off` line and nothing else. A project the lookup finds
+/// not loaded, its settings not loaded or its probe holding it, has its mark released in
+/// [`LoadSetup::announced`], so its next passing probe run announces it again; a project that
+/// tracks no GitHub repository keeps its mark.
 pub async fn load_projects<P>(
     mut loaded: mpsc::UnboundedReceiver<ProjectId>,
     setup: LoadSetup<P>,
@@ -696,7 +764,9 @@ pub async fn load_projects<P>(
             continue;
         };
         let AdmissionLookup::Loaded(settings) = setup.admission.get(&project) else {
-            off("the project's settings have not loaded".to_owned());
+            off("the project's settings have not loaded or its probe has not passed".to_owned());
+            // Announced again at its next passing probe run, or at once when one passed since.
+            setup.announced.release(&project);
             continue;
         };
         let reconcile_only = |error: String| {

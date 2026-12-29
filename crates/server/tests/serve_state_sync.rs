@@ -33,6 +33,7 @@ use mintswarm_core::executor::{
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::item_dag::sweep::sweep_key;
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
@@ -62,7 +63,8 @@ use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, WorkItemKind}
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 use mintswarm_server::serve::{ApiListener, Report, host, trust_task};
 use mintswarm_server::state_sync::{
-    Built, DeliveryRelay, LoadSetup, PrioritySetup, ProjectBuilder, Tables, Tracked, load_projects,
+    Built, DeliveryRelay, LoadSetup, LoadedOnce, PrioritySetup, ProjectBuilder, Tables, Tracked,
+    load_projects,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
@@ -341,14 +343,16 @@ impl World {
         })
     }
 
-    /// Starts the loader on `loaded`, building over the world's fake tracker.
-    fn start_loader(&mut self, loaded: mpsc::UnboundedReceiver<ProjectId>) {
-        self.start_loader_with(loaded, None);
+    /// Starts the loader on `loaded`, building over the world's fake tracker, and releasing the
+    /// marks of `announced`, which announces on `loaded`.
+    fn start_loader(&mut self, announced: LoadedOnce, loaded: mpsc::UnboundedReceiver<ProjectId>) {
+        self.start_loader_with(announced, loaded, None);
     }
 
     /// Starts the loader on `loaded`, filling `priority` when given.
     fn start_loader_with(
         &mut self,
+        announced: LoadedOnce,
         loaded: mpsc::UnboundedReceiver<ProjectId>,
         priority: Option<PrioritySetup<FakeTracker>>,
     ) {
@@ -360,6 +364,7 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
+            announced,
             sources: HashMap::from([(project(), self.sources.clone())]),
             repositories: HashMap::from([(
                 project(),
@@ -393,9 +398,12 @@ impl World {
     /// loader, and waits until its hand-off is in the tables.
     async fn load_with(&mut self, settings: AdmissionSettings) {
         self.admission.set(&project(), settings);
+        self.admission
+            .record_verdict(&project(), ProbeVerdict::Passed);
         let (loaded, ids) = mpsc::unbounded_channel();
-        loaded.send(project()).expect("the loader listens");
-        self.start_loader(ids);
+        let announced = LoadedOnce::new(loaded, self.admission.clone());
+        announced.offer(&project());
+        self.start_loader(announced, ids);
         until("the project to load", async || {
             self.tables.hand_offs.get(&project()).is_some()
         })
@@ -780,7 +788,12 @@ async fn each_ingested_delivery_reaches_the_hand_off() {
 async fn a_project_is_swept_when_its_trust_loads() {
     let mut world = world().await;
     seed(&world.fake, 3, true, QUEUED, &[]);
-    let (loaded, ids) = mpsc::unbounded_channel();
+    let (sender, ids) = mpsc::unbounded_channel();
+    let loaded = LoadedOnce::new(sender, world.admission.clone());
+    // The probe has passed, so the trust load announces the project.
+    world
+        .admission
+        .record_verdict(&project(), ProbeVerdict::Passed);
     // The trust task loads and sends its id before the loader starts, as before the queue opens.
     // It keeps running, so it is spawned and its load waited for.
     let trust = tokio::spawn(trust_task(
@@ -792,14 +805,14 @@ async fn a_project_is_swept_when_its_trust_loads() {
             ProjectRoutes::default(),
         ),
         world.admission.clone(),
-        loaded,
+        loaded.clone(),
         |_| {},
     ));
     until("the trust load", async || {
         matches!(world.admission.get(&project()), AdmissionLookup::Loaded(_))
     })
     .await;
-    world.start_loader(ids);
+    world.start_loader(loaded, ids);
     let _executor = world
         .executor(
             &[JobKind::Evaluate, JobKind::Sweep, JobKind::SweepCommit],
@@ -1407,6 +1420,45 @@ async fn a_source_trackers_label_and_comment_plan_no_evaluation_and_the_tracked_
 }
 
 #[tokio::test]
+async fn a_project_held_before_the_loader_reads_it_is_built_at_its_next_pass() {
+    let mut world = world().await;
+    world.admission.set(&project(), admission_settings());
+    world
+        .admission
+        .record_verdict(&project(), ProbeVerdict::Passed);
+    let (sender, ids) = mpsc::unbounded_channel();
+    let announced = LoadedOnce::new(sender, world.admission.clone());
+    announced.offer(&project());
+    // A failing rerun holds the project before the loader reads its announcement.
+    world
+        .admission
+        .record_verdict(&project(), ProbeVerdict::Held);
+    world.start_loader(announced.clone(), ids);
+    until("the off line", async || {
+        world.state_sync_reports() == [(PROJECT.to_owned(), "off")]
+    })
+    .await;
+    assert!(world.tables.hand_offs.get(&project()).is_none());
+
+    world
+        .admission
+        .record_verdict(&project(), ProbeVerdict::Passed);
+    announced.offer(&project());
+    until("the project to load", async || {
+        world.tables.hand_offs.get(&project()).is_some()
+    })
+    .await;
+    assert_eq!(
+        world.state_sync_reports(),
+        [
+            (PROJECT.to_owned(), "off"),
+            (PROJECT.to_owned(), "skipped_poster_off"),
+            (PROJECT.to_owned(), "loaded")
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_project_whose_builder_fails_is_not_swept_and_its_mark_clears() {
     let mut world = world().await;
     world.fail_build = true;
@@ -1495,11 +1547,15 @@ async fn a_loaded_project_gets_one_priority_read_with_the_setup_only() {
             ..admission_settings()
         };
         world.admission.set(&project(), settings);
+        world
+            .admission
+            .record_verdict(&project(), ProbeVerdict::Passed);
         let (loaded, ids) = mpsc::unbounded_channel();
-        loaded.send(project()).expect("the loader listens");
+        let announced = LoadedOnce::new(loaded, world.admission.clone());
+        announced.offer(&project());
         let setup = with.then(priority_setup);
         let served = setup.as_ref().map(|setup| setup.projects.clone());
-        world.start_loader_with(ids, setup);
+        world.start_loader_with(announced, ids, setup);
         until("the project to load", async || {
             world.tables.hand_offs.get(&project()).is_some()
         })

@@ -32,6 +32,7 @@ use mintswarm_core::executor::{
 };
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
@@ -68,7 +69,8 @@ use mintswarm_rules::output::canonical;
 use mintswarm_rules::render::decision::{Marker, Ruling, answer_of, read};
 use mintswarm_server::serve::{ApiListener, Report, host};
 use mintswarm_server::state_sync::{
-    Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, Tracked, load_projects_after,
+    Built, DeliveryRelay, LoadSetup, LoadedOnce, ProjectBuilder, Tables, Tracked,
+    load_projects_after,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
@@ -511,6 +513,8 @@ impl World {
         sink: mintswarm_core::state_sync::queue::Sink,
     ) {
         self.admission.set(&project(), admission_settings());
+        self.admission
+            .record_verdict(&project(), ProbeVerdict::Passed);
         let (loaded, ids) = mpsc::unbounded_channel();
         loaded.send(project()).expect("the loader listens");
         let setup = LoadSetup {
@@ -519,6 +523,7 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
+            announced: LoadedOnce::new(loaded.clone(), self.admission.clone()),
             sources: HashMap::from([(
                 project(),
                 Ok(ResolvedSources::fixture(SourceRefs::empty())),
