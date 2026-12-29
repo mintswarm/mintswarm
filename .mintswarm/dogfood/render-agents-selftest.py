@@ -4,8 +4,8 @@
     render-agents-selftest.py
 
 Each case builds a fixture tree in a temporary directory, outside the source
-tree: a copy of render-agents.py under .mintswarm/dogfood/, which renders the
-tree it sits in, stage definitions under .mintswarm/pipelines/agents/ and fragments
+tree: a copy of render-agents.py and the errors.py it loads under
+.mintswarm/dogfood/, the renderer rendering the tree it sits in, stage definitions under .mintswarm/pipelines/agents/ and fragments
 under .mintswarm/pipelines/fragments/. It runs the copy with -I, to write and
 with --check, and compares exit codes, the rendered bytes and the error text.
 The cases cover a fragment spliced at its marker, fragments appended in
@@ -17,7 +17,10 @@ included, a fragment included twice, a second marker, a fragment file no stage
 includes, a fragment with frontmatter, one that is not UTF-8, `includes`
 without `[ ]` and a name that is not a fragment name. Line numbers count the
 stage file's lines; the messages are the Rust port's wording. Every error exits 2, names the stage or fragment
-file and the fragment, and writes nothing.
+file and the fragment, and writes nothing. Three cases cover what the tool cannot read or write: a stage
+that is not UTF-8, a stage that cannot be read (a directory named like one) and a directory in the way of
+a rendered agent, refused by the write run as `cannot write` and by --check as `cannot read`; each prints
+the tool's own line and no traceback.
 
 Prints one line per case; exits 0 only when every case passes, 1 otherwise.
 Standard library only.
@@ -79,6 +82,7 @@ class Fixture:
         dogfood = root / ".mintswarm" / "dogfood"
         dogfood.mkdir(parents=True)
         shutil.copyfile(RENDERER, dogfood / "render-agents.py")
+        shutil.copyfile(HERE / "errors.py", dogfood / "errors.py")
         self.script = dogfood / "render-agents.py"
         (root / ".mintswarm" / "pipelines" / "agents").mkdir(parents=True)
         (root / ".mintswarm" / "pipelines" / "fragments").mkdir(parents=True)
@@ -124,6 +128,7 @@ class Fixture:
             expect(proc.returncode == 2, f"{args or 'write'}: exit {proc.returncode}, expected 2: {proc.stderr}")
             for fragment in fragments:
                 expect(fragment in proc.stderr, f"{args or 'write'}: stderr {proc.stderr!r} lacks {fragment!r}")
+            expect("Traceback" not in proc.stderr, f"{args or 'write'}: a traceback on stderr: {proc.stderr!r}")
         expect(self.agents() == [], f"wrote {self.agents()} despite the error")
 
 
@@ -240,6 +245,32 @@ def case_no_frontmatter(f: Fixture) -> None:
     expect(f.agents() == ["msw-probe.md"], f"a .md without frontmatter rendered: {f.agents()}")
 
 
+def case_stage_not_utf8(f: Fixture) -> None:
+    (f.root / ".mintswarm/pipelines/agents/probe.md").write_bytes(b"---\n\xff\n")
+    f.refuses("probe.md: the stage definition is not UTF-8")
+
+
+def case_unreadable_stage(f: Fixture) -> None:
+    (f.root / ".mintswarm/pipelines/agents/probe.md").mkdir()
+    f.refuses("cannot read .mintswarm/pipelines/agents/probe.md: read failed")
+
+
+def case_agent_in_the_way(f: Fixture) -> None:
+    f.stage("probe", stage("probe", "# Probe\n"))
+    planted = f.root / ".claude" / "agents" / "msw-probe.md"
+    planted.mkdir(parents=True)
+    for args, line in (
+        ([], "cannot write .claude/agents/msw-probe.md: a directory is in the way"),
+        (["--check"], "cannot read .claude/agents/msw-probe.md: read failed"),
+    ):
+        proc = f.run(*args)
+        mode = args or "write"
+        expect(proc.returncode == 2, f"{mode}: exit {proc.returncode}, expected 2: {proc.stderr}")
+        expect(line in proc.stderr, f"{mode}: stderr {proc.stderr!r} lacks {line!r}")
+        expect("Traceback" not in proc.stderr, f"{mode}: a traceback on stderr: {proc.stderr!r}")
+    expect(planted.is_dir(), "the planted directory was replaced")
+
+
 CASES = [
     ("marker", case_marker),
     ("append", case_append),
@@ -257,6 +288,9 @@ CASES = [
     ("includes-not-list", case_includes_not_list),
     ("bad-name", case_bad_name),
     ("no-frontmatter", case_no_frontmatter),
+    ("stage-not-utf8", case_stage_not_utf8),
+    ("unreadable-stage", case_unreadable_stage),
+    ("agent-in-the-way", case_agent_in_the_way),
 ]
 
 
