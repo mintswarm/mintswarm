@@ -1,7 +1,7 @@
 //! Web sign-in (design #634, §7.1, §8.1 and §13): the flows of the HTTP edge's `/auth/` routes,
-//! free of HTTP. [`WebSignIn`] starts a browser flow, completes GitHub's redirect, polls the web
-//! device fallback and logs out; `crates/server` parses the requests and writes the cookies,
-//! redirects and JSON shapes around it.
+//! free of HTTP. [`WebSignIn`] starts a browser flow, completes GitHub's or an OpenID Connect
+//! issuer's redirect, polls the web device fallback and logs out; `crates/server` parses the
+//! requests and writes the cookies, redirects and JSON shapes around it.
 //!
 //! - **Start.** [`WebSignIn::start`] refuses a public origin on which browsers drop the
 //!   `Secure` cookies ([`InstallationSettings::drops_secure_cookies`]), sweeps the used and
@@ -13,9 +13,14 @@
 //!   as the device login's handle and gives the public origin followed by `return_to`. A `link`
 //!   needs an interactive session: a non-interactive one is refused with
 //!   `NON_INTERACTIVE_SESSION`, as `BeginLink` refuses it.
-//! - **Callback.** [`WebSignIn::callback`] locks the pre-session of the cookie, compares `state`
-//!   in constant time and only then marks it used, so a callback with a foreign or missing
-//!   `state` changes nothing. For a `login` pre-session it then exchanges the code and opens a
+//! - **The callbacks' pre-session check.** Both callbacks run one check, in this order: the
+//!   cookie is present and its pre-session is taken, locked, unused and unexpired; its purpose
+//!   is `login` or `link`; it has no `redirect_uri`, so a CLI or console MCP loopback
+//!   pre-session never completes in a browser; `state` matches in constant time; and a
+//!   pre-session whose provider is served with another kind than the route's is refused. Only
+//!   then is it marked used, so every refusal of the check changes nothing.
+//! - **Callback.** [`WebSignIn::callback`] runs the check for github providers. For a `login`
+//!   pre-session it then exchanges the code and opens a
 //!   `web` session, which keeps the token pair in the GitHub link when the plane serves links.
 //!   For a `link` pre-session it refuses a plane that serves no links (`LINKS_UNAVAILABLE`),
 //!   exchanges the code, then checks the pre-session's session again, which must still be found,
@@ -24,6 +29,14 @@
 //!   redirect to `return_to` ([`CallbackOutcome::Linked`]). A GitHub account linked to another
 //!   identity is refused with `GITHUB_ACCOUNT_LINKED`, and a GitHub user id other than the
 //!   link's with `DIFFERENT_GITHUB_ACCOUNT` (the same-account check), each storing nothing.
+//! - **Oidc start.** [`WebSignIn::start_oidc`] refuses an insecure public origin and a bad
+//!   `return_to` as [`WebSignIn::start`] does, and sweeps the same way. It takes only the `login`
+//!   purpose (`PURPOSE_INVALID` otherwise) and a served oidc provider, stores a pre-session with
+//!   `state`, a PKCE verifier and a nonce, and gives the issuer's authorise URL, whose
+//!   `redirect_uri` is the public origin followed by [`OIDC_CALLBACK_PATH`].
+//! - **Oidc callback.** [`WebSignIn::oidc_callback`] runs the check for oidc providers, then
+//!   exchanges the code, checks the ID token with the stored nonce, applies the claim rule and
+//!   opens a `web` session, which writes no GitHub link.
 //! - **Poll.** [`WebSignIn::poll_device`] needs the live device-fallback pre-session of the
 //!   cookie, answers pending with what GitHub asked the person to enter, and once GitHub grants
 //!   consumes the pre-session and the device login in the transaction that opens the session.
@@ -42,7 +55,7 @@ use mintswarm_config::InstallationSettings;
 use mintswarm_domain::auth::{ClientKindName, PreSession, PreSessionPurpose, ReturnTo, TokenHash};
 use mintswarm_domain::ids::ProviderId;
 use mintswarm_github::{SecretBytes, UserTokenClient, UserTokenError};
-use mintswarm_proto::auth::v1::{ClientKind, SessionGrant};
+use mintswarm_proto::auth::v1::{ClientKind, ProviderKind as WireKind, SessionGrant};
 use sha2::{Digest, Sha256};
 use tonic::Code;
 use tonic::metadata::{MetadataMap, MetadataValue};
@@ -51,7 +64,8 @@ use super::check::{database_unavailable, store_status};
 use super::device::DevicePollError;
 use super::github::{DevicePollOutcome, GitHubProvider, GrantedLogin, GrantedPoll};
 use super::links::{self, LinkOutcome};
-use super::{AuthServiceImpl, OpenedLogin, ServedProvider, mint_token};
+use super::oidc::OidcProvider;
+use super::{AuthServiceImpl, OpenedLogin, ServedProvider, mint_token, same};
 use crate::auth_store::{Consumed, device_logins, pre_sessions, sessions};
 use crate::ext::{AuthError, AuthProvider, PgTx};
 
@@ -60,6 +74,9 @@ pub const CSRF_HEADER: &str = "x-mintswarm-csrf";
 
 /// The path of GitHub's return to the edge.
 pub const CALLBACK_PATH: &str = "/auth/github/callback";
+
+/// The path of an OpenID Connect issuer's return to the edge.
+pub const OIDC_CALLBACK_PATH: &str = "/auth/oidc/callback";
 
 /// The session cookie's name on a loopback `http` origin.
 pub const SESSION_COOKIE: &str = "mintswarm_session";
@@ -192,6 +209,9 @@ impl WebRefusal {
             }
             AuthError::Unavailable(message) => {
                 Self::new(Code::Unavailable, "UNAVAILABLE", message.clone())
+            }
+            AuthError::BadRequest(message) => {
+                Self::new(Code::InvalidArgument, "INVALID_ARGUMENT", message.clone())
             }
         }
     }
@@ -341,6 +361,12 @@ impl WebSignIn {
         format!("{}{CALLBACK_PATH}", self.installation.public_origin)
     }
 
+    /// The oidc `redirect_uri`: the public origin followed by [`OIDC_CALLBACK_PATH`].
+    #[must_use]
+    pub fn oidc_redirect_uri(&self) -> String {
+        format!("{}{OIDC_CALLBACK_PATH}", self.installation.public_origin)
+    }
+
     /// The public origin followed by `path`.
     fn on_origin(&self, path: &str) -> String {
         format!("{}{path}", self.installation.public_origin)
@@ -358,25 +384,9 @@ impl WebSignIn {
     /// `FAILED_PRECONDITION` for those purposes in the device fallback, and for the sign-in App's
     /// own settings; `UNAVAILABLE` when the database or GitHub fails.
     pub async fn start(&self, request: StartRequest<'_>) -> Result<Started, WebRefusal> {
-        if self.installation.drops_secure_cookies() {
-            return Err(WebRefusal::new(
-                Code::FailedPrecondition,
-                "INSECURE_PUBLIC_ORIGIN",
-                format!(
-                    "installation.public_origin {}",
-                    InstallationSettings::INSECURE_ORIGIN
-                ),
-            ));
-        }
+        self.secure_origin()?;
         self.sweep().await?;
-        let return_to =
-            ReturnTo::parse(request.return_to.unwrap_or(DEFAULT_RETURN_TO)).map_err(|refusal| {
-                WebRefusal::new(
-                    Code::InvalidArgument,
-                    "RETURN_TO_INVALID",
-                    refusal.to_string(),
-                )
-            })?;
+        let return_to = return_to(request.return_to)?;
         let (provider, github) = self.github_provider(request.provider)?;
         let purpose = match request.purpose.unwrap_or("login") {
             "login" => PreSessionPurpose::Login,
@@ -468,22 +478,67 @@ impl WebSignIn {
         })
     }
 
-    /// Completes GitHub's redirect.
+    /// Starts a browser sign-in through an oidc provider.
     ///
     /// # Errors
     ///
-    /// `PERMISSION_DENIED` with reason `PRE_SESSION_INVALID` for a missing cookie, an unknown,
-    /// used or expired pre-session or one of another purpose, and with `STATE_MISMATCH` for a
-    /// missing or different `state`, all changing nothing; with `GITHUB_REFUSED` for a GitHub
-    /// `error` or a missing `code`, and `NOT_ADMITTED` when admission refuses, the pre-session
-    /// then used. For a link, `FAILED_PRECONDITION` with `LINKS_UNAVAILABLE` on a plane that
-    /// serves no links, `UNAUTHENTICATED` when its session is no longer valid, `ALREADY_EXISTS`
-    /// with `GITHUB_ACCOUNT_LINKED` and `PERMISSION_DENIED` with `DIFFERENT_GITHUB_ACCOUNT`.
-    /// `UNAVAILABLE` when GitHub or the database fails.
-    pub async fn callback(
+    /// `FAILED_PRECONDITION` with reason `INSECURE_PUBLIC_ORIGIN` on a public origin that drops
+    /// the `Secure` cookies; `INVALID_ARGUMENT` with `RETURN_TO_INVALID` for a bad `return_to`,
+    /// with `PURPOSE_INVALID` for any purpose but `login`, and with `PROVIDER_UNKNOWN` for a
+    /// provider that is not a served oidc one; `FAILED_PRECONDITION` for the provider's own
+    /// settings; `UNAVAILABLE` when the database or the issuer fails.
+    pub async fn start_oidc(&self, request: StartRequest<'_>) -> Result<Started, WebRefusal> {
+        self.secure_origin()?;
+        self.sweep().await?;
+        let return_to = return_to(request.return_to)?;
+        if request.purpose.unwrap_or("login") != "login" {
+            return Err(WebRefusal::new(
+                Code::InvalidArgument,
+                "PURPOSE_INVALID",
+                "an oidc sign-in takes only the login purpose",
+            ));
+        }
+        let (provider, oidc) = self.oidc_provider(request.provider)?;
+        let mint = || {
+            oidc.mint().map_err(|_| {
+                WebRefusal::new(Code::Internal, "INTERNAL", "no random value could be made")
+            })
+        };
+        let cookie = mint()?;
+        let state = mint()?;
+        let verifier = mint()?;
+        let nonce = mint()?;
+        let location = oidc
+            .authorise_url(&self.oidc_redirect_uri(), &state, &nonce, &verifier)
+            .await
+            .map_err(|error| WebRefusal::of_login(&error))?;
+        let pre_session = PreSession {
+            cookie_hash: TokenHash::of(cookie.as_bytes()),
+            provider: provider.clone(),
+            purpose: PreSessionPurpose::Login,
+            state: Some(state),
+            pkce_verifier: Some(verifier),
+            nonce: Some(nonce),
+            return_to: Some(return_to.as_str().to_owned()),
+            session: None,
+            created_at: (self.service.clock)(),
+            used_at: None,
+            redirect_uri: None,
+        };
+        self.insert(&pre_session).await?;
+        Ok(Started {
+            pre_session: CookieValue(cookie),
+            location,
+        })
+    }
+
+    /// Takes the pre-session a callback of a provider of `kind` completes, running the check
+    /// the module docs describe, and marks it used once every step passes.
+    async fn take_pre_session(
         &self,
-        request: CallbackRequest<'_>,
-    ) -> Result<CallbackOutcome, WebRefusal> {
+        request: &CallbackRequest<'_>,
+        kind: WireKind,
+    ) -> Result<PreSession, WebRefusal> {
         let cookie = request.pre_session.ok_or_else(WebRefusal::pre_session)?;
         let hash = TokenHash::of(cookie.as_bytes());
         let now = (self.service.clock)();
@@ -508,6 +563,10 @@ impl WebSignIn {
                 return Err(WebRefusal::of_status(&store_status(&error)));
             }
         };
+        if pre_session.redirect_uri.is_some() {
+            let _ = tx.rollback().await;
+            return Err(WebRefusal::pre_session());
+        }
         let matches = match (pre_session.state.as_deref(), request.state) {
             (Some(stored), Some(given)) => same(stored, given),
             _ => false,
@@ -520,8 +579,100 @@ impl WebSignIn {
                 "the callback's state is not the sign-in flow's",
             ));
         }
+        let other_kind = self
+            .service
+            .providers
+            .get(&pre_session.provider)
+            .is_some_and(|served| served.kind() != kind);
+        if other_kind {
+            let _ = tx.rollback().await;
+            return Err(WebRefusal::pre_session());
+        }
         // From here the pre-session is spent, whatever happens next.
         tx.commit().await.map_err(|_| WebRefusal::database())?;
+        Ok(pre_session)
+    }
+
+    /// Completes an OpenID Connect issuer's redirect.
+    ///
+    /// # Errors
+    ///
+    /// The pre-session check's refusals, as for [`WebSignIn::callback`], all changing nothing;
+    /// then, the pre-session used, `PERMISSION_DENIED` with `ISSUER_REFUSED` for an issuer
+    /// `error` or a missing `code`, `UNAUTHENTICATED` with `SIGN_IN_INVALID` for a code or ID
+    /// token the checks refuse, and `NOT_ADMITTED` when the claim rule refuses; `UNAVAILABLE`
+    /// when the issuer or the database fails.
+    pub async fn oidc_callback(
+        &self,
+        request: CallbackRequest<'_>,
+    ) -> Result<SignedIn, WebRefusal> {
+        let pre_session = self.take_pre_session(&request, WireKind::Oidc).await?;
+        let code = match (request.error, request.code) {
+            (None, Some(code)) if !code.is_empty() => code,
+            _ => {
+                return Err(WebRefusal::new(
+                    Code::PermissionDenied,
+                    "ISSUER_REFUSED",
+                    "the issuer did not authorise the sign-in",
+                ));
+            }
+        };
+        let (provider, oidc) = self.served_oidc(&pre_session.provider)?;
+        let (PreSessionPurpose::Login, Some(verifier), Some(nonce)) = (
+            pre_session.purpose,
+            pre_session.pkce_verifier.as_deref(),
+            pre_session.nonce.as_deref(),
+        ) else {
+            return Err(WebRefusal::pre_session());
+        };
+        let subject = oidc
+            .redeem(code, verifier, &self.oidc_redirect_uri(), nonce)
+            .await
+            .map_err(|error| match error {
+                AuthError::WrongCredentials => WebRefusal::new(
+                    Code::Unauthenticated,
+                    "SIGN_IN_INVALID",
+                    "the issuer's answer to the sign-in is not valid",
+                ),
+                other => WebRefusal::of_login(&other),
+            })?;
+        let grant = self
+            .service
+            .open_session(
+                provider,
+                OpenedLogin {
+                    client_kind: web_client_kind(),
+                    host: "",
+                    subject: &subject,
+                    github: None,
+                    device: None,
+                    pre_session: None,
+                    tokens: None,
+                },
+            )
+            .await
+            .map_err(|status| WebRefusal::of_status(&status))?;
+        self.signed_in(grant, pre_session.return_to.as_deref())
+    }
+
+    /// Completes GitHub's redirect.
+    ///
+    /// # Errors
+    ///
+    /// `PERMISSION_DENIED` with reason `PRE_SESSION_INVALID` for a missing cookie, an unknown,
+    /// used or expired pre-session or one of another purpose, and with `STATE_MISMATCH` for a
+    /// missing or different `state`, all changing nothing; with `GITHUB_REFUSED` for a GitHub
+    /// `error` or a missing `code`, and `NOT_ADMITTED` when admission refuses, the pre-session
+    /// then used. For a link, `FAILED_PRECONDITION` with `LINKS_UNAVAILABLE` on a plane that
+    /// serves no links, `UNAUTHENTICATED` when its session is no longer valid, `ALREADY_EXISTS`
+    /// with `GITHUB_ACCOUNT_LINKED` and `PERMISSION_DENIED` with `DIFFERENT_GITHUB_ACCOUNT`.
+    /// `UNAVAILABLE` when GitHub or the database fails.
+    pub async fn callback(
+        &self,
+        request: CallbackRequest<'_>,
+    ) -> Result<CallbackOutcome, WebRefusal> {
+        let pre_session = self.take_pre_session(&request, WireKind::Github).await?;
+        let now = (self.service.clock)();
         let code = match (request.error, request.code) {
             (None, Some(code)) if !code.is_empty() => code,
             _ => {
@@ -849,6 +1000,62 @@ impl WebSignIn {
         }
     }
 
+    /// The oidc provider `named`, or the single one served when none is named.
+    fn oidc_provider(
+        &self,
+        named: Option<&str>,
+    ) -> Result<(&ProviderId, &OidcProvider), WebRefusal> {
+        let unknown = || {
+            WebRefusal::new(
+                Code::InvalidArgument,
+                "PROVIDER_UNKNOWN",
+                "the provider is not an oidc login provider the plane serves",
+            )
+        };
+        let providers = &self.service.providers;
+        let id = match named {
+            Some(name) => ProviderId(name.to_owned()),
+            None => {
+                let mut oidc = providers
+                    .list()
+                    .into_iter()
+                    .map(|provider| ProviderId(provider.id))
+                    .filter(|id| matches!(providers.get(id), Some(ServedProvider::Oidc(_))));
+                match (oidc.next(), oidc.next()) {
+                    (Some(id), None) => id,
+                    _ => return Err(unknown()),
+                }
+            }
+        };
+        match providers.get(&id) {
+            Some(ServedProvider::Oidc(oidc)) => Ok((oidc.id(), oidc)),
+            _ => Err(unknown()),
+        }
+    }
+
+    /// The served oidc provider `id`, as a served provider and as the oidc provider.
+    fn served_oidc(&self, id: &ProviderId) -> Result<(&ServedProvider, &OidcProvider), WebRefusal> {
+        match self.service.providers.get(id) {
+            Some(provider @ ServedProvider::Oidc(oidc)) => Ok((provider, oidc)),
+            _ => Err(WebRefusal::pre_session()),
+        }
+    }
+
+    /// Refuses a public origin on which browsers drop the `Secure` cookies.
+    fn secure_origin(&self) -> Result<(), WebRefusal> {
+        if self.installation.drops_secure_cookies() {
+            return Err(WebRefusal::new(
+                Code::FailedPrecondition,
+                "INSECURE_PUBLIC_ORIGIN",
+                format!(
+                    "installation.public_origin {}",
+                    InstallationSettings::INSECURE_ORIGIN
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// The served github provider `id`, as a served provider and as the github provider.
     fn served_github(
         &self,
@@ -938,6 +1145,17 @@ impl WebSignIn {
     }
 }
 
+/// The validated `return_to` of a start route, `/` when absent.
+fn return_to(given: Option<&str>) -> Result<ReturnTo, WebRefusal> {
+    ReturnTo::parse(given.unwrap_or(DEFAULT_RETURN_TO)).map_err(|refusal| {
+        WebRefusal::new(
+            Code::InvalidArgument,
+            "RETURN_TO_INVALID",
+            refusal.to_string(),
+        )
+    })
+}
+
 /// The whole seconds from `now` to `until`, zero when it has passed.
 fn whole_secs(until: SystemTime, now: SystemTime) -> Duration {
     Duration::from_secs(until.duration_since(now).map_or(0, |left| left.as_secs()))
@@ -946,18 +1164,6 @@ fn whole_secs(until: SystemTime, now: SystemTime) -> Duration {
 /// The `web` client kind's auth.v1 name.
 fn web_client_kind() -> ClientKindName {
     ClientKindName(ClientKind::Web.as_str_name().to_owned())
-}
-
-/// Whether `stored` and `given` are the same, in time that does not depend on where they
-/// differ: both are hashed with SHA-256, and the XOR of the two digests is folded.
-fn same(stored: &str, given: &str) -> bool {
-    let stored = Sha256::digest(stored.as_bytes());
-    let given = Sha256::digest(given.as_bytes());
-    stored
-        .iter()
-        .zip(given.iter())
-        .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
 }
 
 /// The refusal of a link write that stored nothing.

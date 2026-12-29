@@ -81,7 +81,7 @@ enum Fetch {
 }
 
 impl IssuerHttp {
-    /// The client with [`DEFAULT_TIMEOUT`] and [`DEFAULT_MAX_BODY`].
+    /// The client with a 10-second request timeout and a 256 KiB cap on a response body.
     ///
     /// # Errors
     ///
