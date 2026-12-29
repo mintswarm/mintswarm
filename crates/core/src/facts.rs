@@ -3,9 +3,9 @@
 //! with no retention. Each row is one one-record OTLP export request, as the protobuf bytes of
 //! [`otlp::to_bytes`], with its signal, the item it names and the bytes' SHA-256.
 //!
-//! - **Splitting.** [`PgFacts::append_in`] takes export requests, splits each with
-//!   [`otlp::split`] and keeps every record whose fact decoded. Splitting, decoding, encoding and
-//!   hashing all happen before any statement runs.
+//! - **Splitting.** An append, [`PgFacts::append`] or the crate's `append_in`, takes export
+//!   requests, splits each with [`otlp::split`] and keeps every record whose fact decoded.
+//!   Splitting, decoding, encoding and hashing all happen before any statement runs.
 //! - **Refusals.** A record that does not decode is refused, as a [`Refusal`] naming its request
 //!   and its place in it; the other records of its request are stored. A refused record never
 //!   reaches the database.
@@ -131,7 +131,7 @@ impl From<StatementError> for PgFactsError {
     }
 }
 
-/// A record [`PgFacts::append_in`] refused, because its fact did not decode.
+/// A record an append refused, because its fact did not decode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Refusal {
     /// The record's request: its zero-based place among the requests appended.
@@ -309,7 +309,7 @@ impl PgFacts {
         })
     }
 
-    /// Appends the records of `exports` as [`PgFacts::append_in`] does, in a READ COMMITTED
+    /// Appends the records of `exports` as `PgFacts::append_in` does, in a READ COMMITTED
     /// transaction of its own that waits at most the store's lock wait for the head lock, and
     /// commits it, for a caller that appends facts alone. Each answer is waited for no longer
     /// than that lock wait and the queue's answer margin. A commit that got no answer is
