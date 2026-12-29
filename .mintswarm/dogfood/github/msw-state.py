@@ -86,7 +86,7 @@ set exits 1. Notes about learnt and dropped ids go to stderr.
 
 `fields resolve [ISSUE ...]` learns the ids of every field-mode block at the
 base (tracker.state, tracker.plan_verdict, tracker.decomp_verdict,
-tracker.short_title) from the
+tracker.short_title, tracker.decision) from the
 given issues' field values, and from the organisation's fields when they are
 readable, writes those it found to the cache and prints one
 `NAME: ID (from #N)`, `NAME: ID (from the organisation)` or `NAME: unresolved`
@@ -213,6 +213,7 @@ BLOCKS = {
     "plan_verdict": ("msw-plan", "mintswarm verdict"),
     "decomp_verdict": ("msw-decomp", "mintswarm verdict"),
     "short_title": ("msw-short-title", "mintswarm short title"),
+    "decision": ("msw-decision", "mintswarm decision"),
 }
 VERDICT_KEYS = {"plan": "plan_verdict", "decomp": "decomp_verdict"}
 PR_VERDICT = {

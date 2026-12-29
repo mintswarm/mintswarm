@@ -483,7 +483,7 @@ cat > "$stubs/gh" <<'EOF'
 # answers the planningStatuses query from them and applies setIssueStatus to the issue whose
 # node id is I_<n>, unless that issue has "status_ignores_set". The organisation's
 # field table is org-fields.json ([{"id", "name"}], msw-state, msw-plan,
-# msw-decomp and msw-short-title by default); orgs/<owner>/issue-fields lists it only while
+# msw-decomp, msw-short-title and msw-decision by default); orgs/<owner>/issue-fields lists it only while
 # org-fields-readable exists, and answers HTTP 403 otherwise, as it does for a bot
 # without read:org. repos/<owner>/<repo> answers the owner login in repo-owner
 # (mintswarm by default).
@@ -496,7 +496,8 @@ STATUSES = [{"id": "S_todo", "name": "Todo", "category": "TODO"},
             {"id": "S_review", "name": "In review", "category": "IN_PROGRESS"},
             {"id": "S_done", "name": "Done", "category": "DONE"}]
 ORG_FIELDS = [{"id": 50325307, "name": "msw-state"}, {"id": 50375240, "name": "msw-plan"},
-              {"id": 50375368, "name": "msw-decomp"}, {"id": 50411001, "name": "msw-short-title"}]
+              {"id": 50375368, "name": "msw-decomp"}, {"id": 50411001, "name": "msw-short-title"},
+              {"id": 50430001, "name": "msw-decision"}]
 TEXT_FIELDS = ("msw-short-title",)
 argv = sys.argv[1:]
 record("gh", argv)
@@ -3380,14 +3381,16 @@ check "after caching the ids it found" eq "$(cat "$sandbox/ms.out") $(cache_ids)
   'msw-state: 50325307 (from #54)
 msw-plan: 50375240 (from #54)
 msw-decomp: unresolved
-msw-short-title: unresolved {"mintswarm":{"msw-plan":50375240,"msw-state":50325307}}'
+msw-short-title: unresolved
+msw-decision: unresolved {"mintswarm":{"msw-plan":50375240,"msw-state":50325307}}'
 touch "$MSW_STUB_STATE/org-fields-readable"
 check "fields resolve learns from the organisation's fields when they are readable" \
-  eq "$(ms fields resolve --base "$real_base" 2>&1) $(jq -c .mintswarm.\"msw-decomp\" "$MSW_FIELD_CACHE")" \
+  eq "$(ms fields resolve --base "$real_base" 2>&1) $(jq -c .mintswarm.\"msw-decomp\" "$MSW_FIELD_CACHE") $(jq -c .mintswarm.\"msw-decision\" "$MSW_FIELD_CACHE")" \
   'msw-state: 50325307 (from the organisation)
 msw-plan: 50375240 (from the organisation)
 msw-decomp: 50375368 (from the organisation)
-msw-short-title: 50411001 (from the organisation) 50375368'
+msw-short-title: 50411001 (from the organisation)
+msw-decision: 50430001 (from the organisation) 50375368 50430001'
 rm -f "$MSW_STUB_STATE/org-fields-readable"
 printf 'someone-else\n' > "$MSW_STUB_STATE/repo-owner"
 seed 56 '{}'
