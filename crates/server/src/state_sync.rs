@@ -23,7 +23,7 @@
 //!   `reconcile_pull` jobs, and it is still swept, its sweep planning `reconcile` and
 //!   `reconcile_pull` jobs and no `evaluate`. A project whose builder fails gets one `off` line
 //!   and a reconcile-only hand-off, and is not swept, as does a project whose sources were not
-//!   resolved ([`ProjectSources`]), with one `sources_off` line. Either hand-off is given the project's
+//!   resolved ([`ResolvedProjectSources`]), with one `sources_off` line. Either hand-off is given the project's
 //!   GitHub code repositories ([`StateSync::with_code_repositories`]), whose pull requests'
 //!   deliveries plan `reconcile_pull`. The full hand-off is also given the locators of the
 //!   project's GitHub source trackers ([`StateSync::with_source_repositories`]), so a delivery
@@ -305,7 +305,7 @@ pub trait ProjectBuilder: Send + Sync + 'static {
 
 /// Each project's sources, as `serve` resolved them at start: the resolved sources, or why they
 /// could not be resolved.
-pub type ProjectSources = HashMap<ProjectId, Result<ResolvedSources, String>>;
+pub type ResolvedProjectSources = HashMap<ProjectId, Result<ResolvedSources, String>>;
 
 /// `serve`'s builder: a keeper [`GitHubTracker`] over the project's repository on the API at
 /// `api_base`, built by [`keeper_tracker`], with one keeper token client for every project, and
@@ -512,7 +512,7 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub repositories: HashMap<ProjectId, Tracked>,
     /// Each project's resolved sources; a project with none, or whose resolution failed, gets a
     /// `sources_off` line and a reconcile-only hand-off.
-    pub sources: ProjectSources,
+    pub sources: ResolvedProjectSources,
     /// `approvals.since` of the plane's settings: no comment created before it counts, unless
     /// one of the plane's own logins wrote it; `None` counts every comment.
     pub commands_since: Option<String>,
