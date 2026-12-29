@@ -76,7 +76,15 @@ pub async fn login(connection: Connection, provider: Option<String>) -> Result<(
     )
     .await?;
     let grant = match started.start {
-        Some(Start::Device(challenge)) => device(&connection, challenge).await?,
+        Some(Start::Device(challenge)) => {
+            device(
+                challenge,
+                "login",
+                "Waiting for the sign-in to be approved...",
+                |handle| poll_login(&connection, handle),
+            )
+            .await?
+        }
         Some(Start::Credentials(_)) => {
             let token = read_token().await?;
             let complete = CompleteLoginRequest {
@@ -162,11 +170,19 @@ async fn only_provider(connection: &Connection) -> Result<String, Error> {
     }
 }
 
-/// Shows the device challenge on stderr and polls it until it grants a session.
-async fn device(
-    connection: &Connection,
+/// Shows the device challenge on stderr, the plane's request description first, then
+/// `waiting`, and polls it with `poll` until `poll` answers a result: `Ok(None)` is pending,
+/// and an error ends the flow unless it may clear. `command` is the command a person runs again
+/// once the challenge has expired.
+async fn device<T, Fut>(
     challenge: DeviceChallenge,
-) -> Result<SessionGrant, Error> {
+    command: &str,
+    waiting: &str,
+    mut poll: impl FnMut(Secret) -> Fut,
+) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<Option<T>, Error>>,
+{
     let handle = challenge
         .handle
         .filter(|handle| !handle.value.is_empty())
@@ -180,7 +196,7 @@ async fn device(
         "Open {} and enter the code {}",
         challenge.verification_url, challenge.user_code
     );
-    let _ = writeln!(stderr, "Waiting for the sign-in to be approved...");
+    let _ = writeln!(stderr, "{waiting}");
     drop(stderr);
     let interval = challenge
         .interval
@@ -194,30 +210,13 @@ async fn device(
     loop {
         tokio::time::sleep(interval).await;
         if expires_at.is_some_and(|expires_at| SystemTime::now() >= expires_at) {
-            return Err(Error::Rpc(Status::deadline_exceeded(
-                "the device code expired before the sign-in was approved: run mintswarm login \
-                 again",
-            )));
+            return Err(Error::Rpc(Status::deadline_exceeded(format!(
+                "the device code expired before it was approved: run mintswarm {command} again"
+            ))));
         }
-        let poll = PollDeviceLoginRequest {
-            handle: Some(handle.clone()),
-        };
-        match call(
-            connection,
-            AuthServiceClient::new,
-            |mut client| async move { client.poll_device_login(poll).await },
-        )
-        .await
-        {
-            Ok(answer) => match answer.result {
-                Some(Poll::Pending(_)) => {}
-                Some(Poll::Session(grant)) => return Ok(grant),
-                None => {
-                    return Err(Error::Internal(
-                        "the plane's PollDeviceLogin answer is empty".to_owned(),
-                    ));
-                }
-            },
+        match poll(handle.clone()).await {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
             Err(error) if transient(&error) => {
                 eprintln!(
                     "mintswarm: warning: the poll failed with {}, so it is tried again",
@@ -226,6 +225,29 @@ async fn device(
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// One `PollDeviceLogin` with `handle`: `None` while pending, else the session granted.
+async fn poll_login(
+    connection: &Connection,
+    handle: Secret,
+) -> Result<Option<SessionGrant>, Error> {
+    let poll = PollDeviceLoginRequest {
+        handle: Some(handle),
+    };
+    let answer = call(
+        connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.poll_device_login(poll).await },
+    )
+    .await?;
+    match answer.result {
+        Some(Poll::Pending(_)) => Ok(None),
+        Some(Poll::Session(grant)) => Ok(Some(grant)),
+        None => Err(Error::Internal(
+            "the plane's PollDeviceLogin answer is empty".to_owned(),
+        )),
     }
 }
 
