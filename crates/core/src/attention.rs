@@ -698,7 +698,7 @@ impl AttentionService {
                         continue;
                     };
                     wanted
-                        .entry(subject.reviewer.name().to_owned())
+                        .entry(subject.reviewer.name().to_lowercase())
                         .or_insert_with(|| (repository, slug.to_owned()));
                 }
                 _ => {}

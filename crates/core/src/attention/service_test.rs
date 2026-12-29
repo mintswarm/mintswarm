@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
@@ -152,6 +153,25 @@ impl TeamMembers for Teams {
                     Ok(Vec::new())
                 }
             }
+        })
+    }
+}
+
+/// Team reads through [`my_teams`] by lower-cased slug, counting every read.
+struct Counted(Teams, Arc<AtomicUsize>);
+
+impl TeamMembers for Counted {
+    fn members<'a>(
+        &'a self,
+        repository: &'a str,
+        settings: &'a AdmissionSettings,
+        slug: &'a str,
+    ) -> MembersRead<'a> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            self.0
+                .members(repository, settings, &slug.to_lowercase())
+                .await
         })
     }
 }
@@ -713,6 +733,29 @@ async fn notices_come_after_assumptions_and_a_pull_row_holds_each_review_request
     // Alice is asked herself and through her team, so the default view keeps both.
     let shown = rows(&service, pb::AttentionView::Default).await;
     assert_eq!(shown[0].entries.len(), 2);
+}
+
+#[tokio::test]
+async fn the_same_team_in_two_cases_is_read_once() {
+    let world = world().await;
+    opened(
+        world
+            .raise(notice("team", "to the reviewers", &[], &["Reviewers"]))
+            .await,
+    );
+    world
+        .insert(vec![
+            review_request(12, "o/reviewers"),
+            review_request(13, "O/Reviewers"),
+        ])
+        .await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let service = AttentionService::new(world.queue.clone(), world.admission.clone())
+        .with_caller(Arc::new(Fixed(Some(ME))))
+        .with_teams(Arc::new(Counted(my_teams(), reads.clone())))
+        .with_team_timeout(Duration::from_millis(200));
+    rows(&service, pb::AttentionView::Default).await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
