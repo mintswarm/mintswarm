@@ -1,0 +1,271 @@
+syntax = "proto3";
+
+package mintswarm.control.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "mintswarm/control/v1/resources.proto";
+import "mintswarm/job/v1/job.proto";
+import "mintswarm/watch/v1/github.proto";
+
+// The attention reads of the Control API (design #926, §10): what waits for
+// a person, read from the open interaction jobs in one snapshot of the
+// queue. Every call is unary and binds `GET`, and pages and errs as
+// `ObserveService` does.
+//
+// An entry is an open interaction a person can answer now: a job that
+// something still blocks is not one, and a `capacity` job, which waits for a
+// runner, never is; those are counted in `waiting_for_runner`. Every entry
+// carries its interaction's id and the digest of the subject it serves.
+//
+// The default view (`ATTENTION_VIEW_DEFAULT`) is what the caller sees unless
+// they ask for the full list. The caller is the session of the request's
+// `authorization`, with its GitHub link; a caller the plane cannot identify
+// sees the full list.
+//
+// Errors: `NOT_FOUND` with `PROJECT_NOT_FOUND`, or `ITEM_NOT_FOUND` for an
+// issue with no full row in the tracker repository; `INVALID_ARGUMENT` with
+// `PAGE_SIZE_INVALID`, `PAGE_TOKEN_INVALID`, or `FILTER_INVALID` for an
+// unknown view; `UNAVAILABLE` with `DATABASE_UNAVAILABLE`; `INTERNAL` with
+// `DATABASE_FAILED`.
+service AttentionService {
+  // Lists what waits for a person in a project: one row per work item, one
+  // per pull request without a work item, and one per notice, blocking rows
+  // first, then review requests, then assumptions, then notices, each group
+  // by its oldest entry. A row whose entries change between two pages can
+  // move, and so be skipped or repeated; an inserted row never repeats.
+  rpc ListAttention(ListAttentionRequest) returns (ListAttentionResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/attention"};
+  }
+
+  // Returns what waits for a person on one work item: its answerable
+  // entries, its answered question sets whose run has yielded the item, and
+  // its live runs, the default one marked.
+  rpc GetItemAttention(GetItemAttentionRequest) returns (GetItemAttentionResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/items/{number}/attention"};
+  }
+}
+
+// Which part of the attention list a read serves.
+enum AttentionView {
+  // Not set: `DEFAULT`.
+  ATTENTION_VIEW_UNSPECIFIED = 0;
+  // The rows the caller sees unless they ask for every row.
+  ATTENTION_VIEW_DEFAULT = 1;
+  // Every row.
+  ATTENTION_VIEW_FULL = 2;
+}
+
+// The group of an attention row, in the order rows are listed.
+enum AttentionGroup {
+  // Not set; never sent.
+  ATTENTION_GROUP_UNSPECIFIED = 0;
+  // A row with a question set, human call, escalation, permission request,
+  // `cancelled` job or approval.
+  ATTENTION_GROUP_BLOCKING = 1;
+  // A row whose first entries are review requests.
+  ATTENTION_GROUP_REVIEW_REQUEST = 2;
+  // A row with assumptions only.
+  ATTENTION_GROUP_ASSUMPTION = 3;
+  // A notice's row.
+  ATTENTION_GROUP_NOTICE = 4;
+}
+
+// The request of `ListAttention`.
+message ListAttentionRequest {
+  // The project id.
+  string project = 1;
+  // Which rows to serve; `DEFAULT` when unset.
+  AttentionView view = 2;
+  // The page size; 0 for the default.
+  int32 page_size = 3;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 4;
+}
+
+// One page of the attention list.
+message ListAttentionResponse {
+  // The rows.
+  repeated AttentionRow rows = 1;
+  // The project's jobs that wait for a runner, which are no entries.
+  WaitingForRunner waiting_for_runner = 2;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 3;
+}
+
+// The project's runner jobs that its open `capacity` jobs block.
+message WaitingForRunner {
+  // How many.
+  uint32 jobs = 1;
+  // When the oldest of them was inserted; unset when there is none.
+  google.protobuf.Timestamp oldest = 2;
+  // Their distinct requirements.
+  repeated RunnerRequirement requirements = 3;
+}
+
+// What a waiting runner job asks of a runner.
+message RunnerRequirement {
+  // The harness it must run on; empty for any.
+  string harness = 1;
+  // The model it must run on; empty for any.
+  string model = 2;
+  // The capability probes the runner must have passed.
+  repeated string probes = 3;
+}
+
+// One row of the attention list.
+message AttentionRow {
+  // The row's key: the issue number, `owner/name#number` for a pull
+  // request, or the notice's interaction id.
+  string row = 1;
+  // Its group.
+  AttentionGroup group = 2;
+  // When its oldest entry opened.
+  google.protobuf.Timestamp oldest = 3;
+  // What it is about; neither for a notice's row.
+  oneof subject {
+    // The work item.
+    ItemRef item = 4;
+    // The pull request without a work item.
+    AttentionPull pull = 5;
+  }
+  // For an item row, how many entries of each kind it holds.
+  repeated AttentionCount counts = 6;
+  // For a row without a work item, its entries in full.
+  repeated AttentionEntry entries = 7;
+}
+
+// A pull request as an attention row shows it.
+message AttentionPull {
+  // The pull request.
+  PullRef pull = 1;
+  // Its current head commit; empty while the plane has no row for it.
+  string head_sha = 2;
+}
+
+// How many entries of one kind an item row holds.
+message AttentionCount {
+  // The kind.
+  mintswarm.job.v1.InteractionKind kind = 1;
+  // How many.
+  uint32 count = 2;
+}
+
+// The request of `GetItemAttention`.
+message GetItemAttentionRequest {
+  // The project id.
+  string project = 1;
+  // The item's issue number, in the project's tracker repository.
+  uint64 number = 2;
+}
+
+// What waits for a person on one work item.
+message GetItemAttentionResponse {
+  // The item.
+  ItemRef item = 1;
+  // Its live runs, first admitted first.
+  repeated AttentionRun runs = 2;
+  // Its entries, oldest first.
+  repeated AttentionEntry entries = 3;
+}
+
+// A live run of a work item.
+message AttentionRun {
+  // The run id, a UUID.
+  string run = 1;
+  // Its pipeline.
+  string pipeline = 2;
+  // When it was admitted.
+  google.protobuf.Timestamp admitted_at = 3;
+  // Whether it is the item's default run, its first-admitted live run, to
+  // which a message that names no run goes when its sets share no live run.
+  bool default_run = 4;
+}
+
+// One attention entry: an open interaction, or an answered question set
+// whose run waits for the item.
+message AttentionEntry {
+  // The interaction's id, a UUID.
+  string interaction = 1;
+  // Its kind.
+  mintswarm.job.v1.InteractionKind kind = 2;
+  // Its job, `jobs.id` as text; the asking job's for an answered set.
+  string job = 3;
+  // The run that waits or asked, a UUID; empty for none.
+  string run = 4;
+  // Its call in that run; empty for none.
+  string call_path = 5;
+  // When it opened.
+  google.protobuf.Timestamp opened_at = 6;
+  // The tracker logins it assigns.
+  repeated string assigned_logins = 7;
+  // The sha256 of the canonical JSON of `subject`, which an answer may give.
+  string subject_sha256 = 8;
+  // The subject it serves, as canonical JSON, whole: never cut.
+  mintswarm.watch.v1.UntrustedText subject = 9;
+  // Whether a person has answered it; only an answered question set whose
+  // run waits for the item is served so.
+  bool answered = 10;
+  // For an answered set, the live run that holds the item, after which its
+  // run resumes; empty otherwise.
+  string resumes_after = 11;
+  // What a kind without a work item shows.
+  oneof detail {
+    // A notice's content and recipients.
+    NoticeDetail notice = 12;
+    // Whom a review is asked of.
+    ReviewRequestDetail review_request = 13;
+    // Why a pull request was escalated.
+    PullEscalationDetail pull_escalation = 14;
+  }
+}
+
+// A notice's content and recipients.
+message NoticeDetail {
+  // Its title.
+  mintswarm.watch.v1.UntrustedText title = 1;
+  // The facts it shows.
+  repeated NoticeFact facts = 2;
+  // The links it shows.
+  repeated NoticeLink links = 3;
+  // Whether it is an incident.
+  bool incident = 4;
+  // The logins it is addressed to.
+  repeated string recipient_logins = 5;
+  // The team slugs it is addressed to, of the tracker repository's owner.
+  repeated string recipient_teams = 6;
+}
+
+// One fact of a notice.
+message NoticeFact {
+  // What the value is.
+  mintswarm.watch.v1.UntrustedText label = 1;
+  // The value.
+  mintswarm.watch.v1.UntrustedText value = 2;
+}
+
+// One link of a notice.
+message NoticeLink {
+  // What it leads to.
+  mintswarm.watch.v1.UntrustedText label = 1;
+  // Where.
+  string url = 2;
+}
+
+// Whom a review is asked of.
+message ReviewRequestDetail {
+  // The login, or `owner/slug` for a team.
+  string reviewer = 1;
+  // Whether it is a team.
+  bool team = 2;
+}
+
+// Why a pull request without a work item was escalated.
+message PullEscalationDetail {
+  // Why.
+  mintswarm.watch.v1.UntrustedText reason = 1;
+  // The login it assigns; empty for nobody.
+  string assignee = 2;
+  // The head commit it was raised for, when it is keyed; empty otherwise.
+  string head_sha = 3;
+}
