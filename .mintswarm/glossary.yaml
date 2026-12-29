@@ -4684,3 +4684,12 @@ terms:
     kind: "project"
     see: ["finding", "cap decision", "review cap"]
     refs: [".mintswarm/dogfood/github/README.md"]
+
+  - term: "decision state"
+    definition: >-
+      A decision's standing, superseded or revoked value, held in the issue field or the labels
+      that tracker.decision names (msw-decision here). It is the source of truth, and the
+      issue's close reason only mirrors it.
+    kind: "project"
+    see: ["decision", "standing", "superseded", "revoked"]
+    refs: ["crates/domain/src/corpus/document.rs"]
