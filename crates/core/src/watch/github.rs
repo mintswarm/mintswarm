@@ -268,8 +268,9 @@ impl ProjectSenders {
     /// `sender` and of its body's author are read first, each only when its project's senders
     /// look it up ([`Senders::looks_up`]) and [`ProjectSenders::roles`] gives a tracker to read
     /// on. The delivery's lookups share [`LOOKUP_BUDGET`] from the start of the call, cut sooner
-    /// by `deadline` and by the deadline `stop` is marked with once a stop begins, even while a
-    /// lookup is in flight; a lookup still pending when the earliest of them passes is unknown.
+    /// by [`APPEND_ALLOWANCE`] before `deadline`, and before the deadline `stop` is marked with
+    /// once a stop begins, even while a lookup is in flight; a lookup still pending when the
+    /// earliest of them passes is unknown, and the allowance is left for the delivery's append.
     /// A body that is not a JSON object reads nothing, and [`normalise`] refuses it.
     pub async fn look_up(
         &self,
@@ -279,7 +280,7 @@ impl ProjectSenders {
         stop: Option<&StopMark>,
     ) -> LookedUp {
         let budget = Instant::now() + LOOKUP_BUDGET;
-        let limit = deadline.map_or(budget, |deadline| deadline.min(budget));
+        let limit = deadline.map_or(budget, |deadline| before_append(deadline).min(budget));
         let mut looked = LookedUp {
             senders: self.clone(),
             classed: None,
@@ -323,11 +324,21 @@ impl ProjectSenders {
 /// read never holds the deliveries queued behind it.
 pub const LOOKUP_BUDGET: Duration = Duration::from_secs(5);
 
+/// How long before a stop's deadline [`ProjectSenders::look_up`] ends a delivery's lookups, so
+/// that its append can still be done by that deadline and the delivery is stored with the
+/// sender unknown rather than left undrained.
+pub const APPEND_ALLOWANCE: Duration = Duration::from_secs(1);
+
 /// The mark a stop sets with its drain deadline, `None` while deliveries are still taken.
 pub type StopMark = watch::Receiver<Option<Instant>>;
 
-/// The role `read` gives, or `None` when `limit` comes first, or the deadline `stop` is marked
-/// with, once it is.
+/// [`APPEND_ALLOWANCE`] before `deadline`.
+fn before_append(deadline: Instant) -> Instant {
+    deadline.checked_sub(APPEND_ALLOWANCE).unwrap_or(deadline)
+}
+
+/// The role `read` gives, or `None` when `limit` comes first, or [`APPEND_ALLOWANCE`] before
+/// the deadline `stop` is marked with, once it is.
 async fn within<F>(limit: Instant, stop: Option<StopMark>, read: F) -> Option<RepoRole>
 where
     F: Future<Output = Option<RepoRole>>,
@@ -339,7 +350,7 @@ where
         let Ok(mark) = stop.wait_for(Option::is_some).await.map(|mark| *mark) else {
             return std::future::pending().await;
         };
-        tokio::time::sleep_until(mark.unwrap_or_else(Instant::now)).await;
+        tokio::time::sleep_until(mark.map_or_else(Instant::now, before_append)).await;
     };
     tokio::select! {
         role = read => role,

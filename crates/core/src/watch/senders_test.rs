@@ -13,7 +13,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{LOOKUP_BUDGET, ProjectSenders, Senders, normalise};
+use super::{APPEND_ALLOWANCE, LOOKUP_BUDGET, ProjectSenders, Senders, normalise};
 use crate::projects::ProjectRoutes;
 use crate::testing::permissions::FakePermissions;
 use crate::testing::project::record;
@@ -206,14 +206,14 @@ async fn a_lookup_within_its_budget_is_read() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lookup_in_flight_when_a_stop_begins_ends_at_its_deadline() {
+async fn a_lookup_in_flight_when_a_stop_begins_ends_the_append_allowance_before_its_deadline() {
     let source = FakePermissions::new()
         .with("writer", Some(RepoRole::Write))
         .delayed(Duration::from_secs(60));
     let senders = table(&source, &[], TrustPermission::Write);
     let (mark, stop) = watch::channel(None);
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(1500);
+    let deadline = started + Duration::from_secs(3);
     let stopping = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         mark.send_replace(Some(deadline));
@@ -223,7 +223,7 @@ async fn a_lookup_in_flight_when_a_stop_begins_ends_at_its_deadline() {
         senders.look_up("issue_comment", &body, None, Some(&stop)),
         stopping
     );
-    assert_eq!(started.elapsed(), Duration::from_millis(1500));
+    assert_eq!(started.elapsed(), Duration::from_secs(3) - APPEND_ALLOWANCE);
     let normalised = normalise("d1", "issue_comment", body, &looked).expect("a delivery");
     assert_eq!(
         normalised.event.actor.expect("a sender").class(),

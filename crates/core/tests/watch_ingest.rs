@@ -17,11 +17,11 @@ use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
-    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AVAILABILITY_ITEM_CHANGED_KIND, AppendOutcome, Cursor,
-    Filter, Ingest, IngestError, InstallationChanges, MembershipChange, MembershipChanged,
-    MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned, Retention, Senders,
-    StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked, follow_head,
-    installation_change,
+    APPEND_ALLOWANCE, APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AVAILABILITY_ITEM_CHANGED_KIND,
+    AppendOutcome, Cursor, Filter, Ingest, IngestError, InstallationChanges, MembershipChange,
+    MembershipChanged, MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned,
+    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked,
+    follow_head, installation_change,
 };
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::tracker::{Login, RepoRole};
@@ -636,7 +636,7 @@ async fn a_delivery_whose_lookup_a_stop_cuts_is_stored_with_the_sender_unknown()
     let (mark, stop) = watch::channel(None);
     let ingest = Ingest::new(Arc::clone(&store), Arc::new(head), senders).with_stop(stop);
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(2);
+    let deadline = started + Duration::from_secs(3);
     let stopping = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
         mark.send_replace(Some(deadline));
@@ -655,9 +655,10 @@ async fn a_delivery_whose_lookup_a_stop_cuts_is_stored_with_the_sender_unknown()
         matches!(outcome, Ok(AppendOutcome::Appended(_))),
         "{outcome:?}"
     );
-    assert!(
-        Instant::now() <= deadline,
-        "the lookup ended at the stop's deadline"
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(3) - APPEND_ALLOWANCE,
+        "the lookup ended the append allowance before the stop's deadline"
     );
     let page = store
         .read_after(None, &webhooks(), 10, false)
