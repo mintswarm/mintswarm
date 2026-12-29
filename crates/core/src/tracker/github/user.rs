@@ -26,7 +26,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mintswarm_domain::field::{FieldError, FieldRef, FieldSource};
+use mintswarm_domain::field::{FieldError, FieldRef, FieldSource, LabelPattern};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::retry::{
     DEFAULT_ATTEMPTS, DEFAULT_BASE_DELAY, DEFAULT_MAX_DELAY, Exhausted, Failure, RetryPolicy,
@@ -142,6 +142,33 @@ impl UserWrite {
             Self::ApproveDesign { .. } => ActionKind::ApproveDesign,
             Self::ApprovePlan { .. } => ActionKind::ApprovePlan,
             Self::ApproveDecomposition { .. } => ActionKind::ApproveDecomposition,
+        }
+    }
+
+    /// What the write's webhook echo names of it, kept on its user action record for echo
+    /// linking: the label's name for a label added or removed; for a field set in field mode,
+    /// `<field name>=<option>`, or `<field name>=` for a clear; for a field set in labels mode,
+    /// the option's label, and `None` for a clear, which no echo names; the commit for a review;
+    /// and `None` for every other write.
+    pub fn value(&self) -> Option<String> {
+        match self {
+            Self::AddLabel { label } | Self::RemoveLabel { label } => Some(label.clone()),
+            Self::SetField { field, option } => match &field.source {
+                FieldSource::Field { name } => {
+                    Some(format!("{name}={}", option.as_deref().unwrap_or_default()))
+                }
+                FieldSource::Labels { label } => option.as_deref().and_then(|option| {
+                    LabelPattern::new(label).map(|pattern| pattern.label(option))
+                }),
+            },
+            Self::Review { commit, .. } => Some(commit.0.clone()),
+            Self::Comment { .. }
+            | Self::EditComment { .. }
+            | Self::React
+            | Self::UpdateArtefact { .. }
+            | Self::ApproveDesign { .. }
+            | Self::ApprovePlan { .. }
+            | Self::ApproveDecomposition { .. } => None,
         }
     }
 

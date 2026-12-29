@@ -40,8 +40,8 @@ use mintswarm_core::watch::{
     AdmissionSettings, LINK_CHANGED_KIND, ProjectActions, ProjectAdmission,
 };
 use mintswarm_domain::auth::{
-    ActionOutcome, ClientKindName, GitHubLink, GitHubSessionFacts, Identity, LinkStateName,
-    SecretRef, Session, TokenHash,
+    ActionOutcome, ActionRecord, ClientKindName, GitHubLink, GitHubSessionFacts, Identity,
+    LinkStateName, SecretRef, Session, TokenHash,
 };
 use mintswarm_domain::field::{FieldRef, FieldSource};
 use mintswarm_domain::hosting::GitHost;
@@ -378,13 +378,18 @@ impl World {
     }
 
     async fn outcome(&self, action: &str) -> (ActionOutcome, Option<String>) {
+        let record = self.record(action).await;
+        (record.outcome, record.github_object_id)
+    }
+
+    async fn record(&self, action: &str) -> ActionRecord {
         let tx = PgTx::begin(&self.pool).await.expect("a transaction");
         let record = actions::find(&tx, &mintswarm_domain::ids::ActionId(action.to_owned()))
             .await
             .expect("the record reads")
             .expect("the record is stored");
         tx.rollback().await.expect("the transaction rolls back");
-        (record.outcome, record.github_object_id)
+        record
     }
 
     /// The outcome of the one record there is.
@@ -746,6 +751,69 @@ async fn label_done_without_id() {
         (ActionOutcome::Done, None)
     );
     assert_user_token(&world.sent());
+}
+
+#[test]
+fn a_write_value_is_what_its_echo_names() {
+    let labels = |option: Option<&str>| UserWrite::SetField {
+        field: FieldRef {
+            source: FieldSource::Labels {
+                label: "effort:{option}".into(),
+            },
+            options: ["S", "M", "L"].map(String::from).to_vec(),
+        },
+        option: option.map(str::to_owned),
+    };
+    let cleared = UserWrite::SetField {
+        field: FieldRef {
+            source: FieldSource::Field {
+                name: "Effort".into(),
+            },
+            options: Vec::new(),
+        },
+        option: None,
+    };
+    assert_eq!(set_effort().value().as_deref(), Some("Effort=L"));
+    assert_eq!(cleared.value().as_deref(), Some("Effort="));
+    assert_eq!(labels(Some("M")).value().as_deref(), Some("effort:M"));
+    assert_eq!(labels(None).value(), None);
+    assert_eq!(
+        UserWrite::RemoveLabel {
+            label: "bug".to_owned()
+        }
+        .value()
+        .as_deref(),
+        Some("bug")
+    );
+    assert_eq!(comment().value(), None);
+    assert_eq!(UserWrite::React.value(), None);
+}
+
+#[tokio::test]
+async fn label_and_review_records_hold_their_project_and_value() {
+    let world = World::new(true).await;
+    world.github.reply(200, LABELS);
+    let label = UserWrite::AddLabel {
+        label: "mintswarm".to_owned(),
+    };
+    let written = world.write(pull(), label).await.expect("written");
+    let record = world.record(&written.action).await;
+    assert_eq!(record.project, Some(ProjectId(PROJECT.to_owned())));
+    assert_eq!(record.value.as_deref(), Some("mintswarm"));
+    assert_eq!(record.echo_delivery_id, None);
+    assert_eq!(record.echo_object_id, None);
+
+    world.github.reply(200, REVIEWED);
+    let review = UserWrite::Review {
+        commit: RevId(HEAD.to_owned()),
+        event: ReviewEvent::Comment,
+        body: "Reviewed.".to_owned(),
+        comments: Vec::new(),
+    };
+    let written = world.write(pull(), review).await.expect("written");
+    let record = world.record(&written.action).await;
+    assert_eq!(record.project, Some(ProjectId(PROJECT.to_owned())));
+    assert_eq!(record.value.as_deref(), Some(HEAD));
 }
 
 /// Asserts a GitHub refusal of a comment: the record refused, the refusal answered, and the
