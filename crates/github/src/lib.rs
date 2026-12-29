@@ -280,6 +280,6 @@ pub use user_token::{
 };
 pub use workflow_runs::{WaitingRun, WorkflowRuns};
 pub use writes::{
-    ClosedIssue, CreatedIssue, IssueClose, IssueWrites, LISTING_WAITS, LinkWrite, NewIssue,
-    RecentIssue, WriteError,
+    ClosedIssue, CreatedIssue, EditedIssue, IssueClose, IssueWrites, LISTING_WAITS, LinkWrite,
+    NewIssue, RecentIssue, WriteError,
 };
