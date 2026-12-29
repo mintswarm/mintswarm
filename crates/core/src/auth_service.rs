@@ -79,6 +79,7 @@ mod github;
 mod link_refresh;
 mod links;
 mod membership;
+mod oidc;
 mod providers;
 pub mod repo_roles;
 pub mod web;
@@ -123,6 +124,9 @@ pub use github::{
 pub use link_refresh::{REFRESH_MARGIN, mark_link_broken};
 pub use links::GitHubLinks;
 pub use membership::{MembershipChanges, MembershipEffects};
+pub use oidc::{
+    ClientSecret, DeviceAnswer, DeviceGrant, Issuer, IssuerHttp, IssuerHttpError, Metadata,
+};
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 use repo_roles::RepoRoleCache;
 
