@@ -725,6 +725,7 @@ async fn a_pull_escalation_carries_its_reason_assignee_and_keyed_head_and_blocks
             escalation(32, None, &["alice"]),
         ])
         .await;
+    world.pull_row(32, "def").await;
     let service = world.service(my_teams());
     let full = rows(&service, pb::AttentionView::Full).await;
     let order: Vec<&str> = full.iter().map(|row| row.row.as_str()).collect();
@@ -743,6 +744,16 @@ async fn a_pull_escalation_carries_its_reason_assignee_and_keyed_head_and_blocks
         );
     }
     assert_eq!(full[0].entries[0].job, jobs[0].0);
+    // The row holds the pull row's current head, which the escalation's own head may differ
+    // from; no pull row is stored for 31.
+    let heads: Vec<&str> = full[..2]
+        .iter()
+        .map(|row| match &row.subject {
+            Some(pb::attention_row::Subject::Pull(pull)) => pull.head_sha.as_str(),
+            other => panic!("a pull row: {other:?}"),
+        })
+        .collect();
+    assert_eq!(heads, ["", "def"]);
 }
 
 #[tokio::test]

@@ -646,7 +646,12 @@ impl AttentionService {
                 .collect::<Result<BTreeSet<i64>, _>>()?;
             let pulls: BTreeSet<(String, u64)> = found
                 .iter()
-                .filter(|(_, entry)| entry.kind == EntryKind::ReviewRequest)
+                .filter(|(_, entry)| {
+                    matches!(
+                        entry.kind,
+                        EntryKind::ReviewRequest | EntryKind::PullEscalation
+                    )
+                })
                 .filter_map(|(_, entry)| record_pull(entry.record))
                 .collect();
             let issues: Vec<i64> = issues.into_iter().collect();
