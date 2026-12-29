@@ -425,6 +425,7 @@ impl WebSignIn {
             session,
             created_at: now,
             used_at: None,
+            redirect_uri: None,
         };
         let location = match &self.code_client {
             Some(client) if client.has_client_secret() => {

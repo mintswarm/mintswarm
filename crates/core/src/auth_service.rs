@@ -809,6 +809,7 @@ impl AuthService for AuthServiceImpl {
             session: Some(caller.session.id.clone()),
             created_at: now,
             used_at: None,
+            redirect_uri: None,
         };
         let tx = PgTx::begin(&self.pool)
             .await

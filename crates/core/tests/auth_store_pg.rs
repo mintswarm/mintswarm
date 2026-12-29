@@ -180,6 +180,7 @@ fn pre_session(key: &[u8]) -> PreSession {
         session: None,
         created_at: now(),
         used_at: None,
+        redirect_uri: None,
     }
 }
 
@@ -1617,6 +1618,40 @@ async fn a_pre_session_keeps_its_provider_and_is_found_unlocked() {
             .await
             .unwrap(),
         None
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn a_loopback_pre_session_keeps_its_redirect_uri() {
+    let (_db, pool, _admin) = setup().await;
+    let loopback = PreSession {
+        return_to: None,
+        redirect_uri: Some("http://127.0.0.1:49152/callback".to_owned()),
+        ..pre_session(b"loopback state")
+    };
+    let browser = pre_session(b"browser key");
+    let tx = begin(&pool).await;
+    for record in [&loopback, &browser] {
+        pre_sessions::insert(&tx, record).await.unwrap();
+    }
+    tx.commit().await.expect("the transaction commits");
+    let tx = begin(&pool).await;
+    for record in [&loopback, &browser] {
+        assert_eq!(
+            pre_sessions::find(&tx, &record.cookie_hash).await.unwrap(),
+            Some(record.clone())
+        );
+    }
+    let used = at(1_800_000_100);
+    assert_eq!(
+        pre_sessions::consume(&tx, &loopback.cookie_hash, used)
+            .await
+            .unwrap(),
+        Consumed::Taken(PreSession {
+            used_at: Some(used),
+            ..loopback.clone()
+        })
     );
     tx.rollback().await.expect("the transaction rolls back");
 }
