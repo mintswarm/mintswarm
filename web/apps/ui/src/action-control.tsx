@@ -19,6 +19,8 @@ export interface ActionControlProps {
   readonly label: string;
   /** Takes the action. */
   readonly onAct: () => void;
+  /** While `true`, the write was accepted and its echo has not arrived: the control shows Sent. */
+  readonly sent?: boolean;
 }
 
 /** The control for `state`: the action, a link to `url`, or nothing. */
@@ -42,13 +44,14 @@ function Control({ availability, label, onAct }: ActionControlProps) {
 
 /**
  * One action as its availability allows: `act` as the action, `open_on_github` as a link to its
- * URL when that is an `https` or `http` one, and anything else as nothing. A `link_broken` reason
- * adds the prompt to link GitHub again.
+ * URL when that is an `https` or `http` one, and anything else as nothing. With `sent` it shows a
+ * Sent status in place of the action or link. A `link_broken` reason still adds the prompt to link
+ * GitHub again.
  */
 export function ActionControl(props: ActionControlProps) {
   return (
     <>
-      <Control {...props} />
+      {props.sent === true ? <span role="status">Sent</span> : <Control {...props} />}
       {props.availability?.reason === "AVAILABILITY_REASON_LINK_BROKEN" && <LinkAgainPrompt />}
     </>
   );
