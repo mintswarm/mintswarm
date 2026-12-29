@@ -201,7 +201,7 @@ terms:
     definition: >-
       One pass of review findings and the author's answers over an artefact or a change. The
       review cap of the stage that runs the rounds limits them; at the cap the owner chooses to
-      continue or to accept.
+      continue or to accept, and for a plan, design or decomposition also to steer.
     kind: "project"
     see: ["stage", "review cap"]
 
@@ -2045,7 +2045,8 @@ terms:
     aliases: ["round cap"]
     definition: >-
       The number of review rounds one review stage may run before the owner is asked to continue
-      or to accept, set as max_rounds in that stage's stage block.
+      or to accept, and at the review cap of a plan, design or decomposition also to steer, set
+      as max_rounds in that stage's stage block.
     kind: "project"
     see: ["review round", "stage block"]
     refs: [".mintswarm/config.yaml"]
@@ -4675,3 +4676,11 @@ terms:
     kind: "project"
     see: ["action availability", "GitHub link", "watch log"]
     refs: ["docs/architecture/authentication.md#the-github-link", "docs/architecture/control-api.md"]
+
+  - term: "documented limit"
+    definition: >-
+      An open finding that a person accepted at the review cap instead of having it fixed,
+      recorded in the Q&A record of that cap decision.
+    kind: "project"
+    see: ["finding", "cap decision", "review cap"]
+    refs: [".mintswarm/dogfood/github/README.md"]
