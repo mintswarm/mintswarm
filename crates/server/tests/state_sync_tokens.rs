@@ -15,6 +15,7 @@ use mintswarm_config::{
     ActionTable, BLOCKED, DONE, NONE, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
     StatusMode, Trust,
 };
+use mintswarm_config::TrustPermission;
 use mintswarm_core::state_sync::evaluate::evaluate;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::{Outcome, Settings};
@@ -238,6 +239,7 @@ fn trust() -> Trust {
 fn admission() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([
             (IssueType::Implementation, "Task".to_owned()),
             (IssueType::Plan, "Plan".to_owned()),

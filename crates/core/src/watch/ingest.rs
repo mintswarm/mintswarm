@@ -291,7 +291,8 @@ impl<S: WatchLog> Ingest<S> {
 
     /// Stores the delivery `delivery` of `event` with the verified raw `body`, received at `at`.
     ///
-    /// It normalises once, then resolves the event's repository through the senders' routes: an
+    /// It reads the permissions its senders' classes wait on ([`ProjectSenders::look_up`]),
+    /// each racing `deadline` and unknown when it loses, normalises once, then resolves the event's repository through the senders' routes: an
     /// unknown one gives [`IngestError::Unrouted`] and stores nothing, and an empty or resolved
     /// one goes on to the append. It appends, retrying a [`StoreFailure::Retry`] or
     /// [`StoreFailure::Unanswered`] error every [`APPEND_RETRY_INTERVAL`] for up to
@@ -342,8 +343,8 @@ impl<S: WatchLog> Ingest<S> {
         at: SystemTime,
         deadline: Option<Instant>,
     ) -> Result<AppendOutcome, IngestError<S::Error>> {
-        let normalised =
-            normalise(delivery, event, body, &self.senders).map_err(IngestError::Payload)?;
+        let classes = self.senders.look_up(event, &body, deadline).await;
+        let normalised = normalise(delivery, event, body, &classes).map_err(IngestError::Payload)?;
         let repository = normalised
             .event
             .subject

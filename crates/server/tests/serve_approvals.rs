@@ -26,6 +26,7 @@ use mintswarm_config::{
     AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, PLAN_APPROVED, People,
     REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
+use mintswarm_config::TrustPermission;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
@@ -138,6 +139,7 @@ fn admission_settings() -> AdmissionSettings {
             authors: vec![login(MAINTAINER)],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {

@@ -22,6 +22,7 @@
 //! item and a pull request over gRPC and over HTTP JSON with the same Bearer token, for a token
 //! login's session and an unlinked github session, which answer the same non-empty availability.
 
+use mintswarm_config::TrustPermission;
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-server");
@@ -198,6 +199,7 @@ mod pg_tests {
     fn settings() -> AdmissionSettings {
         AdmissionSettings {
             trust: trust(),
+            permission: TrustPermission::Off,
             kinds: Kinds::issue_types([]),
             grace: Duration::from_secs(600),
             state: Some(StateSettings {
@@ -597,7 +599,7 @@ mod pg_tests {
             .expect("no repository is shared");
         let senders =
             ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
-        senders.set(&project(), &trust());
+        senders.set(&project(), &trust(), TrustPermission::Off);
         (admission, senders)
     }
 

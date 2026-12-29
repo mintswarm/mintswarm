@@ -26,6 +26,7 @@ use mintswarm_config::{
     ActionTable, BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
     StatusMode, Trust,
 };
+use mintswarm_config::TrustPermission;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
@@ -113,6 +114,7 @@ fn admission_settings() -> AdmissionSettings {
             authors: vec![Login(MAINTAINER.to_owned())],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {
@@ -213,6 +215,7 @@ impl TrustSource for Loads {
         let settings = admission_settings();
         Ok(SettingsAdmission {
             trust: settings.trust,
+            permission: TrustPermission::Off,
             kinds: settings.kinds,
             grace: settings.grace,
             state: settings.state,

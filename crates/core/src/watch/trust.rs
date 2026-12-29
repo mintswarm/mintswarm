@@ -6,7 +6,7 @@
 //!
 //! [`read_admission_settings`] reads all but the names at one commit of the project's settings
 //! location, through the settings-only read ([`read_project_settings`]), reading no path outside
-//! that location: the labels and authors of `trust.yaml` `ingest`, the grace of `settings.yaml`,
+//! that location: the labels, authors and trust permission of `trust.yaml` `ingest`, the grace of `settings.yaml`,
 //! the kinds, state, short title and component label pattern of the admission tracker's mapping,
 //! and the actions, their App roles mapped back to App slugs through the plane's slug-to-role
 //! pairs. [`read_admission_components`] reads the names apart, at one commit of the definitions
@@ -54,7 +54,7 @@ use std::time::Duration;
 use mintswarm_config::{
     Action, ActionTable, ActionTrust, CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, LocationReader,
     ProjectConfigError, ProjectSettings, RoleActionTable, RoleActionTrust, StateSettings,
-    TrackerMapping, Trust, load_repo_config, read_component_names, read_project_settings,
+    TrackerMapping, Trust, TrustPermission, load_repo_config, read_component_names, read_project_settings,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError, RepoReads};
@@ -70,6 +70,7 @@ use tokio::time::Instant;
 
 use super::{Normalised, ProjectSenders, chain};
 use crate::pins::{HostedLocations, HostedRepo, PinHost};
+use crate::trust_permissions::{TrackerRoles, TrustRule};
 
 /// The least wait after a transient error: 30 s, or the host's `retry_after` when longer.
 pub const TRANSIENT_RETRY_MIN: Duration = Duration::from_secs(30);
@@ -94,6 +95,9 @@ pub struct AdmissionSettings {
     /// The labels and authors of the intake trust, with the logins of the Apps mintswarm works
     /// as when a [`LocationTrustSource`] read it.
     pub trust: Trust,
+    /// The intake trust's trust permission, which trusts a setter by their permission on the
+    /// tracker when the author list is empty.
+    pub permission: TrustPermission,
     /// The admission tracker's issue kinds.
     pub kinds: Kinds,
     /// The de-admission grace.
@@ -123,6 +127,7 @@ impl AdmissionSettings {
     pub fn of(settings: SettingsAdmission, names: ComponentNames) -> Self {
         Self {
             trust: settings.trust,
+            permission: settings.permission,
             kinds: settings.kinds,
             grace: settings.grace,
             state: settings.state,
@@ -134,6 +139,11 @@ impl AdmissionSettings {
             definitions_commit: names.commit,
         }
     }
+
+    /// The trust rule of these settings, reading setters' permissions through `roles`, if any.
+    pub fn rule(&self, roles: Option<TrackerRoles>) -> TrustRule {
+        TrustRule::new(self.trust.clone(), self.permission, roles)
+    }
 }
 
 /// The admission settings read at one settings commit: every field of [`AdmissionSettings`] but
@@ -142,6 +152,8 @@ impl AdmissionSettings {
 pub struct SettingsAdmission {
     /// As [`AdmissionSettings::trust`].
     pub trust: Trust,
+    /// As [`AdmissionSettings::permission`].
+    pub permission: TrustPermission,
     /// As [`AdmissionSettings::kinds`].
     pub kinds: Kinds,
     /// As [`AdmissionSettings::grace`].
@@ -266,7 +278,7 @@ fn config_path() -> String {
 /// The repository-config read the board uses: the admission settings `.mintswarm/config.yaml`
 /// gives at the head of `work_branch`, read only through [`RepoReads::branch_head`] and one
 /// [`RepoReads::read_file`] at that commit, which they record as both their settings and their
-/// definitions commit.
+/// definitions commit. The repository config has no trust permission, so it is off.
 pub async fn load_admission(
     reads: &impl RepoReads,
     work_branch: &BranchName,
@@ -285,6 +297,7 @@ pub async fn load_admission(
     let config = load_repo_config(&text).map_err(LoadTrustError::Config)?;
     Ok(AdmissionSettings {
         trust: config.trust().clone(),
+        permission: TrustPermission::Off,
         kinds: config.kinds().clone(),
         grace: config.deadmission_grace(),
         state: config.state().cloned(),
@@ -385,7 +398,8 @@ fn slug_actions(
 /// [`read_project_settings`] reads with the plane's slug-to-role pairs `apps`. They record
 /// `commit`.
 ///
-/// The trust is the labels and authors of the intake trust; the grace is `settings.yaml`'s; the
+/// The trust is the labels and authors of the intake trust, and the permission its trust
+/// permission; the grace is `settings.yaml`'s; the
 /// kinds (mapping none, read from issue types, when absent), the state, the short title and the
 /// component label pattern are those of the admission tracker's mapping; and the actions are
 /// mapped from App roles to the App slugs `apps` pairs them with.
@@ -416,6 +430,7 @@ pub async fn read_admission_settings(
     let actions = slug_actions(&settings, project, apps).map_err(ReadTrustError::Settings)?;
     Ok(SettingsAdmission {
         trust,
+        permission: intake.permission,
         kinds: typed
             .kinds()
             .cloned()
@@ -885,7 +900,7 @@ pub async fn trust_loop(
                     settings_failures = Failures::default();
                     check_at = Instant::now() + SETTINGS_CHECK;
                     if let Some(read) = read {
-                        senders.set(project, &read.trust);
+                        senders.set(project, &read.trust, read.permission);
                         report(TrustReport::Loaded {
                             authors: read.trust.authors.len(),
                         });

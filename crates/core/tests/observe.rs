@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{ActionTable, PrioritySettings, Trust};
+use mintswarm_config::TrustPermission;
 use mintswarm_core::field_maps::DriftEntry;
 use mintswarm_core::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, MemoryItemDag, ProjectView, PullWrite,
@@ -138,6 +139,7 @@ fn settings() -> AdmissionSettings {
             authors: vec![Login("zmij".to_owned())],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,

@@ -16,6 +16,7 @@ use mintswarm_config::{
     ActionTable, BLOCKED, NONE, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
     Trust,
 };
+use mintswarm_config::TrustPermission;
 use mintswarm_core::approvals::trigger::ApprovalCause;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::state_sync::Settings;
@@ -84,6 +85,7 @@ fn trust() -> Trust {
 fn admission() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
         grace: Duration::from_secs(60),
         state: Some(state()),

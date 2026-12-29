@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use mintswarm_config::{
     ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
+use mintswarm_config::TrustPermission;
 use mintswarm_core::item_dag::sweep::compare::{
     Batch, Choice, Comparison, Jobs, ListedIssue, Rule, UNREAD_LIMIT, compare,
 };
@@ -220,6 +221,7 @@ impl Sweep {
         Self {
             settings: AdmissionSettings {
                 trust: trust(),
+                permission: TrustPermission::Off,
                 kinds: Kinds::issue_types([]),
                 grace: Duration::from_secs(600),
                 state: Some(state(StatusMode::IssueStatus)),

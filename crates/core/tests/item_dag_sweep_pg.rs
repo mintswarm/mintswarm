@@ -17,6 +17,7 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
 };
+use mintswarm_config::TrustPermission;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::{
@@ -119,6 +120,7 @@ fn state_field() -> FieldSource {
 fn admission_settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {

@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::TrustPermission;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
@@ -45,6 +46,7 @@ const BARE: &str = "bare";
 fn settings(pattern: Option<&str>) -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust::default(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([
             (IssueType::Design, "Design".to_owned()),
             (IssueType::Plan, "Plan".to_owned()),

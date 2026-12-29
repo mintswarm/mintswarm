@@ -22,6 +22,7 @@ use mintswarm_config::{
     BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
     Trust,
 };
+use mintswarm_config::TrustPermission;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{NamedFieldReads, Reconcile, TrackerReads};
@@ -710,6 +711,7 @@ fn admission() -> ProjectAdmission {
     for project in [PROJECT, OTHER_PROJECT] {
         let settings = AdmissionSettings {
             trust: trust(),
+            permission: TrustPermission::Off,
             kinds: Kinds::issue_types([]),
             grace: Duration::from_secs(600),
             state: Some(settings(REPO).state),

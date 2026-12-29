@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust};
+use mintswarm_config::TrustPermission;
 use mintswarm_core::executor::priority_read::plan_priority_read;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
@@ -100,6 +101,7 @@ fn trust() -> Trust {
 fn settings(kinds: Kinds) -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds,
         grace: Duration::from_secs(600),
         state: None,
@@ -236,7 +238,7 @@ impl Fixture {
             .expect("no repository is shared");
         let senders =
             ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
-        senders.set(&project(), &trust());
+        senders.set(&project(), &trust(), TrustPermission::Off);
         Self {
             _db: db,
             admin,

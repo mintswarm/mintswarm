@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::TrustPermission;
 use mintswarm_core::executor::reconcile::TrackerReads;
 use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull, reconcile_pull_job};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -86,6 +87,7 @@ fn settings() -> AdmissionSettings {
             authors: vec![login("zmij")],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,

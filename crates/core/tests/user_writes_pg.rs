@@ -21,6 +21,7 @@ use mintswarm_config::{
     Action, ActionTable, ActionTrust, GitHubAdmission, People, ProviderKind, ProviderSettings,
     Trust,
 };
+use mintswarm_config::TrustPermission;
 use mintswarm_core::auth_service::repo_roles::{RepoRoleCache, RoleRead, RoleReader};
 use mintswarm_core::auth_service::{AuthServiceImpl, Caller, Clock, GitHubLogin};
 use mintswarm_core::auth_store::{actions, identities, links, repo_roles, sessions};
@@ -192,6 +193,7 @@ fn settings() -> AdmissionSettings {
     };
     AdmissionSettings {
         trust: Trust::default(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
