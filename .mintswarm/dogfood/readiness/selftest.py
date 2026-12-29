@@ -16,8 +16,8 @@ with that repository as its working directory, its verdict written with
 The ready fixture holds a complete config, .github/CODEOWNERS, AGENTS.md,
 CLAUDE.md, CONTRIBUTING.md, docs/architecture/overview.md, a `docs`
 component, tests/test_ok.py named by a gate, one stage source with its
-rendered agent written by hand, the checkout's render-agents.py byte for
-byte, and gates that call only python3 and shell builtins.
+rendered agent written by hand, the checkout's render-agents.py and the
+errors.py it loads byte for byte, and gates that call only python3 and shell builtins.
 
 Checks:
 
@@ -121,11 +121,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CHECK = HERE / "check.py"
 RENDERER = HERE.parent / "render-agents.py"
+ERRORS = HERE.parent / "errors.py"
 CONFIG = ".mintswarm/config.yaml"
 LIVE_CONFIG = HERE.parents[2] / CONFIG
 # The review stages, with the review cap the live config sets for each.
 REVIEW_CAPS = {"plan-review": 3, "design-review": 3, "decomposition-review": 3, "review": 5}
 RENDERER_PATH = ".mintswarm/dogfood/render-agents.py"
+ERRORS_PATH = ".mintswarm/dogfood/errors.py"  # loaded by render-agents.py
 SYMLINK = "120000"
 PIDFILE = "MSW_READINESS_PIDFILE"
 GATE_OUT = "MSW_READINESS_OUT"
@@ -314,6 +316,7 @@ def ready_files() -> dict:
         ".mintswarm/pipelines/agents/probe.md": AGENT_SOURCE,
         ".claude/agents/msw-probe.md": AGENT_RENDERED,
         RENDERER_PATH: RENDERER.read_bytes(),
+        ERRORS_PATH: ERRORS.read_bytes(),
     }
 
 
