@@ -612,7 +612,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             if let Some(stored) = &current {
                 let mark = mark(&stored.item.row, &change.row);
                 let judged_with =
-                    full_after(stored, &change.row).then(|| settings.commit.0.clone());
+                    full_after(stored, &change.row).then(|| settings.settings_commit.0.clone());
                 let write = ItemWrite {
                     key: key.clone(),
                     row: change.row.clone(),
@@ -667,7 +667,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 write.edges = change.edges.clone();
                 write.stub_states = stub_states;
                 write.bookkeeping = Bookkeeping {
-                    judged_with: Some(settings.commit.0.clone()),
+                    judged_with: Some(settings.settings_commit.0.clone()),
                     inadmissible_since: Mark::Keep,
                     msw_state_since,
                     waiting_since,

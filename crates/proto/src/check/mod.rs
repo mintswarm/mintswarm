@@ -29,12 +29,14 @@ use std::fmt;
 
 use mintswarm_domain::ids::RepoKey;
 use mintswarm_domain::project::Location;
+use mintswarm_domain::source_ref::RepoLocator;
 use mintswarm_domain::vcs::BranchName;
 use prost::Name;
 
 use crate::common::v1::Secret;
 use crate::runner::v1::{AttemptOutcome, AttemptOutcomeKind};
 
+mod sources;
 mod stage;
 mod wire;
 
@@ -119,6 +121,13 @@ pub enum Rule {
     /// empty or a relative `/`-separated path with no empty, `.` or `..` part,
     /// as `Location::is_valid_path` reads it.
     InvalidLocationPath,
+    /// A source or fork locator, such as
+    /// `StageJob.sources.sources[].locator`, is not `owner/name`, as
+    /// `RepoLocator::parse` reads it.
+    InvalidRepoLocator,
+    /// A source repository is listed more than once, compared ignoring ASCII
+    /// case.
+    DuplicateSource,
     /// A question of a stage result, or the result's status, breaks the stage
     /// contract.
     Question(QuestionViolation),
@@ -154,6 +163,8 @@ impl fmt::Display for Rule {
             Rule::InvalidBranch => f.write_str("is not a valid branch name"),
             Rule::InvalidRepoKey => f.write_str("is not a valid repo key"),
             Rule::InvalidLocationPath => f.write_str("is not a valid location path"),
+            Rule::InvalidRepoLocator => f.write_str("is not a valid repository locator"),
+            Rule::DuplicateSource => f.write_str("repeats a source listed before it"),
             Rule::Question(violation) => violation.fmt(f),
             Rule::Unsupported { raw } => {
                 write!(f, "has the step kind {raw}, which is unsupported")
@@ -297,6 +308,13 @@ impl<'a> At<'a> {
             return Err(self.fail(name, Rule::InvalidRepoKey));
         }
         Ok(())
+    }
+
+    /// The required repository locator `value`: `Missing` when it is empty,
+    /// and `InvalidRepoLocator` when it is not `owner/name`.
+    fn repo_locator(&self, name: &str, value: &str) -> Result<RepoLocator, ReceiveError> {
+        self.text(name, value)?;
+        RepoLocator::parse(value).map_err(|_| self.fail(name, Rule::InvalidRepoLocator))
     }
 
     /// `InvalidLocationPath` unless `value` is empty, for a repository's root,

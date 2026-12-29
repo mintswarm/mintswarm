@@ -1,26 +1,45 @@
-//! Each project's admission settings, read from `.mintswarm/config.yaml` at the head of its work
-//! branch, through the keeper App (design 5.3, 6.2). A project's work branch is that of its first
-//! code repository, as its record gives it. The settings are its trust (`tracker.ingest`), with the
-//! trusted authors its events' senders are classed by, its [`Kinds`] (`tracker.kinds`), its
-//! de-admission grace (`pipeline.deadmission_grace_seconds`), its state and action settings
-//! (`tracker.state`, `tracker.actions`), which state-sync is built from, the label pattern of its
-//! components (`tracker.components`, [`ComponentLabels`]), the names of its components (the keys
-//! of the top-level `components`), and the commit they were read at.
+//! Each project's admission settings, read through the keeper App (design 5.3, 6.2, #892 §5).
+//! The settings are its trust, with the trusted authors its events' senders are classed by, its
+//! [`Kinds`], its de-admission grace, its state, short-title and action settings, which
+//! state-sync is built from, the label pattern of its components ([`ComponentLabels`]), the
+//! names of its components, and the two commits they were read at.
 //!
-//! [`load_admission`] reads the config once, at the work branch's head, through any
-//! [`RepoReads`], and fills every [`AdmissionSettings`] field from that one read.
-//! [`GitHubTrustSource`] does so on GitHub with an installation token that reads contents and
-//! metadata only, adds the logins of the keeper and the bees to the loaded trust
-//! ([`Trust::with_own`]), and builds a project's tracker reads with the loaded [`Kinds`]
-//! ([`GitHubTrustSource::project_reads`]). [`trust_loop`] retries a [`TrustSource`] until it
-//! loads, waiting [`TRANSIENT_RETRY_MIN`] or the host's longer `retry_after` after a transient
-//! error and [`PERMANENT_RETRY`] after any other, and then sets the project's entries in a
-//! [`ProjectSenders`] and a [`ProjectAdmission`]. Until then the project's events are classed
-//! with the base senders, so one project's failure holds back no other, and its admission
-//! lookup is [`AdmissionLookup::NotLoaded`]: a project is never judged before its settings load.
+//! [`read_admission_settings`] reads all but the names at one commit of the project's settings
+//! location, through the settings-only read ([`read_project_settings`]), reading no path outside
+//! that location: the labels and authors of `trust.yaml` `ingest`, the grace of `settings.yaml`,
+//! the kinds, state, short title and component label pattern of the admission tracker's mapping,
+//! and the actions, their App roles mapped back to App slugs through the plane's slug-to-role
+//! pairs. [`read_admission_components`] reads the names apart, at one commit of the definitions
+//! location, through the definitions-only read ([`read_component_names`]). Both fail with a
+//! [`ReadTrustError`], which [`read_error`] classes.
+//!
+//! [`LocationTrustSource`] does so over any [`PinHost`], on GitHub the keeper's
+//! [`GitHubPinHost`](crate::pins::github::GitHubPinHost), which mints a token that reads
+//! contents and metadata only for each location's own repository. It reads a location's head
+//! as the head of its ref, and adds the logins of the keeper and the bees to the trust it reads
+//! ([`Trust::with_own`]).
+//!
+//! [`trust_loop`] runs for as long as the plane does. It caches the settings by commit: it reads
+//! the settings location's head on every check, and reads the settings only when the head is a
+//! commit it has not read, so an unchanged head reads no settings file. A check runs at the
+//! start, every [`SETTINGS_CHECK`], and whenever the project's [`SettingsMarks`] entry is
+//! marked, which a stored push to the settings location's repository and ref does on the
+//! instance that received it ([`settings_push`]). On each new settings commit it sets the
+//! project's entry in a [`ProjectSenders`] and replaces its entry in a [`ProjectAdmission`]. It
+//! reads the component names until they load once, and sets the admission entry once both
+//! halves are there. A failed read keeps whatever loaded before. After one it waits
+//! [`TRANSIENT_RETRY_MIN`] or the host's longer `retry_after` after a transient error and
+//! [`PERMANENT_RETRY`] after any other. Until the trust loads the project's events are classed
+//! with the base senders, so one project's failure holds back no other, and until both halves
+//! load its admission lookup is [`AdmissionLookup::NotLoaded`]: a project is never judged before
+//! its settings load.
+//!
+//! [`load_admission`] is the repository-config read the board uses: it reads
+//! `.mintswarm/config.yaml` once, at a branch's head, through any [`RepoReads`], and fills every
+//! [`AdmissionSettings`] field from that one read.
 //!
 //! [`keeper_config`] finds the keeper App's configuration, through [`KEEPER_CONFIG_VAR`] or
-//! [`AppConfig::keeper_path`], and refuses the bee's. The work branch is never assumed to be the
+//! [`AppConfig::keeper_path`], and refuses the bee's. A location's ref is never assumed to be its
 //! repository's default branch, and nothing here is persisted: every instance loads its own.
 
 use std::collections::{BTreeSet, HashMap};
@@ -33,21 +52,24 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use mintswarm_config::{
-    ActionTable, CONFIG_FILE, DEFINITIONS_DIR, StateSettings, Trust, load_repo_config,
+    Action, ActionTable, ActionTrust, CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, LocationReader,
+    ProjectConfigError, ProjectSettings, RoleActionTable, RoleActionTrust, StateSettings,
+    TrackerMapping, Trust, load_repo_config, read_component_names, read_project_settings,
 };
 use mintswarm_domain::field::FieldSource;
-use mintswarm_domain::hosting::{RepoReadError, RepoReads};
+use mintswarm_domain::hosting::{Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{ProjectId, RevId};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord, Tracker};
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use mintswarm_github::{
-    AppConfig, ClientError, ConfigError, GitHubReads, GitHubRepoReads, Kinds, TokenError,
-    valid_slug,
-};
+use mintswarm_github::{AppConfig, ConfigError, Kinds, TokenError, valid_slug};
+use mintswarm_proto::watch::v1;
 use mintswarm_rules::pr_labels;
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
-use super::{ProjectSenders, chain};
-use crate::tracker::github::InstallationTokens;
+use super::{Normalised, ProjectSenders, chain};
+use crate::pins::{HostedLocations, HostedRepo, PinHost};
 
 /// The least wait after a transient error: 30 s, or the host's `retry_after` when longer.
 pub const TRANSIENT_RETRY_MIN: Duration = Duration::from_secs(30);
@@ -55,36 +77,93 @@ pub const TRANSIENT_RETRY_MIN: Duration = Duration::from_secs(30);
 /// The wait after a permanent error: 10 minutes.
 pub const PERMANENT_RETRY: Duration = Duration::from_secs(600);
 
+/// How often [`trust_loop`] reads the settings location's head when nothing marks it: every
+/// 5 minutes, which catches a push delivery this instance missed.
+pub const SETTINGS_CHECK: Duration = Duration::from_secs(300);
+
 /// The variable naming the keeper App's configuration file.
 pub const KEEPER_CONFIG_VAR: &str = "MSW_KEEPER_CONFIG";
 
 /// The variable naming the bee's (the runner App's) configuration file.
 pub const BEE_CONFIG_VAR: &str = "MSW_APP_CONFIG";
 
-/// A project's admission settings, all read from `.mintswarm/config.yaml` at one work-branch
-/// commit.
+/// A project's admission settings: all but the component names read at one settings commit,
+/// and the names read at one definitions commit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdmissionSettings {
-    /// `tracker.ingest`, with the logins of the Apps mintswarm works as when a
-    /// [`GitHubTrustSource`] loaded it.
+    /// The labels and authors of the intake trust, with the logins of the Apps mintswarm works
+    /// as when a [`LocationTrustSource`] read it.
     pub trust: Trust,
-    /// `tracker.kinds`.
+    /// The admission tracker's issue kinds.
     pub kinds: Kinds,
-    /// `pipeline.deadmission_grace_seconds`.
+    /// The de-admission grace.
     pub grace: Duration,
-    /// `tracker.state`, `None` when it is absent.
+    /// The admission tracker's state settings, `None` when its mapping has none.
     pub state: Option<StateSettings>,
-    /// Where `tracker.short_title` lives on the tracker, `None` when the block is absent.
+    /// Where the short title lives on the tracker, `None` when the mapping has none.
     pub short_title: Option<FieldSource>,
-    /// `tracker.actions`.
+    /// Who is trusted with each decision action, App roles given as App slugs.
     pub actions: ActionTable,
-    /// The label pattern of `tracker.components` in labels mode, not the components' names;
-    /// `None` in field mode, when the block is absent, and when its label pattern does not hold
-    /// `{name}` exactly once.
+    /// The label pattern the admission tracker names components by in labels mode, not the
+    /// components' names; `None` in field mode, when the block is absent, and when its label
+    /// pattern does not hold `{name}` exactly once.
     pub components: Option<ComponentLabels>,
-    /// The names of the project's components: the keys of the config's top-level `components`.
+    /// The names of the project's components.
     pub component_names: BTreeSet<String>,
-    /// The work-branch commit the config was read at.
+    /// The settings commit every field but the component names was read at, which admission
+    /// records in `judged_with`: [`read_admission_settings`]'s.
+    pub settings_commit: RevId,
+    /// The definitions commit the component names were read at:
+    /// [`read_admission_components`]'s.
+    pub definitions_commit: RevId,
+}
+
+impl AdmissionSettings {
+    /// The settings `settings` and `names` give together, each half keeping its commit.
+    pub fn of(settings: SettingsAdmission, names: ComponentNames) -> Self {
+        Self {
+            trust: settings.trust,
+            kinds: settings.kinds,
+            grace: settings.grace,
+            state: settings.state,
+            short_title: settings.short_title,
+            actions: settings.actions,
+            components: settings.components,
+            component_names: names.names,
+            settings_commit: settings.commit,
+            definitions_commit: names.commit,
+        }
+    }
+}
+
+/// The admission settings read at one settings commit: every field of [`AdmissionSettings`] but
+/// the component names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsAdmission {
+    /// As [`AdmissionSettings::trust`].
+    pub trust: Trust,
+    /// As [`AdmissionSettings::kinds`].
+    pub kinds: Kinds,
+    /// As [`AdmissionSettings::grace`].
+    pub grace: Duration,
+    /// As [`AdmissionSettings::state`].
+    pub state: Option<StateSettings>,
+    /// As [`AdmissionSettings::short_title`].
+    pub short_title: Option<FieldSource>,
+    /// As [`AdmissionSettings::actions`].
+    pub actions: ActionTable,
+    /// As [`AdmissionSettings::components`].
+    pub components: Option<ComponentLabels>,
+    /// The settings commit read.
+    pub commit: RevId,
+}
+
+/// The component names read at one definitions commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentNames {
+    /// The names.
+    pub names: BTreeSet<String>,
+    /// The definitions commit read.
     pub commit: RevId,
 }
 
@@ -147,14 +226,19 @@ impl ComponentLabels {
     }
 }
 
-/// `tracker.components` of the validated config `config` in labels mode, as [`ComponentLabels`].
-/// The config crate checks the block only as strings, so the pattern is read here.
-fn component_labels(config: &serde_json::Value) -> Option<ComponentLabels> {
-    let block = config.get("tracker")?.get("components")?;
+/// A components block, `tracker.components` of a repository config or `components` of a
+/// mapping, in labels mode, as [`ComponentLabels`]. The config crate checks the block only as
+/// strings, so the pattern is read here.
+fn labels_of(block: &serde_json::Value) -> Option<ComponentLabels> {
     if block.get("source")?.as_str()? != "labels" {
         return None;
     }
     ComponentLabels::parse(block.get("label")?.as_str()?)
+}
+
+/// `tracker.components` of the validated config `config` in labels mode, as [`ComponentLabels`].
+fn component_labels(config: &serde_json::Value) -> Option<ComponentLabels> {
+    labels_of(config.get("tracker")?.get("components")?)
 }
 
 /// Why [`load_admission`] could not load the admission settings.
@@ -179,9 +263,10 @@ fn config_path() -> String {
     format!("{DEFINITIONS_DIR}/{CONFIG_FILE}")
 }
 
-/// The admission settings `.mintswarm/config.yaml` gives at the head of `work_branch`, read only
-/// through [`RepoReads::branch_head`] and one [`RepoReads::read_file`] at that commit, which they
-/// record.
+/// The repository-config read the board uses: the admission settings `.mintswarm/config.yaml`
+/// gives at the head of `work_branch`, read only through [`RepoReads::branch_head`] and one
+/// [`RepoReads::read_file`] at that commit, which they record as both their settings and their
+/// definitions commit.
 pub async fn load_admission(
     reads: &impl RepoReads,
     work_branch: &BranchName,
@@ -207,7 +292,157 @@ pub async fn load_admission(
         actions: config.actions().clone(),
         components: component_labels(config.value()),
         component_names: config.components().keys().cloned().collect(),
-        commit: head,
+        settings_commit: head.clone(),
+        definitions_commit: head,
+    })
+}
+
+/// Why a read of the settings location or of the definitions location failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadTrustError {
+    /// A location's head could not be read.
+    #[error("the head of the location could not be read")]
+    Head(#[source] RepoReadError),
+    /// The settings documents at the settings commit do not read or are refused.
+    #[error("the settings at the settings location do not load")]
+    Settings(#[source] ProjectConfigError),
+    /// The settings commit holds no mapping for the admission tracker.
+    #[error("the settings at the settings location hold no mapping for the admission tracker")]
+    NoMapping,
+    /// The component names at the definitions commit do not read or are refused.
+    #[error("the component names at the definitions location do not load")]
+    Definitions(#[source] ProjectConfigError),
+}
+
+/// The tracker whose mapping admission reads: that of the project's first code repository, by
+/// the rule the project config's views follow, a tracker of the repository's host whose locator
+/// is the repository, else the decision tracker; the decision tracker for a project with no code
+/// repository.
+fn admission_tracker(project: &ProjectRecord) -> Option<&Tracker> {
+    let decision = || {
+        project
+            .trackers()
+            .iter()
+            .find(|tracker| tracker.tracker_key == *project.decision_tracker())
+    };
+    let Some(repository) = project.repositories().first() else {
+        return decision();
+    };
+    project
+        .trackers()
+        .iter()
+        .find(|tracker| {
+            tracker.kind == repository.host
+                && tracker.locator.eq_ignore_ascii_case(&repository.repository)
+        })
+        .or_else(decision)
+}
+
+/// `row` with its App roles given as the App slugs `apps` pairs them with, in `apps` order; a
+/// role no pair names trusts no App.
+fn slug_row(row: &RoleActionTrust, apps: &[(String, AppRole)]) -> ActionTrust {
+    ActionTrust {
+        people: row.people,
+        apps: apps
+            .iter()
+            .filter(|(_, role)| row.apps.contains(role))
+            .map(|(slug, _)| slug.clone())
+            .collect(),
+        required_checks: row.required_checks.clone(),
+    }
+}
+
+/// The actions of `settings` as an [`ActionTable`] of App slugs: each action's row from the
+/// document it is homed in ([`Action::home`]), `settings.yaml` for the project's approvals and
+/// the repository settings document of the project's first code repository for the rest.
+fn slug_actions(
+    settings: &ProjectSettings,
+    project: &ProjectRecord,
+    apps: &[(String, AppRole)],
+) -> Result<ActionTable, ProjectConfigError> {
+    let project_rows = settings.actions()?;
+    let default = RoleActionTable::default();
+    let repository_rows = match project.repositories().first() {
+        Some(repository) => settings
+            .repository_actions(&repository.repo_key)?
+            .unwrap_or(&default),
+        None => &default,
+    };
+    Ok(Action::ALL
+        .into_iter()
+        .fold(ActionTable::default(), |table, action| {
+            let rows = if action.home() == DocumentKind::Settings {
+                project_rows
+            } else {
+                repository_rows
+            };
+            table.with(action, slug_row(rows.get(action), apps))
+        }))
+}
+
+/// The admission settings but the component names, read at the settings commit `commit` of
+/// `project`'s settings location through `reads`, reading no path outside that location, as
+/// [`read_project_settings`] reads with the plane's slug-to-role pairs `apps`. They record
+/// `commit`.
+///
+/// The trust is the labels and authors of the intake trust; the grace is `settings.yaml`'s; the
+/// kinds (mapping none, read from issue types, when absent), the state, the short title and the
+/// component label pattern are those of the admission tracker's mapping; and the actions are
+/// mapped from App roles to the App slugs `apps` pairs them with.
+pub async fn read_admission_settings(
+    reads: &impl LocationReader,
+    project: &ProjectRecord,
+    commit: &RevId,
+    apps: &[(String, AppRole)],
+) -> Result<SettingsAdmission, ReadTrustError> {
+    let settings = read_project_settings(reads, project, commit, Some(apps))
+        .await
+        .map_err(ReadTrustError::Settings)?;
+    let mapping = admission_tracker(project)
+        .and_then(|tracker| settings.mapping_of(&tracker.tracker_key))
+        .ok_or(ReadTrustError::NoMapping)?;
+    let typed = TrackerMapping::from_document(mapping.typed()).map_err(|error| {
+        ReadTrustError::Settings(ProjectConfigError::Document {
+            document: mapping.source().name.clone(),
+            error,
+        })
+    })?;
+    let intake = settings.intake_trust();
+    let trust = Trust {
+        labels: intake.labels.clone(),
+        authors: intake.authors.clone(),
+        own: Vec::new(),
+    };
+    let actions = slug_actions(&settings, project, apps).map_err(ReadTrustError::Settings)?;
+    Ok(SettingsAdmission {
+        trust,
+        kinds: typed
+            .kinds()
+            .cloned()
+            .unwrap_or_else(|| Kinds::issue_types([])),
+        grace: settings.deadmission_grace(),
+        state: typed.state().cloned(),
+        short_title: typed.short_title().cloned(),
+        actions,
+        components: mapping.typed().components.as_ref().and_then(labels_of),
+        commit: commit.clone(),
+    })
+}
+
+/// The component names at the definitions commit `commit` of `project`'s definitions location,
+/// read through `reads` by the definitions-only read [`read_component_names`], reading no path
+/// outside that location. They record `commit`.
+pub async fn read_admission_components(
+    reads: &impl LocationReader,
+    project: &ProjectRecord,
+    commit: &RevId,
+) -> Result<ComponentNames, ReadTrustError> {
+    let names = read_component_names(reads, project, commit)
+        .await
+        .map_err(ReadTrustError::Definitions)?;
+    Ok(ComponentNames {
+        names: names.into_iter().collect(),
+        commit: commit.clone(),
     })
 }
 
@@ -307,109 +542,134 @@ pub fn token_read_error(error: &TokenError) -> RepoReadError {
     }
 }
 
-/// A [`load_admission`] error, classed: [`RepoReadError::RateLimited`], with its `retry_after`, and
-/// [`RepoReadError::Transport`] are transient, every other is permanent.
+/// `read`, the read error under `error`, classed: [`RepoReadError::RateLimited`], with its
+/// `retry_after`, and [`RepoReadError::Transport`] are transient, every other is permanent.
+fn read_class(read: &RepoReadError, error: &dyn Error) -> TrustError {
+    match read {
+        RepoReadError::RateLimited { retry_after } => {
+            transient("read_rate_limited", *retry_after, error)
+        }
+        RepoReadError::Transport(_) => transient("read_transport", None, error),
+        RepoReadError::Inaccessible => permanent("read_inaccessible", error),
+        RepoReadError::InvalidBranch => permanent("read_invalid_branch", error),
+        RepoReadError::InvalidPath => permanent("read_invalid_path", error),
+        RepoReadError::InvalidRev => permanent("read_invalid_rev", error),
+        RepoReadError::TooLarge => permanent("read_too_large", error),
+        RepoReadError::NotText => permanent("read_not_text", error),
+        RepoReadError::Unexpected => permanent("read_unexpected", error),
+        RepoReadError::OutOfRepository => permanent("read_out_of_repository", error),
+    }
+}
+
+/// A [`load_admission`] error, classed: a read error as [`read_error`] classes one, and every
+/// other error permanent.
 pub fn load_error(error: &LoadTrustError) -> TrustError {
     match error {
-        LoadTrustError::Read(read) => match read {
-            RepoReadError::RateLimited { retry_after } => {
-                transient("read_rate_limited", *retry_after, error)
-            }
-            RepoReadError::Transport(_) => transient("read_transport", None, error),
-            RepoReadError::Inaccessible => permanent("read_inaccessible", error),
-            RepoReadError::InvalidBranch => permanent("read_invalid_branch", error),
-            RepoReadError::InvalidPath => permanent("read_invalid_path", error),
-            RepoReadError::InvalidRev => permanent("read_invalid_rev", error),
-            RepoReadError::TooLarge => permanent("read_too_large", error),
-            RepoReadError::NotText => permanent("read_not_text", error),
-            RepoReadError::Unexpected => permanent("read_unexpected", error),
-            RepoReadError::OutOfRepository => permanent("read_out_of_repository", error),
-        },
+        LoadTrustError::Read(read) => read_class(read, error),
         LoadTrustError::Missing => permanent("config_missing", error),
         LoadTrustError::NotText => permanent("config_not_text", error),
         LoadTrustError::Config(_) => permanent("config_invalid", error),
     }
 }
 
-/// Where one project's admission settings come from.
+/// A [`ReadTrustError`], classed. A head that could not be read, and a document read that
+/// failed, take the class of the read error: [`RepoReadError::RateLimited`], with its
+/// `retry_after`, and [`RepoReadError::Transport`] are transient, every other is permanent. A
+/// missing document or mapping is `settings_missing` at the settings location and
+/// `components_missing` at the definitions location, and any other refusal `settings_invalid`
+/// or `components_invalid`; all of them are permanent.
+pub fn read_error(error: &ReadTrustError) -> TrustError {
+    let refused = |config: &ProjectConfigError, missing: &'static str, invalid| match config {
+        ProjectConfigError::Read { error: read, .. } => read_class(read, error),
+        ProjectConfigError::Missing { .. } | ProjectConfigError::MissingMapping { .. } => {
+            permanent(missing, error)
+        }
+        _ => permanent(invalid, error),
+    };
+    match error {
+        ReadTrustError::Head(read) => read_class(read, error),
+        ReadTrustError::Settings(config) => refused(config, "settings_missing", "settings_invalid"),
+        ReadTrustError::NoMapping => permanent("settings_missing", error),
+        ReadTrustError::Definitions(config) => {
+            refused(config, "components_missing", "components_invalid")
+        }
+    }
+}
+
+/// Where one project's admission settings come from. Each read gives its error classed.
 pub trait TrustSource: Send + Sync {
-    /// The project's admission settings, or why they could not be had.
-    fn load(&self) -> impl Future<Output = Result<AdmissionSettings, TrustError>> + Send;
+    /// The commit at the head of the settings location.
+    fn settings_head(&self) -> impl Future<Output = Result<RevId, TrustError>> + Send;
+
+    /// The admission settings but the component names, read at the settings commit `commit`.
+    fn read_settings(
+        &self,
+        commit: &RevId,
+    ) -> impl Future<Output = Result<SettingsAdmission, TrustError>> + Send;
+
+    /// The component names, read at the head of the definitions location, which it resolves
+    /// itself.
+    fn read_components(&self) -> impl Future<Output = Result<ComponentNames, TrustError>> + Send;
 }
 
-/// One GitHub project's admission settings, read as the App whose installation tokens `T` mints.
+/// One project's admission settings, read at its locations over the host `H`.
 #[derive(Debug)]
-pub struct GitHubTrustSource<T> {
-    tokens: Arc<T>,
-    api_base: String,
-    owner: String,
-    repo: String,
-    work_branch: BranchName,
-    bot: Login,
-    /// The bot logins of the Apps mintswarm works as, the keeper's first: no config lists them.
+pub struct LocationTrustSource<H> {
+    host: Arc<H>,
+    project: ProjectRecord,
+    apps: Vec<(String, AppRole)>,
+    /// The bot logins of the Apps mintswarm works as, the keeper's first: no settings list them.
     own: Vec<Login>,
-    reads: GitHubReads,
 }
 
-impl<T: InstallationTokens> GitHubTrustSource<T> {
-    /// The admission settings of `repository` (`owner/name`) at the head of `work_branch`, read
-    /// on the API at `api_base` with tokens from `tokens`, as the App whose bot login is `bot`.
-    /// The loaded trust holds `bot` and `bees`, the bee's bot logins, as mintswarm's own.
+impl<H: PinHost> LocationTrustSource<H> {
+    /// The admission settings of `project`, read over `host` with the plane's slug-to-role pairs
+    /// `apps`. The trust it reads holds `bot`, the keeper's bot login, and `bees`, the bee's bot
+    /// logins, as mintswarm's own.
     pub fn new(
-        api_base: &str,
-        tokens: Arc<T>,
-        repository: &str,
-        work_branch: BranchName,
+        host: Arc<H>,
+        project: ProjectRecord,
+        apps: Vec<(String, AppRole)>,
         bot: Login,
         bees: &[Login],
-    ) -> Result<Self, ClientError> {
-        let (owner, repo) = repository.split_once('/').unwrap_or((repository, ""));
-        let reads = GitHubReads::new(
-            api_base,
-            owner,
-            repo,
-            Kinds::issue_types([]),
-            Vec::new(),
-            bot.clone(),
-        )?;
-        Ok(Self {
-            tokens,
-            api_base: api_base.to_owned(),
-            owner: owner.to_owned(),
-            repo: repo.to_owned(),
-            work_branch,
-            own: std::iter::once(&bot).chain(bees).cloned().collect(),
-            bot,
-            reads,
-        })
+    ) -> Self {
+        Self {
+            host,
+            project,
+            apps,
+            own: std::iter::once(bot).chain(bees.iter().cloned()).collect(),
+        }
     }
 
-    /// The project's tracker reads, built from loaded `settings`: issue kinds resolve through
-    /// their [`Kinds`], and their trusted authors' comments are steers.
-    pub fn project_reads(&self, settings: &AdmissionSettings) -> Result<GitHubReads, ClientError> {
-        GitHubReads::new(
-            &self.api_base,
-            &self.owner,
-            &self.repo,
-            settings.kinds.clone(),
-            settings.trust.authors.clone(),
-            self.bot.clone(),
-        )
+    /// The head of `location`'s ref.
+    async fn head(&self, location: &Location) -> Result<RevId, TrustError> {
+        self.host
+            .branch_head(&HostedRepo::of_location(location), &location.git_ref)
+            .await
+            .map_err(|error| read_error(&ReadTrustError::Head(error)))
     }
 }
 
-impl<T: InstallationTokens> TrustSource for GitHubTrustSource<T> {
-    async fn load(&self) -> Result<AdmissionSettings, TrustError> {
-        let token = self
-            .tokens
-            .token(&self.owner, &self.repo, &GitHubRepoReads::permissions())
+impl<H: PinHost> TrustSource for LocationTrustSource<H> {
+    async fn settings_head(&self) -> Result<RevId, TrustError> {
+        self.head(self.project.settings()).await
+    }
+
+    async fn read_settings(&self, commit: &RevId) -> Result<SettingsAdmission, TrustError> {
+        let reads = HostedLocations::new(&*self.host);
+        let mut settings = read_admission_settings(&reads, &self.project, commit, &self.apps)
             .await
-            .map_err(|error| token_error(&error))?;
-        let mut settings = load_admission(&self.reads.repo_reads(&token), &self.work_branch)
-            .await
-            .map_err(|error| load_error(&error))?;
+            .map_err(|error| read_error(&error))?;
         settings.trust = settings.trust.with_own(self.own.clone());
         Ok(settings)
+    }
+
+    async fn read_components(&self) -> Result<ComponentNames, TrustError> {
+        let commit = self.head(self.project.definitions()).await?;
+        let reads = HostedLocations::new(&*self.host);
+        read_admission_components(&reads, &self.project, &commit)
+            .await
+            .map_err(|error| read_error(&error))
     }
 }
 
@@ -455,57 +715,218 @@ impl ProjectAdmission {
     }
 }
 
+/// Where one project's settings location is, and what wakes its trust loop.
+#[derive(Debug)]
+struct SettingsMark {
+    host: Host,
+    /// The location's repository, in ASCII lower case.
+    repository: String,
+    git_ref: BranchName,
+    wake: Arc<Notify>,
+}
+
+/// Each project's settings location and the wake of its trust loop, keyed by project. A clone is
+/// a handle on the same table.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsMarks {
+    projects: Arc<RwLock<HashMap<ProjectId, SettingsMark>>>,
+}
+
+impl SettingsMarks {
+    /// Registers `project`'s settings location, replacing any earlier entry, and gives the wake
+    /// its trust loop waits on.
+    pub fn register(&self, project: &ProjectRecord) -> Arc<Notify> {
+        let location = project.settings();
+        let wake = Arc::new(Notify::new());
+        let mark = SettingsMark {
+            host: location.host,
+            repository: location.repository.to_ascii_lowercase(),
+            git_ref: location.git_ref.clone(),
+            wake: Arc::clone(&wake),
+        };
+        // A writer only inserts one entry, so a poisoned table is still consistent.
+        self.projects
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(project.id().clone(), mark);
+        wake
+    }
+
+    /// Marks `project` for a re-read when `repository`, a GitHub `owner/name` compared ASCII
+    /// case-insensitively, and `branch` are its settings location's repository and ref, and
+    /// says whether they were. A mark made while the loop reads is kept for its next wait.
+    pub fn pushed(&self, project: &ProjectId, repository: &str, branch: &str) -> bool {
+        let projects = self.projects.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(mark) = projects.get(project) else {
+            return false;
+        };
+        let matches = mark.host == Host::Github
+            && mark.repository == repository.to_ascii_lowercase()
+            && mark.git_ref.0 == branch;
+        if matches {
+            mark.wake.notify_one();
+        }
+        matches
+    }
+}
+
+/// The repository and the branch a stored `push` delivery, normalised as `normalised`, moved:
+/// its subject's repository and its `ref` detail, the branch name without `refs/heads/`. `None`
+/// for any other event, and for a push of a tag or with no repository.
+pub fn settings_push(normalised: &Normalised) -> Option<(String, String)> {
+    let Some(v1::watch_event::Body::GithubWebhook(webhook)) = &normalised.event.body else {
+        return None;
+    };
+    if webhook.event != "push" {
+        return None;
+    }
+    let repository = normalised.event.subject.as_ref()?.repository.clone();
+    if repository.is_empty() {
+        return None;
+    }
+    let branch = webhook.detail.get("ref")?.text.clone();
+    Some((repository, branch))
+}
+
 /// What [`trust_loop`] reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustReport {
-    /// A try failed with a class other than the previous try's.
+    /// A read failed with a class other than the previous try of the same read's.
     Failing {
         /// The error's class.
         class: &'static str,
         /// The error.
         error: String,
     },
-    /// The trust loaded, naming this many trusted authors.
+    /// The trust of a new settings commit loaded, naming this many trusted authors.
     Loaded {
         /// How many trusted authors it names.
         authors: usize,
     },
+    /// The admission entry was set for the first time: both halves have loaded.
+    Ready,
 }
 
-/// Loads `source` until it succeeds, then sets `project`'s entry in `senders` from the loaded
-/// trust and its entry in `admission` to the loaded settings, and ends.
+/// One read's failures, deduplicated: the class of its last failure, `None` once it succeeds.
+#[derive(Debug, Default)]
+struct Failures(Option<&'static str>);
+
+impl Failures {
+    /// Reports `error` when its class differs from the last failure's.
+    fn failed(&mut self, error: &TrustError, report: &mut impl FnMut(TrustReport)) {
+        let class = error.class();
+        if self.0 != Some(class) {
+            report(TrustReport::Failing {
+                class,
+                error: error.to_string(),
+            });
+            self.0 = Some(class);
+        }
+    }
+}
+
+/// The settings at the settings location's head, `None` when the head is `held`, the commit
+/// read last, so that an unchanged head reads no settings file.
+async fn check_settings(
+    source: &impl TrustSource,
+    held: Option<&RevId>,
+) -> Result<Option<SettingsAdmission>, TrustError> {
+    let head = source.settings_head().await?;
+    if held == Some(&head) {
+        return Ok(None);
+    }
+    source.read_settings(&head).await.map(Some)
+}
+
+/// Sleeps until `at`, or forever when it is `None`.
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Keeps `project`'s trust and admission settings at the head of its settings location, from
+/// `source`, for as long as it runs; it never returns.
 ///
-/// After a failed try it waits [`TrustError::wait`]. It reports [`TrustReport::Failing`] only
-/// when the error's class differs from the previous try's, and [`TrustReport::Loaded`] once, on
-/// success.
+/// It checks the settings location's head at once, then every [`SETTINGS_CHECK`] and whenever
+/// `wake` is notified. A head it has read is served from its cache with no settings read. A new
+/// head is read: `project`'s entry in `senders` is set from the new trust, and
+/// [`TrustReport::Loaded`] is reported. The component names are read until they load once, on a
+/// wait of their own. Once both halves are there `project`'s entry in `admission` is set, and it
+/// is replaced on every new settings commit, keeping the names and their commit;
+/// [`TrustReport::Ready`] is reported the first time.
+///
+/// A failed read keeps the senders and the admission entry it found. It reports
+/// [`TrustReport::Failing`] only when the error's class differs from that of the same read's
+/// previous failure, and that read is tried again after [`TrustError::wait`], or at once when
+/// `wake` is notified.
 pub async fn trust_loop(
     source: impl TrustSource,
     project: &ProjectId,
     senders: &ProjectSenders,
     admission: &ProjectAdmission,
+    wake: &Notify,
     mut report: impl FnMut(TrustReport),
 ) {
-    let mut last: Option<&'static str> = None;
+    let mut settings: Option<SettingsAdmission> = None;
+    let mut names: Option<ComponentNames> = None;
+    let mut settings_failures = Failures::default();
+    let mut names_failures = Failures::default();
+    let mut check_at = Instant::now();
+    let mut names_at = Instant::now();
+    let mut ready = false;
     loop {
-        match source.load().await {
-            Ok(settings) => {
-                senders.set(project, &settings.trust);
-                let authors = settings.trust.authors.len();
-                admission.set(project, settings);
-                report(TrustReport::Loaded { authors });
-                return;
-            }
-            Err(error) => {
-                let class = error.class();
-                if last != Some(class) {
-                    report(TrustReport::Failing {
-                        class,
-                        error: error.to_string(),
-                    });
-                    last = Some(class);
+        let mut changed = false;
+        if check_at <= Instant::now() {
+            let held = settings.as_ref().map(|settings| &settings.commit);
+            match check_settings(&source, held).await {
+                Ok(read) => {
+                    settings_failures = Failures::default();
+                    check_at = Instant::now() + SETTINGS_CHECK;
+                    if let Some(read) = read {
+                        senders.set(project, &read.trust);
+                        report(TrustReport::Loaded {
+                            authors: read.trust.authors.len(),
+                        });
+                        settings = Some(read);
+                        changed = true;
+                    }
                 }
-                tokio::time::sleep(error.wait()).await;
+                Err(error) => {
+                    settings_failures.failed(&error, &mut report);
+                    check_at = Instant::now() + error.wait();
+                }
             }
+        }
+        if names.is_none() && names_at <= Instant::now() {
+            match source.read_components().await {
+                Ok(read) => {
+                    names_failures = Failures::default();
+                    names = Some(read);
+                    changed = true;
+                }
+                Err(error) => {
+                    names_failures.failed(&error, &mut report);
+                    names_at = Instant::now() + error.wait();
+                }
+            }
+        }
+        if changed && let (Some(settings), Some(names)) = (&settings, &names) {
+            admission.set(
+                project,
+                AdmissionSettings::of(settings.clone(), names.clone()),
+            );
+            if !ready {
+                ready = true;
+                report(TrustReport::Ready);
+            }
+        }
+        let names_wait = names.is_none().then_some(names_at);
+        tokio::select! {
+            () = wake.notified() => check_at = Instant::now(),
+            () = tokio::time::sleep_until(check_at) => {}
+            () = sleep_until(names_wait) => {}
         }
     }
 }
@@ -671,10 +1092,13 @@ mod tests {
     use mintswarm_domain::retry::{Exhausted, Failure};
     use mintswarm_github::{AppConfig, ConfigError, JwtError, KeyStoreError, TokenError};
 
+    use mintswarm_config::{LocationKind, ProjectConfigError};
+    use mintswarm_domain::ids::{MappingName, TrackerKey};
+
     use super::{
-        BEE_CONFIG_VAR, KeeperConfigError, LoadTrustError, PERMANENT_RETRY, TRANSIENT_RETRY_MIN,
-        TrustError, bee_configs, bee_paths, keeper_config, lexical, load_error, same_path,
-        token_error, token_read_error,
+        BEE_CONFIG_VAR, KeeperConfigError, LoadTrustError, PERMANENT_RETRY, ReadTrustError,
+        TRANSIENT_RETRY_MIN, TrustError, bee_configs, bee_paths, keeper_config, lexical,
+        load_error, read_error, same_path, token_error, token_read_error,
     };
 
     #[test]
@@ -768,6 +1192,90 @@ mod tests {
             let classed = load_error(&error);
             assert!(!is_transient(&classed), "{error:?}");
             assert_eq!(classed.wait(), PERMANENT_RETRY, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn every_settings_read_error_is_classed() {
+        let rate_limited = RepoReadError::RateLimited {
+            retry_after: Some(Duration::from_secs(45)),
+        };
+        let read = |kind| ProjectConfigError::Read {
+            document: "settings.yaml".to_owned(),
+            kind,
+            path: "settings.yaml".to_owned(),
+            error: rate_limited.clone(),
+        };
+        let missing = |kind| ProjectConfigError::Missing {
+            document: "settings.yaml".to_owned(),
+            kind,
+            path: "settings.yaml".to_owned(),
+        };
+        let mapping = ProjectConfigError::MissingMapping {
+            tracker: TrackerKey::new("acme--widgets".to_owned()).expect("a tracker key"),
+            mapping: MappingName::new("default").expect("a mapping name"),
+            path: "mappings/default.yaml".to_owned(),
+        };
+        let invalid = || ProjectConfigError::UnmappedApp {
+            document: "config.yaml".to_owned(),
+            slug: "acme-keeper".to_owned(),
+        };
+        let cases = [
+            (
+                ReadTrustError::Head(RepoReadError::Transport("reset".to_owned())),
+                "read_transport",
+                TRANSIENT_RETRY_MIN,
+            ),
+            (
+                ReadTrustError::Head(RepoReadError::Inaccessible),
+                "read_inaccessible",
+                PERMANENT_RETRY,
+            ),
+            (
+                ReadTrustError::Settings(read(LocationKind::Settings)),
+                "read_rate_limited",
+                Duration::from_secs(45),
+            ),
+            (
+                ReadTrustError::Settings(missing(LocationKind::Settings)),
+                "settings_missing",
+                PERMANENT_RETRY,
+            ),
+            (
+                ReadTrustError::Settings(mapping),
+                "settings_missing",
+                PERMANENT_RETRY,
+            ),
+            (
+                ReadTrustError::NoMapping,
+                "settings_missing",
+                PERMANENT_RETRY,
+            ),
+            (
+                ReadTrustError::Settings(invalid()),
+                "settings_invalid",
+                PERMANENT_RETRY,
+            ),
+            (
+                ReadTrustError::Definitions(read(LocationKind::Definitions)),
+                "read_rate_limited",
+                Duration::from_secs(45),
+            ),
+            (
+                ReadTrustError::Definitions(missing(LocationKind::Definitions)),
+                "components_missing",
+                PERMANENT_RETRY,
+            ),
+            (
+                ReadTrustError::Definitions(invalid()),
+                "components_invalid",
+                PERMANENT_RETRY,
+            ),
+        ];
+        for (error, class, wait) in cases {
+            let classed = read_error(&error);
+            assert_eq!(classed.class(), class, "{error:?}");
+            assert_eq!(classed.wait(), wait, "{error:?}");
         }
     }
 

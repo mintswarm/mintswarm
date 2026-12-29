@@ -53,8 +53,9 @@ pub struct Normalised {
     pub payload: Vec<u8>,
 }
 
-/// Who the plane knows by name: the trusted authors, read from `tracker.ingest.trusted.authors`,
-/// and the plane's own logins.
+/// Who the plane knows by name: the trusted authors of a project's intake trust, which a
+/// [`LocationTrustSource`](super::LocationTrustSource) reads at its settings location, and the
+/// plane's own logins.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Senders {
     maintainers: Vec<Login>,

@@ -487,6 +487,9 @@ message StageJob {
   repeated mintswarm.job.v1.ItemRule item_rules = 15;
   // The tracker the job works against; unset until the plane fills it.
   TrackerBinding tracker = 16;
+  // The project's source repositories; unset means none, and until the plane
+  // fills it (#1195).
+  SourceRefs sources = 17;
 }
 
 // One attempt at a step (design §7.2).
@@ -524,6 +527,9 @@ message StepJob {
 
   // The tracker the job works against; unset until the plane fills it.
   TrackerBinding tracker = 7;
+  // The project's source repositories; unset means none, and until the plane
+  // fills it (#1195).
+  SourceRefs sources = 8;
 }
 
 // The tracker a stage or step job works against: its key, its mapping's name
@@ -564,6 +570,24 @@ message FieldBinding {
     // Labels mode: labels, with no id.
     Labels labels = 2;
   }
+}
+
+// The project's source repositories: the trackers mintswarm reads and never
+// writes, each with the project's code repositories that are forks of it.
+// No source is listed twice, compared ignoring ASCII case. An absent field
+// means the project has no sources.
+message SourceRefs {
+  // A source repository and its forks.
+  message SourceRepo {
+    // The source repository, `owner/name`, kept as given.
+    string locator = 1;
+    // The project's code repositories forked from the source, each
+    // `owner/name`, kept as given.
+    repeated string forks = 2;
+  }
+
+  // The sources, in the project's order.
+  repeated SourceRepo sources = 1;
 }
 
 // What a `push` step pushes, and where (design §7.2, B16).

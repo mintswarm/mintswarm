@@ -176,7 +176,8 @@ fn settings(people: People) -> AdmissionSettings {
         ),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("c".repeat(40)),
+        settings_commit: RevId("c".repeat(40)),
+        definitions_commit: RevId("c".repeat(40)),
         short_title: None,
     }
 }
