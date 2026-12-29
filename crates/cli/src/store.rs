@@ -231,17 +231,26 @@ impl Store {
         Ok(())
     }
 
-    /// Removes the token of `origin` from the file and the keychain.
+    /// Removes the token of `origin` from the file and the keychain; the keychain is read
+    /// back afterwards, so an entry the tool failed to remove is told.
     ///
     /// # Errors
     ///
-    /// [`Error::Config`] when the file holds the origin's entry and cannot be rewritten.
+    /// [`Error::Config`] when the file holds the origin's entry and cannot be rewritten, or
+    /// the keychain still holds an entry for `origin` after the removal.
     pub async fn remove(&self, origin: &str) -> Result<(), Error> {
         let _held = self.lock.lock().await;
         let removed = self.remove_entry(origin);
         if let Some((tool, keychain)) = self.keychain() {
-            // A tool that fails, or finds no entry, leaves nothing to remove.
+            // The tool also fails when it finds no entry, so the read back tells.
             let _ = run(&tool, &keychain.remove(origin), None).await;
+            if self.keychain_read(origin).await.is_some() {
+                return Err(Error::Config(format!(
+                    "the keychain still holds the session stored for {origin} (service \
+                     {SERVICE}), which {} could not remove",
+                    keychain.tool()
+                )));
+            }
         }
         removed
     }
@@ -437,6 +446,11 @@ mod tests {
         /// Writes the platform's keychain tool as a script that records that it ran, saves
         /// its stdin on a write, and prints `read` on a read.
         fn fake_tool(&self, write_exit: i32, read: &str) {
+            self.fake_tool_removing(write_exit, read, 0);
+        }
+
+        /// As [`Fixture::fake_tool`], with the removal exiting `remove_exit`.
+        fn fake_tool_removing(&self, write_exit: i32, read: &str, remove_exit: i32) {
             let Some(keychain) = Keychain::of_platform() else {
                 return;
             };
@@ -444,7 +458,8 @@ mod tests {
             let script = format!(
                 "#!/bin/sh\nPATH=/usr/bin:/bin\necho \"$1\" >> '{ran}'\ncat > /dev/null\n\
                  case \"$1\" in\n  -i|store) exit {write_exit} ;;\n  \
-                 find-generic-password|lookup) printf '{read}' ;;\nesac\nexit 0\n",
+                 find-generic-password|lookup) printf '{read}' ;;\n  \
+                 delete-generic-password|clear) exit {remove_exit} ;;\nesac\nexit 0\n",
                 ran = self.ran().display(),
             );
             let tool = self.bin().join(keychain.tool());
@@ -615,6 +630,21 @@ mod tests {
             .await
             .expect("the token is kept");
         assert!(fixture.file().exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_keychain_removal_is_an_error() {
+        if Keychain::of_platform().is_none() {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.fake_tool_removing(0, "YQ\\n", 1);
+        assert!(matches!(
+            fixture.store().remove(ORIGIN).await,
+            Err(Error::Config(_))
+        ));
+        fixture.fake_tool_removing(0, "", 1);
+        assert!(fixture.store().remove(ORIGIN).await.is_ok());
     }
 
     #[tokio::test]
