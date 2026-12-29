@@ -570,6 +570,7 @@ pipeline:
       - ".mintswarm/dogfood/github/assign-approvers.py"
       - ".mintswarm/dogfood/github/ancestor-decisions.py"
       - ".mintswarm/dogfood/github/reclassify.py"
+      - ".mintswarm/dogfood/github/gh-errors.py"
       - ".github/CODEOWNERS"
       - ".github/workflows/**"
       - "AGENTS.md"

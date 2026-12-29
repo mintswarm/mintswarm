@@ -15,8 +15,10 @@ frontmatter_command gives ($MSW_RUST_BIN when it is set, runner-at-base.sh
 otherwise; ../plan-approval/floor.py is loaded by path, only when needed,
 without writing bytecode). It raises RunnerError when floor.py cannot be loaded
 or the runner cannot be run, and FrontmatterError when the runner refuses the
-frontmatter or prints no JSON object. msw-state.py loads this module for it.
-Standard library only.
+frontmatter or prints no JSON object. A refusal's detail is the runner's own
+line, the last non-blank stderr line when it starts with `frontmatter: `, and
+otherwise only that the runner exited N: no other runner, cargo or git text is
+relayed. msw-state.py loads this module for it. Standard library only.
 """
 
 import importlib.util
@@ -27,6 +29,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 FLOOR = HERE.parent / "plan-approval" / "floor.py"
+# The start of the line `mintswarm-runner tool frontmatter show` refuses a frontmatter with.
+RUNNER_PREFIX = "frontmatter: "
 
 
 class RunnerError(Exception):
@@ -35,6 +39,15 @@ class RunnerError(Exception):
 
 class FrontmatterError(Exception):
     """The runner refuses the document's frontmatter, or prints no JSON object for it."""
+
+
+def refusal(stderr: bytes, status: int) -> str:
+    """The runner's own one-line refusal, the last non-blank stderr line when it starts with RUNNER_PREFIX;
+    otherwise that the runner exited STATUS, so no cargo, git or other text is relayed."""
+    lines = [line.strip() for line in stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+    if lines and lines[-1].startswith(RUNNER_PREFIX):
+        return lines[-1]
+    return f"the runner exited {status}"
 
 
 def shown_frontmatter(path: str) -> dict:
@@ -62,10 +75,7 @@ def shown_frontmatter(path: str) -> dict:
     except OSError:
         raise RunnerError(f"cannot run {command[0]}") from None
     if shown.returncode != 0:
-        detail = shown.stderr.decode("utf-8", "replace").strip()
-        raise FrontmatterError(
-            f"the frontmatter is not usable: {detail}" if detail else "the frontmatter is not usable"
-        )
+        raise FrontmatterError(f"the frontmatter is not usable: {refusal(shown.stderr, shown.returncode)}")
     try:
         frontmatter = json.loads(shown.stdout.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
