@@ -3075,7 +3075,7 @@ terms:
       A watch event that reflects a write the plane made, and names that write's action id in
       its action reference.
     kind: "project"
-    see: ["action record", "Control API"]
+    see: ["user action record", "Control API"]
     refs: ["docs/architecture/control-api.md#the-watch-stream"]
     symbols: ["ActionRef"]
 
@@ -3745,8 +3745,8 @@ terms:
   - term: "user action record"
     definition: >-
       The plane's audit and correlation row for one GitHub write it makes as a person through
-      their GitHub link, with the identity, session, GitHub user, action kind, target, outcome
-      and the matched webhook echo.
+      their GitHub link, with the identity, session, project, GitHub user, action kind, target,
+      value, outcome and the matched webhook echo.
     kind: "project"
     see: ["GitHub link"]
     not: ["action record"]
@@ -4712,4 +4712,16 @@ terms:
       against.
     kind: "domain"
     see: ["control plane"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "echo linking"
+    definition: >-
+      Matching a verified webhook delivery to the user action record of the write it reflects,
+      within the delivery's project: by the GitHub object id for created comments, approvals and
+      reviews, or by their still-started record within a time window; by comment, GitHub user
+      and time window for comment edits; and by item, action kind, value, GitHub user and time
+      window for labels and fields. Each record is claimed by one delivery, whose claim sets the
+      record's echo delivery id; every link sets the watch event's action reference.
+    kind: "project"
+    see: ["echo", "user action record"]
     refs: ["docs/architecture/authentication.md"]
