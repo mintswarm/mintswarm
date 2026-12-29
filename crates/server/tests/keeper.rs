@@ -8,9 +8,9 @@
 //! `--external` comments alike refuse, with no request, a repository their records name as a
 //! source, a run with neither `--config` nor `--project-setup`, and a `--config` whose store
 //! nobody listens on, and the binary refuses both options at once; a plain and a `--key` comment
-//! with a source tracker in the records send the body's source references neutralised; and the
-//! base-ref reader returns a file's text at the commit it is given, never the worktree's, and
-//! lists the files under a directory at one.
+//! with a source tracker in the records send the body's source references neutralised, and a
+//! failed parent read sends nothing; and the base-ref reader returns a file's text at the commit
+//! it is given, never the worktree's, and lists the files under a directory at one.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -1127,4 +1127,26 @@ async fn a_comment_with_a_source_tracker_sends_its_source_references_neutralised
         assert_ne!(sent, file, "{form}: the source references went out");
         assert_eq!(sent, neutralised(&file), "{form}");
     }
+}
+
+#[tokio::test]
+async fn a_failed_parent_read_sends_nothing() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    script_mint(&server, KEEPER_TOKEN);
+    server.reply(404, r#"{"message": "Not Found"}"#);
+    let case = Case {
+        body: SOURCED.to_owned(),
+        records: Records::WithSource,
+        ..Case::default()
+    };
+    let outcome = run(&home, &server, &case).await;
+    assert_failed(&outcome, FAILED, "a failed parent read");
+    assert!(
+        creates(&outcome.requests).is_empty(),
+        "{:?}",
+        outcome.requests
+    );
+    assert_eq!(outcome.requests.len(), 3, "{:?}", outcome.requests);
 }
