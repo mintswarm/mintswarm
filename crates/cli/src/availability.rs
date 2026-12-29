@@ -86,7 +86,10 @@ mod tests {
             AvailabilityReason::LinkBroken,
         );
         let mut entries = vec![hidden.clone(), hidden];
-        assert!(!offered(&mut entries), "a hidden link_broken is not offered");
+        assert!(
+            !offered(&mut entries),
+            "a hidden link_broken is not offered"
+        );
         assert!(entries.is_empty());
     }
 
