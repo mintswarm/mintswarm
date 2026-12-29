@@ -56,6 +56,7 @@ use mintswarm_domain::interaction::attention::{
 };
 use mintswarm_domain::interaction::notice::NoticeContent;
 use mintswarm_domain::interaction::reply::default_run;
+use mintswarm_domain::item_dag::ItemState;
 use mintswarm_domain::item_dag::pull::PullPhase;
 use mintswarm_domain::item_dag::review_request::{ReviewRequestSubject, Reviewer};
 use mintswarm_proto::control::v1 as pb;
@@ -73,8 +74,8 @@ use crate::executor::reconcile::pull::PullReads;
 use crate::item_dag::micros;
 use crate::observe::page_token::{self, After, AttentionCursor, Rpc};
 use crate::observe::{
-    after, error, invalid_filter, invalid_token, jobs_error, page_size, project_not_found,
-    pull_phase, timestamp,
+    after, error, invalid_filter, invalid_token, item_state, jobs_error, page_size,
+    project_not_found, pull_phase, timestamp,
 };
 use crate::queue::{
     InteractionRecord, LimitedClient, ListedInteraction, PgJobQueue, PgJobQueueError, tx_error,
@@ -375,29 +376,21 @@ fn entry_proto(
 }
 
 /// The open state an item row's stored `state` serves.
-fn open_state(state: &str) -> pb::ItemState {
-    match state {
-        "open" => pb::ItemState::Open,
-        "closed" => pb::ItemState::Closed,
-        "gone" => pb::ItemState::Gone,
-        _ => pb::ItemState::Unknown,
-    }
+fn open_state(stored: &str) -> pb::ItemState {
+    ItemState::ALL
+        .iter()
+        .copied()
+        .find(|state| state.as_str() == stored)
+        .map_or(pb::ItemState::Unknown, item_state)
 }
 
 /// The phase a pull row's stored `phase` serves.
 fn phase(stored: &str) -> pb::PullPhase {
-    [
-        PullPhase::Merged,
-        PullPhase::Closed,
-        PullPhase::Draft,
-        PullPhase::AwaitingApproval,
-        PullPhase::ChangesRequested,
-        PullPhase::Approved,
-        PullPhase::Ready,
-    ]
-    .into_iter()
-    .find(|phase| phase.as_str() == stored)
-    .map_or(pb::PullPhase::Unspecified, pull_phase)
+    PullPhase::ALL
+        .iter()
+        .copied()
+        .find(|phase| phase.as_str() == stored)
+        .map_or(pb::PullPhase::Unspecified, pull_phase)
 }
 
 /// The owner of the repository `owner/name`.
