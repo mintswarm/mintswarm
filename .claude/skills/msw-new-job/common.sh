@@ -477,7 +477,7 @@ msw_land() {
     artefacts+=(${msw_artefacts[@]+"${msw_artefacts[@]}"})
     out="$(mktemp)"
     msw_server tool land "$pr" --repo "$MSW_REPO" --setup "$MSW_DOGFOOD/project-setup.yaml" \
-        --base "origin/$MSW_WORK_BRANCH" --sha "$sha" --issue "$issue" ${artefacts[@]+"${artefacts[@]}"} \
+        --project-setup "$MSW_DOGFOOD/project-setup.yaml" --base "origin/$MSW_WORK_BRANCH" --sha "$sha" --issue "$issue" ${artefacts[@]+"${artefacts[@]}"} \
         >"$out" || status=$?
     cat "$out"
     if [ "$status" -ne 0 ]; then
@@ -520,7 +520,7 @@ msw_judged_dry_run() {
     msw_land_artefacts "$job"
     msw_setup
     msw_server tool land "$1" --repo "$MSW_REPO" --setup "$MSW_DOGFOOD/project-setup.yaml" \
-        --base "origin/$MSW_WORK_BRANCH" --sha "$2" --issue "$3" --judged "$5" \
+        --project-setup "$MSW_DOGFOOD/project-setup.yaml" --base "origin/$MSW_WORK_BRANCH" --sha "$2" --issue "$3" --judged "$5" \
         ${msw_artefacts[@]+"${msw_artefacts[@]}"} --dry-run
 }
 
@@ -790,7 +790,7 @@ msw_check_run() {
     [ -z "$annotations" ] || extra+=(--annotations-file "$annotations")
     if [ "$status" -eq 0 ]; then
         msw_setup
-        msw_server check-run --repo "$MSW_REPO" "$pr" --name "$name" --state "$state" --sha "$sha" --title "$title" \
+        msw_server check-run --repo "$MSW_REPO" --project-setup "$MSW_DOGFOOD/project-setup.yaml" "$pr" --name "$name" --state "$state" --sha "$sha" --title "$title" \
             --summary-file "$tmp/summary.md" --external-id "$id" ${extra[@]+"${extra[@]}"} || status=$?
     fi
     rm -rf "$tmp"

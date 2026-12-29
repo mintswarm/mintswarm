@@ -4059,7 +4059,6 @@ def test_pr_ready(tmp: Path):
     want = ["request", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval", "--stage", "landing"]
     want += ["--stage", "review", "--stage", "address", "--url", "https://example.invalid/comment"]
     want += ["--time", "2026-12-03T10:00:00Z"]
-    settle = "server tool settle-threads 5 --repo example/repo --issue 1 --address-artefact 11 --review-artefact 12\n"
     for case, env in (
         ("done", {}),
         ("partial", {"MSW_STUB_REVIEW": "3"}),
@@ -4075,7 +4074,10 @@ def test_pr_ready(tmp: Path):
             (job / f"{kind}-bindings").write_text(f"{kind} {STUB_SHA} {number} https://example.invalid/{kind}\n")
         script = repo / ".claude" / "skills" / "msw-pr-ready" / "pr-ready.sh"
         package, base = pr_package(sub, repo, job)
-        request = f"server request-review --repo example/repo 5 --base {base}\n"
+        setup = str(repo.resolve() / ".mintswarm" / "dogfood" / "project-setup.yaml")
+        settle = f"server tool settle-threads 5 --repo example/repo --issue 1 --project-setup {setup} "
+        settle += "--address-artefact 11 --review-artefact 12\n"
+        request = f"server request-review --repo example/repo --project-setup {setup} 5 --base {base}\n"
         assign = f"as-keeper assign-approvers.py assign 5 pr --base {base} --branch mintswarm/1-x\n"
         done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, sub, **env)
         calls = facts(stub)
@@ -5686,7 +5688,7 @@ def test_judged_decomposition_facts(tmp: Path):
         calls = facts(stub)
         base = git(repo, "rev-parse", "HEAD").strip()
         setup = str(repo.resolve() / ".mintswarm" / "dogfood" / "project-setup.yaml")
-        tool = f"file-tickets 1 --repo example/repo --setup {setup} --base {base} "
+        tool = f"file-tickets 1 --repo example/repo --setup {setup} --project-setup {setup} --base {base} "
         tool += "--record-url https://example.invalid/record --artefact 9"
         ran = [line for line in log.splitlines() if line.startswith("file-tickets ")]
         appends = [
