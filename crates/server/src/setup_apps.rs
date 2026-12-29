@@ -175,8 +175,8 @@ impl Lines {
 
 /// Runs `setup apps` for `request`, as the module doc describes, with stdin read from `stdin`,
 /// until it ends or `stop` resolves. A stop drops the run, the page file with it, and exits with
-/// [`REFUSED`] before the page file is written and [`FAILED`] after, its line from the [`Phase`]
-/// the run reached.
+/// [`REFUSED`] before anything is created and [`FAILED`] after, the rerun's Device Flow
+/// walk-through included, its line from the [`Phase`] the run reached.
 pub async fn run<L>(
     request: &Request,
     host: HostEnv<'_, L>,
