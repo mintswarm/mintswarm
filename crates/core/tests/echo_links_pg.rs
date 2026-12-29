@@ -629,6 +629,91 @@ async fn a_review_on_another_commit_leaves_the_planes_started_review() {
 }
 
 #[tokio::test]
+async fn a_review_with_a_claimed_comments_id_neither_links_to_it_nor_is_kept_from_its_own() {
+    let world = World::new().await;
+    // A comment on the review's pull request whose id is the review's: comment ids and review
+    // ids are separate sequences.
+    let mut comment = record_of(
+        "comment",
+        "ACTION_KIND_COMMENT",
+        "mintswarm/mintswarm#551",
+        ActionOutcome::Done,
+        Some(REVIEW),
+        None,
+    );
+    comment.echo_delivery_id = Some("d-comment".to_owned());
+    comment.echo_object_id = Some(REVIEW.to_owned());
+    world.insert(&comment).await;
+    let review = fixture("pull_request_review.submitted.approved");
+    world
+        .deliver("d-review-1", "pull_request_review", &review, after(5))
+        .await;
+    assert_eq!(linked(&world, "d-review-1").await, None);
+    world
+        .insert(&record_of(
+            "review",
+            "ACTION_KIND_REVIEW",
+            "mintswarm/mintswarm#551",
+            ActionOutcome::Started,
+            None,
+            Some(REVIEW_COMMIT),
+        ))
+        .await;
+    world
+        .deliver("d-review-2", "pull_request_review", &review, after(6))
+        .await;
+    assert_eq!(
+        linked(&world, "d-review-2").await.as_deref(),
+        Some("review")
+    );
+    assert_eq!(
+        world.find("comment").await.echo_delivery_id.as_deref(),
+        Some("d-comment")
+    );
+}
+
+#[tokio::test]
+async fn an_outcome_of_another_object_clears_the_claim_for_the_records_own_echo() {
+    let world = World::new().await;
+    let mut a = comment_record("a", ActionOutcome::Started, None);
+    world.insert(&a).await;
+    let mut b = comment_record("b", ActionOutcome::Started, None);
+    b.requested_at = after(1);
+    world.insert(&b).await;
+    // B's echo comes first and the pending rule takes A, the oldest.
+    world
+        .deliver(
+            "b-1",
+            "issue_comment",
+            &comment_with_id(7_187_926_185),
+            after(5),
+        )
+        .await;
+    assert_eq!(linked(&world, "b-1").await.as_deref(), Some("a"));
+    a.outcome = ActionOutcome::Done;
+    a.github_object_id = Some(COMMENT.to_owned());
+    let tx = PgTx::begin(&world.pool).await.expect("a transaction");
+    assert!(
+        actions::update(&tx, &a)
+            .await
+            .expect("the outcome is stored")
+    );
+    tx.commit().await.expect("the transaction commits");
+    let stored = world.find("a").await;
+    assert_eq!(stored.echo_delivery_id, None);
+    assert_eq!(stored.echo_object_id, None);
+    // A's own echo then claims A by its object id, not B.
+    world
+        .deliver("a-1", "issue_comment", &via_sign_in(), after(6))
+        .await;
+    assert_eq!(linked(&world, "a-1").await.as_deref(), Some("a"));
+    let stored = world.find("a").await;
+    assert_eq!(stored.echo_delivery_id.as_deref(), Some("a-1"));
+    assert_eq!(stored.echo_object_id.as_deref(), Some(COMMENT));
+    assert_eq!(world.find("b").await.echo_delivery_id, None);
+}
+
+#[tokio::test]
 async fn an_unmatched_comment_is_flagged_and_an_unmatched_label_is_not() {
     let world = World::new().await;
     world

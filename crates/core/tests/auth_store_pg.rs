@@ -1065,24 +1065,46 @@ async fn a_claimed_object_takes_no_other_pending_record_and_links_its_copies() {
     assert_eq!(a.github_object_id, None);
     assert_eq!(a.outcome, ActionOutcome::Started);
     assert_eq!(
-        actions::linked_by_object(&tx, &project, "901")
-            .await
-            .unwrap(),
+        actions::linked_by_object(
+            &tx,
+            &claim(&project, "d-2", &kinds, "O/R#12", within),
+            "901"
+        )
+        .await
+        .unwrap(),
         id("a")
     );
-    // Neither another object's claim nor another project's record is linked.
+    // Neither another object's claim, another project's record nor another kind's or item's
+    // record is linked.
+    let other = ProjectId("other".to_owned());
     assert_eq!(
-        actions::linked_by_object(&tx, &project, "902")
+        actions::linked_by_object(
+            &tx,
+            &claim(&project, "d-2", &kinds, "O/R#12", within),
+            "902"
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        actions::linked_by_object(&tx, &claim(&other, "d-2", &kinds, "O/R#12", within), "901")
             .await
             .unwrap(),
         None
     );
-    assert_eq!(
-        actions::linked_by_object(&tx, &ProjectId("other".to_owned()), "901")
-            .await
-            .unwrap(),
-        None
-    );
+    for (kinds, target) in [
+        (&["ACTION_KIND_REVIEW"][..], "O/R#12"),
+        (&kinds[..], "O/R#13"),
+    ] {
+        assert_eq!(
+            actions::linked_by_object(&tx, &claim(&project, "d-2", kinds, target, within), "901")
+                .await
+                .unwrap(),
+            None,
+            "{kinds:?} on {target}"
+        );
+    }
     // B's own echo still claims B.
     assert_eq!(
         actions::claim_by_object(

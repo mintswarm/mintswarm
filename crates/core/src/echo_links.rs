@@ -9,12 +9,13 @@
 //!    again and claims nothing new.
 //! 2. **Object id or pending record.** For a created comment or a submitted review, the record of
 //!    the kinds, item and user that holds the object id, or one still `started`, with no object
-//!    id, within [`ECHO_WINDOW`], while no record of the project names the object as its echo's:
-//!    for a comment only when it names the sign-in App, and for a review only when the record's
-//!    commit is the review's.
-//! 3. **Another copy of the same object.** If step 2 claims nothing, the record of the project
-//!    whose echo's object is this one, without claiming it: one GitHub event can arrive as
-//!    several deliveries, one per App path.
+//!    id, within [`ECHO_WINDOW`], while no record of the project, kinds and item names the object
+//!    as its echo's: for a comment only when it names the sign-in App, and for a review only when
+//!    the record's commit is the review's. A write's outcome that names another object than its
+//!    record's claim clears the claim ([`actions::update`]).
+//! 3. **Another copy of the same object.** If step 2 claims nothing, the record of the project,
+//!    kinds and item whose echo's object is this one, without claiming it: one GitHub event can
+//!    arrive as several deliveries, one per App path.
 //! 4. **Comment edit.** The oldest unclaimed record of an edit of the comment within the window.
 //! 5. **Tuple.** The oldest unclaimed record of the kinds, item, value and user within the
 //!    window.
@@ -130,7 +131,7 @@ async fn steps(
             .await?
         {
             Some(action) => Some(action),
-            None => actions::linked_by_object(tx, &delivery.project, object_id).await?,
+            None => actions::linked_by_object(tx, &claim, object_id).await?,
         },
         EchoRule::Edit => actions::claim_edit(tx, &claim).await?,
         EchoRule::Tuple { value } => actions::claim_by_tuple(tx, &claim, value).await?,

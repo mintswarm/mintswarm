@@ -31,9 +31,14 @@ const FIND: &str = "SELECT id, identity, session, github_user, action_kind, targ
      requested_at, outcome, github_object_id, echo_delivery_id, project, value, echo_object_id \
      FROM mintswarm.user_actions WHERE id = $1::text";
 
-/// Sets the outcome and the GitHub object id of record `$1`.
+/// Sets the outcome and the GitHub object id of record `$1`, and clears its echo claim when the
+/// claim's object is not object `$3`: the pending rule took the record for another write's echo.
 const UPDATE: &str = "UPDATE mintswarm.user_actions SET outcome = $2::text, \
-     github_object_id = $3::text WHERE id = $1::text";
+     github_object_id = $3::text, \
+     echo_delivery_id = CASE WHEN echo_object_id <> $3::text THEN NULL \
+         ELSE echo_delivery_id END, \
+     echo_object_id = CASE WHEN echo_object_id <> $3::text THEN NULL ELSE echo_object_id END \
+     WHERE id = $1::text";
 
 /// The record of project `$1` that delivery `$2` claimed.
 const LINKED_BY: &str = "SELECT id FROM mintswarm.user_actions \
@@ -42,8 +47,8 @@ const LINKED_BY: &str = "SELECT id FROM mintswarm.user_actions \
 /// Claims for delivery `$2`, echoing object `$6`, the unclaimed record of project `$1`, one of
 /// kinds `$3`, on target `$4`, by GitHub user `$5`, that either holds object id `$6`, or, when
 /// `$9` allows the pending rule, is still `started` with no object id, was requested from `$8` to
-/// `$7`, holds value `$10` when it is given, and no record of the project names `$6` as its
-/// echo's object. An object-id match comes first, then the oldest request.
+/// `$7`, holds value `$10` when it is given, and no record of the project, kinds and target
+/// names `$6` as its echo's object. An object-id match comes first, then the oldest request.
 const CLAIM_BY_OBJECT: &str = "UPDATE mintswarm.user_actions \
      SET echo_delivery_id = $2::text, echo_object_id = $6::text \
      WHERE id = (SELECT u.id FROM mintswarm.user_actions u \
@@ -55,15 +60,19 @@ const CLAIM_BY_OBJECT: &str = "UPDATE mintswarm.user_actions \
                  AND u.requested_at >= $8::timestamptz AND u.requested_at <= $7::timestamptz \
                  AND ($10::text IS NULL OR lower(u.value) = lower($10::text)) \
                  AND NOT EXISTS (SELECT 1 FROM mintswarm.user_actions c \
-                     WHERE c.project = $1::text AND c.echo_object_id = $6::text))) \
+                     WHERE c.project = $1::text AND c.echo_object_id = $6::text \
+                     AND c.action_kind = ANY($3::text[]) \
+                     AND lower(c.target) = lower($4::text)))) \
          ORDER BY (u.github_object_id IS NOT DISTINCT FROM $6::text) DESC, u.requested_at, u.id \
          LIMIT 1 FOR UPDATE) \
      AND echo_delivery_id IS NULL \
      RETURNING id";
 
-/// The record of project `$1` whose echo's object is `$2`, the oldest first.
+/// The record of project `$1`, one of kinds `$3`, on target `$4`, whose echo's object is `$2`,
+/// the oldest first.
 const LINKED_BY_OBJECT: &str = "SELECT id FROM mintswarm.user_actions \
      WHERE project = $1::text AND echo_object_id = $2::text \
+     AND action_kind = ANY($3::text[]) AND lower(target) = lower($4::text) \
      ORDER BY requested_at, id LIMIT 1";
 
 /// Claims for delivery `$2` the oldest unclaimed `started` or `done` record of project `$1`, one
@@ -145,8 +154,9 @@ pub async fn find(tx: &PgTx, id: &ActionId) -> Result<Option<ActionRecord>, Auth
 }
 
 /// Sets the outcome and the GitHub object id of `record.id` to `record`'s; false when there is
-/// no such record. The other fields are kept as stored: the echo columns are the echo linker's
-/// alone.
+/// no such record. The other fields are kept as stored, but for a claim the outcome shows to be
+/// another write's: when the record's echo object id is set and differs from `record`'s object
+/// id, both echo columns are cleared, so the record's own echo can still claim it.
 pub async fn update(tx: &PgTx, record: &ActionRecord) -> Result<bool, AuthStoreError> {
     let updated = tx
         .limited()
@@ -178,7 +188,7 @@ pub async fn linked_by(
 /// Claims for `claim`'s delivery, echoing the GitHub object `object_id`, the record that holds
 /// that object id, or, when `pending` allows it, a record still `started` with no object id,
 /// requested within the window, holding `commit` as its value when one is given, while no record
-/// of the project names `object_id` as its echo's object. An object-id match comes first, then
+/// of the project, `claim`'s kinds and its target names `object_id` as its echo's object. An object-id match comes first, then
 /// the oldest request. The claim sets the record's echo delivery id and echo object id.
 ///
 /// # Errors
@@ -213,16 +223,20 @@ pub async fn claim_by_object(
     Ok(row.map(|row| ActionId(row.get(0))))
 }
 
-/// The record of `project` whose echo's object is `object_id`, whatever its own object id: the
-/// record another copy of that object claimed. It reads only.
+/// The record of `claim`'s project, one of its kinds, on its target, whose echo's object is
+/// `object_id`, whatever its own object id: the record another copy of that object claimed. It
+/// reads only.
 pub async fn linked_by_object(
     tx: &PgTx,
-    project: &ProjectId,
+    claim: &EchoClaim<'_>,
     object_id: &str,
 ) -> Result<Option<ActionId>, AuthStoreError> {
     let row = tx
         .limited()
-        .query_opt(LINKED_BY_OBJECT, &[&project.0, &object_id])
+        .query_opt(
+            LINKED_BY_OBJECT,
+            &[&claim.project.0, &object_id, &claim.kinds, &claim.target],
+        )
         .await?;
     Ok(row.map(|row| ActionId(row.get(0))))
 }
