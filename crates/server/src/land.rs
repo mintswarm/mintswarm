@@ -49,7 +49,9 @@
 //! `--repo`, a `Source:` that cites an issue's comment, or whose comment as read is not on the
 //! pull request it cites, is refused by the land operation's guard, exit 1 with nothing merged,
 //! since the source is read from the PR's body; a `Source:` on a pull request's comment that is
-//! there lands as before. No token is ever printed.
+//! there lands as before. The record options give `--glossary` such a `--repo`'s handle when the
+//! project's record also names it as a code repository, and refuse it otherwise. No token is ever
+//! printed.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -430,11 +432,20 @@ async fn act(
     let (setup, on_source) = repository_setup(request)?;
     let required_ci = setup.required_ci();
     let work_branch = setup.work_branch;
-    let keeper = request
-        .records
-        .keeper_tracker(owner, name, source, lookup, key_env)
-        .await
-        .map_err(HandleError::into_command::<CommandError>)?;
+    // A glossary landing may be on a source tracker's repository that is also a code
+    // repository; every other landing keeps the records' source refusal.
+    let keeper = if request.glossary {
+        request
+            .records
+            .glossary_tracker(owner, name, source, lookup, key_env)
+            .await
+    } else {
+        request
+            .records
+            .keeper_tracker(owner, name, source, lookup, key_env)
+            .await
+    }
+    .map_err(HandleError::into_command::<CommandError>)?;
     let config = base_config(request)?;
     let merge_row = config.actions().get(Action::Merge);
     if !merge_row.apps.contains(&keeper.slug) {

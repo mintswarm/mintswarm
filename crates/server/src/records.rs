@@ -231,6 +231,26 @@ impl RecordArgs {
             .await
     }
 
+    /// The keeper's tracker for `owner/name` for a glossary landing (`tool land --glossary`):
+    /// as [`RecordArgs::keeper_tracker`], except that a repository the records name as a source
+    /// tracker is built when the same project's record also names it as a code repository, as
+    /// [`Records::glossary_handle`] says.
+    pub async fn glossary_tracker(
+        &self,
+        owner: &str,
+        name: &str,
+        source: &MintSource,
+        lookup: impl Fn(&str) -> Option<OsString>,
+        key_env: Result<KeyStoreEnv, KeyStoreError>,
+    ) -> Result<KeeperTracker, HandleError<KeeperTrackerError>> {
+        let records = self.load(&lookup).await.map_err(HandleError::Record)?;
+        records
+            .glossary_handle(&format!("{owner}/{name}"), |sources| async move {
+                land::keeper_tracker(owner, name, source, lookup, key_env, &sources).await
+            })
+            .await
+    }
+
     /// The keeper's issue tracker for `owner/name` on GitHub at `source`, as
     /// [`land::keeper_issue_tracker`] builds it, once the records the options name resolve the
     /// repository, with the matched project's sources.
@@ -336,6 +356,48 @@ impl Records {
         build(self.sources_of(&first.project))
             .await
             .map_err(HandleError::Build)
+    }
+
+    /// The write handle for a glossary landing on `repo`: a repository that a source tracker's
+    /// locator names, in any case, and that the same project's record names as a GitHub code
+    /// repository is built as that code repository, with the project's sources, since a glossary
+    /// landing reads its source from the pull request and writes only to the code repository's
+    /// pull request. Any other repository is resolved as [`Records::keeper_handle`] resolves it.
+    pub async fn glossary_handle<T, E, F, Fut>(
+        &self,
+        repo: &str,
+        build: F,
+    ) -> Result<T, HandleError<E>>
+    where
+        F: FnOnce(RecordSources) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let code_project = self
+            .trackers
+            .iter()
+            .filter(|named| {
+                named.kind == Host::Github
+                    && named.role == TrackerRole::Source
+                    && named.locator.eq_ignore_ascii_case(repo)
+            })
+            .map(|named| &named.project)
+            .find(|project| self.names_code_repository(project, repo));
+        match code_project {
+            Some(project) => build(self.sources_of(project))
+                .await
+                .map_err(HandleError::Build),
+            None => self.keeper_handle(repo, build).await,
+        }
+    }
+
+    /// Whether the record of `project` names `repo` among its GitHub code repositories, in any
+    /// case.
+    fn names_code_repository(&self, project: &ProjectId, repo: &str) -> bool {
+        self.projects
+            .iter()
+            .filter(|record| record.id() == project)
+            .flat_map(|record| record.repositories())
+            .any(|code| code.host == Host::Github && code.repository.eq_ignore_ascii_case(repo))
     }
 
     /// Whether `named` is read as a source: some tracker of the records at its locator, in any

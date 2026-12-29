@@ -37,6 +37,7 @@ use mintswarm_config::test_fixtures::REPO_CONFIG;
 use mintswarm_core::mint::MintSource;
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
+use mintswarm_server::comment;
 use mintswarm_server::land::{self, FAILED, REFUSED};
 use mintswarm_server::records::RecordArgs;
 use support::{
@@ -932,8 +933,21 @@ async fn a_glossary_landing_on_a_source_trackers_repository_is_not_refused_by_it
     home.put_keeper();
     let repository = repository();
     let server = Responder::start().await;
+    // The setup names REPO both as the source tracker `upstream` and as a code repository, and
+    // is the records too, as the dogfood callers pass it.
+    let setup = source_setup_file(&home);
+    // The sources' resolution: a metadata token, then REPO's parent, no fork.
+    script_mint(&server, READ_TOKEN);
+    server.reply(
+        200,
+        serde_json::json!({"full_name": REPO, "fork": false}).to_string(),
+    );
     let request = land::Request {
-        setup: source_setup_file(&home),
+        records: RecordArgs {
+            config: None,
+            project_setup: Some(setup.clone()),
+        },
+        setup,
         issue: None,
         glossary: true,
         dry_run: true,
@@ -945,8 +959,54 @@ async fn a_glossary_landing_on_a_source_trackers_repository_is_not_refused_by_it
         "stderr {:?}",
         outcome.stderr
     );
-    // It got past the setup and the config: its first request reached GitHub.
-    assert!(!outcome.requests.is_empty(), "{:?}", outcome.summary());
+    // It got past the records, the setup and the config: the parent was read, and the landing's
+    // own reads followed.
+    let summary = outcome.summary();
+    assert!(
+        outcome
+            .requests
+            .iter()
+            .any(|request| request.method == "GET" && request.path == format!("/repos/{REPO}")),
+        "{summary:?}"
+    );
+    assert!(outcome.requests.len() > 3, "{summary:?}");
+}
+
+#[tokio::test]
+async fn a_source_trackers_repository_is_refused_by_the_records_outside_a_glossary_landing() {
+    let home = Home::new();
+    home.put_keeper();
+    let setup = source_setup_file(&home);
+    let body = home.path().join("body.md");
+    std::fs::write(&body, "A comment.\n").unwrap();
+    let server = Responder::start().await;
+    let request = comment::Request {
+        repo: REPO.to_owned(),
+        issue: 7,
+        body_file: body,
+        marker: None,
+        key: None,
+        external: false,
+        records: RecordArgs {
+            config: None,
+            project_setup: Some(setup),
+        },
+    };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let code = comment::run(
+        &request,
+        &source(&home, &server),
+        |_: &str| None::<OsString>,
+        home.key_env(),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    let stderr = String::from_utf8(stderr).unwrap();
+    assert_eq!(code, comment::REFUSED, "stderr {stderr:?}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("`upstream`"), "stderr {stderr:?}");
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
 }
 
 /// Glossary PR 7 citing the comment `cited` (`issues/7` or `pull/7`) of [`REPO`] as its source.
