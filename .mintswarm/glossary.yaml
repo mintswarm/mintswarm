@@ -4684,3 +4684,23 @@ terms:
     kind: "project"
     see: ["finding", "cap decision", "review cap"]
     refs: [".mintswarm/dogfood/github/README.md"]
+
+  - term: "manifest flow"
+    aliases: ["App manifest flow"]
+    definition: >-
+      GitHub's way of creating a GitHub App from a JSON manifest of its name, URLs, permissions
+      and events. A browser posts the manifest to GitHub, a person confirms the App, and GitHub
+      redirects with a one-use code that converts within an hour into the App's id, private key,
+      client secret and webhook secret.
+    kind: "domain"
+    see: ["envoy", "SecretStore"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "webhook secret"
+    definition: >-
+      The secret that signs a GitHub App's webhook deliveries, as the HMAC-SHA256 in the
+      X-Hub-Signature-256 header, which the control plane's receiver checks each delivery
+      against.
+    kind: "domain"
+    see: ["control plane"]
+    refs: ["docs/architecture/authentication.md"]
