@@ -52,10 +52,21 @@
 //! [`CATALOGUE_VERSION`](mintswarm_domain::facts::CATALOGUE_VERSION), and any record that is
 //! not exactly the encoding of the fact it decodes to, its ids and fact id included. An older
 //! record is compared with its fact's encoding at the record's own scope version.
+//!
+//! # The bytes
+//!
+//! A one-record request is also kept as its protobuf bytes, as the plane's facts table stores
+//! it. [`to_bytes`] gives the protobuf encoding of the request, without its signal; the reader
+//! knows the signal from where it keeps the bytes, and [`from_bytes`] and [`decode_bytes`] read
+//! them back under it. The SHA-256 of exactly those bytes, [`sha256`], is the record's
+//! identity: an exact copy gives the same digest, and a copy that differs in any field, its
+//! resource or its provenance included, gives another.
 
 use std::fmt;
 
-use mintswarm_domain::facts::Fact;
+use mintswarm_domain::facts::{Fact, Signal};
+use prost::Message as _;
+use sha2::{Digest as _, Sha256};
 
 use crate::opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest;
 use crate::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
@@ -99,6 +110,8 @@ pub enum Error {
     Ids(String),
     /// The record differs from the encoding of the fact it decodes to.
     Differs,
+    /// The bytes are not the protobuf encoding of an export request of their signal.
+    Protobuf(String),
 }
 
 impl fmt::Display for Error {
@@ -110,11 +123,50 @@ impl fmt::Display for Error {
             Error::Fact(detail) => write!(f, "the record is not a fact: {detail}"),
             Error::Ids(detail) => write!(f, "an id differs from the fact's: {detail}"),
             Error::Differs => f.write_str("the record is not the encoding of its fact"),
+            Error::Protobuf(detail) => write!(f, "not a protobuf export request: {detail}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Export {
+    /// The signal of the request's records: [`Signal::Span`] for traces, [`Signal::Log`] for
+    /// logs.
+    pub fn signal(&self) -> Signal {
+        match self {
+            Export::Traces(_) => Signal::Span,
+            Export::Logs(_) => Signal::Log,
+        }
+    }
+}
+
+/// The protobuf encoding of `export`'s request, without its signal.
+pub fn to_bytes(export: &Export) -> Vec<u8> {
+    match export {
+        Export::Traces(request) => request.encode_to_vec(),
+        Export::Logs(request) => request.encode_to_vec(),
+    }
+}
+
+/// The export request of `signal` whose protobuf encoding is `bytes`.
+pub fn from_bytes(signal: Signal, bytes: &[u8]) -> Result<Export, Error> {
+    let protobuf = |error: prost::DecodeError| Error::Protobuf(error.to_string());
+    Ok(match signal {
+        Signal::Span => Export::Traces(ExportTraceServiceRequest::decode(bytes).map_err(protobuf)?),
+        Signal::Log => Export::Logs(ExportLogsServiceRequest::decode(bytes).map_err(protobuf)?),
+    })
+}
+
+/// The fact the protobuf bytes `bytes` of a request of `signal` hold.
+pub fn decode_bytes(signal: Signal, bytes: &[u8]) -> Result<Fact, Error> {
+    decode(&from_bytes(signal, bytes)?)
+}
+
+/// The SHA-256 of `bytes`, a record's identity when they are its [`to_bytes`].
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
 
 /// The export request of `fact`, written by `origin`.
 pub fn encode(fact: &Fact, origin: &Origin) -> Result<Export, Error> {
