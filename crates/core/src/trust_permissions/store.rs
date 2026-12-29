@@ -96,7 +96,7 @@ pub(super) async fn upsert(
 }
 
 /// The stored name of `permission`.
-fn permission_name(permission: RepoRole) -> &'static str {
+pub(crate) fn permission_name(permission: RepoRole) -> &'static str {
     match permission {
         RepoRole::Admin => "admin",
         RepoRole::Maintain => "maintain",
@@ -107,19 +107,22 @@ fn permission_name(permission: RepoRole) -> &'static str {
     }
 }
 
-/// The permission a stored `name` names.
-fn permission_of(name: &str) -> Result<RepoRole, PermissionStoreError> {
-    Ok(match name {
+/// The permission a stored `name` names, `None` for a name [`permission_name`] never gives.
+pub(crate) fn permission_named(name: &str) -> Option<RepoRole> {
+    Some(match name {
         "admin" => RepoRole::Admin,
         "maintain" => RepoRole::Maintain,
         "write" => RepoRole::Write,
         "triage" => RepoRole::Triage,
         "read" => RepoRole::Read,
         "no_access" => RepoRole::NoAccess,
-        _ => {
-            return Err(PermissionStoreError::Corrupt {
-                column: "trust_permissions.permission",
-            });
-        }
+        _ => return None,
+    })
+}
+
+/// The permission a stored `name` names.
+fn permission_of(name: &str) -> Result<RepoRole, PermissionStoreError> {
+    permission_named(name).ok_or(PermissionStoreError::Corrupt {
+        column: "trust_permissions.permission",
     })
 }
