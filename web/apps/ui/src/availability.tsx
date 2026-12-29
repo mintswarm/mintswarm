@@ -238,15 +238,17 @@ export function AvailabilityProvider(props: AvailabilityProviderProps) {
 
 /**
  * The availability of `ref`: `initial` until an invalidation's refetch replaces it, and `initial`
- * again whenever `initial` changes in content. Only the content counts, so a caller may pass a new
- * array on each render. Outside an {@link AvailabilityProvider} it is `initial`.
+ * again whenever `ref` or the content of `initial` changes. Only the content counts, so a caller
+ * may pass a new ref or array on each render. Outside an {@link AvailabilityProvider} it is `initial`.
  */
 export function useAvailability(
   ref: ItemRef,
   initial: readonly ActionAvailabilityJson[],
 ): readonly ActionAvailabilityJson[] {
   const store = useContext(StoreContext);
-  const key = JSON.stringify(initial);
+  const { project, repository, kind, number } = ref;
+  // The ref is in the key, so a refetch for one item never shows for the next one.
+  const key = JSON.stringify([project, repository, kind, String(number), initial]);
   const current = useRef(key);
   useEffect(() => {
     current.current = key;
@@ -255,7 +257,6 @@ export function useAvailability(
     readonly key: string;
     readonly value: readonly ActionAvailabilityJson[];
   }>();
-  const { project, repository, kind, number } = ref;
   useEffect(() => {
     if (store === undefined) {
       return;

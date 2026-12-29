@@ -300,3 +300,31 @@ test("an item passing a new initial list on each render registers once and shows
   expect(stub.fetched()).toEqual([ISSUE_PATH]);
   expect(stub.subscriptions()).toHaveLength(1);
 });
+
+test("an item given a new ref with an equal initial list shows the initial list, not the old refetch", async () => {
+  const stub = stubFetch();
+  const { rerender } = render(
+    <AvailabilityProvider options={{ baseUrl: "", fetch: stub.fetch }} report={vi.fn()}>
+      <InlineItem item={ISSUE} />
+    </AvailabilityProvider>,
+  );
+  await opened(stub);
+  act(() => {
+    stub.send({
+      event: {
+        kind: "availability.item_changed",
+        subject: { repository: "a/b", itemKind: "ITEM_KIND_ISSUE", number: "7" },
+      },
+    });
+  });
+  await waitFor(() => {
+    expect(screen.getByTestId("inline").querySelector("a")?.textContent).toBe("Open on GitHub");
+  });
+
+  rerender(
+    <AvailabilityProvider options={{ baseUrl: "", fetch: stub.fetch }} report={vi.fn()}>
+      <InlineItem item={OTHER} />
+    </AvailabilityProvider>,
+  );
+  expect(screen.getByTestId("inline").innerHTML).toBe("");
+});
