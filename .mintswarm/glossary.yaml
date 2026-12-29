@@ -4448,9 +4448,9 @@ terms:
 
   - term: "source reference"
     definition: >-
-      A reference in a text the factory writes that GitHub would link to an item of a source
-      tracker: owner/repo#N or an issue or pull URL naming a source repository, or a bare #N or
-      GH-N where bare numbers resolve to a source.
+      A reference GitHub would link to an item of a source tracker, in any text whoever wrote
+      it: owner/repo#N or an issue or pull URL naming a source repository, or a bare #N or GH-N
+      where bare numbers resolve to a source.
     kind: "project"
     see: ["source tracker", "neutraliser"]
     refs: ["crates/domain/src/source_ref.rs"]
@@ -4463,3 +4463,37 @@ terms:
     kind: "project"
     see: ["source reference", "source tracker"]
     refs: ["crates/domain/src/source_ref.rs"]
+
+  - term: "source item"
+    definition: >-
+      An issue or pull request of a source tracker, which becomes work only through a tracking
+      item that names it.
+    kind: "project"
+    see: ["source tracker", "tracking item"]
+    refs: ["docs/architecture/project-trackers.md#roles-and-targets"]
+
+  - term: "tracking item"
+    definition: >-
+      An item of a tracking tracker, in particular one that names a source item as the origin of
+      its work.
+    kind: "project"
+    see: ["tracking tracker", "source item"]
+    refs: ["docs/architecture/project-trackers.md#roles-and-targets"]
+
+  - term: "Source line"
+    definition: >-
+      A line of a tracking item's body, outside code and HTML comments, that opens with the word
+      Source and a colon and whose value, in a code span or not, is exactly one source
+      reference, naming the source item the tracking item tracks.
+    kind: "project"
+    see: ["source reference", "tracking item", "item source"]
+    refs: ["docs/architecture/item-dag.md"]
+
+  - term: "item source"
+    definition: >-
+      The control plane's record, in its item_sources table, of a tracking item and a source
+      item the item names, added by reconcile in the transaction that writes the item's row and
+      never removed by a later body.
+    kind: "project"
+    see: ["work-item DAG", "source item", "tracking item"]
+    refs: ["docs/architecture/item-dag.md"]
