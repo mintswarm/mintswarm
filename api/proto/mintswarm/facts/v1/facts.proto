@@ -1,0 +1,115 @@
+syntax = "proto3";
+
+package mintswarm.facts.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "opentelemetry/proto/collector/logs/v1/logs_service.proto";
+import "opentelemetry/proto/collector/trace/v1/trace_service.proto";
+
+// The facts: the plane's pull feed of facts and its reports over them. The
+// plane pushes facts to no one; a consumer pulls them page by page.
+//
+// Adding RPCs, fields or enum values, or giving an absent message or value a
+// new meaning, is an additive change and stays in this package. A breaking
+// change gets a `v2/` package beside this one.
+//
+// Every RPC returns `UNAUTHENTICATED` and `PERMISSION_DENIED` as the watch
+// does, under its session rule, and `UNAVAILABLE` when the server is shutting
+// down or its database is unreachable.
+service FactsService {
+  // Returns one page of facts after a cursor, oldest first, in feed order:
+  // the order the plane stored them.
+  //
+  // Errors: `INVALID_ARGUMENT` for an `after` cursor that does not parse or a
+  // negative `limit`; `UNAUTHENTICATED`, `PERMISSION_DENIED` and
+  // `UNAVAILABLE` as for every RPC.
+  rpc ListFacts(ListFactsRequest) returns (ListFactsResponse) {
+    option (google.api.http) = {get: "/v1/facts"};
+  }
+
+  // Returns the report `mintswarm-runner tool metrics report` prints for the
+  // same facts, window, grouping and format.
+  //
+  // Errors: `INVALID_ARGUMENT` for a `window` that is not `FROM..TO` as the
+  // tool reads it, or for an unspecified `by` or `format`;
+  // `UNAUTHENTICATED`, `PERMISSION_DENIED` and `UNAVAILABLE` as for every RPC.
+  rpc GetReport(GetReportRequest) returns (GetReportResponse) {
+    option (google.api.http) = {get: "/v1/facts/report"};
+  }
+}
+
+// The request of `ListFacts`.
+message ListFactsRequest {
+  // The opaque cursor to read after, a `next` from an earlier page; empty
+  // reads from the oldest fact.
+  string after = 1;
+  // The most records to return: zero means the server's default, a larger
+  // value than the server's cap is capped, and a negative one is refused.
+  int32 limit = 2;
+}
+
+// One page of facts.
+message ListFactsResponse {
+  // The page's facts, oldest first, in feed order.
+  repeated FactRecord records = 1;
+  // The cursor to pass as `after` for the next page. Always set; it equals
+  // `after` on an empty page.
+  string next = 2;
+}
+
+// One fact, as the standard OTLP export request that holds it: one span or
+// one log record. Exactly one case is set.
+message FactRecord {
+  // The fact's OTLP export request.
+  oneof record {
+    // A fact recorded as a span: an export request holding one span.
+    opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest spans = 1;
+    // A fact recorded as a log record: an export request holding one log
+    // record.
+    opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest logs = 2;
+  }
+}
+
+// The request of `GetReport`.
+message GetReportRequest {
+  // The window, `FROM..TO`: two UTC dates `YYYY-MM-DD`, half-open, as
+  // `tool metrics report` reads it.
+  string window = 1;
+  // How the report groups its rows.
+  FactsReportGrouping by = 2;
+  // The report's format.
+  FactsReportFormat format = 3;
+  // The time the report's ages are counted at; when unset, the plane's clock.
+  google.protobuf.Timestamp at = 4;
+}
+
+// The report.
+message GetReportResponse {
+  // The report's text, byte for byte as the tool prints it.
+  string text = 1;
+}
+
+// How a report groups its rows, as the tool's `--by` takes it.
+enum FactsReportGrouping {
+  // Not set; never valid, and answered with `INVALID_ARGUMENT`.
+  FACTS_REPORT_GROUPING_UNSPECIFIED = 0;
+  // One row per item.
+  FACTS_REPORT_GROUPING_ITEM = 1;
+  // One row per stage.
+  FACTS_REPORT_GROUPING_STAGE = 2;
+  // One row per week.
+  FACTS_REPORT_GROUPING_WEEK = 3;
+}
+
+// A report's format, as the tool's `--format` takes it.
+enum FactsReportFormat {
+  // Not set; never valid, and answered with `INVALID_ARGUMENT`.
+  FACTS_REPORT_FORMAT_UNSPECIFIED = 0;
+  // Markdown.
+  FACTS_REPORT_FORMAT_MARKDOWN = 1;
+  // JSON Lines, one JSON object per line.
+  FACTS_REPORT_FORMAT_JSON_LINES = 2;
+  // CSV.
+  FACTS_REPORT_FORMAT_CSV = 3;
+}
