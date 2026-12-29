@@ -910,6 +910,55 @@ fn decode_upto(export: &Export, highest: u32) -> Result<Fact, Error> {
     }
 }
 
+/// One request per record of `export`, in request order: resources, then scopes, then
+/// records. Each keeps its record's resource and scope, with their schema URLs.
+pub(super) fn records(export: &Export) -> Vec<Export> {
+    match export {
+        Export::Traces(request) => request
+            .resource_spans
+            .iter()
+            .flat_map(|resource| {
+                resource.scope_spans.iter().flat_map(move |scope| {
+                    scope.spans.iter().map(move |span| {
+                        Export::Traces(ExportTraceServiceRequest {
+                            resource_spans: vec![ResourceSpans {
+                                resource: resource.resource.clone(),
+                                scope_spans: vec![ScopeSpans {
+                                    scope: scope.scope.clone(),
+                                    spans: vec![span.clone()],
+                                    schema_url: scope.schema_url.clone(),
+                                }],
+                                schema_url: resource.schema_url.clone(),
+                            }],
+                        })
+                    })
+                })
+            })
+            .collect(),
+        Export::Logs(request) => request
+            .resource_logs
+            .iter()
+            .flat_map(|resource| {
+                resource.scope_logs.iter().flat_map(move |scope| {
+                    scope.log_records.iter().map(move |record| {
+                        Export::Logs(ExportLogsServiceRequest {
+                            resource_logs: vec![ResourceLogs {
+                                resource: resource.resource.clone(),
+                                scope_logs: vec![ScopeLogs {
+                                    scope: scope.scope.clone(),
+                                    log_records: vec![record.clone()],
+                                    schema_url: scope.schema_url.clone(),
+                                }],
+                                schema_url: resource.schema_url.clone(),
+                            }],
+                        })
+                    })
+                })
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
