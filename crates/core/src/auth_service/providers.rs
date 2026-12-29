@@ -249,7 +249,7 @@ impl LoginProviders {
                             clock.clone(),
                         ))
                     }
-                    (ProviderKind::GitHub(_), None) => return None,
+                    (ProviderKind::GitHub(_), None) | (ProviderKind::Oidc(_), _) => return None,
                 };
                 Some((
                     id.clone(),
