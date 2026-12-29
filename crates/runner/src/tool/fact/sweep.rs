@@ -4,10 +4,10 @@
 //!
 //! `DATE` is `YYYY-MM-DD`, read as UTC midnight, or an RFC 3339 time. In order, the tool:
 //!
-//! 1. reads the journal once with [`mintswarm_proto::otlp::journal::read`] into an index: per run id the started record
-//!    `tool fact end` would take (the newest day file's last), and the set of run ids that
-//!    already have a `stage_run` span. Each skipped part is one `fact sweep: <path>: skipped
-//!    <reason>` line on stderr;
+//! 1. reads the journal once with [`mintswarm_proto::otlp::journal::read`] into an index: per
+//!    run id the started record `tool fact end` would take (the newest day file's last), and the
+//!    set of run ids that already have a `stage_run` span. Each skipped part is one `fact sweep:
+//!    <path>: skipped <reason>` line on stderr;
 //! 2. lists every `projects/*/*/subagents/agent-<id>.jsonl` under the transcript root
 //!    (`CLAUDE_CONFIG_DIR` when set and not empty, otherwise `$HOME/.claude`), the id taken from
 //!    the file name, and skips an id that is no agent id (ASCII letters, digits, `-` and `_`);

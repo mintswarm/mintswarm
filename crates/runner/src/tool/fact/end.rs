@@ -8,10 +8,10 @@
 //! 1. finds exactly one `projects/*/*/subagents/agent-<id>.jsonl` under `CLAUDE_CONFIG_DIR`
 //!    when it is set and not empty, otherwise under `$HOME/.claude`, and reads the
 //!    `agent-<id>.meta.json` beside it when present, for its `agentType` and `model`;
-//! 2. walks the journal with [`mintswarm_proto::otlp::journal::read`], newest day first, and stops at the first day
-//!    file holding a `stage_run_started` fact whose `mintswarm.run.id` is the id, taking that
-//!    file's last match. Each skipped part it meets is one `fact end: <path>: skipped <reason>`
-//!    line on stderr;
+//! 2. walks the journal with [`mintswarm_proto::otlp::journal::read`], newest day first, and
+//!    stops at the first day file holding a `stage_run_started` fact whose `mintswarm.run.id` is
+//!    the id, taking that file's last match. Each skipped part it meets is one `fact end: <path>:
+//!    skipped <reason>` line on stderr;
 //! 3. reads the outcome as a `StageResult` with [`read_record`], which ignores a key that names
 //!    no field, so a record an older saver wrote still reads;
 //! 4. reads `metrics.activity` from `.mintswarm/config.yaml` in the job's worktree, the
@@ -304,10 +304,14 @@ fn find_started(
                 skipped.reason
             );
         }
-        let last = day.into_facts().into_iter().rev().find_map(|fact| match fact {
-            Fact::StageRunStarted(log) if log.attributes.run.id == id => Some(log),
-            _ => None,
-        });
+        let last = day
+            .into_facts()
+            .into_iter()
+            .rev()
+            .find_map(|fact| match fact {
+                Fact::StageRunStarted(log) if log.attributes.run.id == id => Some(log),
+                _ => None,
+            });
         if last.is_some() {
             return Ok(last);
         }

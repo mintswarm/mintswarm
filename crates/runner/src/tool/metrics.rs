@@ -2,12 +2,13 @@
 //! md|jsonl|csv [--journal DIR]`: prints the metrics report of a window of the fact journal.
 //!
 //! It reads the journal, `--journal DIR` resolved against the working directory or else the
-//! journal directory of [`crate::journal::directory`], through [`mintswarm_proto::otlp::journal::read`], which
-//! decodes each line with the OTLP codec of `mintswarm-proto`. It reverses the reader's newest
-//! first order into write order, folds the facts with [`mintswarm_rules::metrics::fold`], builds
-//! the report with [`mintswarm_rules::metrics::report`] and prints it with
-//! [`mintswarm_rules::metrics::render`], at the time the clock gives. Every figure's definition
-//! is the rustdoc of [`mintswarm_rules::metrics`].
+//! journal directory of [`crate::journal::directory`], through
+//! [`mintswarm_proto::otlp::journal::read`], which decodes each line with the OTLP codec of
+//! `mintswarm-proto`. It reverses the reader's newest first order into write order, folds the
+//! facts with [`mintswarm_rules::metrics::fold`], builds the report with
+//! [`mintswarm_rules::metrics::report`] and prints it with [`mintswarm_rules::metrics::render`],
+//! at the time the clock gives. Every figure's definition is the rustdoc of
+//! [`mintswarm_rules::metrics`].
 //!
 //! It writes nothing: no journal line, no lock, no file. A line the reader skips is one
 //! `metrics report: ` line on stderr, and the report is still printed, exit 0. A missing or
