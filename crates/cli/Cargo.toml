@@ -23,12 +23,16 @@ mintswarm-proto = { path = "../proto" }
 prost = { workspace = true }
 # The answer as a `DynamicMessage`, written as ProtoJSON with default values.
 prost-reflect = { workspace = true, features = ["serde"] }
+# The no-echo token prompt of `login` (`termios`) and the host name it sends (`system`).
+rustix = { workspace = true, features = ["termios", "system"] }
 # `derive` for the config file.
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-# The current-thread runtime `main` runs each command on, and `time` for the call deadline.
-tokio = { workspace = true, features = ["rt", "time"] }
+# The current-thread runtime `main` runs each command on, `time` for the call deadline,
+# `sync` for the session read once per command, `process` and `io-util` for the keychain tools
+# and their stdin, and `signal` for Ctrl-C at the token prompt.
+tokio = { workspace = true, features = ["rt", "time", "sync", "process", "io-util", "signal"] }
 # Reads the config file.
 toml = { workspace = true }
 tonic = { workspace = true }
@@ -38,6 +42,8 @@ tonic-types = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# The pty, its termios and the SIGINT of the token prompt tests.
+rustix = { workspace = true, features = ["pty", "termios", "process"] }
 tempfile = { workspace = true }
 # The tests' stub `ObserveService` and `IntakeService` on loopback, and the built binary run as a child process.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process"] }
