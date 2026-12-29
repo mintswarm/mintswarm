@@ -521,6 +521,11 @@ pub mod test_fixtures {
     /// [`otlp::encode_line`]: crate::otlp::encode_line
     pub const JOURNAL_LINES: &str = include_str!("../tests/fixtures/otlp/journal.jsonl");
 
+    /// The 19 golden journal lines at catalogue version 1, as the codec wrote them before
+    /// version 2: kept so that tests prove lines of older versions keep decoding, and never
+    /// re-blessed.
+    pub const JOURNAL_V1_LINES: &str = include_str!("../tests/fixtures/otlp/journal-v1.jsonl");
+
     /// Where the glossary schema is committed, relative to the workspace root: the one file
     /// outside [`FRONTMATTER_SCHEMAS`] that a reference relative to that directory may reach, such
     /// as the glossary drift test's reference to its `$defs/Entry`.

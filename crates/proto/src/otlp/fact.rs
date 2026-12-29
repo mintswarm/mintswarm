@@ -963,11 +963,11 @@ pub(super) fn records(export: &Export) -> Vec<Export> {
 mod tests {
     use super::*;
     use crate::otlp::json;
-    use crate::test_fixtures::JOURNAL_LINES;
+    use crate::test_fixtures::JOURNAL_V1_LINES;
 
-    /// The golden lines with their requests.
+    /// The frozen version-1 lines with their requests.
     fn lines() -> Vec<(&'static str, Export)> {
-        JOURNAL_LINES
+        JOURNAL_V1_LINES
             .lines()
             .map(|line| (line, json::from_json(line).expect("a golden line reads")))
             .collect()
