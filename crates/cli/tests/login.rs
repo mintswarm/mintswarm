@@ -61,6 +61,10 @@ async fn github_login_shows_the_challenge_and_stores_the_session() {
     for shown in [USER_CODE, VERIFY_URL, DESCRIPTION] {
         assert!(text.contains(shown), "{shown} in {text}");
     }
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(SESSION_TOKEN), "the session token in {text}");
+    }
     let begin: Vec<(BeginLoginRequest, _)> = stub.requests("BeginLogin");
     assert_eq!(begin.len(), 1);
     assert_eq!(begin[0].0.client_kind, ClientKind::Cli as i32);
