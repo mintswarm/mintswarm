@@ -7,9 +7,10 @@
 //! request, and a record holding another marker posts as before without it; plain, `--key` and
 //! `--external` comments alike refuse, with no request, a repository their records name as a
 //! source, a run with neither `--config` nor `--project-setup`, and a `--config` whose store
-//! nobody listens on, and the binary refuses both options at once; and the base-ref
-//! reader returns a file's text at the commit it is given,
-//! never the worktree's, and lists the files under a directory at one.
+//! nobody listens on, and the binary refuses both options at once; a plain and a `--key` comment
+//! with a source tracker in the records send the body's source references neutralised, and a
+//! failed parent read sends nothing; and the base-ref reader returns a file's text at the commit
+//! it is given, never the worktree's, and lists the files under a directory at one.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -21,11 +22,14 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::LocationReader;
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError, KeeperLocations};
+use mintswarm_core::keeper_client::{KeeperError, KeeperLocations};
 use mintswarm_core::mint::MintSource;
+use mintswarm_core::tracker::handles::keeper_client_from_config;
+use mintswarm_core::tracker::sources::RecordSources;
 use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::Location;
+use mintswarm_domain::source_ref::{RepoLocator, SourceRefs, SourceRepo, Surface, neutralise};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
@@ -35,7 +39,7 @@ use mintswarm_server::records::RecordArgs;
 use support::{
     BEE_APP_ID, BEE_CLIENT, BEE_SLUG, Home, KEEPER_APP_ID, KEEPER_CLIENT, KEEPER_SLUG, NO_DATABASE,
     Named, assert_no_leak, binary, pem_body, private_key, put_plane_config, put_project_setup,
-    script_mint, windows,
+    put_project_setup_with, script_mint, windows,
 };
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
@@ -44,6 +48,10 @@ const REPO: &str = "octo/widgets";
 const COMMENTS_PATH: &str = "/repos/octo/widgets/issues/7/comments";
 const PREFIX: &str = "mintswarm-server comment: ";
 const TEXT: &str = "The maintainer asked for the smaller footprint.\n";
+/// The source tracker of [`Records::WithSource`].
+const SOURCE: &str = "upstream/widgets";
+/// A body naming [`SOURCE`] by reference and by URL.
+const SOURCED: &str = "See upstream/widgets#3 and https://github.com/upstream/widgets/issues/4.\n";
 
 fn keeper_login() -> String {
     format!("{KEEPER_SLUG}[bot]")
@@ -107,6 +115,9 @@ enum Records {
     Tracking,
     /// A project setup naming the repository as a source tracker.
     Source,
+    /// A project setup naming the repository as its tracking tracker and code repository, with
+    /// the source tracker [`SOURCE`].
+    WithSource,
     /// Neither record option.
     Neither,
     /// A plane config whose store nobody listens on.
@@ -152,6 +163,15 @@ async fn run(home: &Home, server: &Responder, case: &Case) -> Outcome {
     let records = match case.records {
         Records::Tracking => named(Named::Tracking),
         Records::Source => named(Named::Source),
+        Records::WithSource => RecordArgs {
+            config: None,
+            project_setup: Some(put_project_setup_with(
+                &home.path().join("with-source"),
+                case.repo,
+                &[case.repo],
+                &[SOURCE],
+            )),
+        },
         Records::Neither => RecordArgs::default(),
         Records::Unreachable => RecordArgs {
             config: Some(put_plane_config(home.path(), case.repo, NO_DATABASE)),
@@ -617,13 +637,15 @@ async fn the_reader_returns_the_file_at_the_given_commit() {
     server.reply(404, not_found);
     server.reply(404, not_found);
 
-    let keeper = KeeperClient::new(
+    let keeper = keeper_client_from_config(
         "octo",
         "widgets",
         &source(&home, &server, 1),
         |_: &str| None::<OsString>,
         home.key_env(),
+        &RecordSources::default(),
     )
+    .await
     .expect("the keeper client");
     let path = RepoPath(b"Cargo.toml".to_vec());
     let [a, b, c, d] = [A, B, C, D].map(|rev| RevId(rev.to_owned()));
@@ -892,13 +914,15 @@ async fn the_keeper_lists_the_files_under_a_directory_at_a_commit() {
     server.reply(404, r#"{"message": "Not Found"}"#);
     server.reply(404, r#"{"message": "Not Found"}"#);
 
-    let keeper = KeeperClient::new(
+    let keeper = keeper_client_from_config(
         "octo",
         "widgets",
         &source(&home, &server, 1),
         |_: &str| None::<OsString>,
         home.key_env(),
+        &RecordSources::default(),
     )
+    .await
     .expect("the keeper client");
     let location = |repository: &str| Location {
         host: Host::Github,
@@ -1040,4 +1064,89 @@ fn the_binary_refuses_both_record_options_at_once() {
             "{command}: {stderr:?}"
         );
     }
+}
+
+/// `text` as `neutralise` writes it on a comment of [`REPO`] with the source [`SOURCE`].
+fn neutralised(text: &str) -> String {
+    let locator = |text| RepoLocator::parse(text).expect("a locator");
+    let sources = SourceRefs::new(vec![SourceRepo {
+        locator: locator(SOURCE),
+        forks: Vec::new(),
+    }]);
+    neutralise(text, Surface::CommentText, &locator(REPO), &sources).into_string()
+}
+
+/// Scripts the sources' resolution: a metadata token for [`REPO`], then its read, no fork.
+fn script_parent_read(server: &Responder) {
+    script_mint(server, KEEPER_TOKEN);
+    server.reply(
+        200,
+        serde_json::json!({"full_name": REPO, "fork": false}).to_string(),
+    );
+}
+
+#[tokio::test]
+async fn a_comment_with_a_source_tracker_sends_its_source_references_neutralised() {
+    let home = Home::new();
+    home.put_keeper();
+    for (form, key) in [("plain", None), ("--key", Some("cla".to_owned()))] {
+        let server = Responder::start().await;
+        script_parent_read(&server);
+        let file = match &key {
+            None => SOURCED.to_owned(),
+            Some(_) => format!("{CLA_MARKER}\n{SOURCED}"),
+        };
+        if key.is_some() {
+            script_keyed_read(&server, &[comment_json(9322, "ada", "Hello.")]);
+        } else {
+            script_mint(&server, KEEPER_TOKEN);
+        }
+        server.reply(
+            201,
+            comment_json(9330, &keeper_login(), "posted").to_string(),
+        );
+        let case = Case {
+            body: SOURCED.to_owned(),
+            key,
+            records: Records::WithSource,
+            ..Case::default()
+        };
+        let outcome = run(&home, &server, &case).await;
+        assert_eq!(outcome.code, 0, "{form}: stderr {:?}", outcome.stderr);
+        assert_eq!(
+            outcome.requests[2].path, "/repos/octo/widgets",
+            "{form}: {:?}",
+            outcome.requests
+        );
+        let posted = creates(&outcome.requests);
+        assert_eq!(posted.len(), 1, "{form}: {:?}", outcome.requests);
+        let sent = json(&posted[0].body)["body"]
+            .as_str()
+            .expect("a body")
+            .to_owned();
+        assert_ne!(sent, file, "{form}: the source references went out");
+        assert_eq!(sent, neutralised(&file), "{form}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_parent_read_sends_nothing() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    script_mint(&server, KEEPER_TOKEN);
+    server.reply(404, r#"{"message": "Not Found"}"#);
+    let case = Case {
+        body: SOURCED.to_owned(),
+        records: Records::WithSource,
+        ..Case::default()
+    };
+    let outcome = run(&home, &server, &case).await;
+    assert_failed(&outcome, FAILED, "a failed parent read");
+    assert!(
+        creates(&outcome.requests).is_empty(),
+        "{:?}",
+        outcome.requests
+    );
+    assert_eq!(outcome.requests.len(), 3, "{:?}", outcome.requests);
 }

@@ -1397,6 +1397,7 @@ fn settings(world: &World, commands_since: Option<&str>) -> Settings {
             .with(Action::ApprovePr, world.approve_pr.clone())
             .with(Action::Merge, world.merge.clone()),
         commands_since: commands_since.map(str::to_owned),
+        sources: Default::default(),
     }
 }
 

@@ -38,6 +38,7 @@ use mintswarm_core::state_sync::store::MemoryCheckpoints;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeWrite};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
     AdmissionSettings, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, ProjectAdmission,
     ProjectSenders, Retention, Senders, WatchLog,
@@ -47,6 +48,7 @@ use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Json;
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CombinedStatus, Comment, Issue, IssueType, Kinds,
     Login, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
@@ -400,6 +402,7 @@ impl ProjectBuilder for FakeBuilder {
         &self,
         _: &str,
         _: &AdmissionSettings,
+        _: &ResolvedSources,
     ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
         Ok(Built {
             tracker: Arc::clone(&self.fake),
@@ -516,6 +519,10 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
+            sources: HashMap::from([(
+                project(),
+                Ok(ResolvedSources::fixture(SourceRefs::empty())),
+            )]),
             repositories: HashMap::from([(
                 project(),
                 Tracked {

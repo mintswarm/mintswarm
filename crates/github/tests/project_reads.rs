@@ -1,7 +1,8 @@
 //! The project probe's reads against a scripted local server answering with hand-written
 //! fixtures in the shape of GitHub's replies: a repository's `has_issues`, a 404 and a 403 told
 //! apart, an organisation's issue types and a repository's labels across two pages, the
-//! issues-readable list answered, refused or not found, and the permissions of each read.
+//! issues-readable list answered, refused or not found, a fork's parent, and the permissions of
+//! each read.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -126,6 +127,56 @@ async fn a_missing_and_a_forbidden_repository_are_different_errors() {
     assert_ne!(missing, forbidden);
 }
 
+/// The repository fixture as a fork of `parent`.
+fn fork_of(parent: Value) -> String {
+    let mut body: Value = serde_json::from_str(REPOSITORY).unwrap();
+    body["fork"] = Value::Bool(true);
+    body["parent"] = parent;
+    body.to_string()
+}
+
+#[tokio::test]
+async fn a_fork_reads_its_parent() {
+    let responder = Responder::start().await;
+    let parent =
+        serde_json::json!({"id": 4000, "name": "widgets", "full_name": "upstream/widgets"});
+    responder.reply(200, fork_of(parent));
+    assert_eq!(
+        reads(&responder).read_fork_parent(&token()).await,
+        Ok(Some("upstream/widgets".to_owned()))
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, REPOSITORY_PATH);
+}
+
+#[tokio::test]
+async fn a_repository_that_is_no_fork_has_no_parent() {
+    let responder = Responder::start().await;
+    responder.reply(200, repository(true));
+    assert_eq!(reads(&responder).read_fork_parent(&token()).await, Ok(None));
+}
+
+#[tokio::test]
+async fn a_parent_without_a_full_name_is_unexpected() {
+    let responder = Responder::start().await;
+    responder.reply(200, fork_of(serde_json::json!({"id": 4000})));
+    let read = reads(&responder).read_fork_parent(&token()).await;
+    assert!(
+        matches!(read, Err(ReadError::Unexpected { .. })),
+        "{read:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_parent_of_a_missing_repository_is_not_found() {
+    let responder = Responder::start().await;
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    let read = reads(&responder).read_fork_parent(&token()).await;
+    assert!(matches!(read, Err(ReadError::NotFound { .. })), "{read:?}");
+}
+
 #[tokio::test]
 async fn issue_types_are_read_across_two_pages() {
     let responder = Responder::start().await;
@@ -247,6 +298,18 @@ fn the_project_reads_ask_for_issues_and_metadata() {
     assert!(GitHubReads::project_permissions().is_read_only());
     assert_eq!(
         GitHubReads::project_permissions().outside(&plane_installation_permissions()),
+        None
+    );
+}
+
+#[test]
+fn the_fork_parent_read_asks_for_metadata_only() {
+    assert_eq!(
+        GitHubReads::fork_parent_permissions(),
+        Permissions::read(["metadata"])
+    );
+    assert_eq!(
+        GitHubReads::fork_parent_permissions().outside(&plane_installation_permissions()),
         None
     );
 }

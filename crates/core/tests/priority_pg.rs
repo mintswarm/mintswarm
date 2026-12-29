@@ -1081,7 +1081,16 @@ fn github(responder: &Responder) -> GitHubTracker<FixedTokens> {
             .expect("the test setup holds")
             .with_retry(once),
     };
-    GitHubTracker::new("acme", "widgets", FixedTokens, clients)
+    mintswarm_core::tracker::handles::github_tracker(
+        "acme",
+        "widgets",
+        FixedTokens,
+        clients,
+        &mintswarm_core::tracker::sources::ResolvedSources::fixture(
+            mintswarm_domain::source_ref::SourceRefs::empty(),
+        ),
+    )
+    .expect("a tracker")
 }
 
 /// Issue 7's field values: Priority `P1` under field id 202.

@@ -16,11 +16,12 @@ use std::time::Duration;
 use mintswarm_core::mint::MintSource;
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request as Sent, Responder};
+use mintswarm_server::records::RecordArgs;
 use mintswarm_server::tool::settle_threads::{self, FAILED, OPEN, REFUSED, Request};
 use serde_json::{Value, json};
 use support::{
     BEE_SLUG, Home, KEEPER_SLUG, assert_no_leak, binary, pem_body, private_key, script_mint,
-    windows,
+    tracking_records, windows,
 };
 
 const REPO: &str = "acme/widgets";
@@ -43,6 +44,7 @@ fn request(address: &[u64], review: &[u64]) -> Request {
         issue: ISSUE,
         address: address.to_vec(),
         review: review.to_vec(),
+        records: RecordArgs::default(),
     }
 }
 
@@ -84,6 +86,11 @@ async fn run(home: &Home, server: &Responder, request: &Request) -> Outcome {
             ..RetryPolicy::default()
         },
         tools: home.tools.clone(),
+    };
+    // Every run resolves the repository against records naming it as the tracking tracker.
+    let request = &Request {
+        records: tracking_records(home.path(), REPO),
+        ..request.clone()
     };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let code = settle_threads::run(

@@ -22,11 +22,14 @@
 //! When the rule asks for a report, the blocker note is posted through
 //! [`report::post_if_changed`]. Every evaluation gives one [`Outcome`] and one JSON line.
 
+use std::sync::Arc;
+
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, QUEUED, StateSettings, StatusMode, Trust,
 };
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef};
 use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{
     Comment, Comments, Dependency, Direction, Fields, IssueState, IssueType, Issues, LabelHistory,
     Links, Login, Statuses,
@@ -60,6 +63,9 @@ pub struct Settings {
     /// approvals and keeper evaluations neither judge nor answer a comment created before it,
     /// unless one of the plane's own logins wrote it. `None` counts every comment.
     pub commands_since: Option<String>,
+    /// The project's resolved sources, whose blockers the blocker note's key spells so that the
+    /// neutraliser leaves it unchanged.
+    pub sources: Arc<SourceRefs>,
 }
 
 impl Settings {
@@ -560,6 +566,7 @@ where
                 open: &open_listed,
                 unreadable,
                 value: &current,
+                sources: &settings.sources,
             };
             line.reported = report::post_if_changed(
                 tracker,

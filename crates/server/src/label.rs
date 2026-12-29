@@ -8,11 +8,12 @@
 use std::ffi::OsString;
 use std::io::Write;
 
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached.
@@ -48,6 +49,8 @@ pub struct Request {
     pub item: u64,
     /// The label's name.
     pub label: String,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `label add` or `label remove` did not finish.
@@ -56,13 +59,15 @@ enum LabelCommandError {
     #[error("--repo must be OWNER/NAME, not '{0}'")]
     Repo(String),
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperError),
 }
 
 impl LabelCommandError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Repo(_) => REFUSED,
+            Self::Repo(_) | Self::Records(_) => REFUSED,
             Self::Keeper(error) if error.before_request() => REFUSED,
             Self::Keeper(_) => FAILED,
         }
@@ -101,7 +106,11 @@ async fn label(
 ) -> Result<(), LabelCommandError> {
     let (owner, repo) =
         split_repo(&request.repo).ok_or_else(|| LabelCommandError::Repo(request.repo.clone()))?;
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<LabelCommandError>)?;
     let item = IssueNumber(request.item);
     match action {
         Action::Add => keeper.add_label(item, &request.label).await?,

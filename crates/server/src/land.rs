@@ -49,7 +49,9 @@
 //! `--repo`, a `Source:` that cites an issue's comment, or whose comment as read is not on the
 //! pull request it cites, is refused by the land operation's guard, exit 1 with nothing merged,
 //! since the source is read from the PR's body; a `Source:` on a pull request's comment that is
-//! there lands as before. No token is ever printed.
+//! there lands as before. The record options give `--glossary` such a `--repo`'s handle when the
+//! project's record also names it as a code repository, and refuse it otherwise. No token is ever
+//! printed.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -63,7 +65,7 @@ use mintswarm_core::keeper::judged::{
 };
 use mintswarm_core::keeper::land::{
     self, HeadBranch, KeeperTrackerError, LandError, Mode, Outcome, Request as LandRequest,
-    TrackerToken, closes, keeper_tracker,
+    TrackerToken, closes,
 };
 use mintswarm_core::keeper::landing_success::{OnWait, RestoreWait};
 use mintswarm_core::keeper::threads::Answered;
@@ -76,6 +78,7 @@ use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, TokenError};
 use tokio::sync::mpsc;
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached, or of an unusable input.
@@ -117,6 +120,8 @@ pub struct Request {
     pub retry_delay: f64,
     /// The git repository `--base` is read in.
     pub work_dir: PathBuf,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `tool land` did not finish.
@@ -167,6 +172,8 @@ enum CommandError {
         tracker: String,
     },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperTrackerError),
     #[error("cannot read .mintswarm/config.yaml at '{base}' in {}", dir.display())]
     ConfigAt { base: String, dir: PathBuf },
@@ -206,6 +213,7 @@ impl CommandError {
                 REFUSED
             }
             Self::Land(_) | Self::Write => FAILED,
+            Self::Keeper(KeeperTrackerError::Sources(_)) => FAILED,
             _ => REFUSED,
         }
     }
@@ -424,7 +432,20 @@ async fn act(
     let (setup, on_source) = repository_setup(request)?;
     let required_ci = setup.required_ci();
     let work_branch = setup.work_branch;
-    let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
+    // A glossary landing may be on a source tracker's repository that is also a code
+    // repository; every other landing keeps the records' source refusal.
+    let keeper = if request.glossary {
+        request
+            .records
+            .glossary_tracker(owner, name, source, lookup, key_env)
+            .await
+    } else {
+        request
+            .records
+            .keeper_tracker(owner, name, source, lookup, key_env)
+            .await
+    }
+    .map_err(HandleError::into_command::<CommandError>)?;
     let config = base_config(request)?;
     let merge_row = config.actions().get(Action::Merge);
     if !merge_row.apps.contains(&keeper.slug) {

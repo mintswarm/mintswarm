@@ -1320,7 +1320,16 @@ fn github(base: &str) -> GitHubTracker<OneToken> {
         reviews: ReviewWrites::new(base, owner, repo, limit()).expect("a client"),
         checks: CheckRunWrites::new(base, owner, repo, 1, limit()).expect("a client"),
     };
-    GitHubTracker::new(owner, repo, OneToken, clients)
+    mintswarm_core::tracker::handles::github_tracker(
+        owner,
+        repo,
+        OneToken,
+        clients,
+        &mintswarm_core::tracker::sources::ResolvedSources::fixture(
+            mintswarm_domain::source_ref::SourceRefs::empty(),
+        ),
+    )
+    .expect("a tracker")
 }
 
 /// Issue `number` as GitHub lists it: every tenth one blocked by `x/y#7`.

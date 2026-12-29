@@ -352,6 +352,8 @@ struct CloseIssueArgs {
     /// Close as not planned: the issue that replaced it
     #[arg(long, value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     superseded_by: Option<u64>,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `tool settle-threads` options.
@@ -372,6 +374,8 @@ struct SettleThreadsArgs {
     /// A review artefact of the issue, by number; the latest passing one accepts open disputes
     #[arg(long = "review-artefact", value_name = "N")]
     review_artefact: Vec<u64>,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `tool file-tickets` options.
@@ -396,6 +400,8 @@ struct FileTicketsArgs {
     /// The parent issue number
     #[arg(value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     issue: u64,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `tool land` options.
@@ -447,6 +453,8 @@ struct LandArgs {
     /// Seconds between reads of a pull request whose mergeability GitHub has not worked out
     #[arg(long, value_name = "SECONDS", default_value_t = 3.0)]
     retry_delay: f64,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `login-tokens` options.
@@ -648,6 +656,8 @@ struct ReclassifyCommon {
     /// The issue number
     #[arg(value_name = "N", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     issue: u64,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `reclassify split` options.
@@ -671,6 +681,7 @@ impl From<ReclassifyCommon> for reclassify::Common {
             setup: args.setup,
             base: args.base,
             issue: args.issue,
+            records: args.records,
         }
     }
 }
@@ -1023,6 +1034,8 @@ struct WorkflowRunsApproveArgs {
     /// The head whose waiting runs are approved, a full commit id
     #[arg(long, value_name = "COMMIT")]
     head: String,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `review` options.
@@ -1073,6 +1086,8 @@ struct ReviewPostArgs {
     /// The line texts, a texts JSON document whose indexes name findings
     #[arg(long, value_name = "FILE")]
     lines: Option<PathBuf>,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `pr snapshot` options.
@@ -1084,6 +1099,8 @@ struct PrSnapshotArgs {
     /// The pull request number
     #[arg(value_name = "PR", value_parser = RangedU64ValueParser::<u64>::new().range(1..))]
     pr: u64,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `label` options.
@@ -1119,6 +1136,8 @@ struct LabelItemArgs {
     /// The label's name
     #[arg(value_name = "LABEL")]
     label: String,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `check-run` options.
@@ -1159,6 +1178,8 @@ struct CheckRunArgs {
     /// `end_line`, `level` (`notice`, `warning` or `failure`), an optional `title` and `message`
     #[arg(long, value_name = "PATH")]
     annotations_file: Option<PathBuf>,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The states `check-run` can set, in snake case.
@@ -1224,6 +1245,8 @@ struct RequestReviewArgs {
     /// The commit CODEOWNERS is read at, a full commit id
     #[arg(long, value_name = "COMMIT")]
     base: String,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The markers `comment` can open a body with.
@@ -1446,6 +1469,7 @@ fn run_file_tickets(args: FileTicketsArgs) -> ExitCode {
         issue: args.issue,
         record_url: args.record_url,
         artefact: args.artefact,
+        records: args.records,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
@@ -1478,6 +1502,7 @@ fn run_close_issue(args: CloseIssueArgs) -> ExitCode {
         record_url: args.record_url,
         delivered_by: args.delivered_by,
         superseded_by: args.superseded_by,
+        records: args.records,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
@@ -1508,6 +1533,7 @@ fn run_settle_threads(args: SettleThreadsArgs) -> ExitCode {
         issue: args.issue,
         address: args.address_artefact,
         review: args.review_artefact,
+        records: args.records,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
@@ -1770,6 +1796,7 @@ fn run_land(args: LandArgs) -> ExitCode {
         dry_run: args.dry_run,
         retry_delay: args.retry_delay,
         work_dir: PathBuf::from("."),
+        records: args.records,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
@@ -1940,6 +1967,7 @@ fn run_request_review(args: RequestReviewArgs) -> ExitCode {
         repo: args.repo,
         pr: args.pr,
         base: args.base,
+        records: args.records,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),
@@ -2010,6 +2038,7 @@ fn run_pr_snapshot(args: PrSnapshotArgs) -> ExitCode {
     let request = pr::Request {
         repo: args.repo,
         pr: args.pr,
+        records: args.records,
     };
     let code = runtime.block_on(pr::run(
         &request,
@@ -2036,6 +2065,7 @@ fn run_pr_state(action: pr::Action, args: PrSnapshotArgs) -> ExitCode {
     let request = pr::Request {
         repo: args.repo,
         pr: args.pr,
+        records: args.records,
     };
     let code = runtime.block_on(pr::run_state(
         action,
@@ -2060,6 +2090,7 @@ fn run_workflow_runs_approve(args: WorkflowRunsApproveArgs) -> ExitCode {
         repo: args.repo,
         pr: args.pr,
         head: args.head,
+        records: args.records,
     };
     let code = runtime.block_on(workflow_runs::run(
         &request,
@@ -2089,6 +2120,7 @@ fn run_review_post(args: ReviewPostArgs) -> ExitCode {
         review: args.review,
         body_file: args.body_file,
         lines: args.lines,
+        records: args.records,
     };
     let code = runtime.block_on(review::run(
         &request,
@@ -2120,6 +2152,7 @@ fn run_label(action: LabelAction) -> ExitCode {
         repo: args.repo,
         item: args.item,
         label: args.label,
+        records: args.records,
     };
     let code = runtime.block_on(label::run(
         action,
@@ -2151,6 +2184,7 @@ fn run_check_run(args: CheckRunArgs) -> ExitCode {
         external_id: args.external_id,
         details_url: args.details_url,
         annotations_file: args.annotations_file,
+        records: args.records,
     };
     let code = runtime.block_on(check_run::run(
         &request,

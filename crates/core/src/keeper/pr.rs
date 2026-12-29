@@ -29,6 +29,7 @@ use mintswarm_domain::cla::{LabelEvent, LabelEventKind, PrSnapshot};
 use mintswarm_domain::data_kinds::{CommentRefData, WorkflowRun, WorkflowRunsData};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::source_ref::Surface;
 use mintswarm_domain::tracker::{Comment, Login, PullDetail};
 use mintswarm_github::{
     CheckRunContent, CheckRunState, CheckRunWrite, CheckRunWrites, CompareStatus, Comparison,
@@ -394,7 +395,9 @@ impl KeeperClient {
     /// edited in place, or left when its body is equal (CRLF read as LF, trailing whitespace
     /// trimmed); with no such comment, the body is posted through
     /// [`post_comment`](KeeperClient::post_comment). Without `key`, the text is posted through
-    /// [`post_comment`](KeeperClient::post_comment) as it is.
+    /// [`post_comment`](KeeperClient::post_comment) as it is. The body is neutralised on the
+    /// comment surface before it is compared with the existing comment, so an unchanged
+    /// neutralised body writes nothing.
     pub async fn post_pr_comment(
         &self,
         pr: IssueNumber,
@@ -410,6 +413,7 @@ impl KeeperClient {
         if external {
             marker_guard(&body, marker.as_deref())?;
         }
+        let body = self.landing.text(&body, Surface::CommentText);
         let Some(marker) = marker else {
             return comment_ref(self.post_comment(IssueNumber(pr.0), &body).await?);
         };

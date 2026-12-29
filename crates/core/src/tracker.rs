@@ -7,6 +7,7 @@ pub mod github;
 pub mod handles;
 #[cfg(test)]
 mod handles_test;
+pub mod sources;
 
 use std::future::Future;
 use std::time::Duration;
