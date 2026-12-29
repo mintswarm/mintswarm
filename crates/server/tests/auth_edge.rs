@@ -442,10 +442,11 @@ async fn the_start_refuses_a_foreign_return_to_and_redirects_to_github_on_the_pu
         Some("https://plane.example.test:8443/auth/github/callback")
     );
     let cookie = reply
-        .set_cookie("__Secure-mintswarm_pre_session")
-        .expect("the prefixed pre-session cookie on an https origin");
+        .set_cookie("__Host-mintswarm_pre_session")
+        .expect("the host-prefixed pre-session cookie on an https origin");
+    assert!(!cookie.contains("Domain="), "{cookie}");
     for attribute in [
-        "Path=/auth/",
+        "Path=/;",
         "Max-Age=600",
         "HttpOnly",
         "Secure",
@@ -492,6 +493,10 @@ async fn a_refused_callback_changes_no_session() {
             vec![world.pre_cookie(&cookie)],
         ),
         (callback(&state), vec![doubled]),
+        (
+            callback(&state),
+            vec![("cookie", format!("__Secure-mintswarm_pre_session={cookie}"))],
+        ),
     ];
     for (path, headers) in refused {
         let reply = world.edge_get(&path, &headers).await;
@@ -537,7 +542,7 @@ async fn a_successful_callback_sets_the_session_cookie_and_returns_to_the_stored
         .set_cookie(world.names.pre_session)
         .expect("the pre-session cookie is cleared");
     assert!(cleared.contains("Max-Age=0"), "{cleared}");
-    assert!(cleared.contains("Path=/auth/"), "{cleared}");
+    assert!(cleared.contains("Path=/;"), "{cleared}");
     let session = reply
         .set_cookie("__Host-mintswarm_session")
         .expect("the host-prefixed session cookie on an https origin");
@@ -875,10 +880,10 @@ async fn a_loopback_plane_without_a_client_secret_signs_in_through_the_device_po
     let (reply, cookie, state) = world.start("/items/1").await;
     assert_eq!(state, None);
     assert_eq!(reply.location(), "http://127.0.0.1:8787/items/1");
-    assert!(
-        reply.set_cookie("mintswarm_pre_session").is_some(),
-        "the unprefixed name on a loopback http origin: {reply:?}"
-    );
+    let pre_session = reply
+        .set_cookie("mintswarm_pre_session")
+        .expect("the unprefixed name on a loopback http origin");
+    assert!(pre_session.contains("Path=/;"), "{pre_session}");
     assert_eq!(world.github.requests()[0].path, "/login/device/code");
 
     let csrf = (CSRF, "1".to_owned());
