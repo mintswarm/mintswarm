@@ -5,6 +5,7 @@ import { Code, ConnectError, type ConnectRouter } from "@connectrpc/connect";
 import { connectNodeAdapter } from "@connectrpc/connect-node";
 import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
 import { AuthService } from "@gen/mintswarm/auth/v1/auth_pb";
+import { ActionKind, ActionRefusalSchema } from "@gen/mintswarm/auth/v1/availability_pb";
 import { ControlService } from "@gen/mintswarm/control/v1/control_pb";
 import { IntakeService } from "@gen/mintswarm/control/v1/intake_pb";
 import { ObserveService } from "@gen/mintswarm/control/v1/observe_pb";
@@ -18,7 +19,9 @@ export type Method =
   | keyof typeof WatchService.method
   | "listProviders"
   | "beginLogin"
-  | "pollDeviceLogin";
+  | "pollDeviceLogin"
+  | "beginLink"
+  | "pollDeviceLink";
 
 /** A scripted answer to one method: a value, or an error the fake answers with. */
 export type Answer = { readonly value: Message } | { readonly error: ConnectError };
@@ -44,11 +47,28 @@ export function planeError(code: Code, reason: string, message: string): Connect
 }
 
 /**
+ * A refused write as the plane sends it: `code`, `PERMISSION_DENIED` unless set, with an
+ * `ErrorInfo` whose reason is `ACTION_REFUSED` and an `ActionRefusal` detail of a comment naming
+ * `url`.
+ */
+export function actionRefused(
+  url: string,
+  message: string,
+  code: Code = Code.PermissionDenied,
+): ConnectError {
+  return new ConnectError(message, code, undefined, [
+    { desc: ErrorInfoSchema, value: { reason: "ACTION_REFUSED", domain: "mintswarm.dev" } },
+    { desc: ActionRefusalSchema, value: { action: ActionKind.COMMENT, url } },
+  ]);
+}
+
+/**
  * A scripted plane, `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the
- * login RPCs of `AuthService` (`ListProviders`, `BeginLogin` and `PollDeviceLogin`) on one loopback
- * port, served with `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method
- * with the next answer queued for it, else its standing answer, else an empty response, and records
- * every call with its request, client header and authorization header.
+ * login and link RPCs of `AuthService` (`ListProviders`, `BeginLogin`, `PollDeviceLogin`,
+ * `BeginLink` and `PollDeviceLink`) on one loopback port, served with `connectNodeAdapter` (gRPC)
+ * over `node:http2`. It answers each method with the next answer queued for it, else its standing
+ * answer, else an empty response, and records every call with its request, client header and
+ * authorization header.
  */
 export class FakeObserve {
   /** The calls received since the last `reset`. */
@@ -218,6 +238,10 @@ export class FakeObserve {
         this.answer("beginLogin", request, context.requestHeader, auth.beginLogin.output),
       pollDeviceLogin: (request, context) =>
         this.answer("pollDeviceLogin", request, context.requestHeader, auth.pollDeviceLogin.output),
+      beginLink: (request, context) =>
+        this.answer("beginLink", request, context.requestHeader, auth.beginLink.output),
+      pollDeviceLink: (request, context) =>
+        this.answer("pollDeviceLink", request, context.requestHeader, auth.pollDeviceLink.output),
     });
     const intake = IntakeService.method;
     router.service(IntakeService, {

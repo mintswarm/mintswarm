@@ -92,7 +92,8 @@ fn settings() -> AdmissionSettings {
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId(COMMIT.to_owned()),
+        settings_commit: RevId(COMMIT.to_owned()),
+        definitions_commit: RevId(COMMIT.to_owned()),
         short_title: None,
     }
 }

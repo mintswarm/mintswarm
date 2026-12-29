@@ -654,6 +654,72 @@ async fn a_stored_or_duplicate_delivery_of_a_routed_project_is_handed_off() {
     );
 }
 
+/// A `push` body moving `main` of `repository`.
+fn push_on(repository: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "ref": "refs/heads/main",
+        "sender": { "login": "alice", "type": "User" },
+        "repository": { "full_name": repository },
+    }))
+    .expect("the body serialises")
+}
+
+#[tokio::test]
+async fn a_stored_push_of_a_routed_project_reaches_the_settings_push_hook() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let pushed: Handed = Arc::default();
+    let record = Arc::clone(&pushed);
+    let ingest = widgets_ingest(&store).with_settings_pushes(Arc::new(
+        move |project, delivery: &Normalised| {
+            record.lock().unwrap_or_else(PoisonError::into_inner).push((
+                project.0.clone(),
+                match &delivery.event.body {
+                    Some(watch_event::Body::GithubWebhook(webhook)) => webhook.delivery.clone(),
+                    _ => String::new(),
+                },
+                delivery.payload.clone(),
+            ));
+        },
+    ));
+    let push = push_on("acme/settings");
+    ingest
+        .ingest("d-1", "push", push.clone(), SystemTime::now(), None)
+        .await
+        .expect("the push is stored");
+    ingest
+        .ingest(
+            "d-2",
+            "issues",
+            body_on("acme/settings", "alice"),
+            SystemTime::now(),
+            None,
+        )
+        .await
+        .expect("the delivery is stored");
+    let unrouted = ingest
+        .ingest(
+            "d-3",
+            "push",
+            push_on("acme/unknown"),
+            SystemTime::now(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(unrouted, Err(IngestError::Unrouted { .. })),
+        "{unrouted:?}"
+    );
+    let pushed = pushed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        pushed,
+        [(widgets().id().0.clone(), "d-1".to_owned(), push)],
+        "only the routed push reaches the hook, once"
+    );
+}
+
 #[tokio::test]
 async fn an_unrouted_unaddressed_or_failed_delivery_is_not_handed_off() {
     let store = Arc::new(MemoryWatchLog::new());

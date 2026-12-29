@@ -57,7 +57,8 @@ fn settings(pattern: Option<&str>) -> AdmissionSettings {
         actions: ActionTable::default(),
         components: pattern.map(|pattern| ComponentLabels::parse(pattern).expect("a pattern")),
         component_names: BTreeSet::from(["core".to_owned(), "docs".to_owned()]),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }
 

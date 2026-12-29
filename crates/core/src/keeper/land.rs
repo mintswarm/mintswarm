@@ -152,7 +152,11 @@ pub enum Mode<'a> {
         review: &'a [u64],
     },
     /// A glossary PR, landing on the source it cites.
-    Glossary,
+    Glossary {
+        /// Whether the source may be a comment on an issue: false when the repository is a
+        /// source tracker's locator, whose issues are never an approval.
+        issue_sources: bool,
+    },
 }
 
 /// What [`land`] is asked to do.
@@ -344,7 +348,7 @@ pub(super) async fn settled_from<T: Reviews>(
 fn check_head(request: &Request<'_>, pull: &PullDetail, reasons: &mut Reasons) {
     let prefix = match request.mode {
         Mode::Issue { .. } => BRANCH_PREFIX,
-        Mode::Glossary => GLOSSARY_BRANCH_PREFIX,
+        Mode::Glossary { .. } => GLOSSARY_BRANCH_PREFIX,
     };
     check_pull(request.repo, request.base, pull, prefix, reasons);
     if &pull.head != request.sha {
@@ -396,7 +400,7 @@ async fn check_rest<T: LandTracker>(
     steer: Steer<'_>,
     reasons: &mut Reasons,
 ) -> Result<Vec<CheckRun>, T::Error> {
-    let glossary = matches!(request.mode, Mode::Glossary);
+    let glossary = matches!(request.mode, Mode::Glossary { .. });
     let runs = tracker.read_check_runs(request.sha.clone()).await?;
     let suites = tracker.read_check_suites(request.sha.clone()).await?;
     check_runs(
@@ -458,9 +462,14 @@ async fn check_glossary<T: LandTracker>(
     reasons: &mut Reasons,
 ) -> Result<(), T::Error> {
     glossary::check_opening(pull, request.bee, files, reasons);
-    let Some(id) = glossary::source_id(pull, request.repo, reasons) else {
+    let issue_sources = match request.mode {
+        Mode::Glossary { issue_sources } => issue_sources,
+        Mode::Issue { .. } => true,
+    };
+    let Some(cited) = glossary::source_id(pull, request.repo, issue_sources, reasons) else {
         return Ok(());
     };
+    let id = cited.id;
     let Ok(Some(comment)) = tracker.read_comment(id).await else {
         reasons.refuse(
             Reason::SourceUnreadable,
@@ -468,6 +477,9 @@ async fn check_glossary<T: LandTracker>(
         );
         return Ok(());
     };
+    if !issue_sources && !glossary::check_on_pull(request.repo, cited, &comment, reasons) {
+        return Ok(());
+    }
     let kind = glossary::source_kind(&comment, request.keeper);
     let role = match &kind {
         SourceKind::Person(login) => Some(tracker.read_permission(login.clone()).await.ok()),
@@ -541,7 +553,7 @@ where
     let landing = match request.mode {
         Mode::Issue { .. } => is_pipeline_pull(&pull, std::slice::from_ref(request.bee))
             .then(|| landing_success::before(&runs, request.keeper)),
-        Mode::Glossary => None,
+        Mode::Glossary { .. } => None,
     };
     report.outcome = merge(tracker, tokens, request, &pull.title, landing).await?;
     Ok(report)

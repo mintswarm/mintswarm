@@ -569,7 +569,8 @@ fn settings() -> AdmissionSettings {
             .with(Action::ApproveDecomposition, owner),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }
 

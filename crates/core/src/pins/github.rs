@@ -1,5 +1,6 @@
 //! [`GitHubPinHost`]: the [`PinHost`] on GitHub, reading as the App whose installation tokens it
-//! mints, as [`GitHubTrustSource`](crate::watch::GitHubTrustSource) reads.
+//! mints; the keeper's is the host a [`LocationTrustSource`](crate::watch::LocationTrustSource)
+//! reads through.
 //!
 //! It keeps one [`GitHubReads`] per repository, built at its first read with no issue types and no
 //! trusted authors, so a rate limit's pause holds for every later read of the repository. For each

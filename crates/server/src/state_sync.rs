@@ -25,7 +25,10 @@
 //!   and a reconcile-only hand-off, and is not swept, as does a project whose sources were not
 //!   resolved ([`ProjectSources`]), with one `sources_off` line. Either hand-off is given the project's
 //!   GitHub code repositories ([`StateSync::with_code_repositories`]), whose pull requests'
-//!   deliveries plan `reconcile_pull`. Approvals and the keeper are on: the hand-off reduces
+//!   deliveries plan `reconcile_pull`. The full hand-off is also given the locators of the
+//!   project's GitHub source trackers ([`StateSync::with_source_repositories`]), so a delivery
+//!   on a source tracker's item plans no pick-up and no approvals cause; the reconcile-only
+//!   hand-off plans neither anyway. Approvals and the keeper are on: the hand-off reduces
 //!   deliveries for them ([`StateSync::with_approvals`]), the evaluators judge approval commands
 //!   ([`Evaluator::with_approvals`]), reading an unowned issue's root code owners at the work
 //!   branch's head ([`Evaluator::with_work_branch`]), and evaluate each pull request against
@@ -98,7 +101,7 @@ use mintswarm_core::watch::{
 use mintswarm_domain::hosting::{Host, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, ProjectId, TrackerKey};
 use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
-use mintswarm_domain::project::{ProjectRecord, Tracker};
+use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, FieldHistory,
     Fields, Issues, LabelHistory, Links, Login, Reactions, Statuses, TrackerBase,
@@ -629,7 +632,8 @@ pub async fn load_projects_after<P, S>(
 /// entry, sweep (over its code repositories), commit entry and swept entry in the tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
 /// keeper's skipped poster with the built bee logins, and a `skipped_poster_off` line when there
 /// are none, and the keeper's plane events appended through [`Tables::plane_events`] when it is
-/// set) and hand-off (approvals on), and reports a `loaded` [`Report::StateSync`] line; without it, it
+/// set) and hand-off (approvals on, given the project's GitHub source trackers' locators, whose
+/// items' deliveries plan no pick-up and no approvals cause), and reports a `loaded` [`Report::StateSync`] line; without it, it
 /// reports one `off` line and sets a reconcile-only hand-off ([`StateSync::reconcile_only`]),
 /// and its sweep plans no `evaluate`. Either hand-off plans `reconcile_pull` for the pull
 /// requests of its code repositories. Either way it plans the start sweep with [`plan_sweep`],
@@ -839,7 +843,8 @@ pub async fn load_projects<P>(
                 built.keeper,
             )
             .with_approvals()
-            .with_code_repositories(code_repositories.clone()),
+            .with_code_repositories(code_repositories.clone())
+            .with_source_repositories(source_repositories(trackers)),
         );
         report(&Report::StateSync {
             project: project.0.clone(),
@@ -848,6 +853,15 @@ pub async fn load_projects<P>(
         });
         start_sweep(&setup, &project, &report).await;
     }
+}
+
+/// The locators of the GitHub trackers among `trackers` whose role is source, `owner/name`.
+fn source_repositories(trackers: &[Tracker]) -> Vec<String> {
+    trackers
+        .iter()
+        .filter(|tracker| tracker.role == TrackerRole::Source && tracker.kind == Host::Github)
+        .map(|tracker| tracker.locator.clone())
+        .collect()
 }
 
 /// Plans the start sweep of `project` with [`plan_sweep`], marking the project on the relay

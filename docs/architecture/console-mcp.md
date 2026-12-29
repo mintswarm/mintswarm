@@ -1,12 +1,13 @@
 # Console MCP
 
-The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory and drafts and files tickets. Its tools make calls to the plane at the address in `MSW_PLANE_URL`, to the [Control API](control-api.md) and to the watch, `mintswarm.watch.v1`, which the plane serves beside it at the same address; it reads no database and no tracker of its own. An observe tool and a ticket read make one call; a directive tool or a ticket write may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. It signs in to the plane with its [login tool](#login), through the device flow of the [authentication](authentication.md) `AuthService`, and sends the mintswarm session it holds with every call. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s, and the ticket calls are [#1653](https://github.com/mintswarm/mintswarm/issues/1653)'s.
+The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory and drafts and files tickets. Its tools make calls to the plane at the address in `MSW_PLANE_URL`, to the [Control API](control-api.md) and to the watch, `mintswarm.watch.v1`, which the plane serves beside it at the same address; it reads no database and no tracker of its own. An observe tool and a ticket read make one call; a directive tool or a ticket write may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. It signs in to the plane with its [login tool](#login), through the device flow of the [authentication](authentication.md) `AuthService`, and sends the mintswarm session it holds with every call; its [link tool](#link) links that identity to a GitHub account through the same service. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s, and the ticket calls are [#1653](https://github.com/mintswarm/mintswarm/issues/1653)'s.
 
 ## Where it lives
 
 - [`mcp/packages/console-mcp/src/main.ts`](../../mcp/packages/console-mcp/src/main.ts): the launch, which gathers the process's values, composes the server with `startConsole`, connects it on stdio and starts the leases.
 - [`mcp/packages/console-mcp/src/plane.ts`](../../mcp/packages/console-mcp/src/plane.ts): `planeUrl`, the address check; `SignIn`, which owns the token store and the current session token; and `createClients`, the `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and `AuthService` clients over one gRPC transport, whose `bearer` interceptor sends the session and answers its refusal.
 - [`mcp/packages/console-mcp/src/login.ts`](../../mcp/packages/console-mcp/src/login.ts): the `login` tool, which begins a device-flow login and polls it with the handle it holds.
+- [`mcp/packages/console-mcp/src/link.ts`](../../mcp/packages/console-mcp/src/link.ts): the `link` tool, which begins a device-flow GitHub link and polls it with the handle it holds.
 - [`mcp/packages/console-mcp/src/token-store.ts`](../../mcp/packages/console-mcp/src/token-store.ts): the token store, in the OS keychain or a 0600 file, keyed by plane origin.
 - [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the observe tool table and `inputSchema`, which derives each tool's input schema from its request message; `tail_events` and `get_event` have their own schemas.
 - [`mcp/packages/console-mcp/src/directives.ts`](../../mcp/packages/console-mcp/src/directives.ts): the directive tools, with their own schemas, retries and reports.
@@ -15,8 +16,8 @@ The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a per
 - [`mcp/packages/console-mcp/src/identity.ts`](../../mcp/packages/console-mcp/src/identity.ts): the parent-process read, the UUIDv7 session id and `SessionRecord`, the identity record.
 - [`mcp/packages/console-mcp/src/limits.ts`](../../mcp/packages/console-mcp/src/limits.ts): the runner binary lookup, the `tool wall-clock` read and the stage table.
 - [`mcp/packages/console-mcp/src/server.ts`](../../mcp/packages/console-mcp/src/server.ts): `startConsole`, which composes the record, the leases and the server, with its own `tools/list` and `tools/call` handlers.
-- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, `errorLine`, the one line a failed call answers with, `LOGIN_HINT`, which an `UNAUTHENTICATED` line ends with, and `isUnavailable`, the test of an `UNAVAILABLE` failure the retries share.
-- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the login RPCs of a fake `AuthService` on one loopback port, with a hand-driven scheduler, a fake `mintswarm-runner`, fake `security` and `secret-tool` and a recording token store, and through the bundle.
+- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, `errorLine`, the one line a failed call answers with, `LOGIN_HINT`, which an `UNAUTHENTICATED` line ends with, `fallbackUrl`, the fallback URL of a refused write, and `isUnavailable`, the test of an `UNAVAILABLE` failure the retries share.
+- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the login and link RPCs of a fake `AuthService` on one loopback port, with a hand-driven scheduler, a fake `mintswarm-runner`, fake `security` and `secret-tool` and a recording token store, and through the bundle.
 
 The clients are generated from [`api/proto/mintswarm/control/v1`](../../api/proto/mintswarm/control/v1), [`api/proto/mintswarm/watch/v1`](../../api/proto/mintswarm/watch/v1), [`api/proto/mintswarm/auth/v1/auth.proto`](../../api/proto/mintswarm/auth/v1/auth.proto) and their imports by `mcp/scripts/generate.mjs`, into `build/gen/es/`. Every call carries the header `x-mintswarm-client: console-mcp`, and `authorization: Bearer <token>` while the console MCP holds a session token; none sets a deadline.
 
@@ -57,6 +58,15 @@ Each tool makes exactly one call: those in the table an `ObserveService` call, `
 | `list_review_log` | `ListReviewLog` | one page of a project's [review log](control-api.md#the-review-log): its review rounds, gate rounds and cap decisions, with findings and gates in the full view |
 
 Paging, filtering and each field's meaning are the RPC's own; [`observe.proto`](../../api/proto/mintswarm/control/v1/observe.proto) describes them.
+
+Each item and pull request that `list_items`, `get_item`, `list_pulls` and `get_pull` answer carries `availability` as the plane returned it, the `ActionAvailability` of each action a person can take on it ([Availability](control-api.md#rules)), with no change. The four tools' descriptions tell the agent what its values mean:
+
+- `AVAILABILITY_STATE_ACT`: the plane performs the action as the person;
+- `AVAILABILITY_STATE_CONFIRM`: a fresh sign-in is needed first;
+- `AVAILABILITY_STATE_OPEN_ON_GITHUB`: the person performs it on GitHub at `url`, the fallback URL;
+- `AVAILABILITY_STATE_HIDDEN`: not offered, as for a non-interactive session.
+
+`reason` comes with `open_on_github` and `hidden`, and `url`, the fallback URL, only with `open_on_github`; `act` and `confirm` carry neither, so both are left out of their entries. An absent `availability` is an empty list, which means that availability was not evaluated, as for a signed-out session, not that nothing is offered.
 
 ### Tailing events
 
@@ -166,6 +176,14 @@ A refused token leaves the store only where an entry still holds it, as far as o
 
 The keychain lookup and delete, and the file's read-modify-write, are not atomic across processes, and no lock guards them. Another console MCP's write that lands inside a removal or a file update can be lost, which costs that process a new login; no token is ever exposed.
 
+## Link
+
+`link` links the signed-in mintswarm identity to a GitHub account through `AuthService.BeginLink` and `AuthService.PollDeviceLink`, the device flow of [the GitHub link](authentication.md#the-github-link); the person signs in with [`login`](#login) first. It takes no arguments.
+
+- **Begin.** With no flow held, a call makes one `BeginLink` with `client_kind` `CLIENT_KIND_CONSOLE_MCP` and the host's name. A `device` answer is held and answered `{ "state": "started", "user_code", "verification_url", "interval_seconds", "expires_at" }`, built field by field, never with the handle; the tool's description tells the agent to relay the code and the URL to the person word for word. A link challenge carries no request description, so none is answered; a `description` the plane sends is added, to relay too. A `redirect` answer is refused: the console MCP links only with the device flow. A `device` answer without a handle is refused too, and no flow is held.
+- **Poll.** While a flow is held and has not passed its `expires_at`, a call makes one `PollDeviceLink` with the handle. `pending` answers the challenge again with `"state": "pending"`. The new link forgets the handle and is answered `{ "state": "linked", "link" }`, where `link` is the `Link`'s proto JSON: its `state`, `login` and `github_user_id`, a string. `NOT_FOUND`, `PERMISSION_DENIED`, `ALREADY_EXISTS` and `FAILED_PRECONDITION` forget the handle and answer the error line, and after `NOT_FOUND` the line adds `; the next link call starts a new link`. Any other failure, such as `UNAVAILABLE`, keeps the handle.
+- **The handle.** It is held in process memory only, and never in a result or a log. A flow past its `expires_at`, or a call after `linked`, begins a new link; a restart loses the handle. A link writes nothing to the token store.
+
 ## Session identity
 
 The console MCP holds leases as `session:<uuid>`, its session's UUIDv7. This `session:` UUID is its lease identity, not the mintswarm session the [login tool](#login) signs in with. It keeps the UUID in its identity record, `build/console-mcp/sessions/<parent_pid>-<parent_started>.json` under the root, for the process it runs under, the Claude Code process:
@@ -229,7 +247,7 @@ For every observe tool but `tail_events` and `get_event`, a call with no argumen
 
 The directive tools have their own schemas, as [Directive tools](#directive-tools) gives them, also with no other property; `directive_list`'s is `ListDirectivesRequest`'s without `session`. Their answers are proto JSON as above.
 
-`login` has its own schema, the optional `provider` with no other property, and its answers are built by hand, as [Login](#login) gives them.
+`login` has its own schema, the optional `provider` with no other property, and its answers are built by hand, as [Login](#login) gives them. `link`'s schema has no property, and its answers are built by hand too, as [Link](#link) gives them.
 
 The ticket tools' schemas are derived from their request messages in the same way, with no other property; `draft_ticket`'s and `submit_ticket`'s leave out `session`, which is refused before any call, and keep `request_id`, which is optional. Their answers are proto JSON as above.
 
@@ -243,5 +261,7 @@ A failed call answers one `isError` text line:
 - a tool the console MCP does not serve: `unknown tool: <name>`.
 
 An `UNAUTHENTICATED` line ends with `; log in again with the login tool`: the plane refused the session, which the console MCP has dropped (see [Refusals](#refusals)).
+
+A refused write, a `PERMISSION_DENIED` status the plane sent with the reason `ACTION_REFUSED` and an `ActionRefusal` detail whose `url` is set ([Refused writes](control-api.md#rules)), ends its line with `; fallback URL <url>`, the page where the person performs the action on GitHub, before any ` [request_id <uuid>]`. Any other status keeps its line, `ACTION_REFUSED` under another code included.
 
 Line breaks in a message are folded to spaces. Two answers differ: a refused release answers the JSON [refusal report](#refusal-report), and an acknowledgement of a job that is gone or not offered answers the `no_op` object, which is not an error.

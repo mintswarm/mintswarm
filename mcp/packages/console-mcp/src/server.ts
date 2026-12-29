@@ -11,6 +11,7 @@ import { errorLine, failedResult } from "./errors.js";
 import { SessionRecord, type ProcessIdentity } from "./identity.js";
 import { Leases, type Scheduler } from "./leases.js";
 import type { Limits } from "./limits.js";
+import { LinkTool } from "./link.js";
 import { LoginTool } from "./login.js";
 import type { Clients, SignIn } from "./plane.js";
 import { findTicketTool, TICKET_TOOLS } from "./tickets.js";
@@ -32,16 +33,28 @@ function thrownResult(error: unknown): CallToolResult {
 /** The name of the login tool. */
 const LOGIN = "login";
 
+/** The name of the link tool. */
+const LINK = "link";
+
+/** The login and link tools, which hold their device flows for the process. */
+interface FlowTools {
+  readonly login: LoginTool;
+  readonly link: LinkTool;
+}
+
 /** Runs the tool `name` with `args`; every thrown failure is one `isError` line. */
 async function callTool(
   context: DirectiveContext,
-  login: LoginTool,
+  flows: FlowTools,
   name: string,
   args: Record<string, unknown>,
 ): Promise<CallToolResult> {
   try {
     if (name === LOGIN) {
-      return await login.call(args as JsonObject);
+      return await flows.login.call(args as JsonObject);
+    }
+    if (name === LINK) {
+      return await flows.link.call(args as JsonObject);
     }
     const directive = findDirectiveTool(name);
     if (directive !== undefined) {
@@ -90,10 +103,11 @@ export interface Console {
 
 /**
  * Composes the console MCP: loads or creates the session record, builds the leases, and the
- * server serving the login, observe, directive and ticket tools through its own `tools/list` and
- * `tools/call` handlers, so an argument failure is one line too, as an error the plane sends is.
- * The login tool signs in through `signIn` with the `AuthService` client. The caller connects
- * `mcp` and then awaits `leases.start()`.
+ * server serving the login, link, observe, directive and ticket tools through its own `tools/list`
+ * and `tools/call` handlers, so an argument failure is one line too, as an error the plane sends
+ * is. The login tool signs in through `signIn` with the `AuthService` client, and the link tool
+ * links the signed-in identity to GitHub with the same client. The caller connects `mcp` and then
+ * awaits `leases.start()`.
  */
 export function startConsole(options: ConsoleOptions): Console {
   const record = SessionRecord.open(options.root, options.identity);
@@ -111,12 +125,17 @@ export function startConsole(options: ConsoleOptions): Console {
     signIn: options.signIn,
     now: () => options.scheduler.now(),
   });
+  const link = new LinkTool({
+    auth: options.clients.auth,
+    now: () => options.scheduler.now(),
+  });
   // No tools capability in the options and no registerTool: the SDK then installs no tool handlers.
   const mcp = new McpServer({ name: manifest.name, version: manifest.version });
   mcp.server.registerCapabilities({ tools: {} });
   mcp.server.setRequestHandler(ListToolsRequestSchema, () => ({
     tools: [
       [LOGIN, login] as const,
+      [LINK, link] as const,
       ...Object.entries(TOOLS),
       ...Object.entries(DIRECTIVE_TOOLS),
       ...Object.entries(TICKET_TOOLS),
@@ -127,7 +146,7 @@ export function startConsole(options: ConsoleOptions): Console {
     })),
   }));
   mcp.server.setRequestHandler(CallToolRequestSchema, (request) =>
-    callTool(context, login, request.params.name, request.params.arguments ?? {}),
+    callTool(context, { login, link }, request.params.name, request.params.arguments ?? {}),
   );
   return { mcp, leases, session };
 }

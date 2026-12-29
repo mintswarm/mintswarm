@@ -97,6 +97,7 @@ fn assignment() -> Assignment {
             inputs: Vec::new(),
             parameters: None,
             tracker: None,
+            sources: None,
         })),
         lease: Some(Lease {
             epoch: 1,

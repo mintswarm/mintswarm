@@ -4252,11 +4252,13 @@ terms:
       A project's table of its trackers by tracker key, built from its project record, each with
       its role and, where one was built, its handle: a source handle for any tracker with one,
       the write-capable tracker for a tracking tracker's key, and the source write refusal for a
-      source tracker's key.
+      source tracker's key. Its module, handles.rs, holds the only builders of write-capable
+      trackers and keeper clients, and every handle it gives passes its written text through the
+      neutraliser.
     kind: "project"
     see: ["source handle", "source write refusal", "tracker key", "project record"]
     refs: ["docs/architecture/projects.md"]
-    symbols: ["TrackerHandles", "TrackingError"]
+    symbols: ["TrackerHandles", "TrackingError", "RegistryKey"]
 
   - term: "source write refusal"
     definition: >-
@@ -4288,9 +4290,9 @@ terms:
 
   - term: "record options"
     definition: >-
-      The options --config and --project-setup, exactly one of which the keeper's assign,
-      release and comment commands take: the project records the command resolves its repository
-      against, from the plane's config and its store, or from one project setup file.
+      The options --config and --project-setup, exactly one of which every keeper command takes:
+      the project records the command resolves its repository against, from the plane's config
+      and its store, or from one project setup file.
     kind: "project"
     see: ["project record", "project setup file", "handle registry"]
     refs: ["crates/server/README.md"]
@@ -4443,3 +4445,55 @@ terms:
     see: ["admission", "intake trust", "settings-only read", "definitions-only read"]
     refs: ["crates/core/src/watch/trust.rs"]
     symbols: ["AdmissionSettings", "ProjectAdmission"]
+
+  - term: "source reference"
+    definition: >-
+      A reference GitHub would link to an item of a source tracker, in any text whoever wrote
+      it: owner/repo#N or an issue or pull URL naming a source repository, or a bare #N or GH-N
+      where bare numbers resolve to a source.
+    kind: "project"
+    see: ["source tracker", "neutraliser"]
+    refs: ["crates/domain/src/source_ref.rs"]
+
+  - term: "neutraliser"
+    definition: >-
+      The domain function that finds the source references in a text the factory is about to
+      write and rewrites them by the rule of the text's surface, into code spans or a removal
+      marker, so that no write links to a source tracker.
+    kind: "project"
+    see: ["source reference", "source tracker"]
+    refs: ["crates/domain/src/source_ref.rs"]
+
+  - term: "source item"
+    definition: >-
+      An issue or pull request of a source tracker, which becomes work only through a tracking
+      item that names it.
+    kind: "project"
+    see: ["source tracker", "tracking item"]
+    refs: ["docs/architecture/project-trackers.md#roles-and-targets"]
+
+  - term: "tracking item"
+    definition: >-
+      An item of a tracking tracker, in particular one that names a source item as the origin of
+      its work.
+    kind: "project"
+    see: ["tracking tracker", "source item"]
+    refs: ["docs/architecture/project-trackers.md#roles-and-targets"]
+
+  - term: "Source line"
+    definition: >-
+      A line of a tracking item's body, outside code and HTML comments, that opens with the word
+      Source and a colon and whose value, in a code span or not, is exactly one source
+      reference, naming the source item the tracking item tracks.
+    kind: "project"
+    see: ["source reference", "tracking item", "item source"]
+    refs: ["docs/architecture/item-dag.md"]
+
+  - term: "item source"
+    definition: >-
+      The control plane's record, in its item_sources table, of a tracking item and a source
+      item the item names, added by reconcile in the transaction that writes the item's row and
+      never removed by a later body.
+    kind: "project"
+    see: ["work-item DAG", "source item", "tracking item"]
+    refs: ["docs/architecture/item-dag.md"]

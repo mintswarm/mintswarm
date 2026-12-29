@@ -38,18 +38,18 @@ use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
 use mintswarm_core::state_sync::{EvaluateHandler, Served};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::testing::project::record;
+use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::tracker::handles::TrackingError;
 use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
-    AdmissionSettings, AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission,
-    ProjectSenders, Pruned, Retention, Senders, StoreFailure, TrustError, TrustSource,
-    WEBHOOK_KIND, WatchLog,
+    AdmissionLookup, AdmissionSettings, AppendOutcome, ComponentNames, Cursor, Filter,
+    MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned, Retention, Senders,
+    SettingsAdmission, StoreFailure, TrustError, TrustSource, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, TrackerKey};
-use mintswarm_domain::project::{Tracker, TrackerRole};
+use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
@@ -67,7 +67,7 @@ use mintswarm_server::state_sync::{
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 use tokio_postgres::NoTls;
 use tower::ServiceExt;
@@ -131,7 +131,8 @@ fn admission_settings() -> AdmissionSettings {
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         short_title: None,
     }
 }
@@ -207,8 +208,30 @@ impl ProjectBuilder for FakeBuilder {
 struct Loads;
 
 impl TrustSource for Loads {
-    async fn load(&self) -> Result<AdmissionSettings, TrustError> {
-        Ok(admission_settings())
+    async fn settings_head(&self) -> Result<RevId, TrustError> {
+        Ok(admission_settings().settings_commit)
+    }
+
+    async fn read_settings(&self, _commit: &RevId) -> Result<SettingsAdmission, TrustError> {
+        let settings = admission_settings();
+        Ok(SettingsAdmission {
+            trust: settings.trust,
+            kinds: settings.kinds,
+            grace: settings.grace,
+            state: settings.state,
+            short_title: settings.short_title,
+            actions: settings.actions,
+            components: settings.components,
+            commit: settings.settings_commit,
+        })
+    }
+
+    async fn read_components(&self) -> Result<ComponentNames, TrustError> {
+        let settings = admission_settings();
+        Ok(ComponentNames {
+            names: settings.component_names,
+            commit: settings.definitions_commit,
+        })
     }
 }
 
@@ -528,8 +551,11 @@ async fn hosted<S: WatchLog + 'static>(world: &World, store: Arc<S>) -> Hosted {
     let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("a port");
-    let routes =
-        ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)]).expect("one project");
+    // The project's record with the world's trackers, so each tracker's deliveries route to it.
+    let mut parts = parts(PROJECT, &[(REPO, "main")], REPO);
+    parts.trackers.clone_from(&world.trackers);
+    let routes = ProjectRoutes::new(&[ProjectRecord::new(parts).expect("a valid project record")])
+        .expect("one project");
     let reports = collect(&world.reports);
     let relay = world.relay.clone();
     let task = tokio::spawn(async move {
@@ -755,10 +781,12 @@ async fn a_project_is_swept_when_its_trust_loads() {
     let mut world = world().await;
     seed(&world.fake, 3, true, QUEUED, &[]);
     let (loaded, ids) = mpsc::unbounded_channel();
-    // The trust task runs and sends its id before the loader starts, as before the queue opens.
-    trust_task(
+    // The trust task loads and sends its id before the loader starts, as before the queue opens.
+    // It keeps running, so it is spawned and its load waited for.
+    let trust = tokio::spawn(trust_task(
         Loads,
         project(),
+        Arc::new(Notify::new()),
         ProjectSenders::new(
             Senders::new(&Trust::default(), Vec::new()),
             ProjectRoutes::default(),
@@ -766,7 +794,10 @@ async fn a_project_is_swept_when_its_trust_loads() {
         world.admission.clone(),
         loaded,
         |_| {},
-    )
+    ));
+    until("the trust load", async || {
+        matches!(world.admission.get(&project()), AdmissionLookup::Loaded(_))
+    })
     .await;
     world.start_loader(ids);
     let _executor = world
@@ -794,6 +825,7 @@ async fn a_project_is_swept_when_its_trust_loads() {
             (PROJECT.to_owned(), "loaded")
         ]
     );
+    trust.abort();
 }
 
 /// A [`MemoryWatchLog`] whose appends fail permanently.
@@ -1296,6 +1328,82 @@ async fn a_source_whose_build_fails_loses_its_handle_and_the_project_still_loads
     ));
     assert!(effect.trackers.tracking(&decision_tracker()).is_ok());
     assert!(world.tables.evaluators.get(&project()).is_some());
+}
+
+/// The source tracker `upstream` on [`SOURCE`], whose target is the decision tracker.
+fn source_tracker(world: &World) -> Tracker {
+    let mut source = world.trackers[0].clone();
+    source.tracker_key = TrackerKey::new("upstream").expect("a tracker key");
+    source.locator = SOURCE.to_owned();
+    source.role = TrackerRole::Source;
+    source.target = Some(decision_tracker());
+    source
+}
+
+/// A source tracker's locator.
+const SOURCE: &str = "up/widgets";
+
+#[tokio::test]
+async fn a_source_trackers_label_and_comment_plan_no_evaluation_and_the_tracked_repository_still_does()
+ {
+    let mut world = world().await;
+    let source = source_tracker(&world);
+    world.trackers.push(source);
+    world.load().await;
+    let store = Arc::new(MemoryWatchLog::new());
+    let host = hosted(&world, Arc::clone(&store)).await;
+    let on_source = |mut body: Value| {
+        body["repository"] = repository(SOURCE);
+        body
+    };
+    let labeled = json!({
+        "action": "labeled",
+        "issue": { "number": 7 },
+        "label": { "name": "mintswarm" },
+        "repository": repository(REPO),
+        "sender": sender(MAINTAINER),
+    });
+    let comment = json!({
+        "action": "created",
+        "issue": { "number": 7, "user": sender(MAINTAINER) },
+        "comment": { "id": 11, "body": "Approve", "user": sender(MAINTAINER) },
+        "repository": repository(REPO),
+        "sender": sender(MAINTAINER),
+    });
+    for (event, delivery, body) in [
+        ("issues", "d-source-labeled", on_source(labeled)),
+        ("issue_comment", "d-source-comment", on_source(comment)),
+        (
+            "issues",
+            "d-source-queued",
+            on_source(set_to(7, QUEUED, BEE)),
+        ),
+        ("issues", "d-tracked-queued", set_to(8, QUEUED, BEE)),
+    ] {
+        assert_eq!(
+            post(&host.receiver, event, delivery, &body).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    // The tracked repository's pick-up plans its evaluation as before; the deliveries are
+    // handed off in order, so the source's are handed off by then.
+    until("the tracked issue's evaluation", async || {
+        world.jobs_keyed(&evaluate_key(8)).await == 1
+    })
+    .await;
+    // The source's deliveries are stored, and plan nothing.
+    assert_eq!(stored(&store).await, 4);
+    assert_eq!(world.jobs_keyed(&evaluate_key(7)).await, 0);
+    assert_eq!(
+        world
+            .jobs_keyed(&format!("reconcile:{PROJECT}:{SOURCE}#7"))
+            .await,
+        0
+    );
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 1);
+    assert_eq!(world.jobs_keyed(&reconcile_key(8)).await, 1);
+    let sweep = world.tables.sweeps.get(&project()).expect("a sweep entry");
+    assert_eq!(sweep.repository, REPO);
 }
 
 #[tokio::test]

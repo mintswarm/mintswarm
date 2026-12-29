@@ -51,7 +51,9 @@
 //! keeper's private keys from the SecretStore entries `apps` names, and builds their token
 //! clients from them. [`probe`] is the project probe: the check of one project's record and
 //! locations through the hosting reads before work starts, every failure reported per check,
-//! with a serves report per tracker.
+//! with a serves report per tracker. [`trust_permissions`] is intake trust's collaborator
+//! permission cache: a person's permission on a project's tracker, read with the tracker's
+//! installation token and kept for 15 minutes.
 
 pub mod action_endpoints;
 mod api_write;
@@ -100,6 +102,7 @@ pub mod state_sync;
 pub mod store;
 pub mod testing;
 pub mod tracker;
+pub mod trust_permissions;
 pub mod user_writes;
 pub mod warnings;
 pub mod watch;
