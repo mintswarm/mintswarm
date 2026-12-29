@@ -5,6 +5,11 @@ import js from "@eslint/js";
 import { defineConfig, globalIgnores } from "eslint/config";
 import tseslint from "typescript-eslint";
 
+// Web code never reads or stores a session token: the session lives only in the edge's cookie.
+const SESSION_MESSAGE =
+  "The session lives only in the edge's HttpOnly cookie; web code keeps no token";
+const STORES = ["localStorage", "sessionStorage", "cookieStore"];
+
 // A derived pack's rules, taken in when its file is present.
 const extraPath = join(import.meta.dirname, "eslint.extra.config.mjs");
 const extraUrl = pathToFileURL(extraPath).href;
@@ -21,6 +26,22 @@ export default defineConfig(
         projectService: true,
         tsconfigRootDir: import.meta.dirname,
       },
+    },
+  },
+  {
+    files: ["**/*.{ts,tsx}"],
+    rules: {
+      "no-restricted-globals": [
+        "error",
+        ...STORES.map((name) => ({ name, message: SESSION_MESSAGE })),
+      ],
+      "no-restricted-properties": [
+        "error",
+        { object: "document", property: "cookie", message: SESSION_MESSAGE },
+        ...["window", "globalThis"].flatMap((object) =>
+          STORES.map((property) => ({ object, property, message: SESSION_MESSAGE })),
+        ),
+      ],
     },
   },
   {
