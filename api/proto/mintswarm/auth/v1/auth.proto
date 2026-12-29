@@ -147,12 +147,26 @@ enum LinkState {
   LINK_STATE_REVOKED = 3;
 }
 
+// The kind of a login provider (§6); the web UI signs in only through
+// github ones.
+enum ProviderKind {
+  // Not set; never sent.
+  PROVIDER_KIND_UNSPECIFIED = 0;
+  // A token login provider, which takes a static login token.
+  PROVIDER_KIND_TOKEN = 1;
+  // A github login provider, which signs a person in at GitHub.
+  PROVIDER_KIND_GITHUB = 2;
+}
+
 // A login provider the plane offers (§6).
 message Provider {
   // The provider id, such as `github` or `oidc`.
   string id = 1;
   // The name to show.
   string display_name = 2;
+  // The provider's kind; a browser signs in only with
+  // `PROVIDER_KIND_GITHUB`.
+  ProviderKind kind = 3;
 }
 
 // A URL for the client to open in a browser, which returns to the client's

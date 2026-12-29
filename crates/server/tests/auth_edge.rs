@@ -5,9 +5,10 @@
 //! every refused callback changing no session, a successful callback with its cookies, its
 //! redirect to the stored `return_to` and the GitHub link it writes, the CSRF header on a
 //! cookie-carrying write, the `AuthService` RPCs reachable over HTTP, `GetLink` and `Unlink`
-//! over HTTP, a scan of every response for the session token and the user tokens, the
-//! web device fallback with its credentialed CORS, a refused foreign origin, the insecure-origin
-//! refusal and the `503` before the API services resolve. No real credential or network is used.
+//! over HTTP, `ListProviders` naming the provider's kind in HTTP JSON, a scan of every response
+//! for the session token and the user tokens, the web device fallback with its credentialed
+//! CORS, a refused foreign origin, the insecure-origin refusal and the `503` before the API
+//! services resolve. No real credential or network is used.
 
 #![cfg(feature = "pg-tests")]
 
@@ -779,6 +780,21 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
             .await;
         assert_eq!(reply.status, 404, "{rpc}: {reply:?}");
     }
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_providers_names_the_provider_kind_over_http() {
+    let world = world(ORIGIN, true).await;
+    let listed = world.api_call(Method::GET, "/v1/auth/providers", &[]).await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    assert_eq!(
+        listed.json()["providers"],
+        serde_json::json!([
+            {"id": "github", "displayName": "github", "kind": "PROVIDER_KIND_GITHUB"}
+        ]),
+        "{listed:?}"
+    );
     world.stop().await;
 }
 

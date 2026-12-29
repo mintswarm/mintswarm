@@ -63,16 +63,35 @@ export function readStatus(value: unknown): StatusFields {
   };
 }
 
+/** The header every state-changing request sends, since a cross-site form cannot. */
+export const CSRF_HEADER = "x-mintswarm-csrf";
+
+/** The methods that change no state, which send no {@link CSRF_HEADER}. */
+const SAFE_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/** One request of {@link openRequest}. */
+export interface RequestSpec {
+  /** The HTTP method, upper case. */
+  readonly method: string;
+  /** The path under the base URL, already escaped. */
+  readonly path: string;
+  /** The query parameters; an undefined value is left out, an array repeats its name. */
+  readonly query?: Readonly<Record<string, QueryValue>>;
+  /** The media type to accept. */
+  readonly accept: string;
+  readonly signal?: AbortSignal | undefined;
+}
+
 /**
- * Sends `GET path` with `query`, accepting `accept`, and gives the `2xx` answer. Any other answer
- * throws a {@link ControlApiError}.
+ * Sends `spec` and gives the `2xx` answer; any other answer throws a {@link ControlApiError}.
+ *
+ * Every request is sent with `credentials: "include"`, so the browser adds the edge's session
+ * cookie, and every method that changes state carries {@link CSRF_HEADER}. No request carries an
+ * `authorization` header: web code never holds a session token.
  */
-export async function openGet(
+export async function openRequest(
   { baseUrl, fetch = globalThis.fetch, clientName }: ClientOptions,
-  path: string,
-  query: Readonly<Record<string, QueryValue>>,
-  accept: string,
-  signal?: AbortSignal,
+  { method, path, query = {}, accept, signal }: RequestSpec,
 ): Promise<Response> {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
@@ -85,11 +104,16 @@ export async function openGet(
   }
   const suffix = search.size > 0 ? `?${search.toString()}` : "";
   const headers: Record<string, string> = { accept };
+  if (!SAFE_METHODS.has(method)) {
+    headers[CSRF_HEADER] = "1";
+  }
   if (clientName !== undefined) {
     headers["x-mintswarm-client"] = clientName;
   }
   const response = await fetch(`${baseUrl}${path}${suffix}`, {
+    method,
     headers,
+    credentials: "include",
     ...(signal === undefined ? {} : { signal }),
   });
   if (!response.ok) {
@@ -98,6 +122,20 @@ export async function openGet(
     throw new ControlApiError(response.status, readStatus(body));
   }
   return response;
+}
+
+/**
+ * Sends `GET path` with `query`, accepting `accept`, and gives the `2xx` answer. Any other answer
+ * throws a {@link ControlApiError}.
+ */
+export async function openGet(
+  options: ClientOptions,
+  path: string,
+  query: Readonly<Record<string, QueryValue>>,
+  accept: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return openRequest(options, { method: "GET", path, query, accept, signal });
 }
 
 /** The typed `ObserveService` reads of the Control API, one function for each route. */

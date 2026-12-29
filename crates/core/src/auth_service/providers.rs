@@ -22,7 +22,8 @@ use mintswarm_domain::auth::{LoginTokenRefusal, Session, SessionLimits, TokenHas
 use mintswarm_domain::ids::ProviderId;
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::{
-    BeginLoginRequest, CompleteLoginRequest, CredentialsExpected, Provider, begin_login_response,
+    BeginLoginRequest, CompleteLoginRequest, CredentialsExpected, Provider,
+    ProviderKind as WireKind, begin_login_response,
 };
 
 use super::check::Clock;
@@ -134,6 +135,14 @@ impl ServedProvider {
         match self {
             Self::Token(_) => false,
             Self::GitHub(_) => true,
+        }
+    }
+
+    /// The provider's kind, as `ListProviders` gives it.
+    pub fn kind(&self) -> WireKind {
+        match self {
+            Self::Token(_) => WireKind::Token,
+            Self::GitHub(_) => WireKind::Github,
         }
     }
 }
@@ -254,13 +263,14 @@ impl LoginProviders {
         Self { served }
     }
 
-    /// The served providers, by id; the display name is the id.
+    /// The served providers, by id, each with its kind; the display name is the id.
     pub fn list(&self) -> Vec<Provider> {
         self.served
-            .keys()
-            .map(|id| Provider {
+            .iter()
+            .map(|(id, entry)| Provider {
                 id: id.0.clone(),
                 display_name: id.0.clone(),
+                kind: entry.provider.kind() as i32,
             })
             .collect()
     }
