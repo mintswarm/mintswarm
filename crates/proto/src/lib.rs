@@ -1,15 +1,15 @@
 //! Rust code generated from the protos under `api/proto/`: the shared
 //! `Secret`, the runner protocol, the runner's local job tools service, the job
-//! vocabulary, the watch protocol, the authentication contract and the Control
-//! API contract; and the hand-written job rules in [`job`]: the pipeline table,
+//! vocabulary, the watch protocol, the facts contract, the authentication contract
+//! and the Control API contract; and the hand-written job rules in [`job`]: the pipeline table,
 //! its planner and its counters, the queue model, the assigner pass's rules and
 //! the kind projection.
 //!
 //! It also generates the eight vendored OTLP packages under `api/proto/opentelemetry/`:
 //! `opentelemetry.proto.{common,resource,trace,logs,metrics}.v1` and
 //! `opentelemetry.proto.collector.{trace,logs,metrics}.v1`, at [`opentelemetry`]. The
-//! runner protocol's `Facts` and `Telemetry` carry their export requests, and [`otlp`]
-//! encodes and decodes them.
+//! runner protocol's `Facts` and `Telemetry` and the facts contract's `FactRecord` carry
+//! their export requests, and [`otlp`] encodes and decodes them.
 //!
 //! `build.rs` compiles every `.proto` there into `OUT_DIR`; nothing generated
 //! is committed. The messages carry prost's binary encoding; their proto3 JSON
@@ -130,6 +130,21 @@ mod mintswarm {
         }
     }
 
+    /// The `mintswarm.facts.v1` package.
+    pub mod facts {
+        /// Version 1 of the facts contract: `FactsService`, its requests and
+        /// responses, `FactRecord`, `FactsReportGrouping` and
+        /// `FactsReportFormat` (`facts.proto`), with the generated tonic
+        /// client and server. `FactRecord` holds the export requests of the
+        /// vendored OTLP packages at [`crate::opentelemetry`].
+        ///
+        /// Like every client in this crate, the client has no `connect(dst)`
+        /// constructor: build one with `FactsServiceClient::new(channel)`.
+        pub mod v1 {
+            tonic::include_proto!("mintswarm.facts.v1");
+        }
+    }
+
     /// The `mintswarm.auth.v1` package.
     pub mod auth {
         /// Version 1 of the authentication contract (design #634, §13): the
@@ -180,13 +195,13 @@ mod mintswarm {
     }
 }
 
-pub use mintswarm::{auth, common, control, runner, watch};
+pub use mintswarm::{auth, common, control, facts, runner, watch};
 
 pub mod job;
 
 /// The vendored OTLP packages, `opentelemetry.proto.*`, mounted at their package path so the
 /// generated cross-package paths resolve. `runner::v1` holds their export requests in `Facts`
-/// and `Telemetry`, and [`otlp`] encodes and decodes them.
+/// and `Telemetry`, and `facts::v1` in `FactRecord`; [`otlp`] encodes and decodes them.
 pub mod opentelemetry {
     /// The `opentelemetry.proto` packages.
     pub mod proto {
