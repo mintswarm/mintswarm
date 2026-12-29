@@ -16,12 +16,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
+use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectActions, ProjectAdmission};
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::{IssueType, Kinds};
@@ -45,6 +46,7 @@ const BARE: &str = "bare";
 fn settings(pattern: Option<&str>) -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust::default(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([
             (IssueType::Design, "Design".to_owned()),
             (IssueType::Plan, "Plan".to_owned()),
@@ -55,7 +57,7 @@ fn settings(pattern: Option<&str>) -> AdmissionSettings {
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: pattern.map(|pattern| ComponentLabels::parse(pattern).expect("a pattern")),
         component_names: BTreeSet::from(["core".to_owned(), "docs".to_owned()]),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
@@ -100,7 +102,9 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
         &ProjectId(PROJECT.to_owned()),
         settings(Some("component:{name}")),
     );
+    admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
     admission.set(&ProjectId(BARE.to_owned()), settings(None));
+    admission.record_verdict(&ProjectId(BARE.to_owned()), ProbeVerdict::Passed);
     (
         db,
         IntakeService::new(

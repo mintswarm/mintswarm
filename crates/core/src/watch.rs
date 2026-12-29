@@ -6,11 +6,14 @@
 //! [`Senders`] classes its sender (design 5.3, 6.3); [`ProjectSenders`] does it per project, by
 //! the project the event's repository routes to through the
 //! [`ProjectRoutes`](crate::projects::ProjectRoutes), with each project's trust that
-//! [`trust_loop`] reads at its settings location's head, again on each new commit. [`Ingest`]
+//! [`trust_loop`] reads at its settings location's head, again on each new commit. With no
+//! authors listed, [`Ingest`] awaits the senders' permissions on the project's tracking tracker
+//! first ([`ProjectSenders::look_up`]), and the [`LookedUp`] it gets classes by them. [`Ingest`]
 //! drops an event from a repository no project names, and hands a stored push of a routed
 //! project to its settings-push hook, which marks the project's loop through [`SettingsMarks`].
 //! The same reads fill the project's [`AdmissionSettings`] in a [`ProjectAdmission`], whose
-//! lookup is [`AdmissionLookup::NotLoaded`] until then. A `github_app_authorization`
+//! lookup is [`AdmissionLookup::NotLoaded`] until then, and until the project's latest probe
+//! verdict has passed. A `github_app_authorization`
 //! `revoked` delivery to the sign-in App's path ([`Ingest::ingest_from`]) awaits its
 //! [`AuthorisationRevoked`] hook, which revokes the sender's GitHub link, and a `member`,
 //! `membership`, `organization` or `team` delivery to that path that [`membership_change`] reads
@@ -85,6 +88,8 @@ mod memory;
 pub mod merge_refused;
 pub(crate) mod postgres;
 pub mod role_changed;
+#[cfg(test)]
+mod senders_test;
 mod service;
 mod store;
 mod subscribe;
@@ -94,8 +99,8 @@ pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
 pub use filter::Filter;
 pub(crate) use github::untrusted_within;
 pub use github::{
-    BODY_LIMIT, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND, normalise,
-    untrusted,
+    APPEND_ALLOWANCE, BODY_LIMIT, LOOKUP_BUDGET, LookedUp, Normalised, ProjectSenders,
+    SenderClasses, Senders, StopMark, WEBHOOK_KIND, normalise, untrusted,
 };
 pub use ingest::{
     APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AuthorisationRevoked, HandOff, Ingest, IngestError,
@@ -126,10 +131,11 @@ pub use subscribe::{
 pub use trust::{
     AdmissionLookup, AdmissionSettings, BEE_CONFIG_VAR, ComponentLabels, ComponentNames, ItemKinds,
     KEEPER_CONFIG_VAR, KeeperConfigError, LoadTrustError, LocationTrustSource, PERMANENT_RETRY,
-    ProjectAdmission, ReadTrustError, SETTINGS_CHECK, SettingsAdmission, SettingsMarks,
-    TRANSIENT_RETRY_MIN, TrackerKinds, TrustError, TrustReport, TrustSource, bee_configs,
-    bee_paths, keeper_config, load_admission, load_error, read_admission_components,
-    read_admission_settings, read_error, settings_push, token_error, token_read_error, trust_loop,
+    ProjectActions, ProjectAdmission, ReadTrustError, SETTINGS_CHECK, SettingsAdmission,
+    SettingsMarks, TRANSIENT_RETRY_MIN, TrackerKinds, TrustError, TrustReport, TrustSource,
+    bee_configs, bee_paths, keeper_config, load_admission, load_error, read_admission_components,
+    read_admission_settings, read_error, settings_push, token_error, token_read_error,
+    transient_wait, trust_loop,
 };
 
 /// A watch request or value that breaks the shared rules.

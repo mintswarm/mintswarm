@@ -13,15 +13,17 @@ use std::time::Duration;
 
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, NONE, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust,
+    StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::state_sync::evaluate::evaluate;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::{Outcome, Settings};
 use mintswarm_core::tracker::github::{GitHubTracker, InstallationTokens};
-use mintswarm_core::watch::AdmissionSettings;
+use mintswarm_core::tracker::sources::ResolvedSources;
+use mintswarm_core::watch::{AdmissionSettings, ProjectActions};
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, RevId};
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{Permissions, Token, TokenError};
@@ -238,6 +240,7 @@ fn trust() -> Trust {
 fn admission() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([
             (IssueType::Implementation, "Task".to_owned()),
             (IssueType::Plan, "Plan".to_owned()),
@@ -245,7 +248,7 @@ fn admission() -> AdmissionSettings {
         item_kinds: Default::default(),
         grace: Duration::from_secs(60),
         state: Some(state()),
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
@@ -259,10 +262,11 @@ fn settings() -> Settings {
         repository: REPOSITORY.to_owned(),
         bot: Login(KEEPER.to_owned()),
         peer_logins: vec![Login(BEE.to_owned())],
-        trust: trust(),
+        trust: trust().into(),
         state: state(),
         actions: ActionTable::default(),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 
@@ -291,6 +295,7 @@ async fn evaluated(
         &[Login(BEE.to_owned())],
         REPOSITORY,
         &admission(),
+        &ResolvedSources::fixture(SourceRefs::empty()),
     )
     .expect("the tracker is built");
     let evaluation = evaluate(&tracker, &settings(), IssueNumber(7), cause, false, false).await;

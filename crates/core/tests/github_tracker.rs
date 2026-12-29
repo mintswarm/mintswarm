@@ -26,6 +26,8 @@ use mintswarm_core::pins::{HostedRepo, PinHost};
 use mintswarm_core::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
+use mintswarm_core::tracker::handles;
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::tracker::{
     BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind,
 };
@@ -34,6 +36,7 @@ use mintswarm_domain::field::{
 };
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
     CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, LabelHistory,
@@ -245,12 +248,14 @@ fn tracker_with(
         scoped: Arc::clone(&scoped),
     };
     (
-        GitHubTracker::new(
+        handles::github_tracker(
             "acme",
             "widgets",
             tokens,
             clients(&responder.base, clock, comments),
-        ),
+            &no_sources(),
+        )
+        .unwrap(),
         asked,
         scoped,
     )
@@ -263,7 +268,7 @@ fn shared_tracker(responder: &SharedResponder) -> GitHubTracker<FixedTokens> {
         scoped: Scoped::default(),
     };
     let clients = clients(&responder.base, Clock::system(), single_attempt());
-    GitHubTracker::new("acme", "widgets", tokens, clients)
+    handles::github_tracker("acme", "widgets", tokens, clients, &no_sources()).unwrap()
 }
 
 /// Scripts a rate limit on `github` that names `wait` seconds.
@@ -661,12 +666,14 @@ async fn a_branch_tip_is_read_with_a_contents_read_token() {
 async fn a_repository_read_classes_its_token_error() {
     let responder = Responder::start().await;
     let failing = |make: fn() -> TokenError| {
-        GitHubTracker::new(
+        handles::github_tracker(
             "acme",
             "widgets",
             FailingTokens(make),
             clients(&responder.base, Clock::system(), single_attempt()),
+            &no_sources(),
         )
+        .unwrap()
     };
     let master = BranchName("master".into());
     let permanent: [fn() -> TokenError; 2] = [|| TokenError::NoPermissions, || TokenError::Client];
@@ -2382,7 +2389,7 @@ fn keeper_tokens(github: &SharedResponder) -> Arc<TokenClient> {
 /// The keeper on `acme/widgets` over `github`, minting with `tokens`, mapping `Implementation`
 /// to `Task`, one attempt per request.
 fn keeper_with(github: &SharedResponder, tokens: Arc<TokenClient>) -> KeeperClient {
-    KeeperClient::with_tokens(
+    handles::keeper_client(
         "acme",
         "widgets",
         &github.base,
@@ -2391,6 +2398,7 @@ fn keeper_with(github: &SharedResponder, tokens: Arc<TokenClient>) -> KeeperClie
         APP_ID,
         Login(BOT.into()),
         vec![Login(BOT.into())],
+        &no_sources(),
     )
     .unwrap()
     .with_kinds(Kinds::issue_types([(
@@ -2844,14 +2852,29 @@ async fn add_labels_posts_only_the_given_labels_and_keeps_the_others() {
     assert_eq!(body, serde_json::json!({"labels": ["component:core"]}));
 }
 
+/// No sources: every text is written as it is.
+fn no_sources() -> ResolvedSources {
+    ResolvedSources::fixture(SourceRefs::empty())
+}
+
+/// No sources for each project of `repositories`.
+fn sources_of(repositories: &BTreeMap<ProjectId, String>) -> BTreeMap<ProjectId, ResolvedSources> {
+    repositories
+        .keys()
+        .map(|project| (project.clone(), no_sources()))
+        .collect()
+}
+
 /// Filers of the project `widgets`, tracked in `acme/widgets`, over `github`.
 fn widgets_filers(github: &SharedResponder) -> KeeperFilers {
     let repositories = BTreeMap::from([(widgets(), "acme/widgets".to_owned())]);
+    let sources = sources_of(&repositories);
     KeeperFilers::new(github.base.clone(), single_attempt(), repositories).with_keeper(
         keeper_tokens(github),
         APP_ID,
         Login(BOT.into()),
         Vec::new(),
+        sources,
     )
 }
 
@@ -2975,6 +2998,7 @@ async fn keeper_filers_file_in_each_projects_tracked_repository() {
         APP_ID,
         Login(BOT.into()),
         vec![Login("mintswarm-dev-bee[bot]".into())],
+        sources_of(&repositories),
     );
     assert!(filers.filer(&project("other"), kinds()).unwrap().is_none());
     let error = filers.filer(&project("broken"), kinds()).unwrap_err();

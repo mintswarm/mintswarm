@@ -402,7 +402,7 @@ pub(crate) fn node_kind(value: i32) -> Option<NodeKind> {
     }
 }
 
-fn pull_phase(phase: PullPhase) -> pb::PullPhase {
+pub(crate) fn pull_phase(phase: PullPhase) -> pb::PullPhase {
     match phase {
         PullPhase::Merged => pb::PullPhase::Merged,
         PullPhase::Closed => pb::PullPhase::Closed,
@@ -781,10 +781,12 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         Some((availability, caller))
     }
 
-    /// The project's `tracker.actions`, when its settings have loaded.
-    fn trust(&self, project: &ProjectId) -> Option<ActionTable> {
+    /// The project's `tracker.actions` for `repository`, when its settings have loaded.
+    fn trust(&self, project: &ProjectId, repository: &str) -> Option<ActionTable> {
         match self.admission.get(project) {
-            AdmissionLookup::Loaded(settings) => Some(settings.actions.clone()),
+            AdmissionLookup::Loaded(settings) => {
+                Some(settings.actions.for_repository(repository).clone())
+            }
             AdmissionLookup::NotLoaded => None,
         }
     }
@@ -801,7 +803,6 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         let Some((availability, caller)) = self.availability_caller(metadata).await else {
             return;
         };
-        let trust = self.trust(project);
         let mut loaded: BTreeMap<String, Option<Facts>> = BTreeMap::new();
         for (listed, item) in listed.iter().zip(items.iter_mut()) {
             let key = item.repository.to_ascii_lowercase();
@@ -812,7 +813,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
                         project,
                         &item.repository,
                         &ITEM_ACTIONS,
-                        trust.clone(),
+                        self.trust(project, &item.repository),
                     )
                     .await;
                 loaded.insert(key.clone(), facts);
@@ -849,7 +850,6 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         let Some((availability, caller)) = self.availability_caller(metadata).await else {
             return;
         };
-        let trust = self.trust(project);
         let mut loaded: BTreeMap<String, Option<Facts>> = BTreeMap::new();
         for pull in pulls.iter_mut() {
             let key = pull.repository.to_ascii_lowercase();
@@ -860,7 +860,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
                         project,
                         &pull.repository,
                         &PULL_ACTIONS,
-                        trust.clone(),
+                        self.trust(project, &pull.repository),
                     )
                     .await;
                 loaded.insert(key.clone(), facts);
@@ -1700,9 +1700,25 @@ mod tests {
     use tonic::Code;
     use tonic_types::StatusExt;
 
-    use super::{directive_resource, jobs_error, store_error};
+    use super::{directive_resource, job_class, jobs_error, store_error};
     use crate::item_dag::TrackedItemsError;
     use crate::queue::{DirectiveRow, ListedJob, PgJobQueueError, Unanswered};
+
+    /// Every interaction kind is of the interaction class, the ones that may lack a work item
+    /// included: an escalation on a pull request, a review request and a notice.
+    #[test]
+    fn every_interaction_is_of_the_interaction_class() {
+        use mintswarm_proto::job::specified;
+        use mintswarm_proto::job::v1::InteractionKind;
+        for kind in specified::<InteractionKind>() {
+            assert_eq!(
+                job_class(Kind::Interaction(kind)),
+                pb::JobClass::Interaction,
+                "{kind:?}"
+            );
+        }
+        assert!(Kind::Interaction(InteractionKind::Escalation).may_lack_work_item());
+    }
 
     #[test]
     fn a_read_with_no_answer_is_unavailable() {

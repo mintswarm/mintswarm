@@ -119,6 +119,7 @@ use crate::state_sync::queue::{
 };
 use crate::state_sync::store::CheckpointStore;
 use crate::tracker::BlockersListing;
+use crate::trust_permissions::{Roles, TrustRule};
 use crate::watch::{
     AdmissionLookup, AdmissionSettings, ProjectAdmission, ProjectSenders, TRANSIENT_RETRY_MIN,
 };
@@ -755,6 +756,28 @@ fn folded(repositories: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The roles `rule` reads of the known setters of the open listed issues' carried labels, none
+/// when it looks no role up ([`TrustRule::looks_up`]).
+async fn setter_roles(rule: &TrustRule, listed: &Listed) -> Roles {
+    if !rule.looks_up() {
+        return Roles::default();
+    }
+    let logins: Vec<_> = listed
+        .issues
+        .iter()
+        .filter(|(_, entry)| compare::is_open(&entry.issue))
+        .filter_map(|(number, entry)| {
+            let setters = listed.open.setters.get(number)?;
+            Some(TrustRule::setters_of(
+                &rule.carried(&entry.issue.labels),
+                setters,
+            ))
+        })
+        .flatten()
+        .collect();
+    rule.roles_of(&logins).await
+}
+
 /// What one run reads and plans with, for the project it sweeps.
 struct Sweep<L, C, D, P> {
     queue: PgJobQueue,
@@ -800,12 +823,18 @@ where
                 AttemptFailure::failed()
             })?;
         self.read_setters(&mut listed, &rows).await;
+        let rule = self
+            .settings
+            .rule(self.senders.roles(&self.sweep.repository));
+        let roles = setter_roles(&rule, &listed).await;
         let tracker = self.sweep.repository.to_ascii_lowercase();
         found.comparison = compare(&Batch {
             project: &self.project,
             repository: &tracker,
             settings: &self.settings,
             senders: &self.senders,
+            rule: &rule,
+            roles: &roles,
             evaluates: self.sweep.evaluates,
             listed: &listed.issues,
             complete: listed.complete,
@@ -874,14 +903,17 @@ where
     /// asks only for labels whose query answered, so a failed query causes no read here. A failed
     /// read leaves its issue unread, and the run as clean as it was.
     async fn read_setters(&self, listed: &mut Listed, rows: &BTreeMap<IssueNumber, TrackedItem>) {
-        let trust = &self.settings.trust;
+        // Unread setters are judged by name alone: a role read decides no more reads.
+        let rule = self.settings.rule(None);
+        let trust = rule.trust();
+        let none = Roles::default();
         let mut asked: Vec<(Option<u64>, IssueNumber, Vec<String>)> = listed
             .issues
             .iter()
             .filter(|(number, entry)| {
                 compare::is_open(&entry.issue)
                     && !rows.contains_key(number)
-                    && compare::eligibility(trust, &entry.issue, &listed.open.setters)
+                    && compare::eligibility(&rule, &none, &entry.issue, &listed.open.setters)
                         == Eligibility::Unread
             })
             .filter_map(|(number, entry)| {

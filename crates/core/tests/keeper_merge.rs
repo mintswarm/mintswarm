@@ -394,7 +394,7 @@ async fn run_merge_with_bees(
         facts: world.facts(),
         keeper: &keeper,
         state: &state,
-        trust: &world.ingest,
+        trust: &world.ingest.clone().into(),
         base_rev: &base,
         retry_delay: Duration::ZERO,
         bees,
@@ -1383,7 +1383,7 @@ fn settings(world: &World, commands_since: Option<&str>) -> Settings {
         repository: world.repo.clone(),
         bot: login(KEEPER),
         peer_logins: Vec::new(),
-        trust: world.ingest.clone(),
+        trust: world.ingest.clone().into(),
         state: StateSettings {
             source: state_field().source,
             status: StatusMode::Off,
@@ -1397,6 +1397,7 @@ fn settings(world: &World, commands_since: Option<&str>) -> Settings {
             .with(Action::ApprovePr, world.approve_pr.clone())
             .with(Action::Merge, world.merge.clone()),
         commands_since: commands_since.map(str::to_owned),
+        sources: Default::default(),
     }
 }
 
@@ -1864,7 +1865,7 @@ async fn a_success_posted_while_the_set_back_waits_stays_in_place() {
         facts: world.facts(),
         keeper: &keeper,
         state: &state,
-        trust: &world.ingest,
+        trust: &world.ingest.clone().into(),
         base_rev: &base,
         retry_delay: Duration::ZERO,
         bees: &[login(BEE)],

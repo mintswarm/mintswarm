@@ -1363,8 +1363,8 @@ async fn only_service_kinds_may_lack_a_work_item() {
         );
     }
 
-    // Of the interactions, a review request and a notice alone may carry a project and no work
-    // item.
+    // Of the interactions, an escalation on a pull request, a review request and a notice alone
+    // may carry a project and no work item.
     let mut admitted = Vec::new();
     for kind in specified::<InteractionKind>() {
         let raw = admin
@@ -1389,7 +1389,24 @@ async fn only_service_kinds_may_lack_a_work_item() {
     }
     assert_eq!(
         admitted,
-        [InteractionKind::ReviewRequest, InteractionKind::Notice]
+        [
+            InteractionKind::Escalation,
+            InteractionKind::ReviewRequest,
+            InteractionKind::Notice
+        ]
+    );
+    // An escalation without a work item needs its pull request's number.
+    let raw = admin
+        .execute(
+            "INSERT INTO mintswarm.jobs (project_id, kind, executor) \
+             VALUES ($1, 'INTERACTION_KIND_ESCALATION', 'EXECUTOR_INTERACTIVE')",
+            &[&PROJECT],
+        )
+        .await
+        .expect_err("an escalation with no work item needs a number");
+    assert_eq!(
+        raw.as_db_error().and_then(DbError::constraint),
+        Some("jobs_service_kind")
     );
 }
 
@@ -2745,11 +2762,22 @@ const TRUST_PERMISSIONS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261228213343_trust_permissions.up.sql");
 const TRUST_PERMISSIONS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261228213343_trust_permissions.down.sql");
+const ADMITTED_PERMISSION_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261229010240_item_dag_admitted_permission.up.sql"
+);
+const ADMITTED_PERMISSION_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261229010240_item_dag_admitted_permission.down.sql"
+);
 /// The migration that adds the tracking items' recorded source items.
 const ITEM_SOURCES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261228235511_item_sources.up.sql");
 const ITEM_SOURCES_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261228235511_item_sources.down.sql");
+/// The migration that admits an escalation on a pull request without a work item.
+const PULL_ESCALATIONS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.up.sql");
+const PULL_ESCALATIONS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.down.sql");
 /// The migration that adds the field-id cache.
 const FIELD_IDS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229022816_field_ids.up.sql");
@@ -2852,6 +2880,18 @@ async fn the_plane_migration_reverts_and_applies_again() {
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
     run_migration(&admin, FIELD_IDS_DOWN, "the field ids' down migration").await;
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_DOWN,
+        "the pull request escalations' down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ADMITTED_PERMISSION_DOWN,
+        "the admitted permission's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         ITEM_SOURCES_DOWN,
@@ -3206,6 +3246,18 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, ITEM_SOURCES_UP, "the item sources' up migration").await;
+    run_migration(
+        &admin,
+        ADMITTED_PERMISSION_UP,
+        "the admitted permission's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_UP,
+        "the pull request escalations' up migration",
+    )
+    .await;
     run_migration(&admin, FIELD_IDS_UP, "the field ids' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
@@ -3696,6 +3748,12 @@ async fn schema_ready_needs_the_job_log_follower_table() {
 async fn schema_ready_needs_the_interaction_records() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_DOWN,
+        "the pull request escalations' down migration",
+    )
+    .await;
     // The item rules name interactions, so they go first and come back last.
     run_migration(&admin, ITEM_RULES_DOWN, "the item rules' down migration").await;
     run_migration(
@@ -3721,6 +3779,12 @@ async fn schema_ready_needs_the_interaction_records() {
     // The records' table comes back without the notices' columns, which the notice kind adds.
     run_migration(&admin, ITEM_RULES_UP, "the item rules' up migration").await;
     run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_UP,
+        "the pull request escalations' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4018,6 +4082,12 @@ async fn schema_ready_needs_the_revision_facts() {
 async fn schema_ready_needs_the_reconcile_pull_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_DOWN,
+        "the pull request escalations' down migration",
+    )
+    .await;
     run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
@@ -4060,6 +4130,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
     )
     .await;
     run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_UP,
+        "the pull request escalations' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4070,6 +4146,12 @@ async fn schema_ready_needs_the_reconcile_pull_kind() {
 async fn schema_ready_needs_the_priority_read_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_DOWN,
+        "the pull request escalations' down migration",
+    )
+    .await;
     run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
@@ -4106,6 +4188,12 @@ async fn schema_ready_needs_the_priority_read_kind() {
     )
     .await;
     run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_UP,
+        "the pull request escalations' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4116,6 +4204,12 @@ async fn schema_ready_needs_the_priority_read_kind() {
 async fn schema_ready_needs_the_effect_service_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_DOWN,
+        "the pull request escalations' down migration",
+    )
+    .await;
     run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
@@ -4146,6 +4240,12 @@ async fn schema_ready_needs_the_effect_service_kind() {
     )
     .await;
     run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_UP,
+        "the pull request escalations' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4156,6 +4256,12 @@ async fn schema_ready_needs_the_effect_service_kind() {
 async fn schema_ready_needs_the_review_request_service_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_DOWN,
+        "the pull request escalations' down migration",
+    )
+    .await;
     run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     run_migration(
         &admin,
@@ -4174,6 +4280,12 @@ async fn schema_ready_needs_the_review_request_service_kind() {
     )
     .await;
     run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_UP,
+        "the pull request escalations' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -4184,12 +4296,24 @@ async fn schema_ready_needs_the_review_request_service_kind() {
 async fn schema_ready_needs_the_notice_kind() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_DOWN,
+        "the pull request escalations' down migration",
+    )
+    .await;
     run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
     assert!(matches!(
         queue.schema_ready().await,
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
+    run_migration(
+        &admin,
+        PULL_ESCALATIONS_UP,
+        "the pull request escalations' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
@@ -5901,8 +6025,14 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
         // The later migrations are reverted first and applied again last, in version order: the
         // job kind names' re-adds the CHECKs the registry's adds, over the generated names, and
         // the pull request reconcile kind's, the priority reads', the effect service kind's, the
-        // review request service kind's and the notice kind's re-add `jobs_service_kind` with
-        // their kinds.
+        // review request service kind's, the notice kind's and the pull request escalations'
+        // re-add `jobs_service_kind` with their kinds.
+        run_migration(
+            &admin,
+            PULL_ESCALATIONS_DOWN,
+            "the pull request escalations' down migration",
+        )
+        .await;
         run_migration(&admin, NOTICE_KIND_DOWN, "the notice kind's down migration").await;
         run_migration(
             &admin,
@@ -5997,6 +6127,12 @@ async fn the_runner_registry_migration_reverts_and_applies_again() {
         )
         .await;
         run_migration(&admin, NOTICE_KIND_UP, "the notice kind's up migration").await;
+        run_migration(
+            &admin,
+            PULL_ESCALATIONS_UP,
+            "the pull request escalations' up migration",
+        )
+        .await;
         assert_eq!(catalog_by_name(&admin).await, before, "round {round}");
         queue.schema_ready().await.expect("the schema is ready");
         let runners: i64 = admin

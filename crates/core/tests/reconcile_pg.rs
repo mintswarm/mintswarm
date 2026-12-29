@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust};
+use mintswarm_config::{StateOption, StateSettings, StatusMode, Trust, TrustPermission};
 use mintswarm_core::executor::priority_read::plan_priority_read;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
@@ -23,15 +23,17 @@ use mintswarm_core::item_dag::{
     ItemDag, LockedItems, Mark, PgItemDag, PullWrite, StoredItem, TrackedItems,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
+use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeCall, FakeTracker};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, ITEM_CHANGED_KIND, ItemKinds, PULL_CHANGED_KIND,
-    ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN, TrackerKinds,
+    ProjectActions, ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN, TrackerKinds,
 };
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
@@ -46,7 +48,7 @@ use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::source_ref::{DROP_MARKER, RepoLocator};
 use mintswarm_domain::tracker::{
     Assignee, Dependency, Direction, Issue, IssueType, Kinds, LabelSetter, Link, LinkKind, Login,
-    SetBy,
+    RepoRole, SetBy,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -107,11 +109,12 @@ fn trust() -> Trust {
 fn settings(kinds: Kinds) -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds,
         item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId(COMMIT.to_owned()),
@@ -240,11 +243,12 @@ impl Fixture {
             .expect("the pool settings are valid");
         let admission = ProjectAdmission::default();
         admission.set(&project(), settings(kinds));
+        admission.record_verdict(&project(), ProbeVerdict::Passed);
         let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
             .expect("no repository is shared");
         let senders =
             ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
-        senders.set(&project(), &trust());
+        senders.set(&project(), &trust(), TrustPermission::Off);
         Self {
             _db: db,
             admin,
@@ -393,6 +397,19 @@ impl Fixture {
         self.admin
             .execute(
                 "UPDATE mintswarm.item_dag_nodes SET admitted = true \
+                 WHERE project_id = $1 AND repository = $2 AND issue = $3",
+                &[&PROJECT, &key.repository(), &(key.issue().0 as i64)],
+            )
+            .await
+            .expect("the test store answers");
+    }
+
+    /// Clears the admission of the row of `key`, as the plane does once its de-admission grace
+    /// has passed.
+    async fn withdraw_admission(&self, key: &ItemKey) {
+        self.admin
+            .execute(
+                "UPDATE mintswarm.item_dag_nodes SET admitted = false \
                  WHERE project_id = $1 AND repository = $2 AND issue = $3",
                 &[&PROJECT, &key.repository(), &(key.issue().0 as i64)],
             )
@@ -738,6 +755,100 @@ fn label_set_by(fake: &FakeTracker, number: u64, login: Option<&str>) {
             })
         }),
     );
+}
+
+/// A fixture whose project lists no authors, trusts setters with write on its tracker, and
+/// reads their permissions from `source`.
+async fn by_permission(source: &FakePermissions) -> Fixture {
+    let mut fx = Fixture::new().await;
+    fx.admission.set(
+        &project(),
+        AdmissionSettings {
+            trust: Trust {
+                labels: vec![TRUSTED_LABEL.to_owned()],
+                ..Trust::default()
+            }
+            .with_own(vec![login(KEEPER), login(BEE)]),
+            permission: TrustPermission::Write,
+            ..settings(Kinds::issue_types([]))
+        },
+    );
+    let records = [record(PROJECT, &[(REPO, "main")], REPO)];
+    let routes = ProjectRoutes::new(&records).expect("no repository is shared");
+    fx.senders = ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes)
+        .with_permissions(source.shared(), &records);
+    fx.senders
+        .set(&project(), &Trust::default(), TrustPermission::Write);
+    fx
+}
+
+#[tokio::test]
+async fn reconcile_records_the_admitting_permission_beside_the_settings_commit() {
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .with("reader", Some(RepoRole::Read));
+    let fx = by_permission(&source).await;
+    fx.tracker
+        .add_issue(issue(1, &[], Some(IssueType::Plan), "writer"));
+    label_set_by(&fx.tracker, 1, Some("writer"));
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.expect("a full row");
+    assert_eq!(stored.item.row.depth, Depth::Full);
+    assert!(stored.item.row.admissible);
+    assert_eq!(stored.judged_with.as_deref(), Some(COMMIT));
+    assert_eq!(stored.admitted_permission, Some(RepoRole::Write));
+
+    // A child points at it, so a demotion keeps it as a stub.
+    fx.tracker
+        .add_issue(issue(2, &[], Some(IssueType::Implementation), "writer"));
+    label_set_by(&fx.tracker, 2, Some("writer"));
+    fx.tracker.set_links(
+        &IssueNumber(2),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 1,
+        }],
+    );
+    fx.run(2).await.unwrap();
+    assert_eq!(fx.row(&key(2)).await.unwrap().item.parent, Some(key(1)));
+
+    // The row is admitted, and then a reader sets the label again: within the de-admission
+    // grace the row stays full, judged with the settings commit, and admitted by no one.
+    fx.admit(&key(1)).await;
+    label_set_by(&fx.tracker, 1, Some("reader"));
+    fx.run(1).await.unwrap();
+    let kept = fx.row(&key(1)).await.expect("the admitted row stays");
+    assert_eq!(kept.item.row.depth, Depth::Full);
+    assert!(kept.item.row.admitted);
+    assert!(!kept.item.row.admissible);
+    assert!(kept.inadmissible_since.is_some());
+    assert_eq!(kept.judged_with.as_deref(), Some(COMMIT));
+    assert_eq!(kept.admitted_permission, None);
+
+    // Once the grace has passed admission is withdrawn, and the next untrusted read demotes the
+    // row to a stub its child still points at.
+    fx.withdraw_admission(&key(1)).await;
+    fx.run(1).await.unwrap();
+    let stub = fx.row(&key(1)).await.expect("the pointed-at stub stays");
+    assert_eq!(stub.item.row.depth, Depth::Stub);
+    assert_eq!(stub.item.children, BTreeSet::from([key(2)]));
+    assert_eq!(stub.judged_with, None);
+    assert_eq!(stub.admitted_permission, None);
+}
+
+#[tokio::test]
+async fn reconcile_does_not_admit_when_the_setter_permission_is_unknown() {
+    let source = FakePermissions::new().with("writer", None);
+    let fx = by_permission(&source).await;
+    fx.tracker
+        .add_issue(issue(1, &[], Some(IssueType::Plan), "writer"));
+    label_set_by(&fx.tracker, 1, Some("writer"));
+    fx.run(1).await.unwrap();
+    assert!(
+        fx.row(&key(1)).await.is_none(),
+        "an untrusted issue gets no row"
+    );
+    assert!(source.calls() > 0, "the permission was looked up");
 }
 
 #[tokio::test]
@@ -1446,6 +1557,8 @@ fn with_roles(fx: &Fixture, state: FieldSource, short_title: FieldSource) {
             ..settings(Kinds::issue_types([]))
         },
     );
+    fx.admission
+        .record_verdict(&project(), ProbeVerdict::Passed);
 }
 
 /// Both roles in field mode.

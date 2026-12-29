@@ -15,13 +15,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{ActionTable, PrioritySettings, Trust};
+use mintswarm_config::{PrioritySettings, Trust, TrustPermission};
 use mintswarm_core::field_maps::DriftEntry;
 use mintswarm_core::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, MemoryItemDag, ProjectView, PullWrite,
     TrackedItems,
 };
 use mintswarm_core::observe::{ERROR_DOMAIN, ObserveService, PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX};
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::{
     DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedBudget, ListedDirectives, ListedJob,
     ListedJobs, ListedRuns, PgJobQueueError, RunQuery, RunRow,
@@ -29,7 +30,7 @@ use mintswarm_core::queue::{
 use mintswarm_core::runs::{LogPage, LogQuery, PgRunsError, ReviewLogReads};
 use mintswarm_core::testing::item_dag::{PROJECT, full_row, key, project_view};
 use mintswarm_core::warnings::{OpenDrift, OpenOutage, OpenWarnings, WarningReads, WarningsError};
-use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
+use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectActions, ProjectAdmission};
 use mintswarm_domain::field::FieldFinding;
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{
@@ -138,12 +139,13 @@ fn settings() -> AdmissionSettings {
             authors: vec![Login("zmij".to_owned())],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: ComponentLabels::parse("component:{name}"),
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
@@ -160,6 +162,7 @@ fn service_on(git: GitHost) -> (MemoryItemDag, ObserveService<MemoryItemDag, Fak
     let dag = MemoryItemDag::new().with_project(project_view());
     let admission = ProjectAdmission::default();
     admission.set(&ProjectId(PROJECT.to_owned()), settings());
+    admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
     (
         dag.clone(),
         ObserveService::new(dag, FakeJobs::default(), retries(), admission, git),

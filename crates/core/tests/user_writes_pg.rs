@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     Action, ActionTable, ActionTrust, GitHubAdmission, People, ProviderKind, ProviderSettings,
-    Trust,
+    Trust, TrustPermission,
 };
 use mintswarm_core::auth_service::repo_roles::{RepoRoleCache, RoleRead, RoleReader};
 use mintswarm_core::auth_service::{AuthServiceImpl, Caller, Clock, GitHubLogin};
@@ -32,10 +32,13 @@ use mintswarm_core::availability::ownership::NoAcceptedState;
 use mintswarm_core::availability::{Target, never_confirm, urls};
 use mintswarm_core::ext::{PgTx, SingleTenant, TenantId};
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::tracker::github::{UserWrite, UserWrites};
 use mintswarm_core::user_writes::{ACTION_REFUSED, UserWritePath, UserWriteRequest};
-use mintswarm_core::watch::{AdmissionSettings, LINK_CHANGED_KIND, ProjectAdmission};
+use mintswarm_core::watch::{
+    AdmissionSettings, LINK_CHANGED_KIND, ProjectActions, ProjectAdmission,
+};
 use mintswarm_domain::auth::{
     ActionOutcome, ClientKindName, GitHubLink, GitHubSessionFacts, Identity, LinkStateName,
     SecretRef, Session, TokenHash,
@@ -192,15 +195,18 @@ fn settings() -> AdmissionSettings {
     };
     AdmissionSettings {
         trust: Trust::default(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
-        actions: ActionTable::default()
-            .with(Action::ApprovePlan, owner.clone())
-            .with(Action::ApproveDesign, owner.clone())
-            .with(Action::ApproveDecomposition, owner),
+        actions: ProjectActions::uniform(
+            ActionTable::default()
+                .with(Action::ApprovePlan, owner.clone())
+                .with(Action::ApproveDesign, owner.clone())
+                .with(Action::ApproveDecomposition, owner),
+        ),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId(HEAD.to_owned()),
@@ -303,6 +309,7 @@ impl World {
         });
         let admission = ProjectAdmission::default();
         admission.set(&ProjectId(PROJECT.to_owned()), settings());
+        admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
         let github = Responder::start().await;
         let path_grants = match path_grants {
             PathGrants::Served => Some(grants),

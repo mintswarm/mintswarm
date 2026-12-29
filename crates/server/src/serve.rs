@@ -5,8 +5,8 @@
 //! which answer `503` until the API services resolve. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
-//! Control API's `ObserveService`, `ControlService` and `IntakeService` and the
-//! `mintswarm.auth.v1.AuthService`, all over gRPC, and the Control API, the watch's `Subscribe`
+//! Control API's `ObserveService`, `ControlService`, `IntakeService` and `AttentionService`
+//! and the `mintswarm.auth.v1.AuthService`, all over gRPC, and the Control API, the watch's `Subscribe`
 //! and the `AuthService`'s annotated routes over HTTP JSON too, through `mintswarm_transcode`.
 //! Only after that does it start the plane under its leader lock. So every instance, standby or
 //! leader, receives from its start, and ingests and serves the API once the stores open;
@@ -62,17 +62,27 @@
 //! GitHub with: the sign-in App's user-token client on `github.web` and `github.api`, and the
 //! RepoRole cache's reader, the keeper's token client over every project's code repositories, so
 //! that role reads mint within the plane permission set, metadata read only. [`spawn_trust`] starts one trust loop per project, which reads the
-//! project's trusted authors at its settings location's head through the keeper App, and again
-//! on each new commit a settings push or the periodic head check finds; until a project's read
-//! succeeds, its senders are SELF-only. [`spawn_executor`] waits for
+//! project's trusted authors and trust permission at its settings location's head through the
+//! keeper App, and again on each new commit a settings push or the periodic head check finds;
+//! until a project's read succeeds, its senders are SELF-only. With the keeper, the senders read
+//! permissions on each project's tracking trackers through the collaborator permission cache,
+//! on a pool of its own, minting from each tracker's installation with the keeper's token
+//! client; without it every permission is unknown. [`spawn_probes`] starts one probe loop per
+//! project beside its trust loop, on every instance, reading through a [`GitHubProbeHost`] as the
+//! keeper and, when the bee's key was read and its client builds, the bee: the project is held,
+//! its admission lookup not loaded, until a run passes, and the probe reruns on a push to one of
+//! its location refs ([`location_pushes`]), on an installation event for one of its installations
+//! ([`installation_reruns`]), and after a run whose failures are all transient. Each run's
+//! failures, warnings and per-tracker serves reports become report lines when they change
+//! ([`probe_reports`]), and a verdict line every run. [`spawn_executor`] waits for
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
 //! which prunes the attempt log, folds the job log's old attempts into summaries, polls GitHub's
 //! status page, runs `reconcile` jobs and completes `replan` jobs, and the instance's assigner
 //! loop, which assigns runner jobs to runners, and its job-log follower, which appends a
 //! `plane.job_changed` event for each job-log row that names a plane job.
 //!
-//! State-sync runs from the same process ([`crate::state_sync`]): each project's trust loop
-//! sends the project's id once its settings load, and the executor's task, once the queue
+//! State-sync runs from the same process ([`crate::state_sync`]): each project is announced
+//! once its settings load and a probe run has passed ([`LoadedOnce`]), and the executor's task, once the queue
 //! opens, builds the project's evaluators, plans its start sweep and runs its `evaluate`,
 //! `effect`, `sweep` and `sweep_commit` jobs. The host hands every delivery it stores for a project to
 //! the [`DeliveryRelay`], off the ingest path, and a delivery reported lost marks every loaded
@@ -119,6 +129,7 @@ use mintswarm_config::{
 };
 use mintswarm_core::app_keys::{AppKeyError, app_token_client, bot_login, read_app_keys};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
+use mintswarm_core::attention::AttentionService;
 use mintswarm_core::auth_service::repo_roles::{
     KeeperRoleReader, RoleRead, RoleReadError, RoleReader,
 };
@@ -156,6 +167,8 @@ use mintswarm_core::pins::github::GitHubPinHost;
 use mintswarm_core::pins::{PgPins, PinHost};
 use mintswarm_core::plane::{self, DatabaseConfigError, Intervals, Leader, Readiness, StartError};
 use mintswarm_core::priority::PgPriority;
+use mintswarm_core::probe::github::GitHubProbeHost;
+use mintswarm_core::probe::{ProbeReruns, ProbeRun, ProjectProbeHost, probe_loop};
 use mintswarm_core::projects::{ProjectRoutes, SharedRepository};
 use mintswarm_core::queue::{LockReport, LockWait, PgJobQueue};
 use mintswarm_core::registry::PgRegistry;
@@ -163,6 +176,8 @@ use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
+use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
+use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
     AuthorisationRevoked, HandOff, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK,
     JobLogFollower, JobLogReport, LocationTrustSource, MembershipChanged, Normalised, PgWatchLog,
@@ -182,6 +197,7 @@ use mintswarm_github::{
     UserTokenClient, plane_installation_permissions,
 };
 use mintswarm_proto::auth::v1::auth_service_server::AuthServiceServer;
+use mintswarm_proto::control::v1::attention_service_server::AttentionServiceServer;
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
@@ -200,8 +216,8 @@ use tonic::service::Routes;
 use crate::auth_edge::{self, Edge};
 use crate::control_api;
 use crate::state_sync::{
-    DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
-    Tracked, load_projects_after,
+    DeliveryRelay, GitHubBuilder, LoadSetup, LoadedOnce, PrioritySetup, RELAY_CAPACITY, RelayDrain,
+    ResolvedProjectSources, Tables, Tracked, load_projects_after,
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
@@ -428,6 +444,55 @@ pub enum Report {
     RunnerTokensUnavailable(String),
     /// The delivery log's writer had not drained its queue when the stop's bound passed.
     LogWriterTimeout,
+    /// A project's probe run failed a check.
+    ProbeFailure {
+        /// The project's id.
+        project: String,
+        /// The check, such as `missing_ref`.
+        check: &'static str,
+        /// What the failure names.
+        subject: String,
+    },
+    /// A project's probe run reported a warning.
+    ProbeWarning {
+        /// The project's id.
+        project: String,
+        /// The check, such as `unresolved_role`.
+        check: &'static str,
+        /// What the warning names.
+        subject: String,
+    },
+    /// What one tracker of a project can serve, as its probe run found.
+    ProbeServes {
+        /// The project's id.
+        project: String,
+        /// The tracker's key.
+        tracker: String,
+        /// The roles it can serve, `tracking` before `source`.
+        serves: Vec<&'static str>,
+        /// Each capability it misses, as `<role>: <capability>`.
+        missing: Vec<String>,
+    },
+    /// A project's probe run ended: passed, or held.
+    ProbeVerdict {
+        /// The project's id.
+        project: String,
+        /// Whether the run found no failure.
+        passed: bool,
+        /// How many failures the run found.
+        failures: usize,
+        /// How many warnings the run found.
+        warnings: usize,
+        /// The wait before a timed rerun, for a run whose failures are all transient.
+        rerun_in: Option<Duration>,
+    },
+    /// A project gets no probe, for this reason, and stays held.
+    ProbeOff {
+        /// The project's id.
+        project: String,
+        /// Why.
+        error: String,
+    },
     /// A project's state-sync reported an event.
     StateSync {
         /// The project's id.
@@ -652,6 +717,52 @@ struct StateSyncLine<'a> {
     error: Option<&'a str>,
 }
 
+/// A probe line: `probe` is `failure`, `warning`, `serves`, `passed`, `held` or `off`.
+#[derive(Serialize)]
+struct ProbeLine<'a> {
+    at: String,
+    project: &'a str,
+    probe: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracker: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serves: Option<&'a [&'static str]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failures: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rerun_in_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+impl<'a> ProbeLine<'a> {
+    /// The line of `project`'s `probe` event, every other key unset.
+    fn of(project: &'a str, probe: &'static str) -> Self {
+        Self {
+            at: format_rfc3339_utc(SystemTime::now()),
+            project,
+            probe,
+            check: None,
+            subject: None,
+            tracker: None,
+            serves: None,
+            missing: None,
+            failures: None,
+            warnings: None,
+            rerun_in_s: None,
+            error: None,
+        }
+    }
+}
+
 /// A trust line.
 #[derive(Serialize)]
 struct TrustLine<'a> {
@@ -777,6 +888,51 @@ impl Report {
             Self::LogWriterTimeout => serde_json::to_string(&DeliveryLogLine {
                 at: format_rfc3339_utc(SystemTime::now()),
                 delivery_log: "writer_timeout",
+            }),
+            Self::ProbeFailure {
+                project,
+                check,
+                subject,
+            } => serde_json::to_string(&ProbeLine {
+                check: Some(check),
+                subject: Some(subject),
+                ..ProbeLine::of(project, "failure")
+            }),
+            Self::ProbeWarning {
+                project,
+                check,
+                subject,
+            } => serde_json::to_string(&ProbeLine {
+                check: Some(check),
+                subject: Some(subject),
+                ..ProbeLine::of(project, "warning")
+            }),
+            Self::ProbeServes {
+                project,
+                tracker,
+                serves,
+                missing,
+            } => serde_json::to_string(&ProbeLine {
+                tracker: Some(tracker),
+                serves: Some(serves),
+                missing: Some(missing),
+                ..ProbeLine::of(project, "serves")
+            }),
+            Self::ProbeVerdict {
+                project,
+                passed,
+                failures,
+                warnings,
+                rerun_in,
+            } => serde_json::to_string(&ProbeLine {
+                failures: Some(*failures),
+                warnings: Some(*warnings),
+                rerun_in_s: rerun_in.map(|wait| wait.as_secs()),
+                ..ProbeLine::of(project, if *passed { "passed" } else { "held" })
+            }),
+            Self::ProbeOff { project, error } => serde_json::to_string(&ProbeLine {
+                error: Some(error),
+                ..ProbeLine::of(project, "off")
             }),
             Self::StateSync {
                 project,
@@ -1099,7 +1255,7 @@ async fn host_hooked<S: WatchLog + 'static>(
             }
         },
     ));
-    let mut ingest = Ingest::new(store, head, senders);
+    let mut ingest = Ingest::new(store, head, senders).with_stop(deliveries.stop_mark());
     if let Some(hand_off) = hand_off {
         ingest = ingest.with_hand_off(hand_off);
     }
@@ -1179,6 +1335,8 @@ pub struct ApiServices {
     /// The login providers, the login RPCs and the session RPCs, each guarded RPC behind the
     /// session check.
     pub auth: AuthServiceImpl,
+    /// The attention reads over the open interaction jobs.
+    pub attention: AttentionService,
 }
 
 /// Why `serve` cannot serve its github login providers.
@@ -1335,6 +1493,7 @@ pub fn api_services(
     ApiServices {
         auth: AuthServiceImpl::serving(queue.pool().clone(), providers, github, system_clock()),
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
+        attention: AttentionService::new(queue.clone(), admission.clone()),
         intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
         control: ControlService::new(
             queue,
@@ -1666,6 +1825,7 @@ async fn serve_api<S: WatchLog + 'static>(
             .add_service(ObserveServiceServer::new(services.observe))
             .add_service(ControlServiceServer::new(services.control))
             .add_service(IntakeServiceServer::new(services.intake))
+            .add_service(AttentionServiceServer::new(services.attention))
             .add_service(AuthServiceServer::new(services.auth))
     } else {
         Routes::new(WatchServiceServer::new(watch))
@@ -1775,9 +1935,9 @@ async fn drain<S: WatchLog>(
 /// reads contents and metadata only for each location's own repository. The settings are read
 /// with `apps`, the plane's slug-to-role pairs, and with the keeper and `bees`, the bee's bot
 /// logins, trusted to set a trusted label. Each project is registered in `marks`, whose wake
-/// re-reads it, and its loop sets its entries in `senders` and `admission` and sends the
-/// project's id on `loaded` once both halves load ([`trust_task`]). The loops run until the
-/// returned set is dropped.
+/// re-reads it, and its loop sets its entries in `senders` and `admission` and offers the
+/// project on `loaded` once both halves load ([`trust_task`]), which announces it once its probe
+/// has passed too. The loops run until the returned set is dropped.
 ///
 /// With no project it does nothing. Each loop's reports become [`Report::TrustFailing`] and
 /// [`Report::TrustLoaded`]; a project with no code repository gets one [`Report::TrustFailing`]
@@ -1793,7 +1953,7 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
     senders: &ProjectSenders,
     admission: &ProjectAdmission,
     marks: &SettingsMarks,
-    loaded: &mpsc::UnboundedSender<ProjectId>,
+    loaded: &LoadedOnce,
     tokens: &Arc<T>,
     bot: &Login,
     bees: &[Login],
@@ -1852,6 +2012,131 @@ pub fn settings_pushes(marks: &SettingsMarks) -> HandOff {
     })
 }
 
+/// The settings-push hook over `marks` and `reruns`: [`settings_pushes`], and then
+/// [`ProbeReruns::delivered`], which reruns the project's probe when the push moved one of its
+/// location refs. Only this instance's loops are signalled.
+pub fn location_pushes(marks: &SettingsMarks, reruns: &ProbeReruns) -> HandOff {
+    let settings = settings_pushes(marks);
+    let reruns = reruns.clone();
+    Arc::new(move |project: &ProjectId, normalised: &Normalised| {
+        settings(project, normalised);
+        reruns.delivered(project, normalised);
+    })
+}
+
+/// The installation hook over `hook` and `reruns`: `hook`, the availability hook when there is
+/// one, and then [`ProbeReruns::installation`], which reruns the probe of each project with the
+/// installation. The hook's error is kept; the signal cannot fail.
+pub fn installation_reruns(
+    hook: Option<InstallationChanges>,
+    reruns: &ProbeReruns,
+) -> InstallationChanges {
+    let reruns = reruns.clone();
+    Arc::new(move |installation: u64| {
+        let changed = hook.as_ref().map(|hook| hook(installation));
+        let reruns = reruns.clone();
+        Box::pin(async move {
+            let result = match changed {
+                Some(changed) => changed.await,
+                None => Ok(()),
+            };
+            reruns.installation(installation);
+            result
+        })
+    })
+}
+
+/// The serve reports of `project`'s probe `run`: when the run changed, one
+/// [`Report::ProbeFailure`] per failure, one [`Report::ProbeWarning`] per warning and one
+/// [`Report::ProbeServes`] per tracker; and every run one [`Report::ProbeVerdict`].
+pub fn probe_reports(project: &ProjectId, run: &ProbeRun) -> Vec<Report> {
+    let id = &project.0;
+    let found = &run.report;
+    let mut reports = Vec::new();
+    if run.changed {
+        reports.extend(found.failures.iter().map(|failure| Report::ProbeFailure {
+            project: id.clone(),
+            check: failure.check(),
+            subject: failure.subject(),
+        }));
+        reports.extend(found.warnings.iter().map(|warning| Report::ProbeWarning {
+            project: id.clone(),
+            check: warning.check(),
+            subject: warning.subject(),
+        }));
+        reports.extend(found.serves.iter().map(|serves| {
+            Report::ProbeServes {
+                project: id.clone(),
+                tracker: serves.tracker.to_string(),
+                serves: serves.serves.iter().map(|role| role.as_str()).collect(),
+                missing: serves
+                    .missing
+                    .iter()
+                    .map(|missing| format!("{}: {}", missing.role, missing.capability.name()))
+                    .collect(),
+            }
+        }));
+    }
+    reports.push(Report::ProbeVerdict {
+        project: id.clone(),
+        passed: found.passed(),
+        failures: found.failures.len(),
+        warnings: found.warnings.len(),
+        rerun_in: run.rerun_in,
+    });
+    reports
+}
+
+/// Starts one probe loop per record of `projects` over `host`, with the slug-to-role pairs
+/// `apps` ([`probe_loop`]), each recording its verdicts in `admission` and waiting on its signal
+/// in `reruns`. Each run's [`probe_reports`] go to `report`, and after each run that passes the
+/// project is offered on `loaded`, which announces it once its trust has loaded too. One
+/// project's failure holds back no other. The loops run until the returned set is dropped.
+pub fn spawn_probes<H: ProjectProbeHost + Send + Sync + 'static>(
+    projects: &[ProjectRecord],
+    host: &Arc<H>,
+    apps: &[(String, AppRole)],
+    admission: &ProjectAdmission,
+    reruns: &ProbeReruns,
+    loaded: &LoadedOnce,
+    report: impl Fn(&Report) + Clone + Send + Sync + 'static,
+) -> JoinSet<()> {
+    let mut loops = JoinSet::new();
+    for project in projects {
+        let record = project.clone();
+        let host = Arc::clone(host);
+        let apps = apps.to_vec();
+        let verdicts = admission.verdicts();
+        let signal = reruns
+            .signal(project.id())
+            .unwrap_or_else(|| Arc::new(Notify::new()));
+        let loaded = loaded.clone();
+        let report = report.clone();
+        loops.spawn(async move {
+            let id = record.id().clone();
+            probe_loop(&record, host.as_ref(), &apps, &verdicts, &signal, |run| {
+                for line in probe_reports(&id, &run) {
+                    report(&line);
+                }
+                if run.report.passed() {
+                    loaded.offer(&id);
+                }
+            })
+            .await;
+        });
+    }
+    loops
+}
+
+/// The [`Report::ProbeOff`] of `project`, which `serve` probes only through the keeper App and
+/// holds without it.
+pub fn probe_off(project: &ProjectRecord) -> Report {
+    Report::ProbeOff {
+        project: project.id().0.clone(),
+        error: "the project is probed through the keeper App, which serve does not hold".to_owned(),
+    }
+}
+
 /// The [`Report::TrustFailing`] of class `no_repository` for `project`, which has no code
 /// repository to read its trust from and so gets no trust loop.
 pub fn no_repository(project: &ProjectRecord) -> Report {
@@ -1865,15 +2150,15 @@ pub fn no_repository(project: &ProjectRecord) -> Report {
 /// One project's trust task: [`trust_loop`] over `source`, woken by `wake`, which runs until the
 /// task is aborted. Its reports become [`Report::TrustFailing`] and [`Report::TrustLoaded`], one
 /// for each new settings commit, and at [`TrustReport::Ready`], once both halves of the
-/// project's settings have loaded, the project's id is sent on `loaded`, for state-sync to build
-/// the project from the settings `admission` then holds.
+/// project's settings have loaded, the project is offered on `loaded`, which announces it for
+/// state-sync to build from the settings `admission` then holds once its probe has passed too.
 pub async fn trust_task(
     source: impl TrustSource,
     project: ProjectId,
     wake: Arc<Notify>,
     senders: ProjectSenders,
     admission: ProjectAdmission,
-    loaded: mpsc::UnboundedSender<ProjectId>,
+    loaded: LoadedOnce,
     report: impl Fn(&Report),
 ) {
     let id = project.0.clone();
@@ -1889,9 +2174,7 @@ pub async fn trust_task(
                 authors,
             },
             TrustReport::Ready => {
-                // A closed channel means nothing builds state-sync any more; the trust still
-                // holds.
-                let _ = loaded.send(project.clone());
+                loaded.offer(&project);
                 return;
             }
         };
@@ -2036,6 +2319,22 @@ pub(crate) fn tracked(project: &ProjectRecord, repository: String) -> Option<Tra
     })
 }
 
+/// The sources of each of `projects`, as its record names them, resolved through `parents`: the
+/// resolved sources, or why they could not be resolved.
+pub(crate) async fn project_sources(
+    projects: &[ProjectRecord],
+    parents: &impl RepositoryParents,
+) -> ResolvedProjectSources {
+    let mut sources = ResolvedProjectSources::new();
+    for project in projects {
+        let resolved = resolve(&RecordSources::of_record(project), parents)
+            .await
+            .map_err(|error| chain(&error));
+        sources.insert(project.id().clone(), resolved);
+    }
+    sources
+}
+
 /// `project`'s code repositories hosted on GitHub, the `repository` of each of
 /// [`ProjectRecord::repositories`] on [`Host::Github`], `owner/name`, in the order given.
 pub(crate) fn code_repositories(project: &ProjectRecord) -> Vec<String> {
@@ -2066,7 +2365,8 @@ pub struct ReconcileSetup<R> {
 }
 
 /// What the plane executor's `pin` handler needs beside the job queue: the host it reads
-/// through and the project records it pins items of.
+/// through, the project records it pins items of and the App slug-to-role pairs it loads their
+/// settings with.
 #[derive(Debug)]
 pub struct PinSetup<H> {
     /// The hosting reads; `None` without the keeper App, which `serve` holds whenever it serves
@@ -2074,6 +2374,8 @@ pub struct PinSetup<H> {
     pub host: Option<Arc<H>>,
     /// The projects the plane serves.
     pub projects: Vec<ProjectRecord>,
+    /// The plane's App slug-to-role pairs ([`app_pairs`]).
+    pub apps: Vec<(String, AppRole)>,
 }
 
 /// The open of the watch log the plane's own events are appended to: the keeper's merge
@@ -2098,12 +2400,17 @@ pub struct StateSyncSetup {
     pub relay: DeliveryRelay,
     /// The relay's drain.
     pub drain: RelayDrain,
-    /// The id of each project whose trust has loaded.
+    /// The id of each project whose trust has loaded and whose probe has passed.
     pub loaded: mpsc::UnboundedReceiver<ProjectId>,
+    /// The announcement of each project on `loaded`, released by the loader for a project it
+    /// finds not loaded.
+    pub announced: LoadedOnce,
     /// Each project's loaded admission settings.
     pub admission: ProjectAdmission,
     /// The repository each project tracks and its work branch.
     pub repositories: HashMap<ProjectId, Tracked>,
+    /// Each project's sources, resolved at start with the keeper's token client.
+    pub sources: ResolvedProjectSources,
     /// `approvals.since` of the plane's settings.
     pub commands_since: Option<String>,
     /// The keeper; `None` when `serve` serves no project with a code repository and could not
@@ -2282,6 +2589,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                     Arc::new(PgBlobs::new(queue.pool().clone())),
                     PgJobLog::new(queue.pool().clone()),
                     pins.projects,
+                    pins.apps,
                 )),
             );
         }
@@ -2398,7 +2706,7 @@ fn start_state_sync(
             queue.item_dag(),
             reads,
             setup.admission.clone(),
-            senders,
+            senders.clone(),
             Arc::clone(&sink),
         );
         let builder = GitHubBuilder::new(
@@ -2414,7 +2722,10 @@ fn start_state_sync(
             builder,
             queue: queue.clone(),
             admission: setup.admission,
+            announced: setup.announced,
+            senders,
             repositories: setup.repositories,
+            sources: setup.sources,
             commands_since: setup.commands_since,
             tables: setup.tables,
             relay: setup.relay,
@@ -2459,7 +2770,10 @@ fn start_state_sync(
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// `config.github.api` ([`GITHUB_API`](mintswarm_github::GITHUB_API) by default), with the one
-/// keeper token client that `reconcile`, `pin` and state-sync use too, and the plane
+/// keeper token client that `reconcile`, `pin` and state-sync use too, the probe loops with
+/// [`spawn_probes`], reading as the keeper and, when its key was read and its client builds, the
+/// bee, each project held until a probe run passes and given one [`Report::ProbeOff`] line and
+/// no loop without the keeper, and the plane
 /// executor with [`spawn_executor`] once the job queue opens, which prunes the attempt log, folds
 /// the job log's old attempts, polls GitHub's status page and runs `reconcile`,
 /// `reconcile_pull`, `replan` and `pin` jobs, beside the assigner loop under `config.queue` and the job-log follower, and holds them until it returns.
@@ -2555,7 +2869,23 @@ async fn serve_plane(
         }
     };
     let keeper = build_keeper(&config, keys.remove(&AppRole::Keeper))?;
-    let bee = keys.remove(&AppRole::Bee).map(|read| {
+    let bee_read = keys.remove(&AppRole::Bee);
+    // The probe reads an installation with no role with each App key serve holds: the bee's too
+    // when it was read and its client builds.
+    let probe_bee = bee_read.as_ref().and_then(|read| {
+        let entry = read.as_ref().ok()?;
+        let app = config.apps.get(&AppRole::Bee)?;
+        app_token_client(
+            &config.github.api,
+            AppRole::Bee,
+            app,
+            entry,
+            Clock::system(),
+        )
+        .ok()
+        .map(|client| Arc::new(client.with_limit(plane_installation_permissions())))
+    });
+    let bee = bee_read.map(|read| {
         let built = read.and_then(|entry| {
             let app = config
                 .apps
@@ -2574,7 +2904,12 @@ async fn serve_plane(
     let github = github_login(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
     let availability =
         AvailabilitySetup::of(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
-    let installation_changes = availability.installation_changes(&database)?;
+    // Each project's probe rerun signal, given by its location pushes and installation events.
+    let reruns = ProbeReruns::new(&config.projects);
+    let installation_changes = Some(installation_reruns(
+        availability.installation_changes(&database)?,
+        &reruns,
+    ));
     let authorisation_revoked = authorisation_revoked(&config, &secret_store, &database)?;
     let membership_changes = membership_changes(&config, &database)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
@@ -2692,12 +3027,29 @@ async fn serve_plane(
         Senders::new(&Trust::default(), settings.self_logins),
         project_routes,
     );
+    // With the keeper, permissions on the tracking trackers are read through the collaborator
+    // permission cache; without it every permission is unknown, which trusts no one.
+    let senders = match &keeper {
+        Some(keeper) => {
+            let reader =
+                InstallationPermissionReader::new(&config.github.api, Arc::clone(&keeper.tokens))
+                    .with_retry(RetryPolicy::default());
+            let cache = TrustPermissionCache::new(
+                plane::open_pool(&database)?,
+                Arc::new(reader),
+                system_clock(),
+            );
+            senders.with_permissions(Arc::new(cache), &config.projects)
+        }
+        None => senders,
+    };
     // Held until `run` returns, which aborts the loops still retrying.
     let admission = ProjectAdmission::default();
     // Each project's settings location and the wake of its trust loop, marked by settings pushes.
     let marks = SettingsMarks::default();
-    // Made before the trust loops, so an id sent before the job queue opens waits here.
-    let (loaded, loaded_ids) = mpsc::unbounded_channel();
+    // Made before the trust and probe loops, so an id sent before the job queue opens waits here.
+    let (loaded_sender, loaded_ids) = mpsc::unbounded_channel();
+    let loaded = LoadedOnce::new(loaded_sender, admission.clone());
     let tables = Tables::default();
     let (relay, drain) = DeliveryRelay::new(
         tables.hand_offs.clone(),
@@ -2726,6 +3078,39 @@ async fn serve_plane(
             JoinSet::new()
         }
     };
+    // Held until `run` returns, which aborts the probe loops: one per project, beside its trust
+    // loop, on every instance.
+    let _probes = match &keeper {
+        Some(keeper) => {
+            let mut apps = vec![(AppRole::Keeper, Arc::clone(&keeper.tokens))];
+            if let Some(bee) = probe_bee {
+                apps.push((AppRole::Bee, bee));
+            }
+            let host = Arc::new(GitHubProbeHost::new(
+                GitHubPinHost::new(
+                    &config.github.api,
+                    Arc::clone(&keeper.tokens),
+                    keeper.bot.clone(),
+                ),
+                apps,
+            ));
+            spawn_probes(
+                &config.projects,
+                &host,
+                &app_pairs(&config.apps),
+                &admission,
+                &reruns,
+                &loaded,
+                write_report,
+            )
+        }
+        None => {
+            for project in &config.projects {
+                write_report(&probe_off(project));
+            }
+            JoinSet::new()
+        }
+    };
     let reads = keeper.as_ref().map(|keeper| {
         Arc::new(GitHubReconcileReads::new(
             &config.github.api,
@@ -2740,8 +3125,24 @@ async fn serve_plane(
             tracked_repository(project).map(|repository| (project.id().clone(), repository))
         })
         .collect();
+    // Each project's sources, resolved once at start with the keeper's token client: parents are
+    // read only for a project that names a source tracker, and a project whose read fails is
+    // left off until serve starts again.
+    let sources = match &keeper {
+        Some(keeper) => {
+            let parents = TokenParents::new(
+                Arc::clone(&keeper.tokens),
+                &config.github.api,
+                RetryPolicy::default(),
+                keeper.bot.clone(),
+            );
+            project_sources(&config.projects, &parents).await
+        }
+        None => ResolvedProjectSources::new(),
+    };
     // The keeper files submitted tickets in each project's tracked repository; without the
-    // keeper every filer is none, and a submit is `TRACKER_FAILED`.
+    // keeper every filer is none, and a submit is `TRACKER_FAILED`, as it is for a project whose
+    // sources could not be resolved.
     let filers = KeeperFilers::new(
         &config.github.api,
         RetryPolicy::default(),
@@ -2756,6 +3157,12 @@ async fn serve_plane(
             keeper.app_id,
             keeper.bot.clone(),
             keeper.bees.clone(),
+            sources
+                .iter()
+                .filter_map(|(project, resolved)| {
+                    Some((project.clone(), resolved.as_ref().ok()?.clone()))
+                })
+                .collect(),
         ),
         None => filers,
     };
@@ -2772,8 +3179,10 @@ async fn serve_plane(
         relay: relay.clone(),
         drain,
         loaded: loaded_ids,
+        announced: loaded.clone(),
         admission: admission.clone(),
         repositories: tracked,
+        sources,
         commands_since: config.approvals.since.clone(),
         keeper: keeper.clone(),
         self_logins,
@@ -2789,7 +3198,9 @@ async fn serve_plane(
             ))
         }),
         projects: config.projects.clone(),
+        apps: app_pairs(&config.apps),
     };
+    let team_reads = reads.clone();
     let reconcile = ReconcileSetup {
         admission: admission.clone(),
         senders: senders.clone(),
@@ -2843,8 +3254,14 @@ async fn serve_plane(
             if let Some(links) = links {
                 services.auth = services.auth.with_links(links);
             }
-            let availability = availability.on(&reads_queue, &services.auth);
-            services.observe = services.observe.with_availability(Arc::new(availability));
+            let availability = Arc::new(availability.on(&reads_queue, &services.auth));
+            services.observe = services
+                .observe
+                .with_availability(Arc::clone(&availability));
+            services.attention = services.attention.with_caller(availability);
+            if let Some(team_reads) = team_reads {
+                services.attention = services.attention.with_teams(team_reads);
+            }
             edge.serve(services.auth.web_sign_in(installation, code_client));
             services
         }
@@ -2862,7 +3279,7 @@ async fn serve_plane(
             installation_changes,
             authorisation_revoked,
             membership_changes,
-            settings_pushes: Some(settings_pushes(&marks)),
+            settings_pushes: Some(location_pushes(&marks, &reruns)),
         },
         write_report,
     ));
@@ -3882,8 +4299,13 @@ projects:
             relay,
             drain,
             loaded: tokio::sync::mpsc::unbounded_channel().1,
+            announced: crate::state_sync::LoadedOnce::new(
+                tokio::sync::mpsc::unbounded_channel().0,
+                mintswarm_core::watch::ProjectAdmission::default(),
+            ),
             admission: mintswarm_core::watch::ProjectAdmission::default(),
             repositories: std::collections::HashMap::new(),
+            sources: std::collections::HashMap::new(),
             commands_since: None,
             keeper: None,
             self_logins: Vec::new(),

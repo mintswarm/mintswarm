@@ -105,7 +105,7 @@ round=1
 while :; do
     filed=0
     output="$(msw_tool --server --head "origin/$MSW_WORK_BRANCH" tool file-tickets "$issue" --repo "$MSW_REPO" \
-        --setup "$MSW_DOGFOOD/project-setup.yaml" --base "$work" --record-url "$record" --artefact "$artefact")" ||
+        --setup "$MSW_DOGFOOD/project-setup.yaml" --project-setup "$MSW_DOGFOOD/project-setup.yaml" --base "$work" --record-url "$record" --artefact "$artefact")" ||
         filed=$?
     printf '%s\n' "$output"
     while read -r kind target fact; do

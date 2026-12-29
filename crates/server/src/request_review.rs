@@ -21,7 +21,7 @@ use std::fmt;
 use std::io::Write;
 
 use mintswarm_core::approvals::approver::{LeftOut, Reviewers, Uncovered, choose_reviewers};
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::approval::{Eligibility, GroupKey};
 use mintswarm_domain::codeowners::Owner;
@@ -29,6 +29,7 @@ use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::tracker::{Login, ReviewRequests};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, is_commit_id};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached.
@@ -53,6 +54,8 @@ pub struct Request {
     pub pr: u64,
     /// The commit CODEOWNERS is read at, as given.
     pub base: String,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `request-review` did not finish, or finished in part.
@@ -62,6 +65,8 @@ enum RequestReviewError {
     Repo(String),
     #[error("--base must be a full commit id, not '{0}'")]
     Base(String),
+    #[error(transparent)]
+    Records(#[from] RecordError),
     #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error("#{pr} changes no path, so no review was requested")]
@@ -85,7 +90,7 @@ enum RequestReviewError {
 impl RequestReviewError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Repo(_) | Self::Base(_) => REFUSED,
+            Self::Repo(_) | Self::Records(_) | Self::Base(_) => REFUSED,
             Self::Keeper(error) if error.before_request() => REFUSED,
             Self::Partial { .. } => PARTIAL,
             Self::Keeper(_)
@@ -161,7 +166,11 @@ async fn act(
     if !is_commit_id(&request.base) {
         return Err(RequestReviewError::Base(request.base.clone()));
     }
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<RequestReviewError>)?;
     let pr = PrNumber(request.pr);
     let author = keeper.read_pull_author(pr.clone()).await?;
     let reviewers = choose_reviewers(

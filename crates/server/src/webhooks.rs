@@ -614,6 +614,14 @@ impl Deliveries {
         *self.mark.borrow()
     }
 
+    /// The mark a stop sets with the drain deadline, for [`Ingest::with_stop`] to end the
+    /// permission lookups in flight at it.
+    ///
+    /// [`Ingest::with_stop`]: mintswarm_core::watch::Ingest::with_stop
+    pub fn stop_mark(&self) -> watch::Receiver<Option<Instant>> {
+        self.mark.clone()
+    }
+
     /// Closes the queue as [`Receiver::close_queue`] does.
     pub fn close_queue(&self) {
         self.closing.close();

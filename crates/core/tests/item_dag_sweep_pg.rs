@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
+    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
@@ -29,6 +29,7 @@ use mintswarm_core::item_dag::{
     ItemDag, ItemWrite, LockedItems, Mark, PgItemDag, PullWrite, TrackedItems,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::{SWEEP_PRIORITY, evaluate_key};
@@ -38,7 +39,9 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, PullListingCall};
 use mintswarm_core::tracker::BlockersListing;
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
-use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission, ProjectSenders, Senders};
+use mintswarm_core::watch::{
+    AdmissionSettings, ProjectActions, ProjectAdmission, ProjectSenders, Senders,
+};
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{
@@ -119,6 +122,7 @@ fn state_field() -> FieldSource {
 fn admission_settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         item_kinds: Default::default(),
         grace: Duration::from_secs(600),
@@ -133,7 +137,7 @@ fn admission_settings() -> AdmissionSettings {
                 })
                 .collect(),
         }),
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         settings_commit: RevId("c".repeat(40)),
         definitions_commit: RevId("c".repeat(40)),
         short_title: None,
@@ -292,6 +296,7 @@ async fn world() -> World {
     tracker.set_now(NOW);
     let admission = ProjectAdmission::default();
     admission.set(&project(), admission_settings());
+    admission.record_verdict(&project(), ProbeVerdict::Passed);
     World {
         queue: PgJobQueue::new(pool_on(&db)),
         dag: PgItemDag::new(pool_on(&db)),
@@ -1321,7 +1326,16 @@ fn github(base: &str) -> GitHubTracker<OneToken> {
         reviews: ReviewWrites::new(base, owner, repo, limit()).expect("a client"),
         checks: CheckRunWrites::new(base, owner, repo, 1, limit()).expect("a client"),
     };
-    GitHubTracker::new(owner, repo, OneToken, clients)
+    mintswarm_core::tracker::handles::github_tracker(
+        owner,
+        repo,
+        OneToken,
+        clients,
+        &mintswarm_core::tracker::sources::ResolvedSources::fixture(
+            mintswarm_domain::source_ref::SourceRefs::empty(),
+        ),
+    )
+    .expect("a tracker")
 }
 
 /// Issue `number` as GitHub lists it: every tenth one blocked by `x/y#7`.

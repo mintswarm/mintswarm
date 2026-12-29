@@ -37,7 +37,16 @@
 //!
 //! [`KeeperClient::new`] builds the client's own token client from that config, and
 //! [`KeeperClient::with_tokens`] shares one the caller built, such as serve's, reading no key
-//! store; the caller then gives the App id, the bot login and the own logins.
+//! store; the caller then gives the App id, the bot login and the own logins. Both are
+//! `pub(crate)` and take a [`RegistryKey`], which only the registry module
+//! ([`handles`](crate::tracker::handles)) makes, so its builders are the only way to a keeper
+//! client.
+//!
+//! Every text the client writes passes [`neutralise`](mintswarm_domain::source_ref::neutralise)
+//! through its [`LandingRefs`], its repository with the project's resolved sources, before any
+//! probe compares it: a comment, a keyed pull request comment and its edit, and a review's body
+//! and line comments on the comment surface, and an issue's title and body on the issue surface.
+//! Check runs are written as they are.
 //!
 //! For a submitted ticket, [`KeeperClient::create_item`] files an issue with no parent, checked
 //! as a decomposition's child is, and [`KeeperClient::add_labels`] adds labels to an existing
@@ -61,7 +70,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mintswarm_config::LocationReader;
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
-use mintswarm_domain::project::Location;
+use mintswarm_domain::project::{AppRole, Location};
+use mintswarm_domain::source_ref::Surface;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
     Comment, Cursor, Dependency, Direction, Issue, IssueRead, IssueState, IssueType, Issues, Link,
@@ -82,6 +92,8 @@ use crate::tracker::github::{
     GitHubTrackerError, assign_missing, comment_key, issue_type_name, own_assignees, release_own,
     request_and_check, write_issue_type,
 };
+use crate::tracker::handles::RegistryKey;
+use crate::tracker::sources::{LandingRefs, RecordSources, SourcesError, TokenParents, resolve};
 use crate::watch::bee_configs;
 
 /// Why the keeper could not post or read. No variant carries a token.
@@ -173,6 +185,10 @@ pub enum KeeperError {
         /// Why the input is unusable.
         reason: String,
     },
+    /// The project's sources could not be resolved: a code repository's parent could not be
+    /// read, so the forks are unknown. Nothing was sent.
+    #[error("the project's sources could not be resolved, so nothing was sent")]
+    Sources(#[from] SourcesError),
     /// GitHub's answer is not of the expected shape, such as a comment with an id of zero.
     #[error("{endpoint}: not the expected answer")]
     Unexpected {
@@ -220,6 +236,7 @@ impl KeeperError {
             | Self::Labels(_)
             | Self::PullRead(_)
             | Self::PullWrite(_)
+            | Self::Sources(_)
             | Self::Unexpected { .. } => false,
         }
     }
@@ -251,59 +268,92 @@ pub struct KeeperClient {
     /// The logins whose assignments a release removes: the keeper's bot login, then each bee
     /// config's.
     own_logins: Vec<Login>,
+    /// The client's repository with the project's sources, which every text it writes passes.
+    pub(crate) landing: LandingRefs,
+    /// The App slug-to-role pairs a project config is loaded with: the checked keeper config's
+    /// slug as [`AppRole::Keeper`], then each bee config's as [`AppRole::Bee`]; `None` for a
+    /// client built by [`with_tokens`](Self::with_tokens), which reads no config.
+    pub(crate) apps: Option<Vec<(String, AppRole)>>,
 }
 
 impl KeeperClient {
     /// The keeper's client for `owner/repo`, on GitHub at `source`, with a token client of its
-    /// own.
+    /// own, neutralising every text it writes with the sources `record` names. Only the
+    /// registry's [`keeper_client_from_config`](crate::tracker::handles::keeper_client_from_config)
+    /// calls it, with the [`RegistryKey`] only that module makes.
     ///
     /// `lookup` reads the environment for the keeper's config path, and `key_env` is the key
     /// store's environment, whose home directory the default config paths are below. The config
     /// is checked once, and refused before any key is read or request sent; its bot login is the
     /// author every comment must have. Only once it passes are the bee configs read, from the
-    /// same paths the check compares against, for the logins a release counts as the plane's.
-    /// The client is then built as [`with_tokens`](Self::with_tokens) builds one.
-    pub fn new(
+    /// same paths the check compares against, for the logins a release counts as the plane's, and
+    /// the keeper config's slug and theirs are the App slug-to-role pairs a project config is
+    /// loaded with.
+    /// The sources are then resolved with the keeper's token client, reading the code
+    /// repositories' parents only when `record` names a source, and a failed read is
+    /// [`KeeperError::Sources`] with nothing written. The client is then built as
+    /// [`with_tokens`](Self::with_tokens) builds one.
+    pub(crate) async fn new(
+        key: RegistryKey,
         owner: &str,
         repo: &str,
         source: &MintSource,
         lookup: impl Fn(&str) -> Option<OsString>,
         key_env: Result<KeyStoreEnv, KeyStoreError>,
+        record: &RecordSources,
     ) -> Result<Self, KeeperError> {
         let env = key_env.map_err(MintError::from)?;
         let home = env.home.clone();
         let (tokens, config) = keeper_token_client(source, &lookup, Ok(env))?;
         let bot = config.bot_login();
-        let own_logins = std::iter::once(bot.clone())
-            .chain(
-                bee_configs(&lookup, &home)
-                    .iter()
-                    .map(mintswarm_github::AppConfig::bot_login),
-            )
+        let bees = bee_configs(&lookup, &home);
+        let own_logins: Vec<Login> = std::iter::once(bot.clone())
+            .chain(bees.iter().map(mintswarm_github::AppConfig::bot_login))
             .collect();
-        Self::with_tokens(
+        let apps: Vec<(String, AppRole)> = std::iter::once((config.slug.clone(), AppRole::Keeper))
+            .chain(bees.iter().map(|bee| (bee.slug.clone(), AppRole::Bee)))
+            .collect();
+        let tokens = Arc::new(tokens);
+        let parents = TokenParents::new(
+            Arc::clone(&tokens),
+            &source.api_base,
+            source.retry,
+            bot.clone(),
+        );
+        let sources = resolve(record, &parents).await?;
+        let landing = LandingRefs::new(owner, repo, &sources)?;
+        let client = Self::with_tokens(
+            key,
             owner,
             repo,
             &source.api_base,
             source.retry,
-            Arc::new(tokens),
+            tokens,
             config.app_id,
             bot,
             own_logins,
-        )
+            landing,
+        )?;
+        Ok(Self {
+            apps: Some(apps),
+            ..client
+        })
     }
 
     /// The keeper's client for `owner/repo` on the API at `api_base`, minting with `tokens`, a
     /// token client the caller shares, such as serve's, as the keeper App `app_id`, whose bot
-    /// login is `bot`. No key store or config is read here: the caller checked them when it
-    /// built `tokens`. `own_logins` are the logins whose assignments a release removes, taken as
-    /// given. Every client retries with `retry`.
+    /// login is `bot`, writing every text through `landing`. No key store or config is read
+    /// here: the caller checked them when it built `tokens`. `own_logins` are the logins whose
+    /// assignments a release removes, taken as given. Every client retries with `retry`. Only
+    /// the registry module ([`handles`](crate::tracker::handles)) calls it, with its
+    /// [`RegistryKey`].
     #[expect(
         clippy::too_many_arguments,
-        reason = "the repository, the API, the shared token client and the App's identity are \
-                  each given, as no config is read here"
+        reason = "the repository, the API, the shared token client, the App's identity and the \
+                  landing sources are each given, as no config is read here"
     )]
-    pub fn with_tokens(
+    pub(crate) fn with_tokens(
+        _key: RegistryKey,
         owner: &str,
         repo: &str,
         api_base: &str,
@@ -312,6 +362,7 @@ impl KeeperClient {
         app_id: u64,
         bot: Login,
         own_logins: Vec<Login>,
+        landing: LandingRefs,
     ) -> Result<Self, KeeperError> {
         let clock = Clock::system();
         let limiter = Arc::new(ContentLimiter::new(clock.clone()));
@@ -351,6 +402,8 @@ impl KeeperClient {
             limiter,
             app_id,
             own_logins,
+            landing,
+            apps: None,
         })
     }
 
@@ -380,7 +433,8 @@ impl KeeperClient {
         &self.bot
     }
 
-    /// Posts `body` on `issue` (an issue or a pull request) as the keeper, once.
+    /// Posts `body` on `issue` (an issue or a pull request) as the keeper, once, neutralised on
+    /// the comment surface before it is keyed or probed.
     ///
     /// A body with a key line, as the tracker keys its comments, is posted with
     /// [`CommentClient::post_keyed_exact`], and any other with [`CommentClient::post_unkeyed`];
@@ -397,14 +451,15 @@ impl KeeperClient {
         if body.trim().is_empty() {
             return Err(CommentError::Blank.into());
         }
+        let body = self.landing.text(body, Surface::CommentText);
         let token = self.write_token().await?;
-        let comment = match comment_key(body) {
+        let comment = match comment_key(&body) {
             Some(key) => {
                 self.comments
-                    .post_keyed_exact(&token, issue, &key, body)
+                    .post_keyed_exact(&token, issue, &key, &body)
                     .await?
             }
-            None => self.comments.post_unkeyed(&token, issue, body).await?,
+            None => self.comments.post_unkeyed(&token, issue, &body).await?,
         };
         if !comment.author.0.eq_ignore_ascii_case(&self.bot.0) {
             return Err(KeeperError::Author {
@@ -776,15 +831,21 @@ impl KeeperClient {
     /// ([`GitHubTrackerError::TypeNotSet`]) and every label sent, compared ASCII
     /// case-insensitively ([`GitHubTrackerError::LabelsNotSet`]). A kind the kinds name no type
     /// for, kinds read from labels, and an item without a kind (unsupported as `operation`) are
-    /// refused before any request. Answers the token it filed with, the created issue and its
-    /// kind.
+    /// refused before any request. The title and body are neutralised on the issue surface
+    /// before the create and its probe. Answers the token it filed with, the item as filed, the
+    /// created issue and its kind.
     async fn create_checked(
         &self,
-        item: &SubItem,
+        item: SubItem,
         operation: &'static str,
-    ) -> Result<(Token, CreatedIssue, IssueType), KeeperError> {
+    ) -> Result<(Token, SubItem, CreatedIssue, IssueType), KeeperError> {
         let Some(kind) = item.issue_type else {
             return Err(tracker(GitHubTrackerError::Unsupported { operation }));
+        };
+        let item = SubItem {
+            title: self.landing.text(&item.title, Surface::IssueText),
+            body: self.landing.text(&item.body, Surface::IssueText),
+            ..item
         };
         let name = issue_type_name(self.reads.kinds(), kind).map_err(tracker)?;
         let token = self.write_token().await?;
@@ -823,7 +884,7 @@ impl KeeperClient {
                 missing,
             }));
         }
-        Ok((token, created, kind))
+        Ok((token, item, created, kind))
     }
 
     /// The issue the keeper filed as `created` from `item`, of kind `kind`.
@@ -852,8 +913,8 @@ impl KeeperClient {
     /// [`create_sub_item`](Issues::create_sub_item) checks a child, and answers the issue with
     /// its new number. An item without a kind is refused before any request.
     pub async fn create_item(&self, item: SubItem) -> Result<Issue, KeeperError> {
-        let (_, created, kind) = self
-            .create_checked(&item, "create_item without an issue type")
+        let (_, item, created, kind) = self
+            .create_checked(item, "create_item without an issue type")
             .await?;
         Ok(self.filed(item, created, kind))
     }
@@ -906,8 +967,8 @@ impl Issues for KeeperClient {
         parent: IssueNumber,
         item: SubItem,
     ) -> Result<Issue, Self::Error> {
-        let (token, created, kind) = self
-            .create_checked(&item, "create_sub_item without an issue type")
+        let (token, item, created, kind) = self
+            .create_checked(item, "create_sub_item without an issue type")
             .await?;
         self.writes
             .add_sub_issue(&token, parent, created.number.clone(), created.id)

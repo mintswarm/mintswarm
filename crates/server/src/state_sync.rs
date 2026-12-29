@@ -8,6 +8,10 @@
 //!   handlers on an executor's table before any project has loaded, the sweep's over the
 //!   work-item DAG, the code repositories' pull listing and the projects' admission settings; a
 //!   job of a project not loaded yet fails its attempt and is retried.
+//! - [`LoadedOnce`] announces a project to the loader once its trust has loaded and a probe run
+//!   has passed, whichever comes last, and keeps a mark so the project is announced once. The
+//!   loader keeps the mark of a project it builds, and releases the mark of one it finds held, so
+//!   the project's next passing run announces it again.
 //! - [`load_projects`] reads the id of each project whose trust loop has loaded its settings,
 //!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], and its
 //!   handle registry ([`TrackerHandles`]) from its record's trackers: a handle for each GitHub
@@ -22,7 +26,8 @@
 //!   ([`StateSync::reconcile_only`]), with no evaluator: its deliveries plan `reconcile` and
 //!   `reconcile_pull` jobs, and it is still swept, its sweep planning `reconcile` and
 //!   `reconcile_pull` jobs and no `evaluate`. A project whose builder fails gets one `off` line
-//!   and a reconcile-only hand-off, and is not swept. Either hand-off is given the project's
+//!   and a reconcile-only hand-off, and is not swept, as does a project whose sources were not
+//!   resolved ([`ResolvedProjectSources`]), with one `sources_off` line. Either hand-off is given the project's
 //!   GitHub code repositories ([`StateSync::with_code_repositories`]), whose pull requests'
 //!   deliveries plan `reconcile_pull`. The full hand-off is also given the locators of the
 //!   project's GitHub source trackers ([`StateSync::with_source_repositories`]), so a delivery
@@ -38,7 +43,10 @@
 //!   into the work branch for the skipped poster, which is off, with a `skipped_poster_off`
 //!   line, when `apps` names no bee. They neither judge nor answer a comment created before
 //!   `approvals.since`. [`keeper_tracker`] builds the
-//!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
+//!   tracker as the keeper, through the registry's
+//!   [`github_tracker`](mintswarm_core::tracker::handles::github_tracker) with the project's
+//!   resolved sources, which neutralises every text it writes, and the evaluators' settings carry
+//!   the same sources for the blocker note's key: each decision write state-sync makes, the value, its status and the
 //!   blocker note, mints the token of [`GitHubTracker::permissions`], the union of the
 //!   permissions of the clients it serves: the decision-write set, `issues` and `pull_requests`
 //!   write and `metadata` read, with `checks` and `statuses` read, for the project's repository
@@ -87,7 +95,8 @@ use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
-use mintswarm_core::tracker::handles::TrackerHandles;
+use mintswarm_core::tracker::handles::{self, TrackerHandles};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::tracker::{BlockersListing, CheckRunPosts, ReadFailure};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, PlaneEvents, ProjectAdmission,
@@ -288,13 +297,19 @@ pub trait ProjectBuilder: Send + Sync + 'static {
     type Store;
 
     /// What the project whose issues are in `repository` (`owner/name`) evaluates with, under
-    /// its loaded `settings`, or why it cannot be built.
+    /// its loaded `settings`, neutralising every text its tracker writes with the project's
+    /// resolved `sources`, or why it cannot be built.
     fn build(
         &self,
         repository: &str,
         settings: &AdmissionSettings,
+        sources: &ResolvedSources,
     ) -> Result<BuiltBy<Self>, String>;
 }
+
+/// Each project's sources, as `serve` resolved them at start: the resolved sources, or why they
+/// could not be resolved.
+pub type ResolvedProjectSources = HashMap<ProjectId, Result<ResolvedSources, String>>;
 
 /// `serve`'s builder: a keeper [`GitHubTracker`] over the project's repository on the API at
 /// `api_base`, built by [`keeper_tracker`], with one keeper token client for every project, and
@@ -361,7 +376,14 @@ impl GitHubBuilder {
 /// [`mintswarm_github::ReviewWrites::permissions`], a review thread's reply or resolution for
 /// [`GitHubTracker::thread_permissions`], a check run post for
 /// [`mintswarm_github::CheckRunWrites::permissions`], written as the App `app_id`, and a merge
-/// uses the token its caller passes in.
+/// uses the token its caller passes in. It is built through the registry's
+/// [`github_tracker`](handles::github_tracker), neutralising every text it writes with the
+/// project's resolved `sources`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the API, the shared token client, the App's identity, the repository, its settings \
+              and the project's sources are each given"
+)]
 pub fn keeper_tracker<T: InstallationTokens>(
     api_base: &str,
     tokens: Arc<T>,
@@ -370,6 +392,7 @@ pub fn keeper_tracker<T: InstallationTokens>(
     peers: &[Login],
     repository: &str,
     settings: &AdmissionSettings,
+    sources: &ResolvedSources,
 ) -> Result<GitHubTracker<Arc<T>>, String> {
     let (owner, repo) = repository
         .split_once('/')
@@ -379,7 +402,9 @@ pub fn keeper_tracker<T: InstallationTokens>(
     let own = std::iter::once(keeper.clone())
         .chain(peers.iter().cloned())
         .collect();
-    Ok(GitHubTracker::new(owner, repo, tokens, clients).with_own_logins(own))
+    let tracker = handles::github_tracker(owner, repo, tokens, clients, sources)
+        .map_err(|error| crate::serve::chain(&error))?;
+    Ok(tracker.with_own_logins(own))
 }
 
 /// The clients of the keeper's tracker over `owner/repo` on the API at `api`, as the App
@@ -433,6 +458,7 @@ impl ProjectBuilder for GitHubBuilder {
         &self,
         repository: &str,
         settings: &AdmissionSettings,
+        sources: &ResolvedSources,
     ) -> Result<Built<Self::Tracker, PgBlobs, PgCheckpoints>, String> {
         let tracker = keeper_tracker(
             &self.api_base,
@@ -442,6 +468,7 @@ impl ProjectBuilder for GitHubBuilder {
             &self.peers,
             repository,
             settings,
+            sources,
         )?;
         Ok(Built {
             tracker: Arc::new(tracker),
@@ -476,6 +503,64 @@ pub struct Tracked {
     pub trackers: Vec<Tracker>,
 }
 
+/// The announcement of each project to the state-sync loader: the sender of the loaded-project
+/// channel, the admission lookup it waits on, and the projects announced and not released. A
+/// clone is a handle on the same marks.
+#[derive(Clone, Debug)]
+pub struct LoadedOnce {
+    loaded: mpsc::UnboundedSender<ProjectId>,
+    admission: ProjectAdmission,
+    announced: Arc<Mutex<BTreeSet<ProjectId>>>,
+}
+
+impl LoadedOnce {
+    /// Announces on `loaded` the projects `admission` finds loaded, its settings set and its
+    /// latest probe verdict passed.
+    pub fn new(loaded: mpsc::UnboundedSender<ProjectId>, admission: ProjectAdmission) -> Self {
+        Self {
+            loaded,
+            admission,
+            announced: Arc::default(),
+        }
+    }
+
+    /// Sends `project`'s id and marks it, when the admission lookup finds it loaded and it is
+    /// not marked; a trust loop offers it once its settings load, a probe loop after each run
+    /// that passes.
+    pub fn offer(&self, project: &ProjectId) {
+        // A writer only inserts or removes one entry, so a poisoned set is still consistent.
+        let mut announced = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.announce(&mut announced, project);
+    }
+
+    /// Drops `project`'s mark, for a project the loader found not loaded, and then sends its id
+    /// again and marks it when the lookup finds it loaded by then, so that a pass that landed
+    /// while the mark was still set is never lost.
+    pub fn release(&self, project: &ProjectId) {
+        let mut announced = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        announced.remove(project);
+        self.announce(&mut announced, project);
+    }
+
+    /// Sends and marks `project` under the lock when it is loaded and not marked.
+    fn announce(&self, announced: &mut BTreeSet<ProjectId>, project: &ProjectId) {
+        if announced.contains(project)
+            || !matches!(self.admission.get(project), AdmissionLookup::Loaded(_))
+        {
+            return;
+        }
+        announced.insert(project.clone());
+        // A closed channel means nothing builds state-sync any more; the settings still hold.
+        let _ = self.loaded.send(project.clone());
+    }
+}
+
 /// What [`load_projects`] needs beside the loaded-project channel.
 pub struct LoadSetup<P: ProjectBuilder> {
     /// Builds each project's tracker and stores.
@@ -484,9 +569,17 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
+    /// The announcement of each project, whose mark the loader releases for a project it finds
+    /// not loaded.
+    pub announced: LoadedOnce,
+    /// Each project's senders, which give where a tracker's setters' permissions are read.
+    pub senders: ProjectSenders,
     /// The repository each project tracks, its work branch and required CI checks, and its code
     /// repositories.
     pub repositories: HashMap<ProjectId, Tracked>,
+    /// Each project's resolved sources; a project with none, or whose resolution failed, gets a
+    /// `sources_off` line and a reconcile-only hand-off.
+    pub sources: ResolvedProjectSources,
     /// `approvals.since` of the plane's settings: no comment created before it counts, unless
     /// one of the plane's own logins wrote it; `None` counts every comment.
     pub commands_since: Option<String>,
@@ -615,8 +708,14 @@ pub async fn load_projects_after<P, S>(
 /// [`LoadSetup::priority`], it also sets the project's priority entry over its built tracker
 /// and plans its `priority_read`, with `tracker.state` or without. A project whose builder
 /// fails gets one `off` line and a reconcile-only hand-off, with no evaluator, effect entry, sweep, commit
-/// entry, start sweep or priority read. A project with no tracked GitHub repository, or whose
-/// settings have not loaded, gets one `off` line and nothing else.
+/// entry, start sweep or priority read. A project whose [`LoadSetup::sources`] entry is missing
+/// or failed gets one `sources_off` line and the same reconcile-only hand-off, and nothing is
+/// built for it; otherwise every tracker of its registry is built with those sources, and its
+/// evaluators' settings carry them. A project with no tracked GitHub repository, or whose
+/// settings have not loaded, gets one `off` line and nothing else. A project the lookup finds
+/// not loaded, its settings not loaded or its probe holding it, has its mark released in
+/// [`LoadSetup::announced`], so its next passing probe run announces it again; a project that
+/// tracks no GitHub repository keeps its mark.
 pub async fn load_projects<P>(
     mut loaded: mpsc::UnboundedReceiver<ProjectId>,
     setup: LoadSetup<P>,
@@ -667,7 +766,9 @@ pub async fn load_projects<P>(
             continue;
         };
         let AdmissionLookup::Loaded(settings) = setup.admission.get(&project) else {
-            off("the project's settings have not loaded".to_owned());
+            off("the project's settings have not loaded or its probe has not passed".to_owned());
+            // Announced again at its next passing probe run, or at once when one passed since.
+            setup.announced.release(&project);
             continue;
         };
         let reconcile_only = |error: String| {
@@ -678,7 +779,31 @@ pub async fn load_projects<P>(
                     .with_code_repositories(code_repositories.clone()),
             );
         };
-        let built = match setup.builder.build(repository, &settings) {
+        let sources = match setup.sources.get(&project) {
+            Some(Ok(sources)) => sources.clone(),
+            unresolved => {
+                let error = match unresolved {
+                    Some(Err(error)) => error.clone(),
+                    _ => "the project's sources were not resolved".to_owned(),
+                };
+                report(&Report::StateSync {
+                    project: project.0.clone(),
+                    event: "sources_off",
+                    error: Some(error),
+                });
+                setup.tables.hand_offs.set(
+                    &project,
+                    StateSync::reconcile_only(
+                        setup.queue.clone(),
+                        project.clone(),
+                        repository.clone(),
+                    )
+                    .with_code_repositories(code_repositories.clone()),
+                );
+                continue;
+            }
+        };
+        let built = match setup.builder.build(repository, &settings, &sources) {
             Ok(built) => built,
             Err(error) => {
                 reconcile_only(error);
@@ -692,7 +817,7 @@ pub async fn load_projects<P>(
             if tracker.kind != Host::Github {
                 return None;
             }
-            match setup.builder.build(&tracker.locator, &settings) {
+            match setup.builder.build(&tracker.locator, &settings, &sources) {
                 Ok(other) => Some(other.tracker),
                 Err(error) => {
                     report(&Report::StateSync {
@@ -749,10 +874,11 @@ pub async fn load_projects<P>(
                 repository: repository.clone(),
                 bot: built.keeper.clone(),
                 peer_logins: built.peers,
-                trust: settings.trust.clone(),
+                trust: settings.rule(setup.senders.roles(repository)),
                 state: state.clone(),
-                actions: settings.actions.clone(),
+                actions: settings.actions.for_repository(repository).clone(),
                 commands_since: setup.commands_since.clone(),
+                sources: sources.shared(),
             },
         )
         .with_approvals()

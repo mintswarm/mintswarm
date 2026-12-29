@@ -26,7 +26,7 @@ use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::{CheckRunState, MAX_SUMMARY_CHARS, RetryPolicy};
 use mintswarm_server::{check_run, label, pr};
 use serde_json::json;
-use support::{Home, KEEPER_SLUG, script_mint};
+use support::{Home, KEEPER_SLUG, script_mint, tracking_records};
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
 const REPO: &str = "acme/widgets";
@@ -78,6 +78,7 @@ async fn run_label(home: &Home, server: &Responder, action: label::Action) -> (u
         repo: REPO.to_owned(),
         item: 7,
         label: LABEL.to_owned(),
+        records: tracking_records(home.path(), REPO),
     };
     let mut stderr = Vec::new();
     let code = label::run(
@@ -197,6 +198,7 @@ async fn run_check_run_with(
         annotations_file: extras
             .annotations
             .map(|annotations| write("annotations.json", annotations)),
+        records: tracking_records(home.path(), REPO),
     };
     let mut stderr = Vec::new();
     let code = check_run::run(
@@ -324,6 +326,7 @@ async fn the_snapshot_reads_as_the_pr_snapshot_type() {
     let request = pr::Request {
         repo: REPO.to_owned(),
         pr: 7,
+        records: tracking_records(home.path(), REPO),
     };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let code = pr::run(

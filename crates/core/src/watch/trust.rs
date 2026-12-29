@@ -6,11 +6,13 @@
 //!
 //! [`read_admission_settings`] reads all but the names at one commit of the project's settings
 //! location, through the settings-only read ([`read_project_settings`]), reading no path outside
-//! that location: the labels and authors of `trust.yaml` `ingest`, the grace of `settings.yaml`,
+//! that location: the labels, authors and trust permission of `trust.yaml` `ingest`, the grace of `settings.yaml`,
 //! the kinds, state, short title and component label pattern of the admission tracker's mapping,
 //! the kinds of each tracking tracker's mapping ([`ItemKinds::ByTracker`]), which reconcile
-//! classifies an item by, and the actions, their App roles mapped back to App slugs through the plane's slug-to-role
-//! pairs. [`read_admission_components`] reads the names apart, at one commit of the definitions
+//! classifies an item by, and the actions as [`ProjectActions`], one table per code repository,
+//! in which each App role counts only when that repository's account has an installation of the
+//! role ([`role_installation`]) and is given as the App slugs the plane's slug-to-role pairs pair
+//! it with. [`read_admission_components`] reads the names apart, at one commit of the definitions
 //! location, through the definitions-only read ([`read_component_names`]). Both fail with a
 //! [`ReadTrustError`], which [`read_error`] classes.
 //!
@@ -33,12 +35,14 @@
 //! [`PERMANENT_RETRY`] after any other. Until the trust loads the project's events are classed
 //! with the base senders, so one project's failure holds back no other, and until both halves
 //! load its admission lookup is [`AdmissionLookup::NotLoaded`]: a project is never judged before
-//! its settings load.
+//! its settings load. The lookup also waits on the probe hold: it is
+//! [`AdmissionLookup::NotLoaded`] until the project's latest probe verdict, which
+//! [`ProjectAdmission`] keeps beside the settings, has passed.
 //!
 //! [`load_admission`] is the repository-config read the board uses: it reads
 //! `.mintswarm/config.yaml` once, at a branch's head, through any [`RepoReads`], and fills every
-//! [`AdmissionSettings`] field from that one read, its one tracker's kinds classifying every item
-//! ([`ItemKinds::Shared`]).
+//! [`AdmissionSettings`] field from that one read, its actions one table for every repository
+//! and its one tracker's kinds classifying every item ([`ItemKinds::Shared`]).
 //!
 //! [`keeper_config`] finds the keeper App's configuration, through [`KEEPER_CONFIG_VAR`] or
 //! [`AppConfig::keeper_path`], and refuses the bee's. A location's ref is never assumed to be its
@@ -56,13 +60,15 @@ use std::time::Duration;
 use mintswarm_config::{
     Action, ActionTable, ActionTrust, CONFIG_FILE, DEFINITIONS_DIR, Document, DocumentKind,
     LocationReader, MappingDocument, ProjectConfigError, ProjectSettings, RoleActionTable,
-    RoleActionTrust, StateSettings, TrackerMapping, Trust, load_repo_config, read_component_names,
-    read_project_settings,
+    RoleActionTrust, StateSettings, TrackerMapping, Trust, TrustPermission, load_repo_config,
+    read_component_names, read_project_settings, role_installation,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{ProjectId, RevId};
-use mintswarm_domain::project::{AppRole, Location, ProjectRecord, Tracker, TrackerRole};
+use mintswarm_domain::project::{
+    AppRole, CodeRepository, Location, ProjectRecord, Tracker, TrackerRole,
+};
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{AppConfig, ConfigError, Kinds, TokenError, valid_slug};
@@ -73,6 +79,8 @@ use tokio::time::Instant;
 
 use super::{Normalised, ProjectSenders, chain};
 use crate::pins::{HostedLocations, HostedRepo, PinHost};
+use crate::probe::{ProbeVerdict, ProbeVerdicts};
+use crate::trust_permissions::{TrackerRoles, TrustRule};
 
 /// The least wait after a transient error: 30 s, or the host's `retry_after` when longer.
 pub const TRANSIENT_RETRY_MIN: Duration = Duration::from_secs(30);
@@ -97,6 +105,9 @@ pub struct AdmissionSettings {
     /// The labels and authors of the intake trust, with the logins of the Apps mintswarm works
     /// as when a [`LocationTrustSource`] read it.
     pub trust: Trust,
+    /// The intake trust's trust permission, which trusts a setter by their permission on the
+    /// tracker when the author list is empty.
+    pub permission: TrustPermission,
     /// The admission tracker's issue kinds, which classify every item under
     /// [`ItemKinds::Shared`].
     pub kinds: Kinds,
@@ -109,8 +120,9 @@ pub struct AdmissionSettings {
     pub state: Option<StateSettings>,
     /// Where the short title lives on the tracker, `None` when the mapping has none.
     pub short_title: Option<FieldSource>,
-    /// Who is trusted with each decision action, App roles given as App slugs.
-    pub actions: ActionTable,
+    /// Who is trusted with each decision action on each repository, App roles given as App
+    /// slugs.
+    pub actions: ProjectActions,
     /// The label pattern the admission tracker names components by in labels mode, not the
     /// components' names; `None` in field mode, when the block is absent, and when its label
     /// pattern does not hold `{name}` exactly once.
@@ -130,6 +142,7 @@ impl AdmissionSettings {
     pub fn of(settings: SettingsAdmission, names: ComponentNames) -> Self {
         Self {
             trust: settings.trust,
+            permission: settings.permission,
             kinds: settings.kinds,
             item_kinds: settings.item_kinds,
             grace: settings.grace,
@@ -141,6 +154,11 @@ impl AdmissionSettings {
             settings_commit: settings.commit,
             definitions_commit: names.commit,
         }
+    }
+
+    /// The trust rule of these settings, reading setters' permissions through `roles`, if any.
+    pub fn rule(&self, roles: Option<TrackerRoles>) -> TrustRule {
+        TrustRule::new(self.trust.clone(), self.permission, roles)
     }
 
     /// The kinds an item of `repository`, `owner/name`, is classified by: [`kinds`](Self::kinds)
@@ -189,6 +207,8 @@ pub struct TrackerKinds {
 pub struct SettingsAdmission {
     /// As [`AdmissionSettings::trust`].
     pub trust: Trust,
+    /// As [`AdmissionSettings::permission`].
+    pub permission: TrustPermission,
     /// As [`AdmissionSettings::kinds`].
     pub kinds: Kinds,
     /// As [`AdmissionSettings::item_kinds`].
@@ -200,11 +220,59 @@ pub struct SettingsAdmission {
     /// As [`AdmissionSettings::short_title`].
     pub short_title: Option<FieldSource>,
     /// As [`AdmissionSettings::actions`].
-    pub actions: ActionTable,
+    pub actions: ProjectActions,
     /// As [`AdmissionSettings::components`].
     pub components: Option<ComponentLabels>,
     /// The settings commit read.
     pub commit: RevId,
+}
+
+/// A project's decision actions, one [`ActionTable`] of App slugs per repository: who is
+/// trusted with each action on the repository a consumer acts on.
+///
+/// The trust read gives each code repository its own table and every other repository the
+/// fallback table; the board's repository-config read gives every repository one table
+/// ([`ProjectActions::uniform`]). The default trusts no one with any action on any repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectActions {
+    /// The table of a repository no entry of `repositories` names.
+    fallback: ActionTable,
+    /// Each repository's `owner/name` with its own table, in the order they were given.
+    repositories: Vec<(String, ActionTable)>,
+}
+
+impl ProjectActions {
+    /// The actions that give every repository `table`.
+    pub fn uniform(table: ActionTable) -> Self {
+        Self {
+            fallback: table,
+            repositories: Vec::new(),
+        }
+    }
+
+    /// These actions with `repository`, its `owner/name`, given `table` of its own, in place of
+    /// any table it had.
+    #[must_use]
+    pub fn with_repository(mut self, repository: &str, table: ActionTable) -> Self {
+        match self
+            .repositories
+            .iter_mut()
+            .find(|(known, _)| known.eq_ignore_ascii_case(repository))
+        {
+            Some((_, known)) => *known = table,
+            None => self.repositories.push((repository.to_owned(), table)),
+        }
+        self
+    }
+
+    /// The table of `repository`, its `owner/name` in any ASCII case: its own table when it has
+    /// one, else the fallback table.
+    pub fn for_repository(&self, repository: &str) -> &ActionTable {
+        self.repositories
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(repository))
+            .map_or(&self.fallback, |(_, table)| table)
+    }
 }
 
 /// The component names read at one definitions commit.
@@ -315,7 +383,9 @@ fn config_path() -> String {
 /// The repository-config read the board uses: the admission settings `.mintswarm/config.yaml`
 /// gives at the head of `work_branch`, read only through [`RepoReads::branch_head`] and one
 /// [`RepoReads::read_file`] at that commit, which they record as both their settings and their
-/// definitions commit.
+/// definitions commit. The repository config has no trust permission, so it is off, and no
+/// project record to resolve App roles through, so its `tracker.actions`, which name App slugs,
+/// judge every repository ([`ProjectActions::uniform`]).
 pub async fn load_admission(
     reads: &impl RepoReads,
     work_branch: &BranchName,
@@ -334,12 +404,13 @@ pub async fn load_admission(
     let config = load_repo_config(&text).map_err(LoadTrustError::Config)?;
     Ok(AdmissionSettings {
         trust: config.trust().clone(),
+        permission: TrustPermission::Off,
         kinds: config.kinds().clone(),
         item_kinds: ItemKinds::Shared,
         grace: config.deadmission_grace(),
         state: config.state().cloned(),
         short_title: config.short_title().cloned(),
-        actions: config.actions().clone(),
+        actions: ProjectActions::uniform(config.actions().clone()),
         components: component_labels(config.value()),
         component_names: config.components().keys().cloned().collect(),
         settings_commit: head.clone(),
@@ -388,37 +459,43 @@ fn admission_tracker(project: &ProjectRecord) -> Option<&Tracker> {
         .or_else(decision)
 }
 
-/// `row` with its App roles given as the App slugs `apps` pairs them with, in `apps` order; a
-/// role no pair names trusts no App.
-fn slug_row(row: &RoleActionTrust, apps: &[(String, AppRole)]) -> ActionTrust {
+/// `row` with its App roles given as App slugs, for `repository` of `project` when it is a code
+/// repository: a role counts only when [`role_installation`] finds an installation of it on
+/// `repository`'s account, and is given as every slug `apps` pairs with it, in `apps` order. A
+/// role that resolves to nothing, or that no pair names, trusts no App, and with no `repository`
+/// no role counts.
+fn slug_row(
+    row: &RoleActionTrust,
+    project: &ProjectRecord,
+    repository: Option<&CodeRepository>,
+    apps: &[(String, AppRole)],
+) -> ActionTrust {
+    let resolved = |role: AppRole| {
+        repository.is_some_and(|repository| role_installation(project, repository, role).is_some())
+    };
     ActionTrust {
         people: row.people,
         apps: apps
             .iter()
-            .filter(|(_, role)| row.apps.contains(role))
+            .filter(|(_, role)| row.apps.contains(role) && resolved(*role))
             .map(|(slug, _)| slug.clone())
             .collect(),
         required_checks: row.required_checks.clone(),
     }
 }
 
-/// The actions of `settings` as an [`ActionTable`] of App slugs: each action's row from the
-/// document it is homed in ([`Action::home`]), `settings.yaml` for the project's approvals and
-/// the repository settings document of the project's first code repository for the rest.
-fn slug_actions(
-    settings: &ProjectSettings,
+/// The table of `repository`, or of a repository that is not a code repository when `None`:
+/// each action's row from the document it is homed in ([`Action::home`]), `project_rows` for
+/// the project's approvals and `repository_rows` for the rest, App roles resolved by
+/// [`slug_row`].
+fn slug_table(
+    project_rows: &RoleActionTable,
+    repository_rows: &RoleActionTable,
     project: &ProjectRecord,
+    repository: Option<&CodeRepository>,
     apps: &[(String, AppRole)],
-) -> Result<ActionTable, ProjectConfigError> {
-    let project_rows = settings.actions()?;
-    let default = RoleActionTable::default();
-    let repository_rows = match project.repositories().first() {
-        Some(repository) => settings
-            .repository_actions(&repository.repo_key)?
-            .unwrap_or(&default),
-        None => &default,
-    };
-    Ok(Action::ALL
+) -> ActionTable {
+    Action::ALL
         .into_iter()
         .fold(ActionTable::default(), |table, action| {
             let rows = if action.home() == DocumentKind::Settings {
@@ -426,8 +503,43 @@ fn slug_actions(
             } else {
                 repository_rows
             };
-            table.with(action, slug_row(rows.get(action), apps))
-        }))
+            table.with(
+                action,
+                slug_row(rows.get(action), project, repository, apps),
+            )
+        })
+}
+
+/// The actions of `settings` as [`ProjectActions`] of App slugs: for each code repository of
+/// `project`, a table of the `settings.yaml` rows for the project's approvals and of that
+/// repository's settings document for `approve_pr` and `merge`, an absent document trusting no
+/// one, with each App role resolved through that repository's installations ([`slug_row`]).
+/// Any other repository gets the `settings.yaml` rows, no App, and `approve_pr` and `merge`
+/// trusting no one.
+fn slug_actions(
+    settings: &ProjectSettings,
+    project: &ProjectRecord,
+    apps: &[(String, AppRole)],
+) -> Result<ProjectActions, ProjectConfigError> {
+    let project_rows = settings.actions()?;
+    let default = RoleActionTable::default();
+    let fallback = slug_table(project_rows, &default, project, None, apps);
+    project.repositories().iter().try_fold(
+        ProjectActions::uniform(fallback),
+        |actions, repository| {
+            let repository_rows = settings
+                .repository_actions(&repository.repo_key)?
+                .unwrap_or(&default);
+            let table = slug_table(
+                project_rows,
+                repository_rows,
+                project,
+                Some(repository),
+                apps,
+            );
+            Ok(actions.with_repository(&repository.repository, table))
+        },
+    )
 }
 
 /// The admission settings but the component names, read at the settings commit `commit` of
@@ -435,12 +547,15 @@ fn slug_actions(
 /// [`read_project_settings`] reads with the plane's slug-to-role pairs `apps`. They record
 /// `commit`.
 ///
-/// The trust is the labels and authors of the intake trust; the grace is `settings.yaml`'s; the
+/// The trust is the labels and authors of the intake trust, and the permission its trust
+/// permission; the grace is `settings.yaml`'s; the
 /// kinds (mapping none, read from issue types, when absent), the state, the short title and the
 /// component label pattern are those of the admission tracker's mapping; the item kinds are
 /// [`ItemKinds::ByTracker`], with the kinds of each tracking tracker's mapping, a tracking tracker
-/// without a mapping failing as [`ReadTrustError::NoMapping`]; and the actions are mapped from App
-/// roles to the App slugs `apps` pairs them with.
+/// without a mapping failing as [`ReadTrustError::NoMapping`]; and the actions are one table per
+/// code repository, each App role counting only when that repository's account has an
+/// installation of it ([`role_installation`]) and given as the App slugs `apps` pairs it with; a
+/// role that resolves to nothing trusts no App.
 pub async fn read_admission_settings(
     reads: &impl LocationReader,
     project: &ProjectRecord,
@@ -478,6 +593,7 @@ pub async fn read_admission_settings(
     let actions = slug_actions(&settings, project, apps).map_err(ReadTrustError::Settings)?;
     Ok(SettingsAdmission {
         trust,
+        permission: intake.permission,
         kinds: mapping_kinds(&typed),
         item_kinds: ItemKinds::ByTracker(trackers),
         grace: settings.deadmission_grace(),
@@ -558,12 +674,16 @@ impl TrustError {
     /// How long to wait before the next try.
     pub fn wait(&self) -> Duration {
         match self {
-            Self::Transient { retry_after, .. } => {
-                retry_after.map_or(TRANSIENT_RETRY_MIN, |wait| wait.max(TRANSIENT_RETRY_MIN))
-            }
+            Self::Transient { retry_after, .. } => transient_wait(*retry_after),
             Self::Permanent { .. } => PERMANENT_RETRY,
         }
     }
+}
+
+/// The wait after a transient failure: [`TRANSIENT_RETRY_MIN`], or `retry_after` when the host
+/// asked for longer. The trust loop and the probe loop both wait it.
+pub fn transient_wait(retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(TRANSIENT_RETRY_MIN, |wait| wait.max(TRANSIENT_RETRY_MIN))
 }
 
 impl fmt::Display for TrustError {
@@ -754,21 +874,26 @@ impl<H: PinHost> TrustSource for LocationTrustSource<H> {
 /// A project's admission settings as a [`ProjectAdmission`] lookup finds them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdmissionLookup {
-    /// The project's settings have not loaded on this instance, or it is no known project: it
-    /// is not judged.
+    /// The project's settings have not loaded on this instance, its probe has not passed there,
+    /// or it is no known project: it is not judged.
     NotLoaded,
     /// The settings the project's trust loop loaded.
     Loaded(Arc<AdmissionSettings>),
 }
 
-/// Each project's loaded admission settings, keyed by project; shared by the trust loops that
-/// set them and whatever judges admission. A clone is a handle on the same table.
+/// Each project's loaded admission settings, keyed by project, and each project's latest probe
+/// verdict ([`ProbeVerdicts`]); shared by the trust loops and the probe loops that set them and
+/// whatever judges admission. A clone is a handle on the same tables.
 ///
-/// Unlike [`ProjectSenders`], it has no fallback: a project with no entry is
-/// [`AdmissionLookup::NotLoaded`].
+/// Unlike [`ProjectSenders`], it has no fallback: a project is [`AdmissionLookup::Loaded`] only
+/// when its settings are set and its latest probe verdict is [`ProbeVerdict::Passed`]. A project
+/// with no entry, with no verdict yet, or held by a failing probe run is
+/// [`AdmissionLookup::NotLoaded`], so every reader of the lookup waits on the probe hold as on
+/// settings that have not loaded.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectAdmission {
     projects: Arc<RwLock<HashMap<ProjectId, Arc<AdmissionSettings>>>>,
+    verdicts: ProbeVerdicts,
 }
 
 impl ProjectAdmission {
@@ -781,8 +906,21 @@ impl ProjectAdmission {
             .insert(project.clone(), Arc::new(settings));
     }
 
-    /// The settings of `project`.
+    /// Records `verdict` as the latest probe verdict of `project`.
+    pub fn record_verdict(&self, project: &ProjectId, verdict: ProbeVerdict) {
+        self.verdicts.record(project, verdict);
+    }
+
+    /// A handle on the probe verdicts the lookup reads.
+    pub fn verdicts(&self) -> ProbeVerdicts {
+        self.verdicts.clone()
+    }
+
+    /// The settings of `project`, when they are set and its latest probe verdict passed.
     pub fn get(&self, project: &ProjectId) -> AdmissionLookup {
+        if self.verdicts.get(project) != Some(ProbeVerdict::Passed) {
+            return AdmissionLookup::NotLoaded;
+        }
         self.projects
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -963,7 +1101,7 @@ pub async fn trust_loop(
                     settings_failures = Failures::default();
                     check_at = Instant::now() + SETTINGS_CHECK;
                     if let Some(read) = read {
-                        senders.set(project, &read.trust);
+                        senders.set(project, &read.trust, read.permission);
                         report(TrustReport::Loaded {
                             authors: read.trust.authors.len(),
                         });

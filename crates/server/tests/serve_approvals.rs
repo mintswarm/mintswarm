@@ -24,7 +24,7 @@ use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::{
     AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, PLAN_APPROVED, People,
-    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
+    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
@@ -32,21 +32,24 @@ use mintswarm_core::executor::{
 };
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeWrite};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
-    AdmissionSettings, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, ProjectAdmission,
-    ProjectSenders, Retention, Senders, WatchLog,
+    AdmissionSettings, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, ProjectActions,
+    ProjectAdmission, ProjectSenders, Retention, Senders, WatchLog,
 };
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Json;
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CombinedStatus, Comment, Issue, IssueType, Kinds,
     Login, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
@@ -66,7 +69,8 @@ use mintswarm_rules::output::canonical;
 use mintswarm_rules::render::decision::{Marker, Ruling, answer_of, read};
 use mintswarm_server::serve::{ApiListener, Report, host};
 use mintswarm_server::state_sync::{
-    Built, DeliveryRelay, LoadSetup, ProjectBuilder, Tables, Tracked, load_projects_after,
+    Built, DeliveryRelay, LoadSetup, LoadedOnce, ProjectBuilder, Tables, Tracked,
+    load_projects_after,
 };
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
@@ -125,7 +129,9 @@ fn login(name: &str) -> Login {
 }
 
 /// The settings `widgets` loads: trusting the maintainer, in field mode, with the issue's owner
-/// approving plans, code owners approving pull requests and the keeper App merging.
+/// approving plans, code owners approving pull requests and the keeper App merging on [`REPO`].
+/// Any other repository trusts no one, so the approvals and merges below are judged by the table
+/// of the repository the evaluator serves.
 fn admission_settings() -> AdmissionSettings {
     let owner = ActionTrust {
         people: People::IssueOwner,
@@ -138,6 +144,7 @@ fn admission_settings() -> AdmissionSettings {
             authors: vec![login(MAINTAINER)],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         item_kinds: Default::default(),
         grace: Duration::from_secs(600),
@@ -153,24 +160,27 @@ fn admission_settings() -> AdmissionSettings {
                 })
                 .collect(),
         }),
-        actions: ActionTable::default()
-            .with(Action::ApprovePlan, owner)
-            .with(
-                Action::ApprovePr,
-                ActionTrust {
-                    people: People::Codeowners,
-                    apps: Vec::new(),
-                    required_checks: Vec::new(),
-                },
-            )
-            .with(
-                Action::Merge,
-                ActionTrust {
-                    people: People::None,
-                    apps: vec![KEEPER_APP.to_owned()],
-                    required_checks: Vec::new(),
-                },
-            ),
+        actions: ProjectActions::default().with_repository(
+            REPO,
+            ActionTable::default()
+                .with(Action::ApprovePlan, owner)
+                .with(
+                    Action::ApprovePr,
+                    ActionTrust {
+                        people: People::Codeowners,
+                        apps: Vec::new(),
+                        required_checks: Vec::new(),
+                    },
+                )
+                .with(
+                    Action::Merge,
+                    ActionTrust {
+                        people: People::None,
+                        apps: vec![KEEPER_APP.to_owned()],
+                        required_checks: Vec::new(),
+                    },
+                ),
+        ),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
@@ -401,6 +411,7 @@ impl ProjectBuilder for FakeBuilder {
         &self,
         _: &str,
         _: &AdmissionSettings,
+        _: &ResolvedSources,
     ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
         Ok(Built {
             tracker: Arc::clone(&self.fake),
@@ -509,6 +520,8 @@ impl World {
         sink: mintswarm_core::state_sync::queue::Sink,
     ) {
         self.admission.set(&project(), admission_settings());
+        self.admission
+            .record_verdict(&project(), ProbeVerdict::Passed);
         let (loaded, ids) = mpsc::unbounded_channel();
         loaded.send(project()).expect("the loader listens");
         let setup = LoadSetup {
@@ -517,6 +530,12 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
+            announced: LoadedOnce::new(loaded.clone(), self.admission.clone()),
+            senders: ProjectSenders::default(),
+            sources: HashMap::from([(
+                project(),
+                Ok(ResolvedSources::fixture(SourceRefs::empty())),
+            )]),
             repositories: HashMap::from([(
                 project(),
                 Tracked {

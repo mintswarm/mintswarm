@@ -29,7 +29,7 @@ use mintswarm_config::load_project_setup;
 use mintswarm_core::keeper::close_issue::{
     CloseError, Closing, Outcome, Request as CloseRequest, close_issue, record_comment,
 };
-use mintswarm_core::keeper::land::{KeeperTrackerError, keeper_issue_tracker};
+use mintswarm_core::keeper::land::KeeperTrackerError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber};
@@ -39,6 +39,7 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError};
 
 use crate::land::token_before_request;
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a bad argument, an unusable setup or a refusal before GitHub is reached.
@@ -64,6 +65,8 @@ pub struct Request {
     pub delivered_by: Option<u64>,
     /// The issue that replaced it.
     pub superseded_by: Option<u64>,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `tool close-issue` did not finish.
@@ -101,6 +104,8 @@ enum CommandError {
     #[error("the project setup {} names no repository {repo}", path.display())]
     NoRepository { path: PathBuf, repo: String },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperTrackerError),
     #[error(transparent)]
     Close(#[from] CloseError<GitHubTrackerError>),
@@ -117,6 +122,7 @@ impl CommandError {
                 REFUSED
             }
             Self::Close(_) | Self::Write => FAILED,
+            Self::Keeper(KeeperTrackerError::Sources(_)) => FAILED,
             _ => REFUSED,
         }
     }
@@ -199,7 +205,11 @@ async fn act(
         }
     })?;
     let work_branch = work_branch(request)?;
-    let keeper = keeper_issue_tracker(owner, name, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_issue_tracker(owner, name, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<CommandError>)?;
     let close = CloseRequest {
         issue: &IssueNumber(request.issue),
         repository: &request.repo,

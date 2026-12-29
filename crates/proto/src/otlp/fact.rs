@@ -358,20 +358,21 @@ fn resource(origin: &Origin) -> Resource {
     }
 }
 
-fn scope() -> InstrumentationScope {
+/// The catalogue's scope at `version`.
+fn scope(version: u32) -> InstrumentationScope {
     InstrumentationScope {
         name: SCOPE_NAME.to_owned(),
-        version: CATALOGUE_VERSION.to_string(),
+        version: version.to_string(),
         ..InstrumentationScope::default()
     }
 }
 
-fn traces(span: Span, origin: &Origin) -> Export {
+fn traces(span: Span, origin: &Origin, version: u32) -> Export {
     Export::Traces(ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans {
             resource: Some(resource(origin)),
             scope_spans: vec![ScopeSpans {
-                scope: Some(scope()),
+                scope: Some(scope(version)),
                 spans: vec![span],
                 schema_url: SCHEMA_URL.to_owned(),
             }],
@@ -380,12 +381,12 @@ fn traces(span: Span, origin: &Origin) -> Export {
     })
 }
 
-fn logs(record: LogRecord, origin: &Origin) -> Export {
+fn logs(record: LogRecord, origin: &Origin, version: u32) -> Export {
     Export::Logs(ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
             resource: Some(resource(origin)),
             scope_logs: vec![ScopeLogs {
-                scope: Some(scope()),
+                scope: Some(scope(version)),
                 log_records: vec![record],
                 schema_url: SCHEMA_URL.to_owned(),
             }],
@@ -496,6 +497,7 @@ fn encode_log<A: Serialize>(
     fact: &Fact,
     log: &LogFact<A>,
     origin: &Origin,
+    version: u32,
 ) -> Result<Export, Error> {
     let mut all = entries(&log.item)?;
     if let Some(span) = &log.concerns {
@@ -522,13 +524,14 @@ fn encode_log<A: Serialize>(
         attributes: key_values(&all)?,
         ..LogRecord::default()
     };
-    Ok(logs(record, origin))
+    Ok(logs(record, origin, version))
 }
 
 fn encode_span<A: Serialize>(
     fact: &Fact,
     span: &SpanFact<A>,
     origin: &Origin,
+    version: u32,
 ) -> Result<Export, Error> {
     let key = span.item.key();
     let parent = span.concerns.parent.as_ref();
@@ -553,13 +556,14 @@ fn encode_span<A: Serialize>(
         (span.start, span.end),
         &span.attributes,
     )?;
-    Ok(traces(record, origin))
+    Ok(traces(record, origin, version))
 }
 
 fn encode_root<A: Serialize>(
     fact: &Fact,
     root: &RootFact<A>,
     origin: &Origin,
+    version: u32,
 ) -> Result<Export, Error> {
     let record = span_record(
         fact,
@@ -570,30 +574,35 @@ fn encode_root<A: Serialize>(
         (root.start, root.end),
         &root.attributes,
     )?;
-    Ok(traces(record, origin))
+    Ok(traces(record, origin, version))
 }
 
 pub(super) fn encode(fact: &Fact, origin: &Origin) -> Result<Export, Error> {
+    encode_at(fact, origin, CATALOGUE_VERSION)
+}
+
+/// The export request of `fact`, written by `origin` under scope version `version`.
+fn encode_at(fact: &Fact, origin: &Origin, version: u32) -> Result<Export, Error> {
     match fact {
-        Fact::ItemRoot(f) => encode_root(fact, f, origin),
-        Fact::StageRunStarted(f) => encode_log(fact, f, origin),
-        Fact::StageRun(f) => encode_span(fact, f, origin),
-        Fact::Turn(f) => encode_span(fact, f, origin),
-        Fact::ToolCall(f) => encode_span(fact, f, origin),
-        Fact::Phase(f) => encode_span(fact, f, origin),
-        Fact::WaitStarted(f) => encode_log(fact, f, origin),
-        Fact::Wait(f) => encode_span(fact, f, origin),
-        Fact::ConfidenceScored(f) => encode_log(fact, f, origin),
-        Fact::DecisionRequested(f) => encode_log(fact, f, origin),
-        Fact::DecisionTaken(f) => encode_log(fact, f, origin),
-        Fact::Intervention(f) => encode_log(fact, f, origin),
-        Fact::PickedUp(f) => encode_log(fact, f, origin),
-        Fact::StateChanged(f) => encode_log(fact, f, origin),
-        Fact::LinkChanged(f) => encode_log(fact, f, origin),
-        Fact::PrOpened(f) => encode_log(fact, f, origin),
-        Fact::PrMerged(f) => encode_log(fact, f, origin),
-        Fact::PrReverted(f) => encode_log(fact, f, origin),
-        Fact::RegressionLinked(f) => encode_log(fact, f, origin),
+        Fact::ItemRoot(f) => encode_root(fact, f, origin, version),
+        Fact::StageRunStarted(f) => encode_log(fact, f, origin, version),
+        Fact::StageRun(f) => encode_span(fact, f, origin, version),
+        Fact::Turn(f) => encode_span(fact, f, origin, version),
+        Fact::ToolCall(f) => encode_span(fact, f, origin, version),
+        Fact::Phase(f) => encode_span(fact, f, origin, version),
+        Fact::WaitStarted(f) => encode_log(fact, f, origin, version),
+        Fact::Wait(f) => encode_span(fact, f, origin, version),
+        Fact::ConfidenceScored(f) => encode_log(fact, f, origin, version),
+        Fact::DecisionRequested(f) => encode_log(fact, f, origin, version),
+        Fact::DecisionTaken(f) => encode_log(fact, f, origin, version),
+        Fact::Intervention(f) => encode_log(fact, f, origin, version),
+        Fact::PickedUp(f) => encode_log(fact, f, origin, version),
+        Fact::StateChanged(f) => encode_log(fact, f, origin, version),
+        Fact::LinkChanged(f) => encode_log(fact, f, origin, version),
+        Fact::PrOpened(f) => encode_log(fact, f, origin, version),
+        Fact::PrMerged(f) => encode_log(fact, f, origin, version),
+        Fact::PrReverted(f) => encode_log(fact, f, origin, version),
+        Fact::RegressionLinked(f) => encode_log(fact, f, origin, version),
     }
 }
 
@@ -611,15 +620,23 @@ fn one<'a, T>(items: &'a [T], what: &str) -> Result<&'a T, Error> {
     }
 }
 
-fn check_scope(scope: Option<&InstrumentationScope>) -> Result<(), Error> {
+/// The version of the catalogue's scope `scope`, which must be a decimal number without sign
+/// or leading zero, from 1 up to `highest`.
+fn check_scope(scope: Option<&InstrumentationScope>, highest: u32) -> Result<u32, Error> {
     let scope = scope.ok_or_else(|| Error::Shape("no scope".into()))?;
     if scope.name != SCOPE_NAME {
         return Err(Error::Shape(format!("scope `{}`", scope.name)));
     }
-    if scope.version != CATALOGUE_VERSION.to_string() {
-        return Err(Error::Shape(format!("scope version `{}`", scope.version)));
+    let text = scope.version.as_str();
+    let refused = || Error::Shape(format!("scope version `{text}`"));
+    if text.is_empty() || text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(refused());
     }
-    Ok(())
+    let version: u32 = text.parse().map_err(|_| refused())?;
+    if version > highest {
+        return Err(refused());
+    }
+    Ok(version)
 }
 
 /// A record's attributes, split into the parts of the serde form.
@@ -825,12 +842,18 @@ fn check_span_ids(actual: &Span, expected: &Span) -> Result<(), Error> {
 }
 
 pub(super) fn decode(export: &Export) -> Result<Fact, Error> {
+    decode_upto(export, CATALOGUE_VERSION)
+}
+
+/// The fact `export` is the encoding of, at a scope version from 1 up to `highest`; the record
+/// is compared with the fact's encoding at the record's own version.
+fn decode_upto(export: &Export, highest: u32) -> Result<Fact, Error> {
     let origin = Origin::default();
     match export {
         Export::Traces(request) => {
             let resource = one(&request.resource_spans, "resources")?;
             let scope = one(&resource.scope_spans, "scopes")?;
-            check_scope(scope.scope.as_ref())?;
+            let version = check_scope(scope.scope.as_ref(), highest)?;
             let span = one(&scope.spans, "records")?;
             if span
                 .status
@@ -840,7 +863,7 @@ pub(super) fn decode(export: &Export) -> Result<Fact, Error> {
                 return Err(Error::Shape("an empty status".into()));
             }
             let fact = read_span(span)?;
-            let Export::Traces(mut expected) = encode(&fact, &origin)? else {
+            let Export::Traces(mut expected) = encode_at(&fact, &origin, version)? else {
                 return Err(Error::Differs);
             };
             if let Some(again) = expected
@@ -863,7 +886,7 @@ pub(super) fn decode(export: &Export) -> Result<Fact, Error> {
         Export::Logs(request) => {
             let resource = one(&request.resource_logs, "resources")?;
             let scope = one(&resource.scope_logs, "scopes")?;
-            check_scope(scope.scope.as_ref())?;
+            let version = check_scope(scope.scope.as_ref(), highest)?;
             let record = one(&scope.log_records, "records")?;
             let (fact, fact_id) = read_log(record)?;
             let derived = fact.fact_id().map(|id| Value::String(id.to_string()));
@@ -872,7 +895,7 @@ pub(super) fn decode(export: &Export) -> Result<Fact, Error> {
             }
             same_id("traceId", &record.trace_id, &fact.trace_id().0)?;
             same_id("spanId", &record.span_id, &fact.span_id().0)?;
-            let Export::Logs(mut expected) = encode(&fact, &origin)? else {
+            let Export::Logs(mut expected) = encode_at(&fact, &origin, version)? else {
                 return Err(Error::Differs);
             };
             if let Some(first) = expected.resource_logs.first_mut() {
@@ -882,6 +905,142 @@ pub(super) fn decode(export: &Export) -> Result<Fact, Error> {
                 Ok(fact)
             } else {
                 Err(Error::Differs)
+            }
+        }
+    }
+}
+
+/// One request per record of `export`, in request order: resources, then scopes, then
+/// records. Each keeps its record's resource and scope, with their schema URLs.
+pub(super) fn records(export: &Export) -> Vec<Export> {
+    match export {
+        Export::Traces(request) => request
+            .resource_spans
+            .iter()
+            .flat_map(|resource| {
+                resource.scope_spans.iter().flat_map(move |scope| {
+                    scope.spans.iter().map(move |span| {
+                        Export::Traces(ExportTraceServiceRequest {
+                            resource_spans: vec![ResourceSpans {
+                                resource: resource.resource.clone(),
+                                scope_spans: vec![ScopeSpans {
+                                    scope: scope.scope.clone(),
+                                    spans: vec![span.clone()],
+                                    schema_url: scope.schema_url.clone(),
+                                }],
+                                schema_url: resource.schema_url.clone(),
+                            }],
+                        })
+                    })
+                })
+            })
+            .collect(),
+        Export::Logs(request) => request
+            .resource_logs
+            .iter()
+            .flat_map(|resource| {
+                resource.scope_logs.iter().flat_map(move |scope| {
+                    scope.log_records.iter().map(move |record| {
+                        Export::Logs(ExportLogsServiceRequest {
+                            resource_logs: vec![ResourceLogs {
+                                resource: resource.resource.clone(),
+                                scope_logs: vec![ScopeLogs {
+                                    scope: scope.scope.clone(),
+                                    log_records: vec![record.clone()],
+                                    schema_url: scope.schema_url.clone(),
+                                }],
+                                schema_url: resource.schema_url.clone(),
+                            }],
+                        })
+                    })
+                })
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::otlp::json;
+    use crate::test_fixtures::JOURNAL_LINES;
+
+    /// The golden lines with their requests.
+    fn lines() -> Vec<(&'static str, Export)> {
+        JOURNAL_LINES
+            .lines()
+            .map(|line| (line, json::from_json(line).expect("a golden line reads")))
+            .collect()
+    }
+
+    /// `export` with the resource of `from`, as decoding ignores it.
+    fn with_resource_of(mut export: Export, from: &Export) -> Export {
+        match (&mut export, from) {
+            (Export::Traces(to), Export::Traces(from)) => {
+                to.resource_spans[0]
+                    .resource
+                    .clone_from(&from.resource_spans[0].resource);
+            }
+            (Export::Logs(to), Export::Logs(from)) => {
+                to.resource_logs[0]
+                    .resource
+                    .clone_from(&from.resource_logs[0].resource);
+            }
+            _ => panic!("the signals differ"),
+        }
+        export
+    }
+
+    /// `export` with its one scope's version set to `version`.
+    fn at_version(mut export: Export, version: &str) -> Export {
+        let scope = match &mut export {
+            Export::Traces(request) => request.resource_spans[0].scope_spans[0].scope.as_mut(),
+            Export::Logs(request) => request.resource_logs[0].scope_logs[0].scope.as_mut(),
+        };
+        scope.expect("a golden line has a scope").version = version.to_owned();
+        export
+    }
+
+    #[test]
+    fn older_versions_decode_and_re_encode_at_their_own_version() {
+        for (line, export) in lines() {
+            let fact = decode_upto(&export, 2).expect("a version-1 line decodes under 2");
+            let again = encode_at(&fact, &Origin::default(), 1).expect("the fact encodes");
+            assert_eq!(json::to_json(&with_resource_of(again, &export)), line);
+        }
+    }
+
+    #[test]
+    fn a_version_2_record_decodes_only_up_to_2() {
+        for (_, export) in lines() {
+            let fact = decode_upto(&export, 1).expect("a golden line decodes");
+            let newer = with_resource_of(
+                encode_at(&fact, &Origin::default(), 2).expect("the fact encodes"),
+                &export,
+            );
+            assert_eq!(decode_upto(&newer, 2), Ok(fact));
+            assert!(matches!(decode_upto(&newer, 1), Err(Error::Shape(_))));
+        }
+    }
+
+    #[test]
+    fn scope_versions_outside_the_range_are_refused() {
+        let all = lines();
+        let span = all
+            .iter()
+            .find(|(_, export)| matches!(export, Export::Traces(_)))
+            .expect("a span line");
+        let log = all
+            .iter()
+            .find(|(_, export)| matches!(export, Export::Logs(_)))
+            .expect("a log line");
+        for (_, export) in [span, log] {
+            for version in ["0", "3", "01", "+1", " 1", "x", "", "4294967296"] {
+                let edited = at_version(export.clone(), version);
+                assert!(
+                    matches!(decode_upto(&edited, 2), Err(Error::Shape(_))),
+                    "version `{version}`"
+                );
             }
         }
     }

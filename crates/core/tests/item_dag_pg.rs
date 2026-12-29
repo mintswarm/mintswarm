@@ -181,6 +181,11 @@ async fn update_writes_bookkeeping_by_its_mark() {
 }
 
 #[tokio::test]
+async fn admitted_permission_is_kept_beside_judged_with_and_cleared_on_demotion() {
+    spec::admitted_permission_is_kept_beside_judged_with_and_cleared_on_demotion(postgres).await;
+}
+
+#[tokio::test]
 async fn unchanged_write_stamps_the_row() {
     spec::unchanged_write_stamps_the_row(postgres).await;
 }

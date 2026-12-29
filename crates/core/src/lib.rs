@@ -32,6 +32,8 @@
 //! queue's lock with every write of a run fenced by its ownership epoch, and the Control API's
 //! review log read over its revisions. [`reply`] settles a work item's question sets from one
 //! person's reply in one locked transaction, with the message it carries and the person's drafts.
+//! [`attention`] holds the Control API's `AttentionService`, the attention list and an item's
+//! attention, read lock-free over the open interaction jobs.
 //! [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
 //! [`action_endpoints`] is the action endpoint table: for each `ActionKind`, the `permissions()`
@@ -62,6 +64,7 @@ mod api_write;
 pub mod app_keys;
 pub mod approvals;
 pub mod assigner;
+pub mod attention;
 pub mod auth_service;
 pub mod auth_store;
 pub mod availability;

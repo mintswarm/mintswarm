@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, STEER_MARKER};
@@ -145,16 +145,15 @@ async fn post(
         Some(marker) => with_marker(&body, marker),
         None => body,
     };
-    let records = request.records.load(&lookup).await?;
-    let keeper = records
-        .keeper_handle(&request.repo, || {
-            KeeperClient::new(owner, repo, source, lookup, key_env)
-        })
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
         .map_err(|error| match error {
             HandleError::Record(error) => CommentCommandError::Records(error),
             HandleError::Build(error) => CommentCommandError::Keeper(error),
         })?;
-    let keeper = &*keeper;
+    let keeper = &keeper;
     let url = if request.key.is_some() || request.external {
         keeper
             .post_pr_comment(

@@ -13,15 +13,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_core::control::CLIENT_HEADER;
 use mintswarm_core::intake::{
     DRAFT_TICKET_RPC, ENTRIES_MAX, IntakeService, KeeperFilers, NAME_MAX_CHARS,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission};
+use mintswarm_core::watch::{AdmissionSettings, ProjectActions, ProjectAdmission};
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::{IssueType, Kinds};
@@ -100,6 +101,7 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
                 labels: vec!["mintswarm".into()],
                 ..Trust::default()
             },
+            permission: TrustPermission::Off,
             kinds: Kinds::issue_types([
                 (IssueType::Design, "Design".to_owned()),
                 (IssueType::Plan, "Plan".to_owned()),
@@ -110,13 +112,14 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
             grace: Duration::from_secs(600),
             state: None,
             short_title: None,
-            actions: ActionTable::default(),
+            actions: ProjectActions::default(),
             components: None,
             component_names: BTreeSet::from(["core".to_owned(), "docs".to_owned()]),
             settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
             definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         },
     );
+    admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
     (
         db,
         IntakeService::new(

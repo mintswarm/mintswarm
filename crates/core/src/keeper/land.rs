@@ -96,6 +96,8 @@ use crate::tracker::CheckRunPosts;
 use crate::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
+use crate::tracker::handles;
+use crate::tracker::sources::{RecordSources, SourcesError, TokenParents, resolve};
 use crate::watch::bee_configs;
 
 /// How many times a pull request whose mergeability GitHub has not worked out is read again.
@@ -925,7 +927,8 @@ pub struct KeeperTracker {
     pub bee: Login,
 }
 
-/// Why no [`KeeperTracker`] could be built. Each is found before any request.
+/// Why no [`KeeperTracker`] could be built. Each is found before any write; only
+/// [`KeeperTrackerError::Sources`] follows a request, a parent read.
 #[derive(Debug, thiserror::Error)]
 pub enum KeeperTrackerError {
     /// The key store's environment or the keeper's App config was refused.
@@ -952,23 +955,32 @@ pub enum KeeperTrackerError {
         /// The slug.
         slug: String,
     },
+    /// The project's sources could not be resolved: a code repository's parent could not be
+    /// read. Nothing was written.
+    #[error("the project's sources could not be resolved, so nothing was sent")]
+    Sources(#[from] SourcesError),
 }
 
-/// The keeper's GitHub tracker for `owner/repo`, on GitHub at `source`. The bee's config is the
-/// one `MSW_APP_CONFIG` names, which must then load, else the default one; the keeper's App config
-/// is checked as [`KeeperClient::new`](crate::keeper_client::KeeperClient::new) checks it, with
-/// `lookup` reading the environment and `key_env` the key store's, and nothing is minted until
-/// a call needs a token.
+/// The keeper's GitHub tracker for `owner/repo`, on GitHub at `source`, neutralising every
+/// text it writes with the sources `record` names. The bee's config is the one `MSW_APP_CONFIG`
+/// names, which must then load, else the default one; the keeper's App config is checked as
+/// [`KeeperClient::new`](crate::keeper_client::KeeperClient::new) checks it, with `lookup`
+/// reading the environment and `key_env` the key store's. The sources are then resolved with the
+/// keeper's token client, reading the code repositories' parents only when `record` names a
+/// source, and the tracker is built through the registry's
+/// [`github_tracker`](crate::tracker::handles::github_tracker).
 ///
 /// # Errors
 ///
-/// [`KeeperTrackerError`], before any request.
-pub fn keeper_tracker(
+/// [`KeeperTrackerError`]: a refusal before any request, or a parent that could not be read,
+/// [`KeeperTrackerError::Sources`], with nothing written.
+pub async fn keeper_tracker(
     owner: &str,
     repo: &str,
     source: &MintSource,
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
+    record: &RecordSources,
 ) -> Result<KeeperTracker, KeeperTrackerError> {
     let env = key_env.map_err(MintError::from)?;
     let home = env.home.clone();
@@ -992,8 +1004,9 @@ pub fn keeper_tracker(
     }
     let bee = bee.bot_login();
     let keeper = config.bot_login();
+    let tracker = github_tracker(owner, repo, source, tokens, &config, &keeper, record).await?;
     Ok(KeeperTracker {
-        tracker: github_tracker(owner, repo, source, tokens, &config, &keeper)?,
+        tracker,
         slug: config.slug.clone(),
         keeper,
         bee,
@@ -1013,37 +1026,43 @@ pub struct KeeperIssueTracker {
 /// The keeper's GitHub tracker for `owner/repo`, on GitHub at `source`, as [`keeper_tracker`]
 /// builds it but with no bee config read: the keeper's App config is checked as
 /// [`KeeperClient::new`](crate::keeper_client::KeeperClient::new) checks it, with `lookup`
-/// reading the environment and `key_env` the key store's, and nothing is minted until a call
-/// needs a token.
+/// reading the environment and `key_env` the key store's, and the sources `record` names are
+/// resolved with the keeper's token client.
 ///
 /// # Errors
 ///
-/// [`KeeperTrackerError::Mint`] or [`KeeperTrackerError::Client`], before any request.
-pub fn keeper_issue_tracker(
+/// [`KeeperTrackerError::Mint`] or [`KeeperTrackerError::Client`], before any request, or
+/// [`KeeperTrackerError::Sources`], with nothing written.
+pub async fn keeper_issue_tracker(
     owner: &str,
     repo: &str,
     source: &MintSource,
     lookup: impl Fn(&str) -> Option<OsString>,
     key_env: Result<KeyStoreEnv, KeyStoreError>,
+    record: &RecordSources,
 ) -> Result<KeeperIssueTracker, KeeperTrackerError> {
     let (tokens, config) = keeper_token_client(source, &lookup, key_env)?;
     let keeper = config.bot_login();
     Ok(KeeperIssueTracker {
-        tracker: github_tracker(owner, repo, source, tokens, &config, &keeper)?,
+        tracker: github_tracker(owner, repo, source, tokens, &config, &keeper, record).await?,
         keeper,
     })
 }
 
 /// The GitHub tracker for `owner/repo` on GitHub at `source`, with `tokens` minted from the
-/// keeper's App `config` and its clients acting as `keeper`.
-fn github_tracker(
+/// keeper's App `config` and its clients acting as `keeper`, neutralising with the sources
+/// `record` names, resolved with `tokens`.
+async fn github_tracker(
     owner: &str,
     repo: &str,
     source: &MintSource,
     tokens: TokenClient,
     config: &AppConfig,
     keeper: &Login,
-) -> Result<GitHubTracker<TokenClient>, ClientError> {
+    record: &RecordSources,
+) -> Result<GitHubTracker<TokenClient>, KeeperTrackerError> {
+    let parents = TokenParents::new(&tokens, &source.api_base, source.retry, keeper.clone());
+    let sources = resolve(record, &parents).await?;
     let api = source.api_base.as_str();
     let clock = Clock::system();
     let limiter = Arc::new(ContentLimiter::new(clock.clone()));
@@ -1076,5 +1095,7 @@ fn github_tracker(
         checks: CheckRunWrites::new(api, owner, repo, config.app_id, limiter)?
             .with_retry(source.retry),
     };
-    Ok(GitHubTracker::new(owner, repo, tokens, clients))
+    Ok(handles::github_tracker(
+        owner, repo, tokens, clients, &sources,
+    )?)
 }

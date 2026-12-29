@@ -23,6 +23,11 @@
 //! A per-run memo makes each installation read once per App and repository, each repository's
 //! facts and labels read once per repository, and each issue-type read once per owner.
 //!
+//! The hold ([`ProbeVerdicts`], [`ProbeReruns`] and [`probe_loop`]) keeps each project's latest
+//! verdict, which keeps a failing or unprobed project from admission and work, and reruns the
+//! probe on a location push, an installation event, or after a run that failed only on
+//! transient reads.
+//!
 //! [`ProjectProbeHost`] is the probe's host: the pin host's reads, which the documents are read
 //! through as the plane's pins read them, and the reads that take a [`Credential`].
 //! [`github::GitHubProbeHost`] is the GitHub host; `crate::testing::host` has a fake one.
@@ -30,11 +35,13 @@
 mod coverage;
 mod documents;
 pub mod github;
+mod hold;
 mod report;
 mod trackers;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::time::Duration;
 
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{InstallationId, RevId};
@@ -42,6 +49,7 @@ use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{IssuesReadable, RepoInstallation};
 
+pub use hold::{ProbeReruns, ProbeRun, ProbeVerdict, ProbeVerdicts, probe_loop};
 pub use report::{
     Missing, MissingCapability, NotRun, NotRunReason, OrphanBranchOffer, ProbeCheck, ProbeFailure,
     ProbeRead, ProbeReport, ProbeWarning, ServesReport,
@@ -123,9 +131,11 @@ pub trait ProjectProbeHost: PinHost {
 
 /// The reads of one probe run, each made once: the installation reads per App and repository,
 /// the facts and the labels per repository, and the issue types per owner. Repositories and
-/// owners compare in ASCII lower case.
+/// owners compare in ASCII lower case. It keeps the longest wait any rate-limited read asked
+/// for.
 struct Reads<'a, H> {
     host: &'a H,
+    retry_after: Option<Duration>,
     installations: HashMap<(AppRole, String), Result<Option<RepoInstallation>, RepoReadError>>,
     facts: HashMap<String, Result<RepositoryFacts, RepoReadError>>,
     labels: HashMap<String, Result<Vec<String>, RepoReadError>>,
@@ -136,11 +146,40 @@ impl<'a, H: ProjectProbeHost> Reads<'a, H> {
     fn new(host: &'a H) -> Self {
         Self {
             host,
+            retry_after: None,
             installations: HashMap::new(),
             facts: HashMap::new(),
             labels: HashMap::new(),
             issue_types: HashMap::new(),
         }
+    }
+
+    /// Keeps the wait `read` asked for, when it is a rate limit asking for a longer one.
+    fn note<T>(&mut self, read: &Result<T, RepoReadError>) {
+        if let Err(error) = read {
+            self.retry_after = self.retry_after.max(error.retry_after());
+        }
+    }
+
+    async fn branch_head_with(
+        &mut self,
+        repo: &HostedRepo,
+        branch: &BranchName,
+        credential: &Credential,
+    ) -> Result<RevId, RepoReadError> {
+        let read = self.host.branch_head_with(repo, branch, credential).await;
+        self.note(&read);
+        read
+    }
+
+    async fn issues_readable(
+        &mut self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<IssuesReadable, RepoReadError> {
+        let read = self.host.issues_readable(repo, credential).await;
+        self.note(&read);
+        read
     }
 
     async fn installation(
@@ -153,6 +192,7 @@ impl<'a, H: ProjectProbeHost> Reads<'a, H> {
             return kept.clone();
         }
         let read = self.host.installation(app, repo).await;
+        self.note(&read);
         self.installations.insert(key, read.clone());
         read
     }
@@ -167,6 +207,7 @@ impl<'a, H: ProjectProbeHost> Reads<'a, H> {
             return kept.clone();
         }
         let read = self.host.repository_facts(repo, credential).await;
+        self.note(&read);
         self.facts.insert(key, read.clone());
         read
     }
@@ -181,6 +222,7 @@ impl<'a, H: ProjectProbeHost> Reads<'a, H> {
             return kept.clone();
         }
         let read = self.host.labels(repo, credential).await;
+        self.note(&read);
         self.labels.insert(key, read.clone());
         read
     }
@@ -195,6 +237,7 @@ impl<'a, H: ProjectProbeHost> Reads<'a, H> {
             return kept.clone();
         }
         let read = self.host.issue_types(repo, credential).await;
+        self.note(&read);
         self.issue_types.insert(key, read.clone());
         read
     }
@@ -207,8 +250,8 @@ fn owner_of(repository: &str) -> &str {
         .map_or(repository, |(owner, _)| owner)
 }
 
-/// Probes `record` through `host`: every check in one run, in the phases the module describes.
-/// `apps` are the plane's slug-to-role pairs, which the full load maps the App slugs of a
+/// Probes `record` through `host`: every check in one run, in the phases the module describes,
+/// keeping in the report the longest wait any rate-limited read asked for. `apps` are the plane's slug-to-role pairs, which the full load maps the App slugs of a
 /// settings split from `config.yaml` through.
 pub async fn probe_project<H: ProjectProbeHost>(
     record: &ProjectRecord,
@@ -221,5 +264,6 @@ pub async fn probe_project<H: ProjectProbeHost>(
     let heads = documents::location_refs(record, &mut reads, &coverage, &mut report).await;
     let documents = documents::documents(record, host, &heads, apps, &mut report).await;
     trackers::trackers(record, &mut reads, &coverage, &documents, &mut report).await;
+    report.note_wait(reads.retry_after);
     report
 }

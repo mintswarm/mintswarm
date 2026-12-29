@@ -20,7 +20,7 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
-    Trust,
+    Trust, TrustPermission,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
@@ -32,6 +32,7 @@ use mintswarm_core::item_dag::sweep::{SweepCommitHandler, SweepHandler, SweepPro
 use mintswarm_core::item_dag::trigger::reconcile_job;
 use mintswarm_core::item_dag::{ItemDag, PgItemDag};
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
@@ -46,8 +47,8 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeTrackerError};
 use mintswarm_core::tracker::{BlockersListing, Listing};
 use mintswarm_core::watch::{
-    AdmissionSettings, Normalised, ProjectAdmission, ProjectSenders, Senders, WEBHOOK_KIND,
-    untrusted,
+    AdmissionSettings, Normalised, ProjectActions, ProjectAdmission, ProjectSenders, Senders,
+    WEBHOOK_KIND, untrusted,
 };
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
@@ -504,7 +505,7 @@ fn settings(repository: &str) -> Settings {
         repository: repository.to_owned(),
         bot: Login(BOT.to_owned()),
         peer_logins: Vec::new(),
-        trust: trust(),
+        trust: trust().into(),
         state: StateSettings {
             source: field_source(),
             status: StatusMode::IssueStatus,
@@ -518,6 +519,7 @@ fn settings(repository: &str) -> Settings {
         },
         actions: mintswarm_config::ActionTable::default(),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 
@@ -710,11 +712,12 @@ fn admission() -> ProjectAdmission {
     for project in [PROJECT, OTHER_PROJECT] {
         let settings = AdmissionSettings {
             trust: trust(),
+            permission: TrustPermission::Off,
             kinds: Kinds::issue_types([]),
             item_kinds: Default::default(),
             grace: Duration::from_secs(600),
             state: Some(settings(REPO).state),
-            actions: mintswarm_config::ActionTable::default(),
+            actions: ProjectActions::default(),
             settings_commit: RevId("c".repeat(40)),
             definitions_commit: RevId("c".repeat(40)),
             short_title: None,
@@ -722,6 +725,7 @@ fn admission() -> ProjectAdmission {
             component_names: BTreeSet::new(),
         };
         admission.set(&ProjectId(project.to_owned()), settings);
+        admission.record_verdict(&ProjectId(project.to_owned()), ProbeVerdict::Passed);
     }
     admission
 }

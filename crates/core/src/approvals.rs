@@ -19,3 +19,5 @@ pub mod evaluate;
 pub mod judge;
 pub mod trigger;
 pub mod write;
+#[cfg(test)]
+mod write_neutralise_test;

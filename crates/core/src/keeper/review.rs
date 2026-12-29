@@ -3,7 +3,8 @@
 //!
 //! [`KeeperClient::post_review`] posts the report text as the review's body and one line comment
 //! per line text whose finding's position is in the pull request's diff at the judged head,
-//! each with its text as given; the keeper renders nothing. The event is [`KeeperEvent`], which
+//! each with its text as given, neutralised on the comment surface for the project's sources;
+//! the keeper renders nothing. The event is [`KeeperEvent`], which
 //! has only `COMMENT` and `REQUEST_CHANGES`: [`event_for`] asks for changes when a finding is at
 //! or above `pipeline.clear`, read at the base commit through the project config loader, and
 //! comments otherwise. Before a `COMMENT` review, the keeper's own earlier `CHANGES_REQUESTED`
@@ -24,6 +25,7 @@ use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_domain::review::Finding;
+use mintswarm_domain::source_ref::Surface;
 use mintswarm_github::{
     DiffSide, FilePatch, LineComment, Permissions, ReviewEvent, ReviewWrites, is_commit_id,
 };
@@ -256,7 +258,14 @@ impl KeeperClient {
             .read_diff(&token, &pull.base, head)
             .await
             .map_err(KeeperError::PullRead)?;
-        let comments = line_comments(findings, lines, &diff);
+        let comments: Vec<_> = line_comments(findings, lines, &diff)
+            .into_iter()
+            .map(|comment| LineComment {
+                body: self.landing.text(&comment.body, Surface::CommentText),
+                ..comment
+            })
+            .collect();
+        let report = self.landing.text(report, Surface::CommentText);
         let reviews = ReviewWrites::new(
             &self.api_base,
             &self.owner,
@@ -287,7 +296,7 @@ impl KeeperClient {
                 pr,
                 head,
                 event.github(),
-                report,
+                &report,
                 &comments,
                 self.bot(),
             )
@@ -300,7 +309,8 @@ impl KeeperClient {
     }
 
     /// `pipeline.clear` of the view of the keeper's repository in `record`'s project config,
-    /// loaded at `base` for both the definitions and the settings; `major` when absent.
+    /// loaded at `base` for both the definitions and the settings with the client's App
+    /// slug-to-role pairs, if any; `major` when absent.
     async fn review_clear(
         &self,
         record: &ProjectRecord,
@@ -318,7 +328,7 @@ impl KeeperClient {
             settings: base.clone(),
         };
         let reader = KeeperLocations::new(self);
-        let loaded = load_project_config(&reader, record, &pins, None).await;
+        let loaded = load_project_config(&reader, record, &pins, self.apps.as_deref()).await;
         let kept = reader.into_error();
         let config = loaded.map_err(|error| ReviewPostError::Settings {
             error: Box::new(error),

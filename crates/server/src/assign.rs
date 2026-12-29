@@ -22,7 +22,7 @@ use std::io::Write;
 
 use clap::ValueEnum;
 use mintswarm_core::approvals::approver::{ApproverError, assign_owner, owner_reason};
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{AssignmentReason, Assignments, Login};
@@ -225,16 +225,15 @@ async fn act(
         Some(base) if !is_commit_id(base) => return Err(AssignCommandError::Base(base.clone())),
         base => base.clone().map(RevId),
     };
-    let records = request.records.load(&lookup).await?;
-    let keeper = records
-        .keeper_handle(&request.repo, || {
-            KeeperClient::new(owner, repo, source, lookup, key_env)
-        })
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
         .map_err(|error| match error {
             HandleError::Record(error) => AssignCommandError::Records(error),
             HandleError::Build(error) => AssignCommandError::Keeper(error),
         })?;
-    let keeper = &*keeper;
+    let keeper = &keeper;
     let number = IssueNumber(request.issue);
     match action {
         Action::Assign => {

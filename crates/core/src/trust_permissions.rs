@@ -13,8 +13,15 @@
 //! - **Shared.** The entries live in Postgres, so every plane instance reads the same ones, and a
 //!   tracker's deletion deletes its entries.
 //!
+//! - **Sources.** A [`PermissionSource`] answers a permission, or unknown; the cache is the
+//!   plane's. [`TrackerRoles`] asks one source on one project's tracker, and the [`TrustRule`]
+//!   judges intake trust with the roles it gives.
+//!
 //! No error carries a token.
 
+mod rule;
+#[cfg(test)]
+mod rule_test;
 mod store;
 
 use std::fmt;
@@ -31,7 +38,9 @@ use mintswarm_github::{
     ClientError, GitHubReads, Kinds, Permissions, ReadError, RetryPolicy, TokenClient, TokenError,
 };
 
+pub use rule::{Judgement, Roles, TrustRule};
 pub use store::PermissionStoreError;
+pub(crate) use store::{permission_name, permission_named};
 
 use crate::auth_service::Clock;
 use crate::ext::PgTx;
@@ -144,6 +153,49 @@ impl TrackerPermissionReader for InstallationPermissionReader {
                 .map_err(PermissionReadError::Read)?;
             Ok(permission)
         })
+    }
+}
+
+/// A permission lookup's future: the permission, or `None` when it is unknown.
+pub type PermissionLookup<'a> = Pin<Box<dyn Future<Output = Option<RepoRole>> + Send + 'a>>;
+
+/// Where intake trust reads a person's permission on a project's tracker from.
+pub trait PermissionSource: Send + Sync {
+    /// The permission of `login` on `project`'s `tracker`, `None` when it is unknown.
+    fn permission<'a>(
+        &'a self,
+        project: &'a ProjectId,
+        tracker: &'a Tracker,
+        login: &'a Login,
+    ) -> PermissionLookup<'a>;
+}
+
+/// The permissions of logins on one tracker of one project, read from a [`PermissionSource`].
+#[derive(Clone)]
+pub struct TrackerRoles {
+    /// Where the permissions are read.
+    pub source: Arc<dyn PermissionSource>,
+    /// The project.
+    pub project: ProjectId,
+    /// The project's tracker.
+    pub tracker: Tracker,
+}
+
+impl fmt::Debug for TrackerRoles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrackerRoles")
+            .field("project", &self.project)
+            .field("tracker", &self.tracker.tracker_key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrackerRoles {
+    /// The permission of `login` on the tracker, `None` when it is unknown.
+    pub async fn role(&self, login: &Login) -> Option<RepoRole> {
+        self.source
+            .permission(&self.project, &self.tracker, login)
+            .await
     }
 }
 
@@ -279,5 +331,19 @@ impl TrustPermissionCache {
             return Err(error);
         }
         tx.commit().await.map_err(PermissionStoreError::Tx)
+    }
+}
+
+impl PermissionSource for TrustPermissionCache {
+    /// [`TrustPermissionCache::permission`].
+    fn permission<'a>(
+        &'a self,
+        project: &'a ProjectId,
+        tracker: &'a Tracker,
+        login: &'a Login,
+    ) -> PermissionLookup<'a> {
+        Box::pin(TrustPermissionCache::permission(
+            self, project, tracker, login,
+        ))
     }
 }

@@ -5,7 +5,10 @@
 //! [`answerable`] decides whether a person's answer may end it, and [`outcome::decide`] whether
 //! the answer's outcome and text fit what it asks. [`reply`] is a person's one reply for an item,
 //! which answers its question sets by short reference, with the faults that need no question.
+//! [`attention`] holds what the Control API's attention reads serve: the served subject and its
+//! digest, the groups and order of the rows and the default view.
 
+pub mod attention;
 pub mod notice;
 pub mod outcome;
 pub mod question_set;

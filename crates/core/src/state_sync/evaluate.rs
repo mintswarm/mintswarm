@@ -22,11 +22,14 @@
 //! When the rule asks for a report, the blocker note is posted through
 //! [`report::post_if_changed`]. Every evaluation gives one [`Outcome`] and one JSON line.
 
+use std::sync::Arc;
+
 use mintswarm_config::{
-    ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, QUEUED, StateSettings, StatusMode, Trust,
+    ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, QUEUED, StateSettings, StatusMode,
 };
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef};
 use mintswarm_domain::ids::IssueNumber;
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{
     Comment, Comments, Dependency, Direction, Fields, IssueState, IssueType, Issues, LabelHistory,
     Links, Login, Statuses,
@@ -36,6 +39,7 @@ use serde_json::{Value, json};
 use super::report::{self, Report};
 use super::rule::{BlockerChangeKind, Cause, Children, Facts, children, decide, open_blockers};
 use crate::tracker::{UNTRUSTED_ISSUE, is_eligible};
+use crate::trust_permissions::TrustRule;
 
 /// The detail of a skip of a closed issue outside its own close or reopen, and of a closed
 /// decomposed parent under the children mark that is neither reopened nor made `done`.
@@ -50,8 +54,8 @@ pub struct Settings {
     pub bot: Login,
     /// The plane's other own logins, such as the runner's; never `bot` again.
     pub peer_logins: Vec<Login>,
-    /// `tracker.ingest`: which issues the plane evaluates.
-    pub trust: Trust,
+    /// `tracker.ingest` with the trust permission: which issues the plane evaluates.
+    pub trust: TrustRule,
     /// `tracker.state`.
     pub state: StateSettings,
     /// `tracker.actions`: who is trusted with each decision.
@@ -60,6 +64,9 @@ pub struct Settings {
     /// approvals and keeper evaluations neither judge nor answer a comment created before it,
     /// unless one of the plane's own logins wrote it. `None` counts every comment.
     pub commands_since: Option<String>,
+    /// The project's resolved sources, whose blockers the blocker note's key spells so that the
+    /// neutraliser leaves it unchanged.
+    pub sources: Arc<SourceRefs>,
 }
 
 impl Settings {
@@ -560,6 +567,7 @@ where
                 open: &open_listed,
                 unreadable,
                 value: &current,
+                sources: &settings.sources,
             };
             line.reported = report::post_if_changed(
                 tracker,

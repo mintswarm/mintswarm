@@ -29,7 +29,7 @@ use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, WorkItemId};
 use mintswarm_domain::interaction::{EndingRule, Extent};
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::projection::QUEUED;
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::counters::WorkItem;
@@ -45,6 +45,11 @@ use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkIt
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
+
+/// The plane's App slug-to-role pairs the pins load with: the keeper's.
+fn pairs() -> Vec<(String, AppRole)> {
+    vec![("mintswarm-dev-keeper".to_owned(), AppRole::Keeper)]
+}
 
 /// The rows a pinned item stores: the definitions and settings rows the fixture
 /// serves (4 + 3 + 3) plus one per stage file, so a new stage needs no edit here. It counts an
@@ -215,6 +220,7 @@ impl Setup {
             Arc::new(PgBlobs::new(self.pool.clone())),
             PgJobLog::new(self.pool.clone()),
             [project_record()],
+            pairs(),
         )
     }
 
@@ -730,7 +736,7 @@ async fn config_pushed_after_pinning_changes_no_pins_or_rows() {
 
     // A second instance that pinned on the new config cannot move the pins.
     let blobs = PgBlobs::new(setup.pool.clone());
-    let other = pin_item(&*host, &project_record(), &blobs)
+    let other = pin_item(&*host, &project_record(), &pairs(), &blobs)
         .await
         .expect("the new config pins")
         .pins;
@@ -808,7 +814,7 @@ async fn a_repin_moves_every_pin_and_row_together() {
     let jobs = setup.enter(1).await;
     let item = setup.item_of(&jobs[0]).await;
     let blobs = PgBlobs::new(setup.pool.clone());
-    let first = pin_item(&*serve(), &project_record(), &blobs)
+    let first = pin_item(&*serve(), &project_record(), &pairs(), &blobs)
         .await
         .expect("the item pins")
         .pins;
@@ -833,7 +839,7 @@ async fn a_repin_moves_every_pin_and_row_together() {
         "judged",
         VERDICT_PIPELINE,
     );
-    let judged = pin_item(&host, &project_record(), &blobs)
+    let judged = pin_item(&host, &project_record(), &pairs(), &blobs)
         .await
         .expect("the item pins with a program")
         .pins;
@@ -854,7 +860,7 @@ async fn a_repin_moves_every_pin_and_row_together() {
     let changed = VERDICT_PIPELINE.replace("model: m1", "model: m3");
     let host = FakeHost::new();
     serve_program_on(&host, BASE, NEW_SETTINGS_HEAD, SETTINGS, "human", &changed);
-    let human = pin_item(&host, &project_record(), &blobs)
+    let human = pin_item(&host, &project_record(), &pairs(), &blobs)
         .await
         .expect("the item pins with a program")
         .pins;
@@ -886,7 +892,7 @@ async fn a_repin_moves_every_pin_and_row_together() {
         ".mintswarm/pipelines/agents/review.md",
         REVIEW_STAGE,
     );
-    let mut moved: ItemPins = pin_item(&host, &project_record(), &blobs)
+    let mut moved: ItemPins = pin_item(&host, &project_record(), &pairs(), &blobs)
         .await
         .expect("the item pins again")
         .pins;
@@ -957,7 +963,7 @@ async fn a_repin_moves_every_pin_and_row_together() {
 async fn events_are_appended_only_with_the_pins_they_are_about() {
     let setup = Setup::new().await;
     let blobs = PgBlobs::new(setup.pool.clone());
-    let pins = pin_item(&*serve(), &project_record(), &blobs)
+    let pins = pin_item(&*serve(), &project_record(), &pairs(), &blobs)
         .await
         .expect("the item pins")
         .pins;
@@ -1060,7 +1066,7 @@ async fn the_pin_handler_pins_again_after_a_clear() {
     let done = setup.run_pin(&handler).await.1.expect("the pin succeeds");
     assert_eq!(done.usage, json!({ "written": true }));
     let blobs = PgBlobs::new(setup.pool.clone());
-    let fresh = pin_item(&*host, &project_record(), &blobs)
+    let fresh = pin_item(&*host, &project_record(), &pairs(), &blobs)
         .await
         .expect("the new config pins")
         .pins;
@@ -1078,7 +1084,7 @@ async fn pinned_at_is_the_plane_clock() {
     let jobs = setup.enter(1).await;
     let item = setup.item_of(&jobs[0]).await;
     let blobs = PgBlobs::new(setup.pool.clone());
-    let pins = pin_item(&*serve(), &project_record(), &blobs)
+    let pins = pin_item(&*serve(), &project_record(), &pairs(), &blobs)
         .await
         .expect("the item pins")
         .pins;
@@ -1380,7 +1386,7 @@ async fn a_later_settings_commit_moves_the_program_only_through_repin() {
 
     // pin_item and repin move it.
     let blobs = PgBlobs::new(setup.pool.clone());
-    let moved = pin_item(&*host, &project_record(), &blobs)
+    let moved = pin_item(&*host, &project_record(), &pairs(), &blobs)
         .await
         .expect("the new settings pin")
         .pins;
@@ -1552,7 +1558,7 @@ async fn the_rows_read_back_give_the_digest_of_the_rows_written() {
         "judged",
         VERDICT_PIPELINE,
     );
-    let mut pins = pin_item(&host, &project_record(), &MemoryBlobs::new())
+    let mut pins = pin_item(&host, &project_record(), &pairs(), &MemoryBlobs::new())
         .await
         .expect("the item pins")
         .pins;

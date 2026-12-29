@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use mintswarm_core::mint::MintSource;
 use mintswarm_github::RetryPolicy;
+use mintswarm_server::records::RecordArgs;
 use mintswarm_server::tool::close_issue::{self, FAILED, REFUSED, Request};
 use serde_json::{Value, json};
 use support::{Home, KEEPER_SLUG, assert_no_leak, binary, pem_body, private_key, windows};
@@ -333,6 +334,7 @@ fn delivered() -> Request {
         record_url: record_url(),
         delivered_by: Some(PR),
         superseded_by: None,
+        records: RecordArgs::default(),
     }
 }
 
@@ -340,6 +342,10 @@ fn delivered() -> Request {
 async fn run(home: &Home, github: &FakeGitHub, mut request: Request, setup_repo: &str) -> Outcome {
     let setup = home.path().join("project-setup.yaml");
     std::fs::write(&setup, setup_text(setup_repo)).unwrap();
+    request.records = RecordArgs {
+        config: None,
+        project_setup: Some(setup.clone()),
+    };
     request.setup = setup;
     let source = MintSource {
         api_base: github.base.clone(),

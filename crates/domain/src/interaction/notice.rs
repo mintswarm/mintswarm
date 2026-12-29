@@ -227,7 +227,7 @@ impl Recipients {
     }
 
     /// Whether `login` is named, compared without case.
-    fn names_login(&self, login: &str) -> bool {
+    pub fn names_login(&self, login: &str) -> bool {
         let login = login.to_lowercase();
         self.logins
             .iter()
@@ -235,7 +235,7 @@ impl Recipients {
     }
 
     /// Whether one of `teams` is named, compared without case.
-    fn names_a_team_of(&self, teams: &[String]) -> bool {
+    pub fn names_a_team_of(&self, teams: &[String]) -> bool {
         teams.iter().any(|team| {
             let team = team.to_lowercase();
             self.teams.iter().any(|named| named.to_lowercase() == team)

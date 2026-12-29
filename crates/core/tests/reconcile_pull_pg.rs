@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_core::executor::reconcile::TrackerReads;
 use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull, reconcile_pull_job};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -21,13 +21,16 @@ use mintswarm_core::item_dag::{
     ItemDag, ItemWrite, LockedItems, PgItemDag, StoredPull, TrackedItems,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::item_dag::{self as spec, PROJECT, full_row};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_core::tracker::{ReadFailure, ReadFailureKind};
-use mintswarm_core::watch::{AdmissionSettings, PULL_CHANGED_KIND, ProjectAdmission};
+use mintswarm_core::watch::{
+    AdmissionSettings, PULL_CHANGED_KIND, ProjectActions, ProjectAdmission,
+};
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
@@ -86,11 +89,12 @@ fn settings() -> AdmissionSettings {
             authors: vec![login("zmij")],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId(COMMIT.to_owned()),
@@ -183,6 +187,7 @@ impl Fixture {
             .expect("the pool settings are valid");
         let admission = ProjectAdmission::default();
         admission.set(&project(), settings());
+        admission.record_verdict(&project(), ProbeVerdict::Passed);
         Self {
             _db: db,
             admin,
