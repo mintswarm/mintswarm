@@ -14,6 +14,7 @@ use mintswarm_domain::facts::{
     CATALOGUE_VERSION, Fact, FactKind, SCHEMA_URL, SCOPE_NAME, Signal, envelope, ids,
 };
 use mintswarm_proto::otlp::{self, Error, Origin, json};
+use mintswarm_proto::test_fixtures::JOURNAL_V1_LINES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -120,6 +121,24 @@ fn golden_lines_are_the_codec_output() {
     assert_eq!(golden.len(), FactKind::ALL.len());
     for (i, (actual, expected)) in lines.iter().zip(&golden).enumerate() {
         assert_eq!(actual, expected, "line {} ({:?})", i + 1, FactKind::ALL[i]);
+    }
+}
+
+#[test]
+fn version_1_lines_decode_at_the_raised_version() {
+    assert!(CATALOGUE_VERSION > 1);
+    let lines: Vec<&str> = JOURNAL_V1_LINES.lines().collect();
+    assert_eq!(lines.len(), 19);
+    let golden = golden_facts();
+    for (i, line) in lines.into_iter().enumerate() {
+        let tree = tree(line);
+        let version = tree
+            .pointer("/resourceSpans/0/scopeSpans/0/scope/version")
+            .or_else(|| tree.pointer("/resourceLogs/0/scopeLogs/0/scope/version"));
+        assert_eq!(version, Some(&json!("1")), "line {}", i + 1);
+        assert_eq!(otlp::decode_line(line), Ok(golden[i].clone()), "line {}", i + 1);
+        let request = json::from_json(line).expect("a version-1 line reads");
+        assert_eq!(json::to_json(&request), line, "line {}", i + 1);
     }
 }
 
@@ -440,6 +459,10 @@ per_kind! {
     kind_pr_merged: PrMerged;
     kind_pr_reverted: PrReverted;
     kind_regression_linked: RegressionLinked;
+    kind_dispatch: Dispatch;
+    kind_error: Error;
+    kind_retry: Retry;
+    kind_rate_limited: RateLimited;
 }
 
 fn with_attribute(kind: FactKind, key: &str, value: Value) -> Fact {
