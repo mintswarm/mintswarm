@@ -71,7 +71,7 @@ Each enum's zero value, `<PREFIX>_UNSPECIFIED`, means not set and is never sent.
 
 ## AuthService
 
-`AuthService` serves the CLI and the console MCP over gRPC; the console MCP signs in through its [`login` tool](console-mcp.md#login). A session is presented as `authorization: Bearer <token>`. Every RPC may return `UNAVAILABLE` when the server is shutting down or its database is unreachable, or when a login provider's own service, such as GitHub, cannot be reached. Every RPC except `ListProviders`, `BeginLogin`, `PollDeviceLogin` and `CompleteLogin` returns `UNAUTHENTICATED` for an unknown, expired, revoked or no longer admitted session (§8.1).
+`AuthService` serves the CLI and the console MCP over gRPC; the CLI signs in with `mintswarm login` ([the CLI](control-api.md#the-cli)), and the console MCP through its [`login` tool](console-mcp.md#login). A session is presented as `authorization: Bearer <token>`. Every RPC may return `UNAVAILABLE` when the server is shutting down or its database is unreachable, or when a login provider's own service, such as GitHub, cannot be reached. Every RPC except `ListProviders`, `BeginLogin`, `PollDeviceLogin` and `CompleteLogin` returns `UNAUTHENTICATED` for an unknown, expired, revoked or no longer admitted session (§8.1).
 
 Only these six RPCs carry a `google.api.http` annotation: `ListProviders`, `GetSession`, `ListSessions`, `RevokeSession`, `Unlink` and `GetLink`; the others have none. `BeginLogin`, `CompleteLogin` and `BeginLink` refuse a `client_kind` of `web` or unspecified (§7.1).
 
