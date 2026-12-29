@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::{ActionTable, Trust, TrustPermission};
 use mintswarm_domain::digest::canonical_json;
 use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId};
 use mintswarm_domain::interaction::attention::{Joined, served_sha256};
@@ -103,13 +103,15 @@ async fn world() -> World {
 fn settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust::default(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("c".repeat(40)),
+        settings_commit: RevId("c".repeat(40)),
+        definitions_commit: RevId("c".repeat(40)),
         short_title: None,
     }
 }

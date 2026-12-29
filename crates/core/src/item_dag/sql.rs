@@ -43,7 +43,7 @@ macro_rules! node_columns {
         "depth, state, kind, issue_type, labels, author, author_is_bot, surface, owner, \
          unread_blockers, admissible, admitted, inadmissible_since, judged_with, reconciled_at, \
          row_version, title, short_title, msw_state, msw_state_since, assignees::text, \
-         waiting_since, tracker_updated_at, tracker_closed_at"
+         waiting_since, tracker_updated_at, tracker_closed_at, admitted_permission"
     };
 }
 
@@ -109,13 +109,13 @@ macro_rules! mark_insert {
 /// `depth` to `admitted`, `$16` the `inadmissible_since` mark (`keep`, `clear` or `now`), `$17`
 /// `judged_with`, `$18`–`$23` the tracker fields from `title` to `tracker_closed_at` (`$21`,
 /// `assignees`, as JSON text), and `$24` and `$25` the `msw_state_since` and `waiting_since`
-/// marks. Gives the version, or no row when the key is taken.
+/// marks, and `$26` `admitted_permission`. Gives the version, or no row when the key is taken.
 pub(super) const INSERT_ROW: &str = concat!(
     "INSERT INTO mintswarm.item_dag_nodes (project_id, repository, issue, depth, state, kind, \
      issue_type, labels, author, author_is_bot, surface, owner, unread_blockers, admissible, \
      admitted, inadmissible_since, judged_with, reconciled_at, row_version, title, short_title, \
      msw_state, assignees, tracker_updated_at, tracker_closed_at, msw_state_since, \
-     waiting_since) \
+     waiting_since, admitted_permission) \
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, ",
     mark_insert!("$16"),
     ", $17, ",
@@ -124,11 +124,11 @@ pub(super) const INSERT_ROW: &str = concat!(
     mark_insert!("$24"),
     ", ",
     mark_insert!("$25"),
-    ") ON CONFLICT DO NOTHING RETURNING row_version"
+    ", $26) ON CONFLICT DO NOTHING RETURNING row_version"
 );
 
-/// Replaces a row at version `$26` and raises its version: `$4`–`$25` the parameters of
-/// [`INSERT_ROW`]. Gives the new version, or no row when the row is not at `$26`.
+/// Replaces a row at version `$27` and raises its version: `$4`–`$26` the parameters of
+/// [`INSERT_ROW`]. Gives the new version, or no row when the row is not at `$27`.
 pub(super) const UPDATE_ROW: &str = concat!(
     "UPDATE mintswarm.item_dag_nodes SET depth = $4, state = $5, kind = $6, issue_type = $7, \
      labels = $8, author = $9, author_is_bot = $10, surface = $11, owner = $12, \
@@ -139,27 +139,31 @@ pub(super) const UPDATE_ROW: &str = concat!(
     mark_update!("msw_state_since", "$24"),
     ", ",
     mark_update!("waiting_since", "$25"),
-    ", reconciled_at = ",
+    ", admitted_permission = $26, reconciled_at = ",
     clock!(),
     ", row_version = row_version + 1 WHERE ",
     node_key!(),
-    " AND row_version = $26 RETURNING row_version"
+    " AND row_version = $27 RETURNING row_version"
 );
 
-/// Writes `judged_with` `$5` to a row at version `$4`, stamps it and raises its version, for a
-/// write of its edges alone. Gives the new version, or no row when the row is not at `$4`.
+/// Writes `judged_with` `$5` and `admitted_permission` `$6` to a row at version `$4`, stamps it
+/// and raises its version, for a write of its edges alone. Gives the new version, or no row when
+/// the row is not at `$4`.
 pub(super) const BUMP: &str = concat!(
-    "UPDATE mintswarm.item_dag_nodes SET judged_with = $5, reconciled_at = ",
+    "UPDATE mintswarm.item_dag_nodes SET judged_with = $5, admitted_permission = $6, \
+     reconciled_at = ",
     clock!(),
     ", row_version = row_version + 1 WHERE ",
     node_key!(),
     " AND row_version = $4 RETURNING row_version"
 );
 
-/// Writes `judged_with` `$5` to a row at version `$4` and stamps it, keeping its version, for a
-/// write that changes nothing. Gives the version, or no row when the row is not at `$4`.
+/// Writes `judged_with` `$5` and `admitted_permission` `$6` to a row at version `$4` and stamps
+/// it, keeping its version, for a write that changes nothing. Gives the version, or no row when
+/// the row is not at `$4`.
 pub(super) const STAMP: &str = concat!(
-    "UPDATE mintswarm.item_dag_nodes SET judged_with = $5, reconciled_at = ",
+    "UPDATE mintswarm.item_dag_nodes SET judged_with = $5, admitted_permission = $6, \
+     reconciled_at = ",
     clock!(),
     " WHERE ",
     node_key!(),
@@ -197,7 +201,7 @@ pub(super) const DEMOTE: &str = concat!(
     "UPDATE mintswarm.item_dag_nodes SET depth = 'stub', state = $4, kind = NULL, \
      issue_type = NULL, labels = '{}', author = NULL, author_is_bot = NULL, surface = NULL, owner = NULL, unread_blockers = 0, \
      admissible = false, admitted = false, inadmissible_since = NULL, judged_with = NULL, \
-     title = NULL, short_title = NULL, msw_state = NULL, msw_state_since = NULL, \
+     admitted_permission = NULL, title = NULL, short_title = NULL, msw_state = NULL, msw_state_since = NULL, \
      assignees = NULL, waiting_since = NULL, tracker_updated_at = NULL, \
      tracker_closed_at = NULL, reconciled_at = ",
     clock!(),
@@ -501,6 +505,20 @@ pub(super) const NODES_OF: &str = "SELECT n.repository, n.issue, n.state, n.dept
      ON n.repository = c.repository AND n.issue = c.issue \
      WHERE n.project_id = $1";
 
+/// Adds the source items `$4` (repositories) and `$5` (issue numbers) of the node row of a
+/// key, skipping the pairs already held, and gives each pair it added.
+pub(super) const INSERT_SOURCES: &str = "INSERT INTO mintswarm.item_sources \
+     (project_id, repository, issue, source_repository, source_issue) \
+     SELECT $1, $2, $3, s.repository, s.issue \
+     FROM unnest($4::text[], $5::bigint[]) AS s(repository, issue) \
+     ON CONFLICT DO NOTHING RETURNING source_repository, source_issue";
+
+/// The source items of the node row of a key, each as its repository and issue number.
+pub(super) const SOURCES_OF: &str = concat!(
+    "SELECT source_repository, source_issue FROM mintswarm.item_sources WHERE ",
+    node_key!()
+);
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
@@ -539,6 +557,8 @@ const ALL: &[&str] = &[
     PULLS_PAGE,
     PULL_ONE,
     NODES_OF,
+    INSERT_SOURCES,
+    SOURCES_OF,
 ];
 
 #[cfg(test)]
@@ -595,6 +615,7 @@ mod tests {
                 "item_dag_nodes",
                 "item_dag_edges",
                 "item_dag_pulls",
+                "item_sources",
                 "projects",
                 "project_trackers",
                 "project_repositories",

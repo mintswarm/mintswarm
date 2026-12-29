@@ -53,10 +53,10 @@ It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops servi
 - **Routing.** A delivery's repository routes to the project that names it as a code repository, a tracker, a definitions or settings location or its memory store, compared without case. A delivery from a repository no project names is dropped, never stored, and reported as one JSON line, such as `{"received_at":"…","dropped":"unknown_repository","repository":"acme/other","app":"keeper","delivery":"…","event":"…"}`; it needs no redelivery. A delivery that names no repository, such as `ping` or `installation`, is stored as usual.
 - **The keeper's plane events.** Each merge refusal the keeper posts on a pull request is appended to the watch log as one `plane.merge_refused` plane event, naming the pull request, the refused head, every reason, the linked issue and the head branch, keyed by the refusal comment's id, so a refusal the keeper does not post again is not appended again. The append goes through a watch log of its own beside ingest's, shared with the assigner's directive events, which the state-sync loader waits for before it loads a project, and is retried as ingest's is: an append that got no answer is tried once more after the 30 seconds too, with no stop deadline. The keeper's evaluation line says what became of it in `plane_event`: `appended`, `duplicate`, `failed` with `plane_event_error`, `off` when there is no watch log to append to, or `null` when no refusal was posted. A failed append is lost, the evaluation is not tried again for it, and the next refusal the keeper posts streams as usual.
 - **Across instances.** Every instance ingests what it receives; the store's advisory lock orders the appends, and each instance reads the store's head every second, so a watch client on any instance sees what every instance ingested within about a second. Every instance also prunes, under the same lock.
-- **Senders.** Each event's sender is classed MAINTAINER when it is a trusted author of the project its repository routes to, else SELF when it is one of the `--self-login` logins, else APP for a bot and PERSON otherwise; logins and repositories are compared without case.
-  - **The trust read.** At start every instance reads `tracker.ingest.trusted.authors` from `.mintswarm/config.yaml` of each project's first code repository, at the head of that repository's `work_branch`, never the default branch, through the keeper App, with a token that reads contents and metadata only. It keeps the result in memory, and nothing is stored. A change on the work branch is read at the next start.
+- **Senders.** Each event's sender is classed MAINTAINER when a non-empty author list of the project its repository routes to names them, or, with no authors listed, when their permission on the project's tracking tracker that the event's repository is meets the trust permission; else SELF when it is one of the `--self-login` logins, else APP for a bot and PERSON otherwise. Logins and repositories are compared without case. Ingest awaits that permission lookup, through the collaborator permission cache, before it normalises the delivery; the body's author is looked up the same way. A delivery's lookups share a budget of 5 seconds from the start of its lookup, so one slow read never holds the deliveries queued behind it. Once a stop begins they end sooner, 1 second (`APPEND_ALLOWANCE`) before the stop's deadline, also a lookup already in flight then, which leaves that second for the delivery's append. A lookup that fails, that the keeper cannot make, or that is still pending when the budget or that cut passes is unknown, and the sender is then SELF, APP or PERSON. When the budget cuts a lookup the delivery is still stored; when a stop's cut does, it is stored if its append is done by the stop's deadline, and otherwise reported undrained like any delivery not stored by then. An own login is never looked up, and an event from a repository that is no tracking tracker of its project gets no lookup.
+  - **The trust read.** Every instance reads each project's intake trust at the head of its settings location's ref, never the default branch, through the keeper App's installation on that location's repository, with a token that reads contents and metadata only. It goes through the settings-only read, with the plane's slug-to-role pairs from `apps`, and reads no path outside the settings location: the trusted labels, authors and `trusted.permission` of `trust.yaml` `ingest`, which classes the project's events in every repository it names, with the issue kinds, state, short title and component label pattern of the admission tracker's mapping, the de-admission grace and the actions. It keeps the result in memory, cached by commit, and nothing is stored. It reads the location's head again every 5 minutes, and at once when a stored `push` to the location's repository and ref reaches this instance; an unchanged head reads no settings file, and a new head is read and replaces the trust and the admission settings, while a failed read keeps those read before. A push received by another instance is seen here at the next 5-minute check. The component names are read apart, once, at the head of the definitions location's ref, through the definitions-only read, and that read's commit is kept apart from the settings commit, which admission records.
   - **The keeper's key.** It is the SecretStore entry `apps.keeper.private_key` names, which [`secret set`](#loading-a-secret-with-secret-set) loads. `serve` reads it once at start, before it binds anything, whenever there are projects and one has a code repository or `apps.keeper` is set, waiting while the database cannot be reached, checks it by signing an App JWT, and holds it in its memory only; it mints as the App id `apps.keeper.id`, within the plane permission set, and a key rotated with `secret set` is used from the next start. No key store and no keeper role config (`MSW_KEEPER_CONFIG`) is read. With a project that has a code repository, `serve` exits 1 at start with one stderr line naming the keeper App: before it connects anything when the settings give no `apps.keeper`, and before it binds anything when the entry has no version, cannot be read, as on a database not migrated yet, or holds a key that does not sign. With no such project it starts without the keeper when its entry cannot be used, and otherwise holds it for the projects' tracked repositories, pins and state-sync. The keeper's bot login is `apps.keeper.slug` and `[bot]`, and the bee's bot login is `apps.bee.slug` and `[bot]`, which the pipeline pull request rule and [intake trust](../../docs/architecture/project-trackers.md#intake-trust) read; with no `apps.bee`, no issue whose trusted label the bee set is eligible, the keeper's skipped poster is off and each loaded project reports `{"at":"…","project":"…","state_sync":"skipped_poster_off","error":"…"}`.
-  - **Retries.** A rate limit, a transport error, a token request whose retries ran out or a 5xx answer to it is retried after the larger of the host's `retry_after` and 30 seconds; any other error, such as a missing or invalid config, after 10 minutes. Each change of error class is one JSON line on stderr, such as `{"at":"…","project":"mintswarm","trust":"failing","class":"config_missing","error":"…"}`, and a success one `loaded` line with the number of trusted authors.
+  - **Retries.** A rate limit, a transport error, a token request whose retries ran out or a 5xx answer to it is retried after the larger of the host's `retry_after` and 30 seconds; any other error, such as a missing or invalid settings document, after 10 minutes. Each change of error class of a read is one JSON line on stderr, such as `{"at":"…","project":"mintswarm","trust":"failing","class":"settings_missing","error":"…"}`, and the component names' read fails with classes of its own, such as `components_missing`; each new settings commit read is one `loaded` line with the number of trusted authors.
   - **The SELF-only fallback.** Until a project's read succeeds, its events are classed as if it had no trusted author, and the other projects' events are classed and ingested as usual. A project with no code repository has no read: one `failing` line of class `no_repository` is written, and it stays SELF-only.
 - **The delivery log.** With `--log <path>`, each delivery `serve` accepts is also appended to that file, beside ingest, one line per delivery in the form of [The log](#the-log), as `webhooks` writes it; without it, nothing is written. A delivery is answered `202` only once both the ingest queue and the log's queue have taken it, and when either is full it gets `429` and neither gains it. So while the store cannot keep up, such as while the database is down or the leader's migrations have not run, `serve` answers `429` after `--max-queued` deliveries and the log stops taking deliveries with it. A log write that fails is reported on stderr as for `webhooks` (see [Receiving webhooks](#receiving-webhooks)), and a log writer that ends, such as by panicking, stops `serve` with exit 1.
 - **The API listener.** `--api-listen`, `127.0.0.1:8788` by default, serves the watch service, `mintswarm.watch.v1.WatchService`, the Control API's `ObserveService`, `ControlService`, `IntakeService` and `AttentionService` of `mintswarm.control.v1`, and `mintswarm.auth.v1.AuthService` as gRPC over cleartext HTTP/2, and the four and the watch's `Subscribe` also as HTTP JSON at their annotated routes, `Subscribe` streamed as newline-delimited JSON or server-sent events, with the OpenAPI document at `/openapi.json`; see [the Control API](../../docs/architecture/control-api.md) and its [watch stream](../../docs/architecture/control-api.md#the-watch-stream). `AuthService`'s `ListProviders` and its login RPCs answer without a session, and its other RPCs need one, as `authorization: Bearer <token>` metadata; its six annotated RPCs, `ListProviders`, `GetSession`, `ListSessions`, `RevokeSession`, `Unlink` and `GetLink`, also answer as HTTP JSON at their routes in [the `AuthService` table](../../docs/architecture/authentication.md#authservice). While at least one login provider is served, every `WatchService` RPC needs a session too, as `authorization: Bearer <token>` metadata, and an open `Subscribe` stream ends with `UNAUTHENTICATED` once its session no longer passes the check. The HTTP JSON routes forward `authorization` too, and turn the edge's session cookie into it on a request without one of its own; a request other than `GET`, `HEAD` or `OPTIONS` that carries the cookie also needs the `x-mintswarm-csrf` header, or gets `403`. With no provider served, the watch answers without a session. See [sessions and the session check](../../docs/architecture/authentication.md#sessions-and-the-session-check). Web pages of its own origin may call it, and those of each origin `--api-origin` names, such as `--api-origin http://localhost:5173`; the flag may be repeated, and none is given by default. A page of any other origin gets `403`, and so does a request whose `Host` is a DNS name other than `localhost` and the hosts of those origins; see [the rule](../../docs/architecture/control-api.md#authentication). The listener closes a connection idle for 60 seconds, a stream in progress keeping it open, and sends no HTTP/2 keepalive pings, so a `Subscribe` stream whose client vanished stays open until TCP notices. An HTTP client that closes its connection frees its slot once the server notices the close, at the latest on a heartbeat write after it. gRPC is not served on `listen`, and `/healthz` and `/readyz` stay on `listen`.
@@ -68,9 +68,9 @@ It runs until Ctrl-C (SIGINT) or SIGTERM, standby or leader. It then stops servi
 
 `serve` keeps each tracked issue's `msw-state` in step with its close and its open blockers, as [state-sync.md](../../docs/architecture/state-sync.md) describes, and on the same `evaluate` jobs judges the approvals given on the tracker and runs the keeper's merge of the factory pull requests a person approved, as [approvals.md](../../docs/architecture/approvals.md) describes.
 
-- **Load.** A `serve` that serves a project with a code repository always holds the keeper. Once a project's trust read succeeds, the instance's executor builds the project's evaluators from the same read's `tracker.state` and `tracker.actions`, writing as the keeper with the tracker's write set, the union of the permissions of the clients that token serves: the decision-write set, `issues` and `pull_requests` write and `metadata` read, with `checks` and `statuses` read, for the project's repository only, and says so as `{"at":"…","project":"mintswarm","state_sync":"loaded"}`. A project whose config has no `tracker.state`, or whose tracker cannot be built, gets one `off` line with the reason and no evaluator, and its deliveries are still planned as `reconcile` jobs. A project that tracks no GitHub repository gets one `off` line and nothing else. A change of `tracker.state` on the work branch is read at the next start.
+- **Load.** A `serve` that serves a project with a code repository always holds the keeper. Once a project's first trust read and its component names succeed, the instance's executor builds the project's evaluators from that read's mapping `state` and actions, writing as the keeper with the tracker's write set, the union of the permissions of the clients that token serves: the decision-write set, `issues` and `pull_requests` write and `metadata` read, with `checks` and `statuses` read, for the project's repository only, and says so as `{"at":"…","project":"mintswarm","state_sync":"loaded"}`. A project whose admission mapping has no `state`, or whose tracker cannot be built, gets one `off` line with the reason and no evaluator, and its deliveries are still planned as `reconcile` jobs. A project that tracks no GitHub repository gets one `off` line and nothing else. A change of the mapping's `state` at the settings location is read at the next start. At start `serve` also resolves each project's sources from its record with the keeper's token, reading its code repositories' GitHub parents only when it names a source tracker, as [the record options](#the-record-options) describe; every text its trackers write is neutralised against them. A project whose parent read fails gets one `sources_off` line with the reason, and is reconciled only, with no evaluators and no ticket filer, until `serve` starts again.
 - **Deliveries.** Each delivery stored for a project is handed to its evaluations off the ingest path, so an evaluation never holds back a `202` or an append. Each delivery plans the `reconcile` of every number it names, which re-reads it into the work-item DAG. A close or reopen, a blocker added or removed, and a `queued` written by anyone but the keeper each also plan one evaluation of the issue, which waits for its `reconcile` and repeats once a minute later. A delivery whose subject is an item of one of the project's source trackers plans no pick-up and no approvals evaluation, so it never admits, approves or steers; the reconciles it names still run.
-- **Sweeps.** A project is swept when it loads, every hour after, and whenever a delivery was answered `202` but may not have reached its evaluations: a delivery reported lost marks every loaded project, and a full hand-off or a failed one marks its own. A sweep that cannot be planned is one `sweep_failed` line and is tried again every 30 seconds; a failed hand-off is one `hand_off_failed` line. Every job a sweep plans runs below every other plane job. A sweep lists the trusted issues and their blockers a hundred at a time and plans jobs only for the issues that differ from the work-item DAG or need a check ([item-dag.md](../../docs/architecture/item-dag.md#the-sweeps-rules)), so a restart's sweep costs about as much as an hourly one. Every tracked project is swept and its marks plan a sweep, one without `tracker.state` included, whose sweep plans `reconcile` and `reconcile_pull` jobs and no evaluation; only a project whose tracker could not be built has its mark cleared with no sweep.
+- **Sweeps.** A project is swept when it loads, every hour after, and whenever a delivery was answered `202` but may not have reached its evaluations: a delivery reported lost marks every loaded project, and a full hand-off or a failed one marks its own. A sweep that cannot be planned is one `sweep_failed` line and is tried again every 30 seconds; a failed hand-off is one `hand_off_failed` line. Every job a sweep plans runs below every other plane job. A sweep lists the trusted issues and their blockers a hundred at a time and plans jobs only for the issues that differ from the work-item DAG or need a check ([item-dag.md](../../docs/architecture/item-dag.md#the-sweeps-rules)), so a restart's sweep costs about as much as an hourly one. Every tracked project is swept and its marks plan a sweep, one without a mapping `state` included, whose sweep plans `reconcile` and `reconcile_pull` jobs and no evaluation; only a project whose tracker could not be built has its mark cleared with no sweep.
 - **The first full pass.** With no checkpoint yet, the first sweep reconciles every trusted issue, open or closed, and the stubs of the work-item DAG's active set into the DAG, and the code repositories' open and recently closed pull requests into its pull rows, and evaluates every open trusted issue; on a large tracker this takes hours, its rate-limited GitHub calls each waiting up to about 2 minutes. Watch it with `docker compose logs -f serve`; it is over when `mintswarm.state_sync_checkpoint` holds a row for the repository (`docker compose exec postgres psql -U mintswarm -c 'select * from mintswarm.state_sync_checkpoint'`).
 - **Approvals and the keeper.** Every evaluator is built with approvals and the keeper on, for the project's work branch, its required CI checks, the `required_ci` of the tracked repository's entry, and the bee's logins. Comments, the `plan approved` label and pull request events, `opened`, `reopened` and a retarget among them, plan an issue's pair or a pull request's evaluation, and each sweep plans the approvals of the issues that await approval or changed since the last one, and every open pull request. The keeper merges a ready pipeline pull request, a `mintswarm/` head by the bee, and posts `mintswarm/landing` `skipped` on the head of any other open pull request into the work branch, unless a keeper App's `mintswarm/landing` is already there ([approvals.md](../../docs/architecture/approvals.md#the-keeper-module)). Approval commands created before `approvals.since` are left unanswered.
 - **Evaluation lines.** Each evaluation is one JSON line on stderr, such as `{"evaluator":"state_sync","issue":523,"cause":"triggered","value_before":"queued","value_after":"blocked","outcome":"written",…}`; an evaluation that ends `failed` or `deferred` is retried by the job queue, and so is an approvals evaluation whose line says `"retry":true`.
@@ -444,30 +444,32 @@ Two exit-1 lines say the comment was posted and give its URL. A comment by anoth
 ## Reading a PR snapshot as the keeper
 
 ```sh
-mintswarm-server pr snapshot --repo OWNER/NAME PR
+mintswarm-server pr snapshot --repo OWNER/NAME (--config PATH | --project-setup PATH) PR
 ```
 
 `pr snapshot` reads pull request `PR` as the keeper and prints its PR snapshot, the CLA check's input, as one JSON document and a newline: the pull request in the `pull_request` shape, its commits (at most 250) with their count and whether the list was cut, the edit history of its description, its comments with their edit histories, and its timeline label events. The snapshot carries no membership.
 
 - `--repo OWNER/NAME`: the repository.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `PR`: the pull request's number, 1 or more.
 
 The keeper's App config is checked as `comment` checks it. The token is minted in process with `pull_requests`, `issues` and `metadata` read for this repository only; an inherited `MSW_TOKEN` is never read. Exit codes:
 
 - `0`: the snapshot is on stdout.
-- `2`: refused before GitHub is reached: a bad argument, an unusable environment, a keeper config refused as for `comment`, a key that cannot be read, or an HTTP client or runtime that cannot start. One `mintswarm-server pr snapshot: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, an unusable environment, a keeper config refused as for `comment`, a key that cannot be read, or an HTTP client or runtime that cannot start. One `mintswarm-server pr snapshot: ` line on stderr says why.
 - `1`: a failure while reaching GitHub or answered by it, or a snapshot that could not be written to stdout. One `mintswarm-server pr snapshot: ` line on stderr says why.
 
 ## Adding and removing a label as the keeper
 
 ```sh
-mintswarm-server label add --repo OWNER/NAME N LABEL
-mintswarm-server label remove --repo OWNER/NAME N LABEL
+mintswarm-server label add --repo OWNER/NAME (--config PATH | --project-setup PATH) N LABEL
+mintswarm-server label remove --repo OWNER/NAME (--config PATH | --project-setup PATH) N LABEL
 ```
 
 `label add` adds `LABEL` to issue or pull request `N` as the keeper, with the re-add rule. A label the item does not carry is added. A label whose newest `labeled` event the keeper's bot login made (compared ASCII case-insensitively) is left as it is, and nothing is written. A label another sender added last is removed and added again, so its newest `labeled` event is the keeper's. `label remove` removes `LABEL`, and writes nothing when the item does not carry it. Label names are compared without regard to case. Neither prints anything.
 
 - `--repo OWNER/NAME`: the repository.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `N`: the issue's or pull request's number, 1 or more.
 - `LABEL`: the label's name.
 
@@ -480,7 +482,7 @@ The keeper's App config is checked as `comment` checks it. The token is minted i
 ## Setting a check run as the keeper
 
 ```sh
-mintswarm-server check-run --repo OWNER/NAME PR --name NAME --state STATE --summary-file PATH \
+mintswarm-server check-run --repo OWNER/NAME (--config PATH | --project-setup PATH) PR --name NAME --state STATE --summary-file PATH \
   [--sha SHA] [--title TEXT] [--text-file PATH] [--external-id ID] [--details-url URL] \
   [--annotations-file PATH]
 ```
@@ -492,6 +494,7 @@ The commit is `--sha`, or without it the pull request's head, as GitHub's read o
 The title is `--title` with the template escaping table's entities decoded, trimmed, and on one line, each line break a space; without `--title`, a fixed title per state.
 
 - `--repo OWNER/NAME`: the repository.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `PR`: the pull request's number, 1 or more.
 - `--name NAME`: the check run's name.
 - `--state STATE`: one of `in_progress`, `success`, `failure`, `action_required`, `neutral` and `skipped`.
@@ -527,18 +530,19 @@ GitHub appends the annotations a request carries to the run's, so they go in bat
 The title, each of its lines after decoding and before the breaks become spaces as well as the title as sent, the summary, the text, and every annotation's title and message are under the marker guard: a line, trimmed, that opens `<!-- mintswarm:` is refused. A blank title, a title, summary or text longer than GitHub's 65,535 characters, a `--sha` that is not a full commit id and an annotation with no valid span of lines are refused too, all before any request. The keeper's App config is checked as `comment` checks it. The token is minted in process with `checks` write and `pull_requests` and `metadata` read for this repository only, and `contents` read as well with `--sha`; the keeper installation must have accepted `checks` write, and `contents` for `--sha`. Exit codes:
 
 - `0`: done.
-- `2`: refused before GitHub is reached: a bad argument, a `--sha` that is not a full commit id, a summary, text or annotations file that cannot be read or is not UTF-8, an annotations file that is not a JSON list of annotations, a blank title, a title, summary, text or annotation the marker guard refuses, a title, summary or text too long, an annotation with no valid span of lines, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, a `--sha` that is not a full commit id, a summary, text or annotations file that cannot be read or is not UTF-8, an annotations file that is not a JSON list of annotations, a blank title, a title, summary, text or annotation the marker guard refuses, a title, summary or text too long, an annotation with no valid span of lines, or a refusal as for `pr snapshot`. One `mintswarm-server check-run: ` line on stderr says why.
 - `1`: a failure while reaching GitHub or answered by it, a `--sha` that is not a commit of the pull request, or a run whose annotation count matches no batch. One `mintswarm-server check-run: ` line on stderr says why.
 
 ## Closing and reopening a pull request as the keeper
 
 ```sh
-mintswarm-server pr close|reopen --repo OWNER/NAME PR
+mintswarm-server pr close|reopen --repo OWNER/NAME (--config PATH | --project-setup PATH) PR
 ```
 
 `pr close` closes pull request `PR`, and `pr reopen` reopens it, each with one `PATCH` of its `state`; a pull request already in that state stays in it. Neither prints anything.
 
 - `--repo OWNER/NAME`: the repository.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `PR`: the pull request's number, 1 or more.
 
 The keeper's App config is checked as `comment` checks it. The token is minted in process with `pull_requests` write and `metadata` read for this repository only. GitHub refuses a reopen with a 422, for example when the head branch was force-pushed or deleted while the pull request was closed, or its fork is gone; that refusal is told by its status alone. Exit codes:
@@ -551,12 +555,13 @@ The keeper's App config is checked as `comment` checks it. The token is minted i
 ## Approving a pull request's waiting workflow runs as the keeper
 
 ```sh
-mintswarm-server workflow-runs approve --repo OWNER/NAME PR --head COMMIT
+mintswarm-server workflow-runs approve --repo OWNER/NAME (--config PATH | --project-setup PATH) PR --head COMMIT
 ```
 
 `workflow-runs approve` approves the workflow runs that wait for approval on commit `COMMIT`, as a pull request from a fork's runs do, and prints them on stdout as one `workflow_runs` JSON document and a newline: `approved`, each run's `id`, `name` and `url`, in the order approved. Only runs waiting on the given `--head` are approved: GitHub lists the runs of that commit, and a run is approved only when its `status` or `conclusion` is `action_required`. With none waiting it sends no approval and prints `{"approved":[]}`. A run GitHub lists without a name is printed with an empty `name`. No pull request is read: the head is the caller's.
 
 - `--repo OWNER/NAME`: the repository.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `PR`: the pull request's number, 1 or more.
 - `--head COMMIT`: the head whose waiting runs are approved, a full commit id.
 
@@ -569,12 +574,13 @@ The keeper's App config is checked as `comment` checks it. The token is minted i
 ## Posting a review as the keeper
 
 ```sh
-mintswarm-server review post --repo OWNER/NAME PR --head COMMIT --base COMMIT --setup FILE --review FILE --body-file FILE [--lines FILE]
+mintswarm-server review post --repo OWNER/NAME (--config PATH | --project-setup PATH) PR --head COMMIT --base COMMIT --setup FILE --review FILE --body-file FILE [--lines FILE]
 ```
 
 `review post` posts one review on pull request `PR` as the keeper, pinned to the judged head `--head` as its `commit_id`, and prints `event: comment` or `event: request_changes`, then `review: URL`, each with a newline.
 
 - `--repo OWNER/NAME`: the repository.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `PR`: the pull request's number, 1 or more.
 - `--head COMMIT`: the judged head, a full commit id.
 - `--base COMMIT`: the base commit `pipeline.clear` is read at, a full commit id.
@@ -593,7 +599,7 @@ What is sent:
 The keeper's App config is checked as `comment` checks it. The project config is read with a token for `contents` read; the review with one for `pull_requests` write and `contents` and `metadata` read, for this repository only. Exit codes:
 
 - `0`: posted; the event and the review's URL are on stdout.
-- `2`: refused before GitHub is reached or an unusable input: a bad argument, a `--head` or `--base` that is not a full commit id, a file that cannot be read or is not UTF-8, an unusable setup file, a `--review` that is not a review document, a `--lines` that is not a texts document, a line text whose index names no finding, a text the marker guard refuses, a `--repo` that is not a repository of the project, a project config the loader refuses, or a refusal as for `pr snapshot`. A project config read that fails is classed as `reclassify` classes its mapping read. One `mintswarm-server review post: ` line on stderr says why.
+- `2`: refused before GitHub is reached or an unusable input: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, a `--head` or `--base` that is not a full commit id, a file that cannot be read or is not UTF-8, an unusable setup file, a `--review` that is not a review document, a `--lines` that is not a texts document, a line text whose index names no finding, a text the marker guard refuses, a `--repo` that is not a repository of the project, a project config the loader refuses, or a refusal as for `pr snapshot`. A project config read that fails is classed as `reclassify` classes its mapping read. One `mintswarm-server review post: ` line on stderr says why.
 - `1`: anything else: a failure while reaching GitHub or answered by it. One line on stderr says why.
 
 ## Assigning and releasing an issue's owner as the keeper
@@ -619,19 +625,21 @@ On success `assign` prints each login assigned and a newline on stdout, and `rel
 
 ## The record options
 
-`assign`, `release` and `comment` write to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). They take exactly one of two options; giving both is a usage error, exit 2:
+Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads` and `close-issue`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options; giving both is a usage error, exit 2:
 
 - `--project-setup PATH`: one project setup file, such as `.mintswarm/dogfood/project-setup.yaml`, read as `load_project_setup` reads it, and its project record.
 - `--config PATH`: the plane's `mintswarm.yaml`: the `projects` it holds, and the trackers its `database` holds in `project_trackers`, each with its role. The store is read once, waiting at most 30 s for the connection and the answer.
 
-`--repo` is matched, ignoring ASCII case, against the locators of the records' GitHub trackers, and the write handle is taken from that project's handle registry by the tracker's key. A tracker the records name as a source is refused with its key, as is a locator the config and the store name with different roles. A repository the records name only as a code repository, such as the one a pull request is in, is written as one.
+`--repo` is matched, ignoring ASCII case, against the locators of the records' GitHub trackers, and the write handle is taken from that project's handle registry by the tracker's key. A tracker the records name as a source is refused with its key, as is a locator the config and the store name with different roles. A repository the records name only as a code repository, such as the one a pull request is in, is written as one. One exception: `tool land --glossary` is given the handle of a repository the records name as a source tracker when the same project's record also names it as a code repository, and lands the glossary pull request there as that code repository, its texts still neutralised with the project's sources; every other command, and `tool land` without `--glossary`, refuses such a repository.
 
 Each of these exits 2 with nothing sent and one line on stderr: neither option given; a file that cannot be read or does not load; a config whose `database` is not a connection string, or whose store cannot be reached; a repository the records do not name; and a source tracker's repository, whose line names the tracker's key.
+
+The records also give the project's sources, its GitHub source trackers' repositories. When it has any, the command reads each of its code repositories' GitHub parent with a metadata-read keeper token, and a code repository whose parent is a source is that source's fork. Every text the command then writes, a comment, a review's report and line comments, an issue's title and body or an artefact, passes the neutraliser first, so each source reference in it is dropped before it is sent; on a fork of a source a bare `#N` stays as written. Check runs and the merge are written unchanged. A project with no source reads no parent and sends every text byte-identical. A parent read that fails exits 1 with nothing sent, and its line says the project's sources could not be resolved.
 
 ## Requesting review as the keeper
 
 ```sh
-mintswarm-server request-review --repo OWNER/NAME --base COMMIT PR
+mintswarm-server request-review --repo OWNER/NAME (--config PATH | --project-setup PATH) --base COMMIT PR
 ```
 
 `request-review` requests review of pull request `PR`, 1 or more, in repository `OWNER/NAME`, from a covering set of its code owners, as the keeper, and prints their logins. `--base`, a full commit id, is required: it is the commit CODEOWNERS is read at, through the keeper's shared base-ref reader, never from a worktree. `.mintswarm/config.yaml` is not read.
@@ -650,7 +658,7 @@ Each owner left out, each invalid CODEOWNERS line and each group without a chose
 
 - `0`: done; the logins requested are on stdout.
 - `3`: requested in part: the logins requested are on stdout, but a group whose owners are all users or bots had none who could be asked, as when its only owner opened the pull request or has no write access. Its note names it, and a last `mintswarm-server request-review: review requested in part: ` line says how many such groups there are. Running the command again does not change it: it takes a change to CODEOWNERS or to someone's access.
-- `2`: refused before GitHub is reached: a bad argument, a `--repo` that is not `OWNER/NAME` or a `--base` that is not a full commit id among them, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server request-review: ` line on stderr says why.
+- `2`: refused before GitHub is reached: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, a `--repo` that is not `OWNER/NAME` or a `--base` that is not a full commit id among them, an unusable environment, a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server request-review: ` line on stderr says why.
 - `1`: anything else, and nothing is on stdout: a failure while reaching GitHub or answered by it, a refused request among them; a `--base` GitHub does not show, whose line names the commit; a pull request that changes no path; a CODEOWNERS at `--base` that owns none of the changed paths, as when there is none; no code owner left to ask; a login GitHub's answer does not name, which the line names; or logins requested that could not be written to stdout. Nothing is sent in the cases before the request. One line on stderr says why, after any notes.
 
 ## Recording CLA signatures and commits
@@ -711,14 +719,15 @@ Exit codes:
 ## Re-classifying a split issue as the keeper
 
 ```sh
-mintswarm-server reclassify split N --repo OWNER/NAME --setup FILE --analysis FILE --analysis-artefact N --base COMMIT
-mintswarm-server reclassify check-parent N --repo OWNER/NAME --setup FILE --base COMMIT
+mintswarm-server reclassify split N --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --analysis FILE --analysis-artefact N --base COMMIT
+mintswarm-server reclassify check-parent N --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --base COMMIT
 ```
 
 `split` re-types implementation issue `N` as a plan issue when its analysis proposes a split, so it goes to decomposition, and records it in one comment. `check-parent` checks that issue `N` may have children filed under it: it is a plan or a design issue. Both act as the keeper.
 
 - `N`: the issue's number, 1 or more.
 - `--repo OWNER/NAME`: the repository the issue is in. Its tracker's mapping gives the issue types.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `--setup FILE`: the project setup file the project record is read from. It must name a settings location, and the tracker whose repository is `--repo`.
 - `--base COMMIT`: the full commit id of the settings location the mapping is read at.
 - `--analysis FILE` (`split` only): the published analysis. Its frontmatter's `split` is read through the frontmatter reader, which checks it; its prose is never read.
@@ -746,7 +755,7 @@ package: Re-classified from <old> to <new>: <finding> (<the comment's URL>)
 The keeper's App config is found and checked as for [`comment`](#posting-a-comment-as-the-keeper), and refused in the same order. The tokens are minted in process from that config: `contents` and `metadata` read for the mapping read, and `issues` and `pull_requests` write with `metadata` read for the issue; an inherited `MSW_TOKEN` is never read. Neither the token, the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: done, or nothing left to do; the lines above are on stdout.
-- `2`: refused: a bad argument, including a `--base` that is not a full commit id or an `--analysis-artefact` that is not a number of 1 or more; an analysis that cannot be read, is another kind's or holds no split; a setup file that cannot be read or loaded or names no settings location; a project with no tracker on `--repo`; a mapping that is refused, missing at `--base`, outside the `--repo` repository, in labels mode or naming no type the subcommand needs; for `split`, an issue that is neither the implementation nor the plan type; a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start.
+- `2`: refused: a bad argument, including a `--base` that is not a full commit id or an `--analysis-artefact` that is not a number of 1 or more; records that refuse the repository as [the record options](#the-record-options) say; an analysis that cannot be read, is another kind's or holds no split; a setup file that cannot be read or loaded or names no settings location; a project with no tracker on `--repo`; a mapping that is refused, missing at `--base`, outside the `--repo` repository, in labels mode or naming no type the subcommand needs; for `split`, an issue that is neither the implementation nor the plan type; a keeper config refused as above, a key that cannot be read, or an HTTP client or runtime that cannot start.
 - `1`: a parent that is neither the plan nor the design type; a type GitHub did not take; any other failure while reaching GitHub or answered by it; or lines that could not be written to stdout.
 
 A mapping read that fails is classed by the keeper error behind it when there is one, such as a refused mint (`2`) or a commit GitHub does not show (`1`). Otherwise a location outside the repository, a revision that is not a full commit id or a path no read can take exit `2`, any other read error exits `1`, and any other refusal of the loader exits `2`. Every non-zero exit prints nothing on stdout and one `mintswarm-server reclassify: ` line on stderr.
@@ -758,13 +767,14 @@ A mapping read that fails is classed by the keeper error behind it when there is
 ### Filing a decomposition's children: `tool file-tickets`
 
 ```sh
-mintswarm-server tool file-tickets N --repo OWNER/NAME --setup FILE --base COMMIT --record-url URL [--artefact NUMBER]
+mintswarm-server tool file-tickets N --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --base COMMIT --record-url URL [--artefact NUMBER]
 ```
 
 It runs the `file_tickets` built-in (`crates/core/src/file_tickets.rs`) for parent issue `N`, as the keeper: each child of the approved decomposition is filed with its issue type and labels, linked as a sub-issue of `N`, and given a blocked-by link for each sibling its `depends_on` names and each issue its `external_waits` numbers. A child with `existing` is filed as none and not linked; its blocked-by links go on that issue.
 
 - `N`: the parent's number, 1 or more. It must be a plan or a design issue.
 - `--repo OWNER/NAME`: the repository the parent is in.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `--setup FILE`: the project setup file the project record is read from.
 - `--base COMMIT`: the full commit id the project config is read at. Its intake trust gives the labels every child carries (`tracker.ingest.trusted.labels`), and the repository's view the issue types (`tracker.kinds`) and the component label pattern (`tracker.components.label` in labels mode, `component:{name}` otherwise).
 - `--record-url URL`: the approval record, `https://github.com/OWNER/NAME/issues/N#issuecomment-ID`. It must be the keeper's `decomposition approved` record on `N`.
@@ -789,18 +799,18 @@ The keeper's App config is found and checked as for [`comment`](#posting-a-comme
 - `0`: `outcome: done`.
 - `3`: `outcome: partial`: a tracker write failed part-way. The lines are on stdout, and one `mintswarm-server tool file-tickets: ` line on stderr names the failure; run it again.
 - `1`: a parent that is neither a plan nor a design issue, or a failure while reaching GitHub or answered by it before any write.
-- `2`: refused before any write: a bad argument; an unusable setup file or project config; an artefact, record or decomposition that is refused (another digest, no decomposition approval by the keeper, an unknown sibling, a cycle, a missing section); two issues for one key, or a found child whose type or labels differ; or a keeper config refused before any request. A project config read that fails is classed as `reclassify` classes its mapping read.
+- `2`: refused before any write: a bad argument, records that refuse the repository as [the record options](#the-record-options) say; an unusable setup file or project config; an artefact, record or decomposition that is refused (another digest, no decomposition approval by the keeper, an unknown sibling, a cycle, a missing section); two issues for one key, or a found child whose type or labels differ; or a keeper config refused before any request. A project config read that fails is classed as `reclassify` classes its mapping read.
 
 Every exit but `0` and `3` prints nothing on stdout and one `mintswarm-server tool file-tickets: ` line on stderr.
 
 ### Landing a pull request as the keeper: `tool land`
 
 ```sh
-mintswarm-server tool land PR --repo OWNER/NAME --setup FILE --base REF --sha SHA --issue N \
+mintswarm-server tool land PR --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --base REF --sha SHA --issue N \
   [--address-artefact N]... [--review-artefact N]... [--dry-run] [--retry-delay SECONDS]
-mintswarm-server tool land PR --repo OWNER/NAME --setup FILE --base REF --sha SHA --issue N --judged N \
+mintswarm-server tool land PR --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --base REF --sha SHA --issue N --judged N \
   [--address-artefact N]... [--review-artefact N]... [--dry-run] [--retry-delay SECONDS]
-mintswarm-server tool land PR --repo OWNER/NAME --setup FILE --base REF --sha SHA --glossary [--dry-run]
+mintswarm-server tool land PR --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --base REF --sha SHA --glossary [--dry-run]
 ```
 
 It runs the keeper's land operation (`mintswarm_core::keeper::land`) on pull request `PR` of `OWNER/NAME`, as the keeper of the config `MSW_KEEPER_CONFIG` names, minting a token for each kind of call: an issues-read token for the comment and artefact reads, a read-only token for the pull request, check, review and permission reads, a token with the merge's permissions (`pull_requests` and `contents` write, `metadata` read) for thread replies and resolutions, since GitHub lets only an account with write access resolve a conversation, and the merge token for the merge. A thread whose reply is already posted is only resolved, so a rerun never posts a second reply. Before anything is minted it reads the work branch and required CI checks of `OWNER/NAME` from the project setup file, refuses the keeper's config as the other keeper subcommands do, needs a bee config, and reads the `tracker.actions.merge` row from `.mintswarm/config.yaml` at `--base` with `git show` in the current directory: the keeper's slug must be among its `apps`.
@@ -824,18 +834,19 @@ Exit codes:
 
 - `0`: merged, or a dry run passed.
 - `1`: a guard refused, a `--glossary` landing on a source tracker's repository whose `Source:` cites an issue's comment, or a comment that GitHub does not place on the pull request cited, among them (no issue of a source tracker is an approval; a `Source:` on a pull request's comment that is there lands as before), GitHub refused the merge call (the keeper removed from the ruleset's bypass list, the kill switch, among them), or reaching GitHub failed.
-- `2`: a bad argument, an unusable setup file, a refused keeper config or no bee config, a `--base` whose `.mintswarm/config.yaml` cannot be read or does not load, a keeper slug not in its merge.apps, outside `--glossary` an `OWNER/NAME` that the setup names as a source tracker's repository, whose line names the tracker's key (no issue, steer or landing decision record is read from a source tracker; with `--glossary` the `Source:` is read from the pull request's body, so a cited issue comment is refused under `1`), or any other refusal before GitHub is reached. Nothing is minted.
+- `2`: a bad argument, records that refuse the repository as [the record options](#the-record-options) say (with `--glossary`, a source tracker's repository that the project's record also names as a code repository is not refused), an unusable setup file, a refused keeper config or no bee config, a `--base` whose `.mintswarm/config.yaml` cannot be read or does not load, a keeper slug not in its merge.apps, outside `--glossary` an `OWNER/NAME` that the setup names as a source tracker's repository, whose line names the tracker's key (no issue, steer or landing decision record is read from a source tracker; with `--glossary` the `Source:` is read from the pull request's body, so a cited issue comment is refused under `1`), or any other refusal before GitHub is reached. Nothing is minted.
 
 ### Settling a pull request's review threads as the keeper: `tool settle-threads`
 
 ```sh
-mintswarm-server tool settle-threads PR --repo OWNER/NAME --issue N [--address-artefact N]... [--review-artefact N]...
+mintswarm-server tool settle-threads PR --repo OWNER/NAME (--config PATH | --project-setup PATH) --issue N [--address-artefact N]... [--review-artefact N]...
 ```
 
 It resolves the settled review threads of pull request `PR`, as the keeper of the config `MSW_KEEPER_CONFIG` names, before its approval is asked. `msw-pr-ready` runs it. The rule and the replies are `tool land`'s (`crates/core/src/keeper/threads.rs`): only open threads of the bee count, a thread whose finding an address round answered `fixed` gets `Fixed in SHA (address round N).`, SHA being the pull request's head, and one that a later review round without findings accepted gets a reply that names that round and links to it. A thread whose reply is already posted is only resolved. A thread in which anyone but the bee and the keeper commented after the first comment is never settled and stays open, whatever the rounds say, and so does one with 100 comments or more, which one read does not show whole. The thread read does not tell who reopened a thread, so one reopened without a comment is resolved again like any other settled thread. It then reads the threads again and says which are still open.
 
 - `PR`: the pull request, 1 or more. It must be open, with a head branch `mintswarm/N-…` in the repository; any other is refused before an artefact or a thread is read.
 - `--repo OWNER/NAME`: the repository it is in.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `--issue N`: the issue the pull request is for, whose artefacts the options below name.
 - `--address-artefact N`: an address round's artefact on the issue, by number; given once for each.
 - `--review-artefact N`: a review round's artefact on the issue, by number; given once for each.
@@ -848,20 +859,21 @@ It mints what `tool land` mints for the same step: the read-only set for the pul
 
 - `0`: no thread is open.
 - `1`: the pull request is not open or not issue `N`'s, one `mintswarm-server tool settle-threads: refused: ` line on stderr; reaching GitHub failed or GitHub refused; or the lines could not be written to stdout.
-- `2`: a bad argument, a refused keeper config or no bee config, or any other refusal before GitHub is reached. Nothing is minted.
+- `2`: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, a refused keeper config or no bee config, or any other refusal before GitHub is reached. Nothing is minted.
 - `3`: another thread is open; the settled ones are resolved all the same.
 
 ### Closing a delivered or replaced issue as the keeper: `tool close-issue`
 
 ```sh
-mintswarm-server tool close-issue N --repo OWNER/NAME --setup FILE --record-url URL --delivered-by PR
-mintswarm-server tool close-issue N --repo OWNER/NAME --setup FILE --record-url URL --superseded-by M
+mintswarm-server tool close-issue N --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --record-url URL --delivered-by PR
+mintswarm-server tool close-issue N --repo OWNER/NAME (--config PATH | --project-setup PATH) --setup FILE --record-url URL --superseded-by M
 ```
 
 It runs the keeper's issue close (`mintswarm_core::keeper::close_issue`) on issue `N`, as the keeper of the config `MSW_KEEPER_CONFIG` names. The session runs it after it posts a keeper Q&A record whose answer closes a work issue as delivered by a merged pull request, which landed without a closing reference, or as replaced by another issue.
 
 - `N`: the issue to close, 1 or more.
 - `--repo OWNER/NAME`: the repository the issue is in.
+- `--config PATH` or `--project-setup PATH`, exactly one of them: the [record options](#the-record-options), the project records the repository is checked against before anything is sent.
 - `--setup FILE`: the project setup file the work branch of `OWNER/NAME` is read from, as for `tool land`.
 - `--record-url URL`: the keeper's Q&A record that decided the close, `https://github.com/OWNER/NAME/issues/M#issuecomment-ID` or `https://github.com/OWNER/NAME/pull/M#issuecomment-ID`, in `OWNER/NAME`, on `N` or on another item.
 - `--delivered-by PR`: close as completed, citing the merged pull request `PR`.
@@ -894,7 +906,7 @@ Neither the token, the App JWT nor any part of the private key appears on stdout
 
 - `0`: closed, or already closed.
 - `1`: a check refused, one `mintswarm-server tool close-issue: refused: ` line on stderr, or reaching GitHub failed or GitHub refused.
-- `2`: a bad argument, an unusable setup file, a repository the setup file does not name, or a keeper config refused before any request. Nothing is sent.
+- `2`: a bad argument, records that refuse the repository as [the record options](#the-record-options) say, an unusable setup file, a repository the setup file does not name, or a keeper config refused before any request. Nothing is sent.
 
 Every exit but `0` prints nothing on stdout and one `mintswarm-server tool close-issue: ` line on stderr.
 

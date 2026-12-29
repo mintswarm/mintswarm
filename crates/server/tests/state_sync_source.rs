@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use mintswarm_config::{
     ActionTable, BLOCKED, NONE, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
-    Trust,
+    Trust, TrustPermission,
 };
 use mintswarm_core::approvals::trigger::ApprovalCause;
 use mintswarm_core::blob::MemoryBlobs;
@@ -23,10 +23,12 @@ use mintswarm_core::state_sync::queue::{Entry, Evaluator};
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::handles::{TrackerHandles, TrackingError};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::AdmissionSettings;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, RevId, TrackerKey};
 use mintswarm_domain::project::TrackerRole;
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::test_fixtures::responder::Responder;
@@ -84,13 +86,15 @@ fn trust() -> Trust {
 fn admission() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
         grace: Duration::from_secs(60),
         state: Some(state()),
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         short_title: None,
     }
 }
@@ -100,10 +104,11 @@ fn settings() -> Settings {
         repository: REPOSITORY.to_owned(),
         bot: Login(KEEPER.to_owned()),
         peer_logins: vec![Login(BEE.to_owned())],
-        trust: trust(),
+        trust: trust().into(),
         state: state(),
         actions: ActionTable::default(),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 
@@ -119,6 +124,7 @@ async fn every_listed_path_refuses_a_source_tracker_and_sends_nothing() {
         &[Login(BEE.to_owned())],
         REPOSITORY,
         &admission(),
+        &ResolvedSources::fixture(SourceRefs::empty()),
     )
     .expect("the tracker is built");
     let key = TrackerKey::new(SOURCE).expect("a tracker key");

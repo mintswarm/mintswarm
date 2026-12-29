@@ -1,15 +1,19 @@
 //! `tracker::issue_facts` over the fake tracker: the type read afresh after a retype, the labels,
-//! intake trust judged by who set the trusted label, an issue with no type, and a failed read.
+//! intake trust judged by who set the trusted label, by their permission when no authors are
+//! listed, an issue with no type, and a failed read.
 //! Only error classes are checked.
 
 #![cfg(test)]
 
-use mintswarm_config::Trust;
+use mintswarm_config::{Trust, TrustPermission};
+use mintswarm_core::testing::permissions::FakePermissions;
+use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::FakeTracker;
 use mintswarm_core::tracker::issue_facts;
+use mintswarm_core::trust_permissions::{TrackerRoles, TrustRule};
 use mintswarm_domain::engine::IssueFacts;
 use mintswarm_domain::ids::IssueNumber;
-use mintswarm_domain::tracker::{Issue, IssueType, Issues, LabelSetter, Login, SetBy};
+use mintswarm_domain::tracker::{Issue, IssueType, Issues, LabelSetter, Login, RepoRole, SetBy};
 
 const NUMBER: u64 = 7;
 
@@ -36,12 +40,31 @@ fn issue(labels: &[&str], type_name: Option<&str>) -> Issue {
 }
 
 /// Intake trust of the label `mintswarm`, set by `zed`.
-fn trust() -> Trust {
+fn trust() -> TrustRule {
     Trust {
         labels: vec!["mintswarm".to_owned()],
         authors: vec![Login("zed".to_owned())],
         own: Vec::new(),
     }
+    .into()
+}
+
+/// Intake trust of the label `mintswarm` with no authors and the trust permission `write`,
+/// reading permissions from `source`.
+fn by_permission(source: &FakePermissions) -> TrustRule {
+    let project = record("p", &[("o/a", "main")], "o/a");
+    TrustRule::new(
+        Trust {
+            labels: vec!["mintswarm".to_owned()],
+            ..Trust::default()
+        },
+        TrustPermission::Write,
+        Some(TrackerRoles {
+            source: source.shared(),
+            project: project.id().clone(),
+            tracker: project.trackers()[0].clone(),
+        }),
+    )
 }
 
 /// A fake tracker holding `issue`, whose `mintswarm` label `setter` set.
@@ -100,6 +123,24 @@ async fn trust_holds_only_for_a_label_set_by_a_listed_author() {
         .await
         .expect("the issue reads");
     assert!(!facts.trusted, "an issue without the trusted label");
+}
+
+#[tokio::test]
+async fn with_no_authors_trust_follows_the_setters_permission() {
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .with("unknown", None);
+    let rule = by_permission(&source);
+    let writer = tracker(issue(&["mintswarm"], Some("Task")), "writer");
+    let facts = issue_facts(&writer, &rule, IssueNumber(NUMBER))
+        .await
+        .expect("the issue reads");
+    assert!(facts.trusted, "a writer meets the trust permission");
+    let unknown = tracker(issue(&["mintswarm"], Some("Task")), "unknown");
+    let facts = issue_facts(&unknown, &rule, IssueNumber(NUMBER))
+        .await
+        .expect("the issue reads");
+    assert!(!facts.trusted, "an unknown permission trusts no one");
 }
 
 #[tokio::test]

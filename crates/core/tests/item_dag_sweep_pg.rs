@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
+    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
@@ -119,6 +119,7 @@ fn state_field() -> FieldSource {
 fn admission_settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {
@@ -133,7 +134,8 @@ fn admission_settings() -> AdmissionSettings {
                 .collect(),
         }),
         actions: ActionTable::default(),
-        commit: RevId("c".repeat(40)),
+        settings_commit: RevId("c".repeat(40)),
+        definitions_commit: RevId("c".repeat(40)),
         short_title: None,
         components: None,
         component_names: BTreeSet::new(),
@@ -1319,7 +1321,16 @@ fn github(base: &str) -> GitHubTracker<OneToken> {
         reviews: ReviewWrites::new(base, owner, repo, limit()).expect("a client"),
         checks: CheckRunWrites::new(base, owner, repo, 1, limit()).expect("a client"),
     };
-    GitHubTracker::new(owner, repo, OneToken, clients)
+    mintswarm_core::tracker::handles::github_tracker(
+        owner,
+        repo,
+        OneToken,
+        clients,
+        &mintswarm_core::tracker::sources::ResolvedSources::fixture(
+            mintswarm_domain::source_ref::SourceRefs::empty(),
+        ),
+    )
+    .expect("a tracker")
 }
 
 /// Issue `number` as GitHub lists it: every tenth one blocked by `x/y#7`.

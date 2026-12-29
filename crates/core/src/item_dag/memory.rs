@@ -25,15 +25,17 @@ use std::time::SystemTime;
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::item_dag::pull::{PullKey, PullRowWrite};
 use mintswarm_domain::item_dag::{Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, RowWrite};
+use mintswarm_domain::tracker::RepoRole;
 use mintswarm_proto::watch::v1::WatchEvent;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use super::sources::SourceItem;
 use super::{
     ActiveItem, ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, ListedPull,
     LockedItems, Mark, NodeRef, ProjectQuery, ProjectView, PullQuery, PullStamp, PullWrite,
     StoredItem, StoredPull, TrackedItems, TrackedItemsError, Written, check, check_against,
-    check_pull, item_after, item_order, open_blockers_of, pull_after, pull_order, stub_row,
-    with_edges, written_pull, written_row,
+    check_pull, check_sources, check_sources_depth, item_after, item_order, open_blockers_of,
+    pull_after, pull_order, stub_row, with_edges, written_pull, written_row,
 };
 use crate::store::RowVersion;
 use crate::watch::MemoryWatchLog;
@@ -44,18 +46,21 @@ struct Node {
     row: ItemRow,
     version: RowVersion,
     judged_with: Option<String>,
+    admitted_permission: Option<RepoRole>,
     inadmissible_since: Option<SystemTime>,
     msw_state_since: Option<SystemTime>,
     waiting_since: Option<SystemTime>,
     reconciled_at: SystemTime,
 }
 
-/// The rows, each row's outgoing edges, the pull rows, and the projects.
+/// The rows, each row's outgoing edges, the pull rows, each row's source items, and the
+/// projects.
 #[derive(Clone, Debug, Default)]
 struct State {
     rows: BTreeMap<ItemKey, Node>,
     edges: BTreeMap<ItemKey, BTreeSet<Edge>>,
     pulls: BTreeMap<PullKey, StoredPull>,
+    sources: BTreeMap<ItemKey, BTreeSet<SourceItem>>,
     projects: BTreeMap<ProjectId, ProjectView>,
 }
 
@@ -393,6 +398,7 @@ impl State {
             item: with_edges(node.row.clone(), outgoing, incoming),
             version: node.version,
             judged_with: node.judged_with.clone(),
+            admitted_permission: node.admitted_permission,
             inadmissible_since: node.inadmissible_since,
             msw_state_since: node.msw_state_since,
             waiting_since: node.waiting_since,
@@ -410,9 +416,11 @@ impl State {
             .collect()
     }
 
-    /// Deletes `key`'s row with every edge from or to it, as the cascade does, and clears the
-    /// links to it, as the foreign key's `ON DELETE SET NULL` does, raising no version.
+    /// Deletes `key`'s row with every edge from or to it and its source items, as the cascades
+    /// do, and clears the links to it, as the foreign key's `ON DELETE SET NULL` does, raising
+    /// no version.
     fn delete(&mut self, key: &ItemKey) {
+        self.sources.remove(key);
         for pull in self.pulls.values_mut() {
             if pull.row.item.as_ref() == Some(key) {
                 pull.row.item = None;
@@ -445,6 +453,7 @@ impl State {
                         row: row.clone(),
                         version: RowVersion::FIRST,
                         judged_with: write.bookkeeping.judged_with.clone(),
+                        admitted_permission: write.bookkeeping.admitted_permission,
                         inadmissible_since: mark(write.bookkeeping.inadmissible_since, None),
                         msw_state_since: mark(write.bookkeeping.msw_state_since, None),
                         waiting_since: mark(write.bookkeeping.waiting_since, None),
@@ -464,6 +473,7 @@ impl State {
                     RowWrite::Update(row) => {
                         node.row = row.clone();
                         node.judged_with = write.bookkeeping.judged_with.clone();
+                        node.admitted_permission = write.bookkeeping.admitted_permission;
                         node.inadmissible_since = mark(
                             write.bookkeeping.inadmissible_since,
                             node.inadmissible_since,
@@ -479,6 +489,7 @@ impl State {
                     // only stamps the row.
                     RowWrite::Unchanged => {
                         node.judged_with = write.bookkeeping.judged_with.clone();
+                        node.admitted_permission = write.bookkeeping.admitted_permission;
                         if write.edges.is_some() {
                             node.version = node.version.next();
                         }
@@ -504,6 +515,7 @@ impl State {
                 node.row = stub_row(key.clone(), state);
                 node.version = node.version.next();
                 node.judged_with = None;
+                node.admitted_permission = None;
                 node.inadmissible_since = None;
                 node.msw_state_since = None;
                 node.waiting_since = None;
@@ -530,6 +542,7 @@ impl State {
                             row: stub_row(edge.to.clone(), state),
                             version: RowVersion::FIRST,
                             judged_with: None,
+                            admitted_permission: None,
                             inadmissible_since: None,
                             msw_state_since: None,
                             waiting_since: None,
@@ -736,6 +749,35 @@ impl TrackedItems for MemoryLockedItems {
                 .extend(events.into_iter().map(|event| (event, at)));
         }
         Ok(())
+    }
+
+    async fn add_sources(
+        &mut self,
+        key: &ItemKey,
+        sources: &BTreeSet<SourceItem>,
+    ) -> Result<u64, TrackedItemsError> {
+        check_sources(key, sources)?;
+        let depth = self
+            .state
+            .rows
+            .get(key)
+            .ok_or(TrackedItemsError::NotFound)?
+            .row
+            .depth;
+        check_sources_depth(depth)?;
+        let held = self.state.sources.entry(key.clone()).or_default();
+        let added = sources
+            .iter()
+            .filter(|source| held.insert((*source).clone()))
+            .count();
+        if held.is_empty() {
+            self.state.sources.remove(key);
+        }
+        Ok(u64::try_from(added).unwrap_or(u64::MAX))
+    }
+
+    async fn sources(&mut self, key: &ItemKey) -> Result<BTreeSet<SourceItem>, TrackedItemsError> {
+        Ok(self.state.sources.get(key).cloned().unwrap_or_default())
     }
 }
 

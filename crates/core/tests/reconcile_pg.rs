@@ -12,11 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust};
+use mintswarm_config::{
+    ActionTable, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
+};
 use mintswarm_core::executor::priority_read::plan_priority_read;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{Done, PlaneJobHandler};
+use mintswarm_core::item_dag::sources::ProjectSources;
 use mintswarm_core::item_dag::trigger::reconcile_job;
 use mintswarm_core::item_dag::{
     ItemDag, LockedItems, Mark, PgItemDag, PullWrite, StoredItem, TrackedItems,
@@ -25,6 +28,7 @@ use mintswarm_core::migrations;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
+use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeCall, FakeTracker};
@@ -41,9 +45,10 @@ use mintswarm_domain::item_dag::{
     self, Depth, ItemKey, ItemState, NodeKind, ReplanCause, Surface, TrackerFields,
 };
 use mintswarm_domain::retry::{Exhausted, Failure};
+use mintswarm_domain::source_ref::{DROP_MARKER, RepoLocator};
 use mintswarm_domain::tracker::{
     Assignee, Dependency, Direction, Issue, IssueType, Kinds, LabelSetter, Link, LinkKind, Login,
-    SetBy,
+    RepoRole, SetBy,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -64,6 +69,12 @@ const MAINTAINER: &str = "zmij";
 const BEE: &str = "mintswarm-dev-bee[bot]";
 const KEEPER: &str = "keeper[bot]";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+/// A source whose target is the project's tracker.
+const UPSTREAM: &str = "up/stream";
+/// A source whose target is another tracker.
+const ELSEWHERE: &str = "else/where";
+/// The definitions commit, apart from the settings commit [`COMMIT`], which admission records.
+const DEFINITIONS_COMMIT: &str = "fedcba9876543210fedcba9876543210fedcba98";
 
 /// The ending a test's deletions give.
 fn withdrawn() -> EndingRule {
@@ -98,13 +109,15 @@ fn trust() -> Trust {
 fn settings(kinds: Kinds) -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds,
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId(COMMIT.to_owned()),
+        settings_commit: RevId(COMMIT.to_owned()),
+        definitions_commit: RevId(DEFINITIONS_COMMIT.to_owned()),
         short_title: None,
     }
 }
@@ -233,7 +246,7 @@ impl Fixture {
             .expect("no repository is shared");
         let senders =
             ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
-        senders.set(&project(), &trust());
+        senders.set(&project(), &trust(), TrustPermission::Off);
         Self {
             _db: db,
             admin,
@@ -274,6 +287,31 @@ impl Fixture {
 
     fn handler(&self) -> Reconcile<TrackerReads<FakeTracker>> {
         self.handler_with(&self.tracker, self.admission.clone())
+    }
+
+    /// The handler that records source items, with [`UPSTREAM`] a source of the project's
+    /// tracker and [`ELSEWHERE`] a source of another tracker.
+    fn sourced_handler(&self) -> Reconcile<TrackerReads<FakeTracker>> {
+        let locator = |text: &str| RepoLocator::parse(text).expect("a locator");
+        self.handler().with_sources(HashMap::from([(
+            project(),
+            ProjectSources::new(vec![(locator(UPSTREAM), true), (locator(ELSEWHERE), false)]),
+        )]))
+    }
+
+    /// Every pair `item_sources` holds, as `(issue, source repository, source issue)`, in order.
+    async fn sources(&self) -> Vec<(i64, String, i64)> {
+        self.admin
+            .query(
+                "SELECT issue, source_repository, source_issue FROM mintswarm.item_sources \
+                 ORDER BY issue, source_repository, source_issue",
+                &[],
+            )
+            .await
+            .expect("the test store answers")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
     }
 
     /// Coalesces the `reconcile` job of `key`.
@@ -357,6 +395,19 @@ impl Fixture {
         self.admin
             .execute(
                 "UPDATE mintswarm.item_dag_nodes SET admitted = true \
+                 WHERE project_id = $1 AND repository = $2 AND issue = $3",
+                &[&PROJECT, &key.repository(), &(key.issue().0 as i64)],
+            )
+            .await
+            .expect("the test store answers");
+    }
+
+    /// Clears the admission of the row of `key`, as the plane does once its de-admission grace
+    /// has passed.
+    async fn withdraw_admission(&self, key: &ItemKey) {
+        self.admin
+            .execute(
+                "UPDATE mintswarm.item_dag_nodes SET admitted = false \
                  WHERE project_id = $1 AND repository = $2 AND issue = $3",
                 &[&PROJECT, &key.repository(), &(key.issue().0 as i64)],
             )
@@ -473,6 +524,7 @@ async fn trusted_typed_open_issue_gets_a_full_admissible_row_and_one_replan() {
     assert!(row.admissible);
     assert!(!row.admitted);
     assert_eq!(stored.judged_with.as_deref(), Some(COMMIT));
+    assert_ne!(stored.judged_with.as_deref(), Some(DEFINITIONS_COMMIT));
     assert_eq!(
         fx.replans().await,
         [(
@@ -701,6 +753,100 @@ fn label_set_by(fake: &FakeTracker, number: u64, login: Option<&str>) {
             })
         }),
     );
+}
+
+/// A fixture whose project lists no authors, trusts setters with write on its tracker, and
+/// reads their permissions from `source`.
+async fn by_permission(source: &FakePermissions) -> Fixture {
+    let mut fx = Fixture::new().await;
+    fx.admission.set(
+        &project(),
+        AdmissionSettings {
+            trust: Trust {
+                labels: vec![TRUSTED_LABEL.to_owned()],
+                ..Trust::default()
+            }
+            .with_own(vec![login(KEEPER), login(BEE)]),
+            permission: TrustPermission::Write,
+            ..settings(Kinds::issue_types([]))
+        },
+    );
+    let records = [record(PROJECT, &[(REPO, "main")], REPO)];
+    let routes = ProjectRoutes::new(&records).expect("no repository is shared");
+    fx.senders = ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes)
+        .with_permissions(source.shared(), &records);
+    fx.senders
+        .set(&project(), &Trust::default(), TrustPermission::Write);
+    fx
+}
+
+#[tokio::test]
+async fn reconcile_records_the_admitting_permission_beside_the_settings_commit() {
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .with("reader", Some(RepoRole::Read));
+    let fx = by_permission(&source).await;
+    fx.tracker
+        .add_issue(issue(1, &[], Some(IssueType::Plan), "writer"));
+    label_set_by(&fx.tracker, 1, Some("writer"));
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.expect("a full row");
+    assert_eq!(stored.item.row.depth, Depth::Full);
+    assert!(stored.item.row.admissible);
+    assert_eq!(stored.judged_with.as_deref(), Some(COMMIT));
+    assert_eq!(stored.admitted_permission, Some(RepoRole::Write));
+
+    // A child points at it, so a demotion keeps it as a stub.
+    fx.tracker
+        .add_issue(issue(2, &[], Some(IssueType::Implementation), "writer"));
+    label_set_by(&fx.tracker, 2, Some("writer"));
+    fx.tracker.set_links(
+        &IssueNumber(2),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 1,
+        }],
+    );
+    fx.run(2).await.unwrap();
+    assert_eq!(fx.row(&key(2)).await.unwrap().item.parent, Some(key(1)));
+
+    // The row is admitted, and then a reader sets the label again: within the de-admission
+    // grace the row stays full, judged with the settings commit, and admitted by no one.
+    fx.admit(&key(1)).await;
+    label_set_by(&fx.tracker, 1, Some("reader"));
+    fx.run(1).await.unwrap();
+    let kept = fx.row(&key(1)).await.expect("the admitted row stays");
+    assert_eq!(kept.item.row.depth, Depth::Full);
+    assert!(kept.item.row.admitted);
+    assert!(!kept.item.row.admissible);
+    assert!(kept.inadmissible_since.is_some());
+    assert_eq!(kept.judged_with.as_deref(), Some(COMMIT));
+    assert_eq!(kept.admitted_permission, None);
+
+    // Once the grace has passed admission is withdrawn, and the next untrusted read demotes the
+    // row to a stub its child still points at.
+    fx.withdraw_admission(&key(1)).await;
+    fx.run(1).await.unwrap();
+    let stub = fx.row(&key(1)).await.expect("the pointed-at stub stays");
+    assert_eq!(stub.item.row.depth, Depth::Stub);
+    assert_eq!(stub.item.children, BTreeSet::from([key(2)]));
+    assert_eq!(stub.judged_with, None);
+    assert_eq!(stub.admitted_permission, None);
+}
+
+#[tokio::test]
+async fn reconcile_does_not_admit_when_the_setter_permission_is_unknown() {
+    let source = FakePermissions::new().with("writer", None);
+    let fx = by_permission(&source).await;
+    fx.tracker
+        .add_issue(issue(1, &[], Some(IssueType::Plan), "writer"));
+    label_set_by(&fx.tracker, 1, Some("writer"));
+    fx.run(1).await.unwrap();
+    assert!(
+        fx.row(&key(1)).await.is_none(),
+        "an untrusted issue gets no row"
+    );
+    assert!(source.calls() > 0, "the permission was looked up");
 }
 
 #[tokio::test]
@@ -1073,13 +1219,28 @@ async fn failure_before_commit_leaves_dag_and_queue_unchanged() {
         )
         .await
         .unwrap();
-    let failure = fx.run(1).await.unwrap_err();
+    fx.tracker
+        .add_issue(with_body(trusted(1), "Source: up/stream#7\n"));
+    let handler = fx.sourced_handler();
+    let failure = fx.run_with(&handler, &key(1)).await.unwrap_err();
     assert_eq!(failure.outcome, AttemptOutcomeKind::Failed);
     assert_eq!(fx.count("item_dag_nodes").await, 0);
     assert_eq!(fx.count("item_dag_edges").await, 0);
     assert!(fx.replans().await.is_empty());
     // The events were appended before the refused upsert, and rolled back with it.
     assert_eq!(fx.count("watch_log").await, 0);
+    // So was the pair, recorded after the row write.
+    assert!(fx.sources().await.is_empty());
+    // With the refusal gone, the same run records it once.
+    fx.admin
+        .execute(
+            "DELETE FROM mintswarm.jobs WHERE coalesce_key = 'replan:p:o/r#1'",
+            &[],
+        )
+        .await
+        .expect("the test store answers");
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    assert_eq!(fx.sources().await, [(1, UPSTREAM.to_owned(), 7)]);
 
     // A tracker read that fails before the transaction changes nothing either.
     let fx = Fixture::new().await;
@@ -1988,4 +2149,117 @@ async fn an_unchanged_reconcile_appends_no_event() {
     fx.tracker.add_issue(untrusted(3));
     fx.run(3).await.unwrap();
     assert_eq!(fx.events().await, before);
+}
+
+/// `issue` with `body`.
+fn with_body(issue: Issue, body: &str) -> Issue {
+    Issue {
+        body: body.to_owned(),
+        ..issue
+    }
+}
+
+#[tokio::test]
+async fn a_source_line_records_its_pair_and_no_other_reference() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(with_body(
+        trusted(1),
+        "Seen beside up/stream#1 and else/where#4.\n\nSource: up/stream#2\n\nLike up/stream#3.",
+    ));
+    fx.run_with(&fx.sourced_handler(), &key(1)).await.unwrap();
+    assert_eq!(fx.row(&key(1)).await.unwrap().item.row.depth, Depth::Full);
+    assert_eq!(fx.sources().await, [(1, UPSTREAM.to_owned(), 2)]);
+}
+
+#[tokio::test]
+async fn a_sole_reference_records_its_pair_and_two_record_none() {
+    let fx = Fixture::new().await;
+    fx.tracker
+        .add_issue(with_body(trusted(1), "Follows up/stream#5 closely."));
+    fx.tracker.add_issue(with_body(
+        trusted(2),
+        "Follows up/stream#5, and up/stream#6 too.",
+    ));
+    fx.tracker.add_issue(with_body(
+        trusted(3),
+        "Follows up/stream#5 and else/where#6.",
+    ));
+    let handler = fx.sourced_handler();
+    for issue in [1, 2, 3] {
+        fx.run_with(&handler, &key(issue)).await.unwrap();
+    }
+    assert_eq!(fx.sources().await, [(1, UPSTREAM.to_owned(), 5)]);
+}
+
+#[tokio::test]
+async fn a_source_of_another_target_or_a_non_source_records_nothing() {
+    let fx = Fixture::new().await;
+    fx.tracker
+        .add_issue(with_body(trusted(1), "Source: else/where#5\n"));
+    fx.tracker
+        .add_issue(with_body(trusted(2), "Follows else/where#5."));
+    fx.tracker
+        .add_issue(with_body(trusted(3), "Source: some/repo#5\n"));
+    fx.tracker
+        .add_issue(with_body(trusted(4), "Follows some/repo#5."));
+    let handler = fx.sourced_handler();
+    for issue in [1, 2, 3, 4] {
+        fx.run_with(&handler, &key(issue)).await.unwrap();
+        assert!(fx.row(&key(issue)).await.is_some());
+    }
+    assert!(fx.sources().await.is_empty());
+}
+
+#[tokio::test]
+async fn reconciling_the_same_body_again_adds_no_row() {
+    let fx = Fixture::new().await;
+    fx.tracker
+        .add_issue(with_body(trusted(1), "Source: `up/stream#2`\n"));
+    let handler = fx.sourced_handler();
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    let version = fx.row(&key(1)).await.unwrap().version;
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    assert_eq!(fx.sources().await, [(1, UPSTREAM.to_owned(), 2)]);
+    assert_eq!(fx.count("item_sources").await, 1);
+    // The pair raises no version.
+    assert_eq!(fx.row(&key(1)).await.unwrap().version, version);
+}
+
+#[tokio::test]
+async fn a_later_body_without_the_reference_keeps_the_pair() {
+    let fx = Fixture::new().await;
+    fx.tracker
+        .add_issue(with_body(trusted(1), "Follows up/stream#2."));
+    let handler = fx.sourced_handler();
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    fx.tracker.add_issue(with_body(
+        Issue {
+            title: "Retitled".to_owned(),
+            ..trusted(1)
+        },
+        &format!("Follows {DROP_MARKER}."),
+    ));
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    assert_eq!(
+        fx.row(&key(1))
+            .await
+            .unwrap()
+            .item
+            .row
+            .tracker
+            .unwrap()
+            .title,
+        "Retitled"
+    );
+    assert_eq!(fx.sources().await, [(1, UPSTREAM.to_owned(), 2)]);
+}
+
+#[tokio::test]
+async fn an_untrusted_body_records_nothing() {
+    let fx = Fixture::new().await;
+    fx.tracker
+        .add_issue(with_body(untrusted(1), "Source: up/stream#2\n"));
+    fx.run_with(&fx.sourced_handler(), &key(1)).await.unwrap();
+    assert_eq!(fx.row(&key(1)).await, None);
+    assert!(fx.sources().await.is_empty());
 }

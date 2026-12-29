@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::{ActionTable, Trust, TrustPermission};
 use mintswarm_core::executor::reconcile::TrackerReads;
 use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull, reconcile_pull_job};
 use mintswarm_core::executor::{Done, PlaneJobHandler};
@@ -86,13 +86,15 @@ fn settings() -> AdmissionSettings {
             authors: vec![login("zmij")],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId(COMMIT.to_owned()),
+        settings_commit: RevId(COMMIT.to_owned()),
+        definitions_commit: RevId(COMMIT.to_owned()),
         short_title: None,
     }
 }

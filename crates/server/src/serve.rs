@@ -62,8 +62,12 @@
 //! GitHub with: the sign-in App's user-token client on `github.web` and `github.api`, and the
 //! RepoRole cache's reader, the keeper's token client over every project's code repositories, so
 //! that role reads mint within the plane permission set, metadata read only. [`spawn_trust`] starts one trust loop per project, which reads the
-//! project's trusted authors from its first code repository's work branch through the keeper
-//! App; until a project's read succeeds, its senders are SELF-only. [`spawn_executor`] waits for
+//! project's trusted authors and trust permission at its settings location's head through the
+//! keeper App, and again on each new commit a settings push or the periodic head check finds;
+//! until a project's read succeeds, its senders are SELF-only. With the keeper, the senders read
+//! permissions on each project's tracking trackers through the collaborator permission cache,
+//! on a pool of its own, minting from each tracker's installation with the keeper's token
+//! client; without it every permission is unknown. [`spawn_executor`] waits for
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
 //! which prunes the attempt log, folds the job log's old attempts into summaries, polls GitHub's
 //! status page, runs `reconcile` jobs and completes `replan` jobs, and the instance's assigner
@@ -147,6 +151,7 @@ use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::item_dag::PgItemDag;
+use mintswarm_core::item_dag::sources::ProjectSources;
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::keeper::shape::PgHeadShapes;
 use mintswarm_core::mint::MintError;
@@ -162,11 +167,14 @@ use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
+use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
+use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
-    AuthorisationRevoked, GitHubTrustSource, Ingest, IngestError, InstallationChanges,
-    JOB_LOG_TICK, JobLogFollower, JobLogReport, MembershipChanged, PgWatchLog, ProjectAdmission,
-    ProjectSenders, Retention, SESSION_RECHECK_INTERVAL, Senders, TrustReport, TrustSource,
-    WatchLog, WatchService, appender, follow_head, prune_periodically, trust_loop,
+    AuthorisationRevoked, HandOff, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK,
+    JobLogFollower, JobLogReport, LocationTrustSource, MembershipChanged, Normalised, PgWatchLog,
+    ProjectAdmission, ProjectSenders, Retention, SESSION_RECHECK_INTERVAL, Senders, SettingsMarks,
+    TrustReport, TrustSource, WatchLog, WatchService, appender, follow_head, prune_periodically,
+    settings_push, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
@@ -191,7 +199,7 @@ use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_transcode::{AllowedOrigin, Transcoder};
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tonic::service::Routes;
@@ -199,8 +207,8 @@ use tonic::service::Routes;
 use crate::auth_edge::{self, Edge};
 use crate::control_api;
 use crate::state_sync::{
-    DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
-    Tracked, load_projects_after,
+    DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain,
+    ResolvedProjectSources, Tables, Tracked, load_projects_after,
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
@@ -955,7 +963,9 @@ impl Drop for DevelopmentTask {
 /// hook, awaited for each stored `github_app_authorization` `revoked` delivery to the envoy's
 /// path, where `serve` revokes the sender's GitHub link, and the membership hook, awaited for
 /// each stored membership or collaborator delivery to the envoy's path, where `serve` ends the
-/// sessions of a removal and drops RepoRole entries.
+/// sessions of a removal and drops RepoRole entries, and the settings-push hook, given each stored
+/// `push` delivery of a project, where `serve` marks the project's trust loop for a re-read when
+/// the push moved its settings location ([`settings_pushes`]).
 #[derive(Default)]
 pub struct IngestHooks {
     /// The delivery relay.
@@ -966,6 +976,8 @@ pub struct IngestHooks {
     pub authorisation_revoked: Option<AuthorisationRevoked>,
     /// The membership hook.
     pub membership_changes: Option<MembershipChanged>,
+    /// The settings-push hook.
+    pub settings_pushes: Option<HandOff>,
 }
 
 /// The host task over a store still opening: it races `open` against the queue's close. When
@@ -1044,12 +1056,13 @@ pub async fn host<S: WatchLog + 'static>(
         installation_changes: None,
         authorisation_revoked: None,
         membership_changes: None,
+        settings_pushes: None,
     };
     host_hooked(store, senders, deliveries, api, retention, hooks, report).await
 }
 
-/// [`host`] with `hooks`: the relay, and the installation, revocation and membership hooks its
-/// ingest awaits.
+/// [`host`] with `hooks`: the relay, the installation, revocation and membership hooks its
+/// ingest awaits, and the settings-push hook.
 async fn host_hooked<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: ProjectSenders,
@@ -1064,6 +1077,7 @@ async fn host_hooked<S: WatchLog + 'static>(
         installation_changes,
         authorisation_revoked,
         membership_changes,
+        settings_pushes,
     } = hooks;
     let hand_off = relay.as_ref().map(DeliveryRelay::hand_off);
     let report = Arc::new(marking(report, relay));
@@ -1092,7 +1106,7 @@ async fn host_hooked<S: WatchLog + 'static>(
             }
         },
     ));
-    let mut ingest = Ingest::new(store, head, senders);
+    let mut ingest = Ingest::new(store, head, senders).with_stop(deliveries.stop_mark());
     if let Some(hand_off) = hand_off {
         ingest = ingest.with_hand_off(hand_off);
     }
@@ -1104,6 +1118,9 @@ async fn host_hooked<S: WatchLog + 'static>(
     }
     if let Some(hook) = membership_changes {
         ingest = ingest.with_membership_changes(hook);
+    }
+    if let Some(hook) = settings_pushes {
+        ingest = ingest.with_settings_pushes(hook);
     }
     let result = drain(
         &ingest,
@@ -1762,17 +1779,20 @@ async fn drain<S: WatchLog>(
     }
 }
 
-/// Starts one trust loop per record of `projects`, each reading the project's trust from the
-/// head of its first code repository's work branch on the API at `api_base` as the keeper App,
-/// whose installation tokens `tokens` mints and whose bot login is `bot`, with it and `bees`, the
-/// bee's bot logins, trusted to set a trusted label, setting its entries in
-/// `senders` and `admission` once it loads, and then sending the project's id on `loaded`
-/// ([`trust_task`]). The loops run until the returned set is dropped.
+/// Starts one trust loop per record of `projects`, each reading the project's admission settings
+/// at the head of its settings location, and its component names at the head of its definitions
+/// location, on the API at `api_base` as the keeper App, whose installation tokens `tokens` mints
+/// and whose bot login is `bot`. One [`GitHubPinHost`] serves every loop: it mints a token that
+/// reads contents and metadata only for each location's own repository. The settings are read
+/// with `apps`, the plane's slug-to-role pairs, and with the keeper and `bees`, the bee's bot
+/// logins, trusted to set a trusted label. Each project is registered in `marks`, whose wake
+/// re-reads it, and its loop sets its entries in `senders` and `admission` and sends the
+/// project's id on `loaded` once both halves load ([`trust_task`]). The loops run until the
+/// returned set is dropped.
 ///
 /// With no project it does nothing. Each loop's reports become [`Report::TrustFailing`] and
 /// [`Report::TrustLoaded`]; a project with no code repository gets one [`Report::TrustFailing`]
-/// of class `no_repository` ([`no_repository`]), and one whose reads cannot be built one of class
-/// `client`, and neither gets a loop.
+/// of class `no_repository` ([`no_repository`]) and no loop.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one input or table of the trust loops"
@@ -1780,8 +1800,10 @@ async fn drain<S: WatchLog>(
 pub fn spawn_trust<T: InstallationTokens + 'static>(
     api_base: &str,
     projects: &[ProjectRecord],
+    apps: &[(String, AppRole)],
     senders: &ProjectSenders,
     admission: &ProjectAdmission,
+    marks: &SettingsMarks,
     loaded: &mpsc::UnboundedSender<ProjectId>,
     tokens: &Arc<T>,
     bot: &Login,
@@ -1789,33 +1811,28 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
     report: impl Fn(&Report) + Clone + Send + Sync + 'static,
 ) -> JoinSet<()> {
     let mut loops = JoinSet::new();
+    let host = Arc::new(GitHubPinHost::new(
+        api_base,
+        Arc::clone(tokens),
+        bot.clone(),
+    ));
     for project in projects {
-        let id = project.id().0.clone();
-        let Some(repository) = project.repositories().first() else {
+        if project.repositories().is_empty() {
             report(&no_repository(project));
             continue;
-        };
-        let source = match GitHubTrustSource::new(
-            api_base,
-            Arc::clone(tokens),
-            &repository.repository,
-            repository.setup.work_branch.clone(),
+        }
+        let wake = marks.register(project);
+        let source = LocationTrustSource::new(
+            Arc::clone(&host),
+            project.clone(),
+            apps.to_vec(),
             bot.clone(),
             bees,
-        ) {
-            Ok(source) => source,
-            Err(error) => {
-                report(&Report::TrustFailing {
-                    project: id,
-                    class: "client",
-                    error: chain(&error),
-                });
-                continue;
-            }
-        };
+        );
         loops.spawn(trust_task(
             source,
             project.id().clone(),
+            wake,
             senders.clone(),
             admission.clone(),
             loaded.clone(),
@@ -1823,6 +1840,27 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
         ));
     }
     loops
+}
+
+/// The plane's slug-to-role pairs: each App of `apps` with its slug and its role, which the
+/// settings-only read maps the App slugs of a transitional `config.yaml` through.
+pub fn app_pairs(apps: &BTreeMap<AppRole, AppSettings>) -> Vec<(String, AppRole)> {
+    apps.iter()
+        .map(|(role, app)| (app.slug.clone(), *role))
+        .collect()
+}
+
+/// The settings-push hook over `marks`: a stored `push` of a project marks its trust loop for a
+/// re-read when it moved the project's settings location's repository and ref
+/// ([`settings_push`], [`SettingsMarks::pushed`]). Only this instance's loops are marked; the
+/// others see the new head at their next head check.
+pub fn settings_pushes(marks: &SettingsMarks) -> HandOff {
+    let marks = marks.clone();
+    Arc::new(move |project: &ProjectId, normalised: &Normalised| {
+        if let Some((repository, branch)) = settings_push(normalised) {
+            marks.pushed(project, &repository, &branch);
+        }
+    })
 }
 
 /// The [`Report::TrustFailing`] of class `no_repository` for `project`, which has no code
@@ -1835,20 +1873,23 @@ pub fn no_repository(project: &ProjectRecord) -> Report {
     }
 }
 
-/// One project's trust task: [`trust_loop`] over `source`, whose reports become
-/// [`Report::TrustFailing`] and [`Report::TrustLoaded`], and then the project's id sent on
-/// `loaded`, for state-sync to build the project from the settings `admission` now holds.
+/// One project's trust task: [`trust_loop`] over `source`, woken by `wake`, which runs until the
+/// task is aborted. Its reports become [`Report::TrustFailing`] and [`Report::TrustLoaded`], one
+/// for each new settings commit, and at [`TrustReport::Ready`], once both halves of the
+/// project's settings have loaded, the project's id is sent on `loaded`, for state-sync to build
+/// the project from the settings `admission` then holds.
 pub async fn trust_task(
     source: impl TrustSource,
     project: ProjectId,
+    wake: Arc<Notify>,
     senders: ProjectSenders,
     admission: ProjectAdmission,
     loaded: mpsc::UnboundedSender<ProjectId>,
     report: impl Fn(&Report),
 ) {
     let id = project.0.clone();
-    trust_loop(source, &project, &senders, &admission, |trust| {
-        report(&match trust {
+    trust_loop(source, &project, &senders, &admission, &wake, |trust| {
+        let line = match trust {
             TrustReport::Failing { class, error } => Report::TrustFailing {
                 project: id.clone(),
                 class,
@@ -1858,11 +1899,16 @@ pub async fn trust_task(
                 project: id.clone(),
                 authors,
             },
-        });
+            TrustReport::Ready => {
+                // A closed channel means nothing builds state-sync any more; the trust still
+                // holds.
+                let _ = loaded.send(project.clone());
+                return;
+            }
+        };
+        report(&line);
     })
     .await;
-    // A closed channel means nothing builds state-sync any more; the trust still holds.
-    let _ = loaded.send(project);
 }
 
 /// The keeper App as `serve` holds it: its installation-token client, which mints from the
@@ -2001,6 +2047,22 @@ pub(crate) fn tracked(project: &ProjectRecord, repository: String) -> Option<Tra
     })
 }
 
+/// The sources of each of `projects`, as its record names them, resolved through `parents`: the
+/// resolved sources, or why they could not be resolved.
+pub(crate) async fn project_sources(
+    projects: &[ProjectRecord],
+    parents: &impl RepositoryParents,
+) -> ResolvedProjectSources {
+    let mut sources = ResolvedProjectSources::new();
+    for project in projects {
+        let resolved = resolve(&RecordSources::of_record(project), parents)
+            .await
+            .map_err(|error| chain(&error));
+        sources.insert(project.id().clone(), resolved);
+    }
+    sources
+}
+
 /// `project`'s code repositories hosted on GitHub, the `repository` of each of
 /// [`ProjectRecord::repositories`] on [`Host::Github`], `owner/name`, in the order given.
 pub(crate) fn code_repositories(project: &ProjectRecord) -> Vec<String> {
@@ -2014,7 +2076,7 @@ pub(crate) fn code_repositories(project: &ProjectRecord) -> Vec<String> {
 
 /// What the plane executor's `reconcile` and `reconcile_pull` handlers need beside the job
 /// queue: each project's loaded admission settings and senders, each project's tracked
-/// repository, and their tracker reads.
+/// repository, its source trackers, and their tracker reads.
 #[derive(Debug)]
 pub struct ReconcileSetup<R> {
     /// Each project's loaded admission settings.
@@ -2023,6 +2085,8 @@ pub struct ReconcileSetup<R> {
     pub senders: ProjectSenders,
     /// The repository whose issues each project tracks, `owner/name`.
     pub projects: HashMap<ProjectId, String>,
+    /// Each project's source trackers, whose items its full rows may name.
+    pub sources: HashMap<ProjectId, ProjectSources>,
     /// The tracker reads; `None` without the keeper App, which `serve` holds whenever it serves
     /// a project with a code repository.
     pub reads: Option<Arc<R>>,
@@ -2067,6 +2131,8 @@ pub struct StateSyncSetup {
     pub admission: ProjectAdmission,
     /// The repository each project tracks and its work branch.
     pub repositories: HashMap<ProjectId, Tracked>,
+    /// Each project's sources, resolved at start with the keeper's token client.
+    pub sources: ResolvedProjectSources,
     /// `approvals.since` of the plane's settings.
     pub commands_since: Option<String>,
     /// The keeper; `None` when `serve` serves no project with a code repository and could not
@@ -2227,7 +2293,8 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 reconcile.admission,
                 reconcile.senders,
                 reconcile.projects,
-            );
+            )
+            .with_sources(reconcile.sources);
             let handler = if priority_reads {
                 handler.with_priority_reads()
             } else {
@@ -2360,7 +2427,7 @@ fn start_state_sync(
             queue.item_dag(),
             reads,
             setup.admission.clone(),
-            senders,
+            senders.clone(),
             Arc::clone(&sink),
         );
         let builder = GitHubBuilder::new(
@@ -2376,7 +2443,9 @@ fn start_state_sync(
             builder,
             queue: queue.clone(),
             admission: setup.admission,
+            senders,
             repositories: setup.repositories,
+            sources: setup.sources,
             commands_since: setup.commands_since,
             tables: setup.tables,
             relay: setup.relay,
@@ -2654,8 +2723,26 @@ async fn serve_plane(
         Senders::new(&Trust::default(), settings.self_logins),
         project_routes,
     );
+    // With the keeper, permissions on the tracking trackers are read through the collaborator
+    // permission cache; without it every permission is unknown, which trusts no one.
+    let senders = match &keeper {
+        Some(keeper) => {
+            let reader =
+                InstallationPermissionReader::new(&config.github.api, Arc::clone(&keeper.tokens))
+                    .with_retry(RetryPolicy::default());
+            let cache = TrustPermissionCache::new(
+                plane::open_pool(&database)?,
+                Arc::new(reader),
+                system_clock(),
+            );
+            senders.with_permissions(Arc::new(cache), &config.projects)
+        }
+        None => senders,
+    };
     // Held until `run` returns, which aborts the loops still retrying.
     let admission = ProjectAdmission::default();
+    // Each project's settings location and the wake of its trust loop, marked by settings pushes.
+    let marks = SettingsMarks::default();
     // Made before the trust loops, so an id sent before the job queue opens waits here.
     let (loaded, loaded_ids) = mpsc::unbounded_channel();
     let tables = Tables::default();
@@ -2668,8 +2755,10 @@ async fn serve_plane(
         Some(keeper) => spawn_trust(
             &config.github.api,
             &config.projects,
+            &app_pairs(&config.apps),
             &senders,
             &admission,
+            &marks,
             &loaded,
             &keeper.tokens,
             &keeper.bot,
@@ -2698,8 +2787,24 @@ async fn serve_plane(
             tracked_repository(project).map(|repository| (project.id().clone(), repository))
         })
         .collect();
+    // Each project's sources, resolved once at start with the keeper's token client: parents are
+    // read only for a project that names a source tracker, and a project whose read fails is
+    // left off until serve starts again.
+    let sources = match &keeper {
+        Some(keeper) => {
+            let parents = TokenParents::new(
+                Arc::clone(&keeper.tokens),
+                &config.github.api,
+                RetryPolicy::default(),
+                keeper.bot.clone(),
+            );
+            project_sources(&config.projects, &parents).await
+        }
+        None => ResolvedProjectSources::new(),
+    };
     // The keeper files submitted tickets in each project's tracked repository; without the
-    // keeper every filer is none, and a submit is `TRACKER_FAILED`.
+    // keeper every filer is none, and a submit is `TRACKER_FAILED`, as it is for a project whose
+    // sources could not be resolved.
     let filers = KeeperFilers::new(
         &config.github.api,
         RetryPolicy::default(),
@@ -2714,6 +2819,12 @@ async fn serve_plane(
             keeper.app_id,
             keeper.bot.clone(),
             keeper.bees.clone(),
+            sources
+                .iter()
+                .filter_map(|(project, resolved)| {
+                    Some((project.clone(), resolved.as_ref().ok()?.clone()))
+                })
+                .collect(),
         ),
         None => filers,
     };
@@ -2732,6 +2843,7 @@ async fn serve_plane(
         loaded: loaded_ids,
         admission: admission.clone(),
         repositories: tracked,
+        sources,
         commands_since: config.approvals.since.clone(),
         keeper: keeper.clone(),
         self_logins,
@@ -2753,6 +2865,11 @@ async fn serve_plane(
         admission: admission.clone(),
         senders: senders.clone(),
         projects: repositories,
+        sources: config
+            .projects
+            .iter()
+            .map(|project| (project.id().clone(), ProjectSources::of(project)))
+            .collect(),
         reads,
     };
     // Held until `run` returns, which aborts the executor and its running jobs.
@@ -2822,6 +2939,7 @@ async fn serve_plane(
             installation_changes,
             authorisation_revoked,
             membership_changes,
+            settings_pushes: Some(settings_pushes(&marks)),
         },
         write_report,
     ));
@@ -3582,13 +3700,13 @@ projects:
             (
                 Report::TrustFailing {
                     project: "widgets".to_owned(),
-                    class: "config_missing",
+                    class: "settings_missing",
                     error: "missing".to_owned(),
                 },
                 serde_json::json!({
                     "project": "widgets",
                     "trust": "failing",
-                    "class": "config_missing",
+                    "class": "settings_missing",
                     "error": "missing",
                 }),
             ),
@@ -3843,6 +3961,7 @@ projects:
             loaded: tokio::sync::mpsc::unbounded_channel().1,
             admission: mintswarm_core::watch::ProjectAdmission::default(),
             repositories: std::collections::HashMap::new(),
+            sources: std::collections::HashMap::new(),
             commands_since: None,
             keeper: None,
             self_logins: Vec::new(),

@@ -45,6 +45,13 @@
 //! - [`a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row`]
 //! - [`item_writes_report_the_pull_rows_they_link_and_unlink`]
 //!
+//! The item source cases read through a locked transaction:
+//!
+//! - [`sources_add_once_and_read_back`]
+//! - [`sources_need_a_full_row`]
+//! - [`sources_survive_a_demotion_and_go_with_the_row`]
+//! - [`dropped_transaction_leaves_no_sources`]
+//!
 //! The watch event case takes a factory that gives the store with the watch log its
 //! [`append_events`](TrackedItems::append_events) reach: the memory store made
 //! `with_watch_log`, or a Postgres watch log on the store's database.
@@ -83,9 +90,10 @@ use mintswarm_domain::item_dag::{
     Blocker, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind,
     RowWrite, Surface, TrackerFields,
 };
-use mintswarm_domain::tracker::{Assignee, Login};
+use mintswarm_domain::tracker::{Assignee, Login, RepoRole};
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 
+use crate::item_dag::sources::SourceItem;
 use crate::item_dag::{
     ActiveItem, Bookkeeping, ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite,
     Listed, ListedItem, ListedPull, LockedItems, Mark, NodeRef, ProjectQuery, ProjectView,
@@ -305,6 +313,7 @@ where
     main.stub_states = BTreeMap::from([(key(3), ItemState::Closed)]);
     main.bookkeeping = Bookkeeping {
         judged_with: Some("abc123".to_owned()),
+        admitted_permission: None,
         inadmissible_since: Mark::Now,
         msw_state_since: Mark::Keep,
         waiting_since: Mark::Keep,
@@ -802,6 +811,7 @@ where
     let mut main = insert(full_row(key(1)), [blocked_by(key(3))]);
     main.bookkeeping = Bookkeeping {
         judged_with: Some("abc123".to_owned()),
+        admitted_permission: None,
         inadmissible_since: Mark::Now,
         msw_state_since: Mark::Keep,
         waiting_since: Mark::Keep,
@@ -829,6 +839,85 @@ where
     assert!(item.item.blockers.is_empty());
     assert_eq!(item.item.blocking, BTreeSet::from([key(2)]));
     assert_eq!(read(&dag, &key(3)).await, None);
+}
+
+/// `admitted_permission` is written as given beside `judged_with` by an insert, an update and
+/// an `Unchanged` write, reads back through a list page with each row's issue in place, is
+/// cleared by a demotion to a stub, and is held by no stub the store creates.
+pub async fn admitted_permission_is_kept_beside_judged_with_and_cleared_on_demotion<D, F, Fut>(
+    make: F,
+) where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let mut main = insert(full_row(key(1)), [blocked_by(key(3))]);
+    main.bookkeeping.judged_with = Some("aaa".to_owned());
+    main.bookkeeping.admitted_permission = Some(RepoRole::Write);
+    seed(&dag, [main, insert(full_row(key(2)), [blocked_by(key(1))])]).await;
+    let inserted = stored(&dag, &key(1)).await;
+    assert_eq!(inserted.judged_with.as_deref(), Some("aaa"));
+    assert_eq!(inserted.admitted_permission, Some(RepoRole::Write));
+    assert_eq!(stored(&dag, &key(2)).await.admitted_permission, None);
+    let stub = stored(&dag, &key(3)).await;
+    assert_eq!(stub.item.row.depth, Depth::Stub);
+    assert_eq!(stub.admitted_permission, None);
+
+    let listed = list(&dag, &page(ItemFilter::default(), None, 10)).await;
+    let mut held: Vec<(u64, Option<RepoRole>)> = listed
+        .rows
+        .iter()
+        .map(|item| {
+            (
+                item.stored.item.row.key.issue().0,
+                item.stored.admitted_permission,
+            )
+        })
+        .collect();
+    held.sort_by_key(|(issue, _)| *issue);
+    assert_eq!(held, [(1, Some(RepoRole::Write)), (2, None)]);
+
+    let mut update = ItemWrite::new(
+        key(1),
+        RowWrite::Update(full_row(key(1))),
+        Some(RowVersion::FIRST),
+    );
+    update.bookkeeping.judged_with = Some("bbb".to_owned());
+    update.bookkeeping.admitted_permission = Some(RepoRole::Admin);
+    let (_, updated) = write_alone(&dag, update).await;
+    assert_eq!(updated.judged_with.as_deref(), Some("bbb"));
+    assert_eq!(updated.admitted_permission, Some(RepoRole::Admin));
+
+    let mut unchanged = ItemWrite::new(key(1), RowWrite::Unchanged, Some(updated.version));
+    unchanged.bookkeeping.judged_with = Some("ccc".to_owned());
+    let (_, stamped) = write_alone(&dag, unchanged).await;
+    assert_eq!(stamped.judged_with.as_deref(), Some("ccc"));
+    assert_eq!(stamped.admitted_permission, None);
+
+    let mut again = ItemWrite::new(key(1), RowWrite::Unchanged, Some(stamped.version));
+    again.bookkeeping.judged_with = Some("ccc".to_owned());
+    again.bookkeeping.admitted_permission = Some(RepoRole::Maintain);
+    let (_, restamped) = write_alone(&dag, again).await;
+    assert_eq!(restamped.admitted_permission, Some(RepoRole::Maintain));
+
+    seed(
+        &dag,
+        [ItemWrite::new(
+            key(1),
+            RowWrite::Demote {
+                state: ItemState::Closed,
+            },
+            Some(restamped.version),
+        )],
+    )
+    .await;
+    let demoted = read(&dag, &key(1))
+        .await
+        .expect("the pointed-at stub stays");
+    assert_eq!(demoted.item.row.depth, Depth::Stub);
+    assert_eq!(demoted.judged_with, None);
+    assert_eq!(demoted.admitted_permission, None);
 }
 
 /// A demoted full row that no edge points at is deleted, with the stubs only it pointed at.
@@ -1010,6 +1099,7 @@ where
         let mut write = ItemWrite::new(key(1), RowWrite::Update(row), Some(RowVersion(version)));
         write.bookkeeping = Bookkeeping {
             judged_with: judged_with.map(str::to_owned),
+            admitted_permission: None,
             inadmissible_since: mark,
             msw_state_since: Mark::Keep,
             waiting_since: Mark::Keep,
@@ -1051,6 +1141,7 @@ where
     let mut first = insert(full_row(key(1)), [blocked_by(key(2))]);
     first.bookkeeping = Bookkeeping {
         judged_with: Some("aaa".to_owned()),
+        admitted_permission: None,
         inadmissible_since: Mark::Now,
         msw_state_since: Mark::Keep,
         waiting_since: Mark::Keep,
@@ -1064,6 +1155,7 @@ where
     let mut unchanged = ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST));
     unchanged.bookkeeping = Bookkeeping {
         judged_with: Some("bbb".to_owned()),
+        admitted_permission: None,
         inadmissible_since: Mark::Clear,
         msw_state_since: Mark::Keep,
         waiting_since: Mark::Keep,
@@ -2828,4 +2920,159 @@ where
     let absent = dag.pull(&pull_key(99)).await.expect("a pull read");
     assert_eq!(absent.project, Some(project_view()));
     assert!(absent.rows.is_empty());
+}
+
+/// The source item `issue` of `repository`.
+fn source(repository: &str, issue: u64) -> SourceItem {
+    SourceItem::new(repository, IssueNumber(issue))
+}
+
+/// The source items of `key`, read in a locked transaction.
+async fn sources_of<D: ItemDag>(dag: &D, key: &ItemKey) -> BTreeSet<SourceItem> {
+    let mut tx = begin(dag).await;
+    let sources = tx.sources(key).await.expect("a sources read");
+    tx.rollback().await.expect("rollback of a read");
+    sources
+}
+
+/// `add_sources` adds the pairs a full row names and gives how many it added; a second add of
+/// the same set adds none, an overlapping one only the new pair, and each spelling of a source
+/// is held once.
+pub async fn sources_add_once_and_read_back<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(
+        &dag,
+        [insert(full_row(key(1)), []), insert(full_row(key(2)), [])],
+    )
+    .await;
+    let first = BTreeSet::from([source("up/stream", 3), source("up/stream", 4)]);
+    let mut tx = begin(&dag).await;
+    assert_eq!(tx.add_sources(&key(1), &first).await.expect("an add"), 2);
+    assert_eq!(tx.sources(&key(1)).await.expect("a read"), first);
+    tx.commit().await.expect("commit");
+    assert_eq!(sources_of(&dag, &key(1)).await, first);
+    assert!(sources_of(&dag, &key(2)).await.is_empty());
+
+    let mut tx = begin(&dag).await;
+    assert_eq!(tx.add_sources(&key(1), &first).await.expect("an add"), 0);
+    let more = BTreeSet::from([source("Up/Stream", 4), source("up/stream", 5)]);
+    assert_eq!(tx.add_sources(&key(1), &more).await.expect("an add"), 1);
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        sources_of(&dag, &key(1)).await,
+        BTreeSet::from([
+            source("up/stream", 3),
+            source("up/stream", 4),
+            source("up/stream", 5),
+        ])
+    );
+}
+
+/// `add_sources` of a key with no row is `NotFound`, and of a stub `Invalid`; neither writes
+/// anything and the transaction goes on.
+pub async fn sources_need_a_full_row<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(1)), [blocked_by(key(2))])]).await;
+    let pairs = BTreeSet::from([source("up/stream", 3)]);
+    let mut tx = begin(&dag).await;
+    assert_error(
+        tx.add_sources(&key(9), &pairs).await,
+        "not found",
+        is_not_found,
+    );
+    assert_error(tx.add_sources(&key(2), &pairs).await, "invalid", is_invalid);
+    assert_eq!(tx.add_sources(&key(1), &pairs).await.expect("an add"), 1);
+    tx.commit().await.expect("commit");
+    assert!(sources_of(&dag, &key(9)).await.is_empty());
+    assert!(sources_of(&dag, &key(2)).await.is_empty());
+    assert_eq!(sources_of(&dag, &key(1)).await, pairs);
+}
+
+/// A demoted row that an edge points at keeps its pairs as a stub. The row's deletion, as a
+/// stub no edge points at any more or by a demotion nobody points at, deletes them.
+pub async fn sources_survive_a_demotion_and_go_with_the_row<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(
+        &dag,
+        [
+            insert(full_row(key(1)), []),
+            insert(full_row(key(2)), [blocked_by(key(1))]),
+            insert(full_row(key(3)), []),
+        ],
+    )
+    .await;
+    let pairs = BTreeSet::from([source("up/stream", 7)]);
+    let mut tx = begin(&dag).await;
+    for row in [1, 3] {
+        tx.add_sources(&key(row), &pairs).await.expect("an add");
+    }
+    tx.commit().await.expect("commit");
+
+    let demote = |issue| {
+        ItemWrite::new(
+            key(issue),
+            RowWrite::Demote {
+                state: ItemState::Closed,
+            },
+            Some(RowVersion::FIRST),
+        )
+    };
+    seed(&dag, [demote(1)]).await;
+    assert_eq!(stored(&dag, &key(1)).await.item.row.depth, Depth::Stub);
+    assert_eq!(sources_of(&dag, &key(1)).await, pairs);
+
+    // #2 no longer points at the stub, so it goes, with its pairs.
+    let written = seed(
+        &dag,
+        [
+            ItemWrite::new(key(2), RowWrite::Unchanged, Some(RowVersion::FIRST))
+                .with_edges(BTreeSet::new()),
+        ],
+    )
+    .await
+    .remove(0);
+    assert_eq!(written.deleted, BTreeSet::from([key(1)]));
+    assert!(sources_of(&dag, &key(1)).await.is_empty());
+
+    // Nobody points at #3, so its demotion deletes it, with its pairs.
+    let written = seed(&dag, [demote(3)]).await.remove(0);
+    assert_eq!(written.version, None);
+    assert!(sources_of(&dag, &key(3)).await.is_empty());
+
+    // A row inserted again under the key starts with no pairs.
+    seed(&dag, [insert(full_row(key(3)), [])]).await;
+    assert!(sources_of(&dag, &key(3)).await.is_empty());
+}
+
+/// A transaction dropped without commit leaves no pairs.
+pub async fn dropped_transaction_leaves_no_sources<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(1)), [])]).await;
+    {
+        let mut tx = begin(&dag).await;
+        tx.add_sources(&key(1), &BTreeSet::from([source("up/stream", 3)]))
+            .await
+            .expect("an add");
+    }
+    assert!(sources_of(&dag, &key(1)).await.is_empty());
 }

@@ -101,7 +101,16 @@ fn tracker(responder: &Responder) -> GitHubTracker<FixedTokens> {
             .unwrap()
             .with_retry(single_attempt()),
     };
-    GitHubTracker::new("acme", "widgets", FixedTokens, clients)
+    mintswarm_core::tracker::handles::github_tracker(
+        "acme",
+        "widgets",
+        FixedTokens,
+        clients,
+        &mintswarm_core::tracker::sources::ResolvedSources::fixture(
+            mintswarm_domain::source_ref::SourceRefs::empty(),
+        ),
+    )
+    .expect("a tracker")
 }
 
 fn effort() -> FieldRef {

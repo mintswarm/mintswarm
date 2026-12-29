@@ -576,7 +576,8 @@ impl PgJobQueue {
     /// `20261227152515_runner_directives`, the `app_grants` and `app_grant_epoch` tables of
     /// `20261228000051_app_grants`, the `item_drafts` and `steer_messages` tables of
     /// `20261228033110_item_drafts_and_steer_messages`, the `trust_permissions` table of
-    /// `20261228213343_trust_permissions`, the escalation on a pull request that
+    /// `20261228213343_trust_permissions`, the `item_sources` table of
+    /// `20261228235511_item_sources`, the escalation on a pull request that
     /// `20261229010411_pull_escalations` admits without a work item, the jobs' statuses stored by
     /// their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and

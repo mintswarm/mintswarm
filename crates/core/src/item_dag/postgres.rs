@@ -36,17 +36,20 @@ use mintswarm_proto::watch::v1::WatchEvent;
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 
+use super::sources::SourceItem;
 use super::sql;
 use super::{
     ActiveItem, ItemDag, ItemQuery, ItemSelect, ItemWrite, Listed, ListedItem, ListedPull,
     LockedItems, NodeRef, ProjectQuery, ProjectView, PullQuery, PullStamp, PullWrite, StoredItem,
     StoredPull, TrackedItems, TrackedItemsError, Written, check, check_against, check_pull,
-    issue_bigint, number_bigint, open_blockers_of, unread_integer, with_edges, written_pull,
+    check_sources, check_sources_depth, issue_bigint, number_bigint, open_blockers_of,
+    unread_integer, with_edges, written_pull,
 };
 use crate::queue::{
     LimitedClient, LockBounds, LockReport, LockedTx, Snapshot, StatementError, tx_error,
 };
 use crate::store::RowVersion;
+use crate::trust_permissions::{permission_name, permission_named};
 use crate::watch::PgWatchLogError;
 use crate::watch::postgres::append_locked;
 
@@ -214,6 +217,13 @@ fn stored_item(
         msw_state_since: get(row, 19)?,
         waiting_since: get(row, 21)?,
         judged_with: get(row, 13)?,
+        admitted_permission: get::<Option<&str>>(row, 24)?
+            .map(|name| {
+                permission_named(name).ok_or_else(|| {
+                    TrackedItemsError::OutOfRange(format!("admitted_permission {name}"))
+                })
+            })
+            .transpose()?,
         reconciled_at: get(row, 14)?,
         version: RowVersion(get(row, 15)?),
     })
@@ -534,7 +544,7 @@ async fn read_list(
     };
     let issues = rows
         .iter()
-        .map(|row| get(row, 24))
+        .map(|row| get(row, 25))
         .collect::<Result<Vec<i64>, _>>()?;
     let mut outgoing = page_edges(
         client,
@@ -845,6 +855,7 @@ impl<'a> PgTrackedItems<'a> {
         let msw_state_mark = write.bookkeeping.msw_state_since.as_str();
         let waiting_mark = write.bookkeeping.waiting_since.as_str();
         let judged_with = &write.bookkeeping.judged_with;
+        let admitted_permission = write.bookkeeping.admitted_permission.map(permission_name);
 
         let mut version = match &write.row {
             RowWrite::Insert(row) => {
@@ -878,6 +889,7 @@ impl<'a> PgTrackedItems<'a> {
                             &p.closed_at,
                             &msw_state_mark,
                             &waiting_mark,
+                            &admitted_permission,
                         ],
                     )
                     .await?;
@@ -926,6 +938,7 @@ impl<'a> PgTrackedItems<'a> {
                                 &p.closed_at,
                                 &msw_state_mark,
                                 &waiting_mark,
+                                &admitted_permission,
                                 &expected.0,
                             ],
                         )
@@ -941,7 +954,14 @@ impl<'a> PgTrackedItems<'a> {
                         };
                         tx.query(
                             statement,
-                            &[&project, &repository, &issue, &expected.0, judged_with],
+                            &[
+                                &project,
+                                &repository,
+                                &issue,
+                                &expected.0,
+                                judged_with,
+                                &admitted_permission,
+                            ],
                         )
                         .await?
                     }
@@ -1133,6 +1153,56 @@ impl<'a> PgTrackedItems<'a> {
         Ok(!rows.is_empty())
     }
 
+    async fn add_sources_in(
+        &self,
+        key: &ItemKey,
+        sources: &BTreeSet<SourceItem>,
+    ) -> Result<u64, TrackedItemsError> {
+        check_sources(key, sources)?;
+        let project = key.project().0.as_str();
+        let repository = key.repository();
+        let issue = issue_bigint(key)?;
+        let current = self
+            .tx
+            .query_opt(sql::CURRENT, &[&project, &repository, &issue])
+            .await?
+            .ok_or(TrackedItemsError::NotFound)?;
+        check_sources_depth(named(
+            Depth::ALL,
+            Depth::as_str,
+            get(&current, 0)?,
+            "depth",
+        )?)?;
+        let repositories: Vec<&str> = sources.iter().map(SourceItem::repository).collect();
+        let issues = sources
+            .iter()
+            .map(|source| number_bigint("source issue", source.issue().0))
+            .collect::<Result<Vec<i64>, _>>()?;
+        let rows = self
+            .tx
+            .query(
+                sql::INSERT_SOURCES,
+                &[&project, &repository, &issue, &repositories, &issues],
+            )
+            .await?;
+        Ok(u64::try_from(rows.len()).unwrap_or(u64::MAX))
+    }
+
+    async fn sources_in(&self, key: &ItemKey) -> Result<BTreeSet<SourceItem>, TrackedItemsError> {
+        let project = key.project().0.as_str();
+        let repository = key.repository();
+        let issue = issue_bigint(key)?;
+        self.tx
+            .query(sql::SOURCES_OF, &[&project, &repository, &issue])
+            .await?
+            .iter()
+            .map(|row| {
+                let repository: String = get(row, 0)?;
+                Ok(SourceItem::new(&repository, issue_number(get(row, 1)?)?))
+            })
+            .collect()
+    }
+
     /// Deletes the outgoing edges of the key `at` and gives their targets.
     async fn take_outgoing(
         &self,
@@ -1201,6 +1271,18 @@ impl TrackedItems for PgTrackedItems<'_> {
                 .map_err(watch_error)?;
         }
         Ok(())
+    }
+
+    async fn add_sources(
+        &mut self,
+        key: &ItemKey,
+        sources: &BTreeSet<SourceItem>,
+    ) -> Result<u64, TrackedItemsError> {
+        self.add_sources_in(key, sources).await
+    }
+
+    async fn sources(&mut self, key: &ItemKey) -> Result<BTreeSet<SourceItem>, TrackedItemsError> {
+        self.sources_in(key).await
     }
 }
 
@@ -1346,6 +1428,22 @@ impl TrackedItems for PgLockedItems {
         let result = PgTrackedItems::new(&self.tx)
             .append_events(events, at)
             .await;
+        self.noted(result)
+    }
+
+    async fn add_sources(
+        &mut self,
+        key: &ItemKey,
+        sources: &BTreeSet<SourceItem>,
+    ) -> Result<u64, TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx)
+            .add_sources(key, sources)
+            .await;
+        self.noted(result)
+    }
+
+    async fn sources(&mut self, key: &ItemKey) -> Result<BTreeSet<SourceItem>, TrackedItemsError> {
+        let result = PgTrackedItems::new(&self.tx).sources(key).await;
         self.noted(result)
     }
 }

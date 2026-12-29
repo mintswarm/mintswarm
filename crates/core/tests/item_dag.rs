@@ -101,6 +101,11 @@ async fn update_writes_bookkeeping_by_its_mark() {
 }
 
 #[tokio::test]
+async fn admitted_permission_is_kept_beside_judged_with_and_cleared_on_demotion() {
+    spec::admitted_permission_is_kept_beside_judged_with_and_cleared_on_demotion(memory).await;
+}
+
+#[tokio::test]
 async fn unchanged_write_stamps_the_row() {
     spec::unchanged_write_stamps_the_row(memory).await;
 }
@@ -128,6 +133,26 @@ async fn conflict_leaves_the_transaction_usable() {
 #[tokio::test]
 async fn dropped_transaction_leaves_nothing() {
     spec::dropped_transaction_leaves_nothing(memory).await;
+}
+
+#[tokio::test]
+async fn sources_add_once_and_read_back() {
+    spec::sources_add_once_and_read_back(memory).await;
+}
+
+#[tokio::test]
+async fn sources_need_a_full_row() {
+    spec::sources_need_a_full_row(memory).await;
+}
+
+#[tokio::test]
+async fn sources_survive_a_demotion_and_go_with_the_row() {
+    spec::sources_survive_a_demotion_and_go_with_the_row(memory).await;
+}
+
+#[tokio::test]
+async fn dropped_transaction_leaves_no_sources() {
+    spec::dropped_transaction_leaves_no_sources(memory).await;
 }
 
 #[tokio::test]

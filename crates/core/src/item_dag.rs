@@ -47,6 +47,13 @@
 //!   raising the pull row's version and stamping it. Only the project's tracker repository holds
 //!   full rows, so matching `head_item` on the written key's repository is exact.
 //!
+//! - **Item sources.** [`TrackedItems::add_sources`] adds the source items a full node row's
+//!   body names, as [`sources::named_sources`] gives them, to `mintswarm.item_sources`, and
+//!   [`TrackedItems::sources`] reads them back. Pairs are only added: one already held is
+//!   skipped, and none is removed by a later write. A demotion to a stub keeps them; the row's
+//!   deletion, by a demotion nobody points at or as a stub no edge points at any more, deletes
+//!   them, as the foreign key's `ON DELETE CASCADE` does.
+//!
 //! A conflict ([`TrackedItemsError::Conflict`], [`TrackedItemsError::NotFound`]) and a malformed
 //! write ([`TrackedItemsError::Invalid`], [`TrackedItemsError::OutOfRange`]) are found before
 //! anything is written, and leave the transaction usable. A database error poisons it: its
@@ -58,6 +65,9 @@
 
 mod memory;
 pub(crate) mod postgres;
+pub mod sources;
+#[cfg(test)]
+mod sources_test;
 pub(crate) mod sql;
 pub mod sweep;
 pub mod trigger;
@@ -73,10 +83,12 @@ use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullRow, PullRowWrite
 use mintswarm_domain::item_dag::{
     Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, NodeKind, RowWrite, TrackedItem,
 };
+use mintswarm_domain::tracker::RepoRole;
 use mintswarm_proto::watch::v1::WatchEvent;
 
 use crate::queue::{TxError, TxFailure, Unanswered};
 use crate::store::RowVersion;
+use sources::SourceItem;
 
 pub use memory::{MemoryItemDag, MemoryLockedItems};
 pub use postgres::{PgItemDag, PgLockedItems};
@@ -89,9 +101,13 @@ pub struct StoredItem {
     pub item: TrackedItem,
     /// The row's version.
     pub version: RowVersion,
-    /// The work-branch commit `tracker.ingest` and `tracker.kinds` were read at; `None` on a
-    /// stub.
+    /// The settings commit the intake trust and the issue kinds were read at; `None` on a stub.
     pub judged_with: Option<String>,
+    /// The role of the setter whose trusted label made the issue eligible by the trust
+    /// permission at the judgement `judged_with` records; `None` when the author list or one of
+    /// mintswarm's own Apps made it eligible, when that judgement admitted no one by
+    /// permission, and on a stub.
+    pub admitted_permission: Option<RepoRole>,
     /// Since when the row has been inadmissible while admitted (D3).
     pub inadmissible_since: Option<SystemTime>,
     /// Since when the row's `msw-state` has held its value; `None` on a stub.
@@ -128,13 +144,16 @@ impl Mark {
 }
 
 /// The bookkeeping a write gives beside the row. An `Insert` or `Update` writes `judged_with`
-/// and applies the three marks, an `Unchanged` write writes `judged_with` and keeps every mark
-/// whatever it says, and a demotion to a stub clears all of them, as a stub the store creates
-/// holds none.
+/// and `admitted_permission` and applies the three marks, an `Unchanged` write writes
+/// `judged_with` and `admitted_permission` and keeps every mark whatever it says, and a demotion
+/// to a stub clears all of them, as a stub the store creates holds none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bookkeeping {
-    /// The work-branch commit the row was judged with, written as given.
+    /// The settings commit the row was judged with, written as given.
     pub judged_with: Option<String>,
+    /// The role that admitted the row by the trust permission, written as given beside
+    /// `judged_with`.
+    pub admitted_permission: Option<RepoRole>,
     /// How an `Insert` or `Update` changes `inadmissible_since`.
     pub inadmissible_since: Mark,
     /// How an `Insert` or `Update` changes `msw_state_since`.
@@ -727,6 +746,22 @@ pub trait TrackedItems: Send {
         events: Vec<WatchEvent>,
         at: SystemTime,
     ) -> impl Future<Output = Result<(), TrackedItemsError>> + Send;
+
+    /// Adds `sources` as source items the full row of `key` names, and gives how many pairs it
+    /// added: a pair already held is skipped. A key with no row is
+    /// [`TrackedItemsError::NotFound`] and a stub is [`TrackedItemsError::Invalid`], both found
+    /// before anything is written.
+    fn add_sources(
+        &mut self,
+        key: &ItemKey,
+        sources: &BTreeSet<SourceItem>,
+    ) -> impl Future<Output = Result<u64, TrackedItemsError>> + Send;
+
+    /// The source items recorded for the row of `key`; empty when it has none, or no row.
+    fn sources(
+        &mut self,
+        key: &ItemKey,
+    ) -> impl Future<Output = Result<BTreeSet<SourceItem>, TrackedItemsError>> + Send;
 }
 
 /// A locked transaction of an [`ItemDag`]. Dropping it without [`commit`](Self::commit) rolls
@@ -957,6 +992,27 @@ fn check_against(write: &ItemWrite, stored: Depth) -> Result<(), TrackedItemsErr
     }
 }
 
+/// Checks the numbers of an [`TrackedItems::add_sources`] call before anything is read: the
+/// key's and every source's issue fit a `bigint` ([`TrackedItemsError::OutOfRange`]).
+fn check_sources(key: &ItemKey, sources: &BTreeSet<SourceItem>) -> Result<(), TrackedItemsError> {
+    issue_bigint(key)?;
+    for source in sources {
+        number_bigint("source issue", source.issue().0)?;
+    }
+    Ok(())
+}
+
+/// The depth a stored row needs for [`TrackedItems::add_sources`]: a stub is
+/// [`TrackedItemsError::Invalid`].
+fn check_sources_depth(depth: Depth) -> Result<(), TrackedItemsError> {
+    match depth {
+        Depth::Full => Ok(()),
+        Depth::Stub => Err(TrackedItemsError::Invalid(
+            "only a full row names source items".to_owned(),
+        )),
+    }
+}
+
 /// The row an `Insert` or `Update` of a pull row writes.
 fn written_pull(write: &PullWrite) -> Option<&PullRow> {
     match &write.row {
@@ -1184,6 +1240,7 @@ mod tests {
             item: with_edges(row, [], []),
             version: RowVersion::FIRST,
             judged_with: None,
+            admitted_permission: None,
             inadmissible_since: None,
             msw_state_since: None,
             waiting_since: Some(at(1)),

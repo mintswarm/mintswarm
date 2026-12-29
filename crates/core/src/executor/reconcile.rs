@@ -9,7 +9,9 @@
 //!    as transient, waiting at least [`TRANSIENT_RETRY_MIN`], before any read or write, so a
 //!    project is never judged without them (D4).
 //! 2. **Reads, outside any lock.** For a number in the project's repository: the issue itself,
-//!    without its comments, then who set the trusted labels it carries, its blockers and its
+//!    without its comments, then who set the trusted labels it carries and, when the intake
+//!    trust lists no authors, their permissions on the tracker through the
+//!    [`TrustRule`](crate::trust_permissions::TrustRule), its blockers and its
 //!    parent, and the parent's state when the DAG has no row for it. An issue the tracker does not find is `gone`. When a
 //!    `tracker.state` or `tracker.short_title` role is in field mode and the row is predicted
 //!    full, by the same judge the write uses over the lock-free rows, the field-mode roles are
@@ -36,6 +38,12 @@
 //! A full row the write inserts or promotes links the pull rows whose head branch names it,
 //! and a demotion clears those links: the DAG store does both inside the row write. The pull
 //! rows themselves are written by the `reconcile_pull` handler in [`pull`].
+//!
+//! Built [`Reconcile::with_sources`], a full row's write also records the source items its body
+//! names ([`sources::named_sources`]) with [`TrackedItems::add_sources`], after the row write
+//! and before the events, so the pairs commit or roll back with the row. Pairs are only added:
+//! a later body that names no source leaves them, and stubs, gone and foreign reads record
+//! none.
 //!
 //! A run that finds nothing changed only stamps the row's `reconciled_at` and enqueues no
 //! `replan`. Built [`Reconcile::with_priority_reads`], every run for a number in the project's
@@ -65,10 +73,11 @@ use mintswarm_domain::item_dag::{
 };
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::retry::Failure;
+use mintswarm_domain::source_ref::RepoLocator;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
     Collaborators, Dependency, Direction, Issue, Issues, LabelHistory, LabelSetters, Links, Login,
-    ParentIssue,
+    ParentIssue, RepoRole,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -82,6 +91,7 @@ use serde_json::{Value, json};
 
 use super::{Done, HandlerFuture, PlaneJobHandler, priority_read};
 use crate::item_dag::postgres::PgTrackedItems;
+use crate::item_dag::sources::{self, ProjectSources, SourceItem};
 use crate::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, Mark, PgItemDag, StoredItem, TrackedItems, TrackedItemsError,
 };
@@ -234,6 +244,7 @@ pub struct Reconcile<R> {
     admission: ProjectAdmission,
     senders: ProjectSenders,
     repositories: Arc<HashMap<ProjectId, String>>,
+    sources: Arc<HashMap<ProjectId, ProjectSources>>,
     priority_reads: bool,
 }
 
@@ -257,6 +268,7 @@ impl<R> Clone for Reconcile<R> {
             admission: self.admission.clone(),
             senders: self.senders.clone(),
             repositories: Arc::clone(&self.repositories),
+            sources: Arc::clone(&self.sources),
             priority_reads: self.priority_reads,
         }
     }
@@ -289,8 +301,28 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             admission,
             senders,
             repositories: Arc::new(repositories),
+            sources: Arc::new(HashMap::new()),
             priority_reads: false,
         }
+    }
+
+    /// The handler that also records, in the write of each full row, the source items its body
+    /// names among each project's `sources` ([`sources::named_sources`]). Without it a run
+    /// records none.
+    pub fn with_sources(mut self, sources: HashMap<ProjectId, ProjectSources>) -> Self {
+        self.sources = Arc::new(sources);
+        self
+    }
+
+    /// The source items `issue`'s body names, as an item of the project's repository `own`.
+    fn named(&self, project: &ProjectId, own: &str, issue: &Issue) -> BTreeSet<SourceItem> {
+        let Some(project_sources) = self.sources.get(project) else {
+            return BTreeSet::new();
+        };
+        let Ok(landing) = RepoLocator::parse(own) else {
+            return BTreeSet::new();
+        };
+        sources::named_sources(&issue.body, &landing, project_sources)
     }
 
     /// The handler that also marks each number of the project's repository it reconciles,
@@ -364,7 +396,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             }
             Err(error) => return Err(failure(&error)),
         };
-        let carried = settings.trust.carried(&issue.labels);
+        let rule = settings.rule(self.senders.roles(own));
+        let carried = rule.carried(&issue.labels);
         let setters = if carried.is_empty() {
             LabelSetters::default()
         } else {
@@ -373,7 +406,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 .await
                 .map_err(|error| failure(&error))?
         };
-        let trusted = settings.trust.eligible(&issue.labels, &setters) == Eligibility::Trusted;
+        let judgement = rule.judge_now(&issue.labels, &setters).await;
+        let trusted = judgement.eligibility == Eligibility::Trusted;
+        let admitted_by = judgement.admitted_by;
         let blockers = self
             .reads
             .read_blockers(own, settings, key.issue().clone())
@@ -446,6 +481,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         Ok(Read::Full(Box::new(FullRead {
             issue,
             trusted,
+            admitted_by,
             blockers,
             parent,
             parent_state,
@@ -500,6 +536,11 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         let current = items.item(key).await?;
         let mut stub_states = BTreeMap::new();
         let mut foreign = Vec::new();
+        let admitted_by = match &read {
+            Read::Full(full) => full.admitted_by,
+            Read::Gone | Read::Foreign(_) => None,
+        };
+        let mut named = BTreeSet::new();
         let observed = match read {
             Read::Full(full) => {
                 let parent_key = full
@@ -531,6 +572,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     !field_names(settings).is_empty(),
                     full.fields.as_ref(),
                 )?;
+                if judged.full {
+                    named = self.named(key.project(), own, &full.issue);
+                }
                 for dependency in &full.blockers {
                     let blocker = dependency_key(key.project(), dependency);
                     let state = ItemState::from_open(dependency.open);
@@ -577,8 +621,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     .unwrap_or_default();
             if let Some(stored) = &current {
                 let mark = mark(&stored.item.row, &change.row);
-                let judged_with =
-                    full_after(stored, &change.row).then(|| settings.commit.0.clone());
+                let full = full_after(stored, &change.row);
+                let judged_with = full.then(|| settings.settings_commit.0.clone());
+                let admitted_permission = full.then_some(admitted_by).flatten();
                 let write = ItemWrite {
                     key: key.clone(),
                     row: change.row.clone(),
@@ -587,12 +632,16 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     stub_states,
                     bookkeeping: Bookkeeping {
                         judged_with,
+                        admitted_permission,
                         inadmissible_since: mark,
                         msw_state_since,
                         waiting_since,
                     },
                 };
                 let written = items.write(write).await?;
+                if !named.is_empty() {
+                    items.add_sources(key, &named).await?;
+                }
                 changes.item_written(key, Some(stored.version), &written);
                 targets.add(key, change.causes);
                 let before = stored.item.row.state;
@@ -630,12 +679,16 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 write.edges = change.edges.clone();
                 write.stub_states = stub_states;
                 write.bookkeeping = Bookkeeping {
-                    judged_with: Some(settings.commit.0.clone()),
+                    judged_with: Some(settings.settings_commit.0.clone()),
+                    admitted_permission: admitted_by,
                     inadmissible_since: Mark::Keep,
                     msw_state_since,
                     waiting_since,
                 };
                 let written = items.write(write).await?;
+                if !named.is_empty() {
+                    items.add_sources(key, &named).await?;
+                }
                 changes.item_written(key, None, &written);
                 targets.add(key, change.causes);
                 if let Some(parent) = change.edges.as_ref().and_then(parent_of)
@@ -716,6 +769,8 @@ struct FullRead {
     issue: Issue,
     /// Whether it passes intake trust, by who set its trusted labels.
     trusted: bool,
+    /// The role of the setter that made it eligible by the trust permission, if one did.
+    admitted_by: Option<RepoRole>,
     blockers: Vec<Dependency>,
     parent: Option<ParentIssue>,
     /// The parent's state, read when the DAG held no row for it.

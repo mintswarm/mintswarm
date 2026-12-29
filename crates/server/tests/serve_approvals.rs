@@ -24,7 +24,7 @@ use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::{
     AWAITING_APPROVAL, AWAITING_MERGE, Action, ActionTable, ActionTrust, PLAN_APPROVED, People,
-    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
+    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
@@ -38,6 +38,7 @@ use mintswarm_core::state_sync::store::MemoryCheckpoints;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeWrite};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
     AdmissionSettings, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, ProjectAdmission,
     ProjectSenders, Retention, Senders, WatchLog,
@@ -47,6 +48,7 @@ use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::queue::Retries;
 use mintswarm_domain::records::Json;
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CombinedStatus, Comment, Issue, IssueType, Kinds,
     Login, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
@@ -138,6 +140,7 @@ fn admission_settings() -> AdmissionSettings {
             authors: vec![login(MAINTAINER)],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {
@@ -172,7 +175,8 @@ fn admission_settings() -> AdmissionSettings {
             ),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         short_title: None,
     }
 }
@@ -399,6 +403,7 @@ impl ProjectBuilder for FakeBuilder {
         &self,
         _: &str,
         _: &AdmissionSettings,
+        _: &ResolvedSources,
     ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
         Ok(Built {
             tracker: Arc::clone(&self.fake),
@@ -515,6 +520,11 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
+            senders: ProjectSenders::default(),
+            sources: HashMap::from([(
+                project(),
+                Ok(ResolvedSources::fixture(SourceRefs::empty())),
+            )]),
             repositories: HashMap::from([(
                 project(),
                 Tracked {

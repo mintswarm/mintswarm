@@ -14,20 +14,21 @@ use std::time::{Duration, SystemTime};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
-use mintswarm_config::load_plane_config;
+use mintswarm_config::{TrustPermission, load_plane_config};
 use mintswarm_core::app_keys::AppKeyError;
 use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::plane::Readiness;
 use mintswarm_core::projects::ProjectRoutes;
+use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::project::record;
 use mintswarm_core::tracker::github::GitHubTracker;
 use mintswarm_core::watch::{
     AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned,
-    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog,
+    Retention, Senders, SettingsMarks, StoreFailure, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::{AppRole, ProjectRecord};
-use mintswarm_domain::tracker::Login;
+use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{LabelWrites, Permissions, TokenClient, TokenError};
 use mintswarm_proto::watch::v1::ActorClass;
@@ -339,6 +340,15 @@ async fn routed_plane<S: WatchLog + 'static>(
     project_routes: ProjectRoutes,
     senders: Senders,
 ) -> Plane {
+    senders_plane(store, limits, ProjectSenders::new(senders, project_routes)).await
+}
+
+/// [`plane`], routing and classing deliveries with `senders`.
+async fn senders_plane<S: WatchLog + 'static>(
+    store: Arc<S>,
+    limits: Limits,
+    senders: ProjectSenders,
+) -> Plane {
     let (receiver, deliveries) = Receiver::channel(secret(), limits);
     let webhook_listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -353,7 +363,7 @@ async fn routed_plane<S: WatchLog + 'static>(
     let reports = Reports::default();
     let host = tokio::spawn(host(
         store,
-        ProjectSenders::new(senders, project_routes),
+        senders,
         deliveries,
         ApiListener::watch_only(api_listener),
         retention(),
@@ -820,8 +830,10 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
     let mut loops = spawn_trust(
         &closed_api_base(),
         &projects,
+        &[("mintswarm-dev-keeper".to_owned(), AppRole::Keeper)],
         &senders,
         &ProjectAdmission::default(),
+        &SettingsMarks::default(),
         &tokio::sync::mpsc::unbounded_channel().0,
         &keeper.tokens,
         &keeper.bot,
@@ -1015,6 +1027,86 @@ async fn a_delivery_from_either_self_login_is_classed_self() {
         assert_eq!(actor.login, login);
         assert_eq!(actor.class(), ActorClass::Self_, "{login}");
     }
+}
+
+#[tokio::test]
+async fn a_delivery_whose_lookup_a_stop_cuts_is_stored_and_not_undrained() {
+    let widgets = project("widgets");
+    let records = [widgets.clone()];
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .delayed(Duration::from_secs(60));
+    let senders = ProjectSenders::new(
+        Senders::default(),
+        ProjectRoutes::new(&records).expect("one project"),
+    )
+    .with_permissions(source.shared(), &records);
+    senders.set(
+        widgets.id(),
+        &mintswarm_config::Trust::default(),
+        TrustPermission::Write,
+    );
+    let limits = Limits {
+        read_timeout: Duration::from_millis(1500),
+        ..Limits::default()
+    };
+    let store = Arc::new(MemoryWatchLog::new());
+    let plane = senders_plane(Arc::clone(&store), limits, senders).await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "action": "opened",
+        "sender": { "login": "writer", "type": "User" },
+        "repository": { "full_name": "acme/widgets" },
+    }))
+    .expect("the body serialises");
+    let signed = signature(&body);
+    assert_eq!(
+        post_body(
+            plane.webhook,
+            "/github/webhook/keeper",
+            "d-1",
+            &body,
+            &signed
+        )
+        .await,
+        202
+    );
+    timeout(Duration::from_secs(5), async {
+        while source.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the lookup starts");
+    plane.receiver.close_queue();
+    timeout(limits.stop_deadline() + Duration::from_secs(1), plane.host)
+        .await
+        .expect("the host ends by the stop's deadline")
+        .expect("the host task completes")
+        .expect("the host stops cleanly");
+    assert!(undrained(&plane.reports).is_empty(), "nothing is undrained");
+    let page = store
+        .read_after(
+            None,
+            &Filter::new(WatchFilter {
+                kinds: vec![WEBHOOK_KIND.to_owned()],
+                ..WatchFilter::default()
+            })
+            .expect("a filter"),
+            10,
+            false,
+        )
+        .await
+        .expect("the store reads");
+    let classes: Vec<ActorClass> = page
+        .events
+        .iter()
+        .map(|event| event.actor.as_ref().expect("an actor").class())
+        .collect();
+    assert_eq!(
+        classes,
+        [ActorClass::Person],
+        "stored with the sender unknown"
+    );
 }
 
 /// A signed `issues` delivery body on `repository`.

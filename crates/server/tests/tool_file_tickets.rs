@@ -19,6 +19,7 @@ use std::time::Duration;
 use mintswarm_config::test_fixtures::REPO_CONFIG;
 use mintswarm_core::mint::MintSource;
 use mintswarm_github::RetryPolicy;
+use mintswarm_server::records::RecordArgs;
 use mintswarm_server::tool::file_tickets::{self, FAILED, PARTIAL, REFUSED, Request};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -484,6 +485,10 @@ fn request(home: &Home, artefact: Option<u64>) -> Request {
     std::fs::write(&setup, setup_text()).unwrap();
     Request {
         repo: REPO.to_owned(),
+        records: RecordArgs {
+            config: None,
+            project_setup: Some(setup.clone()),
+        },
         setup,
         base: BASE.to_owned(),
         issue: PARENT,

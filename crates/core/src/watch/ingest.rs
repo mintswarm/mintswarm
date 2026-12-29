@@ -16,6 +16,10 @@
 //! A hand-off set with [`Ingest::with_hand_off`] is given each delivery of a routed project once
 //! it is stored or found a duplicate, with the normalised event and its raw payload.
 //!
+//! A settings-push hook set with [`Ingest::with_settings_pushes`] is given each `push` delivery of
+//! a routed project the same way, after every other hook, with the normalised event; `serve`
+//! marks the project's trust loop for a re-read when the push moved its settings location.
+//!
 //! An installation hook set with [`Ingest::with_installation_changes`] is awaited for each
 //! stored or duplicate delivery that [`installation_change`] reads as an installation's
 //! permission or repository change (R14), routed or not, with the installation's id.
@@ -54,7 +58,9 @@ use tokio::time::Instant;
 use super::membership::{MembershipChange, membership_change};
 use super::service::advance;
 use super::store::{AppendOutcome, StoreFailure, WatchLog};
-use super::{Cursor, Normalised, ProjectSenders, WatchError, chain, item_availability, normalise};
+use super::{
+    Cursor, Normalised, ProjectSenders, StopMark, WatchError, chain, item_availability, normalise,
+};
 use crate::projects::Route;
 
 /// How long [`Ingest::ingest`] waits between two tries of an append that failed with a
@@ -191,8 +197,8 @@ pub fn installation_change(event: &str, payload: &serde_json::Value) -> Option<u
 }
 
 /// Ingest over the store `S`: the store, the head watch the watch service wakes on, how
-/// senders are classed, per project, the hand-off, the installation hook, the revocation hook
-/// and the membership hook, if any.
+/// senders are classed, per project, the hand-off, the installation hook, the revocation hook,
+/// the membership hook and the settings-push hook, if any.
 pub struct Ingest<S> {
     store: Arc<S>,
     head: Arc<watch::Sender<Option<Cursor>>>,
@@ -201,6 +207,9 @@ pub struct Ingest<S> {
     installation_changes: Option<InstallationChanges>,
     authorisation_revoked: Option<AuthorisationRevoked>,
     membership_changes: Option<MembershipChanged>,
+    settings_pushes: Option<HandOff>,
+    /// The mark a stop sets with its drain deadline, which cuts the permission lookups in flight.
+    stop: Option<StopMark>,
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
@@ -216,6 +225,8 @@ impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
                 &self.authorisation_revoked.is_some(),
             )
             .field("membership_changes", &self.membership_changes.is_some())
+            .field("settings_pushes", &self.settings_pushes.is_some())
+            .field("stop", &self.stop)
             .finish()
     }
 }
@@ -236,7 +247,26 @@ impl<S: WatchLog> Ingest<S> {
             installation_changes: None,
             authorisation_revoked: None,
             membership_changes: None,
+            settings_pushes: None,
+            stop: None,
         }
+    }
+
+    /// The ingest whose permission lookups end at the deadline `stop` is marked with once a
+    /// stop begins, even those already in flight ([`ProjectSenders::look_up`]).
+    #[must_use]
+    pub fn with_stop(mut self, stop: StopMark) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    /// The ingest handing each `push` delivery of a routed project to `hook`, once it is appended
+    /// or found a duplicate and every other hook has run: never for an unrouted delivery or one
+    /// that was not stored.
+    #[must_use]
+    pub fn with_settings_pushes(mut self, hook: HandOff) -> Self {
+        self.settings_pushes = Some(hook);
+        self
     }
 
     /// The ingest awaiting `hook` with the change for each stored or duplicate delivery to the
@@ -275,7 +305,9 @@ impl<S: WatchLog> Ingest<S> {
 
     /// Stores the delivery `delivery` of `event` with the verified raw `body`, received at `at`.
     ///
-    /// It normalises once, then resolves the event's repository through the senders' routes: an
+    /// It reads the permissions its senders' classes wait on ([`ProjectSenders::look_up`]),
+    /// within [`LOOKUP_BUDGET`](super::LOOKUP_BUDGET), each racing `deadline` and the stop's mark
+    /// ([`Ingest::with_stop`]) and unknown when it loses, normalises once, then resolves the event's repository through the senders' routes: an
     /// unknown one gives [`IngestError::Unrouted`] and stores nothing, and an empty or resolved
     /// one goes on to the append. It appends, retrying a [`StoreFailure::Retry`] or
     /// [`StoreFailure::Unanswered`] error every [`APPEND_RETRY_INTERVAL`] for up to
@@ -326,8 +358,12 @@ impl<S: WatchLog> Ingest<S> {
         at: SystemTime,
         deadline: Option<Instant>,
     ) -> Result<AppendOutcome, IngestError<S::Error>> {
+        let classes = self
+            .senders
+            .look_up(event, &body, deadline, self.stop.as_ref())
+            .await;
         let normalised =
-            normalise(delivery, event, body, &self.senders).map_err(IngestError::Payload)?;
+            normalise(delivery, event, body, &classes).map_err(IngestError::Payload)?;
         let repository = normalised
             .event
             .subject
@@ -369,6 +405,11 @@ impl<S: WatchLog> Ingest<S> {
                             .await;
                         self.membership_changed(event, &normalised.payload, deadline)
                             .await;
+                    }
+                    if event == "push"
+                        && let (Some(hook), Some(project)) = (&self.settings_pushes, &project)
+                    {
+                        hook(project, &normalised);
                     }
                     return Ok(outcome);
                 }

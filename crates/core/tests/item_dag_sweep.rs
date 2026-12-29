@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
+    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::item_dag::sweep::compare::{
     Batch, Choice, Comparison, Jobs, ListedIssue, Rule, UNREAD_LIMIT, compare,
@@ -18,6 +18,9 @@ use mintswarm_core::item_dag::sweep::{
     sweep_key,
 };
 use mintswarm_core::projects::ProjectRoutes;
+use mintswarm_core::testing::permissions::FakePermissions;
+use mintswarm_core::testing::project::record;
+use mintswarm_core::trust_permissions::{Roles, TrackerRoles};
 use mintswarm_core::watch::{AdmissionSettings, ProjectSenders, Senders};
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
@@ -27,7 +30,7 @@ use mintswarm_domain::item_dag::{
 };
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
-    Dependency, Issue, IssueType, Kinds, LabelSetter, LabelSetters, Login, SetBy,
+    Dependency, Issue, IssueType, Kinds, LabelSetter, LabelSetters, Login, RepoRole, SetBy,
 };
 use mintswarm_github::{IssueBlockers, IssueDetails, IssueFilter, IssueQuery, IssueState};
 use serde_json::json;
@@ -210,6 +213,8 @@ struct Sweep {
     /// Who set the trusted label of each open issue, as far as the batch shows it.
     setters: BTreeMap<IssueNumber, LabelSetters>,
     rows: BTreeMap<IssueNumber, TrackedItem>,
+    /// The roles of the setters, read before the batch.
+    roles: Roles,
     complete: bool,
     evaluates: bool,
     since: Option<&'static str>,
@@ -220,11 +225,13 @@ impl Sweep {
         Self {
             settings: AdmissionSettings {
                 trust: trust(),
+                permission: TrustPermission::Off,
                 kinds: Kinds::issue_types([]),
                 grace: Duration::from_secs(600),
                 state: Some(state(StatusMode::IssueStatus)),
                 actions: ActionTable::default(),
-                commit: RevId("c".repeat(40)),
+                settings_commit: RevId("c".repeat(40)),
+                definitions_commit: RevId("c".repeat(40)),
                 short_title: None,
                 components: None,
                 component_names: BTreeSet::new(),
@@ -233,6 +240,7 @@ impl Sweep {
             blockers: IssueBlockers::new(),
             setters: BTreeMap::new(),
             rows: BTreeMap::new(),
+            roles: Roles::default(),
             complete: true,
             evaluates: true,
             since: Some(SINCE),
@@ -343,11 +351,14 @@ impl Sweep {
             Senders::new(&Trust::default(), vec![Login(BEE.to_owned())]),
             ProjectRoutes::default(),
         );
+        let rule = self.settings.rule(None);
         compare(&Batch {
             project: &ProjectId(PROJECT.to_owned()),
             repository: REPO,
             settings: &self.settings,
             senders: &senders,
+            rule: &rule,
+            roles: &self.roles,
             evaluates: self.evaluates,
             listed: &self.listed,
             complete: self.complete,
@@ -868,6 +879,35 @@ fn the_labels_setter_decides_an_issue_with_no_row_and_its_author_does_not() {
             );
             assert_eq!(compared.unread_setters, unread, "{author} {setter:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn with_no_authors_the_setters_permission_decides_an_issue_with_no_row() {
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .with("stranger", None);
+    for (setter, chosen) in [("writer", true), ("stranger", false)] {
+        let mut sweep = Sweep::new();
+        sweep.list(listed(1, "implementing"), &[]);
+        sweep.setters.clear();
+        sweep.set_by(1, LABEL, Some(setter));
+        sweep.settings.trust.authors.clear();
+        sweep.settings.permission = TrustPermission::Write;
+        let rule = sweep.settings.rule(Some(TrackerRoles {
+            source: source.shared(),
+            project: ProjectId(PROJECT.to_owned()),
+            tracker: record(PROJECT, &[(REPO, "main")], REPO).trackers()[0].clone(),
+        }));
+        assert!(rule.looks_up());
+        sweep.roles = rule.roles_of(&[Login(setter.to_owned())]).await;
+        let choices = sweep.choices();
+        assert_eq!(
+            choices.iter().any(|(issue, _, jobs)| *issue == 1
+                && matches!(jobs, Jobs::Pair | Jobs::Reconcile)),
+            chosen,
+            "{setter}: {choices:?}"
+        );
     }
 }
 

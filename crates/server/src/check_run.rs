@@ -17,11 +17,12 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_github::{Annotation, CheckRunContent, CheckRunState, KeyStoreEnv, KeyStoreError};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached.
@@ -54,6 +55,8 @@ pub struct Request {
     pub details_url: Option<String>,
     /// The file holding the run's annotations, a JSON list, if any.
     pub annotations_file: Option<PathBuf>,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `check-run` did not finish.
@@ -73,15 +76,19 @@ enum CheckRunCommandError {
     #[error("the annotations file {} is not a JSON list of annotations", path.display())]
     Annotations { path: PathBuf },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperError),
 }
 
 impl CheckRunCommandError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Repo(_) | Self::Read { .. } | Self::NotText { .. } | Self::Annotations { .. } => {
-                REFUSED
-            }
+            Self::Repo(_)
+            | Self::Records(_)
+            | Self::Read { .. }
+            | Self::NotText { .. }
+            | Self::Annotations { .. } => REFUSED,
             Self::Keeper(error) if error.before_request() => REFUSED,
             Self::Keeper(_) => FAILED,
         }
@@ -120,7 +127,11 @@ async fn set(
     let (owner, repo) = split_repo(&request.repo)
         .ok_or_else(|| CheckRunCommandError::Repo(request.repo.clone()))?;
     let content = content(request)?;
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<CheckRunCommandError>)?;
     let commit = request.sha.clone().map(RevId);
     keeper
         .set_check_run(

@@ -203,7 +203,7 @@ A draft is stored and answered as the client sent it, its text whole, and only `
 | `ISSUE_UNKNOWN` | `parent`, `blocked_by` | the project's tracker repository has no full row of that number in the [work-item DAG](item-dag.md#the-reads); one finding for each distinct number |
 | `LABEL_RESERVED` | `labels` | it equals a `tracker.ingest.trusted.labels` entry, ignoring ASCII case; one finding for each distinct label |
 
-The kinds, the component names and the trusted labels are those of `.mintswarm/config.yaml` at the head of the work branch, as `serve` read it when it started: a component added later is unknown until `serve` restarts. Until the settings load the call is `PROJECT_SETTINGS_UNAVAILABLE`, and a project whose settings never load, such as one with no code repository, always answers that.
+The kinds and the trusted labels are those of the latest settings commit the trust loop read. The component names are read once, at the head of the definitions location's ref, so a component added later is unknown until `serve` restarts. Until the settings load the call is `PROJECT_SETTINGS_UNAVAILABLE`, and a project whose settings never load, such as one with no code repository, always answers that.
 
 **`SearchTickets`** reads, in one snapshot, the project's tracker repository and a page of its full rows there in the [work-item DAG](item-dag.md#the-reads), never a stub, and changes nothing and records nothing:
 

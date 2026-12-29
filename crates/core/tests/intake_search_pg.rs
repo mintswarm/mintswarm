@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::{ActionTable, Trust, TrustPermission};
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
@@ -45,6 +45,7 @@ const BARE: &str = "bare";
 fn settings(pattern: Option<&str>) -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust::default(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([
             (IssueType::Design, "Design".to_owned()),
             (IssueType::Plan, "Plan".to_owned()),
@@ -57,7 +58,8 @@ fn settings(pattern: Option<&str>) -> AdmissionSettings {
         actions: ActionTable::default(),
         components: pattern.map(|pattern| ComponentLabels::parse(pattern).expect("a pattern")),
         component_names: BTreeSet::from(["core".to_owned(), "docs".to_owned()]),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }
 

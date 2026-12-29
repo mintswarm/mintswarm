@@ -107,7 +107,8 @@ fn settings(source: &FieldSource) -> Settings {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(MAINTAINER.to_owned())],
             ..Trust::default()
-        },
+        }
+        .into(),
         state: StateSettings {
             source: source.clone(),
             status: StatusMode::IssueStatus,
@@ -124,6 +125,7 @@ fn settings(source: &FieldSource) -> Settings {
             .with(Action::ApproveDesign, owner.clone())
             .with(Action::ApproveDecomposition, owner),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 

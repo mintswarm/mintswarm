@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mintswarm_config::{ActionTable, Eligibility, Trust};
+use mintswarm_config::{ActionTable, Eligibility, Trust, TrustPermission};
 use mintswarm_core::executor::reconcile::ReconcileReads;
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::executor::reconcile::pull::PullReads;
@@ -82,6 +82,7 @@ fn settings() -> AdmissionSettings {
             authors: vec![Login("maintainer".to_owned())],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
         grace: Duration::from_secs(600),
         state: None,
@@ -89,7 +90,8 @@ fn settings() -> AdmissionSettings {
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }
 

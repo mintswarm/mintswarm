@@ -6,6 +6,15 @@
 //! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues and [`BlockersListing`], and the
 //! keeper's [`CheckRunPosts`].
 //!
+//! [`GitHubTracker::new`] is `pub(crate)` and takes a [`RegistryKey`], which only the registry
+//! module ([`handles`](crate::tracker::handles)) makes, so its builders are the only way to a
+//! write-capable tracker. Every text the tracker writes passes
+//! [`neutralise`](mintswarm_domain::source_ref::neutralise) through its [`LandingRefs`], its
+//! repository with the project's resolved sources, before anything is keyed or sent: a comment,
+//! a comment edit, a review thread's reply and an approving review's body on the comment
+//! surface, and an artefact update on the artefact surface. Check runs and merges are written as
+//! they are.
+//!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
 //! `<!-- mintswarm: answer <id> -->` line, else its first key marker, so a retry after a lost
 //! response finds the first post. Assignments are released by [`releasable`], with the plane's
@@ -58,6 +67,7 @@ use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, Fie
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::retry::{Exhausted, Failure};
+use mintswarm_domain::source_ref::Surface;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
@@ -82,6 +92,8 @@ use mintswarm_github::{
 use mintswarm_rules::render::decision::{Marker, answer_of};
 
 use crate::keeper::land::{MergeTokens, TrackerToken};
+use crate::tracker::handles::RegistryKey;
+use crate::tracker::sources::LandingRefs;
 use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
 use crate::watch::token_read_error;
 
@@ -105,6 +117,17 @@ pub trait InstallationTokens: Send + Sync {
 }
 
 impl<T: InstallationTokens> InstallationTokens for Arc<T> {
+    fn token(
+        &self,
+        owner: &str,
+        repo: &str,
+        permissions: &Permissions,
+    ) -> impl Future<Output = Result<Token, TokenError>> + Send {
+        T::token(self, owner, repo, permissions)
+    }
+}
+
+impl<T: InstallationTokens> InstallationTokens for &T {
     fn token(
         &self,
         owner: &str,
@@ -324,12 +347,23 @@ pub struct GitHubTracker<T: InstallationTokens> {
     own_logins: Vec<Login>,
     /// The field ids learned so far, by field name, kept for the process.
     field_ids: Mutex<HashMap<String, u64>>,
+    /// The tracker's repository with the project's sources, which every text it writes passes.
+    landing: LandingRefs,
 }
 
 impl<T: InstallationTokens> GitHubTracker<T> {
     /// A tracker for `owner/repo`, with tokens from `tokens` and the `clients`, which must be
-    /// bound to the same repository, all on one API.
-    pub fn new(owner: &str, repo: &str, tokens: T, clients: GitHubClients) -> Self {
+    /// bound to the same repository, all on one API, writing every text through `landing`. Only
+    /// the registry module ([`handles`](crate::tracker::handles)) calls it, with its
+    /// [`RegistryKey`].
+    pub(crate) fn new(
+        _key: RegistryKey,
+        owner: &str,
+        repo: &str,
+        tokens: T,
+        clients: GitHubClients,
+        landing: LandingRefs,
+    ) -> Self {
         Self {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
@@ -337,6 +371,7 @@ impl<T: InstallationTokens> GitHubTracker<T> {
             clients,
             own_logins: Vec::new(),
             field_ids: Mutex::new(HashMap::new()),
+            landing,
         }
     }
 
@@ -679,6 +714,7 @@ impl<T: InstallationTokens> Comments for GitHubTracker<T> {
     /// Posts `body` as a keyed comment, whatever its mark, keyed by its [`comment_key`]; a body
     /// without one is [`CommentError::Unmarked`] before any request.
     async fn post_comment(&self, issue: IssueNumber, body: String) -> Result<Comment, Self::Error> {
+        let body = self.landing.text(&body, Surface::CommentText);
         let key = comment_key(&body).ok_or(CommentError::Unmarked)?;
         let token = self.token().await?;
         Ok(self
@@ -873,6 +909,7 @@ impl<T: InstallationTokens> Reactions for GitHubTracker<T> {
 
 impl<T: InstallationTokens> CommentEdits for GitHubTracker<T> {
     async fn edit_comment(&self, comment_id: u64, body: String) -> Result<Comment, Self::Error> {
+        let body = self.landing.text(&body, Surface::CommentText);
         let token = self.token().await?;
         Ok(self
             .clients
@@ -887,6 +924,7 @@ impl<T: InstallationTokens> CommentEdits for GitHubTracker<T> {
         number: u64,
         body: String,
     ) -> Result<Artifact, Self::Error> {
+        let body = self.landing.text(&body, Surface::Artefact);
         let token = self.token().await?;
         Ok(self
             .clients
@@ -1061,6 +1099,7 @@ impl<T: InstallationTokens> FieldHistory for GitHubTracker<T> {
 
 impl<T: InstallationTokens> ThreadWrites for GitHubTracker<T> {
     async fn reply_and_resolve(&self, thread_id: String, body: String) -> Result<(), Self::Error> {
+        let body = self.landing.text(&body, Surface::CommentText);
         let token = self
             .tokens
             .token(&self.owner, &self.repo, &Self::thread_permissions())
@@ -1077,6 +1116,7 @@ impl<T: InstallationTokens> ReviewApprovals for GitHubTracker<T> {
     /// Submits [`ReviewEvent::Approve`] at `sha` as the comments client's login, with a token
     /// of [`ReviewWrites::permissions`] minted for this call only.
     async fn approve(&self, pr: PrNumber, sha: RevId, body: String) -> Result<Review, Self::Error> {
+        let body = self.landing.text(&body, Surface::CommentText);
         let token = self
             .tokens
             .token(&self.owner, &self.repo, &ReviewWrites::permissions())

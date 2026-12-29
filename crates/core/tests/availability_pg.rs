@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     Action, ActionTable, ActionTrust, GitHubAdmission, People, ProviderKind, ProviderSettings,
-    Trust,
+    Trust, TrustPermission,
 };
 use mintswarm_core::auth_service::repo_roles::{RepoRoleCache, RoleRead, RoleReader};
 use mintswarm_core::auth_service::{AuthServiceImpl, Caller, Clock, GitHubLogin};
@@ -559,6 +559,7 @@ fn settings() -> AdmissionSettings {
     };
     AdmissionSettings {
         trust: Trust::default(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
@@ -569,7 +570,8 @@ fn settings() -> AdmissionSettings {
             .with(Action::ApproveDecomposition, owner),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
 }
 

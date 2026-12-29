@@ -22,7 +22,8 @@
 //!   ([`StateSync::reconcile_only`]), with no evaluator: its deliveries plan `reconcile` and
 //!   `reconcile_pull` jobs, and it is still swept, its sweep planning `reconcile` and
 //!   `reconcile_pull` jobs and no `evaluate`. A project whose builder fails gets one `off` line
-//!   and a reconcile-only hand-off, and is not swept. Either hand-off is given the project's
+//!   and a reconcile-only hand-off, and is not swept, as does a project whose sources were not
+//!   resolved ([`ResolvedProjectSources`]), with one `sources_off` line. Either hand-off is given the project's
 //!   GitHub code repositories ([`StateSync::with_code_repositories`]), whose pull requests'
 //!   deliveries plan `reconcile_pull`. The full hand-off is also given the locators of the
 //!   project's GitHub source trackers ([`StateSync::with_source_repositories`]), so a delivery
@@ -38,7 +39,10 @@
 //!   into the work branch for the skipped poster, which is off, with a `skipped_poster_off`
 //!   line, when `apps` names no bee. They neither judge nor answer a comment created before
 //!   `approvals.since`. [`keeper_tracker`] builds the
-//!   tracker as the keeper: each decision write state-sync makes, the value, its status and the
+//!   tracker as the keeper, through the registry's
+//!   [`github_tracker`](mintswarm_core::tracker::handles::github_tracker) with the project's
+//!   resolved sources, which neutralises every text it writes, and the evaluators' settings carry
+//!   the same sources for the blocker note's key: each decision write state-sync makes, the value, its status and the
 //!   blocker note, mints the token of [`GitHubTracker::permissions`], the union of the
 //!   permissions of the clients it serves: the decision-write set, `issues` and `pull_requests`
 //!   write and `metadata` read, with `checks` and `statuses` read, for the project's repository
@@ -87,7 +91,8 @@ use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
 use mintswarm_core::state_sync::{Served, Settings};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
-use mintswarm_core::tracker::handles::TrackerHandles;
+use mintswarm_core::tracker::handles::{self, TrackerHandles};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::tracker::{BlockersListing, CheckRunPosts, ReadFailure};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, HandOff, Normalised, PlaneEvents, ProjectAdmission,
@@ -288,13 +293,19 @@ pub trait ProjectBuilder: Send + Sync + 'static {
     type Store;
 
     /// What the project whose issues are in `repository` (`owner/name`) evaluates with, under
-    /// its loaded `settings`, or why it cannot be built.
+    /// its loaded `settings`, neutralising every text its tracker writes with the project's
+    /// resolved `sources`, or why it cannot be built.
     fn build(
         &self,
         repository: &str,
         settings: &AdmissionSettings,
+        sources: &ResolvedSources,
     ) -> Result<BuiltBy<Self>, String>;
 }
+
+/// Each project's sources, as `serve` resolved them at start: the resolved sources, or why they
+/// could not be resolved.
+pub type ResolvedProjectSources = HashMap<ProjectId, Result<ResolvedSources, String>>;
 
 /// `serve`'s builder: a keeper [`GitHubTracker`] over the project's repository on the API at
 /// `api_base`, built by [`keeper_tracker`], with one keeper token client for every project, and
@@ -361,7 +372,14 @@ impl GitHubBuilder {
 /// [`mintswarm_github::ReviewWrites::permissions`], a review thread's reply or resolution for
 /// [`GitHubTracker::thread_permissions`], a check run post for
 /// [`mintswarm_github::CheckRunWrites::permissions`], written as the App `app_id`, and a merge
-/// uses the token its caller passes in.
+/// uses the token its caller passes in. It is built through the registry's
+/// [`github_tracker`](handles::github_tracker), neutralising every text it writes with the
+/// project's resolved `sources`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the API, the shared token client, the App's identity, the repository, its settings \
+              and the project's sources are each given"
+)]
 pub fn keeper_tracker<T: InstallationTokens>(
     api_base: &str,
     tokens: Arc<T>,
@@ -370,6 +388,7 @@ pub fn keeper_tracker<T: InstallationTokens>(
     peers: &[Login],
     repository: &str,
     settings: &AdmissionSettings,
+    sources: &ResolvedSources,
 ) -> Result<GitHubTracker<Arc<T>>, String> {
     let (owner, repo) = repository
         .split_once('/')
@@ -379,7 +398,9 @@ pub fn keeper_tracker<T: InstallationTokens>(
     let own = std::iter::once(keeper.clone())
         .chain(peers.iter().cloned())
         .collect();
-    Ok(GitHubTracker::new(owner, repo, tokens, clients).with_own_logins(own))
+    let tracker = handles::github_tracker(owner, repo, tokens, clients, sources)
+        .map_err(|error| crate::serve::chain(&error))?;
+    Ok(tracker.with_own_logins(own))
 }
 
 /// The clients of the keeper's tracker over `owner/repo` on the API at `api`, as the App
@@ -433,6 +454,7 @@ impl ProjectBuilder for GitHubBuilder {
         &self,
         repository: &str,
         settings: &AdmissionSettings,
+        sources: &ResolvedSources,
     ) -> Result<Built<Self::Tracker, PgBlobs, PgCheckpoints>, String> {
         let tracker = keeper_tracker(
             &self.api_base,
@@ -442,6 +464,7 @@ impl ProjectBuilder for GitHubBuilder {
             &self.peers,
             repository,
             settings,
+            sources,
         )?;
         Ok(Built {
             tracker: Arc::new(tracker),
@@ -484,9 +507,14 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub queue: PgJobQueue,
     /// Each project's loaded admission settings, which hold `tracker.state` and the rest.
     pub admission: ProjectAdmission,
+    /// Each project's senders, which give where a tracker's setters' permissions are read.
+    pub senders: ProjectSenders,
     /// The repository each project tracks, its work branch and required CI checks, and its code
     /// repositories.
     pub repositories: HashMap<ProjectId, Tracked>,
+    /// Each project's resolved sources; a project with none, or whose resolution failed, gets a
+    /// `sources_off` line and a reconcile-only hand-off.
+    pub sources: ResolvedProjectSources,
     /// `approvals.since` of the plane's settings: no comment created before it counts, unless
     /// one of the plane's own logins wrote it; `None` counts every comment.
     pub commands_since: Option<String>,
@@ -615,7 +643,10 @@ pub async fn load_projects_after<P, S>(
 /// [`LoadSetup::priority`], it also sets the project's priority entry over its built tracker
 /// and plans its `priority_read`, with `tracker.state` or without. A project whose builder
 /// fails gets one `off` line and a reconcile-only hand-off, with no evaluator, effect entry, sweep, commit
-/// entry, start sweep or priority read. A project with no tracked GitHub repository, or whose
+/// entry, start sweep or priority read. A project whose [`LoadSetup::sources`] entry is missing
+/// or failed gets one `sources_off` line and the same reconcile-only hand-off, and nothing is
+/// built for it; otherwise every tracker of its registry is built with those sources, and its
+/// evaluators' settings carry them. A project with no tracked GitHub repository, or whose
 /// settings have not loaded, gets one `off` line and nothing else.
 pub async fn load_projects<P>(
     mut loaded: mpsc::UnboundedReceiver<ProjectId>,
@@ -678,7 +709,31 @@ pub async fn load_projects<P>(
                     .with_code_repositories(code_repositories.clone()),
             );
         };
-        let built = match setup.builder.build(repository, &settings) {
+        let sources = match setup.sources.get(&project) {
+            Some(Ok(sources)) => sources.clone(),
+            unresolved => {
+                let error = match unresolved {
+                    Some(Err(error)) => error.clone(),
+                    _ => "the project's sources were not resolved".to_owned(),
+                };
+                report(&Report::StateSync {
+                    project: project.0.clone(),
+                    event: "sources_off",
+                    error: Some(error),
+                });
+                setup.tables.hand_offs.set(
+                    &project,
+                    StateSync::reconcile_only(
+                        setup.queue.clone(),
+                        project.clone(),
+                        repository.clone(),
+                    )
+                    .with_code_repositories(code_repositories.clone()),
+                );
+                continue;
+            }
+        };
+        let built = match setup.builder.build(repository, &settings, &sources) {
             Ok(built) => built,
             Err(error) => {
                 reconcile_only(error);
@@ -692,7 +747,7 @@ pub async fn load_projects<P>(
             if tracker.kind != Host::Github {
                 return None;
             }
-            match setup.builder.build(&tracker.locator, &settings) {
+            match setup.builder.build(&tracker.locator, &settings, &sources) {
                 Ok(other) => Some(other.tracker),
                 Err(error) => {
                     report(&Report::StateSync {
@@ -749,10 +804,11 @@ pub async fn load_projects<P>(
                 repository: repository.clone(),
                 bot: built.keeper.clone(),
                 peer_logins: built.peers,
-                trust: settings.trust.clone(),
+                trust: settings.rule(setup.senders.roles(repository)),
                 state: state.clone(),
                 actions: settings.actions.clone(),
                 commands_since: setup.commands_since.clone(),
+                sources: sources.shared(),
             },
         )
         .with_approvals()

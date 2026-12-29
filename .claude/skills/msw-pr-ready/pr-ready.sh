@@ -77,7 +77,7 @@ msw_template_render packages/pr.md --with "package=$tmp/data.json" >"$tmp/packag
 cd "$MSW_ROOT"
 msw_land_artefacts "$job"
 status=0
-msw_server tool settle-threads "$pr" --repo "$MSW_REPO" --issue "$issue" \
+msw_server tool settle-threads "$pr" --repo "$MSW_REPO" --issue "$issue" --project-setup "$MSW_DOGFOOD/project-setup.yaml" \
     ${msw_artefacts[@]+"${msw_artefacts[@]}"} || status=$?
 case "$status" in
 0) ;;
@@ -88,7 +88,7 @@ read -r package_url package_at < <(msw_comment_at "$pr" "$tmp/package.md")
 echo "package $package_url"
 msw_gh pr ready "$pr"
 status=0
-msw_server request-review --repo "$MSW_REPO" "$pr" --base "$base" || status=$?
+msw_server request-review --repo "$MSW_REPO" --project-setup "$MSW_DOGFOOD/project-setup.yaml" "$pr" --base "$base" || status=$?
 case "$status" in
 0) ;;
 3) requested="review requested in part" ;;

@@ -24,7 +24,7 @@ use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust,
+    StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
@@ -41,14 +41,16 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::tracker::handles::TrackingError;
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
-    AdmissionSettings, AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission,
-    ProjectSenders, Pruned, Retention, Senders, StoreFailure, TrustError, TrustSource,
-    WEBHOOK_KIND, WatchLog,
+    AdmissionLookup, AdmissionSettings, AppendOutcome, ComponentNames, Cursor, Filter,
+    MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned, Retention, Senders,
+    SettingsAdmission, StoreFailure, TrustError, TrustSource, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, TrackerKey};
 use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
@@ -65,7 +67,7 @@ use mintswarm_server::state_sync::{
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind, router};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 use tokio_postgres::NoTls;
 use tower::ServiceExt;
@@ -113,6 +115,7 @@ fn admission_settings() -> AdmissionSettings {
             authors: vec![Login(MAINTAINER.to_owned())],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {
@@ -129,7 +132,8 @@ fn admission_settings() -> AdmissionSettings {
         actions: ActionTable::default(),
         components: None,
         component_names: BTreeSet::new(),
-        commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+        definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         short_title: None,
     }
 }
@@ -184,6 +188,7 @@ impl ProjectBuilder for FakeBuilder {
         &self,
         repository: &str,
         _: &AdmissionSettings,
+        _: &ResolvedSources,
     ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
         if self.fail || self.failing.as_deref() == Some(repository) {
             return Err("the tracker cannot be built".to_owned());
@@ -204,8 +209,31 @@ impl ProjectBuilder for FakeBuilder {
 struct Loads;
 
 impl TrustSource for Loads {
-    async fn load(&self) -> Result<AdmissionSettings, TrustError> {
-        Ok(admission_settings())
+    async fn settings_head(&self) -> Result<RevId, TrustError> {
+        Ok(admission_settings().settings_commit)
+    }
+
+    async fn read_settings(&self, _commit: &RevId) -> Result<SettingsAdmission, TrustError> {
+        let settings = admission_settings();
+        Ok(SettingsAdmission {
+            trust: settings.trust,
+            permission: TrustPermission::Off,
+            kinds: settings.kinds,
+            grace: settings.grace,
+            state: settings.state,
+            short_title: settings.short_title,
+            actions: settings.actions,
+            components: settings.components,
+            commit: settings.settings_commit,
+        })
+    }
+
+    async fn read_components(&self) -> Result<ComponentNames, TrustError> {
+        let settings = admission_settings();
+        Ok(ComponentNames {
+            names: settings.component_names,
+            commit: settings.definitions_commit,
+        })
     }
 }
 
@@ -224,6 +252,8 @@ struct World {
     trackers: Vec<Tracker>,
     /// The repository whose build alone fails, when one does.
     failing_build: Option<String>,
+    /// The project's sources as serve resolved them.
+    sources: Result<ResolvedSources, String>,
     lines: Lines,
     reports: Reports,
     // Held for the world's life: dropping them stops the tasks.
@@ -294,6 +324,7 @@ async fn world() -> World {
         fail_build: false,
         trackers: record(PROJECT, &[(REPO, "main")], REPO).trackers().to_vec(),
         failing_build: None,
+        sources: Ok(ResolvedSources::fixture(SourceRefs::empty())),
         lines: Lines::default(),
         reports,
         tasks: vec![drained],
@@ -331,6 +362,8 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
+            senders: ProjectSenders::default(),
+            sources: HashMap::from([(project(), self.sources.clone())]),
             repositories: HashMap::from([(
                 project(),
                 Tracked {
@@ -751,10 +784,12 @@ async fn a_project_is_swept_when_its_trust_loads() {
     let mut world = world().await;
     seed(&world.fake, 3, true, QUEUED, &[]);
     let (loaded, ids) = mpsc::unbounded_channel();
-    // The trust task runs and sends its id before the loader starts, as before the queue opens.
-    trust_task(
+    // The trust task loads and sends its id before the loader starts, as before the queue opens.
+    // It keeps running, so it is spawned and its load waited for.
+    let trust = tokio::spawn(trust_task(
         Loads,
         project(),
+        Arc::new(Notify::new()),
         ProjectSenders::new(
             Senders::new(&Trust::default(), Vec::new()),
             ProjectRoutes::default(),
@@ -762,7 +797,10 @@ async fn a_project_is_swept_when_its_trust_loads() {
         world.admission.clone(),
         loaded,
         |_| {},
-    )
+    ));
+    until("the trust load", async || {
+        matches!(world.admission.get(&project()), AdmissionLookup::Loaded(_))
+    })
     .await;
     world.start_loader(ids);
     let _executor = world
@@ -790,6 +828,7 @@ async fn a_project_is_swept_when_its_trust_loads() {
             (PROJECT.to_owned(), "loaded")
         ]
     );
+    trust.abort();
 }
 
 /// A [`MemoryWatchLog`] whose appends fail permanently.
@@ -1392,6 +1431,26 @@ async fn a_project_whose_builder_fails_is_not_swept_and_its_mark_clears() {
     .await;
     assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 0);
     assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
+}
+
+#[tokio::test]
+async fn a_project_whose_sources_failed_gets_a_sources_off_line_and_no_build() {
+    let mut world = world().await;
+    world.sources = Err("the parent of octo/code could not be read".to_owned());
+    world.load().await;
+    assert_eq!(
+        world.state_sync_reports(),
+        [(PROJECT.to_owned(), "sources_off")]
+    );
+    let hand_off = world.tables.hand_offs.get(&project());
+    assert!(
+        hand_off.is_some_and(|hand_off| !hand_off.evaluates()),
+        "a reconcile-only hand-off is loaded"
+    );
+    assert!(world.tables.evaluators.get(&project()).is_none());
+    assert!(world.tables.sweeps.get(&project()).is_none());
+    assert!(world.tables.effects.get(&project()).is_none());
+    assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 0);
 }
 
 /// `config` as a libpq key-value connection string.

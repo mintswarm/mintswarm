@@ -32,7 +32,7 @@ use std::ffi::OsString;
 use std::io::Write;
 
 use mintswarm_core::keeper::checks::linked_issue;
-use mintswarm_core::keeper::land::{KeeperTrackerError, keeper_tracker};
+use mintswarm_core::keeper::land::KeeperTrackerError;
 use mintswarm_core::keeper::threads::{Answered, Resolution, resolve_answered};
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::tracker::github::GitHubTrackerError;
@@ -42,6 +42,7 @@ use mintswarm_domain::tracker::{PullDetail, ReviewThread, Reviews};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError};
 
 use crate::land::token_before_request;
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a bad argument or a refusal before GitHub is reached.
@@ -67,6 +68,8 @@ pub struct Request {
     pub address: Vec<u64>,
     /// The issue's review artefacts, by number.
     pub review: Vec<u64>,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `tool settle-threads` did not finish.
@@ -83,6 +86,8 @@ enum CommandError {
     #[error("refused: the head branch of #{pr} is not a branch of #{issue} in {repo}")]
     ForeignIssue { pr: u64, issue: u64, repo: String },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperTrackerError),
     #[error(transparent)]
     Tracker(#[from] GitHubTrackerError),
@@ -97,6 +102,7 @@ impl CommandError {
                 REFUSED
             }
             Self::NotOpen(_) | Self::ForeignIssue { .. } | Self::Tracker(_) | Self::Write => FAILED,
+            Self::Keeper(KeeperTrackerError::Sources(_)) => FAILED,
             _ => REFUSED,
         }
     }
@@ -215,7 +221,11 @@ async fn act(
     if request.issue == 0 {
         return Err(CommandError::Issue);
     }
-    let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_tracker(owner, name, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<CommandError>)?;
     let pr = PrNumber(request.pr);
     let pull = keeper.tracker.read_pull(pr.clone()).await?;
     check_pull(&pull, &request.repo, request.issue)?;

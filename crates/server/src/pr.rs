@@ -8,11 +8,12 @@
 use std::ffi::OsString;
 use std::io::Write;
 
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::PrNumber;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, ReopenOutcome};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached.
@@ -49,6 +50,8 @@ pub struct Request {
     pub repo: String,
     /// The pull request number.
     pub pr: u64,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why a `pr` subcommand did not finish.
@@ -56,6 +59,8 @@ pub struct Request {
 enum PrCommandError {
     #[error("--repo must be OWNER/NAME, not '{0}'")]
     Repo(String),
+    #[error(transparent)]
+    Records(#[from] RecordError),
     #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error("the snapshot could not be written to stdout")]
@@ -67,7 +72,7 @@ enum PrCommandError {
 impl PrCommandError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Repo(_) => REFUSED,
+            Self::Repo(_) | Self::Records(_) => REFUSED,
             Self::Keeper(error) if error.before_request() => REFUSED,
             Self::Keeper(_) | Self::Write => FAILED,
             Self::ReopenRefused => REOPEN_REFUSED,
@@ -108,7 +113,11 @@ async fn snapshot(
 ) -> Result<(), PrCommandError> {
     let (owner, repo) =
         split_repo(&request.repo).ok_or_else(|| PrCommandError::Repo(request.repo.clone()))?;
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<PrCommandError>)?;
     let snapshot = keeper.pr_snapshot(PrNumber(request.pr)).await?;
     let mut text = serde_json::to_string(&snapshot).map_err(|_| PrCommandError::Write)?;
     text.push('\n');
@@ -151,7 +160,11 @@ async fn set_state(
 ) -> Result<(), PrCommandError> {
     let (owner, repo) =
         split_repo(&request.repo).ok_or_else(|| PrCommandError::Repo(request.repo.clone()))?;
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<PrCommandError>)?;
     let pr = PrNumber(request.pr);
     match action {
         Action::Close => keeper.close_pr(pr).await?,
