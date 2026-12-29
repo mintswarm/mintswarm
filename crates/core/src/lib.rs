@@ -10,6 +10,8 @@
 //! component states the status poll reads, and the outages it finds. [`job_log`] is the job log:
 //! the append-only log of job events, sequenced across the whole log, deduplicated on the
 //! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
+//! [`facts`] is the plane's facts table: the append-only store of the facts it is given, one
+//! row per exact copy of a record, in commit order, kept apart from the job log.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
 //! through the job log and the blob store. [`runner_service`] holds the plane's
@@ -76,6 +78,7 @@ pub mod control;
 mod engine_writer;
 pub mod executor;
 pub mod ext;
+pub mod facts;
 pub mod field_maps;
 pub mod file_tickets;
 pub mod github_status;

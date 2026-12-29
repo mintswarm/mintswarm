@@ -46,6 +46,9 @@ hyper-util = { workspace = true }
 mintswarm-core = { path = ".", features = ["test-fixtures"] }
 mintswarm-config = { path = "../config", features = ["test-fixtures"] }
 mintswarm-github = { path = "../github", features = ["test-fixtures"] }
+# The golden journal lines, `test_fixtures::JOURNAL_LINES`, whose records the facts table's
+# tests in `src/facts/in_tx_test.rs` and `tests/facts_pg.rs` append.
+mintswarm-proto = { path = "../proto", features = ["test-fixtures"] }
 mintswarm-rules = { path = "../rules", features = ["test-fixtures"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
