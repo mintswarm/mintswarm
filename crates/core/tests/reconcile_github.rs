@@ -9,12 +9,12 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mintswarm_config::{ActionTable, Eligibility, Trust, TrustPermission};
+use mintswarm_config::{Eligibility, Trust, TrustPermission};
 use mintswarm_core::executor::reconcile::ReconcileReads;
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::executor::reconcile::pull::PullReads;
 use mintswarm_core::tracker::github::InstallationTokens;
-use mintswarm_core::watch::AdmissionSettings;
+use mintswarm_core::watch::{AdmissionSettings, ProjectActions};
 use mintswarm_domain::field::{FieldError, FieldFinding};
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
@@ -87,7 +87,7 @@ fn settings() -> AdmissionSettings {
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),

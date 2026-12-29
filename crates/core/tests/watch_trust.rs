@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{Action, ActionTable, People, Trust, TrustPermission};
+use mintswarm_config::{Action, People, Trust, TrustPermission};
 use mintswarm_core::pins::{HostedLocations, HostedRepo, PinHost};
 use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
@@ -24,15 +24,15 @@ use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, ComponentLabels, ComponentNames, Filter, Ingest,
-    LocationTrustSource, MemoryWatchLog, Normalised, PERMANENT_RETRY, ProjectAdmission,
-    ProjectSenders, ReadTrustError, SETTINGS_CHECK, SenderClasses, Senders, SettingsAdmission,
-    SettingsMarks, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, WEBHOOK_KIND,
-    WatchLog, read_admission_settings, read_error, settings_push, trust_loop,
+    LocationTrustSource, MemoryWatchLog, Normalised, PERMANENT_RETRY, ProjectActions,
+    ProjectAdmission, ProjectSenders, ReadTrustError, SETTINGS_CHECK, SenderClasses, Senders,
+    SettingsAdmission, SettingsMarks, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource,
+    WEBHOOK_KIND, WatchLog, read_admission_settings, read_error, settings_push, trust_loop,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError};
-use mintswarm_domain::ids::{ProjectId, RevId};
-use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
+use mintswarm_domain::ids::{InstallationId, ProjectId, RevId};
+use mintswarm_domain::project::{AppRole, Installation, Location, ProjectRecord};
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
 use mintswarm_proto::watch::v1::{ActorClass, WatchFilter};
@@ -124,13 +124,19 @@ fn trust_yaml(authors: &[&str]) -> String {
 
 /// The project `widgets`: code repositories `acme/widgets` and `acme/gadgets` on `trunk`, the
 /// tracker `acme/widgets`, settings at `factory` of `acme/settings` on `mintswarm-settings` and
-/// definitions at `.mintswarm` of `acme/defs` on `main`.
+/// definitions at `.mintswarm` of `acme/defs` on `main`, with no installations.
 fn widgets() -> ProjectRecord {
-    let mut parts = parts(
-        "widgets",
-        &[(WIDGETS, WORK_BRANCH), (GADGETS, WORK_BRANCH)],
-        WIDGETS,
-    );
+    project_of(&[WIDGETS, GADGETS], Vec::new())
+}
+
+/// The project [`widgets`] describes, with `repositories` as its code repositories, on `trunk`,
+/// and `installations` as its installations.
+fn project_of(repositories: &[&str], installations: Vec<Installation>) -> ProjectRecord {
+    let repositories: Vec<(&str, &str)> = repositories
+        .iter()
+        .map(|repository| (*repository, WORK_BRANCH))
+        .collect();
+    let mut parts = parts("widgets", &repositories, WIDGETS);
     parts.settings = Some(Location {
         host: Host::Github,
         repository: SETTINGS_REPO.to_owned(),
@@ -145,7 +151,18 @@ fn widgets() -> ProjectRecord {
         path: ".mintswarm".to_owned(),
         installation_id: None,
     };
+    parts.installations = installations;
     ProjectRecord::new(parts).expect("a valid project record")
+}
+
+/// The GitHub installation `id` on `account`, playing `role`, if any.
+fn installation(id: i64, account: &str, role: Option<AppRole>) -> Installation {
+    Installation {
+        host: Host::Github,
+        id: InstallationId(id),
+        account: login(account),
+        role,
+    }
 }
 
 /// The id of [`widgets`].
@@ -593,20 +610,163 @@ async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_their
             suffix: String::new(),
         })
     );
-    assert_eq!(
-        settings.actions.get(Action::ApprovePlan).people,
-        People::IssueOwner
-    );
-    // The keeper role is mapped back to the keeper's slug.
-    assert_eq!(settings.actions.get(Action::Merge).apps, [KEEPER_SLUG]);
+    let actions = settings.actions.for_repository(WIDGETS);
+    assert_eq!(actions.get(Action::ApprovePlan).people, People::IssueOwner);
+    // The record has no installation of the keeper role on `acme`, so `merge: apps: [keeper]`
+    // trusts no App there.
+    assert!(actions.get(Action::Merge).apps.is_empty());
     assert_eq!(settings.commit, RevId(SETTINGS_HEAD.to_owned()));
+}
 
-    // A role no pair names trusts no App.
-    let unpaired =
-        read_admission_settings(&reads, &widgets(), &RevId(SETTINGS_HEAD.to_owned()), &[])
+/// The actions `project` reads at [`SETTINGS_HEAD`] of [`scripted_host`] with `apps` as the
+/// slug-to-role pairs, after `put` adds its files at that commit.
+async fn actions_read(
+    project: &ProjectRecord,
+    apps: &[(String, AppRole)],
+    put: impl FnOnce(&FakeHost),
+) -> ProjectActions {
+    let host = scripted_host();
+    put(&host.inner);
+    let reads = HostedLocations::new(&*host);
+    read_admission_settings(&reads, project, &RevId(SETTINGS_HEAD.to_owned()), apps)
+        .await
+        .expect("the settings read")
+        .actions
+}
+
+/// The App slugs `actions` trusts with `merge` on `repository`.
+fn merge_apps(actions: &ProjectActions, repository: &str) -> Vec<String> {
+    actions
+        .for_repository(repository)
+        .get(Action::Merge)
+        .apps
+        .clone()
+}
+
+#[tokio::test]
+async fn an_installation_without_a_role_resolves_no_keeper() {
+    let project = project_of(&[WIDGETS, GADGETS], vec![installation(1, "acme", None)]);
+    let actions = actions_read(&project, &pairs(), |_| {}).await;
+    assert!(merge_apps(&actions, WIDGETS).is_empty());
+}
+
+#[tokio::test]
+async fn a_keeper_installation_on_the_account_trusts_the_keepers_merge() {
+    let project = project_of(
+        &[WIDGETS, GADGETS],
+        vec![installation(1, "acme", Some(AppRole::Keeper))],
+    );
+    let actions = actions_read(&project, &pairs(), |_| {}).await;
+    assert_eq!(merge_apps(&actions, WIDGETS), [KEEPER_SLUG]);
+    // The repository is looked up in any ASCII case.
+    assert_eq!(merge_apps(&actions, "ACME/Widgets"), [KEEPER_SLUG]);
+    // A role no pair names trusts no App, even with its installation.
+    let unpaired = actions_read(&project, &[], |_| {}).await;
+    assert!(merge_apps(&unpaired, WIDGETS).is_empty());
+}
+
+/// The code repository of [`project_of`] on another account.
+const OTHER_GADGETS: &str = "other/gadgets";
+
+/// Puts the repository settings of [`OTHER_GADGETS`], `text`, at [`SETTINGS_HEAD`].
+fn put_other_gadgets(host: &FakeHost, text: &str) {
+    host.put_file(
+        SETTINGS_REPO,
+        SETTINGS_HEAD,
+        &format!("{SETTINGS_DIR}/repository-settings/other--gadgets.yaml"),
+        text,
+    );
+}
+
+#[tokio::test]
+async fn each_repository_resolves_the_keeper_through_its_own_account() {
+    let project = project_of(
+        &[WIDGETS, OTHER_GADGETS],
+        vec![
+            installation(1, "acme", Some(AppRole::Keeper)),
+            installation(2, "other", None),
+        ],
+    );
+    let actions = actions_read(&project, &pairs(), |host| {
+        put_other_gadgets(host, WIDGETS_SETTINGS);
+    })
+    .await;
+    assert_eq!(merge_apps(&actions, WIDGETS), [KEEPER_SLUG]);
+    assert!(merge_apps(&actions, OTHER_GADGETS).is_empty());
+}
+
+#[tokio::test]
+async fn repository_rows_come_from_each_repositorys_document_and_project_rows_are_shared() {
+    let project = project_of(
+        &[WIDGETS, OTHER_GADGETS],
+        vec![
+            installation(1, "acme", Some(AppRole::Keeper)),
+            installation(2, "other", Some(AppRole::Keeper)),
+        ],
+    );
+    let actions = actions_read(&project, &pairs(), |host| {
+        put_other_gadgets(
+            host,
+            "actions:\n  approve_pr: { people: codeowners, apps: [] }\n  \
+             merge: { people: none, apps: [] }\n",
+        );
+    })
+    .await;
+    let widgets = actions.for_repository(WIDGETS);
+    let gadgets = actions.for_repository(OTHER_GADGETS);
+    assert_eq!(widgets.get(Action::ApprovePr).people, People::None);
+    assert_eq!(widgets.get(Action::Merge).apps, [KEEPER_SLUG]);
+    assert_eq!(gadgets.get(Action::ApprovePr).people, People::Codeowners);
+    assert!(gadgets.get(Action::Merge).apps.is_empty());
+    // `settings.yaml` decides the project's approvals, for every repository, a code repository
+    // or not; a repository that is not a code repository trusts no one with `approve_pr` and
+    // `merge`.
+    let elsewhere = actions.for_repository(SETTINGS_REPO);
+    for table in [widgets, gadgets, elsewhere] {
+        assert_eq!(table.get(Action::ApprovePlan).people, People::IssueOwner);
+    }
+    assert_eq!(elsewhere.get(Action::ApprovePr), &Default::default());
+    assert_eq!(elsewhere.get(Action::Merge), &Default::default());
+}
+
+/// A `config.yaml` the settings location holds alone: a 45-second de-admission grace, kinds in
+/// labels mode, trusting the label `mintswarm`, and a row for every action, the keeper's slug
+/// trusted with `merge`.
+const CONFIG_ONLY: &str = "pipeline:
+  deadmission_grace_seconds: 45
+tracker:
+  kinds:
+    source: labels
+  ingest:
+    trusted:
+      labels: [mintswarm]
+  actions:
+    approve_plan: { people: issue_owner, apps: [] }
+    approve_design: { people: issue_owner, apps: [] }
+    approve_decomposition: { people: issue_owner, apps: [] }
+    approve_pr: { people: codeowners, apps: [] }
+    merge: { people: none, apps: [mintswarm-dev-keeper] }
+";
+
+#[tokio::test]
+async fn a_config_yaml_alone_loads_its_slugs_through_the_pairs() {
+    let project = project_of(
+        &[WIDGETS],
+        vec![installation(1, "acme", Some(AppRole::Keeper))],
+    );
+    let host = FakeHost::new();
+    host.put_file(
+        SETTINGS_REPO,
+        SETTINGS_HEAD,
+        &format!("{SETTINGS_DIR}/config.yaml"),
+        CONFIG_ONLY,
+    );
+    let reads = HostedLocations::new(&host);
+    let settings =
+        read_admission_settings(&reads, &project, &RevId(SETTINGS_HEAD.to_owned()), &pairs())
             .await
             .expect("the settings read");
-    assert!(unpaired.actions.get(Action::Merge).apps.is_empty());
+    assert_eq!(merge_apps(&settings.actions, WIDGETS), [KEEPER_SLUG]);
 }
 
 #[tokio::test]
@@ -1124,7 +1284,7 @@ fn trusting(name: &str, commit: &RevId) -> SettingsAdmission {
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         commit: commit.clone(),
         short_title: None,

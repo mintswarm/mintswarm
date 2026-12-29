@@ -44,8 +44,8 @@ use mintswarm_core::testing::item_dag::{PROJECT, full_row, key};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::watch::{
-    AdmissionSettings, Ingest, InstallationChanges, MemoryWatchLog, ProjectAdmission,
-    ProjectSenders, Senders,
+    AdmissionSettings, Ingest, InstallationChanges, MemoryWatchLog, ProjectActions,
+    ProjectAdmission, ProjectSenders, Senders,
 };
 use mintswarm_domain::auth::{
     ClientKindName, GitHubLink, GitHubSessionFacts, Identity, LinkStateName, LoginToken, SecretRef,
@@ -565,10 +565,12 @@ fn settings() -> AdmissionSettings {
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
-        actions: ActionTable::default()
-            .with(Action::ApprovePlan, owner.clone())
-            .with(Action::ApproveDesign, owner.clone())
-            .with(Action::ApproveDecomposition, owner),
+        actions: ProjectActions::uniform(
+            ActionTable::default()
+                .with(Action::ApprovePlan, owner.clone())
+                .with(Action::ApproveDesign, owner.clone())
+                .with(Action::ApproveDecomposition, owner),
+        ),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),

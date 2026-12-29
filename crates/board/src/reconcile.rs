@@ -263,7 +263,10 @@ impl Reader {
         let repo = self.reads.repo_reads(token);
         let branch = repo.default_branch().await.map_err(LoadTrustError::Read)?;
         let settings = load_admission(&repo, &branch).await?;
-        let merge = settings.actions.get(Action::Merge);
+        let merge = settings
+            .actions
+            .for_repository(&format!("{}/{}", self.owner, self.repo))
+            .get(Action::Merge);
         Ok(KeeperChecks {
             apps: merge.apps.clone(),
             required: merge.required_checks.clone(),

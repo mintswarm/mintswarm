@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mintswarm_config::{Action, ActionTable, LocationKind, Trust, TrustPermission};
+use mintswarm_config::{Action, LocationKind, Trust, TrustPermission};
 use mintswarm_core::probe::{
     Missing, MissingCapability, OrphanBranchOffer, ProbeFailure, ProbeRead, ProbeReport,
     ProbeReruns, ProbeRun, ProbeVerdict, ProbeWarning, ServesReport,
@@ -20,8 +20,8 @@ use mintswarm_core::probe::{
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::record;
 use mintswarm_core::watch::{
-    AdmissionSettings, ComponentNames, InstallationChanges, ProjectAdmission, Senders,
-    SettingsAdmission, SettingsMarks, normalise,
+    AdmissionSettings, ComponentNames, InstallationChanges, ProjectActions, ProjectAdmission,
+    Senders, SettingsAdmission, SettingsMarks, normalise,
 };
 use mintswarm_domain::ids::{InstallationId, MappingName, ProjectId, RepoKey, RevId, TrackerKey};
 use mintswarm_domain::project::{AppRole, ProjectRecord, TrackerRole};
@@ -280,7 +280,7 @@ fn set_settings(admission: &ProjectAdmission, project: &ProjectId) {
                 grace: Duration::from_secs(600),
                 state: None,
                 short_title: None,
-                actions: ActionTable::default(),
+                actions: ProjectActions::default(),
                 components: None,
                 commit: RevId("5".repeat(40)),
             },

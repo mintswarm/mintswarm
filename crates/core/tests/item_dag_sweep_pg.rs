@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
+    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
@@ -39,7 +39,9 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, PullListingCall};
 use mintswarm_core::tracker::BlockersListing;
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
-use mintswarm_core::watch::{AdmissionSettings, ProjectAdmission, ProjectSenders, Senders};
+use mintswarm_core::watch::{
+    AdmissionSettings, ProjectActions, ProjectAdmission, ProjectSenders, Senders,
+};
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
 use mintswarm_domain::item_dag::pull::{
@@ -134,7 +136,7 @@ fn admission_settings() -> AdmissionSettings {
                 })
                 .collect(),
         }),
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         settings_commit: RevId("c".repeat(40)),
         definitions_commit: RevId("c".repeat(40)),
         short_title: None,

@@ -70,7 +70,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mintswarm_config::LocationReader;
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
-use mintswarm_domain::project::Location;
+use mintswarm_domain::project::{AppRole, Location};
 use mintswarm_domain::source_ref::Surface;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
@@ -270,6 +270,10 @@ pub struct KeeperClient {
     own_logins: Vec<Login>,
     /// The client's repository with the project's sources, which every text it writes passes.
     pub(crate) landing: LandingRefs,
+    /// The App slug-to-role pairs a project config is loaded with: the checked keeper config's
+    /// slug as [`AppRole::Keeper`], then each bee config's as [`AppRole::Bee`]; `None` for a
+    /// client built by [`with_tokens`](Self::with_tokens), which reads no config.
+    pub(crate) apps: Option<Vec<(String, AppRole)>>,
 }
 
 impl KeeperClient {
@@ -282,7 +286,9 @@ impl KeeperClient {
     /// store's environment, whose home directory the default config paths are below. The config
     /// is checked once, and refused before any key is read or request sent; its bot login is the
     /// author every comment must have. Only once it passes are the bee configs read, from the
-    /// same paths the check compares against, for the logins a release counts as the plane's.
+    /// same paths the check compares against, for the logins a release counts as the plane's, and
+    /// the keeper config's slug and theirs are the App slug-to-role pairs a project config is
+    /// loaded with.
     /// The sources are then resolved with the keeper's token client, reading the code
     /// repositories' parents only when `record` names a source, and a failed read is
     /// [`KeeperError::Sources`] with nothing written. The client is then built as
@@ -300,12 +306,12 @@ impl KeeperClient {
         let home = env.home.clone();
         let (tokens, config) = keeper_token_client(source, &lookup, Ok(env))?;
         let bot = config.bot_login();
+        let bees = bee_configs(&lookup, &home);
         let own_logins: Vec<Login> = std::iter::once(bot.clone())
-            .chain(
-                bee_configs(&lookup, &home)
-                    .iter()
-                    .map(mintswarm_github::AppConfig::bot_login),
-            )
+            .chain(bees.iter().map(mintswarm_github::AppConfig::bot_login))
+            .collect();
+        let apps: Vec<(String, AppRole)> = std::iter::once((config.slug.clone(), AppRole::Keeper))
+            .chain(bees.iter().map(|bee| (bee.slug.clone(), AppRole::Bee)))
             .collect();
         let tokens = Arc::new(tokens);
         let parents = TokenParents::new(
@@ -316,7 +322,7 @@ impl KeeperClient {
         );
         let sources = resolve(record, &parents).await?;
         let landing = LandingRefs::new(owner, repo, &sources)?;
-        Self::with_tokens(
+        let client = Self::with_tokens(
             key,
             owner,
             repo,
@@ -327,7 +333,11 @@ impl KeeperClient {
             bot,
             own_logins,
             landing,
-        )
+        )?;
+        Ok(Self {
+            apps: Some(apps),
+            ..client
+        })
     }
 
     /// The keeper's client for `owner/repo` on the API at `api_base`, minting with `tokens`, a
@@ -393,6 +403,7 @@ impl KeeperClient {
             app_id,
             own_logins,
             landing,
+            apps: None,
         })
     }
 
