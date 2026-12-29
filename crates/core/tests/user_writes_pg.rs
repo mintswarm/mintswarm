@@ -981,3 +981,124 @@ async fn mismatched_target_is_invalid() {
     assert_eq!(world.records().await, 0);
     assert!(world.sent().is_empty());
 }
+
+/// The placeholder sign-in App's id the derived via-sign-in comment fixture names.
+const SIGN_IN_APP: u64 = 2_000_001;
+
+/// The webhook fixture `name`, a derived copy or a recording, moved onto the world's
+/// repository and issue and sent by the linked person.
+fn echo_of(name: &str) -> serde_json::Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/webhooks")
+        .join(format!("{name}.json"));
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut payload: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+    payload["repository"]["full_name"] = serde_json::json!(REPO);
+    payload["issue"]["number"] = serde_json::json!(ISSUE);
+    payload["sender"]["login"] = serde_json::json!(PERSON);
+    payload["sender"]["id"] = serde_json::json!(PERSON_ID);
+    payload
+}
+
+/// The stored event's action id after ingesting `payload` as `event` through the Postgres
+/// echo linker, received at `at`.
+async fn echo_action(
+    world: &World,
+    event: &str,
+    payload: &serde_json::Value,
+    at: SystemTime,
+) -> Option<String> {
+    use mintswarm_core::echo_links::EchoLinks;
+    use mintswarm_core::projects::ProjectRoutes;
+    use mintswarm_core::testing::project::record;
+    use mintswarm_core::watch::{
+        Filter, Ingest, MemoryWatchLog, ProjectSenders, Senders, WEBHOOK_KIND, WatchLog,
+    };
+    use mintswarm_proto::watch::v1::WatchFilter;
+
+    let store = Arc::new(MemoryWatchLog::new());
+    let routes =
+        ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)]).expect("one project");
+    let (head, _) = tokio::sync::watch::channel(None);
+    let ingest = Ingest::new(
+        Arc::clone(&store),
+        Arc::new(head),
+        ProjectSenders::new(Senders::default(), routes),
+    )
+    .with_echo_links(EchoLinks::new(world.pool.clone(), SIGN_IN_APP).hook());
+    ingest
+        .ingest(
+            "d-echo",
+            event,
+            serde_json::to_vec(payload).expect("serialises"),
+            at,
+            None,
+        )
+        .await
+        .expect("the echo is stored");
+    let filter = Filter::new(WatchFilter {
+        kinds: vec![WEBHOOK_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter");
+    let events = store
+        .read_after(None, &filter, 10, false)
+        .await
+        .expect("the store reads")
+        .events;
+    assert_eq!(events.len(), 1);
+    events[0]
+        .action
+        .as_ref()
+        .map(|action| action.action_id.clone())
+}
+
+#[tokio::test]
+async fn a_written_comments_echo_carries_the_written_action_id() {
+    let world = World::new(true).await;
+    let payload = echo_of("issue_comment.created.via_sign_in");
+    let posted = serde_json::json!({
+        "id": payload["comment"]["id"],
+        "html_url": "https://github.com/acme/widgets/issues/7#issuecomment-7187926184",
+        "user": {"login": PERSON, "id": PERSON_ID, "type": "User"},
+        "body": "Approve",
+        "created_at": "2026-11-26T12:00:02Z", "updated_at": "2026-11-26T12:00:02Z"
+    });
+    world.github.reply(201, &posted.to_string());
+    let written = world.write(own_item(), comment()).await.expect("written");
+    assert_eq!(
+        written.object_id.as_deref(),
+        Some(payload["comment"]["id"].to_string().as_str())
+    );
+    world.clock.advance(Duration::from_secs(3));
+    assert_eq!(
+        echo_action(&world, "issue_comment", &payload, world.clock.now()).await,
+        Some(written.action.clone())
+    );
+    assert_eq!(
+        world
+            .record(&written.action)
+            .await
+            .echo_delivery_id
+            .as_deref(),
+        Some("d-echo")
+    );
+}
+
+#[tokio::test]
+async fn a_written_labels_echo_carries_the_written_action_id() {
+    let world = World::new(true).await;
+    world.github.reply(200, LABELS);
+    let mut payload = echo_of("issues.labeled");
+    payload["label"]["name"] = serde_json::json!("mintswarm");
+    let write = UserWrite::AddLabel {
+        label: "mintswarm".to_owned(),
+    };
+    let written = world.write(own_item(), write).await.expect("written");
+    assert_eq!(written.object_id, None);
+    world.clock.advance(Duration::from_secs(3));
+    assert_eq!(
+        echo_action(&world, "issues", &payload, world.clock.now()).await,
+        Some(written.action.clone())
+    );
+}
