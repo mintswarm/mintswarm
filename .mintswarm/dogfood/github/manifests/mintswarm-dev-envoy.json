@@ -1,12 +1,14 @@
 {
   "name": "mintswarm-dev-envoy",
   "url": "https://github.com/mintswarm/mintswarm",
-  "description": "mintswarm's sign-in App while dogfooding: asks for administration write so that an admin signed in through it creates the memory store's rulesets in mintswarm/mintswarm.",
+  "description": "mintswarm's sign-in App while dogfooding: asks for administration write so that an admin signed in through it creates the memory store's rulesets in mintswarm/mintswarm, and for pull requests and issues write for the owner's attention board, its second consumer, where the owner approves PRs and comments on issues with their own token.",
   "redirect_url": "http://127.0.0.1:8765/",
   "public": false,
   "default_permissions": {
     "administration": "write",
-    "metadata": "read"
+    "metadata": "read",
+    "pull_requests": "write",
+    "issues": "write"
   },
   "default_events": []
 }
