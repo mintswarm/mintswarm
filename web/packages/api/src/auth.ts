@@ -11,6 +11,8 @@ const UNAUTHENTICATED = 16;
 
 /** The edge's start route, which sends a browser to GitHub to sign in. */
 const START_PATH = "/auth/github/start";
+/** The oidc providers' start route. */
+const OIDC_START_PATH = "/auth/oidc/start";
 
 /** A device poll the person has not finished: the code to enter at GitHub, and when to ask again. */
 export interface DevicePending {
@@ -38,6 +40,8 @@ export interface AuthClient {
   logout(): Promise<void>;
   /** The start route's URL for `providerId`, returning to `returnTo` after the sign-in. */
   startUrl(providerId: string, returnTo: string): string;
+  /** The oidc start route's URL for `providerId`, returning to `returnTo` after the sign-in. */
+  oidcStartUrl(providerId: string, returnTo: string): string;
 }
 
 /** Reads an edge device poll's answer, or throws when it is neither of its two shapes. */
@@ -93,6 +97,9 @@ export function createAuthClient(options: ClientOptions): AuthClient {
     },
     startUrl: (providerId, returnTo) =>
       `${options.baseUrl}${START_PATH}?provider=${encodeURIComponent(providerId)}` +
+      `&return_to=${encodeURIComponent(returnTo)}`,
+    oidcStartUrl: (providerId, returnTo) =>
+      `${options.baseUrl}${OIDC_START_PATH}?provider=${encodeURIComponent(providerId)}` +
       `&return_to=${encodeURIComponent(returnTo)}`,
   };
 }
