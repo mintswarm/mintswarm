@@ -1,4 +1,8 @@
-import { type ActionAvailabilityJson, createAuthClient } from "@mintswarm/api";
+import {
+  type ActionAvailabilityJson,
+  type AvailabilityStateJson,
+  createAuthClient,
+} from "@mintswarm/api";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { ActionControl } from "./action-control";
@@ -44,11 +48,14 @@ test("open_on_github renders a link to the given URL and no button", () => {
 });
 
 test.each<[string, ActionAvailabilityJson | undefined]>([
-  ["hidden", { state: "AVAILABILITY_STATE_HIDDEN", reason: "AVAILABILITY_REASON_INSUFFICIENT_ROLE" }],
+  [
+    "hidden",
+    { state: "AVAILABILITY_STATE_HIDDEN", reason: "AVAILABILITY_REASON_INSUFFICIENT_ROLE" },
+  ],
   ["confirm", { state: "AVAILABILITY_STATE_CONFIRM" }],
   ["unspecified", { state: "AVAILABILITY_STATE_UNSPECIFIED" }],
   ["an absent state", {}],
-  ["an unknown state", { state: "AVAILABILITY_STATE_LATER" as ActionAvailabilityJson["state"] }],
+  ["an unknown state", { state: "AVAILABILITY_STATE_LATER" as AvailabilityStateJson }],
   ["an absent entry", undefined],
 ])("%s renders nothing", (_, availability) => {
   const { container } = render(
