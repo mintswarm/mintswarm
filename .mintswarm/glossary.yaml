@@ -4622,3 +4622,12 @@ terms:
     not: ["job log", "fact journal"]
     refs: ["docs/architecture/metrics.md"]
     symbols: ["PgFacts"]
+
+  - term: "request description"
+    definition: >-
+      The plane's one-line text for a device-flow login, naming its client kind, requesting host
+      and start time, which the client shows beside the user code and verification URL so the
+      person can check that the request is their own.
+    kind: "project"
+    see: ["device flow", "device login"]
+    refs: ["docs/architecture/authentication.md#messages"]
