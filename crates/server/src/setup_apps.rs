@@ -16,7 +16,8 @@
 //!    `installation.webhook_url`'s warning.
 //! 3. **The page**, which posts the manifest to GitHub with a random state, served at `GET /`
 //!    and written to [`PAGE_FILE`], mode 0600, beside the settings file, removed when the code
-//!    phase ends and on every exit.
+//!    phase ends and on every exit, a stop by [`run`]'s `stop` (SIGINT or SIGTERM in the binary)
+//!    among them.
 //! 4. **The code**, from `GET /callback` with exactly one `code` and the `state`, on a loopback
 //!    Host, or pasted at the prompt as the redirect address or the bare code: the first valid one
 //!    wins, the listener is shut down, and the code is converted once with
@@ -170,13 +171,47 @@ impl Lines {
     }
 }
 
-/// Runs `setup apps` for `request`, as the module doc describes, with stdin read from `stdin`.
+/// Runs `setup apps` for `request`, as the module doc describes, with stdin read from `stdin`,
+/// until it ends or `stop` resolves. A stop drops the run, the page file with it, and exits with
+/// [`REFUSED`] before the page file is written and [`FAILED`] after.
 pub async fn run<L>(
     request: &Request,
     host: HostEnv<'_, L>,
     stdin: impl Read + Send + 'static,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
+    stop: impl Future<Output = ()>,
+) -> u8
+where
+    L: Fn(&str) -> Option<OsString>,
+{
+    let shown = AtomicBool::new(false);
+    let ended = {
+        let steps = steps(request, host, stdin, stdout, &mut *stderr, &shown);
+        tokio::select! {
+            code = steps => Some(code),
+            () = stop => None,
+        }
+    };
+    match ended {
+        Some(code) => code,
+        None if shown.load(Ordering::Relaxed) => refuse(
+            stderr,
+            "stopped by a signal; the page file is removed",
+            FAILED,
+        ),
+        None => refuse(stderr, "stopped by a signal; no App was created", REFUSED),
+    }
+}
+
+/// The steps of [`run`]; `shown` is set once the page file is written.
+async fn steps<L>(
+    request: &Request,
+    host: HostEnv<'_, L>,
+    stdin: impl Read + Send + 'static,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+    shown: &AtomicBool,
 ) -> u8
 where
     L: Fn(&str) -> Option<OsString>,
@@ -238,7 +273,7 @@ where
         return REFUSED;
     };
     create(
-        request, &config, &text, &name, prepared, &mut lines, stdout, stderr,
+        request, &config, &text, &name, prepared, &mut lines, stdout, stderr, shown,
     )
     .await
 }
@@ -383,6 +418,7 @@ async fn create(
     lines: &mut Lines,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
+    shown: &AtomicBool,
 ) -> u8 {
     let web = config.github.web.trim_end_matches('/');
     let owner = request.owner.as_deref();
@@ -433,14 +469,17 @@ async fn create(
             );
         }
     };
-    let shown = if bound.ip().is_unspecified() {
+    shown.store(true, Ordering::Relaxed);
+    let page_address = if bound.ip().is_unspecified() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
     } else {
         bound
     };
     say(
         stdout,
-        &format!("to create {name} on GitHub, open http://{shown}/ in a browser on this host"),
+        &format!(
+            "to create {name} on GitHub, open http://{page_address}/ in a browser on this host"
+        ),
     );
     say(
         stdout,

@@ -172,6 +172,15 @@ where
     F: FnOnce(Shared, Shared, mpsc::Sender<Vec<u8>>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    run_stopped_with(config, std::future::pending(), drive).await
+}
+
+/// [`run_with`], with the run stopped when `stop` resolves, as a signal stops the binary's.
+async fn run_stopped_with<F, Fut>(config: &Path, stop: impl Future<Output = ()>, drive: F) -> Ran
+where
+    F: FnOnce(Shared, Shared, mpsc::Sender<Vec<u8>>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let (sender, stdin) = fed();
     let (stdout, stderr) = (Shared::default(), Shared::default());
     let request = SetupRequest {
@@ -187,7 +196,7 @@ where
         env: KeyStoreEnv::from_process(),
     };
     let (mut out, mut err) = (stdout.clone(), stderr.clone());
-    let command = run(&request, host, stdin, &mut out, &mut err);
+    let command = run(&request, host, stdin, &mut out, &mut err, stop);
     let driver = drive(stdout.clone(), stderr.clone(), sender);
     let (code, ()) = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(command, driver)
@@ -692,6 +701,31 @@ async fn a_bad_state_is_refused_and_the_command_keeps_waiting() {
     .await;
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(conversions(&github), 1);
+}
+
+#[tokio::test]
+async fn a_stop_while_waiting_for_the_code_removes_the_page_file() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    let (dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let stopped = async {
+        let _ = stopped.await;
+    };
+    let page_file = dir.path().join(PAGE_FILE);
+    let ran = run_stopped_with(&path, stopped, |stdout, _, _sender| {
+        let page_file = page_file.clone();
+        async move {
+            wait_for(&stdout, "open http://").await;
+            assert!(page_file.exists(), "the page file is written");
+            stop.send(()).expect("the run waits");
+        }
+    })
+    .await;
+    assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    assert!(ran.stderr.contains("stopped by a signal"), "{}", ran.stderr);
+    assert!(!page_file.exists(), "the page file is removed");
+    assert!(github.requests().is_empty());
 }
 
 #[tokio::test]

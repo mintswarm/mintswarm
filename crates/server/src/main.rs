@@ -1700,13 +1700,23 @@ fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
         tools: &Tools::default(),
         env: KeyStoreEnv::from_process(),
     };
-    let code = runtime.block_on(setup_apps::run(
-        &request,
-        host,
-        std::io::stdin(),
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    ));
+    let code = runtime.block_on(async {
+        // Watched before the run starts, so a SIGINT or SIGTERM drops the run, and with it the
+        // page file, instead of killing the process.
+        let Ok(mut stop) = Stop::watch() else {
+            eprintln!("mintswarm-server setup apps: cannot watch the signals; no App was created");
+            return setup_apps::REFUSED;
+        };
+        setup_apps::run(
+            &request,
+            host,
+            std::io::stdin(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            stop.next(),
+        )
+        .await
+    });
     // The stdin thread may still wait on a line; it ends with the process.
     runtime.shutdown_timeout(RUNTIME_STOP);
     ExitCode::from(code)
@@ -2474,8 +2484,8 @@ fn stopped_line(stopped: Stopped, deadline: u64) -> String {
     format!("mintswarm-server webhooks: stopped; {how}; every queued delivery was handled")
 }
 
-/// The signals that stop `webhooks` or `serve`, watched from before either listens, so a stop
-/// always takes the subcommand's graceful path instead of killing it outright.
+/// The signals that stop `webhooks`, `serve` or `setup apps`, watched before any of them listens,
+/// so a stop always takes the subcommand's graceful path instead of killing it outright.
 struct Stop {
     interrupt: Signal,
     terminate: Signal,
