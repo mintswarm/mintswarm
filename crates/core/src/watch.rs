@@ -18,7 +18,10 @@
 //! [`AuthorisationRevoked`] hook, which revokes the sender's GitHub link, and a `member`,
 //! `membership`, `organization` or `team` delivery to that path that [`membership_change`] reads
 //! awaits its [`MembershipChanged`] hook, which ends the sessions an organisation admitted on a
-//! removal and drops RepoRole entries.
+//! removal and drops RepoRole entries. Before the append, a routed delivery's echo linking hook
+//! ([`Ingest::with_echo_links`]) links it to the user action record of the write it echoes, as
+//! [`echo_query`] reads it, or flags a created comment via the sign-in App that no record
+//! matched.
 //!
 //! [`merge_refused::event`] turns a merge refusal the keeper posted into a `plane.merge_refused`
 //! plane event, which the keeper's evaluation appends through an [`appender`]'s
@@ -75,6 +78,7 @@ use mintswarm_proto::watch::v1;
 use uuid::{Uuid, Variant};
 
 pub mod directive_pending;
+mod echo;
 mod filter;
 mod github;
 mod ingest;
@@ -96,6 +100,7 @@ mod subscribe;
 mod trust;
 
 pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
+pub use echo::{ECHO_WINDOW, EchoLink, EchoQuery, EchoRule, echo_query};
 pub use filter::Filter;
 pub(crate) use github::untrusted_within;
 pub use github::{
