@@ -4533,3 +4533,13 @@ terms:
     not: ["held interaction", "held event"]
     refs: ["docs/architecture/projects.md"]
     symbols: ["ProbeVerdicts", "probe_loop"]
+
+  - term: "catalogue version"
+    definition: >-
+      The version of the mintswarm.facts instrumentation scope that every fact is written under,
+      raised by each addition to the fact catalogue. A reader accepts every version from 1 up to
+      the one it was built with.
+    kind: "project"
+    see: ["fact"]
+    refs: ["docs/architecture/metrics.md", "crates/domain/src/facts.rs"]
+    symbols: ["CATALOGUE_VERSION"]
