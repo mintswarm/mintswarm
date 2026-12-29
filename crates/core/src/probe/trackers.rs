@@ -129,7 +129,6 @@ async fn source<H: ProjectProbeHost>(
     covered: &Covered,
 ) -> Option<MissingCapability> {
     let read = reads
-        .host
         .issues_readable(&repo_of(tracker), &covered.credential)
         .await;
     match read {

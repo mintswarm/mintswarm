@@ -29,6 +29,7 @@ use mintswarm_config::{ActionTable, Trust, TrustPermission};
 use mintswarm_core::control::CLIENT_HEADER;
 use mintswarm_core::intake::{IntakeService, SUBMIT_TICKET_RPC, TicketFiler, TicketFilers};
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::{JOB_QUEUE_LOCK_KEY, PgJobQueue};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::tracker::{FakeTracker, FakeTrackerError, FakeWrite};
@@ -386,6 +387,7 @@ async fn setup() -> World {
             definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         },
     );
+    admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
     let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
     for number in SEEDED {
         fake.add_issue(seeded(number));

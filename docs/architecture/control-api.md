@@ -202,7 +202,7 @@ A draft is stored and answered as the client sent it, its text whole, and only `
 | `ISSUE_UNKNOWN` | `parent`, `blocked_by` | the project's tracker repository has no full row of that number in the [work-item DAG](item-dag.md#the-reads); one finding for each distinct number |
 | `LABEL_RESERVED` | `labels` | it equals a `tracker.ingest.trusted.labels` entry, ignoring ASCII case; one finding for each distinct label |
 
-The kinds and the trusted labels are those of the latest settings commit the trust loop read. The component names are read once, at the head of the definitions location's ref, so a component added later is unknown until `serve` restarts. Until the settings load the call is `PROJECT_SETTINGS_UNAVAILABLE`, and a project whose settings never load, such as one with no code repository, always answers that.
+The kinds and the trusted labels are those of the latest settings commit the trust loop read. The component names are read once, at the head of the definitions location's ref, so a component added later is unknown until `serve` restarts. Until the settings load the call is `PROJECT_SETTINGS_UNAVAILABLE`, as it is while the [probe hold](projects.md#the-probe-hold) keeps the project, and a project whose settings never load, such as one with no code repository, always answers that.
 
 **`SearchTickets`** reads, in one snapshot, the project's tracker repository and a page of its full rows there in the [work-item DAG](item-dag.md#the-reads), never a stub, and changes nothing and records nothing:
 
@@ -246,7 +246,7 @@ The four calls' error reasons:
 | `PAGE_SIZE_INVALID` | `INVALID_ARGUMENT` | a search with a negative `page_size` |
 | `PAGE_TOKEN_INVALID` | `INVALID_ARGUMENT` | a search whose `page_token` is malformed, or of another call, project or filter |
 | `FILTER_INVALID` | `INVALID_ARGUMENT` | a search with an unspecified or unknown kind, or a NUL character in `query`, `states` or `components`; the `ErrorInfo` metadata's `field` names it |
-| `PROJECT_SETTINGS_UNAVAILABLE` | `UNAVAILABLE` | `ValidateTicket`, a submit, or a search with `components`, before the project's settings have loaded |
+| `PROJECT_SETTINGS_UNAVAILABLE` | `UNAVAILABLE` | `ValidateTicket`, a submit, or a search with `components`, before the project's settings have loaded or while the [probe hold](projects.md#the-probe-hold) keeps it |
 | `DATABASE_UNAVAILABLE` | `UNAVAILABLE` | the database could not be reached or did not answer in time, or a lock wait ran out; after a missing answer a write may have been made and its answer stored, so it is sent again with the same `request_id` |
 | `DATABASE_FAILED` | `INTERNAL` | any other database failure |
 | `TRACKER_UNAVAILABLE` | `UNAVAILABLE` | a submit's tracker request could not be made, or kept failing in a way that may pass; the commit's orphan rounds running out included |

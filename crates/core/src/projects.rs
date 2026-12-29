@@ -1,7 +1,10 @@
 //! The plane's projects (design #892 §4.7): [`ProjectRoutes`], the one map from a repository to
 //! the project that names it, and [`reconcile`], which writes the project records of
-//! `mintswarm.yaml` into the `projects` table and its child tables, and [`stored_trackers`],
-//! which reads back the trackers `project_trackers` holds, each with its role.
+//! `mintswarm.yaml` into the `projects` table and its child tables, [`stored_trackers`], which
+//! reads back the trackers `project_trackers` holds, each with its role, and
+//! [`project_observed`], the one answer to whether a project is observed: its stored mode, which
+//! a reconcile writes as `observed` and never changes, and its latest probe verdict, so a held
+//! project is not observed whatever its stored mode.
 //!
 //! A project names repositories in several roles: its code repositories, its trackers' locators,
 //! its factory definitions and settings locations, and its memory store. Every repository it
@@ -17,9 +20,11 @@ use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
 
+mod observed;
 mod reconcile;
 mod trackers;
 
+pub use observed::{ProjectObservedError, observed, project_observed};
 pub use reconcile::{ReconcileError, Reconciled, reconcile};
 pub use trackers::{StoredTracker, StoredTrackersError, stored_trackers};
 

@@ -19,6 +19,9 @@
 //! - **On a load that passes**, each code repository without its repository settings document
 //!   fails, and each App role an action names that resolves to nothing is a warning. On a failed
 //!   load, those checks and the components' label expansion are listed as not run.
+//!
+//! Each loader error notes the wait its rate-limited read asked for in the report
+//! ([`PinError::retry_after`]), as the probe's own reads do.
 
 use mintswarm_config::{
     CONFIG_FILE, DocumentKind, LocationKind, MappingDocument, Pins, ProjectConfigError,
@@ -127,7 +130,6 @@ pub(super) async fn location_refs<H: ProjectProbeHost>(
             continue;
         }
         let head = reads
-            .host
             .branch_head_with(&repo, &location.git_ref, &covered.credential)
             .await;
         match head {
@@ -208,7 +210,10 @@ pub(super) async fn documents<H: ProjectProbeHost>(
                         });
                         reported.push(document);
                     }
-                    Err(error) => unloaded_files.push(error),
+                    Err(error) => {
+                        report.note_wait(wait_of(&error));
+                        unloaded_files.push(error);
+                    }
                     Ok(_) => {}
                 }
             }
@@ -244,7 +249,10 @@ pub(super) async fn documents<H: ProjectProbeHost>(
                         missing_mappings.push(mapping);
                         MappingState::Missing
                     }
-                    Err(error) => MappingState::NotLoaded(error),
+                    Err(error) => {
+                        report.note_wait(wait_of(&error));
+                        MappingState::NotLoaded(error)
+                    }
                 }
             }
             None => MappingState::Unread,
@@ -307,6 +315,7 @@ pub(super) async fn documents<H: ProjectProbeHost>(
                     documents.components = Some(components);
                 }
                 Err(error) => {
+                    report.note_wait(wait_of(&error));
                     match &error {
                         ProjectConfigError::DuplicateComponent { name, .. } => {
                             report.failures.push(ProbeFailure::DuplicateComponent {
@@ -359,6 +368,11 @@ pub(super) async fn documents<H: ProjectProbeHost>(
         }
     }
     documents
+}
+
+/// The wait a loader error's read asked for, when it is a rate limit that asked for one.
+fn wait_of(error: &ProjectConfigError) -> Option<std::time::Duration> {
+    PinError::Config(error.clone()).retry_after()
 }
 
 /// The [`ProbeFailure::DocumentNotLoaded`] of a loader error: the document it names, the kind of

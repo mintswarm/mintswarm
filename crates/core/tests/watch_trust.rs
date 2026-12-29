@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{Action, ActionTable, People, Trust, TrustPermission};
 use mintswarm_core::pins::{HostedLocations, HostedRepo, PinHost};
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::{parts, record};
@@ -472,6 +473,14 @@ async fn settle() {
 }
 
 /// The admission entry of [`widgets`].
+/// An admission table in which the project `widgets` has passed its probe, so its lookup waits on
+/// its settings alone.
+fn probed() -> ProjectAdmission {
+    let admission = ProjectAdmission::default();
+    admission.record_verdict(&project(), ProbeVerdict::Passed);
+    admission
+}
+
 fn entry(admission: &ProjectAdmission) -> Arc<AdmissionSettings> {
     match admission.get(&project()) {
         AdmissionLookup::Loaded(settings) => settings,
@@ -493,7 +502,7 @@ fn marking(marks: &SettingsMarks) -> mintswarm_core::watch::HandOff {
 async fn a_trusted_author_at_the_settings_location_is_a_maintainer_in_every_repository() {
     let host = scripted_host();
     let senders = senders(&[widgets()]);
-    let admission = ProjectAdmission::default();
+    let admission = probed();
     let marks = SettingsMarks::default();
     let wake = marks.register(&widgets());
     let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
@@ -700,7 +709,7 @@ fn component_labels_name_the_components_in_label_order_once() {
 async fn a_settings_push_reads_the_new_commits_trust() {
     let host = scripted_host();
     let senders = senders(&[widgets()]);
-    let admission = ProjectAdmission::default();
+    let admission = probed();
     let marks = SettingsMarks::default();
     let wake = marks.register(&widgets());
     let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
@@ -745,7 +754,7 @@ async fn the_head_check_reads_a_new_commit_after_five_minutes() {
     assert_eq!(SETTINGS_CHECK, Duration::from_secs(300));
     let host = scripted_host();
     let senders = senders(&[widgets()]);
-    let admission = ProjectAdmission::default();
+    let admission = probed();
     let mut running = Running::start(
         source(&host),
         project(),
@@ -783,7 +792,7 @@ async fn the_head_check_reads_a_new_commit_after_five_minutes() {
 async fn an_unchanged_head_reads_no_settings_file() {
     let host = scripted_host();
     let senders = senders(&[widgets()]);
-    let admission = ProjectAdmission::default();
+    let admission = probed();
     let marks = SettingsMarks::default();
     let wake = marks.register(&widgets());
     let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
@@ -824,7 +833,7 @@ async fn the_trust_read_reads_nothing_outside_the_settings_location() {
     let host = scripted_host();
     host.strict();
     let senders = senders(&[widgets()]);
-    let admission = ProjectAdmission::default();
+    let admission = probed();
     let mut running = Running::start(
         source(&host),
         project(),
@@ -862,7 +871,7 @@ async fn the_trust_read_reads_nothing_outside_the_settings_location() {
 async fn the_admission_entry_records_the_settings_head() {
     let host = scripted_host();
     let senders = senders(&[widgets()]);
-    let admission = ProjectAdmission::default();
+    let admission = probed();
     let mut running = Running::start(
         source(&host),
         project(),
@@ -881,7 +890,7 @@ async fn the_admission_entry_records_the_settings_head() {
 async fn component_names_come_from_the_definitions_head() {
     let host = scripted_host();
     let senders = senders(&[widgets()]);
-    let admission = ProjectAdmission::default();
+    let admission = probed();
     let marks = SettingsMarks::default();
     let wake = marks.register(&widgets());
     let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
@@ -920,7 +929,7 @@ async fn component_names_come_from_the_definitions_head() {
 async fn a_failed_re_read_keeps_the_previous_senders_and_admission_entry() {
     let host = scripted_host();
     let senders = senders(&[widgets()]);
-    let admission = ProjectAdmission::default();
+    let admission = probed();
     let marks = SettingsMarks::default();
     let wake = marks.register(&widgets());
     let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
@@ -1004,6 +1013,39 @@ fn a_settings_push_names_its_repository_and_branch() {
     }))
     .expect("the body serialises");
     assert_eq!(settings_push(&normalised("push", tag)), None);
+}
+
+#[test]
+fn the_lookup_waits_on_the_probe_verdict() {
+    let admission = ProjectAdmission::default();
+    let settings = AdmissionSettings::of(trusting("alice", &RevId(HEAD.to_owned())), names());
+    admission.set(&project(), settings);
+    assert_eq!(
+        admission.get(&project()),
+        AdmissionLookup::NotLoaded,
+        "no verdict yet"
+    );
+    admission.record_verdict(&project(), ProbeVerdict::Held);
+    assert_eq!(
+        admission.get(&project()),
+        AdmissionLookup::NotLoaded,
+        "held"
+    );
+    admission.record_verdict(&project(), ProbeVerdict::Passed);
+    assert!(
+        matches!(admission.get(&project()), AdmissionLookup::Loaded(_)),
+        "passed"
+    );
+    admission.record_verdict(&project(), ProbeVerdict::Held);
+    assert_eq!(
+        admission.get(&project()),
+        AdmissionLookup::NotLoaded,
+        "held again"
+    );
+    assert_eq!(
+        admission.verdicts().get(&project()),
+        Some(ProbeVerdict::Held)
+    );
 }
 
 #[test]
@@ -1109,7 +1151,7 @@ async fn until_ready(source: Scripted, senders: &ProjectSenders) -> Vec<TrustRep
         source,
         project(),
         senders,
-        &ProjectAdmission::default(),
+        &probed(),
         Arc::new(Notify::new()),
     );
     running.ready().await;
@@ -1206,6 +1248,8 @@ async fn a_failing_project_stays_self_only_and_holds_back_no_other() {
     let senders = senders(&[failing_project.clone(), loaded_project.clone()]);
     let (failing_id, loaded_id) = (failing_project.id().clone(), loaded_project.id().clone());
     let admission = ProjectAdmission::default();
+    admission.record_verdict(&failing_id, ProbeVerdict::Passed);
+    admission.record_verdict(&loaded_id, ProbeVerdict::Passed);
     assert_eq!(admission.get(&failing_id), AdmissionLookup::NotLoaded);
     assert_eq!(admission.get(&loaded_id), AdmissionLookup::NotLoaded);
     let (failing_source, _) = Scripted::new(Vec::new());

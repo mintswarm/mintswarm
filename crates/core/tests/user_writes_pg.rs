@@ -32,6 +32,7 @@ use mintswarm_core::availability::ownership::NoAcceptedState;
 use mintswarm_core::availability::{Target, never_confirm, urls};
 use mintswarm_core::ext::{PgTx, SingleTenant, TenantId};
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::tracker::github::{UserWrite, UserWrites};
 use mintswarm_core::user_writes::{ACTION_REFUSED, UserWritePath, UserWriteRequest};
@@ -303,6 +304,7 @@ impl World {
         });
         let admission = ProjectAdmission::default();
         admission.set(&ProjectId(PROJECT.to_owned()), settings());
+        admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
         let github = Responder::start().await;
         let path_grants = match path_grants {
             PathGrants::Served => Some(grants),

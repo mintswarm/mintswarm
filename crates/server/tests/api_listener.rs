@@ -83,6 +83,7 @@ mod pg_tests {
     use mintswarm_core::item_dag::trigger::reconcile_job;
     use mintswarm_core::migrations;
     use mintswarm_core::plane;
+    use mintswarm_core::probe::ProbeVerdict;
     use mintswarm_core::projects::ProjectRoutes;
     use mintswarm_core::queue::PgJobQueue;
     use mintswarm_core::testing::pg::{self, TestDatabase};
@@ -594,6 +595,7 @@ mod pg_tests {
     fn admission_and_senders() -> (ProjectAdmission, ProjectSenders) {
         let admission = ProjectAdmission::default();
         admission.set(&project(), settings());
+        admission.record_verdict(&project(), ProbeVerdict::Passed);
         let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
             .expect("no repository is shared");
         let senders =
