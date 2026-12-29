@@ -72,8 +72,9 @@ pub const SESSION_COOKIE_HOST: &str = "__Host-mintswarm_session";
 /// The pre-session cookie's name on a loopback `http` origin.
 pub const PRE_SESSION_COOKIE: &str = "mintswarm_pre_session";
 
-/// The pre-session cookie's name on an `https` origin.
-pub const PRE_SESSION_COOKIE_SECURE: &str = "__Secure-mintswarm_pre_session";
+/// The pre-session cookie's name on an `https` origin: host-prefixed, so another host of the
+/// site cannot set it.
+pub const PRE_SESSION_COOKIE_HOST: &str = "__Host-mintswarm_pre_session";
 
 /// The `return_to` of a flow that names none.
 const DEFAULT_RETURN_TO: &str = "/";
@@ -93,14 +94,14 @@ pub struct CookieNames {
 
 impl CookieNames {
     /// The names on `installation`'s public origin: [`SESSION_COOKIE_HOST`] and
-    /// [`PRE_SESSION_COOKIE_SECURE`] on an `https` origin, [`SESSION_COOKIE`] and
+    /// [`PRE_SESSION_COOKIE_HOST`] on an `https` origin, [`SESSION_COOKIE`] and
     /// [`PRE_SESSION_COOKIE`] otherwise.
     #[must_use]
     pub fn of(installation: &InstallationSettings) -> Self {
         if installation.public_origin.starts_with("https://") {
             Self {
                 session: SESSION_COOKIE_HOST,
-                pre_session: PRE_SESSION_COOKIE_SECURE,
+                pre_session: PRE_SESSION_COOKIE_HOST,
             }
         } else {
             Self {
