@@ -1122,7 +1122,7 @@ impl Drop for DevelopmentTask {
 /// `push` delivery of a project, where `serve` marks the project's trust loop for a re-read when
 /// the push moved its settings location ([`settings_pushes`]), and the echo linking hook,
 /// awaited for each routed delivery before its append, where `serve` links the delivery to the
-/// user action record of the write it echoes ([`echo_links`]).
+/// user action record of the write it echoes ([`EchoLinks::hook`]).
 #[derive(Default)]
 pub struct IngestHooks {
     /// The delivery relay.

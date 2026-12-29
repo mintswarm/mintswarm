@@ -1064,7 +1064,7 @@ async fn a_written_comments_echo_carries_the_written_action_id() {
         "body": "Approve",
         "created_at": "2026-11-26T12:00:02Z", "updated_at": "2026-11-26T12:00:02Z"
     });
-    world.github.reply(201, &posted.to_string());
+    world.github.reply(201, posted.to_string());
     let written = world.write(own_item(), comment()).await.expect("written");
     assert_eq!(
         written.object_id.as_deref(),
