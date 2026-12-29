@@ -12,7 +12,6 @@ publish = false
 # their dependencies stay out of a plain library build.
 fakes = [
     "dep:jsonwebtoken",
-    "dep:sha2",
     "dep:tonic-types",
     "tokio/rt",
     "tokio/net",
@@ -53,11 +52,12 @@ unicode-normalization = { workspace = true }
 # its next deadline, and the fake runner runs its reader task.
 tokio = { workspace = true, features = ["sync"] }
 # Behind `fakes`: `jsonwebtoken` verifies the runner's EdDSA assertions in the fake plane
-# and signs them in the fake runner, and `sha2` hashes the blobs the fake plane and the
-# fake runner handle and the records and capability digests the conformance suite in
-# `src/fakes/conformance.rs` sends.
+# and signs them in the fake runner.
 jsonwebtoken = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
+# `otlp`'s `sha256`, the identity of a record's protobuf bytes; the fakes also hash the
+# blobs the fake plane and the fake runner handle and the records and capability digests
+# the conformance suite in `src/fakes/conformance.rs` sends.
+sha2 = { workspace = true }
 # Behind `fakes`: the fake plane's `Register` refusals carry their reason as a
 # `google.rpc.ErrorInfo` detail.
 tonic-types = { workspace = true, optional = true }

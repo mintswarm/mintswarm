@@ -2788,6 +2788,11 @@ const DRAFT_REVISION_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229063854_item_draft_revision.up.sql");
 const DRAFT_REVISION_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261229063854_item_draft_revision.down.sql");
+/// The migration that adds the plane's facts table and its head row.
+const FACTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229080711_facts.up.sql");
+const FACTS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229080711_facts.down.sql");
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2884,6 +2889,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, FACTS_DOWN, "the facts' down migration").await;
     run_migration(
         &admin,
         DRAFT_REVISION_DOWN,
@@ -3276,6 +3282,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the draft revision's up migration",
     )
     .await;
+    run_migration(&admin, FACTS_UP, "the facts' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -4094,6 +4101,22 @@ async fn schema_ready_needs_the_trust_permissions_table() {
         "the trust permissions' up migration",
     )
     .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_facts_tables() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, FACTS_DOWN, "the facts' down migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, FACTS_UP, "the facts' up migration").await;
     queue
         .schema_ready()
         .await
