@@ -1,99 +1,65 @@
-//! The admission settings read and the trust loop: a `GitHubTrustSource` reading
-//! `.mintswarm/config.yaml` at the work branch's head from a scripted GitHub, the settings it
-//! loads and the tracker reads it builds from them, a trusted author classed MAINTAINER through
-//! `Ingest`, the loop's waits and reports under paused tokio time, one project's failure leaving
-//! the others' deliveries ingested, and the not-loaded lookup. Each project is a record whose
-//! code repository carries its work branch, and its senders are found through the routes.
+//! The admission settings read and the trust loop: a `LocationTrustSource` reading a project's
+//! settings location and its definitions location over a scripted host, the settings it reads, a
+//! trusted author classed MAINTAINER through `Ingest` in every repository of the project, the
+//! re-read on a settings push and on the periodic head check, the cache that serves an unchanged
+//! head with no settings read, the loop's waits and reports under paused tokio time, one project's
+//! failure leaving the others' deliveries ingested, and the not-loaded lookup.
+//!
+//! The project names two code repositories, `acme/widgets` and `acme/gadgets`, its settings
+//! location in `acme/settings` and its definitions location in `acme/defs`, so each read's
+//! commit and repository can be told apart.
 
 #![cfg(test)]
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::{Action, ActionTable, People, Trust};
+use mintswarm_core::pins::{HostedLocations, HostedRepo, PinHost};
 use mintswarm_core::projects::ProjectRoutes;
-use mintswarm_core::testing::project::record;
-use mintswarm_core::tracker::github::InstallationTokens;
+use mintswarm_core::testing::host::FakeHost;
+use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
-    AdmissionLookup, AdmissionSettings, ComponentLabels, Filter, GitHubTrustSource, Ingest,
-    LoadTrustError, MemoryWatchLog, PERMANENT_RETRY, ProjectAdmission, ProjectSenders,
-    SenderClasses, Senders, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource,
-    WEBHOOK_KIND, WatchLog, load_error, trust_loop,
+    AdmissionLookup, AdmissionSettings, ComponentLabels, ComponentNames, Filter, Ingest,
+    LocationTrustSource, MemoryWatchLog, Normalised, PERMANENT_RETRY, ProjectAdmission,
+    ProjectSenders, ReadTrustError, SETTINGS_CHECK, SenderClasses, Senders, SettingsAdmission,
+    SettingsMarks, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, WEBHOOK_KIND,
+    WatchLog, read_admission_settings, read_error, settings_push, trust_loop,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError};
-use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::ids::{ProjectId, RevId};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
-use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::{GitHubRepoReads, Permissions, Token, TokenError};
+use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
 use mintswarm_proto::watch::v1::{ActorClass, WatchFilter};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-const REPOSITORY: &str = "acme/widgets";
+const WIDGETS: &str = "acme/widgets";
+const GADGETS: &str = "acme/gadgets";
+const SETTINGS_REPO: &str = "acme/settings";
+const SETTINGS_REF: &str = "mintswarm-settings";
+/// The settings location's directory in its repository.
+const SETTINGS_DIR: &str = "factory";
+const DEFINITIONS_REPO: &str = "acme/defs";
+const DEFINITIONS_REF: &str = "main";
+const WORK_BRANCH: &str = "trunk";
+const SETTINGS_HEAD: &str = "1111111111111111111111111111111111111111";
+const NEXT_HEAD: &str = "2222222222222222222222222222222222222222";
+const DEFINITIONS_HEAD: &str = "3333333333333333333333333333333333333333";
+const WORK_HEAD: &str = "4444444444444444444444444444444444444444";
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const PLANE: &str = "mintswarm-dev-keeper[bot]";
 const BEE: &str = "mintswarm-dev-bee[bot]";
-/// The smallest config the loader accepts that trusts `alice`.
-const CONFIG: &str = "tracker:
-  ingest:
-    trusted:
-      authors: [alice]
-components:
-  core:
-    paths: [\"x/**\"]
-pipeline:
-  plan:
-    approval:
-      mode: human
-  plan-review: { max_rounds: 3 }
-  design-review: { max_rounds: 3 }
-  decomposition-review: { max_rounds: 3 }
-  review: { max_rounds: 5 }
-  landing:
-    mode: human
-    footprint: { lines_factor: 1.5 }
-";
+const KEEPER_SLUG: &str = "mintswarm-dev-keeper";
 
-/// [`CONFIG`] with `tracker.kinds`, `tracker.state` in labels mode, `tracker.short_title` in
-/// field mode and a 45-second de-admission grace.
-const ADMISSION_CONFIG: &str = "tracker:
-  kinds:
-    source: issue_types
-    design:         { issue_type: Design }
-    plan:           { issue_type: Plan }
-    implementation: { issue_type: Task }
-  state:
-    source: labels
-    label: \"s:{option}\"
-    status: off
-    options:
-      - { name: none }
-      - { name: queued }
-      - { name: blocked }
-      - { name: planning }
-      - { name: awaiting approval }
-      - { name: implementing }
-      - { name: in review }
-      - { name: awaiting merge }
-      - { name: escalated }
-      - { name: done }
-  short_title:
-    source: field
-    field: msw-short-title
-    label: \"t:{option}\"
-  ingest:
-    trusted:
-      authors: [alice]
-components:
-  core:
-    paths: [\"x/**\"]
-pipeline:
+/// The smallest `settings.yaml` the read accepts, with a 45-second de-admission grace.
+const SETTINGS: &str = "pipeline:
   deadmission_grace_seconds: 45
   plan:
     approval:
@@ -105,131 +71,255 @@ pipeline:
   landing:
     mode: human
     footprint: { lines_factor: 1.5 }
+actions:
+  approve_plan: { people: issue_owner, apps: [] }
 ";
+
+/// The mapping `default`: kinds from issue types, the state in labels mode, the short title in
+/// field mode and components in labels mode.
+const MAPPING: &str = "kinds:
+  source: issue_types
+  design:         { issue_type: Design }
+  plan:           { issue_type: Plan }
+  implementation: { issue_type: Task }
+components:
+  source: labels
+  label: \"component:{name}\"
+state:
+  source: labels
+  label: \"s:{option}\"
+  status: off
+  options:
+    - { name: none }
+    - { name: queued }
+    - { name: blocked }
+    - { name: planning }
+    - { name: awaiting approval }
+    - { name: implementing }
+    - { name: in review }
+    - { name: awaiting merge }
+    - { name: escalated }
+    - { name: done }
+short_title:
+  source: field
+  field: msw-short-title
+  label: \"t:{option}\"
+";
+
+/// The repository settings of `acme/widgets`: the keeper may merge.
+const WIDGETS_SETTINGS: &str = "actions:\n  merge: { people: none, apps: [keeper] }\n";
 
 fn login(name: &str) -> Login {
     Login(name.to_owned())
 }
 
-/// Hands out one fixed token and records each set of permissions asked for.
-#[derive(Default)]
-struct FixedTokens {
-    asked: Mutex<Vec<Permissions>>,
+/// `trust.yaml` trusting `authors` to set `mintswarm`.
+fn trust_yaml(authors: &[&str]) -> String {
+    format!(
+        "ingest:\n  trusted:\n    labels: [mintswarm]\n    authors: [{}]\n",
+        authors.join(", ")
+    )
 }
 
-impl InstallationTokens for FixedTokens {
-    async fn token(
-        &self,
-        _owner: &str,
-        _repo: &str,
-        permissions: &Permissions,
-    ) -> Result<Token, TokenError> {
-        self.asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(permissions.clone());
-        Ok(Token::new("ghs_fixed".to_owned(), u64::MAX))
-    }
-}
-
-/// A local GitHub that answers each `GET <path>` from a fixed table, 404 for any other, and
-/// records the request lines.
-struct ScriptedGitHub {
-    base: String,
-    requests: Arc<Mutex<Vec<String>>>,
-}
-
-impl ScriptedGitHub {
-    async fn start(replies: HashMap<String, String>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
-        let base = format!("http://{}", listener.local_addr().expect("an address"));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&requests);
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut data = Vec::new();
-                let mut buffer = [0u8; 4096];
-                while !data.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => data.extend_from_slice(&buffer[..read]),
-                    }
-                }
-                let head = String::from_utf8_lossy(&data);
-                let line = head.lines().next().unwrap_or_default();
-                let request: String = line.split(' ').take(2).collect::<Vec<_>>().join(" ");
-                recorded
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(request.clone());
-                let (status, body) = match replies.get(&request) {
-                    Some(body) => (200, body.clone()),
-                    None => (404, r#"{"message":"Not Found"}"#.to_owned()),
-                };
-                let response = format!(
-                    "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        });
-        Self { base, requests }
-    }
-
-    fn requests(&self) -> Vec<String> {
-        self.requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-}
-
-/// `bytes` in standard base64 with padding.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let triple = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = u32::from(triple[0]) << 16 | u32::from(triple[1]) << 8 | u32::from(triple[2]);
-        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            if i <= chunk.len() {
-                out.push(char::from(ALPHABET[((n >> shift) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-/// An `issue_comment` body on `repository` sent by the user `sender`.
-fn body(repository: &str, sender: &str) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "action": "created",
-        "sender": { "login": sender, "type": "User" },
-        "repository": { "full_name": repository },
-    }))
-    .expect("the body serialises")
-}
-
-fn base() -> Senders {
-    Senders::new(&Trust::default(), vec![login(PLANE)])
-}
-
-/// Project `widgets`, whose one code repository is `REPOSITORY` with the work branch `trunk`.
+/// The project `widgets`: code repositories `acme/widgets` and `acme/gadgets` on `trunk`, the
+/// tracker `acme/widgets`, settings at `factory` of `acme/settings` on `mintswarm-settings` and
+/// definitions at `.mintswarm` of `acme/defs` on `main`.
 fn widgets() -> ProjectRecord {
-    record("widgets", &[(REPOSITORY, "trunk")], REPOSITORY)
+    let mut parts = parts(
+        "widgets",
+        &[(WIDGETS, WORK_BRANCH), (GADGETS, WORK_BRANCH)],
+        WIDGETS,
+    );
+    parts.settings = Some(Location {
+        host: Host::Github,
+        repository: SETTINGS_REPO.to_owned(),
+        git_ref: BranchName(SETTINGS_REF.to_owned()),
+        path: SETTINGS_DIR.to_owned(),
+        installation_id: None,
+    });
+    parts.definitions = Location {
+        host: Host::Github,
+        repository: DEFINITIONS_REPO.to_owned(),
+        git_ref: BranchName(DEFINITIONS_REF.to_owned()),
+        path: ".mintswarm".to_owned(),
+        installation_id: None,
+    };
+    ProjectRecord::new(parts).expect("a valid project record")
 }
 
 /// The id of [`widgets`].
 fn project() -> ProjectId {
     widgets().id().clone()
+}
+
+/// Puts the settings documents at `commit` of the settings location, with `mapping` as the
+/// mapping `default` and `trust` as `trust.yaml`.
+fn put_settings(host: &FakeHost, commit: &str, mapping: &str, trust: &str) {
+    let put = |name: &str, text: &str| {
+        host.put_file(
+            SETTINGS_REPO,
+            commit,
+            &format!("{SETTINGS_DIR}/{name}"),
+            text,
+        );
+    };
+    put("settings.yaml", SETTINGS);
+    put("mappings/default.yaml", mapping);
+    put("trust.yaml", trust);
+    put("repository-settings/acme--widgets.yaml", WIDGETS_SETTINGS);
+}
+
+/// Puts the definitions at `commit` of the definitions location: `acme/widgets` declares
+/// `core` and `acme/gadgets` declares `docs`.
+fn put_definitions(host: &FakeHost, commit: &str) {
+    let put = |name: &str, text: &str| {
+        host.put_file(
+            DEFINITIONS_REPO,
+            commit,
+            &format!(".mintswarm/{name}"),
+            text,
+        );
+    };
+    put("definitions.yaml", "{}\n");
+    put(
+        "repositories/acme--widgets.yaml",
+        "components:\n  core:\n    paths: [\"core/**\"]\n",
+    );
+    put(
+        "repositories/acme--gadgets.yaml",
+        "components:\n  docs:\n    paths: [\"docs/**\"]\n",
+    );
+}
+
+/// A host whose settings location's head is `SETTINGS_HEAD`, trusting `alice`, whose
+/// definitions location's head is `DEFINITIONS_HEAD`, and whose code repositories' work branches
+/// are at `WORK_HEAD`.
+fn scripted_host() -> Arc<CountingHost> {
+    let host = CountingHost::default();
+    host.inner
+        .set_head(SETTINGS_REPO, SETTINGS_REF, SETTINGS_HEAD);
+    put_settings(&host.inner, SETTINGS_HEAD, MAPPING, &trust_yaml(&["alice"]));
+    host.inner
+        .set_head(DEFINITIONS_REPO, DEFINITIONS_REF, DEFINITIONS_HEAD);
+    put_definitions(&host.inner, DEFINITIONS_HEAD);
+    host.inner.set_head(WIDGETS, WORK_BRANCH, WORK_HEAD);
+    host.inner.set_head(GADGETS, WORK_BRANCH, WORK_HEAD);
+    Arc::new(host)
+}
+
+/// Moves the settings location's head to `NEXT_HEAD`, which trusts `authors`.
+fn push_settings(host: &CountingHost, authors: &[&str]) {
+    put_settings(&host.inner, NEXT_HEAD, MAPPING, &trust_yaml(authors));
+    host.inner.set_head(SETTINGS_REPO, SETTINGS_REF, NEXT_HEAD);
+}
+
+/// A [`FakeHost`] that counts the files it reads and the heads it resolves, and when strict
+/// fails every read outside the settings location, its repository, its ref's head and its
+/// directory, with [`RepoReadError::Unexpected`].
+#[derive(Debug, Default)]
+struct CountingHost {
+    inner: FakeHost,
+    reads: AtomicUsize,
+    heads: AtomicUsize,
+    strict: AtomicBool,
+}
+
+impl CountingHost {
+    /// The files read so far.
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    /// The heads resolved so far.
+    fn heads(&self) -> usize {
+        self.heads.load(Ordering::SeqCst)
+    }
+
+    /// Fails every read outside the settings location from now on.
+    fn strict(&self) {
+        self.strict.store(true, Ordering::SeqCst);
+    }
+
+    fn is_strict(&self) -> bool {
+        self.strict.load(Ordering::SeqCst)
+    }
+
+    /// Whether a read of `path` at `rev` of `repo` is inside the settings location: its
+    /// repository, the head of its ref and its directory.
+    async fn inside(&self, repo: &HostedRepo, rev: &RevId, path: &[u8]) -> bool {
+        let settings = HostedRepo {
+            host: Host::Github,
+            repository: SETTINGS_REPO.to_owned(),
+        };
+        let head = self
+            .inner
+            .branch_head(&settings, &BranchName(SETTINGS_REF.to_owned()))
+            .await;
+        let under = path == SETTINGS_DIR.as_bytes()
+            || path.starts_with(format!("{SETTINGS_DIR}/").as_bytes());
+        repo.repository.eq_ignore_ascii_case(SETTINGS_REPO) && head.as_ref() == Ok(rev) && under
+    }
+}
+
+impl PinHost for CountingHost {
+    async fn branch_head(
+        &self,
+        repo: &HostedRepo,
+        branch: &BranchName,
+    ) -> Result<RevId, RepoReadError> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
+        let inside =
+            repo.repository.eq_ignore_ascii_case(SETTINGS_REPO) && branch.0 == SETTINGS_REF;
+        if self.is_strict() && !inside {
+            return Err(RepoReadError::Unexpected);
+        }
+        self.inner.branch_head(repo, branch).await
+    }
+
+    async fn read_file(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.is_strict() && !self.inside(repo, rev, &path.0).await {
+            return Err(RepoReadError::Unexpected);
+        }
+        self.inner.read_file(repo, rev, path).await
+    }
+
+    async fn list_files(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        dir: &str,
+    ) -> Result<Listing, RepoReadError> {
+        if self.is_strict() && !self.inside(repo, rev, dir.as_bytes()).await {
+            return Err(RepoReadError::Unexpected);
+        }
+        self.inner.list_files(repo, rev, dir).await
+    }
+}
+
+/// The plane's slug-to-role pairs: the keeper only.
+fn pairs() -> Vec<(String, AppRole)> {
+    vec![(KEEPER_SLUG.to_owned(), AppRole::Keeper)]
+}
+
+/// The source of [`widgets`] over `host`, as the keeper with the bee.
+fn source(host: &Arc<CountingHost>) -> LocationTrustSource<CountingHost> {
+    LocationTrustSource::new(
+        Arc::clone(host),
+        widgets(),
+        pairs(),
+        login(PLANE),
+        &[login(BEE)],
+    )
+}
+
+fn base() -> Senders {
+    Senders::new(&Trust::default(), vec![login(PLANE)])
 }
 
 /// Senders over the routes of `records`, classing with [`base`] until a project loads.
@@ -248,6 +338,28 @@ fn ingest(senders: &ProjectSenders) -> (Arc<MemoryWatchLog>, Ingest<MemoryWatchL
     (store, ingest)
 }
 
+/// An `issue_comment` body on `repository` sent by the user `sender`.
+fn body(repository: &str, sender: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "action": "created",
+        "sender": { "login": sender, "type": "User" },
+        "repository": { "full_name": repository },
+    }))
+    .expect("the body serialises")
+}
+
+/// A `push` body moving `branch` of `repository`.
+fn push_body(repository: &str, branch: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "ref": format!("refs/heads/{branch}"),
+        "before": WORK_HEAD,
+        "after": NEXT_HEAD,
+        "sender": { "login": "alice", "type": "User" },
+        "repository": { "full_name": repository },
+    }))
+    .expect("the body serialises")
+}
+
 /// The classes of the stored webhook events, in order, by repository.
 async fn classes(store: &MemoryWatchLog) -> Vec<(String, ActorClass)> {
     let filter = Filter::new(WatchFilter {
@@ -261,6 +373,7 @@ async fn classes(store: &MemoryWatchLog) -> Vec<(String, ActorClass)> {
         .expect("the store reads");
     page.events
         .iter()
+        .filter(|event| event.attributes.get("event").map(String::as_str) != Some("push"))
         .map(|event| {
             let repository = event
                 .subject
@@ -273,134 +386,184 @@ async fn classes(store: &MemoryWatchLog) -> Vec<(String, ActorClass)> {
         .collect()
 }
 
-/// The request for the head of `trunk`.
-fn branch_request() -> String {
-    format!("GET /repos/{REPOSITORY}/branches/trunk")
+/// Ingests one comment by `sender` on each of `repositories`, numbering the deliveries from
+/// `first`.
+async fn comment_on(ingest: &Ingest<MemoryWatchLog>, first: usize, deliveries: &[(&str, &str)]) {
+    for (n, (repository, sender)) in deliveries.iter().enumerate() {
+        ingest
+            .ingest(
+                &format!("d-{}", first + n),
+                "issue_comment",
+                body(repository, sender),
+                SystemTime::now(),
+                None,
+            )
+            .await
+            .expect("the delivery is stored");
+    }
 }
 
-/// The request for `.mintswarm/config.yaml` at `HEAD`.
-fn contents_request() -> String {
-    format!("GET /repos/{REPOSITORY}/contents/.mintswarm/config.yaml?ref={HEAD}")
+/// One running trust loop: its reports, its wake and its task, aborted on drop.
+struct Running {
+    reports: mpsc::UnboundedReceiver<TrustReport>,
+    seen: Vec<TrustReport>,
+    task: JoinHandle<()>,
 }
 
-/// The replies that serve `config` as `.mintswarm/config.yaml` at `HEAD`, the head of `trunk`.
-fn config_at_head(config: &str) -> HashMap<String, String> {
-    let branch = json!({ "name": "trunk", "commit": { "sha": HEAD } }).to_string();
-    let contents = json!({
-        "type": "file",
-        "encoding": "base64",
-        "size": config.len(),
-        "content": base64(config.as_bytes()),
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Running {
+    /// Starts `source`'s loop for `project`, woken by `wake`.
+    fn start(
+        source: impl TrustSource + 'static,
+        project: ProjectId,
+        senders: &ProjectSenders,
+        admission: &ProjectAdmission,
+        wake: Arc<Notify>,
+    ) -> Self {
+        let (sent, reports) = mpsc::unbounded_channel();
+        let senders = senders.clone();
+        let admission = admission.clone();
+        let task = tokio::spawn(async move {
+            trust_loop(source, &project, &senders, &admission, &wake, |report| {
+                let _ = sent.send(report);
+            })
+            .await;
+        });
+        Self {
+            reports,
+            seen: Vec::new(),
+            task,
+        }
+    }
+
+    /// Waits for the next report that `until` accepts, keeping every report seen.
+    async fn until(&mut self, until: impl Fn(&TrustReport) -> bool) {
+        loop {
+            // A day of the paused clock bounds the wait, so a report that never comes fails the
+            // test rather than advancing the clock for ever.
+            let report = tokio::time::timeout(Duration::from_secs(86_400), self.reports.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no awaited report came; seen {:?}", self.seen))
+                .expect("the loop runs");
+            let done = until(&report);
+            self.seen.push(report);
+            if done {
+                return;
+            }
+        }
+    }
+
+    /// Waits for [`TrustReport::Ready`].
+    async fn ready(&mut self) {
+        self.until(|report| *report == TrustReport::Ready).await;
+    }
+}
+
+/// Lets the spawned loops run what they can without moving the paused clock.
+async fn settle() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The admission entry of [`widgets`].
+fn entry(admission: &ProjectAdmission) -> Arc<AdmissionSettings> {
+    match admission.get(&project()) {
+        AdmissionLookup::Loaded(settings) => settings,
+        AdmissionLookup::NotLoaded => panic!("the admission settings have not loaded"),
+    }
+}
+
+/// The settings-push hook `serve` gives its ingest, over `marks`.
+fn marking(marks: &SettingsMarks) -> mintswarm_core::watch::HandOff {
+    let marks = marks.clone();
+    Arc::new(move |project: &ProjectId, normalised: &Normalised| {
+        if let Some((repository, branch)) = settings_push(normalised) {
+            marks.pushed(project, &repository, &branch);
+        }
     })
-    .to_string();
-    HashMap::from([(branch_request(), branch), (contents_request(), contents)])
 }
 
-/// A source for the code repository of [`widgets`] at the head of its work branch, `trunk`, on
-/// `github`.
-fn trunk_source(
-    github: &ScriptedGitHub,
-    tokens: &Arc<FixedTokens>,
-) -> GitHubTrustSource<FixedTokens> {
-    let record = widgets();
-    let repository = &record.repositories()[0];
-    assert_eq!(repository.setup.work_branch, BranchName("trunk".to_owned()));
-    GitHubTrustSource::new(
-        &github.base,
-        Arc::clone(tokens),
-        &repository.repository,
-        repository.setup.work_branch.clone(),
-        login(PLANE),
-        &[login(BEE)],
-    )
-    .expect("the source builds")
-}
-
-fn kinds_of_this_repository() -> Kinds {
-    Kinds::issue_types([
-        (IssueType::Design, "Design".to_owned()),
-        (IssueType::Plan, "Plan".to_owned()),
-        (IssueType::Implementation, "Task".to_owned()),
-    ])
-}
-
-#[tokio::test]
-async fn a_trusted_author_on_the_work_branch_is_a_maintainer() {
-    let branch_request = branch_request();
-    let contents_request = contents_request();
-    let github = ScriptedGitHub::start(config_at_head(CONFIG)).await;
-    let tokens = Arc::new(FixedTokens::default());
-    let source = trunk_source(&github, &tokens);
-
-    let settings = source.load().await.expect("the settings load");
-    assert_eq!(settings.trust.authors, [login("alice")]);
-    // The Apps mintswarm works as are trusted without a config entry.
-    assert_eq!(settings.trust.own, [login(PLANE), login(BEE)]);
-
+#[tokio::test(start_paused = true)]
+async fn a_trusted_author_at_the_settings_location_is_a_maintainer_in_every_repository() {
+    let host = scripted_host();
     let senders = senders(&[widgets()]);
     let admission = ProjectAdmission::default();
-    let mut reports = Vec::new();
-    trust_loop(source, &project(), &senders, &admission, |report| {
-        reports.push(report);
-    })
-    .await;
-    assert_eq!(reports, [TrustReport::Loaded { authors: 1 }]);
+    let marks = SettingsMarks::default();
+    let wake = marks.register(&widgets());
+    let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
+    running.ready().await;
+    assert_eq!(
+        running.seen,
+        [TrustReport::Loaded { authors: 1 }, TrustReport::Ready]
+    );
+    let settings = entry(&admission);
+    assert_eq!(settings.trust.authors, [login("alice")]);
+    assert_eq!(settings.trust.labels, ["mintswarm"]);
+    // The Apps mintswarm works as are trusted without a settings entry.
+    assert_eq!(settings.trust.own, [login(PLANE), login(BEE)]);
 
     let (store, ingest) = ingest(&senders);
-    ingest
-        .ingest(
-            "d-1",
-            "issue_comment",
-            body(REPOSITORY, "alice"),
-            SystemTime::now(),
-            None,
-        )
-        .await
-        .expect("the delivery is stored");
+    comment_on(
+        &ingest,
+        0,
+        &[
+            (WIDGETS, "alice"),
+            (GADGETS, "alice"),
+            (SETTINGS_REPO, "alice"),
+            (WIDGETS, "bob"),
+        ],
+    )
+    .await;
     assert_eq!(
         classes(&store).await,
-        [(REPOSITORY.to_owned(), ActorClass::Maintainer)]
-    );
-
-    // Only the work branch's head and the config at that commit, twice; never the repository
-    // itself, which names the default branch.
-    let requests = github.requests();
-    assert_eq!(
-        requests,
         [
-            branch_request.clone(),
-            contents_request.clone(),
-            branch_request,
-            contents_request,
+            (WIDGETS.to_owned(), ActorClass::Maintainer),
+            (GADGETS.to_owned(), ActorClass::Maintainer),
+            (SETTINGS_REPO.to_owned(), ActorClass::Maintainer),
+            (WIDGETS.to_owned(), ActorClass::Person),
         ]
     );
-    assert!(
-        !requests
-            .iter()
-            .any(|request| request == &format!("GET /repos/{REPOSITORY}")),
-        "{requests:?}"
-    );
-    let asked = tokens
-        .asked
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    let read = GitHubRepoReads::permissions();
-    assert_eq!(asked, [read.clone(), read]);
+    // The repository resolves to its project in any ASCII case, as GitHub compares it.
+    let resolved = senders
+        .routes()
+        .project_of(Host::Github, "ACME/Gadgets")
+        .expect("the repository routes to its project");
+    assert_eq!(admission.get(resolved), AdmissionLookup::Loaded(settings));
 }
 
 #[tokio::test]
-async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_the_commit_they_were_read_at()
- {
-    let github = ScriptedGitHub::start(config_at_head(ADMISSION_CONFIG)).await;
-    let tokens = Arc::new(FixedTokens::default());
-    let source = trunk_source(&github, &tokens);
-
-    let settings = source.load().await.expect("the settings load");
+async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_their_commit() {
+    let host = scripted_host();
+    let reads = HostedLocations::new(&*host);
+    let settings = read_admission_settings(
+        &reads,
+        &widgets(),
+        &RevId(SETTINGS_HEAD.to_owned()),
+        &pairs(),
+    )
+    .await
+    .expect("the settings read");
     assert_eq!(settings.trust.authors, [login("alice")]);
-    assert_eq!(settings.kinds, kinds_of_this_repository());
+    assert!(settings.trust.own.is_empty(), "the read names no App");
+    assert_eq!(
+        settings.kinds,
+        Kinds::issue_types([
+            (IssueType::Design, "Design".to_owned()),
+            (IssueType::Plan, "Plan".to_owned()),
+            (IssueType::Implementation, "Task".to_owned()),
+        ])
+    );
     assert_eq!(settings.grace, Duration::from_secs(45));
-    let state = settings.state.as_ref().expect("tracker.state is loaded");
+    let state = settings
+        .state
+        .as_ref()
+        .expect("the mapping's state is read");
     assert_eq!(
         state.source,
         FieldSource::Labels {
@@ -414,56 +577,62 @@ async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_the_c
             name: "msw-short-title".to_owned()
         })
     );
-    assert_eq!(settings.actions, ActionTable::default());
-    assert_eq!(settings.commit, RevId(HEAD.to_owned()));
-    // One read of the work branch's head and one of the config at that very commit.
-    assert_eq!(github.requests(), [branch_request(), contents_request()]);
+    assert_eq!(
+        settings.components,
+        Some(ComponentLabels {
+            prefix: "component:".to_owned(),
+            suffix: String::new(),
+        })
+    );
+    assert_eq!(
+        settings.actions.get(Action::ApprovePlan).people,
+        People::IssueOwner
+    );
+    // The keeper role is mapped back to the keeper's slug.
+    assert_eq!(settings.actions.get(Action::Merge).apps, [KEEPER_SLUG]);
+    assert_eq!(settings.commit, RevId(SETTINGS_HEAD.to_owned()));
 
-    let admission = ProjectAdmission::default();
-    let senders = senders(&[widgets()]);
-    trust_loop(source, &project(), &senders, &admission, |_| {}).await;
-    assert_eq!(
-        admission.get(&project()),
-        AdmissionLookup::Loaded(Arc::new(settings.clone()))
-    );
-    // The repository resolves to its project in any ASCII case, as GitHub compares it.
-    let resolved = senders
-        .routes()
-        .project_of(Host::Github, "ACME/Widgets")
-        .expect("the repository routes to its project");
-    assert_eq!(
-        admission.get(resolved),
-        AdmissionLookup::Loaded(Arc::new(settings))
-    );
+    // A role no pair names trusts no App.
+    let unpaired =
+        read_admission_settings(&reads, &widgets(), &RevId(SETTINGS_HEAD.to_owned()), &[])
+            .await
+            .expect("the settings read");
+    assert!(unpaired.actions.get(Action::Merge).apps.is_empty());
 }
 
-/// The `tracker.components` pattern loaded from [`CONFIG`] with `block` as its
-/// `tracker.components`, or with none when `block` is empty.
-async fn components_loaded(block: &str) -> Option<ComponentLabels> {
-    let config = CONFIG.replacen("tracker:\n", &format!("tracker:\n{block}"), 1);
-    let github = ScriptedGitHub::start(config_at_head(&config)).await;
-    let tokens = Arc::new(FixedTokens::default());
-    let source = trunk_source(&github, &tokens);
-    source.load().await.expect("the settings load").components
+/// The component label pattern read from a mapping whose `components` block is `block`, or
+/// that has none when `block` is empty.
+async fn components_read(block: &str) -> Option<ComponentLabels> {
+    let host = FakeHost::new();
+    let mapping = format!("kinds:\n  source: labels\n{block}");
+    put_settings(&host, SETTINGS_HEAD, &mapping, &trust_yaml(&["alice"]));
+    let reads = HostedLocations::new(&host);
+    read_admission_settings(
+        &reads,
+        &widgets(),
+        &RevId(SETTINGS_HEAD.to_owned()),
+        &pairs(),
+    )
+    .await
+    .expect("the settings read")
+    .components
 }
 
 #[tokio::test]
 async fn component_label_follows_the_pattern_and_falls_back_in_field_mode() {
     let labels =
-        components_loaded("  components:\n    source: labels\n    label: \"component:{name}\"\n")
-            .await;
+        components_read("components:\n  source: labels\n  label: \"component:{name}\"\n").await;
     assert_eq!(
         ComponentLabels::label(labels.as_ref(), "core"),
         "component:core"
     );
     let custom =
-        components_loaded("  components:\n    source: labels\n    label: \"area/{name}-x\"\n")
-            .await;
+        components_read("components:\n  source: labels\n  label: \"area/{name}-x\"\n").await;
     assert_eq!(
         ComponentLabels::label(custom.as_ref(), "core"),
         "area/core-x"
     );
-    let field = components_loaded("  components:\n    source: field\n    field: Component\n").await;
+    let field = components_read("components:\n  source: field\n  field: Component\n").await;
     assert_eq!(field, None);
     assert_eq!(
         ComponentLabels::label(field.as_ref(), "core"),
@@ -474,49 +643,17 @@ async fn component_label_follows_the_pattern_and_falls_back_in_field_mode() {
 
 #[tokio::test]
 async fn components_load_in_labels_mode_only() {
-    let labels =
-        components_loaded("  components:\n    source: labels\n    label: \"component:{name}\"\n")
-            .await;
-    assert_eq!(
-        labels,
-        Some(ComponentLabels {
-            prefix: "component:".to_owned(),
-            suffix: String::new(),
-        })
-    );
-    let field = components_loaded("  components:\n    source: field\n    field: Component\n").await;
+    let field = components_read("components:\n  source: field\n  field: Component\n").await;
     assert_eq!(field, None, "field mode serves no pattern");
-    assert_eq!(components_loaded("").await, None, "no block, no pattern");
+    assert_eq!(components_read("").await, None, "no block, no pattern");
     for label in ["component", "{name}:{name}"] {
-        let block = format!("  components:\n    source: labels\n    label: \"{label}\"\n");
+        let block = format!("components:\n  source: labels\n  label: \"{label}\"\n");
         assert_eq!(
-            components_loaded(&block).await,
+            components_read(&block).await,
             None,
             "{label:?} holds `{{name}}` other than once"
         );
     }
-}
-
-#[tokio::test]
-async fn the_settings_hold_the_component_names_at_the_work_branchs_head() {
-    let config = CONFIG.replacen(
-        "components:\n",
-        "components:\n  docs:\n    paths: [\"docs/**\"]\n",
-        1,
-    );
-    let github = ScriptedGitHub::start(config_at_head(&config)).await;
-    let tokens = Arc::new(FixedTokens::default());
-    let settings = trunk_source(&github, &tokens)
-        .load()
-        .await
-        .expect("the settings load");
-    assert_eq!(
-        settings.component_names,
-        BTreeSet::from(["core".to_owned(), "docs".to_owned()])
-    );
-    assert_eq!(settings.components, None, "the names need no label pattern");
-    assert_eq!(settings.commit, RevId(HEAD.to_owned()));
-    assert_eq!(github.requests(), [branch_request(), contents_request()]);
 }
 
 #[test]
@@ -538,57 +675,314 @@ fn component_labels_name_the_components_in_label_order_once() {
     assert_eq!(ComponentLabels::parse("{name}-{name}"), None);
 }
 
-/// An issue numbered `number` of GitHub type `type_name`, untyped when `None`.
-fn issue_json(number: u64, type_name: Option<&str>) -> String {
-    json!({
-        "number": number,
-        "title": format!("Issue {number}"),
-        "body": null,
-        "state": "open",
-        "labels": [],
-        "type": type_name.map(|name| json!({ "name": name })),
-        "user": { "login": "alice", "type": "User" },
-        "html_url": format!("https://github.com/{REPOSITORY}/issues/{number}"),
-        "created_at": "2026-12-01T10:00:00Z",
-    })
-    .to_string()
+#[tokio::test(start_paused = true)]
+async fn a_settings_push_reads_the_new_commits_trust() {
+    let host = scripted_host();
+    let senders = senders(&[widgets()]);
+    let admission = ProjectAdmission::default();
+    let marks = SettingsMarks::default();
+    let wake = marks.register(&widgets());
+    let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
+    running.ready().await;
+    assert_eq!(
+        senders.class_of(WIDGETS, "carol", false),
+        ActorClass::Person
+    );
+
+    push_settings(&host, &["carol"]);
+    // The push goes through the ingest's settings-push hook, as `serve` wires it.
+    let (store, ingest) = ingest(&senders);
+    let ingest = ingest.with_settings_pushes(marking(&marks));
+    ingest
+        .ingest(
+            "push-1",
+            "push",
+            push_body(SETTINGS_REPO, SETTINGS_REF),
+            SystemTime::now(),
+            None,
+        )
+        .await
+        .expect("the push is stored");
+    running
+        .until(|report| *report == TrustReport::Loaded { authors: 1 })
+        .await;
+    comment_on(&ingest, 0, &[(GADGETS, "carol"), (GADGETS, "alice")]).await;
+    assert_eq!(
+        classes(&store).await,
+        [
+            (GADGETS.to_owned(), ActorClass::Maintainer),
+            (GADGETS.to_owned(), ActorClass::Person),
+        ]
+    );
+    let settings = entry(&admission);
+    assert_eq!(settings.settings_commit, RevId(NEXT_HEAD.to_owned()));
+    assert_eq!(settings.trust.authors, [login("carol")]);
 }
 
-#[tokio::test]
-async fn the_project_reads_resolve_kinds_through_the_loaded_settings() {
-    let issues = [
-        (1, Some("Design"), Some(IssueType::Design)),
-        (2, Some("Plan"), Some(IssueType::Plan)),
-        (3, Some("Task"), Some(IssueType::Implementation)),
-        (4, Some("Idea"), None),
-        (5, None, None),
-    ];
-    let mut replies = config_at_head(mintswarm_config::test_fixtures::REPO_CONFIG);
-    for (number, type_name, _) in issues {
-        let path = format!("/repos/{REPOSITORY}/issues/{number}");
-        replies.insert(format!("GET {path}"), issue_json(number, type_name));
-        replies.insert(
-            format!("GET {path}/comments?per_page=100&page=1"),
-            "[]".to_owned(),
-        );
-    }
-    let github = ScriptedGitHub::start(replies).await;
-    let tokens = Arc::new(FixedTokens::default());
-    let source = trunk_source(&github, &tokens);
+#[tokio::test(start_paused = true)]
+async fn the_head_check_reads_a_new_commit_after_five_minutes() {
+    assert_eq!(SETTINGS_CHECK, Duration::from_secs(300));
+    let host = scripted_host();
+    let senders = senders(&[widgets()]);
+    let admission = ProjectAdmission::default();
+    let mut running = Running::start(
+        source(&host),
+        project(),
+        &senders,
+        &admission,
+        Arc::new(Notify::new()),
+    );
+    running.ready().await;
+    let loaded_at = Instant::now();
 
-    let settings = source.load().await.expect("the snapshot's settings load");
-    assert_eq!(settings.kinds, kinds_of_this_repository());
-    let reads = source
-        .project_reads(&settings)
-        .expect("the project's reads build");
-    let token = Token::new("ghs_fixed".to_owned(), u64::MAX);
-    for (number, type_name, kind) in issues {
-        let read = reads
-            .read_issue(&token, IssueNumber(number), None)
-            .await
-            .expect("the issue reads");
-        assert_eq!(read.issue.issue_type, kind, "{type_name:?}");
-    }
+    // No push reaches this instance: only the head check sees the new commit.
+    push_settings(&host, &["carol"]);
+    tokio::time::advance(SETTINGS_CHECK - Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+        senders.class_of(WIDGETS, "carol", false),
+        ActorClass::Person,
+        "nothing is read before the check"
+    );
+    running
+        .until(|report| *report == TrustReport::Loaded { authors: 1 })
+        .await;
+    assert_eq!(loaded_at.elapsed(), SETTINGS_CHECK);
+    assert_eq!(
+        senders.class_of(WIDGETS, "carol", false),
+        ActorClass::Maintainer
+    );
+    assert_eq!(
+        entry(&admission).settings_commit,
+        RevId(NEXT_HEAD.to_owned())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_head_reads_no_settings_file() {
+    let host = scripted_host();
+    let senders = senders(&[widgets()]);
+    let admission = ProjectAdmission::default();
+    let marks = SettingsMarks::default();
+    let wake = marks.register(&widgets());
+    let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
+    running.ready().await;
+    let (reads, heads) = (host.reads(), host.heads());
+    assert!(reads > 0, "the first load reads the documents");
+
+    // A mark for the settings location re-checks the head and reads nothing more.
+    assert!(marks.pushed(&project(), "ACME/Settings", SETTINGS_REF));
+    settle().await;
+    assert_eq!(host.heads(), heads + 1, "the mark reads the head");
+    // A push to another ref, or of another repository, marks nothing.
+    assert!(!marks.pushed(&project(), SETTINGS_REPO, "main"));
+    assert!(!marks.pushed(&project(), WIDGETS, SETTINGS_REF));
+    settle().await;
+    assert_eq!(host.heads(), heads + 1);
+    // The head check reads the head again, and still no file.
+    tokio::time::advance(SETTINGS_CHECK).await;
+    settle().await;
+    assert_eq!(host.heads(), heads + 2, "the check reads the head");
+    assert_eq!(
+        host.reads(),
+        reads,
+        "an unchanged head reads no settings file"
+    );
+    assert_eq!(
+        running.seen,
+        [TrustReport::Loaded { authors: 1 }, TrustReport::Ready]
+    );
+    assert!(
+        running.reports.try_recv().is_err(),
+        "nothing more is reported"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_trust_read_reads_nothing_outside_the_settings_location() {
+    let host = scripted_host();
+    host.strict();
+    let senders = senders(&[widgets()]);
+    let admission = ProjectAdmission::default();
+    let mut running = Running::start(
+        source(&host),
+        project(),
+        &senders,
+        &admission,
+        Arc::new(Notify::new()),
+    );
+    running
+        .until(|report| *report == TrustReport::Loaded { authors: 1 })
+        .await;
+    running
+        .until(|report| matches!(report, TrustReport::Failing { .. }))
+        .await;
+    let unexpected = read_error(&ReadTrustError::Head(RepoReadError::Unexpected));
+    assert_eq!(
+        running.seen.last(),
+        Some(&TrustReport::Failing {
+            class: unexpected.class(),
+            error: unexpected.to_string(),
+        }),
+        "only the component names, read at the definitions location, fail"
+    );
+    assert_eq!(
+        senders.class_of(GADGETS, "alice", false),
+        ActorClass::Maintainer
+    );
+    assert_eq!(
+        admission.get(&project()),
+        AdmissionLookup::NotLoaded,
+        "admission waits for the names"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_admission_entry_records_the_settings_head() {
+    let host = scripted_host();
+    let senders = senders(&[widgets()]);
+    let admission = ProjectAdmission::default();
+    let mut running = Running::start(
+        source(&host),
+        project(),
+        &senders,
+        &admission,
+        Arc::new(Notify::new()),
+    );
+    running.ready().await;
+    let settings = entry(&admission);
+    assert_eq!(settings.settings_commit, RevId(SETTINGS_HEAD.to_owned()));
+    assert_ne!(settings.settings_commit, RevId(WORK_HEAD.to_owned()));
+    assert_ne!(settings.settings_commit, RevId(DEFINITIONS_HEAD.to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn component_names_come_from_the_definitions_head() {
+    let host = scripted_host();
+    let senders = senders(&[widgets()]);
+    let admission = ProjectAdmission::default();
+    let marks = SettingsMarks::default();
+    let wake = marks.register(&widgets());
+    let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
+    running.ready().await;
+    let settings = entry(&admission);
+    assert_eq!(
+        settings.component_names,
+        BTreeSet::from(["core".to_owned(), "docs".to_owned()])
+    );
+    assert_eq!(
+        settings.definitions_commit,
+        RevId(DEFINITIONS_HEAD.to_owned())
+    );
+    assert_eq!(settings.settings_commit, RevId(SETTINGS_HEAD.to_owned()));
+
+    // A settings push that changes nothing at the definitions location keeps the names and
+    // their commit.
+    push_settings(&host, &["alice"]);
+    assert!(marks.pushed(&project(), SETTINGS_REPO, SETTINGS_REF));
+    running
+        .until(|report| matches!(report, TrustReport::Loaded { .. }))
+        .await;
+    let settings = entry(&admission);
+    assert_eq!(settings.settings_commit, RevId(NEXT_HEAD.to_owned()));
+    assert_eq!(
+        settings.definitions_commit,
+        RevId(DEFINITIONS_HEAD.to_owned())
+    );
+    assert_eq!(
+        settings.component_names,
+        BTreeSet::from(["core".to_owned(), "docs".to_owned()])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_re_read_keeps_the_previous_senders_and_admission_entry() {
+    let host = scripted_host();
+    let senders = senders(&[widgets()]);
+    let admission = ProjectAdmission::default();
+    let marks = SettingsMarks::default();
+    let wake = marks.register(&widgets());
+    let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
+    running.ready().await;
+    let loaded = entry(&admission);
+
+    // A new head whose trust is refused.
+    put_settings(
+        &host.inner,
+        NEXT_HEAD,
+        MAPPING,
+        "ingest:\n  trusted:\n    permission: owner\n",
+    );
+    host.inner.set_head(SETTINGS_REPO, SETTINGS_REF, NEXT_HEAD);
+    assert!(marks.pushed(&project(), SETTINGS_REPO, SETTINGS_REF));
+    running
+        .until(|report| matches!(report, TrustReport::Failing { .. }))
+        .await;
+    assert!(
+        matches!(
+            running.seen.last(),
+            Some(TrustReport::Failing {
+                class: "settings_invalid",
+                ..
+            })
+        ),
+        "{:?}",
+        running.seen
+    );
+    assert_eq!(
+        senders.class_of(WIDGETS, "alice", false),
+        ActorClass::Maintainer
+    );
+    assert_eq!(
+        admission.get(&project()),
+        AdmissionLookup::Loaded(Arc::clone(&loaded))
+    );
+
+    // A head that cannot be read keeps them too.
+    host.inner.rate_limit(None);
+    assert!(marks.pushed(&project(), SETTINGS_REPO, SETTINGS_REF));
+    running
+        .until(|report| matches!(report, TrustReport::Failing { .. }))
+        .await;
+    assert!(
+        matches!(
+            running.seen.last(),
+            Some(TrustReport::Failing {
+                class: "read_rate_limited",
+                ..
+            })
+        ),
+        "{:?}",
+        running.seen
+    );
+    assert_eq!(
+        senders.class_of(WIDGETS, "alice", false),
+        ActorClass::Maintainer
+    );
+    assert_eq!(admission.get(&project()), AdmissionLookup::Loaded(loaded));
+}
+
+#[test]
+fn a_settings_push_names_its_repository_and_branch() {
+    let senders = senders(&[widgets()]);
+    let normalised = |event: &str, body: Vec<u8>| {
+        mintswarm_core::watch::normalise("d-1", event, body, &senders).expect("it normalises")
+    };
+    assert_eq!(
+        settings_push(&normalised("push", push_body(SETTINGS_REPO, SETTINGS_REF))),
+        Some((SETTINGS_REPO.to_owned(), SETTINGS_REF.to_owned()))
+    );
+    assert_eq!(
+        settings_push(&normalised("issue_comment", body(SETTINGS_REPO, "alice"))),
+        None
+    );
+    let tag = serde_json::to_vec(&json!({
+        "ref": "refs/tags/v1",
+        "sender": { "login": "alice", "type": "User" },
+        "repository": { "full_name": SETTINGS_REPO },
+    }))
+    .expect("the body serialises");
+    assert_eq!(settings_push(&normalised("push", tag)), None);
 }
 
 #[test]
@@ -600,15 +994,16 @@ fn an_unknown_project_is_not_loaded() {
     );
 }
 
-/// A source answering from a script, recording the instant of each call; once the script is
-/// used up it fails with a missing config.
+/// A source whose settings head answers from a script, recording the instant of each call, and
+/// whose settings at that head trust `alice`; once the script is used up the head fails with a
+/// missing mapping.
 struct Scripted {
-    script: Mutex<VecDeque<Result<AdmissionSettings, TrustError>>>,
+    script: Mutex<VecDeque<Result<(), TrustError>>>,
     calls: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl Scripted {
-    fn new(script: Vec<Result<AdmissionSettings, TrustError>>) -> (Self, Arc<Mutex<Vec<Instant>>>) {
+    fn new(script: Vec<Result<(), TrustError>>) -> (Self, Arc<Mutex<Vec<Instant>>>) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let source = Self {
             script: Mutex::new(script.into()),
@@ -619,7 +1014,7 @@ impl Scripted {
 }
 
 impl TrustSource for Scripted {
-    async fn load(&self) -> Result<AdmissionSettings, TrustError> {
+    async fn settings_head(&self) -> Result<RevId, TrustError> {
         self.calls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -629,11 +1024,20 @@ impl TrustSource for Scripted {
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front()
             .unwrap_or_else(|| Err(missing()))
+            .map(|()| RevId(HEAD.to_owned()))
+    }
+
+    async fn read_settings(&self, commit: &RevId) -> Result<SettingsAdmission, TrustError> {
+        Ok(trusting("alice", commit))
+    }
+
+    async fn read_components(&self) -> Result<ComponentNames, TrustError> {
+        Ok(names())
     }
 }
 
 fn read(error: RepoReadError) -> TrustError {
-    load_error(&LoadTrustError::Read(error))
+    read_error(&ReadTrustError::Head(error))
 }
 
 fn rate_limited(seconds: Option<u64>) -> TrustError {
@@ -643,24 +1047,31 @@ fn rate_limited(seconds: Option<u64>) -> TrustError {
 }
 
 fn missing() -> TrustError {
-    load_error(&LoadTrustError::Missing)
+    read_error(&ReadTrustError::NoMapping)
 }
 
-/// Settings that trust `name`, read at `HEAD`.
-fn trusting(name: &str) -> AdmissionSettings {
-    AdmissionSettings {
+/// Settings that trust `name`, read at `commit`.
+fn trusting(name: &str, commit: &RevId) -> SettingsAdmission {
+    SettingsAdmission {
         trust: Trust {
             authors: vec![login(name)],
             ..Trust::default()
         },
-        kinds: kinds_of_this_repository(),
+        kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
         actions: ActionTable::default(),
         components: None,
-        component_names: BTreeSet::new(),
-        commit: RevId(HEAD.to_owned()),
+        commit: commit.clone(),
         short_title: None,
+    }
+}
+
+/// No component names, read at `DEFINITIONS_HEAD`.
+fn names() -> ComponentNames {
+    ComponentNames {
+        names: BTreeSet::new(),
+        commit: RevId(DEFINITIONS_HEAD.to_owned()),
     }
 }
 
@@ -668,6 +1079,19 @@ fn trusting(name: &str) -> AdmissionSettings {
 fn gaps(calls: &Mutex<Vec<Instant>>) -> Vec<Duration> {
     let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
     calls.windows(2).map(|pair| pair[1] - pair[0]).collect()
+}
+
+/// Runs `source`'s loop for the project `widgets` until it is ready, and gives its reports.
+async fn until_ready(source: Scripted, senders: &ProjectSenders) -> Vec<TrustReport> {
+    let mut running = Running::start(
+        source,
+        project(),
+        senders,
+        &ProjectAdmission::default(),
+        Arc::new(Notify::new()),
+    );
+    running.ready().await;
+    std::mem::take(&mut running.seen)
 }
 
 #[tokio::test(start_paused = true)]
@@ -683,16 +1107,8 @@ async fn a_transient_error_waits_the_larger_of_its_delay_and_the_floor() {
     ];
     assert_eq!(TRANSIENT_RETRY_MIN, Duration::from_secs(30));
     for (error, wait) in cases {
-        let (source, calls) = Scripted::new(vec![Err(error.clone()), Ok(trusting("alice"))]);
-        let senders = senders(&[widgets()]);
-        trust_loop(
-            source,
-            &project(),
-            &senders,
-            &ProjectAdmission::default(),
-            |_| {},
-        )
-        .await;
+        let (source, calls) = Scripted::new(vec![Err(error.clone()), Ok(())]);
+        until_ready(source, &senders(&[widgets()])).await;
         assert_eq!(gaps(&calls), [wait], "{error:?}");
     }
 }
@@ -700,16 +1116,8 @@ async fn a_transient_error_waits_the_larger_of_its_delay_and_the_floor() {
 #[tokio::test(start_paused = true)]
 async fn a_permanent_error_waits_ten_minutes() {
     assert_eq!(PERMANENT_RETRY, Duration::from_secs(600));
-    let (source, calls) = Scripted::new(vec![Err(missing()), Ok(trusting("alice"))]);
-    let senders = senders(&[widgets()]);
-    trust_loop(
-        source,
-        &project(),
-        &senders,
-        &ProjectAdmission::default(),
-        |_| {},
-    )
-    .await;
+    let (source, calls) = Scripted::new(vec![Err(missing()), Ok(())]);
+    until_ready(source, &senders(&[widgets()])).await;
     assert_eq!(gaps(&calls), [PERMANENT_RETRY]);
 }
 
@@ -723,27 +1131,20 @@ async fn each_change_of_class_is_reported_once_and_a_success_sets_the_senders() 
         Err(missing()),
         Err(rate_limited(Some(5))),
         Err(rate_limited(Some(40))),
-        Ok(trusting("alice")),
+        Ok(()),
     ]);
     let senders = senders(&[widgets()]);
     assert_eq!(
-        senders.class_of(REPOSITORY, "alice", false),
+        senders.class_of(WIDGETS, "alice", false),
         ActorClass::Person
     );
-    let mut reports = Vec::new();
-    trust_loop(
-        source,
-        &project(),
-        &senders,
-        &ProjectAdmission::default(),
-        |report| reports.push(report),
-    )
-    .await;
+    let reports = until_ready(source, &senders).await;
     let classes: Vec<&str> = reports
         .iter()
         .map(|report| match report {
             TrustReport::Failing { class, .. } => *class,
             TrustReport::Loaded { .. } => "loaded",
+            TrustReport::Ready => "ready",
         })
         .collect();
     assert_eq!(
@@ -752,7 +1153,8 @@ async fn each_change_of_class_is_reported_once_and_a_success_sets_the_senders() 
             transport.class(),
             missing().class(),
             rate_limited(None).class(),
-            "loaded"
+            "loaded",
+            "ready",
         ]
     );
     assert_eq!(
@@ -762,19 +1164,18 @@ async fn each_change_of_class_is_reported_once_and_a_success_sets_the_senders() 
             error: transport.to_string(),
         })
     );
-    assert_eq!(reports.last(), Some(&TrustReport::Loaded { authors: 1 }));
     assert_eq!(
         calls.lock().unwrap_or_else(PoisonError::into_inner).len(),
         7
     );
     assert_eq!(
-        senders.class_of(REPOSITORY, "alice", false),
+        senders.class_of(WIDGETS, "alice", false),
         ActorClass::Maintainer
     );
-    assert_eq!(senders.class_of(REPOSITORY, PLANE, true), ActorClass::Self_);
+    assert_eq!(senders.class_of(WIDGETS, PLANE, true), ActorClass::Self_);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failing_project_stays_self_only_and_holds_back_no_other() {
     let failing = "acme/failing";
     let loaded = "acme/loaded";
@@ -785,57 +1186,51 @@ async fn a_failing_project_stays_self_only_and_holds_back_no_other() {
     let admission = ProjectAdmission::default();
     assert_eq!(admission.get(&failing_id), AdmissionLookup::NotLoaded);
     assert_eq!(admission.get(&loaded_id), AdmissionLookup::NotLoaded);
-    let (failing_source, failing_calls) = Scripted::new(Vec::new());
-    let (loaded_source, _) = Scripted::new(vec![Ok(trusting("alice"))]);
-    let failing_loop = tokio::spawn({
-        let senders = senders.clone();
-        let admission = admission.clone();
-        let project = failing_id.clone();
-        async move { trust_loop(failing_source, &project, &senders, &admission, |_| {}).await }
-    });
-    let loaded_loop = tokio::spawn({
-        let senders = senders.clone();
-        let admission = admission.clone();
-        let project = loaded_id.clone();
-        async move { trust_loop(loaded_source, &project, &senders, &admission, |_| {}).await }
-    });
-    loaded_loop.await.expect("the loaded project's loop ends");
+    let (failing_source, _) = Scripted::new(Vec::new());
+    let (loaded_source, _) = Scripted::new(vec![Ok(())]);
+    let mut failing_loop = Running::start(
+        failing_source,
+        failing_id.clone(),
+        &senders,
+        &admission,
+        Arc::new(Notify::new()),
+    );
+    let mut loaded_loop = Running::start(
+        loaded_source,
+        loaded_id.clone(),
+        &senders,
+        &admission,
+        Arc::new(Notify::new()),
+    );
+    loaded_loop.ready().await;
     // The failing loop has tried once and now waits ten minutes.
-    for _ in 0..100 {
-        if !failing_calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    failing_loop
+        .until(|report| matches!(report, TrustReport::Failing { .. }))
+        .await;
 
     let (store, ingest) = ingest(&senders);
-    let deliveries = [
-        (failing, "alice"),
-        (failing, PLANE),
-        (loaded, "alice"),
-        (loaded, "someone"),
-    ];
-    for (n, (repository, sender)) in deliveries.iter().enumerate() {
-        ingest
-            .ingest(
-                &format!("d-{n}"),
-                "issue_comment",
-                body(repository, sender),
-                SystemTime::now(),
-                None,
-            )
-            .await
-            .expect("the delivery is stored");
-    }
-    assert!(!failing_loop.is_finished(), "the failing loop still runs");
+    comment_on(
+        &ingest,
+        0,
+        &[
+            (failing, "alice"),
+            (failing, PLANE),
+            (loaded, "alice"),
+            (loaded, "someone"),
+        ],
+    )
+    .await;
+    assert!(
+        !failing_loop.task.is_finished(),
+        "the failing loop still runs"
+    );
     assert_eq!(admission.get(&failing_id), AdmissionLookup::NotLoaded);
     assert_eq!(
         admission.get(&loaded_id),
-        AdmissionLookup::Loaded(Arc::new(trusting("alice")))
+        AdmissionLookup::Loaded(Arc::new(AdmissionSettings::of(
+            trusting("alice", &RevId(HEAD.to_owned())),
+            names()
+        )))
     );
     assert_eq!(
         classes(&store).await,
@@ -846,5 +1241,4 @@ async fn a_failing_project_stays_self_only_and_holds_back_no_other() {
             (loaded.to_owned(), ActorClass::Person),
         ]
     );
-    failing_loop.abort();
 }

@@ -23,7 +23,7 @@ use mintswarm_core::testing::project::record;
 use mintswarm_core::tracker::github::GitHubTracker;
 use mintswarm_core::watch::{
     AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned,
-    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog,
+    Retention, Senders, SettingsMarks, StoreFailure, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::{AppRole, ProjectRecord};
@@ -820,8 +820,10 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
     let mut loops = spawn_trust(
         &closed_api_base(),
         &projects,
+        &[("mintswarm-dev-keeper".to_owned(), AppRole::Keeper)],
         &senders,
         &ProjectAdmission::default(),
+        &SettingsMarks::default(),
         &tokio::sync::mpsc::unbounded_channel().0,
         &keeper.tokens,
         &keeper.bot,

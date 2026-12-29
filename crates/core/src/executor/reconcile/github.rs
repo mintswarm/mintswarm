@@ -75,7 +75,7 @@ impl<T: InstallationTokens> GitHubReconcileReads<T> {
     }
 
     /// The clients of `repository` (`owner/name`) for `settings`, built again when the
-    /// settings' commit changed; a client that cannot be built is a transport error.
+    /// settings commit changed; a client that cannot be built is a transport error.
     fn clients(
         &self,
         repository: &str,
@@ -85,7 +85,7 @@ impl<T: InstallationTokens> GitHubReconcileReads<T> {
         // A writer only replaces one entry, so a poisoned table is still consistent.
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(kept) = clients.get(repository)
-            && kept.commit == settings.commit
+            && kept.commit == settings.settings_commit
         {
             return Ok((Arc::clone(&kept.reads), Arc::clone(&kept.fields)));
         }
@@ -100,7 +100,7 @@ impl<T: InstallationTokens> GitHubReconcileReads<T> {
         .map_err(|error| error.to_string())?;
         let fields = FieldClient::new(&self.api_base, owner, repo).map_err(|e| e.to_string())?;
         let kept = Clients {
-            commit: settings.commit.clone(),
+            commit: settings.settings_commit.clone(),
             reads: Arc::new(reads),
             fields: Arc::new(fields),
         };
