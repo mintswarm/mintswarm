@@ -597,19 +597,23 @@ fn joined_logs(lines: &[String]) -> otlp::Export {
     let mut request = tree(&lines[0]);
     let records = request["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
         .as_array_mut()
-        .unwrap();
+        .expect("the test data is well formed");
     records.clear();
     for line in lines {
         records.push(tree(line)["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0].clone());
     }
-    json::from_json(&request.to_string()).unwrap()
+    json::from_json(&request.to_string()).expect("the test data is well formed")
 }
 
 fn three_log_lines() -> Vec<String> {
-    [FactKind::PrMerged, FactKind::PickedUp, FactKind::StateChanged]
-        .into_iter()
-        .map(line_for)
-        .collect()
+    [
+        FactKind::PrMerged,
+        FactKind::PickedUp,
+        FactKind::StateChanged,
+    ]
+    .into_iter()
+    .map(line_for)
+    .collect()
 }
 
 #[test]
