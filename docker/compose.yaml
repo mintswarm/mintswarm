@@ -1,0 +1,95 @@
+# The base compose file for an installation of mintswarm, local or hosted.
+# serve: the control plane, `mintswarm-server serve`, against the compose postgres,
+#   with the Postgres SecretStore, whose key is the compose secret secret-store-key.
+# setup: `mintswarm-server setup apps`, which creates the installation's own sign-in
+#   App through GitHub's manifest flow; run it once, before serve, with
+#   `docker compose -f docker/compose.yaml run --rm --service-ports setup --base-name NAME`.
+# postgres: the plane's database, on a named volume.
+#
+# Start the plane with `docker compose -f docker/compose.yaml up -d serve` and stop it
+# with `docker compose -f docker/compose.yaml down`; crates/server/README.md says more,
+# under "Running it with compose" and "Creating the sign-in App with setup apps".
+#
+# No secret or key is in this file or an image. The settings directory,
+# ${MINTSWARM_HOME:-./mintswarm} beside this file, holds the plane's settings,
+# mintswarm.yaml, and the SecretStore's key, secret-store-key, the base64 of 32 random
+# bytes. The Apps' keys and secrets are SecretStore entries in the compose postgres,
+# whose credentials below are reached only on the compose network.
+
+services:
+  serve:
+    build:
+      context: ..
+      dockerfile: docker/server/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # A stop takes at most four times --read-timeout plus 5 s, 45 s by default.
+    stop_grace_period: 60s
+    command:
+      - serve
+      - --config
+      - /home/msw/.config/mintswarm/mintswarm.yaml
+    environment: &plane-environment
+      MINTSWARM_LISTEN: 0.0.0.0:8787
+      MINTSWARM_DATABASE_URL: postgres://mintswarm:mintswarm@postgres:5432/mintswarm
+      # The SecretStore's key, which makes the store the Postgres one.
+      MINTSWARM_SECRET_STORE_KEY_FILE: /run/secrets/secret-store-key
+    secrets: [secret-store-key]
+    volumes:
+      - ${MINTSWARM_HOME:-./mintswarm}:/home/msw/.config/mintswarm:ro
+    # listen, on the host's loopback only; a forwarder or a reverse proxy brings
+    # GitHub's webhooks and the browsers' sign-in to it.
+    ports:
+      - 127.0.0.1:8787:8787
+
+  setup:
+    build:
+      context: ..
+      dockerfile: docker/server/Dockerfile
+    profiles: [setup]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # The arguments `docker compose run setup` is given, such as --base-name, follow these.
+    entrypoint:
+      - mintswarm-server
+      - setup
+      - apps
+      - --config
+      - /home/msw/.config/mintswarm/mintswarm.yaml
+      - --page-listen
+      - 0.0.0.0:8765
+    environment: *plane-environment
+    secrets: [secret-store-key]
+    # Read-write: setup apps adds apps.sign-in to the settings and writes the page
+    # file, setup-apps-page.html, beside them, where a browser on the host finds it.
+    volumes:
+      - ${MINTSWARM_HOME:-./mintswarm}:/home/msw/.config/mintswarm
+    # The page that posts the manifest, and GitHub's redirect to it.
+    ports:
+      - 127.0.0.1:8765:8765
+
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mintswarm
+      POSTGRES_PASSWORD: mintswarm
+      POSTGRES_DB: mintswarm
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mintswarm -d mintswarm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+volumes:
+  postgres-data:
+
+secrets:
+  # The SecretStore's key: the base64 of 32 random bytes, such as `openssl rand -base64 32`.
+  secret-store-key:
+    file: ${MINTSWARM_HOME:-./mintswarm}/secret-store-key
