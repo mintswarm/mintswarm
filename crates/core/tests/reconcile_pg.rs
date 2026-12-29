@@ -402,6 +402,19 @@ impl Fixture {
             .expect("the test store answers");
     }
 
+    /// Clears the admission of the row of `key`, as the plane does once its de-admission grace
+    /// has passed.
+    async fn withdraw_admission(&self, key: &ItemKey) {
+        self.admin
+            .execute(
+                "UPDATE mintswarm.item_dag_nodes SET admitted = false \
+                 WHERE project_id = $1 AND repository = $2 AND issue = $3",
+                &[&PROJECT, &key.repository(), &(key.issue().0 as i64)],
+            )
+            .await
+            .expect("the test store answers");
+    }
+
     /// Every `replan` job's key, with the causes its payload holds.
     async fn replans(&self) -> Vec<(String, BTreeSet<ReplanCause>)> {
         self.admin
@@ -797,11 +810,26 @@ async fn reconcile_records_the_admitting_permission_beside_the_settings_commit()
     fx.run(2).await.unwrap();
     assert_eq!(fx.row(&key(2)).await.unwrap().item.parent, Some(key(1)));
 
-    // A reader set the label again: the issue is untrusted and the row demoted.
+    // The row is admitted, and then a reader sets the label again: within the de-admission
+    // grace the row stays full, judged with the settings commit, and admitted by no one.
+    fx.admit(&key(1)).await;
     label_set_by(&fx.tracker, 1, Some("reader"));
+    fx.run(1).await.unwrap();
+    let kept = fx.row(&key(1)).await.expect("the admitted row stays");
+    assert_eq!(kept.item.row.depth, Depth::Full);
+    assert!(kept.item.row.admitted);
+    assert!(!kept.item.row.admissible);
+    assert!(kept.inadmissible_since.is_some());
+    assert_eq!(kept.judged_with.as_deref(), Some(COMMIT));
+    assert_eq!(kept.admitted_permission, None);
+
+    // Once the grace has passed admission is withdrawn, and the next untrusted read demotes the
+    // row to a stub its child still points at.
+    fx.withdraw_admission(&key(1)).await;
     fx.run(1).await.unwrap();
     let stub = fx.row(&key(1)).await.expect("the pointed-at stub stays");
     assert_eq!(stub.item.row.depth, Depth::Stub);
+    assert_eq!(stub.item.children, BTreeSet::from([key(2)]));
     assert_eq!(stub.judged_with, None);
     assert_eq!(stub.admitted_permission, None);
 }
