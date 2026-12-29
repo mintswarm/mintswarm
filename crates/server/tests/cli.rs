@@ -1287,3 +1287,156 @@ fn secret_set_refuses_an_empty_name_before_reading_anything() {
     assert_eq!(code(status), Some(FAILURE), "{stderr}");
     assert!(!stderr.contains(VALUE_MARKER), "{stderr}");
 }
+
+/// A project setup naming `acme/widgets` as its tracking tracker and code repository: the
+/// `--setup` of the keeper commands that read one before their records.
+const WIDGETS_SETUP: &str = "project: widgets
+repositories:
+  - { repo_key: code, repo: acme/widgets, work_branch: main }
+trackers:
+  - { tracker_key: own, repo: acme/widgets }
+locations:
+  definitions: { repo: acme/widgets, ref: main, path: .mintswarm }
+  settings: { repo: acme/widgets, ref: main, path: .mintswarm }
+memories: { backend: github-branch, repo: acme/widgets, branch: mintswarm-memories }
+decision_tracker: own
+";
+
+#[test]
+fn every_keeper_command_without_record_options_is_refused_before_github() {
+    let dir = tempfile::TempDir::new().expect("a temporary directory");
+    let write = |name: &str, text: &str| {
+        std::fs::write(dir.path().join(name), text).expect("the file is written");
+    };
+    write("setup.yaml", WIDGETS_SETUP);
+    write("body.md", "A body.\n");
+    write(
+        "review.md",
+        "---\nstatus: complete\nartefact: review\nquestions: []\nreason: \"\"\nfindings: []\n---\n# Review\n",
+    );
+    write(
+        "analysis.md",
+        "---\nstatus: complete\nartefact: analysis\nquestions: []\nreason: \"\"\n\
+         split: {proposed: true, reason: components, components: [core, docs], finding: two components}\n\
+         size: {value: S, reasons: [\"one component\"]}\nshort_title: One Change\n\
+         glossary: {terms: [], remove: []}\n---\n# Analysis\n",
+    );
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let record = "https://github.com/acme/widgets/issues/7#issuecomment-1";
+    let repo = ["--repo", "acme/widgets"];
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["label", "add", "7", "cla"],
+        vec!["label", "remove", "7", "cla"],
+        vec!["pr", "snapshot", "7"],
+        vec!["pr", "close", "7"],
+        vec!["pr", "reopen", "7"],
+        vec![
+            "review",
+            "post",
+            "--head",
+            sha,
+            "--base",
+            sha,
+            "--setup",
+            "setup.yaml",
+            "--review",
+            "review.md",
+            "--body-file",
+            "body.md",
+            "7",
+        ],
+        vec![
+            "check-run",
+            "--name",
+            "cla",
+            "--state",
+            "success",
+            "--summary-file",
+            "body.md",
+            "7",
+        ],
+        vec!["request-review", "--base", sha, "7"],
+        vec!["workflow-runs", "approve", "--head", sha, "7"],
+        vec![
+            "reclassify",
+            "split",
+            "--setup",
+            "setup.yaml",
+            "--base",
+            sha,
+            "--analysis",
+            "analysis.md",
+            "--analysis-artefact",
+            "1",
+            "7",
+        ],
+        vec![
+            "reclassify",
+            "check-parent",
+            "--setup",
+            "setup.yaml",
+            "--base",
+            sha,
+            "7",
+        ],
+        vec![
+            "tool",
+            "file-tickets",
+            "--setup",
+            "setup.yaml",
+            "--base",
+            sha,
+            "--record-url",
+            record,
+            "7",
+        ],
+        vec![
+            "tool",
+            "land",
+            "--setup",
+            "setup.yaml",
+            "--base",
+            sha,
+            "--sha",
+            sha,
+            "--issue",
+            "7",
+            "8",
+        ],
+        vec![
+            "tool",
+            "close-issue",
+            "--setup",
+            "setup.yaml",
+            "--record-url",
+            record,
+            "--superseded-by",
+            "9",
+            "7",
+        ],
+        vec!["tool", "settle-threads", "--issue", "7", "8"],
+        vec!["comment", "--issue", "7", "--body-file", "body.md"],
+        vec!["assign", "7", "needs_input"],
+        vec!["release", "7", "needs_input"],
+    ];
+    let wanted = mintswarm_server::records::RecordError::Missing.to_string();
+    for command in commands {
+        let what = command.join(" ");
+        // No keeper config is under this HOME, so no token could be minted for a request.
+        let output = in_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .args(&command)
+            .args(repo)
+            .output()
+            .expect("the command runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(code(output.status), Some(USAGE), "{what}: {stderr}");
+        assert!(output.stdout.is_empty(), "{what}");
+        assert!(
+            stderr.ends_with(&format!(": {wanted}\n")),
+            "{what}: {stderr}"
+        );
+    }
+}
