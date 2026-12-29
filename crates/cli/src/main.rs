@@ -15,6 +15,7 @@ mod auth;
 mod commands;
 mod config;
 mod error;
+mod loopback;
 mod store;
 mod tickets;
 

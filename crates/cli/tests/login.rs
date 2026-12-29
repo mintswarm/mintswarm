@@ -1,7 +1,9 @@
 #![cfg(test)]
 //! `mintswarm login` and `mintswarm logout` against the stub `AuthService`: the device
 //! challenge and its polling, the token prompt through a pty, where the session is stored, the
-//! session on every call and its check, and that no command shows a token. The checks read the
+//! session on every call and its check, that no command shows a token, and the oidc login's
+//! listener on 127.0.0.1: sent with `BeginLogin`, closed on a device answer, and taking the
+//! issuer's redirect, with the test as the browser. The checks read the
 //! exit code, the class and the CLI's own lines only, never a foreign error's text.
 
 mod stub;
@@ -19,9 +21,10 @@ use mintswarm_proto::auth::v1::{
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{LocalModes, tcgetattr};
 use stub::{
-    DESCRIPTION, EXPIRED_TOKEN, FAILING_TOKEN, Home, LOGIN_TOKEN, SESSION_TOKEN, Stub, USER_CODE,
-    VERIFY_URL,
+    DESCRIPTION, EXPIRED_TOKEN, FAILING_TOKEN, Home, LOGIN_TOKEN, OIDC_CODE, OIDC_STATE,
+    SESSION_TOKEN, Stub, USER_CODE, VERIFY_URL,
 };
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// A home whose config points at `stub`, with `project = "widgets"` when `project`.
 fn home_for(stub: &Stub, project: bool) -> Home {
@@ -550,4 +553,168 @@ async fn reads_carry_the_session() {
         stub.authorizations("ListItems"),
         [None, bearer(SESSION_TOKEN)]
     );
+}
+
+/// The loopback URI the CLI sent in its first `BeginLogin`, once the stub has it.
+async fn loopback_uri(stub: &Stub) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let begin: Vec<(BeginLoginRequest, _)> = stub.requests("BeginLogin");
+        if let Some((request, _)) = begin.first() {
+            return request.loopback_redirect_uri.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the CLI sends BeginLogin in time"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The `host:port` of a loopback URI.
+fn authority(uri: &str) -> &str {
+    uri.strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .expect("an http URI")
+}
+
+/// Sends `GET <target>` to `authority` as a browser would, and gives the answer's status, or
+/// `None` when nothing accepts the connection.
+async fn browse(authority: &str, target: &str) -> Option<u16> {
+    let mut stream = tokio::net::TcpStream::connect(authority).await.ok()?;
+    stream
+        .write_all(format!("GET {target} HTTP/1.1\r\nhost: {authority}\r\n\r\n").as_bytes())
+        .await
+        .expect("the request is written");
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer).await;
+    answer
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|status| status.parse().ok())
+}
+
+/// Runs `mintswarm login --provider <provider>` as a child with its output piped.
+fn spawn_login(home: &Home, provider: &str) -> tokio::process::Child {
+    home.command(&["login", "--provider", provider])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oidc_login_sends_a_127_0_0_1_listener() {
+    let stub = Stub::start().await;
+    let home = home_for(&stub, false);
+    let mut child = spawn_login(&home, "oidc");
+    let uri = loopback_uri(&stub).await;
+    let port: u16 = authority(&uri)
+        .strip_prefix("127.0.0.1:")
+        .and_then(|port| port.parse().ok())
+        .expect("a 127.0.0.1 listener");
+    assert_ne!(port, 0);
+    assert_eq!(uri, format!("http://127.0.0.1:{port}/callback"));
+    child.kill().await.expect("the login is stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_answer_completes_through_the_listener() {
+    let stub = Stub::start().await;
+    let home = home_for(&stub, false);
+    let child = spawn_login(&home, "oidc");
+    let uri = loopback_uri(&stub).await;
+    let at = authority(&uri);
+    assert_eq!(
+        browse(at, &format!("/other?code={OIDC_CODE}&state={OIDC_STATE}")).await,
+        Some(404)
+    );
+    assert_eq!(
+        browse(at, &format!("/callback?code={OIDC_CODE}&state=another")).await,
+        Some(400)
+    );
+    assert_eq!(
+        browse(
+            at,
+            &format!("/callback?code={OIDC_CODE}&state={OIDC_STATE}")
+        )
+        .await,
+        Some(200)
+    );
+    let output = child.wait_with_output().await.expect("the login ends");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        stderr(&output).contains("in a browser to sign in"),
+        "{output:?}"
+    );
+    let complete: Vec<(CompleteLoginRequest, _)> = stub.requests("CompleteLogin");
+    assert_eq!(complete.len(), 1);
+    assert!(matches!(
+        &complete[0].0.credentials,
+        Some(Credentials::Redirect(redirect))
+            if redirect.state == OIDC_STATE
+                && redirect.code.as_ref().is_some_and(|code| code.value == OIDC_CODE)
+    ));
+    assert_eq!(stored(&home, &stub).as_deref(), Some(SESSION_TOKEN));
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(OIDC_CODE), "the code in {text}");
+        assert!(!text.contains(SESSION_TOKEN), "the session token in {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_answer_closes_the_listener() {
+    let stub = Stub::start().await;
+    let home = home_for(&stub, false);
+    let mut child = spawn_login(&home, "github");
+    let uri = loopback_uri(&stub).await;
+    let at = authority(&uri).to_owned();
+    let deadline = Instant::now() + Duration::from_millis(900);
+    while browse(&at, "/callback").await.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the listener closes on a device answer"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        child.try_wait().expect("the child's status").is_none(),
+        "the login still polls while the listener is closed"
+    );
+    let output = child.wait_with_output().await.expect("the login ends");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(stub.authorizations("PollDeviceLogin").len(), 2);
+    assert_eq!(stored(&home, &stub).as_deref(), Some(SESSION_TOKEN));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_callback_ends_the_login() {
+    let stub = Stub::start().await;
+    let home = home_for(&stub, false);
+    let child = spawn_login(&home, "oidc");
+    let uri = loopback_uri(&stub).await;
+    let at = authority(&uri);
+    assert_eq!(
+        browse(at, "/callback?error=access_denied&state=another").await,
+        Some(400)
+    );
+    assert_eq!(
+        browse(
+            at,
+            &format!("/callback?error=access_denied&state={OIDC_STATE}")
+        )
+        .await,
+        Some(200)
+    );
+    let output = child.wait_with_output().await.expect("the login ends");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stub::class(&output), "PERMISSION_DENIED");
+    assert!(
+        stub.requests::<CompleteLoginRequest>("CompleteLogin")
+            .is_empty()
+    );
+    assert_eq!(stored(&home, &stub), None);
 }

@@ -1,11 +1,16 @@
 //! `login` and `logout`, over `AuthService`.
 //!
-//! `login` picks the provider, the one the plane offers or `--provider`, and makes one
-//! `BeginLogin` with `CLIENT_KIND_CLI` and the host's name. A device challenge is shown on
-//! stderr, the plane's request description first, and polled until it grants a session or
-//! expires; a poll is tried again only after a failure that may clear. A credentials answer
-//! reads the login token from stdin, with echo off at a terminal, and sends it in
-//! `CompleteLogin`. The granted session is stored for the plane's origin (see
+//! `login` picks the provider, the one the plane offers or `--provider`, opens a listener on
+//! `127.0.0.1` (see [`crate::loopback`]) and makes one `BeginLogin` with `CLIENT_KIND_CLI`, the
+//! host's name and the listener's URI. A device or credentials answer, or a refused
+//! `BeginLogin`, closes the listener. A device challenge is shown on stderr, the plane's request
+//! description first, and polled until it grants a session or expires; a poll is tried again
+//! only after a failure that may clear. A credentials answer reads the login token from stdin,
+//! with echo off at a terminal, and sends it in `CompleteLogin`. A redirect answer, an oidc
+//! provider's when its issuer offers no device grant, is shown on stderr as the URL to open in a
+//! browser; the listener then waits up to 600 seconds for the issuer's redirect with the flow's
+//! `state`, and its `code` goes to the plane in `CompleteLogin` as a loopback redirect, while
+//! its `error` ends the login. The CLI opens no browser itself. The granted session is stored for the plane's origin (see
 //! [`crate::store`]), and stdout gets the grant without its token.
 //!
 //! `logout` makes one `Logout` with the stored session and removes it once the plane has ended
@@ -20,7 +25,8 @@ use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::poll_device_login_response::Result as Poll;
 use mintswarm_proto::auth::v1::{
     BeginLoginRequest, ClientKind, CompleteLoginRequest, DeviceChallenge, ListProvidersRequest,
-    LogoutRequest, LogoutResponse, PollDeviceLoginRequest, SessionGrant,
+    LogoutRequest, LogoutResponse, LoopbackRedirect, PollDeviceLoginRequest, Redirect,
+    SessionGrant,
 };
 use mintswarm_proto::common::v1::Secret;
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
@@ -29,7 +35,12 @@ use tonic::{Code, Status};
 
 use crate::commands::{Connection, call, print, send};
 use crate::error::Error;
+use crate::loopback::{Callback, Loopback, Wait, state_of};
 use crate::store::SessionToken;
+
+/// How long a browser sign-in may take to come back to the listener: a loopback pre-session's
+/// lifetime.
+const REDIRECT_WAIT: Duration = Duration::from_secs(600);
 
 /// The poll interval when the challenge gives none.
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
@@ -50,11 +61,13 @@ const ENDING: [fn() -> SignalKind; 3] = [
 ///
 /// # Errors
 ///
-/// [`Error::Usage`] when no provider is given and the plane offers none or several, when the
-/// provider signs in through a browser, or when the login token read is empty;
-/// [`Error::Internal`] when the plane's answer is unusable, such as a device challenge
-/// without a handle; [`Error::Config`] when the session cannot be stored; and otherwise the
-/// errors of [`call`], the expired device code as [`Error::Rpc`] with `DEADLINE_EXCEEDED`.
+/// [`Error::Usage`] when no provider is given and the plane offers none or several, or when
+/// the login token read is empty; [`Error::Internal`] when the plane's answer is unusable, such
+/// as a device challenge without a handle or an authorise URL without a `state`, or when the
+/// listener fails; [`Error::Config`] when the session cannot be stored; and otherwise the
+/// errors of [`call`], the expired device code and a browser sign-in that does not come back
+/// within 600 seconds as [`Error::Rpc`] with `DEADLINE_EXCEEDED`, and an issuer's `error` as
+/// [`Error::Rpc`] with `PERMISSION_DENIED`.
 pub async fn login(connection: Connection, provider: Option<String>) -> Result<(), Error> {
     let provider = match provider {
         Some(provider) => provider,
@@ -64,11 +77,14 @@ pub async fn login(connection: Connection, provider: Option<String>) -> Result<(
         .nodename()
         .to_string_lossy()
         .into_owned();
+    let loopback = Loopback::open()
+        .await
+        .map_err(|error| Error::Internal(format!("cannot listen on 127.0.0.1: {error}")))?;
     let begin = BeginLoginRequest {
         provider: provider.clone(),
         client_kind: ClientKind::Cli as i32,
         host: host.clone(),
-        loopback_redirect_uri: String::new(),
+        loopback_redirect_uri: loopback.uri().to_owned(),
     };
     let started = call(
         &connection,
@@ -76,8 +92,27 @@ pub async fn login(connection: Connection, provider: Option<String>) -> Result<(
         |mut client| async move { client.begin_login(begin).await },
     )
     .await?;
-    let grant = match started.start {
-        Some(Start::Device(challenge)) => device(&connection, challenge).await?,
+    let redirect = match started.start {
+        Some(Start::Redirect(redirect)) => redirect,
+        start => {
+            drop(loopback);
+            return finish(&connection, provider, host, start).await;
+        }
+    };
+    let grant = browser(&connection, provider, host, &loopback, &redirect).await?;
+    drop(loopback);
+    keep(&connection, grant).await
+}
+
+/// Goes on with a device or credentials answer, or refuses an answer that starts nothing.
+async fn finish(
+    connection: &Connection,
+    provider: String,
+    host: String,
+    start: Option<Start>,
+) -> Result<(), Error> {
+    let grant = match start {
+        Some(Start::Device(challenge)) => device(connection, challenge).await?,
         Some(Start::Credentials(_)) => {
             let token = read_token().await?;
             let complete = CompleteLoginRequest {
@@ -86,27 +121,74 @@ pub async fn login(connection: Connection, provider: Option<String>) -> Result<(
                 host,
                 credentials: Some(Credentials::Token(Secret { value: token })),
             };
-            call(
-                &connection,
-                AuthServiceClient::new,
-                |mut client| async move { client.complete_login(complete).await },
-            )
-            .await?
-            .session
-            .ok_or_else(|| Error::Internal("the plane granted no session".to_owned()))?
+            complete_login(connection, complete).await?
         }
-        Some(Start::Redirect(_)) => {
-            return Err(Error::Usage(format!(
-                "the provider {provider} signs in through a browser, which the CLI does not offer"
-            )));
-        }
-        None => {
+        Some(Start::Redirect(_)) | None => {
             return Err(Error::Internal(
                 "the plane's BeginLogin answer starts no login".to_owned(),
             ));
         }
     };
-    keep(&connection, grant).await
+    keep(connection, grant).await
+}
+
+/// Shows the authorise URL on stderr, waits on `loopback` for the issuer's redirect with its
+/// `state`, and completes the login with its code.
+async fn browser(
+    connection: &Connection,
+    provider: String,
+    host: String,
+    loopback: &Loopback,
+    redirect: &Redirect,
+) -> Result<SessionGrant, Error> {
+    let state = state_of(&redirect.url)
+        .ok_or_else(|| Error::Internal("the plane's authorise URL carries no state".to_owned()))?;
+    eprintln!("Open {} in a browser to sign in", redirect.url);
+    let code = match loopback.wait(&state, REDIRECT_WAIT).await {
+        Ok(Callback::Code(code)) => code,
+        Ok(Callback::Error(error)) => {
+            return Err(Error::Rpc(Status::permission_denied(format!(
+                "the issuer did not authorise the sign-in ({}): run mintswarm login again",
+                error.escape_debug()
+            ))));
+        }
+        Err(Wait::TimedOut) => {
+            return Err(Error::Rpc(Status::deadline_exceeded(
+                "the browser sign-in did not come back within 600 seconds: run mintswarm login \
+                 again",
+            )));
+        }
+        Err(Wait::Failed(error)) => {
+            return Err(Error::Internal(format!(
+                "the listener on 127.0.0.1 failed: {error}"
+            )));
+        }
+    };
+    let complete = CompleteLoginRequest {
+        provider,
+        client_kind: ClientKind::Cli as i32,
+        host,
+        credentials: Some(Credentials::Redirect(LoopbackRedirect {
+            code: Some(Secret { value: code }),
+            state,
+        })),
+    };
+    complete_login(connection, complete).await
+}
+
+/// Sends `complete` and gives the session it grants.
+async fn complete_login(
+    connection: &Connection,
+    complete: CompleteLoginRequest,
+) -> Result<SessionGrant, Error> {
+    call(
+        connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.complete_login(complete).await },
+    )
+    .await?
+    .session
+    .ok_or_else(|| Error::Internal("the plane granted no session".to_owned()))
 }
 
 /// Ends the stored session with one `Logout` and removes it; with none stored, says so and
