@@ -5,9 +5,10 @@
 //! every refused callback changing no session, a successful callback with its cookies, its
 //! redirect to the stored `return_to` and the GitHub link it writes, the CSRF header on a
 //! cookie-carrying write, the `AuthService` RPCs reachable over HTTP, `GetLink` and `Unlink`
-//! over HTTP, a scan of every response for the session token and the user tokens, the
-//! web device fallback with its credentialed CORS, a refused foreign origin, the insecure-origin
-//! refusal and the `503` before the API services resolve. No real credential or network is used.
+//! over HTTP, `ListProviders` naming the provider's kind in HTTP JSON, a scan of every response
+//! for the session token and the user tokens, the web device fallback with its credentialed
+//! CORS, a refused foreign origin, the insecure-origin refusal and the `503` before the API
+//! services resolve. No real credential or network is used.
 
 #![cfg(feature = "pg-tests")]
 
@@ -442,10 +443,11 @@ async fn the_start_refuses_a_foreign_return_to_and_redirects_to_github_on_the_pu
         Some("https://plane.example.test:8443/auth/github/callback")
     );
     let cookie = reply
-        .set_cookie("__Secure-mintswarm_pre_session")
-        .expect("the prefixed pre-session cookie on an https origin");
+        .set_cookie("__Host-mintswarm_pre_session")
+        .expect("the host-prefixed pre-session cookie on an https origin");
+    assert!(!cookie.contains("Domain="), "{cookie}");
     for attribute in [
-        "Path=/auth/",
+        "Path=/;",
         "Max-Age=600",
         "HttpOnly",
         "Secure",
@@ -492,6 +494,10 @@ async fn a_refused_callback_changes_no_session() {
             vec![world.pre_cookie(&cookie)],
         ),
         (callback(&state), vec![doubled]),
+        (
+            callback(&state),
+            vec![("cookie", format!("__Secure-mintswarm_pre_session={cookie}"))],
+        ),
     ];
     for (path, headers) in refused {
         let reply = world.edge_get(&path, &headers).await;
@@ -537,7 +543,7 @@ async fn a_successful_callback_sets_the_session_cookie_and_returns_to_the_stored
         .set_cookie(world.names.pre_session)
         .expect("the pre-session cookie is cleared");
     assert!(cleared.contains("Max-Age=0"), "{cleared}");
-    assert!(cleared.contains("Path=/auth/"), "{cleared}");
+    assert!(cleared.contains("Path=/;"), "{cleared}");
     let session = reply
         .set_cookie("__Host-mintswarm_session")
         .expect("the host-prefixed session cookie on an https origin");
@@ -778,6 +784,21 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn list_providers_names_the_provider_kind_over_http() {
+    let world = world(ORIGIN, true).await;
+    let listed = world.api_call(Method::GET, "/v1/auth/providers", &[]).await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    assert_eq!(
+        listed.json()["providers"],
+        serde_json::json!([
+            {"id": "github", "displayName": "github", "kind": "PROVIDER_KIND_GITHUB"}
+        ]),
+        "{listed:?}"
+    );
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_response_carries_the_session_token() {
     let world = world(ORIGIN, true).await;
     let (signed, token) = world.sign_in().await;
@@ -875,10 +896,10 @@ async fn a_loopback_plane_without_a_client_secret_signs_in_through_the_device_po
     let (reply, cookie, state) = world.start("/items/1").await;
     assert_eq!(state, None);
     assert_eq!(reply.location(), "http://127.0.0.1:8787/items/1");
-    assert!(
-        reply.set_cookie("mintswarm_pre_session").is_some(),
-        "the unprefixed name on a loopback http origin: {reply:?}"
-    );
+    let pre_session = reply
+        .set_cookie("mintswarm_pre_session")
+        .expect("the unprefixed name on a loopback http origin");
+    assert!(pre_session.contains("Path=/;"), "{pre_session}");
     assert_eq!(world.github.requests()[0].path, "/login/device/code");
 
     let csrf = (CSRF, "1".to_owned());

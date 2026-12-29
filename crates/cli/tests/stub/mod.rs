@@ -56,9 +56,9 @@ use mintswarm_proto::auth::v1::{
     GetSessionResponse, Link, LinkState, ListProvidersRequest, ListProvidersResponse,
     ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse,
     PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse,
-    Provider, RevokeSessionRequest, RevokeSessionResponse, Session, SessionGrant, UnlinkRequest,
-    UnlinkResponse, begin_link_response, begin_login_response, complete_login_request,
-    poll_device_link_response, poll_device_login_response,
+    Provider, ProviderKind as WireKind, RevokeSessionRequest, RevokeSessionResponse, Session,
+    SessionGrant, UnlinkRequest, UnlinkResponse, begin_link_response, begin_login_response,
+    complete_login_request, poll_device_link_response, poll_device_login_response,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::control::v1::intake_service_server::{IntakeService, IntakeServiceServer};
@@ -687,6 +687,7 @@ impl AuthService for Service {
             .map(|id| Provider {
                 id: id.clone(),
                 display_name: id.clone(),
+                kind: WireKind::Token as i32,
             })
             .collect();
         Ok(Response::new(ListProvidersResponse { providers }))

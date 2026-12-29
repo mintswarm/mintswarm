@@ -35,8 +35,8 @@ use mintswarm_proto::auth::v1::auth_service_server::AuthService;
 use mintswarm_proto::auth::v1::begin_login_response::Start;
 use mintswarm_proto::auth::v1::poll_device_login_response::Result as PollResult;
 use mintswarm_proto::auth::v1::{
-    BeginLoginRequest, ClientKind, DeviceChallenge, GetSessionRequest, PollDeviceLoginRequest,
-    SessionGrant,
+    BeginLoginRequest, ClientKind, DeviceChallenge, GetSessionRequest, ListProvidersRequest,
+    PollDeviceLoginRequest, ProviderKind as WireKind, SessionGrant,
 };
 use mintswarm_proto::common::v1::Secret;
 use serde_json::Value;
@@ -535,6 +535,23 @@ async fn admission_refuses_outsiders_and_roles_below_the_threshold() {
         .await
         .expect("a write role is admitted");
     assert_eq!(world.count("sessions").await, 3);
+}
+
+#[tokio::test]
+async fn the_github_provider_is_listed_with_the_github_kind() {
+    let world = setup(admission(&["acme"], &[], None)).await;
+    let providers = world
+        .service
+        .list_providers(Request::new(ListProvidersRequest {}))
+        .await
+        .expect("ListProviders answers without a session")
+        .into_inner()
+        .providers;
+    let listed: Vec<(&str, i32)> = providers
+        .iter()
+        .map(|provider| (provider.id.as_str(), provider.kind))
+        .collect();
+    assert_eq!(listed, [(GITHUB, WireKind::Github as i32)]);
 }
 
 #[tokio::test]
