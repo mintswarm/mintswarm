@@ -582,13 +582,109 @@ fn other_scopes_and_an_empty_status_are_refused() {
     });
     assert!(matches!(otlp::decode_line(&name), Err(Error::Shape(_))));
     let version = edited(FactKind::PrMerged, |v| {
-        v["resourceLogs"][0]["scopeLogs"][0]["scope"]["version"] = json!("2");
+        v["resourceLogs"][0]["scopeLogs"][0]["scope"]["version"] =
+            json!((CATALOGUE_VERSION + 1).to_string());
     });
     assert!(matches!(otlp::decode_line(&version), Err(Error::Shape(_))));
     let status = edited(FactKind::StageRun, |v| {
         v["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"] = json!({});
     });
     assert!(matches!(otlp::decode_line(&status), Err(Error::Shape(_))));
+}
+
+/// A request joining the records of `lines`, all log lines, into the first line's scope.
+fn joined_logs(lines: &[String]) -> otlp::Export {
+    let mut request = tree(&lines[0]);
+    let records = request["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+        .as_array_mut()
+        .expect("the test data is well formed");
+    records.clear();
+    for line in lines {
+        records.push(tree(line)["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0].clone());
+    }
+    json::from_json(&request.to_string()).expect("the test data is well formed")
+}
+
+fn three_log_lines() -> Vec<String> {
+    [
+        FactKind::PrMerged,
+        FactKind::PickedUp,
+        FactKind::StateChanged,
+    ]
+    .into_iter()
+    .map(line_for)
+    .collect()
+}
+
+#[test]
+fn a_trace_request_splits_per_span_across_resources() {
+    let lines = [
+        line_for(FactKind::Turn),
+        edited(FactKind::StageRun, |v| {
+            let attributes = v["resourceSpans"][0]["resource"]["attributes"]
+                .as_array_mut()
+                .unwrap();
+            for kv in attributes {
+                if kv["key"] == "service.instance.id" {
+                    kv["value"] = json!({ "stringValue": "00000000-0000-4000-8000-000000000002" });
+                }
+            }
+        }),
+    ];
+    let mut request = tree(&lines[0]);
+    request["resourceSpans"]
+        .as_array_mut()
+        .unwrap()
+        .push(tree(&lines[1])["resourceSpans"][0].clone());
+    let records = otlp::split(&json::from_json(&request.to_string()).unwrap());
+    assert_eq!(records.len(), 2);
+    for (i, (record, line)) in records.iter().zip(&lines).enumerate() {
+        assert_eq!(record.index, i);
+        assert_eq!(json::to_json(&record.export), *line);
+        assert_eq!(record.fact, otlp::decode_line(line));
+        assert!(record.fact.is_ok());
+    }
+}
+
+#[test]
+fn a_logs_request_splits_per_record() {
+    let lines = three_log_lines();
+    let records = otlp::split(&joined_logs(&lines));
+    assert_eq!(records.len(), 3);
+    for (i, (record, line)) in records.iter().zip(&lines).enumerate() {
+        assert_eq!(record.index, i);
+        assert_eq!(json::to_json(&record.export), *line);
+        assert_eq!(record.fact, otlp::decode_line(line));
+        assert!(record.fact.is_ok());
+    }
+}
+
+#[test]
+fn a_malformed_record_keeps_its_place_in_the_split() {
+    let mut lines = three_log_lines();
+    let mut middle = tree(&lines[1]);
+    middle["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["eventName"] =
+        json!("mintswarm.no.such.event");
+    lines[1] = json::to_json(&json::from_json(&middle.to_string()).unwrap());
+    let records = otlp::split(&joined_logs(&lines));
+    assert_eq!(records.len(), 3);
+    for (i, (record, line)) in records.iter().zip(&lines).enumerate() {
+        assert_eq!(record.index, i);
+        assert_eq!(json::to_json(&record.export), *line);
+    }
+    assert!(matches!(records[1].fact, Err(Error::Fact(_))));
+    for i in [0, 2] {
+        assert_eq!(records[i].fact, otlp::decode_line(&lines[i]));
+        assert!(records[i].fact.is_ok());
+    }
+}
+
+#[test]
+fn an_empty_request_splits_to_nothing() {
+    let request = json::from_json(r#"{"resourceLogs":[]}"#).unwrap();
+    assert!(otlp::split(&request).is_empty());
+    let request = json::from_json(r#"{"resourceSpans":[]}"#).unwrap();
+    assert!(otlp::split(&request).is_empty());
 }
 
 #[test]

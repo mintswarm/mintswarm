@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust, TrustPermission};
+use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_domain::digest::canonical_json;
 use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId};
 use mintswarm_domain::interaction::attention::{Joined, served_sha256};
@@ -40,7 +40,7 @@ use crate::probe::ProbeVerdict;
 use crate::queue::{InteractionRecord, NewNotice, PgJobQueue, Raised};
 use crate::runs::{NewRun, OwnerKey, PgRuns, RunFence, RunId, SubjectKind, TriggerKind};
 use crate::testing::pg::{self, TestDatabase};
-use crate::watch::{AdmissionSettings, ProjectAdmission};
+use crate::watch::{AdmissionSettings, ProjectActions, ProjectAdmission};
 
 const PROJECT: &str = "p";
 const CODE: &str = "o/code";
@@ -110,7 +110,7 @@ fn settings() -> AdmissionSettings {
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("c".repeat(40)),

@@ -64,8 +64,8 @@ mod pg_tests {
     use std::time::{Duration, SystemTime};
 
     use mintswarm_config::{
-        ActionTable, GitHubAdmission, PLANNING, ProviderKind, ProviderSettings, REQUIRED_OPTIONS,
-        StateOption, StateSettings, StatusMode, Trust, TrustPermission,
+        GitHubAdmission, PLANNING, ProviderKind, ProviderSettings, REQUIRED_OPTIONS, StateOption,
+        StateSettings, StatusMode, Trust, TrustPermission,
     };
     use mintswarm_core::auth_service::repo_roles::{RepoRoleCache, RoleRead, RoleReader};
     use mintswarm_core::auth_service::{GitHubLogin, system_clock};
@@ -89,6 +89,7 @@ mod pg_tests {
     use mintswarm_core::testing::pg::{self, TestDatabase};
     use mintswarm_core::testing::project::record;
     use mintswarm_core::testing::tracker::FakeTracker;
+    use mintswarm_core::watch::ProjectActions;
     use mintswarm_core::watch::{
         AdmissionSettings, ITEM_CHANGED_KIND, MemoryWatchLog, PULL_CHANGED_KIND, ProjectAdmission,
         ProjectSenders, Retention, Senders,
@@ -220,7 +221,7 @@ mod pg_tests {
                     })
                     .collect(),
             }),
-            actions: ActionTable::default(),
+            actions: ProjectActions::default(),
             components: None,
             component_names: BTreeSet::new(),
             settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),

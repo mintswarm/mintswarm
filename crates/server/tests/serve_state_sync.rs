@@ -23,8 +23,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::{
-    ActionTable, BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust, TrustPermission,
+    BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
+    Trust, TrustPermission,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
@@ -45,8 +45,8 @@ use mintswarm_core::tracker::handles::TrackingError;
 use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, AppendOutcome, ComponentNames, Cursor, Filter,
-    MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned, Retention, Senders,
-    SettingsAdmission, StoreFailure, TrustError, TrustSource, WEBHOOK_KIND, WatchLog,
+    MemoryWatchLog, Page, ProjectActions, ProjectAdmission, ProjectSenders, Pruned, Retention,
+    Senders, SettingsAdmission, StoreFailure, TrustError, TrustSource, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, TrackerKey};
@@ -131,7 +131,7 @@ fn admission_settings() -> AdmissionSettings {
                 })
                 .collect(),
         }),
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),

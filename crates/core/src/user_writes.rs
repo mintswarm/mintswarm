@@ -152,7 +152,9 @@ impl UserWritePath {
         }
         let kind = write.kind();
         let trust = match self.admission.get(&project) {
-            AdmissionLookup::Loaded(settings) => Some(settings.actions.clone()),
+            AdmissionLookup::Loaded(settings) => {
+                Some(settings.actions.for_repository(target.repository()).clone())
+            }
             AdmissionLookup::NotLoaded => None,
         };
         let Some(facts) = self

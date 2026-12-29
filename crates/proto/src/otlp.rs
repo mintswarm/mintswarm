@@ -4,7 +4,8 @@
 //! A [`Fact`] encodes to one export request, an [`Export`], with one resource, one scope and
 //! one record. [`encode_line`] writes it as a journal line and [`decode_line`] reads one back
 //! to the same [`Fact`], so the plane and the report tool need no second decoder. A runner's
-//! `Facts` event carries the same messages.
+//! `Facts` event carries the same messages, but one of its requests may hold several records:
+//! [`split`] divides it into one-record requests and decodes each on its own.
 //!
 //! # The request
 //!
@@ -46,8 +47,11 @@
 //! - [`encode_line`] returns the line without a trailing `\n`; the journal adds it.
 //!
 //! Decoding refuses a request with other than exactly one resource, scope and record, a scope
-//! name or version other than the catalogue's, and any record that is not exactly the
-//! encoding of the fact it decodes to, its ids and fact id included.
+//! name other than the catalogue's, a scope version that is not a decimal number without sign
+//! or leading zero from 1 up to
+//! [`CATALOGUE_VERSION`](mintswarm_domain::facts::CATALOGUE_VERSION), and any record that is
+//! not exactly the encoding of the fact it decodes to, its ids and fact id included. An older
+//! record is compared with its fact's encoding at the record's own scope version.
 
 use std::fmt;
 
@@ -120,6 +124,34 @@ pub fn encode(fact: &Fact, origin: &Origin) -> Result<Export, Error> {
 /// The fact `export` is the encoding of; the resource is not read.
 pub fn decode(export: &Export) -> Result<Fact, Error> {
     fact::decode(export)
+}
+
+/// One record of a request [`split`] divided.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    /// The record's zero-based place in its request, counted across resources and scopes.
+    pub index: usize,
+    /// The request of this record alone, with its resource and scope.
+    pub export: Export,
+    /// The fact [`decode`] reads from [`export`](Self::export), or why it refused it.
+    pub fact: Result<Fact, Error>,
+}
+
+/// The records of `export` in request order, each as a one-record request with its own decode
+/// result; a request without records gives none.
+pub fn split(export: &Export) -> Vec<Record> {
+    fact::records(export)
+        .into_iter()
+        .enumerate()
+        .map(|(index, export)| {
+            let fact = decode(&export);
+            Record {
+                index,
+                export,
+                fact,
+            }
+        })
+        .collect()
 }
 
 /// The journal line of `fact`, written by `origin`, without a trailing `\n`.

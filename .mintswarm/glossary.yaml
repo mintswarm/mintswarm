@@ -400,8 +400,8 @@ terms:
     aliases: ["admitted"]
     definition: >-
       The control plane's decision that a work item enters work: the item passes intake trust
-      and has a work kind (design, plan or implementation) mapped under tracker.kinds; the
-      planner is then told to plan its jobs.
+      and has a work kind (design, plan or implementation) mapped by the kinds of its own
+      tracker's mapping; the planner is then told to plan its jobs.
     kind: "project"
     see: ["work item", "de-admission", "planner", "intake trust", "replan"]
 
@@ -1383,19 +1383,19 @@ terms:
     definition: >-
       A record of one thing that happened to a work item: a span, such as a stage run, turn,
       tool call, phase or wait, or a log record, such as a decision taken or a PR merged,
-      written to the fact journal in OTLP form with its provenance, live or reconstructed. Every
-      metric is derived from facts.
+      written in OTLP form with its provenance, live or reconstructed, to the fact journal and
+      kept by the plane in its facts table. Every metric is derived from facts.
     kind: "project"
-    see: ["fact journal", "stage run"]
+    see: ["fact journal", "facts table", "stage run"]
     refs: ["docs/architecture/metrics.md", "crates/domain/src/facts.rs"]
     symbols: ["Fact", "FactKind"]
 
   - term: "fact journal"
     aliases: ["journal"]
     definition: >-
-      The append-only store of facts: one file of OTLP/JSON lines per UTC day of the write,
-      appended under a lock through the runner's journal module, and read with deduplication by
-      id.
+      The local append-only store of facts: one file of OTLP/JSON lines per UTC day of the
+      write, appended under a lock through the runner's journal module, and read with
+      deduplication by id.
     kind: "project"
     see: ["fact"]
     refs: ["docs/architecture/metrics.md#the-journal", "crates/runner/src/journal.rs"]
@@ -2104,8 +2104,9 @@ terms:
 
   - term: "attention list"
     definition: >-
-      The open interaction jobs that a person can answer, grouped by work item or pull request.
-      Jobs that only wait for a runner are counted beside the list and are not in it.
+      The open interaction jobs that a person can answer, grouped by work item or pull request,
+      with each notice in a row of its own. Jobs that only wait for a runner are counted per
+      project beside the list and are not in it.
     kind: "project"
     see: ["interaction job"]
     not: ["session attention list"]
@@ -3677,8 +3678,10 @@ terms:
   - term: "subject digest"
     aliases: ["subject_sha256"]
     definition: >-
-      The sha256 of the canonical JSON of an interaction record's subject, what the person was
-      shown. An answer may give it, and one that gives another is refused as stale.
+      The sha256 of the canonical JSON of what an interaction shows a person: its record's
+      subject, joined for a review request by the pull request and its current head, and for an
+      escalation on a pull request by that pull request. An answer may give it, and one that
+      gives another is refused as stale.
     kind: "project"
     see: ["interaction job"]
     refs: ["docs/architecture/job-queue.md#interaction-records"]
@@ -4024,11 +4027,13 @@ terms:
 
   - term: "item draft"
     definition: >-
-      A person's unsent reply for one work item, at most one per person and item. Sending a
-      reply removes the parts it sent, and the draft goes with its work item.
+      A person's unsent reply for one work item, at most one per person and item, versioned by
+      an etag, the revision it holds, which every write of it changes and no later draft reuses.
+      Sending a reply removes the parts it sent, and the draft goes with its work item.
     kind: "project"
     see: ["reply"]
     not: ["ticket draft"]
+    refs: ["docs/architecture/job-queue.md#replies"]
 
   - term: "steer message"
     definition: >-
@@ -4442,12 +4447,12 @@ terms:
 
   - term: "admission settings"
     definition: >-
-      What a project's admission is judged by: its intake trust, issue kinds, de-admission
-      grace, state and short-title locations, component label pattern and actions, with each
-      code repository's App roles resolved through that repository's installations, all read at
-      its settings commit, and its component names, read at its definitions commit.
+      What a project's admission is judged by: its intake trust, the issue kinds of each
+      tracking tracker's mapping, its de-admission grace, state and short-title locations and
+      component label pattern, read at its settings commit, and its component names, read at its
+      definitions commit.
     kind: "project"
-    see: ["admission", "intake trust", "settings-only read", "definitions-only read", "unresolved App role"]
+    see: ["admission", "intake trust", "settings-only read", "definitions-only read"]
     refs: ["crates/core/src/watch/trust.rs"]
     symbols: ["AdmissionSettings", "ProjectAdmission"]
 
@@ -4533,3 +4538,87 @@ terms:
     not: ["held interaction", "held event"]
     refs: ["docs/architecture/projects.md"]
     symbols: ["ProbeVerdicts", "probe_loop"]
+
+  - term: "attention entry"
+    definition: >-
+      One item that the Control API's attention reads serve, with its interaction's id and its
+      subject digest: an open interaction that a person can answer now, or an answered question
+      set whose run has yielded the work item and resumes when the run that holds it ends.
+    kind: "project"
+    see: ["attention list", "interaction job", "subject digest"]
+
+  - term: "default run"
+    definition: >-
+      The live run of a work item that the Control API marks as its default, and that a steer
+      message goes to when the message names no run and its answered sets share no live run: the
+      item's first-admitted live run. An item with no live run has none.
+    kind: "project"
+    see: ["live run", "steer message"]
+    refs: ["docs/architecture/job-queue.md#replies"]
+
+  - term: "default view"
+    definition: >-
+      The part of the attention list a person sees unless they ask for the full list: the items
+      they own or nobody owns, the items with an open question set or assumption, the entries
+      that assign them, the reviews asked of them or a team of theirs, the notices addressed to
+      them, to a team of theirs or to nobody, and the escalations on a pull request that assign
+      them or nobody. A caller the control plane cannot identify sees the whole list.
+    kind: "project"
+    see: ["attention list", "notice"]
+
+  - term: "catalogue version"
+    definition: >-
+      The version of the mintswarm.facts instrumentation scope that every fact is written under,
+      raised by each addition to the fact catalogue. A reader accepts every version from 1 up to
+      the one it was built with.
+    kind: "project"
+    see: ["fact"]
+    refs: ["docs/architecture/metrics.md", "crates/domain/src/facts.rs"]
+    symbols: ["CATALOGUE_VERSION"]
+
+  - term: "fact feed"
+    definition: >-
+      The plane's pull feed of facts: FactsService.ListFacts pages of OTLP export requests in
+      feed order, each page after an opaque cursor that a consumer resumes from.
+    kind: "project"
+    see: ["fact", "API listener"]
+    not: ["watch feed"]
+    refs: ["docs/architecture/control-api.md", "https://github.com/mintswarm/mintswarm/issues/545"]
+    symbols: ["FactsService"]
+
+  - term: "field account"
+    definition: >-
+      The account whose issue fields a tracker's field-mode fields belong to: the tracker's
+      field_account in the project record, or else the owner of its locator.
+    kind: "project"
+    see: ["field mode", "tracker mapping"]
+    refs: ["docs/architecture/projects.md"]
+
+  - term: "field-id cache"
+    definition: >-
+      The plane's table of tracker field ids resolved from their names, keyed by host, field
+      account and field name within a project, each with the settings commit of the mapping it
+      was resolved for.
+    kind: "project"
+    see: ["field account", "field mode"]
+    refs: ["docs/architecture/project-trackers.md#the-mapping-document"]
+
+  - term: "operational fact"
+    definition: >-
+      A fact the control plane writes about its own act on a work item that decides something or
+      changes state: a dispatch and its reason, an error, a retry or a rate limit hit. The same
+      events with no item are counted in the running totals and are not written as facts.
+    kind: "project"
+    see: ["fact", "catalogue version"]
+    refs: ["docs/architecture/metrics.md#the-fact-model", "https://github.com/mintswarm/mintswarm/issues/412"]
+
+  - term: "facts table"
+    definition: >-
+      The plane's append-only Postgres table of facts, one row per one-record OTLP export
+      request as protobuf bytes, stored once per exact copy by its SHA-256, ordered by a UUIDv7
+      feed id in commit order, kept apart from the job log and with no retention.
+    kind: "project"
+    see: ["fact", "fact feed"]
+    not: ["job log", "fact journal"]
+    refs: ["docs/architecture/metrics.md"]
+    symbols: ["PgFacts"]

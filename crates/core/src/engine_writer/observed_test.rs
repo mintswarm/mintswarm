@@ -33,7 +33,7 @@ use crate::item_dag::{ItemWrite, TrackedItems};
 use crate::probe::ProbeVerdict;
 use crate::testing::item_dag::full_row;
 use crate::testing::tracker::FakeTracker;
-use crate::watch::{AdmissionSettings, ProjectAdmission};
+use crate::watch::{AdmissionSettings, ProjectActions, ProjectAdmission};
 
 /// The project's tracker repository.
 const TRACKER: &str = "o/r";
@@ -161,21 +161,32 @@ fn key() -> PullKey {
     PullKey::new(project(), CODE, PrNumber(PR))
 }
 
-fn settings(people: People) -> AdmissionSettings {
+/// A table whose `approve_pr` row trusts `people`, and whose other rows trust no one.
+fn approve_pr(people: People) -> ActionTable {
+    ActionTable::default().with(
+        Action::ApprovePr,
+        ActionTrust {
+            people,
+            apps: Vec::new(),
+            required_checks: Vec::new(),
+        },
+    )
+}
+
+/// The actions in which only [`CODE`], the pull request's repository, has an `approve_pr` row,
+/// trusting `people`.
+fn actions(people: People) -> ProjectActions {
+    ProjectActions::default().with_repository(CODE, approve_pr(people))
+}
+
+fn settings(actions: ProjectActions) -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust::default(),
         permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,
-        actions: ActionTable::default().with(
-            Action::ApprovePr,
-            ActionTrust {
-                people,
-                apps: Vec::new(),
-                required_checks: Vec::new(),
-            },
-        ),
+        actions,
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("c".repeat(40)),
@@ -358,10 +369,16 @@ struct Observing {
 type Ran = Result<Done, mintswarm_proto::job::queue::AttemptFailure>;
 
 impl Observing {
-    /// The world of `definitions` with the `approve_pr` row's people `people`, at its first
-    /// call, the item's full row written and pull request [`PR`] seeded at [`HEAD`], changing
-    /// `src/a.rs`, with `ann`, `bob` and `cid` as writers.
+    /// The world of `definitions` with [`CODE`]'s `approve_pr` row's people `people`, at its
+    /// first call, as [`with_actions`](Self::with_actions) builds it.
     async fn new(definitions: &str, people: People) -> Self {
+        Self::with_actions(definitions, actions(people)).await
+    }
+
+    /// The world of `definitions` under `actions`, at its first call, the item's full row
+    /// written and pull request [`PR`] seeded at [`HEAD`], changing `src/a.rs`, with `ann`,
+    /// `bob` and `cid` as writers.
+    async fn with_actions(definitions: &str, actions: ProjectActions) -> Self {
         let world = World::start(definitions).await;
         let tx = world
             .queue
@@ -395,7 +412,7 @@ impl Observing {
             permissions: AtomicUsize::new(0),
         });
         let admission = ProjectAdmission::default();
-        admission.set(&project(), settings(people));
+        admission.set(&project(), settings(actions));
         admission.record_verdict(&project(), ProbeVerdict::Passed);
         let handler = ReconcilePull::new(
             world.queue.clone(),
@@ -414,7 +431,12 @@ impl Observing {
     /// The world of `definitions` at its `r`: the handler has run once while `f` ran, writing
     /// the pull row, and the job that ending `f` planned is still ready.
     async fn at_call(definitions: &str) -> Self {
-        let mut observing = Self::new(definitions, People::Codeowners).await;
+        Self::at_call_with(definitions, actions(People::Codeowners)).await
+    }
+
+    /// As [`at_call`](Self::at_call), under `actions`.
+    async fn at_call_with(definitions: &str, actions: ProjectActions) -> Self {
+        let mut observing = Self::with_actions(definitions, actions).await;
         let first = observing.reconcile().await.expect("the first run succeeds");
         assert_eq!(first.usage["observed"], "none");
         observing
@@ -626,6 +648,39 @@ async fn stays_open(observing: &Observing, done: &Done) {
     assert_eq!(done.usage["observed"], "none");
     assert!(observing.call().await.is_some(), "the call's job stays");
     assert!(observing.outcomes().await.is_empty(), "no outcome row");
+}
+
+#[tokio::test]
+async fn the_pull_requests_own_repository_row_decides_the_approval() {
+    // Only the pull request's repository, named in another ASCII case, trusts the code owners;
+    // another repository and the fallback trust no one.
+    let own = ProjectActions::default()
+        .with_repository("O/Code", approve_pr(People::Codeowners))
+        .with_repository("o/other", ActionTable::default());
+    let observing = Observing::at_call_with(OPENED, own).await;
+    observing.reviews(vec![review(1, "ann", "APPROVED", HEAD, LATER)]);
+    let done = observing.reconcile().await.expect("the run succeeds");
+    assert_eq!(done.usage["observed"], "approve");
+    assert_eq!(observing.outcomes().await.len(), 1);
+}
+
+#[tokio::test]
+async fn another_repositorys_row_leaves_the_call_open() {
+    // The row that trusts the code owners belongs to another repository, or is the fallback,
+    // and the pull request's own repository trusts no one.
+    let elsewhere = [
+        ProjectActions::default()
+            .with_repository("o/other", approve_pr(People::Codeowners))
+            .with_repository(CODE, ActionTable::default()),
+        ProjectActions::uniform(approve_pr(People::Codeowners))
+            .with_repository(CODE, ActionTable::default()),
+    ];
+    for actions in elsewhere {
+        let observing = Observing::at_call_with(OPENED, actions).await;
+        observing.reviews(vec![review(1, "ann", "APPROVED", HEAD, LATER)]);
+        let done = observing.reconcile().await.expect("the run succeeds");
+        stays_open(&observing, &done).await;
+    }
 }
 
 #[tokio::test]

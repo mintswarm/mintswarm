@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
+    REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::item_dag::sweep::compare::{
     Batch, Choice, Comparison, Jobs, ListedIssue, Rule, UNREAD_LIMIT, compare,
@@ -21,7 +21,7 @@ use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::project::record;
 use mintswarm_core::trust_permissions::{Roles, TrackerRoles};
-use mintswarm_core::watch::{AdmissionSettings, ProjectSenders, Senders};
+use mintswarm_core::watch::{AdmissionSettings, ProjectActions, ProjectSenders, Senders};
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId};
 use mintswarm_domain::item_dag::{
@@ -229,7 +229,7 @@ impl Sweep {
                 kinds: Kinds::issue_types([]),
                 grace: Duration::from_secs(600),
                 state: Some(state(StatusMode::IssueStatus)),
-                actions: ActionTable::default(),
+                actions: ProjectActions::default(),
                 settings_commit: RevId("c".repeat(40)),
                 definitions_commit: RevId("c".repeat(40)),
                 short_title: None,
