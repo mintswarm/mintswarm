@@ -251,9 +251,9 @@ impl Job {
 
     /// The facts in the journal, in line order.
     pub(crate) fn facts(&self) -> Vec<mintswarm_domain::facts::Fact> {
-        crate::journal::read(&self.journal())
+        mintswarm_proto::otlp::journal::read(&self.journal())
             .expect("the journal reads")
-            .flat_map(|day| day.expect("a day file").facts)
+            .flat_map(|day| day.expect("a day file").into_facts())
             .collect()
     }
 

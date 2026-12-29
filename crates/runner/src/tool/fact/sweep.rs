@@ -4,7 +4,7 @@
 //!
 //! `DATE` is `YYYY-MM-DD`, read as UTC midnight, or an RFC 3339 time. In order, the tool:
 //!
-//! 1. reads the journal once with [`journal::read`] into an index: per run id the started record
+//! 1. reads the journal once with [`mintswarm_proto::otlp::journal::read`] into an index: per run id the started record
 //!    `tool fact end` would take (the newest day file's last), and the set of run ids that
 //!    already have a `stage_run` span. Each skipped part is one `fact sweep: <path>: skipped
 //!    <reason>` line on stderr;
@@ -382,7 +382,7 @@ fn modified_before(path: &Path, since: u64) -> bool {
 /// The journal's started records and ended runs, as [`Index`] describes them.
 fn read_index(dir: &Path, stderr: &mut impl Write) -> Result<Index, Unusable> {
     let mut index = Index::default();
-    for day in journal::read(dir).map_err(|e| Unusable::new(e.to_string()))? {
+    for day in otlp::journal::read(dir).map_err(|e| Unusable::new(e.to_string()))? {
         let day = day.map_err(|e| Unusable::new(e.to_string()))?;
         for skipped in &day.skipped {
             let _ = writeln!(
@@ -393,7 +393,7 @@ fn read_index(dir: &Path, stderr: &mut impl Write) -> Result<Index, Unusable> {
             );
         }
         let mut last: HashMap<String, LogFact<kinds::StageRunStarted>> = HashMap::new();
-        for fact in day.facts {
+        for fact in day.into_facts() {
             match fact {
                 Fact::StageRunStarted(log) => {
                     last.insert(log.attributes.run.id.clone(), log);

@@ -19,8 +19,9 @@
 //! result cache's store, which `tool gate-select` reads and `tool run-gates`, the gate runner,
 //! reads, records to and evicts, is [`gate_cache`]. The fact journal's one writer, which
 //! `tool fact append`, `end`, `sweep`, `request`, `decision` and `root`, `tool field state set`
-//! and `tool pr open` (and `tool ship` through it) write through, and its reader, which `tool
-//! fact end`, `sweep`, `request` and `decision` read with, are [`journal`]. The runner's tracker corpus, its one
+//! and `tool pr open` (and `tool ship` through it) write through, is [`journal`]; `tool fact
+//! end`, `sweep`, `request` and `decision` and `tool metrics report` read the day files through
+//! `mintswarm_proto::otlp::journal`. The runner's tracker corpus, its one
 //! project's issues and pull requests indexed for search, is [`corpus`],
 //! with its embedding facade [`corpus::embed`]. A memory's layout, its reader and writer, the
 //! output check that passes or refuses it before it is written, the runner's clone of the memory
