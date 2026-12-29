@@ -53,8 +53,8 @@ message ListFactsRequest {
 message ListFactsResponse {
   // The page's facts, oldest first, in feed order.
   repeated FactRecord records = 1;
-  // The cursor to pass as `after` for the next page. Always set; it equals
-  // `after` on an empty page.
+  // The cursor to pass as `after` for the next page; it equals `after` on an
+  // empty page.
   string next = 2;
 }
 
