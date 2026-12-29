@@ -34,7 +34,9 @@
 //! channel. The code, the state, the pasted lines and the secrets are never written to stdout,
 //! stderr or an error: a refused line is reported only as "not a redirect address or code" or
 //! "state does not match". Exit codes are [`REFUSED`] before anything is created and [`FAILED`]
-//! after.
+//! after. A stop's line gives the advice that end of input gives in the same phase: after the
+//! conversion, to delete the App when the secrets are not stored, and once `apps.sign-in` is
+//! written, to run the command again to finish Device Flow.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -44,8 +46,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -173,7 +175,8 @@ impl Lines {
 
 /// Runs `setup apps` for `request`, as the module doc describes, with stdin read from `stdin`,
 /// until it ends or `stop` resolves. A stop drops the run, the page file with it, and exits with
-/// [`REFUSED`] before the page file is written and [`FAILED`] after.
+/// [`REFUSED`] before the page file is written and [`FAILED`] after, its line from the [`Phase`]
+/// the run reached.
 pub async fn run<L>(
     request: &Request,
     host: HostEnv<'_, L>,
@@ -185,9 +188,9 @@ pub async fn run<L>(
 where
     L: Fn(&str) -> Option<OsString>,
 {
-    let shown = AtomicBool::new(false);
+    let phase = Mutex::new(Phase::Checks);
     let ended = {
-        let steps = steps(request, host, stdin, stdout, &mut *stderr, &shown);
+        let steps = steps(request, host, stdin, stdout, &mut *stderr, &phase);
         tokio::select! {
             code = steps => Some(code),
             () = stop => None,
@@ -195,23 +198,63 @@ where
     };
     match ended {
         Some(code) => code,
-        None if shown.load(Ordering::Relaxed) => refuse(
-            stderr,
-            "stopped by a signal; the page file is removed",
-            FAILED,
-        ),
-        None => refuse(stderr, "stopped by a signal; no App was created", REFUSED),
+        None => {
+            let phase = phase.into_inner().unwrap_or_else(PoisonError::into_inner);
+            let (line, code) = stopped(&phase);
+            refuse(stderr, &line, code)
+        }
     }
 }
 
-/// The steps of [`run`]; `shown` is set once the page file is written.
+/// How far a run of [`run`] has gone, which a stop's line is chosen from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The checks before anything is made.
+    Checks,
+    /// The page file is written and no code is converted yet.
+    Shown,
+    /// GitHub may hold the App: the advice the end-of-input exit of the phase gives.
+    Created(String),
+}
+
+/// Sets `phase` to `next`.
+fn reach(phase: &Mutex<Phase>, next: Phase) {
+    *phase.lock().unwrap_or_else(PoisonError::into_inner) = next;
+}
+
+/// The line and exit code of a stop in `phase`.
+fn stopped(phase: &Phase) -> (String, u8) {
+    match phase {
+        Phase::Checks => (
+            "stopped by a signal; no App was created".to_owned(),
+            REFUSED,
+        ),
+        Phase::Shown => (
+            "stopped by a signal; the page file is removed".to_owned(),
+            FAILED,
+        ),
+        Phase::Created(advice) => (format!("stopped by a signal: {advice}"), FAILED),
+    }
+}
+
+/// The advice once the conversion is made and the secrets are not stored.
+fn unstored(delete: &str) -> String {
+    format!("the secrets were not stored and cannot be recovered; {delete}")
+}
+
+/// The advice once `apps.sign-in` is set and Device Flow is not confirmed on `slug`.
+fn unconfirmed(slug: &str) -> String {
+    format!("{slug} is stored, but Device Flow is unconfirmed; run setup apps again to finish")
+}
+
+/// The steps of [`run`], which keep `phase` as they go.
 async fn steps<L>(
     request: &Request,
     host: HostEnv<'_, L>,
     stdin: impl Read + Send + 'static,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
-    shown: &AtomicBool,
+    phase: &Mutex<Phase>,
 ) -> u8
 where
     L: Fn(&str) -> Option<OsString>,
@@ -251,6 +294,7 @@ where
             slug: app.slug.clone(),
             client_id: client_id.clone(),
         };
+        reach(phase, Phase::Created(unconfirmed(&app.slug)));
         return walk_through(
             &config,
             &app,
@@ -273,7 +317,7 @@ where
         return REFUSED;
     };
     create(
-        request, &config, &text, &name, prepared, &mut lines, stdout, stderr, shown,
+        request, &config, &text, &name, prepared, &mut lines, stdout, stderr, phase,
     )
     .await
 }
@@ -418,7 +462,7 @@ async fn create(
     lines: &mut Lines,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
-    shown: &AtomicBool,
+    phase: &Mutex<Phase>,
 ) -> u8 {
     let web = config.github.web.trim_end_matches('/');
     let owner = request.owner.as_deref();
@@ -469,7 +513,7 @@ async fn create(
             );
         }
     };
-    shown.store(true, Ordering::Relaxed);
+    reach(phase, Phase::Shown);
     let page_address = if bound.ip().is_unspecified() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
     } else {
@@ -507,6 +551,10 @@ async fn create(
             settings_url(web, owner, slug)
         )
     };
+    reach(
+        phase,
+        Phase::Created(format!("if GitHub created {name}, {}", delete(name))),
+    );
     let converted = match convert_manifest(&config.github.api, &code).await {
         Ok(converted) => converted,
         Err(error) => {
@@ -521,6 +569,7 @@ async fn create(
         }
     };
     drop(code);
+    reach(phase, Phase::Created(unstored(&delete(&converted.slug))));
     let webhook_secret = match converted.webhook_secret.clone() {
         Some(secret) => secret,
         None => match mint_login_token() {
@@ -568,10 +617,7 @@ async fn create(
     if !stored {
         return refuse(
             stderr,
-            &format!(
-                "end of input: the secrets were not stored and cannot be recovered; {}",
-                delete(&converted.slug)
-            ),
+            &format!("end of input: {}", unstored(&delete(&converted.slug))),
             FAILED,
         );
     }
@@ -612,6 +658,7 @@ async fn create(
         slug: converted.slug,
         client_id: converted.client_id,
     };
+    reach(phase, Phase::Created(unconfirmed(&app.slug)));
     walk_through(config, &app, owner, lines, stdout, stderr).await
 }
 
@@ -1107,10 +1154,7 @@ async fn walk_through(
         if lines.next().await.is_none() {
             return refuse(
                 stderr,
-                &format!(
-                    "end of input: {} is stored, but Device Flow is unconfirmed; run setup apps again to finish",
-                    app.slug
-                ),
+                &format!("end of input: {}", unconfirmed(&app.slug)),
                 FAILED,
             );
         }
@@ -1155,8 +1199,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        Entries, Input, InsertError, Lines, Pasted, SignIn, code_and_state, insert_sign_in, pasted,
-        same, write_with_retries,
+        Entries, FAILED, Input, InsertError, Lines, Pasted, Phase, REFUSED, SignIn, code_and_state,
+        insert_sign_in, pasted, same, stopped, unstored, write_with_retries,
     };
 
     #[derive(Debug, thiserror::Error)]
@@ -1226,6 +1270,20 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains(value), "{text}");
+    }
+
+    #[test]
+    fn a_stop_gives_the_advice_of_its_phase() {
+        assert_eq!(stopped(&Phase::Checks).1, REFUSED);
+        let (line, code) = stopped(&Phase::Shown);
+        assert_eq!(code, FAILED);
+        assert!(line.contains("the page file is removed"), "{line}");
+        let delete = "delete the App at https://github.test/settings/apps/acme";
+        let (line, code) = stopped(&Phase::Created(unstored(delete)));
+        assert_eq!(code, FAILED);
+        assert!(line.contains("the secrets were not stored"), "{line}");
+        assert!(line.contains(delete), "{line}");
+        assert!(!line.contains("page file"), "{line}");
     }
 
     #[test]

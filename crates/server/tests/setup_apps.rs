@@ -1,8 +1,8 @@
 //! `mintswarm-server setup apps` against a Postgres of its own and a scripted GitHub: the
 //! loopback page and redirect, a conversion with no webhook secret and the receiver that
 //! verifies against the secret generated for it, the pasted address, the manifest's webhook with
-//! and without a URL, the Device Flow check, the rerun, a bad state, an unreachable and an
-//! unmigrated database. Every run checks that no code, state or secret reaches stdout, stderr or
+//! and without a URL, the Device Flow check, the rerun, a bad state, a stop at the code and at the
+//! Device Flow prompt, an unreachable and an unmigrated database. Every run checks that no code, state or secret reaches stdout, stderr or
 //! the settings file.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -726,6 +726,39 @@ async fn a_stop_while_waiting_for_the_code_removes_the_page_file() {
     assert!(ran.stderr.contains("stopped by a signal"), "{}", ran.stderr);
     assert!(!page_file.exists(), "the page file is removed");
     assert!(github.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_at_the_device_flow_prompt_says_to_run_setup_apps_again() {
+    let db = migrated().await;
+    let github = Responder::start().await;
+    github.reply(201, CONVERSION);
+    let (_dir, path) = settings(&connection_string(db.config()), &github.base, "");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let stopped = async {
+        let _ = stopped.await;
+    };
+    let ran = run_stopped_with(&path, stopped, |stdout, stderr, sender| async move {
+        let text = wait_for(&stdout, "open http://").await;
+        let page = fetch_page(&page_url(&text)).await;
+        assert_eq!(redirect(page.port, CODE, &page.state).await, StatusCode::OK);
+        wait_for(&stdout, "press Enter once saved").await;
+        stop.send(()).expect("the run waits");
+        // Stdin stays open until the stop is reported, so its end cannot race the stop.
+        wait_for(&stderr, "stopped by a signal").await;
+        drop(sender);
+    })
+    .await;
+    assert_eq!(ran.code, FAILED, "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(&format!(
+            "stopped by a signal: {SLUG} is stored, but Device Flow is unconfirmed; run setup apps again to finish"
+        )),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains("page file"), "{}", ran.stderr);
+    assert_sign_in(&path);
 }
 
 #[tokio::test]
