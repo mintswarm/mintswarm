@@ -1,13 +1,14 @@
 # The project record
 
-A project is what the plane serves: one or more code repositories, the trackers its work lives on, the hosting App installations they use, where its factory definitions and settings are kept, its memory store and its decision tracker. This document describes the record, the tables that keep it, how `mintswarm.yaml` is reconciled into them, and how an event's repository is routed to its project. The design is in [#892](https://github.com/mintswarm/mintswarm/issues/892), §4, with the trackers' targets and mappings and the App roles in [#900](https://github.com/mintswarm/mintswarm/issues/900), §5. The trackers' roles, their mapping documents and where those are read are described in [The project's trackers](project-trackers.md).
+A project is what the plane serves: one or more code repositories, the trackers its work lives on, the hosting App installations they use, where its factory definitions and settings are kept, its memory store and its decision tracker. This document describes the record, the tables that keep it, how `mintswarm.yaml` is reconciled into them, the probe hold that keeps a failing project out of `observed`, and how an event's repository is routed to its project. The design is in [#892](https://github.com/mintswarm/mintswarm/issues/892), §4, with the trackers' targets and mappings and the App roles in [#900](https://github.com/mintswarm/mintswarm/issues/900), §5. The trackers' roles, their mapping documents and where those are read are described in [The project's trackers](project-trackers.md).
 
 ## Where it lives
 
 - [`crates/domain/src/project.rs`](../../crates/domain/src/project.rs): `ProjectRecord`, built only by `ProjectRecord::new` or `ProjectDraft::into_record`; `ProjectDraft`, which checks every invariant of the record except the required settings location; and their parts: `CodeRepository`, `Tracker`, `Installation`, `AppRole`, `Location`, `MemoryStore`, `Owner` and `ProjectMode`. `MappingName` and `TrackerKey` are in [`ids.rs`](../../crates/domain/src/ids.rs).
 - [`crates/config/src/plane.rs`](../../crates/config/src/plane.rs): the `projects:` entries of `mintswarm.yaml`, each parsed straight into a `ProjectRecord` and its priority settings, `priority_scores`, `priority_knee` and `phase2_guard`, which go into `PlaneConfig.priority` and not the record, and order its claims as [the claim order](job-queue.md#claim-order) describes. The entry's keys are listed in [`crates/server/README.md`](../../crates/server/README.md#the-settings).
 - [`crates/config/src/setup.rs`](../../crates/config/src/setup.rs): the project setup file, parsed into a `ProjectDraft` (see [The setup file](#the-setup-file)).
-- [`crates/core/src/projects.rs`](../../crates/core/src/projects.rs): `ProjectRoutes`, the map from a repository to its project, and [`projects/reconcile.rs`](../../crates/core/src/projects/reconcile.rs), the reconcile of the records into the tables.
+- [`crates/core/src/projects.rs`](../../crates/core/src/projects.rs): `ProjectRoutes`, the map from a repository to its project, [`projects/reconcile.rs`](../../crates/core/src/projects/reconcile.rs), the reconcile of the records into the tables, and [`projects/observed.rs`](../../crates/core/src/projects/observed.rs), `project_observed`, whether a project is observed.
+- [`crates/core/src/probe/hold.rs`](../../crates/core/src/probe/hold.rs): `ProbeVerdicts`, each project's latest probe verdict, `ProbeReruns` and `probe_loop` (see [The probe hold](#the-probe-hold)).
 - The tables come from the migration `crates/core/migrations/mintswarm/migrations/20261203193607_plane.up.sql`.
 - [`crates/core/src/testing/project.rs`](../../crates/core/src/testing/project.rs): valid records for tests.
 - [`crates/server/src/setup_memories.rs`](../../crates/server/src/setup_memories.rs): `mintswarm-server project setup memories`, which creates the store branch as the bee and the two rulesets as the envoy user.
@@ -17,7 +18,7 @@ A project is what the plane serves: one or more code repositories, the trackers 
 ## The record
 
 - **Identity.** A project id, unique in the plane, a display name, the id by default, and an optional owner, a person or an organisation by GitHub numeric id.
-- **Mode.** `observed`, `owned` or `released`. It is not a key of `mintswarm.yaml`: a record from the file is `observed`, and the stored mode is never changed by a reconcile.
+- **Mode.** `observed`, `owned` or `released`. It is not a key of `mintswarm.yaml`: a record from the file is `observed`, and the stored mode is never changed by a reconcile. Whether a project is observed is answered from the stored mode and the project's latest probe verdict (`projects/observed.rs`, `probe/hold.rs`): a project the probe holds is not observed, whatever its stored mode (see [The probe hold](#the-probe-hold)).
 - **Weight.** The project's share of the work, positive.
 - **Code repositories,** keyed by a repo key unique in the project, each with its host, its `owner/name`, an optional installation and its work branch. A project may have none.
 - **Trackers,** keyed by a tracker key unique in the project, each with its kind, its locator (`owner/name` on GitHub), its role, `tracking` or `source`, the name of the tracker mapping it uses, a `MappingName` under the same one-path-component rule as a tracker key, its target, and an optional field account and installation. A source tracker's target is the tracker key of the tracking tracker it sends its work to; a tracking tracker has none. At least one tracker has the tracking role.
@@ -66,6 +67,15 @@ At start the leader reconciles the records of `mintswarm.yaml` with `projects::r
 Projects the file no longer names are left as they are, and keep their repositories.
 
 The transaction is a `LimitedTx` with a local lock wait of 10 s and an [answer limit](job-queue.md#the-postgres-store) of 30 s. A missing answer, or a lock wait that runs out, fails the start and closes the connection, which never goes back to the pool. A commit that got no answer may have happened; the next start writes only what still differs. While it runs, as while the migrations run, the start watches the leader lock: losing it ends the start with `LeaderLost` and closes the connection.
+
+## The probe hold
+
+Each instance keeps each project's latest [probe](project-trackers.md#the-serve-probe) verdict, `passed` or `held`, in memory (`ProbeVerdicts`). The verdict keeps a failing project, and one with no verdict yet, out of `observed`, and from admission and work:
+
+- `project_observed` is the one answer to whether a project is observed. It reads the stored mode from `projects` and the latest verdict, and answers yes only for a stored `observed` project whose latest run passed. A held project, or one not yet probed, is not observed whatever its stored mode, and a project with no row is not observed. The stored mode stays as reconcile writes it: the hold changes no row, and a reconcile still never changes a stored mode.
+- `ProjectAdmission` holds the verdicts beside the admission settings, and its lookup is `NotLoaded` for a project whose latest verdict has not passed. Intake, the sweep, `reconcile`, `reconcile_pull`, the state-sync loader, user writes and observe read that lookup, so a held project gets no admission and no new work, as one whose settings have not loaded gets none. Jobs already running are not cancelled.
+
+The hold lifts when a rerun passes, and returns when a later run fails. A project's state-sync is built once its settings have loaded and a probe run has passed; a project the loader finds held is announced again at its next passing run.
 
 ## Routing
 
