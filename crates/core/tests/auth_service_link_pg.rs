@@ -299,6 +299,7 @@ impl World {
                 provider: GITHUB.to_owned(),
                 client_kind: ClientKind::Cli as i32,
                 host: "laptop".to_owned(),
+                loopback_redirect_uri: String::new(),
             }))
             .await
             .expect("the device flow starts")

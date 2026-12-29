@@ -147,8 +147,9 @@ enum LinkState {
   LINK_STATE_REVOKED = 3;
 }
 
-// The kind of a login provider (§6); the web UI signs in only through
-// github ones.
+// The kind of a login provider (§6). A browser signs in through github and
+// oidc providers, and a token provider signs in from the CLI or the console
+// MCP.
 enum ProviderKind {
   // Not set; never sent.
   PROVIDER_KIND_UNSPECIFIED = 0;
@@ -156,6 +157,9 @@ enum ProviderKind {
   PROVIDER_KIND_TOKEN = 1;
   // A github login provider, which signs a person in at GitHub.
   PROVIDER_KIND_GITHUB = 2;
+  // An oidc login provider, which signs a person in at an OpenID Connect
+  // issuer and admits them by its claim rule.
+  PROVIDER_KIND_OIDC = 3;
 }
 
 // A login provider the plane offers (§6).
@@ -164,13 +168,14 @@ message Provider {
   string id = 1;
   // The name to show.
   string display_name = 2;
-  // The provider's kind; a browser signs in only with
-  // `PROVIDER_KIND_GITHUB`.
+  // The provider's kind. A browser signs in through `PROVIDER_KIND_GITHUB`
+  // and `PROVIDER_KIND_OIDC` providers, and a `PROVIDER_KIND_TOKEN` provider
+  // signs in from the CLI or the console MCP.
   ProviderKind kind = 3;
 }
 
-// A URL for the client to open in a browser, which returns to the client's
-// loopback address.
+// A URL for the client to open in a browser: an issuer's authorise URL, which
+// returns to the `loopback_redirect_uri` the client sent with `BeginLogin`.
 message Redirect {
   // The URL to open.
   string url = 1;
@@ -274,6 +279,11 @@ message BeginLoginRequest {
   // The requesting host's name, shown in the device challenge's
   // `description` and the session list.
   string host = 3;
+  // The listener the client opened on 127.0.0.1 for a loopback redirect, as
+  // `http://127.0.0.1:<port>/<path>`. The plane uses it only when it answers
+  // `redirect`, as the authorise URL's and the code exchange's
+  // `redirect_uri`; the client closes its listener on any other answer.
+  string loopback_redirect_uri = 4;
 }
 
 // The `BeginLogin` response.

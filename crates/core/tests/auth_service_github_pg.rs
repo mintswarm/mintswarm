@@ -239,6 +239,7 @@ fn begin_request(client_kind: ClientKind) -> BeginLoginRequest {
         provider: GITHUB.to_owned(),
         client_kind: client_kind as i32,
         host: "laptop".to_owned(),
+        loopback_redirect_uri: String::new(),
     }
 }
 

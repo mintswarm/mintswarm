@@ -68,6 +68,7 @@ pub async fn login(connection: Connection, provider: Option<String>) -> Result<(
         provider: provider.clone(),
         client_kind: ClientKind::Cli as i32,
         host: host.clone(),
+        loopback_redirect_uri: String::new(),
     };
     let started = call(
         &connection,
