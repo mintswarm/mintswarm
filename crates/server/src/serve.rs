@@ -26,8 +26,12 @@
 //! opens the SecretStore from the settings' `secret_store` with [`PgSecretStore::open`]. A key
 //! that cannot be read, or is not the base64 of 32 bytes, stops it ([`ServeError::SecretStore`]).
 //!
-//! When a github provider is served, it logs [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
-//! at start, beside the webhook warning. Once the API services resolve, it reads
+//! When a github or an oidc provider is configured, it logs
+//! [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
+//! at start, beside the webhook warning ([`web_sign_in_warning`]). Once the API services resolve,
+//! [`oidc_login`] reads each oidc provider's `client_secret` from the store of secrets; a
+//! provider whose entry is missing, empty or unreadable is not served, with one warning line,
+//! and one with no `client_secret` is served as a public client. Once the API services resolve, it reads
 //! `apps.sign-in.client_secret` from the SecretStore for the edge's redirect flow; without one,
 //! or when the read fails, with one warning line, the edge uses the web device fallback. With a
 //! github provider served, the `AuthService` also serves the GitHub link
@@ -135,7 +139,8 @@ use mintswarm_core::auth_service::repo_roles::{
 };
 use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{
-    AuthServiceImpl, GitHubLinks, GitHubLogin, MembershipChanges, system_clock,
+    AuthServiceImpl, ClientSecret, GitHubLinks, GitHubLogin, IssuerHttp, MembershipChanges,
+    OidcLogin, system_clock,
 };
 use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
 use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
@@ -1472,6 +1477,99 @@ pub fn github_login(
         reader,
         served,
     }))
+}
+
+/// The start-up warning web sign-in gives on `config`'s public origin:
+/// [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
+/// when `providers` holds a github or an oidc entry, through which browsers sign in, and `None`
+/// otherwise.
+#[must_use]
+pub fn web_sign_in_warning(config: &PlaneConfig) -> Option<String> {
+    let signs_in = config.providers.values().any(|provider| {
+        matches!(
+            provider.kind,
+            ProviderKind::GitHub(_) | ProviderKind::Oidc(_)
+        )
+    });
+    if signs_in {
+        config.installation.insecure_origin_warning()
+    } else {
+        None
+    }
+}
+
+/// What the oidc login providers of `config` reach their issuers with, or `None` when no
+/// provider is of kind oidc: one issuer client, and the client secret of each provider whose
+/// `client_secret` names an entry that `store` holds, read on `queue`'s pool. A provider whose
+/// entry is missing, empty, not UTF-8 or unreadable is left without one, so it is not served,
+/// with one warning line naming `providers.<id>.client_secret`; a provider with no
+/// `client_secret` is a public client. When the issuer client cannot be built, one warning line
+/// says so and no oidc provider is served. It sends no request to an issuer.
+pub async fn oidc_login(
+    config: &PlaneConfig,
+    store: &PgSecretStore,
+    queue: &PgJobQueue,
+) -> Option<OidcLogin> {
+    let oidc: Vec<_> = config
+        .providers
+        .iter()
+        .filter_map(|(id, provider)| match &provider.kind {
+            ProviderKind::Oidc(settings) => Some((id, settings)),
+            _ => None,
+        })
+        .collect();
+    if oidc.is_empty() {
+        return None;
+    }
+    let http = match IssuerHttp::new() {
+        Ok(http) => http,
+        Err(error) => {
+            tracing::warn!(
+                "the oidc issuer client cannot be built, so no oidc provider is served: {}",
+                chain(&error)
+            );
+            return None;
+        }
+    };
+    let mut login = OidcLogin::new(http);
+    for (id, settings) in oidc {
+        let Some(secret) = &settings.client_secret else {
+            continue;
+        };
+        let read = match PgTx::begin(queue.pool()).await {
+            Ok(tx) => {
+                let read = store.read(&tx, secret).await.map_err(|error| chain(&error));
+                // Read only: a failed rollback closes the connection, and nothing is lost.
+                let _ = tx.rollback().await;
+                read
+            }
+            Err(error) => Err(chain(&error)),
+        };
+        let value = match read {
+            Ok(Some(entry)) if !entry.value.expose().is_empty() => {
+                String::from_utf8(entry.value.expose().to_vec()).map_err(|_| "it is not UTF-8")
+            }
+            Ok(Some(_)) => Err("its entry is empty"),
+            Ok(None) => Err("its entry is missing"),
+            Err(error) => {
+                tracing::warn!(
+                    "providers.{id}.client_secret cannot be read, so provider {id} is not served: {error}",
+                    id = id.0
+                );
+                continue;
+            }
+        };
+        match value {
+            Ok(value) => login = login.with_secret(id.clone(), ClientSecret::new(value)),
+            Err(why) => {
+                tracing::warn!(
+                    "providers.{id}.client_secret cannot be used, so provider {id} is not served: {why}",
+                    id = id.0
+                );
+            }
+        }
+    }
+    Some(login)
 }
 
 /// The Control API's services over `queue`'s pool: [`observe_service`]; the `ControlService`
@@ -2963,9 +3061,7 @@ async fn serve_plane(
     if let Some(warning) = config.installation.webhook_warning() {
         tracing::warn!("{warning}");
     }
-    if github.is_some()
-        && let Some(warning) = config.installation.insecure_origin_warning()
-    {
+    if let Some(warning) = web_sign_in_warning(&config) {
         tracing::warn!("{warning}");
     }
     if let Some(log) = &log {
@@ -3234,6 +3330,7 @@ async fn serve_plane(
         let providers = config.providers.clone();
         let installation = config.installation.clone();
         let sign_in = SignInSecret::of(&config);
+        let oidc_config = config.clone();
         async move {
             let queue = open_reads.await;
             let code_client = match &github {
@@ -3248,9 +3345,20 @@ async fn serve_plane(
                 )),
                 _ => None,
             };
+            let oidc = oidc_login(&oidc_config, &secret_store, &queue).await;
             let github = github.map(|github| github.on(&queue));
             let reads_queue = queue.clone();
-            let mut services = api_services(queue, admission, git, filers, &providers, github);
+            let mut services =
+                api_services(queue, admission, git, filers, &providers, github.clone());
+            if let Some(oidc) = oidc {
+                services.auth = AuthServiceImpl::serving_oidc(
+                    reads_queue.pool().clone(),
+                    &providers,
+                    github,
+                    oidc,
+                    system_clock(),
+                );
+            }
             if let Some(links) = links {
                 services.auth = services.auth.with_links(links);
             }
