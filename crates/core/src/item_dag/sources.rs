@@ -7,12 +7,14 @@
 //! its target, code and HTML comments included: a finding that lies inside an earlier one, such
 //! as the reference in a link's text, is part of that reference and not counted.
 //!
-//! - **A Source line** is a line whose first non-blank character is plain text, not code (a
+//! - **A `Source:` opener** is a line whose first non-blank character is plain text, not code (a
 //!   fenced or indented block, or a code span) and not an HTML comment, and that opens with
 //!   `Source:`. Its value is the rest of the line, trimmed, with one enclosing run of backticks
-//!   stripped; the line names an item when its value is exactly one source reference.
-//! - **With a Source line**, each Source line that names an item names it, and no other
-//!   reference names anything, also when no Source line names an item.
+//!   stripped. It is a Source line when its value is exactly one source reference, and the
+//!   Source line names that item.
+//! - **With a `Source:` opener**, each Source line names its item, and no other reference names
+//!   anything: an opener whose value is not one source reference names nothing, and still turns
+//!   off the sole reference below.
 //! - **Without one**, a body whose only source reference is one names that item, and a body with
 //!   none, or two or more, names nothing.
 //!
@@ -29,8 +31,8 @@ use mintswarm_domain::markup::{self, Class};
 use mintswarm_domain::project::{ProjectRecord, TrackerRole};
 use mintswarm_domain::source_ref::{self, Finding, RepoLocator, SourceRefs, SourceRepo, Surface};
 
-/// What opens a Source line.
-const SOURCE_LINE: &str = "Source:";
+/// The text a `Source:` opener, and so a Source line, starts with.
+const SOURCE_OPENER: &str = "Source:";
 
 /// A source item a tracking item names: its repository, `owner/name` in ASCII lower case, and
 /// its number.
@@ -135,14 +137,15 @@ pub fn named_sources(
         landing,
         &sources.refs,
     ));
-    let lines = source_lines(body);
-    let named: Vec<&Finding> = if lines.is_empty() {
+    let openers = source_openers(body);
+    let named: Vec<&Finding> = if openers.is_empty() {
         match references.as_slice() {
             [only] => vec![only],
             _ => Vec::new(),
         }
     } else {
-        lines
+        // Each opener whose value is exactly one reference is a Source line naming it.
+        openers
             .iter()
             .filter_map(|value| references.iter().find(|found| found.range == *value))
             .collect()
@@ -174,8 +177,8 @@ fn top_level(findings: Vec<Finding>) -> Vec<Finding> {
     top
 }
 
-/// The byte range of the value of each Source line of `body`, in text order.
-fn source_lines(body: &str) -> Vec<Range<usize>> {
+/// The byte range of the value of each `Source:` opener of `body`, in text order.
+fn source_openers(body: &str) -> Vec<Range<usize>> {
     let classes = markup::classify(body);
     let mut values = Vec::new();
     let mut start = 0;
@@ -185,13 +188,13 @@ fn source_lines(body: &str) -> Vec<Range<usize>> {
         let content = line.trim_end_matches(['\n', '\r']);
         let blank = content.len() - content.trim_start_matches([' ', '\t']).len();
         let opening = at + blank;
-        if !content[blank..].starts_with(SOURCE_LINE) || !is_text(&classes, opening) {
+        if !content[blank..].starts_with(SOURCE_OPENER) || !is_text(&classes, opening) {
             continue;
         }
         values.push(value_range(
             content,
             at,
-            blank + SOURCE_LINE.len()..content.len(),
+            blank + SOURCE_OPENER.len()..content.len(),
         ));
     }
     values

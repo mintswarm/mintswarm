@@ -86,7 +86,8 @@ fn a_source_line_in_code_or_a_comment_does_not_count() {
         "<!--\nSource: up/stream#3\n-->\n",
         "<!-- Source: up/stream#3 -->\n",
     ] {
-        // Not a Source line, so the one reference is the body's sole one.
+        // No line opens with `Source:` outside code and comments, so the one reference is the
+        // body's sole one.
         assert_eq!(named(body), one(UPSTREAM, 3), "{body:?}");
     }
     let body = "```\nSource: up/stream#3\n```\n\nSee up/stream#4.";
@@ -108,9 +109,9 @@ fn a_source_value_that_is_not_one_reference_names_nothing() {
 }
 
 #[test]
-fn a_source_line_naming_nothing_disables_the_sole_reference() {
-    // A Source line is present, so the body's one other reference names nothing, whether or not
-    // the line names an item.
+fn a_source_opener_naming_nothing_disables_the_sole_reference() {
+    // A line opening with `Source:` is present, so the body's one other reference names nothing,
+    // although the line's value is not one source reference and so it is no Source line.
     assert!(named("Source: unknown\n\nSee up/stream#4.").is_empty());
     assert!(named("Source: o/r#2\n\nSee up/stream#4.").is_empty());
     assert!(named("Source:\nup/stream#4").is_empty());
