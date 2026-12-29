@@ -12,6 +12,7 @@
 //! (see [`commands`]).
 
 mod auth;
+mod availability;
 mod commands;
 mod config;
 mod error;
