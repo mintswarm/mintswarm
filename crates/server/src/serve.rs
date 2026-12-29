@@ -62,13 +62,16 @@
 //! GitHub with: the sign-in App's user-token client on `github.web` and `github.api`, and the
 //! RepoRole cache's reader, the keeper's token client over every project's code repositories, so
 //! that role reads mint within the plane permission set, metadata read only. [`spawn_trust`] starts one trust loop per project, which reads the
-//! project's trusted authors at its settings location's head through the keeper App, and again
-//! on each new commit a settings push or the periodic head check finds; until a project's read
-//! succeeds, its senders are SELF-only. [`spawn_probes`] starts one probe loop per project beside
-//! its trust loop, on every instance, reading through a [`GitHubProbeHost`] as the keeper and, when
-//! the bee's key was read and its client builds, the bee: the project is held, its admission
-//! lookup not loaded, until a run passes, and the probe reruns on a push to one of its location
-//! refs ([`location_pushes`]), on an installation event for one of its installations
+//! project's trusted authors and trust permission at its settings location's head through the
+//! keeper App, and again on each new commit a settings push or the periodic head check finds;
+//! until a project's read succeeds, its senders are SELF-only. With the keeper, the senders read
+//! permissions on each project's tracking trackers through the collaborator permission cache,
+//! on a pool of its own, minting from each tracker's installation with the keeper's token
+//! client; without it every permission is unknown. [`spawn_probes`] starts one probe loop per
+//! project beside its trust loop, on every instance, reading through a [`GitHubProbeHost`] as the
+//! keeper and, when the bee's key was read and its client builds, the bee: the project is held,
+//! its admission lookup not loaded, until a run passes, and the probe reruns on a push to one of
+//! its location refs ([`location_pushes`]), on an installation event for one of its installations
 //! ([`installation_reruns`]), and after a run whose failures are all transient. Each run's
 //! failures, warnings and per-tracker serves reports become report lines when they change
 //! ([`probe_reports`]), and a verdict line every run. [`spawn_executor`] waits for
@@ -173,6 +176,7 @@ use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
+use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
     AuthorisationRevoked, HandOff, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK,
     JobLogFollower, JobLogReport, LocationTrustSource, MembershipChanged, Normalised, PgWatchLog,
@@ -1249,7 +1253,7 @@ async fn host_hooked<S: WatchLog + 'static>(
             }
         },
     ));
-    let mut ingest = Ingest::new(store, head, senders);
+    let mut ingest = Ingest::new(store, head, senders).with_stop(deliveries.stop_mark());
     if let Some(hand_off) = hand_off {
         ingest = ingest.with_hand_off(hand_off);
     }
@@ -2692,7 +2696,7 @@ fn start_state_sync(
             queue.item_dag(),
             reads,
             setup.admission.clone(),
-            senders,
+            senders.clone(),
             Arc::clone(&sink),
         );
         let builder = GitHubBuilder::new(
@@ -2709,6 +2713,7 @@ fn start_state_sync(
             queue: queue.clone(),
             admission: setup.admission,
             announced: setup.announced,
+            senders,
             repositories: setup.repositories,
             sources: setup.sources,
             commands_since: setup.commands_since,
@@ -3012,6 +3017,22 @@ async fn serve_plane(
         Senders::new(&Trust::default(), settings.self_logins),
         project_routes,
     );
+    // With the keeper, permissions on the tracking trackers are read through the collaborator
+    // permission cache; without it every permission is unknown, which trusts no one.
+    let senders = match &keeper {
+        Some(keeper) => {
+            let reader =
+                InstallationPermissionReader::new(&config.github.api, Arc::clone(&keeper.tokens))
+                    .with_retry(RetryPolicy::default());
+            let cache = TrustPermissionCache::new(
+                plane::open_pool(&database)?,
+                Arc::new(reader),
+                system_clock(),
+            );
+            senders.with_permissions(Arc::new(cache), &config.projects)
+        }
+        None => senders,
+    };
     // Held until `run` returns, which aborts the loops still retrying.
     let admission = ProjectAdmission::default();
     // Each project's settings location and the wake of its trust loop, marked by settings pushes.

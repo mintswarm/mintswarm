@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use mintswarm_config::{
-    ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, QUEUED, StateSettings, StatusMode, Trust,
+    ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, QUEUED, StateSettings, StatusMode,
 };
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef};
 use mintswarm_domain::ids::IssueNumber;
@@ -39,6 +39,7 @@ use serde_json::{Value, json};
 use super::report::{self, Report};
 use super::rule::{BlockerChangeKind, Cause, Children, Facts, children, decide, open_blockers};
 use crate::tracker::{UNTRUSTED_ISSUE, is_eligible};
+use crate::trust_permissions::TrustRule;
 
 /// The detail of a skip of a closed issue outside its own close or reopen, and of a closed
 /// decomposed parent under the children mark that is neither reopened nor made `done`.
@@ -53,8 +54,8 @@ pub struct Settings {
     pub bot: Login,
     /// The plane's other own logins, such as the runner's; never `bot` again.
     pub peer_logins: Vec<Login>,
-    /// `tracker.ingest`: which issues the plane evaluates.
-    pub trust: Trust,
+    /// `tracker.ingest` with the trust permission: which issues the plane evaluates.
+    pub trust: TrustRule,
     /// `tracker.state`.
     pub state: StateSettings,
     /// `tracker.actions`: who is trusted with each decision.

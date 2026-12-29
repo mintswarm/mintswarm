@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{Action, ActionTable, People, Trust};
+use mintswarm_config::{Action, ActionTable, People, Trust, TrustPermission};
 use mintswarm_core::pins::{HostedLocations, HostedRepo, PinHost};
 use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
@@ -609,6 +609,27 @@ async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_their
     assert!(unpaired.actions.get(Action::Merge).apps.is_empty());
 }
 
+#[tokio::test]
+async fn the_settings_hold_the_trust_permission_of_trust_yaml() {
+    let host = scripted_host();
+    put_settings(
+        &host.inner,
+        NEXT_HEAD,
+        MAPPING,
+        "ingest:\n  trusted:\n    labels: [mintswarm]\n    permission: maintain\n",
+    );
+    let reads = HostedLocations::new(&*host);
+    let settings = read_admission_settings(&reads, &widgets(), &RevId(NEXT_HEAD.to_owned()), &[])
+        .await
+        .expect("the settings read");
+    assert!(settings.trust.authors.is_empty());
+    assert_eq!(settings.permission, TrustPermission::Maintain);
+    let listed = read_admission_settings(&reads, &widgets(), &RevId(SETTINGS_HEAD.to_owned()), &[])
+        .await
+        .expect("the settings read");
+    assert_eq!(listed.permission, TrustPermission::Write);
+}
+
 /// The component label pattern read from a mapping whose `components` block is `block`, or
 /// that has none when `block` is empty.
 async fn components_read(block: &str) -> Option<ComponentLabels> {
@@ -1099,6 +1120,7 @@ fn trusting(name: &str, commit: &RevId) -> SettingsAdmission {
             authors: vec![login(name)],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: None,

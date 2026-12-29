@@ -23,6 +23,7 @@ use crate::pins::{ConfigRow, definitions_digest};
 use crate::runs::{self, EndedBy, NewRun, OwnerKey, PgRuns, SubjectKind, TriggerKind};
 use crate::testing::tracker::FakeTracker;
 use crate::tracker::issue_facts;
+use crate::trust_permissions::TrustRule;
 
 /// Two nested issue triggers: `small` on `[mintswarm]` and `large` on `[mintswarm, x]`.
 const NESTED: &str = r#"
@@ -468,11 +469,12 @@ async fn rematch_matches_the_type_read_afresh() {
             bot: false,
         }),
     );
-    let trust = Trust {
+    let trust: TrustRule = Trust {
         labels: vec!["mintswarm".to_owned()],
         authors: vec![Login("zed".to_owned())],
         own: Vec::new(),
-    };
+    }
+    .into();
     let first = issue_facts(&tracker, &trust, issue())
         .await
         .expect("the issue reads");

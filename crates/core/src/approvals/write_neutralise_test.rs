@@ -142,7 +142,7 @@ fn settings() -> Settings {
         repository: REPO.to_owned(),
         bot: Login(BOT.to_owned()),
         peer_logins: Vec::new(),
-        trust: Trust::default(),
+        trust: Trust::default().into(),
         state: StateSettings {
             source: FieldSource::Field {
                 name: "msw-state".to_owned(),

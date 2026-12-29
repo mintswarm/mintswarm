@@ -4,13 +4,16 @@
 //! [`BlobStore`](crate::blob::BlobStore) passes, the work-item DAG specification every
 //! [`ItemDag`](crate::item_dag::ItemDag) passes, valid project records, handle registries of one tracker, registered runners, a
 //! scripted [`PinHost`](crate::pins::PinHost) and
-//! [`ProjectProbeHost`](crate::probe::ProjectProbeHost) in [`host`], and, behind the `pg-tests`
+//! [`ProjectProbeHost`](crate::probe::ProjectProbeHost) in [`host`], a scripted
+//! [`PermissionSource`](crate::trust_permissions::PermissionSource) in [`permissions`], and,
+//! behind the `pg-tests`
 //! feature, pinned permission policies and short-lived Postgres instances.
 
 pub mod blob;
 pub mod handles;
 pub mod host;
 pub mod item_dag;
+pub mod permissions;
 #[cfg(feature = "pg-tests")]
 pub mod pg;
 #[cfg(feature = "pg-tests")]

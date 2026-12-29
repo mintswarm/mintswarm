@@ -21,21 +21,31 @@
 //! `ref` included, which are only form-checked.
 //!
 //! [`Senders`] says who the sender is, and [`ProjectSenders`] says it per project, resolving the
-//! event's repository to its project through the [`ProjectRoutes`].
+//! event's repository to its project through the [`ProjectRoutes`]. With no authors listed, a
+//! sender whose permission on the project's tracking tracker meets the trust permission is
+//! MAINTAINER: [`ProjectSenders::look_up`] reads the permissions a delivery's classing needs
+//! before [`normalise`] runs, and the [`LookedUp`] it gives classes with them. An unknown
+//! permission, one still unread at the stop's deadline among them, trusts no one.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
-use mintswarm_config::Trust;
+use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
-use mintswarm_domain::tracker::{Login, is_bot};
+use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
+use mintswarm_domain::tracker::{Login, RepoRole, is_bot};
 use mintswarm_github::CHECK_RUN_ACTIONS;
 use mintswarm_proto::watch::v1;
 use serde_json::{Map, Value};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::WatchError;
 use crate::projects::{ProjectRoutes, Route};
+use crate::trust_permissions::{PermissionSource, TrackerRoles};
 
 /// The kind of the events [`normalise`] builds.
 pub const WEBHOOK_KIND: &str = "github.webhook";
@@ -55,20 +65,55 @@ pub struct Normalised {
 
 /// Who the plane knows by name: the trusted authors of a project's intake trust, which a
 /// [`LocationTrustSource`](super::LocationTrustSource) reads at its settings location, and the
-/// plane's own logins.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// plane's own logins, with the intake trust's trust permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Senders {
     maintainers: Vec<Login>,
     own: Vec<Login>,
+    permission: TrustPermission,
+}
+
+impl Default for Senders {
+    /// No author, no own login, and the trust permission off.
+    fn default() -> Self {
+        Self::new(&Trust::default(), Vec::new())
+    }
 }
 
 impl Senders {
-    /// The senders `trust` names as authors, and `self_logins`, the plane's own logins.
+    /// The senders `trust` names as authors, and `self_logins`, the plane's own logins, with
+    /// the trust permission off.
     pub fn new(trust: &Trust, self_logins: Vec<Login>) -> Self {
         Self {
             maintainers: trust.authors.clone(),
             own: self_logins,
+            permission: TrustPermission::Off,
         }
+    }
+
+    /// The senders with the trust permission `permission`.
+    #[must_use]
+    pub fn with_permission(mut self, permission: TrustPermission) -> Self {
+        self.permission = permission;
+        self
+    }
+
+    /// Whether `login`'s class waits on their permission: the author list is empty, the trust
+    /// permission is not off, and `login` is not one of the plane's own logins.
+    pub fn looks_up(&self, login: &str) -> bool {
+        self.maintainers.is_empty()
+            && self.permission != TrustPermission::Off
+            && !self.own.iter().any(|own| own.0.eq_ignore_ascii_case(login))
+    }
+
+    /// How `login` is classed when their permission on the tracker is `role`, `None` for
+    /// unknown: as [`Senders::classify`], raised to MAINTAINER when [`Senders::looks_up`] holds
+    /// and the trust permission admits `role`.
+    pub fn classify_with(&self, login: &str, bot: bool, role: Option<RepoRole>) -> v1::ActorClass {
+        if self.looks_up(login) && role.is_some_and(|role| self.permission.admits(role)) {
+            return v1::ActorClass::Maintainer;
+        }
+        self.classify(login, bot)
     }
 
     /// How `login` is classed: MAINTAINER for a trusted author, then SELF for one of the plane's
@@ -109,11 +154,29 @@ impl SenderClasses for Senders {
 ///
 /// A repository no project names, an event without a repository, and every project until its
 /// trust is loaded are classed with the base senders, which name the plane's own logins only.
-#[derive(Debug, Clone, Default)]
+///
+/// Permissions are read only with a source ([`ProjectSenders::with_permissions`]), and only on
+/// a tracking tracker of the project the event's repository routes to: on any other repository
+/// a sender's permission is unknown.
+#[derive(Clone, Default)]
 pub struct ProjectSenders {
     base: Senders,
     routes: Arc<ProjectRoutes>,
     projects: Arc<RwLock<HashMap<ProjectId, Senders>>>,
+    source: Option<Arc<dyn PermissionSource>>,
+    trackers: Arc<HashMap<String, (ProjectId, Tracker)>>,
+}
+
+impl fmt::Debug for ProjectSenders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectSenders")
+            .field("base", &self.base)
+            .field("routes", &self.routes)
+            .field("projects", &self.projects)
+            .field("source", &self.source.is_some())
+            .field("trackers", &self.trackers.len())
+            .finish()
+    }
 }
 
 impl ProjectSenders {
@@ -124,6 +187,8 @@ impl ProjectSenders {
             base,
             routes: Arc::new(routes),
             projects: Arc::default(),
+            source: None,
+            trackers: Arc::default(),
         }
     }
 
@@ -132,15 +197,194 @@ impl ProjectSenders {
         &self.routes
     }
 
-    /// Sets the senders of `project` to the authors `trust` names, with the base's own logins,
-    /// replacing any earlier entry.
-    pub fn set(&self, project: &ProjectId, trust: &Trust) {
-        let senders = Senders::new(trust, self.base.own.clone());
+    /// The table reading permissions from `source` on the tracking trackers of `records`,
+    /// each by its GitHub locator, compared ASCII case-insensitively.
+    #[must_use]
+    pub fn with_permissions(
+        mut self,
+        source: Arc<dyn PermissionSource>,
+        records: &[ProjectRecord],
+    ) -> Self {
+        let trackers = records
+            .iter()
+            .flat_map(|record| {
+                record
+                    .trackers()
+                    .iter()
+                    .filter(|tracker| {
+                        tracker.role == TrackerRole::Tracking && tracker.kind == Host::Github
+                    })
+                    .map(|tracker| {
+                        (
+                            tracker.locator.to_ascii_lowercase(),
+                            (record.id().clone(), tracker.clone()),
+                        )
+                    })
+            })
+            .collect();
+        self.source = Some(source);
+        self.trackers = Arc::new(trackers);
+        self
+    }
+
+    /// Sets the senders of `project` to the authors `trust` names and the trust permission
+    /// `permission`, with the base's own logins, replacing any earlier entry.
+    pub fn set(&self, project: &ProjectId, trust: &Trust, permission: TrustPermission) {
+        let senders = Senders::new(trust, self.base.own.clone()).with_permission(permission);
         // A writer only inserts one entry, so a poisoned table is still consistent.
         self.projects
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(project.clone(), senders);
+    }
+
+    /// Where permissions on `repository`, a GitHub `owner/name`, are read: only when the table
+    /// has a source and `repository` is a tracking tracker of the project it routes to.
+    pub fn roles(&self, repository: &str) -> Option<TrackerRoles> {
+        let source = self.source.as_ref()?;
+        let Route::Project(project) = self.routes.route(Host::Github, repository) else {
+            return None;
+        };
+        let (owner, tracker) = self.trackers.get(&repository.to_ascii_lowercase())?;
+        (owner == project).then(|| TrackerRoles {
+            source: Arc::clone(source),
+            project: project.clone(),
+            tracker: tracker.clone(),
+        })
+    }
+
+    /// The senders an event of `repository` is classed with: its project's, or the base's.
+    fn senders_of(&self, repository: &str) -> Senders {
+        if let Route::Project(project) = self.routes.route(Host::Github, repository) {
+            let projects = self.projects.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(senders) = projects.get(project) {
+                return senders.clone();
+            }
+        }
+        self.base.clone()
+    }
+
+    /// The classes of the delivery of `event` with the raw `body`: the permissions of its
+    /// `sender` and of its body's author are read first, each only when its project's senders
+    /// look it up ([`Senders::looks_up`]) and [`ProjectSenders::roles`] gives a tracker to read
+    /// on. The delivery's lookups share [`LOOKUP_BUDGET`] from the start of the call, cut sooner
+    /// by [`APPEND_ALLOWANCE`] before `deadline`, and before the deadline `stop` is marked with
+    /// once a stop begins, even while a lookup is in flight; a lookup still pending when the
+    /// earliest of them passes is unknown, and the allowance is left for the delivery's append.
+    /// A body that is not a JSON object reads nothing, and [`normalise`] refuses it.
+    pub async fn look_up(
+        &self,
+        event: &str,
+        body: &[u8],
+        deadline: Option<Instant>,
+        stop: Option<&StopMark>,
+    ) -> LookedUp {
+        let budget = Instant::now() + LOOKUP_BUDGET;
+        let limit = deadline.map_or(budget, |deadline| before_append(deadline).min(budget));
+        let mut looked = LookedUp {
+            senders: self.clone(),
+            classed: None,
+            roles: HashMap::new(),
+        };
+        let Ok(Value::Object(payload)) = serde_json::from_slice::<Value>(body) else {
+            return looked;
+        };
+        let repository = full_name(payload.get("repository")).unwrap_or_default();
+        let senders = self.senders_of(repository);
+        let action = text_at(payload.get("action")).unwrap_or_default();
+        let item = Item::of(event, action, &payload);
+        let author = body_source(event, &payload, item.object)
+            .filter(|source| text_at(source.get("body")).is_some())
+            .filter(|_| !is_transfer(action, &payload))
+            .and_then(|source| text_at(source.get("user")?.get("login")));
+        let logins = text_at(payload.get("sender").and_then(|s| s.get("login")))
+            .into_iter()
+            .chain(author)
+            .filter(|login| !login.is_empty() && senders.looks_up(login));
+        let roles = self.roles(repository);
+        for login in logins {
+            let lower = login.to_ascii_lowercase();
+            if looked.roles.contains_key(&lower) {
+                continue;
+            }
+            let Some(roles) = roles.as_ref() else {
+                break;
+            };
+            let login = Login(login.to_owned());
+            let role = within(limit, stop.cloned(), roles.role(&login)).await;
+            looked.roles.insert(lower, role);
+        }
+        looked.classed = Some((repository.to_owned(), senders));
+        looked
+    }
+}
+
+/// How long the permission lookups of one delivery may take together in
+/// [`ProjectSenders::look_up`], from its start: past it a pending lookup is unknown, so one slow
+/// read never holds the deliveries queued behind it.
+pub const LOOKUP_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long before a stop's deadline [`ProjectSenders::look_up`] ends a delivery's lookups, so
+/// that its append can still be done by that deadline and the delivery is stored with the
+/// sender unknown rather than left undrained.
+pub const APPEND_ALLOWANCE: Duration = Duration::from_secs(1);
+
+/// The mark a stop sets with its drain deadline, `None` while deliveries are still taken.
+pub type StopMark = watch::Receiver<Option<Instant>>;
+
+/// [`APPEND_ALLOWANCE`] before `deadline`.
+fn before_append(deadline: Instant) -> Instant {
+    deadline.checked_sub(APPEND_ALLOWANCE).unwrap_or(deadline)
+}
+
+/// The role `read` gives, or `None` when `limit` comes first, or [`APPEND_ALLOWANCE`] before
+/// the deadline `stop` is marked with, once it is.
+async fn within<F>(limit: Instant, stop: Option<StopMark>, read: F) -> Option<RepoRole>
+where
+    F: Future<Output = Option<RepoRole>>,
+{
+    let stopped = async move {
+        let Some(mut stop) = stop else {
+            return std::future::pending().await;
+        };
+        let Ok(mark) = stop.wait_for(Option::is_some).await.map(|mark| *mark) else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(mark.map_or_else(Instant::now, before_append)).await;
+    };
+    tokio::select! {
+        role = read => role,
+        () = tokio::time::sleep_until(limit) => None,
+        () = stopped => None,
+    }
+}
+
+/// The classes of one delivery, with the permissions [`ProjectSenders::look_up`] read for it.
+#[derive(Debug, Clone)]
+pub struct LookedUp {
+    senders: ProjectSenders,
+    /// The delivery's repository and the senders it was looked up with.
+    classed: Option<(String, Senders)>,
+    /// The roles read, by login in ASCII lower case; `None` for unknown.
+    roles: HashMap<String, Option<RepoRole>>,
+}
+
+impl SenderClasses for LookedUp {
+    /// The class by the senders the lookup used, raised to MAINTAINER by a role it read that the
+    /// trust permission admits ([`Senders::classify_with`]); any other repository is classed by
+    /// the table, with no role.
+    fn class_of(&self, repository: &str, login: &str, bot: bool) -> v1::ActorClass {
+        match &self.classed {
+            Some((looked, senders)) if looked == repository => {
+                let role = self
+                    .roles
+                    .get(&login.to_ascii_lowercase())
+                    .copied()
+                    .flatten();
+                senders.classify_with(login, bot, role)
+            }
+            _ => self.senders.class_of(repository, login, bot),
+        }
     }
 }
 
@@ -810,7 +1054,7 @@ pub(super) fn identifier(value: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use mintswarm_config::Trust;
+    use mintswarm_config::{Trust, TrustPermission};
     use mintswarm_domain::ids::ProjectId;
     use mintswarm_domain::tracker::Login;
     use mintswarm_proto::watch::v1::ActorClass;
@@ -846,7 +1090,7 @@ mod tests {
             authors: vec![login("alice")],
             ..Trust::default()
         };
-        senders.set(&widgets(), &trust);
+        senders.set(&widgets(), &trust, TrustPermission::Off);
         senders
     }
 
@@ -902,7 +1146,11 @@ mod tests {
             authors: vec![login("bob")],
             ..Trust::default()
         };
-        handle.set(&ProjectId("gadgets".to_owned()), &trust);
+        handle.set(
+            &ProjectId("gadgets".to_owned()),
+            &trust,
+            TrustPermission::Off,
+        );
         assert_eq!(
             senders.class_of("acme/gadgets", "bob", false),
             ActorClass::Maintainer

@@ -182,7 +182,8 @@ fn settings() -> Settings {
             // The fake takes the linked issue's author, ada, as the one who set its label.
             authors: vec![login(ADA)],
             ..Trust::default()
-        },
+        }
+        .into(),
         state: StateSettings {
             source: state_source(),
             status: StatusMode::Off,

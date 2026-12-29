@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use mintswarm_config::{
     ActionTable, BLOCKED, NONE, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
-    Trust,
+    Trust, TrustPermission,
 };
 use mintswarm_core::approvals::trigger::ApprovalCause;
 use mintswarm_core::blob::MemoryBlobs;
@@ -86,6 +86,7 @@ fn trust() -> Trust {
 fn admission() -> AdmissionSettings {
     AdmissionSettings {
         trust: trust(),
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([(IssueType::Implementation, "Task".to_owned())]),
         grace: Duration::from_secs(60),
         state: Some(state()),
@@ -103,7 +104,7 @@ fn settings() -> Settings {
         repository: REPOSITORY.to_owned(),
         bot: Login(KEEPER.to_owned()),
         peer_logins: vec![Login(BEE.to_owned())],
-        trust: trust(),
+        trust: trust().into(),
         state: state(),
         actions: ActionTable::default(),
         commands_since: None,

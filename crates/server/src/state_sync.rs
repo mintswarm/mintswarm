@@ -572,6 +572,8 @@ pub struct LoadSetup<P: ProjectBuilder> {
     /// The announcement of each project, whose mark the loader releases for a project it finds
     /// not loaded.
     pub announced: LoadedOnce,
+    /// Each project's senders, which give where a tracker's setters' permissions are read.
+    pub senders: ProjectSenders,
     /// The repository each project tracks, its work branch and required CI checks, and its code
     /// repositories.
     pub repositories: HashMap<ProjectId, Tracked>,
@@ -872,7 +874,7 @@ pub async fn load_projects<P>(
                 repository: repository.clone(),
                 bot: built.keeper.clone(),
                 peer_logins: built.peers,
-                trust: settings.trust.clone(),
+                trust: settings.rule(setup.senders.roles(repository)),
                 state: state.clone(),
                 actions: settings.actions.clone(),
                 commands_since: setup.commands_since.clone(),

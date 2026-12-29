@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mintswarm_config::{Action, ActionTable, LocationKind, Trust};
+use mintswarm_config::{Action, ActionTable, LocationKind, Trust, TrustPermission};
 use mintswarm_core::pins::HostedRepo;
 use mintswarm_core::probe::{
     Credential, Missing, MissingCapability, NotRun, NotRunReason, ProbeCheck, ProbeFailure,
@@ -1314,6 +1314,7 @@ fn loaded(admission: &ProjectAdmission, project: &ProjectRecord) {
         AdmissionSettings::of(
             SettingsAdmission {
                 trust: Trust::default(),
+                permission: TrustPermission::Off,
                 kinds: Kinds::issue_types([]),
                 grace: Duration::from_secs(600),
                 state: None,

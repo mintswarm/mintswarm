@@ -12,18 +12,19 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::Trust;
+use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_core::projects::ProjectRoutes;
+use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
-    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AVAILABILITY_ITEM_CHANGED_KIND, AppendOutcome, Cursor,
-    Filter, Ingest, IngestError, InstallationChanges, MembershipChange, MembershipChanged,
-    MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned, Retention, Senders,
-    StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked, follow_head,
-    installation_change,
+    APPEND_ALLOWANCE, APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AVAILABILITY_ITEM_CHANGED_KIND,
+    AppendOutcome, Cursor, Filter, Ingest, IngestError, InstallationChanges, MembershipChange,
+    MembershipChanged, MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned,
+    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked,
+    follow_head, installation_change,
 };
 use mintswarm_domain::project::{AppRole, ProjectRecord};
-use mintswarm_domain::tracker::Login;
+use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_proto::watch::v1::{ActorClass, ItemKind, WatchEvent, WatchFilter, watch_event};
 use serde_json::json;
 use tokio::sync::watch;
@@ -531,7 +532,7 @@ fn widgets_ingest<S: WatchLog>(store: &Arc<S>) -> Ingest<S> {
         authors: vec![Login("alice".to_owned())],
         ..Trust::default()
     };
-    senders.set(record.id(), &trust);
+    senders.set(record.id(), &trust, TrustPermission::Off);
     let (head, _) = watch::channel(None);
     Ingest::new(Arc::clone(store), Arc::new(head), senders)
 }
@@ -566,6 +567,112 @@ async fn an_event_from_a_location_repository_routes_to_its_project() {
         classes,
         [i32::from(ActorClass::Maintainer)],
         "classed by the project's trust"
+    );
+}
+
+#[tokio::test]
+async fn ingest_classes_the_sender_by_permission_when_no_authors_are_listed() {
+    let record = widgets();
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .with("reader", Some(RepoRole::Read));
+    let senders = ProjectSenders::new(
+        senders(),
+        ProjectRoutes::new(std::slice::from_ref(&record)).expect("one project"),
+    )
+    .with_permissions(source.shared(), std::slice::from_ref(&record));
+    senders.set(record.id(), &Trust::default(), TrustPermission::Write);
+    let store = Arc::new(MemoryWatchLog::new());
+    let (head, _) = watch::channel(None);
+    let ingest = Ingest::new(Arc::clone(&store), Arc::new(head), senders);
+    for (delivery, login) in [("d-1", "writer"), ("d-2", "reader")] {
+        let outcome = ingest
+            .ingest(
+                delivery,
+                "issue_comment",
+                body_on("acme/issues", login),
+                SystemTime::now(),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(outcome, Ok(AppendOutcome::Appended(_))),
+            "{outcome:?}"
+        );
+    }
+    let page = store
+        .read_after(None, &webhooks(), 10, false)
+        .await
+        .expect("the store reads");
+    let classes: Vec<i32> = page
+        .events
+        .iter()
+        .map(|event| event.actor.as_ref().expect("an actor").class)
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            i32::from(ActorClass::Maintainer),
+            i32::from(ActorClass::Person)
+        ],
+        "classed by the permission on the tracking tracker"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delivery_whose_lookup_a_stop_cuts_is_stored_with_the_sender_unknown() {
+    let record = widgets();
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .delayed(Duration::from_secs(60));
+    let senders = ProjectSenders::new(
+        senders(),
+        ProjectRoutes::new(std::slice::from_ref(&record)).expect("one project"),
+    )
+    .with_permissions(source.shared(), std::slice::from_ref(&record));
+    senders.set(record.id(), &Trust::default(), TrustPermission::Write);
+    let store = Arc::new(MemoryWatchLog::new());
+    let (head, _) = watch::channel(None);
+    let (mark, stop) = watch::channel(None);
+    let ingest = Ingest::new(Arc::clone(&store), Arc::new(head), senders).with_stop(stop);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(3);
+    let stopping = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        mark.send_replace(Some(deadline));
+    };
+    let (outcome, ()) = tokio::join!(
+        ingest.ingest(
+            "d-1",
+            "issue_comment",
+            body_on("acme/issues", "writer"),
+            SystemTime::now(),
+            None,
+        ),
+        stopping
+    );
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(3) - APPEND_ALLOWANCE,
+        "the lookup ended the append allowance before the stop's deadline"
+    );
+    let page = store
+        .read_after(None, &webhooks(), 10, false)
+        .await
+        .expect("the store reads");
+    let classes: Vec<i32> = page
+        .events
+        .iter()
+        .map(|event| event.actor.as_ref().expect("an actor").class)
+        .collect();
+    assert_eq!(
+        classes,
+        [i32::from(ActorClass::Person)],
+        "the sender is unknown"
     );
 }
 

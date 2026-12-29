@@ -24,7 +24,7 @@ use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust,
+    StatusMode, Trust, TrustPermission,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
@@ -117,6 +117,7 @@ fn admission_settings() -> AdmissionSettings {
             authors: vec![Login(MAINTAINER.to_owned())],
             ..Trust::default()
         },
+        permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {
@@ -218,6 +219,7 @@ impl TrustSource for Loads {
         let settings = admission_settings();
         Ok(SettingsAdmission {
             trust: settings.trust,
+            permission: TrustPermission::Off,
             kinds: settings.kinds,
             grace: settings.grace,
             state: settings.state,
@@ -365,6 +367,7 @@ impl World {
             queue: self.queue.clone(),
             admission: self.admission.clone(),
             announced,
+            senders: ProjectSenders::default(),
             sources: HashMap::from([(project(), self.sources.clone())]),
             repositories: HashMap::from([(
                 project(),

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mintswarm_config::{Action, ActionTable, LocationKind, Trust};
+use mintswarm_config::{Action, ActionTable, LocationKind, Trust, TrustPermission};
 use mintswarm_core::probe::{
     Missing, MissingCapability, OrphanBranchOffer, ProbeFailure, ProbeRead, ProbeReport,
     ProbeReruns, ProbeRun, ProbeVerdict, ProbeWarning, ServesReport,
@@ -275,6 +275,7 @@ fn set_settings(admission: &ProjectAdmission, project: &ProjectId) {
         AdmissionSettings::of(
             SettingsAdmission {
                 trust: Trust::default(),
+                permission: TrustPermission::Off,
                 kinds: Kinds::issue_types([]),
                 grace: Duration::from_secs(600),
                 state: None,

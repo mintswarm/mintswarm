@@ -8,8 +8,9 @@
 //! - **Closed issues** are judged by [`Rule::Changed`] alone, and get the `reconcile` alone: a
 //!   swept evaluation of a closed issue writes nothing. A row closed with the entry's own
 //!   `updated_at` is unchanged.
-//! - **Trust** is judged by who set an issue's trusted labels, as the batch read them. An issue
-//!   with no row that is not trusted gets nothing, whoever its owner is.
+//! - **Trust** is judged by who set an issue's trusted labels, as the batch read them, by the
+//!   project's [`TrustRule`] with the setters' roles read before the batch. An issue with no row
+//!   that is not trusted gets nothing, whoever its owner is.
 //! - **Unread setters.** The batch holds the setters of open issues only, as far back as its
 //!   window reaches. When a trusted label's setter is not among them, an issue with a row keeps
 //!   the row's answer, so a refused read never looks like a change. An open issue with no row gets
@@ -32,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mintswarm_config::{
     AWAITING_APPROVAL, BLOCKED, DONE, Eligibility, IMPLEMENTING, PLAN_APPROVED, QUEUED,
-    StateSettings, StatusMode, Trust,
+    StateSettings, StatusMode,
 };
 use mintswarm_domain::field::{FieldRead, FieldSource, FieldValue, read_labels};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
@@ -47,6 +48,7 @@ use crate::executor::reconcile::{
     parent_owner, utc_time,
 };
 use crate::state_sync::rule::{Cause, Facts, decide, open_blockers};
+use crate::trust_permissions::{Roles, TrustRule};
 use crate::watch::{AdmissionSettings, ProjectSenders};
 
 /// How many issues with unread blockers a sweep plans pairs for; when there are more, it plans
@@ -73,6 +75,10 @@ pub struct Batch<'a> {
     pub settings: &'a AdmissionSettings,
     /// Classes an issue's author, as `reconcile` classes it.
     pub senders: &'a ProjectSenders,
+    /// The project's intake trust rule.
+    pub rule: &'a TrustRule,
+    /// The roles of the setters in `setters`, read before the batch.
+    pub roles: &'a Roles,
     /// Whether the project plans `evaluate` jobs; without `tracker.state` it does not either.
     pub evaluates: bool,
     /// The listed issues, open and closed.
@@ -340,7 +346,7 @@ impl Batch<'_> {
     /// is unread, and no other that makes it trusted, the answer is its row's, and `None` when it
     /// has no row.
     fn trusted(&self, number: &IssueNumber, listed: &ListedIssue) -> Option<bool> {
-        match eligibility(&self.settings.trust, &listed.issue, self.setters) {
+        match eligibility(self.rule, self.roles, &listed.issue, self.setters) {
             Eligibility::Trusted => Some(true),
             Eligibility::Untrusted => Some(false),
             // A row of no work kind is never admissible, so it does not tell; every row an
@@ -551,16 +557,17 @@ impl Batch<'_> {
     }
 }
 
-/// Whether `issue` passes the intake trust `trust`, by the setters the batch read.
+/// Whether `issue` passes the intake trust `rule`, by the setters the batch read and their
+/// roles `roles`.
 pub(super) fn eligibility(
-    trust: &Trust,
+    rule: &TrustRule,
+    roles: &Roles,
     issue: &Issue,
     setters: &BTreeMap<IssueNumber, LabelSetters>,
 ) -> Eligibility {
-    match setters.get(&issue.number) {
-        Some(setters) => trust.eligible(&issue.labels, setters),
-        None => trust.eligible(&issue.labels, &LabelSetters::default()),
-    }
+    let none = LabelSetters::default();
+    let setters = setters.get(&issue.number).unwrap_or(&none);
+    rule.judge(&issue.labels, setters, roles).eligibility
 }
 
 pub(super) fn is_open(issue: &Issue) -> bool {
