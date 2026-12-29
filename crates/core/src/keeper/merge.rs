@@ -101,7 +101,7 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 
-use mintswarm_config::{ActionTrust, Trust};
+use mintswarm_config::ActionTrust;
 use mintswarm_domain::approval::{self, ApprovalGroup};
 use mintswarm_domain::codeowners;
 use mintswarm_domain::field::{FieldError, FieldRead, FieldRef};
@@ -128,6 +128,7 @@ use super::land::{
 use super::landing_success::{self, LandingCheck, OnWait};
 use super::pipeline_pull::is_pipeline_pull;
 use crate::tracker::{CheckRunPosts, is_eligible};
+use crate::trust_permissions::TrustRule;
 
 /// What [`merge`] is asked to do.
 #[derive(Clone, Copy, Debug)]
@@ -142,7 +143,7 @@ pub struct Request<'a> {
     /// The `msw-state` role's field, read again on the linked issue before the merge.
     pub state: &'a FieldRef,
     /// Intake trust, which the linked issue must pass again before the merge.
-    pub trust: &'a Trust,
+    pub trust: &'a TrustRule,
     /// The base branch's tip the caller read [`Facts::groups`]' CODEOWNERS file at; a tip that
     /// moved since refuses [`Reason::ChangedDuringChecks`].
     pub base_rev: &'a RevId,
@@ -617,7 +618,7 @@ pub async fn read<T: MergeTracker>(
     pull: PullDetail,
     linked: Option<IssueNumber>,
     state: &FieldRef,
-    trust: &Trust,
+    trust: &TrustRule,
     base: &BranchName,
 ) -> Result<Read, MergeError<T::Error>> {
     let comments = tracker
@@ -636,7 +637,7 @@ async fn reread<T: MergeTracker>(
     pull: PullDetail,
     linked: Option<IssueNumber>,
     state: &FieldRef,
-    trust: &Trust,
+    trust: &TrustRule,
     base: &BranchName,
 ) -> Result<Read, MergeError<T::Error>> {
     let tracker_error = MergeError::Tracker;

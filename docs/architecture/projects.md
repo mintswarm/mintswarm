@@ -74,7 +74,7 @@ The transaction is a `LimitedTx` with a local lock wait of 10 s and an [answer l
 The routes are built from the records on every instance, leader or standby, before `serve` binds, and they are the one place an event's repository maps to its project:
 
 - **Ingest** resolves each delivery's repository before it is stored. A delivery from a repository no project names is dropped and reported; one that names no repository, such as `ping`, is stored.
-- **Senders.** `ProjectSenders` keeps each project's trusted authors by project id and classes a sender by the project its event's repository routes to.
+- **Senders.** `ProjectSenders` keeps each project's trusted authors and trust permission by project id and classes a sender by the project its event's repository routes to. With no authors listed, it classes them by their permission on the project's tracking tracker.
 - **Trust.** Each project's trust loop reads its settings location at the head of its ref, reads it again on each new commit that a settings push or the 5-minute head check finds, and reads the component names at the head of the definitions location's ref; it sets the project's senders and admission settings by project id. A project with no code repository has no trust loop. `serve` does not start when it serves a project with a code repository and cannot load the keeper App, whose key it reads once at start and holds in memory only; with no such project it starts without the keeper.
 
 ## Tracker handles

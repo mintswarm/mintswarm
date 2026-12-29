@@ -20,7 +20,7 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
-    Trust,
+    Trust, TrustPermission,
 };
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
@@ -504,7 +504,7 @@ fn settings(repository: &str) -> Settings {
         repository: repository.to_owned(),
         bot: Login(BOT.to_owned()),
         peer_logins: Vec::new(),
-        trust: trust(),
+        trust: trust().into(),
         state: StateSettings {
             source: field_source(),
             status: StatusMode::IssueStatus,
@@ -711,6 +711,7 @@ fn admission() -> ProjectAdmission {
     for project in [PROJECT, OTHER_PROJECT] {
         let settings = AdmissionSettings {
             trust: trust(),
+            permission: TrustPermission::Off,
             kinds: Kinds::issue_types([]),
             grace: Duration::from_secs(600),
             state: Some(settings(REPO).state),

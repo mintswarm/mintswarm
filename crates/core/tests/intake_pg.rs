@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
+use mintswarm_config::{ActionTable, Trust, TrustPermission};
 use mintswarm_core::control::CLIENT_HEADER;
 use mintswarm_core::intake::{
     DRAFT_TICKET_RPC, ENTRIES_MAX, IntakeService, KeeperFilers, NAME_MAX_CHARS,
@@ -100,6 +100,7 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
                 labels: vec!["mintswarm".into()],
                 ..Trust::default()
             },
+            permission: TrustPermission::Off,
             kinds: Kinds::issue_types([
                 (IssueType::Design, "Design".to_owned()),
                 (IssueType::Plan, "Plan".to_owned()),

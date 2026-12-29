@@ -65,7 +65,7 @@ mod pg_tests {
 
     use mintswarm_config::{
         ActionTable, GitHubAdmission, PLANNING, ProviderKind, ProviderSettings, REQUIRED_OPTIONS,
-        StateOption, StateSettings, StatusMode, Trust,
+        StateOption, StateSettings, StatusMode, Trust, TrustPermission,
     };
     use mintswarm_core::auth_service::repo_roles::{RepoRoleCache, RoleRead, RoleReader};
     use mintswarm_core::auth_service::{GitHubLogin, system_clock};
@@ -198,6 +198,7 @@ mod pg_tests {
     fn settings() -> AdmissionSettings {
         AdmissionSettings {
             trust: trust(),
+            permission: TrustPermission::Off,
             kinds: Kinds::issue_types([]),
             grace: Duration::from_secs(600),
             state: Some(StateSettings {
@@ -597,7 +598,7 @@ mod pg_tests {
             .expect("no repository is shared");
         let senders =
             ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes);
-        senders.set(&project(), &trust());
+        senders.set(&project(), &trust(), TrustPermission::Off);
         (admission, senders)
     }
 
