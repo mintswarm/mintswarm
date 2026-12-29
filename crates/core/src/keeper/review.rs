@@ -309,7 +309,8 @@ impl KeeperClient {
     }
 
     /// `pipeline.clear` of the view of the keeper's repository in `record`'s project config,
-    /// loaded at `base` for both the definitions and the settings; `major` when absent.
+    /// loaded at `base` for both the definitions and the settings with the client's App
+    /// slug-to-role pairs, if any; `major` when absent.
     async fn review_clear(
         &self,
         record: &ProjectRecord,
@@ -327,7 +328,7 @@ impl KeeperClient {
             settings: base.clone(),
         };
         let reader = KeeperLocations::new(self);
-        let loaded = load_project_config(&reader, record, &pins, None).await;
+        let loaded = load_project_config(&reader, record, &pins, self.apps.as_deref()).await;
         let kept = reader.into_error();
         let config = loaded.map_err(|error| ReviewPostError::Settings {
             error: Box::new(error),

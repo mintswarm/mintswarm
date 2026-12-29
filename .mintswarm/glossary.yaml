@@ -4573,3 +4573,13 @@ terms:
     see: ["fact"]
     refs: ["docs/architecture/metrics.md", "crates/domain/src/facts.rs"]
     symbols: ["CATALOGUE_VERSION"]
+
+  - term: "fact feed"
+    definition: >-
+      The plane's pull feed of facts: FactsService.ListFacts pages of OTLP export requests in
+      feed order, each page after an opaque cursor that a consumer resumes from.
+    kind: "project"
+    see: ["fact", "API listener"]
+    not: ["watch feed"]
+    refs: ["docs/architecture/control-api.md", "https://github.com/mintswarm/mintswarm/issues/545"]
+    symbols: ["FactsService"]

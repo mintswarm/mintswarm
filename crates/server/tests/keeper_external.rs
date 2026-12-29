@@ -20,7 +20,7 @@ use mintswarm_core::mint::MintSource;
 use mintswarm_domain::data_kinds::WorkflowRunsData;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
-use mintswarm_domain::project::Location;
+use mintswarm_domain::project::{AppRole, Location};
 use mintswarm_domain::vcs::{Entry, EntryKind, Listing, RepoPath};
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
@@ -80,12 +80,28 @@ enum Asked {
     Listed(String),
 }
 
-/// Serves [`base_config`] as `.mintswarm/config.yaml` and nothing else, recording what each read
-/// gave and each path listed, in order. It answers alike for every location and commit, so a path it lists nothing at is
-/// absent everywhere.
-#[derive(Default)]
+/// Serves its config, [`base_config`] unless given another, as `.mintswarm/config.yaml` and
+/// nothing else, recording what each read gave and each path listed, in order. It answers alike
+/// for every location and commit, so a path it lists nothing at is absent everywhere.
 struct Recorder {
     asked: Mutex<Vec<Asked>>,
+    config: String,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::serving(base_config())
+    }
+}
+
+impl Recorder {
+    /// The recorder serving `config`.
+    fn serving(config: String) -> Self {
+        Self {
+            asked: Mutex::default(),
+            config,
+        }
+    }
 }
 
 impl LocationReader for Recorder {
@@ -96,7 +112,7 @@ impl LocationReader for Recorder {
         path: &RepoPath,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
         let path = String::from_utf8(path.0.clone()).unwrap();
-        let text = (path == ".mintswarm/config.yaml").then(base_config);
+        let text = (path == ".mintswarm/config.yaml").then(|| self.config.clone());
         let read = Asked::Read(path, text.clone());
         self.asked.lock().unwrap().push(read);
         ready(Ok(text.map(String::into_bytes)))
@@ -139,6 +155,12 @@ async fn the_recorder_lists_its_one_file() {
     assert!(asked.iter().all(|asked| matches!(asked, Asked::Listed(_))));
 }
 
+/// The slug-to-role pairs `review post` loads the project config with: the keeper config's slug,
+/// with no bee config beside it.
+fn keeper_pairs() -> Vec<(String, AppRole)> {
+    vec![(KEEPER_SLUG.to_owned(), AppRole::Keeper)]
+}
+
 /// Scripts the read mint and the project config load at [`BASE`] as the keeper reads it: each
 /// file the loader reads, found, or missing at a commit GitHub knows, and the trees that show no
 /// ceiling.
@@ -152,7 +174,7 @@ async fn script_config(server: &Responder) {
         definitions: RevId(BASE.to_owned()),
         settings: RevId(BASE.to_owned()),
     };
-    let config = load_project_config(&recorder, &record, &pins, None)
+    let config = load_project_config(&recorder, &record, &pins, Some(&keeper_pairs()))
         .await
         .unwrap();
     let view = config
@@ -162,6 +184,11 @@ async fn script_config(server: &Responder) {
         view.config().review_clear(),
         mintswarm_config::ReviewClear::Minor
     );
+    script_reads(server, recorder);
+}
+
+/// Scripts the read mint and the replies to what `recorder` was asked, in order.
+fn script_reads(server: &Responder, recorder: Recorder) {
     script_mint(server, KEEPER_TOKEN);
     for asked in recorder.asked.into_inner().unwrap() {
         match asked {
@@ -494,6 +521,38 @@ async fn no_findings_post_one_comment_review() {
         submissions(&writes),
         [json!({ "commit_id": HEAD, "body": "All clear.", "event": "COMMENT" })]
     );
+}
+
+#[tokio::test]
+async fn a_base_config_naming_an_unpaired_slug_is_refused_with_nothing_posted() {
+    let home = Home::new();
+    home.put_keeper();
+    let server = Responder::start().await;
+    let config = base_config().replacen(
+        &format!("apps: [{KEEPER_SLUG}]"),
+        "apps: [another-keeper]",
+        1,
+    );
+    assert!(config.contains("another-keeper"));
+    // The reads of the config load are scripted from a load without pairs, which leaves the
+    // slug unmapped; the keeper's load, with the keeper config's pair, refuses it.
+    let record = load_project_setup(&setup_text())
+        .unwrap()
+        .into_record()
+        .unwrap();
+    let recorder = Recorder::serving(config);
+    let pins = Pins {
+        definitions: RevId(BASE.to_owned()),
+        settings: RevId(BASE.to_owned()),
+    };
+    load_project_config(&recorder, &record, &pins, None)
+        .await
+        .unwrap();
+    script_reads(&server, recorder);
+    let finding = [("f1", "major", "src/gear.rs:2")];
+    let outcome = post_review(&home, &server, &finding, "The report.", &[(0, "Fine.")]).await;
+    assert_eq!(outcome.code, review::REFUSED, "stderr {:?}", outcome.stderr);
+    assert!(outcome.writes().is_empty(), "{:?}", outcome.writes());
 }
 
 #[tokio::test]

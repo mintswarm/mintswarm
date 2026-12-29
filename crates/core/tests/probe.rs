@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mintswarm_config::{Action, ActionTable, LocationKind, Trust, TrustPermission};
+use mintswarm_config::{Action, LocationKind, Trust, TrustPermission};
 use mintswarm_core::pins::HostedRepo;
 use mintswarm_core::probe::{
     Credential, Missing, MissingCapability, NotRun, NotRunReason, ProbeCheck, ProbeFailure,
@@ -26,8 +26,8 @@ use mintswarm_core::probe::{
 use mintswarm_core::testing::host::{FakeHost, ProbeCall};
 use mintswarm_core::testing::project::parts;
 use mintswarm_core::watch::{
-    AdmissionLookup, AdmissionSettings, ComponentNames, Normalised, ProjectAdmission, Senders,
-    SettingsAdmission, TRANSIENT_RETRY_MIN, normalise,
+    AdmissionLookup, AdmissionSettings, ComponentNames, Normalised, ProjectActions,
+    ProjectAdmission, Senders, SettingsAdmission, TRANSIENT_RETRY_MIN, normalise,
 };
 use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::{InstallationId, MappingName, RepoKey, RevId, TrackerKey};
@@ -1319,7 +1319,7 @@ fn loaded(admission: &ProjectAdmission, project: &ProjectRecord) {
                 grace: Duration::from_secs(600),
                 state: None,
                 short_title: None,
-                actions: ActionTable::default(),
+                actions: ProjectActions::default(),
                 components: None,
                 commit: RevId(SETTINGS_HEAD.to_owned()),
             },

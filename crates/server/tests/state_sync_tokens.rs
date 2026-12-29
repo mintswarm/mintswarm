@@ -20,7 +20,7 @@ use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::{Outcome, Settings};
 use mintswarm_core::tracker::github::{GitHubTracker, InstallationTokens};
 use mintswarm_core::tracker::sources::ResolvedSources;
-use mintswarm_core::watch::AdmissionSettings;
+use mintswarm_core::watch::{AdmissionSettings, ProjectActions};
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::source_ref::SourceRefs;
@@ -247,7 +247,7 @@ fn admission() -> AdmissionSettings {
         ]),
         grace: Duration::from_secs(60),
         state: Some(state()),
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),

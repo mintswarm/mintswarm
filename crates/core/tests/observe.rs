@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{ActionTable, PrioritySettings, Trust, TrustPermission};
+use mintswarm_config::{PrioritySettings, Trust, TrustPermission};
 use mintswarm_core::field_maps::DriftEntry;
 use mintswarm_core::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, MemoryItemDag, ProjectView, PullWrite,
@@ -30,7 +30,7 @@ use mintswarm_core::queue::{
 use mintswarm_core::runs::{LogPage, LogQuery, PgRunsError, ReviewLogReads};
 use mintswarm_core::testing::item_dag::{PROJECT, full_row, key, project_view};
 use mintswarm_core::warnings::{OpenDrift, OpenOutage, OpenWarnings, WarningReads, WarningsError};
-use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
+use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectActions, ProjectAdmission};
 use mintswarm_domain::field::FieldFinding;
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{
@@ -144,7 +144,7 @@ fn settings() -> AdmissionSettings {
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
-        actions: ActionTable::default(),
+        actions: ProjectActions::default(),
         components: ComponentLabels::parse("component:{name}"),
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),

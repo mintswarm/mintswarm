@@ -41,8 +41,8 @@ use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeCall, FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
-    AdmissionSettings, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, ProjectAdmission,
-    ProjectSenders, Retention, Senders, WatchLog,
+    AdmissionSettings, Filter, MERGE_REFUSED_KIND, MemoryWatchLog, ProjectActions,
+    ProjectAdmission, ProjectSenders, Retention, Senders, WatchLog,
 };
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::field::FieldSource;
@@ -129,7 +129,9 @@ fn login(name: &str) -> Login {
 }
 
 /// The settings `widgets` loads: trusting the maintainer, in field mode, with the issue's owner
-/// approving plans, code owners approving pull requests and the keeper App merging.
+/// approving plans, code owners approving pull requests and the keeper App merging on [`REPO`].
+/// Any other repository trusts no one, so the approvals and merges below are judged by the table
+/// of the repository the evaluator serves.
 fn admission_settings() -> AdmissionSettings {
     let owner = ActionTrust {
         people: People::IssueOwner,
@@ -157,24 +159,27 @@ fn admission_settings() -> AdmissionSettings {
                 })
                 .collect(),
         }),
-        actions: ActionTable::default()
-            .with(Action::ApprovePlan, owner)
-            .with(
-                Action::ApprovePr,
-                ActionTrust {
-                    people: People::Codeowners,
-                    apps: Vec::new(),
-                    required_checks: Vec::new(),
-                },
-            )
-            .with(
-                Action::Merge,
-                ActionTrust {
-                    people: People::None,
-                    apps: vec![KEEPER_APP.to_owned()],
-                    required_checks: Vec::new(),
-                },
-            ),
+        actions: ProjectActions::default().with_repository(
+            REPO,
+            ActionTable::default()
+                .with(Action::ApprovePlan, owner)
+                .with(
+                    Action::ApprovePr,
+                    ActionTrust {
+                        people: People::Codeowners,
+                        apps: Vec::new(),
+                        required_checks: Vec::new(),
+                    },
+                )
+                .with(
+                    Action::Merge,
+                    ActionTrust {
+                        people: People::None,
+                        apps: vec![KEEPER_APP.to_owned()],
+                        required_checks: Vec::new(),
+                    },
+                ),
+        ),
         components: None,
         component_names: BTreeSet::new(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
