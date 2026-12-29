@@ -126,7 +126,7 @@ fn golden_lines_are_the_codec_output() {
 
 #[test]
 fn version_1_lines_decode_at_the_raised_version() {
-    assert!(CATALOGUE_VERSION > 1);
+    const { assert!(CATALOGUE_VERSION > 1) };
     let lines: Vec<&str> = JOURNAL_V1_LINES.lines().collect();
     assert_eq!(lines.len(), 19);
     let golden = golden_facts();
@@ -136,7 +136,12 @@ fn version_1_lines_decode_at_the_raised_version() {
             .pointer("/resourceSpans/0/scopeSpans/0/scope/version")
             .or_else(|| tree.pointer("/resourceLogs/0/scopeLogs/0/scope/version"));
         assert_eq!(version, Some(&json!("1")), "line {}", i + 1);
-        assert_eq!(otlp::decode_line(line), Ok(golden[i].clone()), "line {}", i + 1);
+        assert_eq!(
+            otlp::decode_line(line),
+            Ok(golden[i].clone()),
+            "line {}",
+            i + 1
+        );
         let request = json::from_json(line).expect("a version-1 line reads");
         assert_eq!(json::to_json(&request), line, "line {}", i + 1);
     }
