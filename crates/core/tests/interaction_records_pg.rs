@@ -1,8 +1,8 @@
 //! The permanent records of interactions through the public queue: the migration's backfill and
 //! its way back, the order of the ids, requests shared by several interactions, the listing with
 //! an assigned login, a coalesce onto an open interaction, a review request's record, which
-//! names its pull request and no work item, and a notice's, which may name neither an issue nor a
-//! pull request.
+//! names its pull request and no work item, an escalation's on a pull request, which does too,
+//! and a notice's, which may name neither an issue nor a pull request.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -52,6 +52,10 @@ const NOTICE_KIND_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226153037_notice_kind.up.sql");
 const NOTICE_KIND_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261226153037_notice_kind.down.sql");
+const PULL_ESCALATIONS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.up.sql");
+const PULL_ESCALATIONS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.down.sql");
 
 fn pool_on(db: &TestDatabase) -> Pool {
     Pool::builder(Manager::new(db.config().clone(), NoTls))
@@ -712,6 +716,7 @@ async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull
         ],
     )
     .await;
+    run_migration(&admin, PULL_ESCALATIONS_DOWN).await;
     run_migration(&admin, NOTICE_KIND_DOWN).await;
     run_migration(&admin, REVIEW_REQUEST_KIND_DOWN).await;
     let rows = admin
@@ -742,6 +747,127 @@ async fn the_review_request_kind_s_down_migration_withdraws_and_deletes_the_pull
     );
     run_migration(&admin, REVIEW_REQUEST_KIND_UP).await;
     run_migration(&admin, NOTICE_KIND_UP).await;
+    run_migration(&admin, PULL_ESCALATIONS_UP).await;
+    queue.schema_ready().await.expect("the schema is ready");
+}
+
+/// An escalation job on pull request `number` with no work item, whose record names `pull`,
+/// assigns `assignee` and holds `subject`.
+fn pull_escalation(
+    number: u64,
+    pull: Option<InteractionPull>,
+    subject: Value,
+    assignee: &str,
+) -> RecordedJob {
+    let job = NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: Some(IssueNumber(number)),
+        }),
+        kind: Kind::Interaction(InteractionKind::Escalation),
+        executor: Executor::Interactive,
+        requirements: json!({}),
+        payload: json!({}),
+        priority: 0,
+        delay: Duration::ZERO,
+        coalesce_key: None,
+    };
+    let record = NewInteraction {
+        subject,
+        pull,
+        assigned_logins: vec![assignee.to_owned()],
+        ..NewInteraction::default()
+    };
+    RecordedJob {
+        job,
+        record: Some(record),
+    }
+}
+
+#[tokio::test]
+async fn an_escalation_on_a_pull_request_names_it_and_no_issue_and_needs_it() {
+    let (_db, queue, admin) = setup().await;
+    let subject = json!({ "reason": "the retries ran out", "head": "abc" });
+    let job = insert(
+        &queue,
+        vec![pull_escalation(12, pull(12), subject.clone(), "ada")],
+    )
+    .await
+    .remove(0);
+    let rows = listed(&queue, None).await.rows;
+    let [listed] = rows.as_slice() else {
+        panic!("one job: {rows:?}");
+    };
+    assert_eq!(listed.listed.job.id, job);
+    let record = listed.record.as_ref().expect("a record");
+    assert_eq!(record.kind, InteractionKind::Escalation);
+    assert_eq!(record.issue, None);
+    assert_eq!(record.repository.as_deref(), Some(REPOSITORY));
+    assert_eq!(record.pull, Some(PrNumber(12)));
+    assert_eq!(record.subject, subject);
+    assert_eq!(record.assigned_logins, ["ada"]);
+    for (what, job) in [
+        (
+            "no pull request",
+            pull_escalation(12, None, json!({ "reason": "r" }), "ada"),
+        ),
+        (
+            "another number",
+            pull_escalation(12, pull(13), json!({ "reason": "r" }), "ada"),
+        ),
+    ] {
+        let refused = queue.insert(vec![job], Vec::new()).await;
+        assert!(
+            matches!(refused, Err(PgJobQueueError::KindScope(_))),
+            "{what}: {refused:?}"
+        );
+    }
+    assert_eq!(record_ids(&admin).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_pull_escalations_down_migration_withdraws_and_deletes_their_jobs() {
+    let (_db, queue, admin) = setup().await;
+    insert(
+        &queue,
+        vec![
+            pull_escalation(12, pull(12), json!({ "reason": "stuck" }), "ada"),
+            interaction(3, InteractionKind::Escalation, NewInteraction::default()),
+        ],
+    )
+    .await;
+    run_migration(&admin, PULL_ESCALATIONS_DOWN).await;
+    let rows = admin
+        .query(
+            "SELECT i.pull, o.ending, o.reason, j.id IS NOT NULL \
+             FROM mintswarm.interactions i \
+             LEFT JOIN mintswarm.interaction_outcomes o ON o.interaction_id = i.interaction_id \
+             LEFT JOIN mintswarm.jobs j ON j.id = i.job_id ORDER BY i.job_id",
+            &[],
+        )
+        .await
+        .expect("the test database answers");
+    let rows: Vec<Ended> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                Some(12),
+                Some("withdrawn".to_owned()),
+                Some("the pull request escalation kind was reverted".to_owned()),
+                false
+            ),
+            (None, None, None, true),
+        ]
+    );
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, PULL_ESCALATIONS_UP).await;
     queue.schema_ready().await.expect("the schema is ready");
 }
 
@@ -890,6 +1016,7 @@ async fn the_notice_kind_s_down_migration_withdraws_and_deletes_the_notices() {
         ],
     )
     .await;
+    run_migration(&admin, PULL_ESCALATIONS_DOWN).await;
     run_migration(&admin, NOTICE_KIND_DOWN).await;
     let rows = admin
         .query(
@@ -921,6 +1048,7 @@ async fn the_notice_kind_s_down_migration_withdraws_and_deletes_the_notices() {
         ]
     );
     run_migration(&admin, NOTICE_KIND_UP).await;
+    run_migration(&admin, PULL_ESCALATIONS_UP).await;
     queue.schema_ready().await.expect("the schema is ready");
     let keys: Vec<Option<String>> = admin
         .query(

@@ -2104,8 +2104,9 @@ terms:
 
   - term: "attention list"
     definition: >-
-      The open interaction jobs that a person can answer, grouped by work item or pull request.
-      Jobs that only wait for a runner are counted beside the list and are not in it.
+      The open interaction jobs that a person can answer, grouped by work item or pull request,
+      with each notice in a row of its own. Jobs that only wait for a runner are counted per
+      project beside the list and are not in it.
     kind: "project"
     see: ["interaction job"]
     not: ["session attention list"]
@@ -3677,8 +3678,10 @@ terms:
   - term: "subject digest"
     aliases: ["subject_sha256"]
     definition: >-
-      The sha256 of the canonical JSON of an interaction record's subject, what the person was
-      shown. An answer may give it, and one that gives another is refused as stale.
+      The sha256 of the canonical JSON of what an interaction shows a person: its record's
+      subject, joined for a review request by the pull request and its current head, and for an
+      escalation on a pull request by that pull request. An answer may give it, and one that
+      gives another is refused as stale.
     kind: "project"
     see: ["interaction job"]
     refs: ["docs/architecture/job-queue.md#interaction-records"]
@@ -4533,3 +4536,40 @@ terms:
     not: ["held interaction", "held event"]
     refs: ["docs/architecture/projects.md"]
     symbols: ["ProbeVerdicts", "probe_loop"]
+
+  - term: "attention entry"
+    definition: >-
+      One item that the Control API's attention reads serve, with its interaction's id and its
+      subject digest: an open interaction that a person can answer now, or an answered question
+      set whose run has yielded the work item and resumes when the run that holds it ends.
+    kind: "project"
+    see: ["attention list", "interaction job", "subject digest"]
+
+  - term: "default run"
+    definition: >-
+      The live run of a work item that the Control API marks as its default, and that a steer
+      message goes to when the message names no run and its answered sets share no live run: the
+      item's first-admitted live run. An item with no live run has none.
+    kind: "project"
+    see: ["live run", "steer message"]
+    refs: ["docs/architecture/job-queue.md#replies"]
+
+  - term: "default view"
+    definition: >-
+      The part of the attention list a person sees unless they ask for the full list: the items
+      they own or nobody owns, the items with an open question set or assumption, the entries
+      that assign them, the reviews asked of them or a team of theirs, the notices addressed to
+      them, to a team of theirs or to nobody, and the escalations on a pull request that assign
+      them or nobody. A caller the control plane cannot identify sees the whole list.
+    kind: "project"
+    see: ["attention list", "notice"]
+
+  - term: "catalogue version"
+    definition: >-
+      The version of the mintswarm.facts instrumentation scope that every fact is written under,
+      raised by each addition to the fact catalogue. A reader accepts every version from 1 up to
+      the one it was built with.
+    kind: "project"
+    see: ["fact"]
+    refs: ["docs/architecture/metrics.md", "crates/domain/src/facts.rs"]
+    symbols: ["CATALOGUE_VERSION"]
