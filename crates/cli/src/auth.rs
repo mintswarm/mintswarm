@@ -37,8 +37,13 @@ const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 /// The shortest poll interval.
 const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The exit code after Ctrl-C at the token prompt.
-const INTERRUPTED: i32 = 130;
+/// The signals that end the login at the token prompt, after the terminal is restored, with
+/// the exit code 128 plus the signal's number.
+const ENDING: [fn() -> SignalKind; 3] = [
+    SignalKind::interrupt,
+    SignalKind::quit,
+    SignalKind::terminate,
+];
 
 /// Signs in to the plane with `provider`, or the one provider it offers, and stores the
 /// session granted. `connection` carries no session.
@@ -261,7 +266,8 @@ async fn keep(connection: &Connection, mut grant: SessionGrant) -> Result<(), Er
 }
 
 /// Reads the login token: at a terminal with echo off behind the prompt `Login token: `, else
-/// one line from stdin. Ctrl-C at the prompt restores the terminal and exits 130.
+/// one line from stdin. Ctrl-C, `Ctrl-\` or SIGTERM at the prompt restores the terminal and
+/// exits with 128 plus the signal's number.
 async fn read_token() -> Result<String, Error> {
     let line = if std::io::stdin().is_terminal() {
         prompt().await?
@@ -289,28 +295,39 @@ impl Drop for Restore {
 }
 
 /// Clears `ECHO` on the terminal, dropping input typed ahead, then writes the prompt and reads
-/// one line; the settings are restored on every return, and by the Ctrl-C handler before it
-/// exits.
+/// one line; the settings are restored on every return, and by the handler of SIGINT
+/// (Ctrl-C), SIGQUIT (`Ctrl-\`) or SIGTERM before it exits with 128 plus the signal's number.
 async fn prompt() -> Result<String, Error> {
     let terminal = |error: rustix::io::Errno| {
         Error::Internal(format!("cannot turn the terminal's echo off: {error}"))
     };
     let saved = tcgetattr(std::io::stdin()).map_err(terminal)?;
-    let mut interrupt = signal(SignalKind::interrupt())
-        .map_err(|error| Error::Internal(format!("cannot handle Ctrl-C: {error}")))?;
+    let mut handlers = Vec::with_capacity(ENDING.len());
+    for kind in ENDING.map(|kind| kind()) {
+        let handler = signal(kind).map_err(|error| {
+            Error::Internal(format!(
+                "cannot handle signal {}: {error}",
+                kind.as_raw_value()
+            ))
+        })?;
+        handlers.push((kind.as_raw_value(), handler));
+    }
     let mut quiet = saved.clone();
     quiet.local_modes.remove(LocalModes::ECHO);
     tcsetattr(std::io::stdin(), OptionalActions::Flush, &quiet).map_err(terminal)?;
     let restore = Restore(saved.clone());
-    // The handler stays for the rest of the login, so Ctrl-C still ends it; restoring the
-    // saved settings again then changes nothing.
-    tokio::spawn(async move {
-        if interrupt.recv().await.is_some() {
-            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &saved);
-            eprintln!();
-            std::process::exit(INTERRUPTED);
-        }
-    });
+    // The handlers stay for the rest of the login, so the signals still end it; restoring
+    // the saved settings again then changes nothing.
+    for (number, mut handler) in handlers {
+        let saved = saved.clone();
+        tokio::spawn(async move {
+            if handler.recv().await.is_some() {
+                let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &saved);
+                eprintln!();
+                std::process::exit(128 + number);
+            }
+        });
+    }
     let mut stderr = std::io::stderr().lock();
     let _ = write!(stderr, "Login token: ");
     let _ = stderr.flush();

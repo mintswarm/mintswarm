@@ -291,8 +291,9 @@ async fn the_token_prompt_does_not_echo() {
     assert_eq!(stored(&home, &stub).as_deref(), Some(SESSION_TOKEN));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn ctrl_c_at_the_prompt_restores_echo() {
+/// Sends `signal` to `login --provider token` at its prompt, and checks that it exits with
+/// `code`, echo back on and no `CompleteLogin` sent.
+async fn signal_at_the_prompt_restores_echo(signal: rustix::process::Signal, code: i32) {
     let stub = Stub::start().await;
     let home = home_for(&stub, false);
     let pty = Pty::open();
@@ -303,15 +304,30 @@ async fn ctrl_c_at_the_prompt_restores_echo() {
         i32::try_from(child.id().expect("the child runs")).expect("a pid"),
     )
     .expect("a non-zero pid");
-    rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("SIGINT is sent");
+    rustix::process::kill_process(pid, signal).expect("the signal is sent");
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
         .await
         .expect("the login ends")
         .expect("the binary runs");
-    assert_eq!(status.code(), Some(130), "{}", pty.text());
+    assert_eq!(status.code(), Some(code), "{}", pty.text());
     assert!(pty.echoes());
     assert!(stub.authorizations("CompleteLogin").is_empty());
     assert_eq!(stored(&home, &stub), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_at_the_prompt_restores_echo() {
+    signal_at_the_prompt_restores_echo(rustix::process::Signal::INT, 130).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_at_the_prompt_restores_echo() {
+    signal_at_the_prompt_restores_echo(rustix::process::Signal::TERM, 143).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigquit_at_the_prompt_restores_echo() {
+    signal_at_the_prompt_restores_echo(rustix::process::Signal::QUIT, 131).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
