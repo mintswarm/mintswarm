@@ -26,7 +26,7 @@
 //!
 //! A filing gets the Decision type (or the kind label), the component labels, `standing` (the
 //! field value, or its label) and the close as completed. The state of an existing decision is
-//! read and written through [`state`]; its body is replaced whole through
+//! read and written through its `state` module; its body is replaced whole through
 //! [`IssueWrites::update_issue_text`], keeping the key marker. Nothing reopens an issue: no
 //! request sends an open state. A supersede files first, then changes the old decision, so a
 //! rerun finishes a part-done one and never leaves N superseded with no replacement.
