@@ -1700,9 +1700,25 @@ mod tests {
     use tonic::Code;
     use tonic_types::StatusExt;
 
-    use super::{directive_resource, jobs_error, store_error};
+    use super::{directive_resource, job_class, jobs_error, store_error};
     use crate::item_dag::TrackedItemsError;
     use crate::queue::{DirectiveRow, ListedJob, PgJobQueueError, Unanswered};
+
+    /// Every interaction kind is of the interaction class, the ones that may lack a work item
+    /// included: an escalation on a pull request, a review request and a notice.
+    #[test]
+    fn every_interaction_is_of_the_interaction_class() {
+        use mintswarm_proto::job::specified;
+        use mintswarm_proto::job::v1::InteractionKind;
+        for kind in specified::<InteractionKind>() {
+            assert_eq!(
+                job_class(Kind::Interaction(kind)),
+                pb::JobClass::Interaction,
+                "{kind:?}"
+            );
+        }
+        assert!(Kind::Interaction(InteractionKind::Escalation).may_lack_work_item());
+    }
 
     #[test]
     fn a_read_with_no_answer_is_unavailable() {
