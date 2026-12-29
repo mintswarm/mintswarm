@@ -1603,12 +1603,13 @@ terms:
 
   - term: "actor class"
     definition: >-
-      How the server classes the actor of a plane event for forwarding: MAINTAINER for the
-      project's maintainer, PERSON for any other person, APP for another app or bot, SELF for
-      one of the plane's own GitHub logins, such as the keeper's, and PLANE for the control
-      plane itself.
+      How the server classes the actor of a plane event for forwarding: MAINTAINER for an
+      account the project's intake trust trusts, by its author list or by the trust permission,
+      PERSON for any other person, APP for any other app or bot that the intake trust does not
+      trust, SELF for one of the plane's own GitHub logins, such as the keeper's, and PLANE for
+      the control plane itself.
     kind: "project"
-    see: ["keeper", "control plane"]
+    see: ["keeper", "control plane", "trust permission"]
     refs: ["api/proto/mintswarm/watch/v1/watch.proto", "crates/server/README.md"]
 
   - term: "field role"
@@ -2662,11 +2663,13 @@ terms:
 
   - term: "trusted actor"
     definition: >-
-      Someone whose setting of a trusted label takes an issue into work, and whose later edits
-      of its title and body count: an account the project's intake trust lists, or one of the
-      Apps mintswarm itself works as, which are never listed.
+      Someone whose setting of a trusted label takes an issue into work: an account the
+      project's intake trust lists, or, when it lists none, an account whose permission on the
+      tracker meets the trust permission, or one of the Apps mintswarm itself works as, which
+      are never listed. The later edits of an issue's title and body count when a listed account
+      or one of those Apps makes them.
     kind: "project"
-    see: ["intake trust", "label setter", "accepted text", "bee", "keeper"]
+    see: ["intake trust", "label setter", "accepted text", "trust permission", "bee", "keeper"]
 
   - term: "interaction ending"
     aliases: ["ending"]
@@ -2959,8 +2962,9 @@ terms:
 
   - term: "accepted text"
     definition: >-
-      The title and body of an issue that a trusted actor took in by setting the trusted label,
-      or wrote, with no later edit by anyone who is not a trusted actor.
+      The title and body of an issue that an account the project's intake trust lists, or one of
+      the Apps mintswarm itself works as, took in by setting the trusted label or wrote, with no
+      later edit by anyone else.
     kind: "project"
     see: ["intake trust", "trusted actor", "label setter"]
     refs: ["docs/architecture/project-trackers.md#intake-trust"]
@@ -4497,3 +4501,13 @@ terms:
     kind: "project"
     see: ["work-item DAG", "source item", "tracking item"]
     refs: ["docs/architecture/item-dag.md"]
+
+  - term: "trust permission"
+    definition: >-
+      The least permission on a tracker, ingest.trusted.permission in trust.yaml (write,
+      maintain or admin, or none to turn it off), that makes an account a trusted actor of the
+      project's intake trust when its author list is empty.
+    kind: "project"
+    see: ["intake trust", "trusted actor", "collaborator permission cache"]
+    refs: ["docs/architecture/project-trackers.md#intake-trust"]
+    symbols: ["TrustPermission"]
