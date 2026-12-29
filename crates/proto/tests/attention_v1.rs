@@ -1,30 +1,70 @@
-//! The `AttentionService` contract of `mintswarm.control.v1` (design #926, §10): its two reads
-//! bound to `GET` at their routes, its enums' unspecified zero values, and a row and an entry
-//! through ProtoJSON, checked against the embedded descriptor set; and the exported tonic client
-//! and server.
+//! The `AttentionService` contract of `mintswarm.control.v1` (design #926, §8.1 and §10): its two
+//! reads bound to `GET` and its writes to `POST` with `body: "*"` at their routes, its enums'
+//! unspecified zero values, and a row, an entry, a reply, a draft and a permission answer through
+//! ProtoJSON, checked against the embedded descriptor set; and the exported tonic client and
+//! server.
 
 #![cfg(test)]
 
 use mintswarm_proto::control::v1::{
-    AttentionCount, AttentionEntry, AttentionGroup, AttentionPull, AttentionRow, AttentionView,
-    ListAttentionRequest, PullEscalationDetail, PullRef, ReviewRequestDetail, attention_entry,
-    attention_row, attention_service_client, attention_service_server,
+    AnswerPermissionRequest, AttentionCount, AttentionEntry, AttentionGroup, AttentionPull,
+    AttentionRow, AttentionView, ItemDraft, ListAttentionRequest, PullEscalationDetail, PullRef,
+    Reply, ReplyAnswer, ReplyEntry, ReplyInvestigate, RespondRequest, ReviewRequestDetail,
+    attention_entry, attention_row, attention_service_client, attention_service_server,
+    reply_entry,
 };
-use mintswarm_proto::job::v1::InteractionKind;
+use mintswarm_proto::job::v1::{InteractionKind, PermissionDecision};
 use mintswarm_proto::json;
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::watch::v1::UntrustedText;
-use prost_reflect::{DescriptorPool, ServiceDescriptor, Value};
+use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, ServiceDescriptor, Value};
 
 /// The package's full name.
 const PACKAGE: &str = "mintswarm.control.v1";
 
-/// Each read with the `get` path of its route.
-const ROUTES: [(&str, &str); 2] = [
-    ("ListAttention", "/v1/projects/{project}/attention"),
+/// A route: its verb, its path and its body, empty for none.
+type Binding = (&'static str, &'static str, &'static str);
+
+/// Each call with its route, then its additional bindings.
+const ROUTES: [(&str, &[Binding]); 6] = [
+    (
+        "ListAttention",
+        &[("get", "/v1/projects/{project}/attention", "")],
+    ),
     (
         "GetItemAttention",
-        "/v1/projects/{project}/items/{number}/attention",
+        &[("get", "/v1/projects/{project}/items/{number}/attention", "")],
+    ),
+    (
+        "Respond",
+        &[
+            ("post", "/v1/projects/{project}/items/{number}:respond", "*"),
+            (
+                "post",
+                "/v1/projects/{project}/pulls/{owner}/{repo}/{number}:respond",
+                "*",
+            ),
+        ],
+    ),
+    (
+        "SaveDraft",
+        &[(
+            "post",
+            "/v1/projects/{project}/items/{number}/draft:save",
+            "*",
+        )],
+    ),
+    (
+        "ListDrafts",
+        &[("get", "/v1/projects/{project}/drafts", "")],
+    ),
+    (
+        "AnswerPermission",
+        &[(
+            "post",
+            "/v1/projects/{project}/interactions/{interaction}:answerPermission",
+            "*",
+        )],
     ),
 ];
 
@@ -38,8 +78,35 @@ fn service() -> ServiceDescriptor {
         .expect("attention.proto defines AttentionService")
 }
 
+fn method(name: &str) -> MethodDescriptor {
+    service()
+        .methods()
+        .find(|method| method.name() == name)
+        .unwrap_or_else(|| panic!("AttentionService has {name}"))
+}
+
+/// The verb, path and body of `rule`, sorted by field name, without its additional bindings.
+fn pattern(rule: &DynamicMessage) -> Vec<(String, Value)> {
+    let mut set: Vec<(String, Value)> = rule
+        .fields()
+        .filter(|(field, _)| field.name() != "additional_bindings")
+        .map(|(field, value)| (field.name().to_owned(), value.clone()))
+        .collect();
+    set.sort_by(|a, b| a.0.cmp(&b.0));
+    set
+}
+
+/// What [`pattern`] answers for `binding`.
+fn expected_pattern((verb, path, body): Binding) -> Vec<(String, Value)> {
+    let mut set = vec![(verb.to_owned(), Value::String(path.to_owned()))];
+    if !body.is_empty() {
+        set.insert(0, ("body".to_owned(), Value::String(body.to_owned())));
+    }
+    set
+}
+
 #[test]
-fn attention_service_declares_its_two_reads_on_get() {
+fn attention_service_declares_its_reads_on_get_and_its_writes_on_post() {
     let methods: Vec<String> = service()
         .methods()
         .map(|method| method.name().to_owned())
@@ -48,11 +115,8 @@ fn attention_service_declares_its_two_reads_on_get() {
     let http = pool()
         .get_extension_by_name("google.api.http")
         .expect("the pool holds google.api.http");
-    for (name, path) in ROUTES {
-        let method = service()
-            .methods()
-            .find(|method| method.name() == name)
-            .unwrap_or_else(|| panic!("AttentionService has {name}"));
+    for (name, bindings) in ROUTES {
+        let method = method(name);
         assert!(
             !method.is_client_streaming() && !method.is_server_streaming(),
             "{name} is unary"
@@ -63,15 +127,21 @@ fn attention_service_declares_its_two_reads_on_get() {
         let Value::Message(rule) = rule.as_ref() else {
             panic!("{name}'s HTTP rule is a message");
         };
-        let set: Vec<(String, Value)> = rule
-            .fields()
-            .map(|(field, value)| (field.name().to_owned(), value.clone()))
-            .collect();
-        assert_eq!(
-            set,
-            [("get".to_owned(), Value::String(path.to_owned()))],
-            "{name}"
-        );
+        let additional = rule
+            .get_field_by_name("additional_bindings")
+            .expect("an HTTP rule has additional_bindings");
+        let Value::List(additional) = additional.as_ref() else {
+            panic!("{name}'s additional bindings are a list");
+        };
+        let mut found = vec![pattern(rule)];
+        for binding in additional {
+            let Value::Message(binding) = binding else {
+                panic!("{name}'s additional binding is a message");
+            };
+            found.push(pattern(binding));
+        }
+        let expected: Vec<_> = bindings.iter().copied().map(expected_pattern).collect();
+        assert_eq!(found, expected, "{name}");
     }
 }
 
@@ -80,6 +150,8 @@ fn the_enums_read_unspecified_as_zero() {
     for (name, zero) in [
         ("AttentionView", "ATTENTION_VIEW_UNSPECIFIED"),
         ("AttentionGroup", "ATTENTION_GROUP_UNSPECIFIED"),
+        ("SetOutcome", "SET_OUTCOME_UNSPECIFIED"),
+        ("AnswerSource", "ANSWER_SOURCE_UNSPECIFIED"),
     ] {
         let enumeration = pool()
             .get_enum_by_name(&format!("{PACKAGE}.{name}"))
@@ -175,6 +247,88 @@ fn a_pull_row_round_trips_through_proto_json() {
     assert_eq!(value["entries"][1]["reviewRequest"]["team"], true);
 }
 
+/// A reply with both kinds of entry, a message and a run.
+fn reply() -> Reply {
+    Reply {
+        entries: vec![
+            ReplyEntry {
+                set: 1,
+                kind: Some(reply_entry::Kind::Answer(ReplyAnswer {
+                    question: "q1".to_owned(),
+                    labels: vec!["Option a".to_owned()],
+                    text: Some("Because.".to_owned()),
+                })),
+            },
+            ReplyEntry {
+                set: 2,
+                kind: Some(reply_entry::Kind::Investigate(ReplyInvestigate {
+                    text: None,
+                })),
+            },
+        ],
+        message: Some("Soon.".to_owned()),
+        run: "0190f1d2-0000-7000-8000-000000000009".to_owned(),
+    }
+}
+
+#[test]
+fn a_respond_request_round_trips_through_proto_json() {
+    let request = RespondRequest {
+        project: "p".to_owned(),
+        number: 7,
+        owner: String::new(),
+        repo: String::new(),
+        session: "0190f1d2-0000-7000-8000-000000000001".to_owned(),
+        request_id: "0190f1d2-0000-7000-8000-000000000002".to_owned(),
+        reply: Some(reply()),
+    };
+    let (value, read) = round_trip(&request);
+    assert_eq!(read, request);
+    assert_eq!(value["requestId"], request.request_id);
+    assert_eq!(
+        value["reply"]["entries"][0]["answer"]["labels"][0],
+        "Option a"
+    );
+    assert!(value["reply"]["entries"][1]["investigate"].is_object());
+    assert_eq!(value["reply"]["message"], "Soon.");
+}
+
+#[test]
+fn an_item_draft_round_trips_through_proto_json() {
+    let draft = ItemDraft {
+        number: 7,
+        reply: Some(reply()),
+        etag: "0190f1d2-0000-7000-8000-000000000003".to_owned(),
+        update_time: Some(Timestamp {
+            seconds: 1_800_000_000,
+            nanos: 0,
+        }),
+    };
+    let (value, read) = round_trip(&draft);
+    assert_eq!(read, draft);
+    assert_eq!(value["etag"], draft.etag);
+    assert_eq!(value["updateTime"], "2027-01-15T08:00:00Z");
+}
+
+#[test]
+fn an_answer_permission_request_round_trips_through_proto_json() {
+    let request = AnswerPermissionRequest {
+        project: "p".to_owned(),
+        interaction: "0190f1d2-0000-7000-8000-000000000004".to_owned(),
+        subject_sha256: "ab".repeat(32),
+        session: "0190f1d2-0000-7000-8000-000000000001".to_owned(),
+        request_id: "0190f1d2-0000-7000-8000-000000000002".to_owned(),
+        decision: PermissionDecision::AllowSimilar as i32,
+        message: None,
+        prefix: vec!["cargo".to_owned(), "test".to_owned()],
+    };
+    let (value, read) = round_trip(&request);
+    assert_eq!(read, request);
+    assert_eq!(value["decision"], "PERMISSION_DECISION_ALLOW_SIMILAR");
+    assert_eq!(value["subjectSha256"], "ab".repeat(32));
+    assert_eq!(value["prefix"][1], "test");
+}
+
 /// The generated client and server are exported.
 #[test]
 fn the_client_and_server_are_exported() {
@@ -204,6 +358,38 @@ impl attention_service_server::AttentionService for Unused {
         _: tonic::Request<mintswarm_proto::control::v1::GetItemAttentionRequest>,
     ) -> Result<
         tonic::Response<mintswarm_proto::control::v1::GetItemAttentionResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn respond(
+        &self,
+        _: tonic::Request<RespondRequest>,
+    ) -> Result<tonic::Response<mintswarm_proto::control::v1::RespondResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn save_draft(
+        &self,
+        _: tonic::Request<mintswarm_proto::control::v1::SaveDraftRequest>,
+    ) -> Result<tonic::Response<ItemDraft>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn list_drafts(
+        &self,
+        _: tonic::Request<mintswarm_proto::control::v1::ListDraftsRequest>,
+    ) -> Result<tonic::Response<mintswarm_proto::control::v1::ListDraftsResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn answer_permission(
+        &self,
+        _: tonic::Request<AnswerPermissionRequest>,
+    ) -> Result<
+        tonic::Response<mintswarm_proto::control::v1::AnswerPermissionResponse>,
         tonic::Status,
     > {
         Err(tonic::Status::unimplemented("unused"))

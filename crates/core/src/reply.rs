@@ -9,7 +9,7 @@
 //!      being a fault; each named set's `answer` interaction must be answerable, and any late set
 //!      refuses the reply with every late set and its refusal; then every fault, as
 //!      `REPLY_INVALID`, the domain's structure faults and [`check`]'s over the stored questions;
-//!      then the message's run, as `RUN_ENDED`; then an issue with no work item, as `ITEM_ENDED`;
+//!      then the reply's run, whatever the message, and the message's run, as `RUN_ENDED`; then an issue with no work item, as `ITEM_ENDED`;
 //!   3. each named set ends through the queue's `answer_in`, as `answered`, with the outcome
 //!      `answered` and each question's options, text and source, or `investigate` with its text;
 //!   4. which deletes the set's job and so unblocks the asking job;
@@ -30,6 +30,14 @@
 //! - **Drafts.** [`PgReplies::save_draft`] keeps one draft per person and item, in place of any
 //!   earlier one; [`PgReplies::drafts`] lists a person's drafts. A draft, like a message, needs
 //!   the item's work item: one written after the item ended would never be dropped.
+//! - **The draft's revision.** Every write that stores a draft, a save and a reply's trim that
+//!   leaves part of it, gives it a new revision, a UUIDv7 that [`watch::next_id`] mints above the
+//!   highest revision ever issued, which the one row of `item_draft_revision` holds and the write
+//!   raises in the same locked transaction. A deleted draft never lowers it, so no later draft
+//!   holds a revision an earlier one held. The revision's hyphenated text is the draft's etag: a
+//!   save without one creates the draft only when there is none, and a save with one replaces
+//!   the draft only when it is the revision the draft holds; otherwise it is `ETAG_STALE` and
+//!   writes nothing.
 
 mod check;
 #[cfg(test)]
@@ -260,13 +268,20 @@ pub enum RespondOutcome {
     Refused(RespondRefusal),
 }
 
+/// The name of the refusal of a draft save whose etag is not the revision the draft holds, or
+/// that gives none when a draft exists, or one when none does.
+pub const ETAG_STALE: &str = "ETAG_STALE";
+
 /// Whether a draft was saved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftSaved {
-    /// It was saved, in place of any earlier one.
-    Saved,
+    /// It was saved, in place of any earlier one: the draft as stored, with its new revision.
+    Saved(StoredDraft),
     /// The issue has no work item; nothing was written (`ITEM_ENDED`).
     ItemEnded,
+    /// The etag is not the revision the draft holds, or names a draft when there is none, or
+    /// names none when there is one; nothing was written (`ETAG_STALE`).
+    EtagStale,
 }
 
 /// A person's stored draft.
@@ -278,6 +293,15 @@ pub struct StoredDraft {
     pub reply: Reply,
     /// When it was last saved.
     pub updated_at: SystemTime,
+    /// The revision it holds, a UUIDv7.
+    pub revision: Uuid,
+}
+
+impl StoredDraft {
+    /// The draft's etag: its revision's hyphenated text.
+    pub fn etag(&self) -> String {
+        self.revision.hyphenated().to_string()
+    }
 }
 
 /// The replies store, on the job queue's database and under its lock, reading pinned programs
@@ -328,6 +352,54 @@ fn stored_reply(text: &str) -> Result<Reply, RepliesError> {
 /// The JSON text of `reply`, as a draft stores it.
 fn reply_text(reply: &Reply) -> Result<String, RepliesError> {
     serde_json::to_string(reply).map_err(|error| out_of_range(format!("a draft: {error}")))
+}
+
+/// A new draft revision, above every one issued before, raised in `item_draft_revision` on the
+/// locked transaction's `client`.
+async fn next_revision_in(client: &LimitedClient) -> Result<Uuid, RepliesError> {
+    let rows = query(client, sql::DRAFT_REVISION, &[]).await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| out_of_range("the draft revision row is missing"))?;
+    let latest: Option<Uuid> = column(row, 0)?;
+    let revision = watch::next_id(latest).map_err(out_of_range)?;
+    if query(client, sql::RAISE_DRAFT_REVISION, &[&revision])
+        .await?
+        .is_empty()
+    {
+        return Err(out_of_range(format!(
+            "the draft revision {revision} is not above the latest"
+        )));
+    }
+    Ok(revision)
+}
+
+/// Stores `reply` as the draft of `identity` for `issue` of `project` with a new revision, and
+/// gives it as stored.
+async fn store_draft_in(
+    client: &LimitedClient,
+    project: &ProjectId,
+    issue: i64,
+    identity: &IdentityId,
+    reply: &Reply,
+) -> Result<StoredDraft, RepliesError> {
+    let revision = next_revision_in(client).await?;
+    let text = reply_text(reply)?;
+    let rows = query(
+        client,
+        sql::SAVE_DRAFT,
+        &[&project.0, &issue, &identity.0, &text, &revision],
+    )
+    .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| out_of_range("a saved draft gave no row"))?;
+    Ok(StoredDraft {
+        issue: IssueNumber(u64::try_from(issue).map_err(out_of_range)?),
+        reply: reply.clone(),
+        updated_at: column(row, 0)?,
+        revision,
+    })
 }
 
 /// Whether issue `issue` of `project` has a work item.
@@ -453,30 +525,35 @@ impl<B: BlobStore> PgReplies<B> {
             return refused(RespondRefusal::Invalid(faults));
         }
 
-        // The message's run, then the item it needs.
+        // The reply's run, whatever the message, then the message's run and the item it needs.
+        let named = reply
+            .run
+            .as_ref()
+            .map(|run| Uuid::parse_str(&run.0).unwrap_or(Uuid::nil()));
         let mut message_for: Option<Option<RunId>> = None;
-        if reply.message_text().is_some() {
+        if named.is_some() || reply.message_text().is_some() {
             let live = match issue {
                 Some(issue) => live_runs_in(client, project, issue).await?,
                 None => Vec::new(),
             };
             let ids: Vec<Uuid> = live.iter().map(|run| run.run.0).collect();
-            let named = reply
-                .run
-                .as_ref()
-                .map(|run| Uuid::parse_str(&run.0).unwrap_or(Uuid::nil()));
-            let entry_runs: Vec<Option<Uuid>> = by_set
-                .keys()
-                .map(|rank| sets.get(rank).and_then(|set| set.run))
-                .collect();
-            match message_run(named.as_ref(), &ids, &entry_runs) {
-                Ok(run) => message_for = Some(run.map(RunId)),
-                Err(_) => return refused(RespondRefusal::RunEnded(live)),
+            if named.is_some_and(|named| !ids.contains(&named)) {
+                return refused(RespondRefusal::RunEnded(live));
             }
-            if let Some(issue) = issue
-                && !has_item_in(client, project, issue).await?
-            {
-                return refused(RespondRefusal::ItemEnded);
+            if reply.message_text().is_some() {
+                let entry_runs: Vec<Option<Uuid>> = by_set
+                    .keys()
+                    .map(|rank| sets.get(rank).and_then(|set| set.run))
+                    .collect();
+                match message_run(named.as_ref(), &ids, &entry_runs) {
+                    Ok(run) => message_for = Some(run.map(RunId)),
+                    Err(_) => return refused(RespondRefusal::RunEnded(live)),
+                }
+                if let Some(issue) = issue
+                    && !has_item_in(client, project, issue).await?
+                {
+                    return refused(RespondRefusal::ItemEnded);
+                }
             }
         }
 
@@ -667,31 +744,38 @@ impl<B: BlobStore> PgReplies<B> {
         Ok(agent_call_ahead(&program, &frames))
     }
 
-    /// Saves `reply` as the draft of `identity` for `issue` of `project`, in place of any earlier
-    /// one, in a locked transaction of its own.
+    /// Saves `reply` as the draft of `identity` for `issue` of `project`, in place of the one
+    /// whose revision `etag` names, or as a new one when `etag` is `None`, in a locked
+    /// transaction of its own. A refusal writes nothing.
     pub async fn save_draft(
         &self,
         project: &ProjectId,
         issue: &IssueNumber,
         identity: &IdentityId,
+        etag: Option<&str>,
         reply: &Reply,
     ) -> Result<DraftSaved, RepliesError> {
         let tx = self.queue.begin_locked().await?;
-        match Self::save_draft_in(&tx, project, issue, identity, reply).await {
-            Ok(DraftSaved::ItemEnded) => {
+        match Self::save_draft_in(&tx, project, issue, identity, etag, reply).await {
+            Ok(refused @ (DraftSaved::ItemEnded | DraftSaved::EtagStale)) => {
                 tx.rollback().await?;
-                Ok(DraftSaved::ItemEnded)
+                Ok(refused)
             }
             result => tx.finish(result).await,
         }
     }
 
-    /// [`PgReplies::save_draft`] in the caller's locked transaction; `ITEM_ENDED` writes nothing.
+    /// [`PgReplies::save_draft`] in the caller's locked transaction: an issue with no work item
+    /// is `ITEM_ENDED`; then, without an `etag`, the draft is created when the issue has none and
+    /// refused when it has one, and with an `etag`, it is replaced only when `etag` is the
+    /// revision it holds, and refused when it is not or there is no draft. A refusal writes
+    /// nothing; a save stores a new revision.
     pub(crate) async fn save_draft_in(
         tx: &LockedTx,
         project: &ProjectId,
         issue: &IssueNumber,
         identity: &IdentityId,
+        etag: Option<&str>,
         reply: &Reply,
     ) -> Result<DraftSaved, RepliesError> {
         let client = tx.client();
@@ -699,14 +783,18 @@ impl<B: BlobStore> PgReplies<B> {
         if !has_item_in(client, project, issue).await? {
             return Ok(DraftSaved::ItemEnded);
         }
-        let text = reply_text(reply)?;
-        query(
-            client,
-            sql::SAVE_DRAFT,
-            &[&project.0, &issue, &identity.0, &text],
-        )
-        .await?;
-        Ok(DraftSaved::Saved)
+        let rows = query(client, sql::DRAFT, &[&project.0, &issue, &identity.0]).await?;
+        let held: Option<Uuid> = rows.first().map(|row| column(row, 1)).transpose()?;
+        let current = match (etag, held) {
+            (None, None) => true,
+            (Some(etag), Some(held)) => held.hyphenated().to_string() == etag,
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        if !current {
+            return Ok(DraftSaved::EtagStale);
+        }
+        let stored = store_draft_in(client, project, issue, identity, reply).await?;
+        Ok(DraftSaved::Saved(stored))
     }
 
     /// The drafts of `identity` in `project`, by issue, in one snapshot without the lock.
@@ -716,30 +804,40 @@ impl<B: BlobStore> PgReplies<B> {
         identity: &IdentityId,
     ) -> Result<Vec<StoredDraft>, RepliesError> {
         let snapshot = self.queue.begin_snapshot().await?;
-        let result = drafts_in(snapshot.client(), project, identity).await;
+        let result = drafts_in(snapshot.client(), project, identity, None, None).await;
         snapshot.end(result).await
     }
 }
 
-/// The drafts of `identity` in `project`, by issue, read on `client`.
+/// The drafts of `identity` in `project`, by issue, read on `client`: those for issues after
+/// `after`, every one when it is `None`, and at most `limit` of them, every one when it is
+/// `None`.
 pub(crate) async fn drafts_in(
     client: &LimitedClient,
     project: &ProjectId,
     identity: &IdentityId,
+    after: Option<i64>,
+    limit: Option<i64>,
 ) -> Result<Vec<StoredDraft>, RepliesError> {
-    query(client, sql::DRAFTS_OF, &[&project.0, &identity.0])
-        .await?
-        .iter()
-        .map(|row| {
-            let issue: i64 = column(row, 0)?;
-            let reply: String = column(row, 1)?;
-            Ok(StoredDraft {
-                issue: IssueNumber(u64::try_from(issue).map_err(out_of_range)?),
-                reply: stored_reply(&reply)?,
-                updated_at: column(row, 2)?,
-            })
+    let after = after.unwrap_or(-1);
+    query(
+        client,
+        sql::DRAFTS_OF,
+        &[&project.0, &identity.0, &after, &limit],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        let issue: i64 = column(row, 0)?;
+        let reply: String = column(row, 1)?;
+        Ok(StoredDraft {
+            issue: IssueNumber(u64::try_from(issue).map_err(out_of_range)?),
+            reply: stored_reply(&reply)?,
+            updated_at: column(row, 2)?,
+            revision: column(row, 3)?,
         })
-        .collect()
+    })
+    .collect()
 }
 
 /// The item's question-set asks, by rank.
@@ -816,8 +914,8 @@ pub(crate) async fn item_holder_in(
         .transpose()
 }
 
-/// Removes from the draft of `identity` for `issue` what `sent` sent, deleting a draft left
-/// empty.
+/// Removes from the draft of `identity` for `issue` what `sent` sent, storing what is left with
+/// a new revision, or deleting a draft left empty.
 async fn trim_draft_in(
     client: &LimitedClient,
     project: &ProjectId,
@@ -833,13 +931,7 @@ async fn trim_draft_in(
     match trim(&draft, sent) {
         Some(left) if left == draft => {}
         Some(left) => {
-            let text = reply_text(&left)?;
-            query(
-                client,
-                sql::SAVE_DRAFT,
-                &[&project.0, &issue, &identity.0, &text],
-            )
-            .await?;
+            store_draft_in(client, project, issue, identity, &left).await?;
         }
         None => {
             query(

@@ -154,6 +154,55 @@
         },
         "type": "object"
       },
+      "AnswerPermissionRequest": {
+        "properties": {
+          "decision": {
+            "enum": [
+              "PERMISSION_DECISION_UNSPECIFIED",
+              "PERMISSION_DECISION_ALLOW",
+              "PERMISSION_DECISION_REJECT",
+              "PERMISSION_DECISION_ALLOW_SIMILAR"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "prefix": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "subjectSha256": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AnswerPermissionResponse": {
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/PermissionAnswer"
+          },
+          "ended": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ruleId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "AttentionCount": {
         "properties": {
           "count": {
@@ -788,6 +837,26 @@
         },
         "type": "object"
       },
+      "ItemDraft": {
+        "properties": {
+          "etag": {
+            "type": "string"
+          },
+          "number": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply"
+          },
+          "updateTime": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "ItemRef": {
         "properties": {
           "number": {
@@ -810,6 +879,37 @@
           },
           "stub": {
             "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "ItemRule": {
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "effect": {
+            "enum": [
+              "ITEM_RULE_EFFECT_UNSPECIFIED",
+              "ITEM_RULE_EFFECT_ALLOW",
+              "ITEM_RULE_EFFECT_DENY"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ITEM_RULE_KIND_UNSPECIFIED",
+              "ITEM_RULE_KIND_PREFIX",
+              "ITEM_RULE_KIND_EXACT",
+              "ITEM_RULE_KIND_RAW"
+            ],
+            "type": "string"
+          },
+          "matcher": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
           }
         },
         "type": "object"
@@ -1046,6 +1146,20 @@
         },
         "type": "object"
       },
+      "ListDraftsResponse": {
+        "properties": {
+          "drafts": {
+            "items": {
+              "$ref": "#/components/schemas/ItemDraft"
+            },
+            "type": "array"
+          },
+          "nextPageToken": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "ListItemsResponse": {
         "properties": {
           "items": {
@@ -1197,6 +1311,26 @@
           },
           "url": {
             "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PermissionAnswer": {
+        "properties": {
+          "decision": {
+            "enum": [
+              "PERMISSION_DECISION_UNSPECIFIED",
+              "PERMISSION_DECISION_ALLOW",
+              "PERMISSION_DECISION_REJECT",
+              "PERMISSION_DECISION_ALLOW_SIMILAR"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/ItemRule"
           }
         },
         "type": "object"
@@ -1426,6 +1560,22 @@
         },
         "type": "object"
       },
+      "QuestionSource": {
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "ANSWER_SOURCE_UNSPECIFIED",
+              "ANSWER_SOURCE_PERSON",
+              "ANSWER_SOURCE_RECOMMENDATION"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "ReleaseDirectiveRequest": {
         "properties": {
           "abandoned": {
@@ -1516,6 +1666,64 @@
         },
         "type": "object"
       },
+      "Reply": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ReplyEntry"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ReplyAnswer": {
+        "properties": {
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "question": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ReplyEntry": {
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/ReplyAnswer"
+          },
+          "investigate": {
+            "$ref": "#/components/schemas/ReplyInvestigate"
+          },
+          "set": {
+            "description": "64-bit unsigned integer (string-encoded)",
+            "format": "uint64",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ReplyInvestigate": {
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "ReportedLimit": {
         "properties": {
           "name": {
@@ -1535,6 +1743,76 @@
           "usedPercent": {
             "format": "double",
             "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "RespondRequest": {
+        "properties": {
+          "reply": {
+            "$ref": "#/components/schemas/Reply"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "RespondResponse": {
+        "properties": {
+          "message": {
+            "$ref": "#/components/schemas/RespondedMessage"
+          },
+          "sets": {
+            "items": {
+              "$ref": "#/components/schemas/RespondedSet"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "RespondedMessage": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "noStageAhead": {
+            "type": "boolean"
+          },
+          "run": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "RespondedSet": {
+        "properties": {
+          "noStageAhead": {
+            "type": "boolean"
+          },
+          "outcome": {
+            "enum": [
+              "SET_OUTCOME_UNSPECIFIED",
+              "SET_OUTCOME_ANSWERED",
+              "SET_OUTCOME_INVESTIGATE"
+            ],
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "resumesAfter": {
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/QuestionSource"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -1673,6 +1951,23 @@
               "type": "string"
             },
             "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "SaveDraftRequest": {
+        "properties": {
+          "etag": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
           }
         },
         "type": "object"
@@ -2526,6 +2821,141 @@
         ]
       }
     },
+    "/v1/projects/{project}/drafts": {
+      "get": {
+        "operationId": "AttentionService.ListDrafts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListDraftsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListDrafts",
+        "tags": [
+          "AttentionService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/interactions/{interaction}:answerPermission": {
+      "post": {
+        "operationId": "AttentionService.AnswerPermission",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "interaction",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerPermissionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnswerPermissionResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "AnswerPermission",
+        "tags": [
+          "AttentionService"
+        ]
+      }
+    },
     "/v1/projects/{project}/items": {
       "get": {
         "operationId": "ObserveService.ListItems",
@@ -2803,6 +3233,138 @@
           }
         },
         "summary": "GetItemAttention",
+        "tags": [
+          "AttentionService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/items/{number}/draft:save": {
+      "post": {
+        "operationId": "AttentionService.SaveDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemDraft"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "SaveDraft",
+        "tags": [
+          "AttentionService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/items/{number}:respond": {
+      "post": {
+        "operationId": "AttentionService.Respond",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RespondRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RespondResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "Respond",
         "tags": [
           "AttentionService"
         ]
@@ -3165,6 +3727,88 @@
         "summary": "GetPull",
         "tags": [
           "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/pulls/{owner}/{repo}/{number}:respond": {
+      "post": {
+        "operationId": "AttentionService.Respond_2",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "owner",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RespondRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RespondResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "Respond",
+        "tags": [
+          "AttentionService"
         ]
       }
     },
