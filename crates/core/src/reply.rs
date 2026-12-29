@@ -288,11 +288,14 @@ pub struct PgReplies<B> {
     blobs: B,
 }
 
-/// One question-set ask of an item, as a reply reads it.
-struct ItemSet {
-    request: String,
-    interaction: Option<Uuid>,
-    run: Option<Uuid>,
+/// One question-set ask of an item, as a reply and the attention reads read it.
+pub(crate) struct ItemSet {
+    /// Its stored request.
+    pub(crate) request: String,
+    /// Its `answer` interaction; `None` when it opened none.
+    pub(crate) interaction: Option<Uuid>,
+    /// The run its asking job is bound to; `None` when the job is gone or bound to none.
+    pub(crate) run: Option<Uuid>,
 }
 
 async fn query(
@@ -479,11 +482,7 @@ impl<B: BlobStore> PgReplies<B> {
 
         // 3 to 5. Each set ends through the queue, which unblocks and plans the assignment.
         let holder = match issue {
-            Some(issue) => query(client, sql::ITEM_HOLDER, &[&project.0, &issue])
-                .await?
-                .first()
-                .map(|row| column::<Uuid>(row, 0))
-                .transpose()?,
+            Some(issue) => item_holder_in(client, project, issue).await?,
             None => None,
         };
         let mut ended = Vec::new();
@@ -744,7 +743,7 @@ pub(crate) async fn drafts_in(
 }
 
 /// The item's question-set asks, by rank.
-async fn item_sets_in(
+pub(crate) async fn item_sets_in(
     client: &LimitedClient,
     project: &ProjectId,
     issue: i64,
@@ -777,8 +776,9 @@ fn stored_questions(
     Ok(data.questions)
 }
 
-/// The item's live runs, first admitted first.
-async fn live_runs_in(
+/// The item's live runs, first admitted first, as the domain's
+/// [`default_run`](mintswarm_domain::interaction::reply::default_run) takes them.
+pub(crate) async fn live_runs_in(
     client: &LimitedClient,
     project: &ProjectId,
     issue: i64,
@@ -797,9 +797,23 @@ async fn live_runs_in(
 }
 
 /// Whether `run` is live.
-async fn run_live_in(client: &LimitedClient, run: Uuid) -> Result<bool, RepliesError> {
+pub(crate) async fn run_live_in(client: &LimitedClient, run: Uuid) -> Result<bool, RepliesError> {
     let rows = query(client, sql::RUN, &[&run]).await?;
     rows.first().map_or(Ok(false), |row| column(row, 0))
+}
+
+/// The live run that holds the default owner row of the work item of `issue`; `None` when no
+/// live run holds it.
+pub(crate) async fn item_holder_in(
+    client: &LimitedClient,
+    project: &ProjectId,
+    issue: i64,
+) -> Result<Option<Uuid>, RepliesError> {
+    query(client, sql::ITEM_HOLDER, &[&project.0, &issue])
+        .await?
+        .first()
+        .map(|row| column::<Uuid>(row, 0))
+        .transpose()
 }
 
 /// Removes from the draft of `identity` for `issue` what `sent` sent, deleting a draft left
