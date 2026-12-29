@@ -2745,6 +2745,11 @@ const TRUST_PERMISSIONS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261228213343_trust_permissions.up.sql");
 const TRUST_PERMISSIONS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261228213343_trust_permissions.down.sql");
+/// The migration that adds the tracking items' recorded source items.
+const ITEM_SOURCES_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261228235511_item_sources.up.sql");
+const ITEM_SOURCES_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261228235511_item_sources.down.sql");
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2841,6 +2846,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        ITEM_SOURCES_DOWN,
+        "the item sources' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         TRUST_PERMISSIONS_DOWN,
@@ -3188,6 +3199,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the trust permissions' up migration",
     )
     .await;
+    run_migration(&admin, ITEM_SOURCES_UP, "the item sources' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3910,6 +3922,27 @@ async fn schema_ready_needs_the_trust_permissions_table() {
         "the trust permissions' up migration",
     )
     .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_item_sources_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        ITEM_SOURCES_DOWN,
+        "the item sources' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, ITEM_SOURCES_UP, "the item sources' up migration").await;
     queue
         .schema_ready()
         .await

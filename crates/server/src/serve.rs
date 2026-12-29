@@ -147,6 +147,7 @@ use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::item_dag::PgItemDag;
+use mintswarm_core::item_dag::sources::ProjectSources;
 use mintswarm_core::job_log::PgJobLog;
 use mintswarm_core::keeper::shape::PgHeadShapes;
 use mintswarm_core::mint::MintError;
@@ -2048,7 +2049,7 @@ pub(crate) fn code_repositories(project: &ProjectRecord) -> Vec<String> {
 
 /// What the plane executor's `reconcile` and `reconcile_pull` handlers need beside the job
 /// queue: each project's loaded admission settings and senders, each project's tracked
-/// repository, and their tracker reads.
+/// repository, its source trackers, and their tracker reads.
 #[derive(Debug)]
 pub struct ReconcileSetup<R> {
     /// Each project's loaded admission settings.
@@ -2057,6 +2058,8 @@ pub struct ReconcileSetup<R> {
     pub senders: ProjectSenders,
     /// The repository whose issues each project tracks, `owner/name`.
     pub projects: HashMap<ProjectId, String>,
+    /// Each project's source trackers, whose items its full rows may name.
+    pub sources: HashMap<ProjectId, ProjectSources>,
     /// The tracker reads; `None` without the keeper App, which `serve` holds whenever it serves
     /// a project with a code repository.
     pub reads: Option<Arc<R>>,
@@ -2261,7 +2264,8 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 reconcile.admission,
                 reconcile.senders,
                 reconcile.projects,
-            );
+            )
+            .with_sources(reconcile.sources);
             let handler = if priority_reads {
                 handler.with_priority_reads()
             } else {
@@ -2790,6 +2794,11 @@ async fn serve_plane(
         admission: admission.clone(),
         senders: senders.clone(),
         projects: repositories,
+        sources: config
+            .projects
+            .iter()
+            .map(|project| (project.id().clone(), ProjectSources::of(project)))
+            .collect(),
         reads,
     };
     // Held until `run` returns, which aborts the executor and its running jobs.

@@ -1,8 +1,9 @@
 //! The work-item DAG specification, `mintswarm_core::testing::item_dag`, run against
 //! `PgItemDag`, and the Postgres store's own guarantees: the migration's keys, foreign keys and
-//! index, the cascade, every write path waiting for `JOB_QUEUE_LOCK_KEY`, the lock-free
-//! reads not waiting for it, `append_events` waiting for `WATCH_LOG_LOCK_KEY` under the
-//! queue's lock wait, and each locked transaction reporting its lock wait.
+//! index, the cascades, the `item_sources` migration's down and up, every write path waiting
+//! for `JOB_QUEUE_LOCK_KEY`, the lock-free reads not waiting for it, `append_events` waiting
+//! for `WATCH_LOG_LOCK_KEY` under the queue's lock wait, and each locked transaction reporting
+//! its lock wait.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::item_dag::sources::SourceItem;
 use mintswarm_core::item_dag::{
     ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite, LockedItems, PgItemDag,
     PullCursor, PullFilter, PullQuery, TrackedItems, TrackedItemsError,
@@ -29,7 +31,7 @@ use mintswarm_core::testing::item_dag::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{Filter, ITEM_CHANGED_KIND, PgWatchLog, WATCH_LOG_LOCK_KEY, WatchLog};
-use mintswarm_domain::ids::{PrNumber, ProjectId};
+use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId};
 use mintswarm_domain::item_dag::pull::{PullKey, PullPhase};
 use mintswarm_domain::item_dag::{Edge, EdgeKind, ItemRow, ItemState, NodeKind, RowWrite};
 use mintswarm_proto::watch::v1::{Subject, WatchEvent, WatchFilter};
@@ -206,6 +208,26 @@ async fn conflict_leaves_the_transaction_usable() {
 #[tokio::test]
 async fn dropped_transaction_leaves_nothing() {
     spec::dropped_transaction_leaves_nothing(postgres).await;
+}
+
+#[tokio::test]
+async fn sources_add_once_and_read_back() {
+    spec::sources_add_once_and_read_back(postgres).await;
+}
+
+#[tokio::test]
+async fn sources_need_a_full_row() {
+    spec::sources_need_a_full_row(postgres).await;
+}
+
+#[tokio::test]
+async fn sources_survive_a_demotion_and_go_with_the_row() {
+    spec::sources_survive_a_demotion_and_go_with_the_row(postgres).await;
+}
+
+#[tokio::test]
+async fn dropped_transaction_leaves_no_sources() {
+    spec::dropped_transaction_leaves_no_sources(postgres).await;
 }
 
 #[tokio::test]
@@ -539,6 +561,113 @@ async fn deleted_rows_take_their_edges_by_cascade() {
         .await
         .unwrap();
     assert_eq!(edges(&admin).await, (1, 0));
+}
+
+/// The migration that adds `item_sources`.
+const ITEM_SOURCES_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261228235511_item_sources.up.sql");
+const ITEM_SOURCES_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261228235511_item_sources.down.sql");
+
+/// The pairs `item_sources` holds, as `(issue, source repository, source issue)`, in order.
+async fn source_rows(admin: &Client) -> Vec<(i64, String, i64)> {
+    admin
+        .query(
+            "SELECT issue, source_repository, source_issue FROM mintswarm.item_sources \
+             ORDER BY issue, source_repository, source_issue",
+            &[],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+/// Adds the source `up/stream#<source>` to the row of `issue`, and commits.
+async fn add_source(dag: &PgItemDag, issue: u64, source: u64) -> u64 {
+    let mut tx = dag.begin().await.expect("begin");
+    let added = tx
+        .add_sources(
+            &key(issue),
+            &BTreeSet::from([SourceItem::new("up/stream", IssueNumber(source))]),
+        )
+        .await
+        .expect("an add");
+    tx.commit().await.expect("commit");
+    added
+}
+
+#[tokio::test]
+async fn item_sources_migration_reverts_and_applies_again() {
+    let (_db, dag, admin) = setup().await;
+    seed(&dag, [insert(1, [blocked_by(2)]), insert(3, [])]).await;
+    assert_eq!(add_source(&dag, 1, 7).await, 1);
+
+    admin
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL search_path TO mintswarm; {ITEM_SOURCES_DOWN} COMMIT;"
+        ))
+        .await
+        .expect("the down migration applies");
+    let table: Option<String> = admin
+        .query_one("SELECT to_regclass('mintswarm.item_sources')::text", &[])
+        .await
+        .expect("the catalogue answers")
+        .get(0);
+    assert_eq!(table, None, "the down migration drops item_sources");
+    assert_eq!(edges(&admin).await, (1, 0));
+    let nodes: i64 = admin
+        .query_one("SELECT count(*) FROM mintswarm.item_dag_nodes", &[])
+        .await
+        .expect("the test database answers")
+        .get(0);
+    assert_eq!(nodes, 3, "the node rows stay");
+
+    admin
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL search_path TO mintswarm; {ITEM_SOURCES_UP} COMMIT;"
+        ))
+        .await
+        .expect("the up migration applies over the node rows");
+    assert!(source_rows(&admin).await.is_empty());
+    assert_eq!(add_source(&dag, 3, 8).await, 1);
+    assert_eq!(source_rows(&admin).await, [(3, "up/stream".to_owned(), 8)]);
+}
+
+#[tokio::test]
+async fn deleting_a_node_row_deletes_its_sources() {
+    let (_db, dag, admin) = setup().await;
+    seed(&dag, [insert(1, []), insert(2, [])]).await;
+    add_source(&dag, 1, 7).await;
+    add_source(&dag, 2, 8).await;
+    admin
+        .execute(
+            "DELETE FROM mintswarm.item_dag_nodes \
+             WHERE project_id = $1 AND repository = 'o/r' AND issue = 1",
+            &[&PROJECT],
+        )
+        .await
+        .expect("the test database answers");
+    assert_eq!(source_rows(&admin).await, [(2, "up/stream".to_owned(), 8)]);
+}
+
+#[tokio::test]
+async fn item_sources_refuse_an_upper_case_source_repository() {
+    let (_db, dag, admin) = setup().await;
+    seed(&dag, [insert(1, [])]).await;
+    let refused = admin
+        .execute(
+            "INSERT INTO mintswarm.item_sources \
+             (project_id, repository, issue, source_repository, source_issue) \
+             VALUES ($1, 'o/r', 1, 'Up/Stream', 7)",
+            &[&PROJECT],
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "the CHECK keeps the repository lower case"
+    );
 }
 
 /// Holds the key on `admin` in an open transaction.

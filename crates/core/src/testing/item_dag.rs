@@ -45,6 +45,13 @@
 //! - [`a_link_to_no_full_row_is_invalid_and_delete_pull_reports_the_row`]
 //! - [`item_writes_report_the_pull_rows_they_link_and_unlink`]
 //!
+//! The item source cases read through a locked transaction:
+//!
+//! - [`sources_add_once_and_read_back`]
+//! - [`sources_need_a_full_row`]
+//! - [`sources_survive_a_demotion_and_go_with_the_row`]
+//! - [`dropped_transaction_leaves_no_sources`]
+//!
 //! The watch event case takes a factory that gives the store with the watch log its
 //! [`append_events`](TrackedItems::append_events) reach: the memory store made
 //! `with_watch_log`, or a Postgres watch log on the store's database.
@@ -86,6 +93,7 @@ use mintswarm_domain::item_dag::{
 use mintswarm_domain::tracker::{Assignee, Login};
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 
+use crate::item_dag::sources::SourceItem;
 use crate::item_dag::{
     ActiveItem, Bookkeeping, ItemCursor, ItemDag, ItemFilter, ItemQuery, ItemSelect, ItemWrite,
     Listed, ListedItem, ListedPull, LockedItems, Mark, NodeRef, ProjectQuery, ProjectView,
@@ -2828,4 +2836,159 @@ where
     let absent = dag.pull(&pull_key(99)).await.expect("a pull read");
     assert_eq!(absent.project, Some(project_view()));
     assert!(absent.rows.is_empty());
+}
+
+/// The source item `issue` of `repository`.
+fn source(repository: &str, issue: u64) -> SourceItem {
+    SourceItem::new(repository, IssueNumber(issue))
+}
+
+/// The source items of `key`, read in a locked transaction.
+async fn sources_of<D: ItemDag>(dag: &D, key: &ItemKey) -> BTreeSet<SourceItem> {
+    let mut tx = begin(dag).await;
+    let sources = tx.sources(key).await.expect("a sources read");
+    tx.rollback().await.expect("rollback of a read");
+    sources
+}
+
+/// `add_sources` adds the pairs a full row names and gives how many it added; a second add of
+/// the same set adds none, an overlapping one only the new pair, and each spelling of a source
+/// is held once.
+pub async fn sources_add_once_and_read_back<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(
+        &dag,
+        [insert(full_row(key(1)), []), insert(full_row(key(2)), [])],
+    )
+    .await;
+    let first = BTreeSet::from([source("up/stream", 3), source("up/stream", 4)]);
+    let mut tx = begin(&dag).await;
+    assert_eq!(tx.add_sources(&key(1), &first).await.expect("an add"), 2);
+    assert_eq!(tx.sources(&key(1)).await.expect("a read"), first);
+    tx.commit().await.expect("commit");
+    assert_eq!(sources_of(&dag, &key(1)).await, first);
+    assert!(sources_of(&dag, &key(2)).await.is_empty());
+
+    let mut tx = begin(&dag).await;
+    assert_eq!(tx.add_sources(&key(1), &first).await.expect("an add"), 0);
+    let more = BTreeSet::from([source("Up/Stream", 4), source("up/stream", 5)]);
+    assert_eq!(tx.add_sources(&key(1), &more).await.expect("an add"), 1);
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        sources_of(&dag, &key(1)).await,
+        BTreeSet::from([
+            source("up/stream", 3),
+            source("up/stream", 4),
+            source("up/stream", 5),
+        ])
+    );
+}
+
+/// `add_sources` of a key with no row is `NotFound`, and of a stub `Invalid`; neither writes
+/// anything and the transaction goes on.
+pub async fn sources_need_a_full_row<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(1)), [blocked_by(key(2))])]).await;
+    let pairs = BTreeSet::from([source("up/stream", 3)]);
+    let mut tx = begin(&dag).await;
+    assert_error(
+        tx.add_sources(&key(9), &pairs).await,
+        "not found",
+        is_not_found,
+    );
+    assert_error(tx.add_sources(&key(2), &pairs).await, "invalid", is_invalid);
+    assert_eq!(tx.add_sources(&key(1), &pairs).await.expect("an add"), 1);
+    tx.commit().await.expect("commit");
+    assert!(sources_of(&dag, &key(9)).await.is_empty());
+    assert!(sources_of(&dag, &key(2)).await.is_empty());
+    assert_eq!(sources_of(&dag, &key(1)).await, pairs);
+}
+
+/// A demoted row that an edge points at keeps its pairs as a stub. The row's deletion, as a
+/// stub no edge points at any more or by a demotion nobody points at, deletes them.
+pub async fn sources_survive_a_demotion_and_go_with_the_row<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(
+        &dag,
+        [
+            insert(full_row(key(1)), []),
+            insert(full_row(key(2)), [blocked_by(key(1))]),
+            insert(full_row(key(3)), []),
+        ],
+    )
+    .await;
+    let pairs = BTreeSet::from([source("up/stream", 7)]);
+    let mut tx = begin(&dag).await;
+    for row in [1, 3] {
+        tx.add_sources(&key(row), &pairs).await.expect("an add");
+    }
+    tx.commit().await.expect("commit");
+
+    let demote = |issue| {
+        ItemWrite::new(
+            key(issue),
+            RowWrite::Demote {
+                state: ItemState::Closed,
+            },
+            Some(RowVersion::FIRST),
+        )
+    };
+    seed(&dag, [demote(1)]).await;
+    assert_eq!(stored(&dag, &key(1)).await.item.row.depth, Depth::Stub);
+    assert_eq!(sources_of(&dag, &key(1)).await, pairs);
+
+    // #2 no longer points at the stub, so it goes, with its pairs.
+    let written = seed(
+        &dag,
+        [
+            ItemWrite::new(key(2), RowWrite::Unchanged, Some(RowVersion::FIRST))
+                .with_edges(BTreeSet::new()),
+        ],
+    )
+    .await
+    .remove(0);
+    assert_eq!(written.deleted, BTreeSet::from([key(1)]));
+    assert!(sources_of(&dag, &key(1)).await.is_empty());
+
+    // Nobody points at #3, so its demotion deletes it, with its pairs.
+    let written = seed(&dag, [demote(3)]).await.remove(0);
+    assert_eq!(written.version, None);
+    assert!(sources_of(&dag, &key(3)).await.is_empty());
+
+    // A row inserted again under the key starts with no pairs.
+    seed(&dag, [insert(full_row(key(3)), [])]).await;
+    assert!(sources_of(&dag, &key(3)).await.is_empty());
+}
+
+/// A transaction dropped without commit leaves no pairs.
+pub async fn dropped_transaction_leaves_no_sources<D, F, Fut>(make: F)
+where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    seed(&dag, [insert(full_row(key(1)), [])]).await;
+    {
+        let mut tx = begin(&dag).await;
+        tx.add_sources(&key(1), &BTreeSet::from([source("up/stream", 3)]))
+            .await
+            .expect("an add");
+    }
+    assert!(sources_of(&dag, &key(1)).await.is_empty());
 }
