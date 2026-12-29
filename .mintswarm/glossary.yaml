@@ -4713,3 +4713,29 @@ terms:
     kind: "domain"
     see: ["control plane"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "action id"
+    definition: >-
+      The id of the user action record of one write a person makes on GitHub through the plane:
+      the write's response carries it as action_id, and the write's echo names it in its action
+      reference.
+    kind: "project"
+    see: ["user action record", "echo"]
+    refs: ["docs/architecture/control-api.md#rules"]
+
+  - term: "action reference"
+    definition: >-
+      The part of a watch event that names the plane action the event echoes, by its action id;
+      it is unset when the event echoes none.
+    kind: "project"
+    see: ["echo", "action id"]
+    refs: ["api/proto/mintswarm/watch/v1/watch.proto"]
+
+  - term: "sent state"
+    definition: >-
+      How the web UI shows an action a person wrote through the plane, from the write's accepted
+      response until a watch event whose action reference names the response's action id
+      arrives.
+    kind: "project"
+    see: ["action id", "echo"]
+    refs: ["docs/architecture/authentication.md#availability", "docs/architecture/control-api.md#rules"]
