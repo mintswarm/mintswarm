@@ -43,7 +43,12 @@
 //! `organization` or `team` delivery to the envoy's path: a removal ends the sessions its
 //! organisation admitted, and every change drops the RepoRole entries it names and appends
 //! `availability.role_changed`. The drain ingests each delivery as one of the App its path
-//! names, so neither hook runs for the bee's or the keeper's path.
+//! names, so neither hook runs for the bee's or the keeper's path. With `apps.sign-in` set, its
+//! ingest also awaits the echo linking hook
+//! ([`EchoLinks::hook`](mintswarm_core::echo_links::EchoLinks::hook)), on a pool of its own,
+//! with `apps.sign-in.id`, for each routed delivery on every App path before its append: it
+//! links the delivery to the user action record of the write it echoes, or flags a created
+//! comment via the sign-in App that no record matched.
 //!
 //! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
 //! `apps.keeper.private_key` names when there are projects and [`needs_keeper`] holds or
@@ -143,6 +148,7 @@ use mintswarm_core::availability::never_confirm;
 use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners, NoAcceptedState};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
+use mintswarm_core::echo_links::EchoLinks;
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
@@ -179,11 +185,11 @@ use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
-    AuthorisationRevoked, HandOff, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK,
-    JobLogFollower, JobLogReport, LocationTrustSource, MembershipChanged, Normalised, PgWatchLog,
-    ProjectAdmission, ProjectSenders, Retention, SESSION_RECHECK_INTERVAL, Senders, SettingsMarks,
-    TrustReport, TrustSource, WatchLog, WatchService, appender, follow_head, prune_periodically,
-    settings_push, trust_loop,
+    AuthorisationRevoked, EchoLinks as EchoLinksHook, HandOff, Ingest, IngestError,
+    InstallationChanges, JOB_LOG_TICK, JobLogFollower, JobLogReport, LocationTrustSource,
+    MembershipChanged, Normalised, PgWatchLog, ProjectAdmission, ProjectSenders, Retention,
+    SESSION_RECHECK_INTERVAL, Senders, SettingsMarks, TrustReport, TrustSource, WatchLog,
+    WatchService, appender, follow_head, prune_periodically, settings_push, trust_loop,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
@@ -1114,7 +1120,9 @@ impl Drop for DevelopmentTask {
 /// each stored membership or collaborator delivery to the envoy's path, where `serve` ends the
 /// sessions of a removal and drops RepoRole entries, and the settings-push hook, given each stored
 /// `push` delivery of a project, where `serve` marks the project's trust loop for a re-read when
-/// the push moved its settings location ([`settings_pushes`]).
+/// the push moved its settings location ([`settings_pushes`]), and the echo linking hook,
+/// awaited for each routed delivery before its append, where `serve` links the delivery to the
+/// user action record of the write it echoes ([`echo_links`]).
 #[derive(Default)]
 pub struct IngestHooks {
     /// The delivery relay.
@@ -1127,6 +1135,8 @@ pub struct IngestHooks {
     pub membership_changes: Option<MembershipChanged>,
     /// The settings-push hook.
     pub settings_pushes: Option<HandOff>,
+    /// The echo linking hook.
+    pub echo_links: Option<EchoLinksHook>,
 }
 
 /// The host task over a store still opening: it races `open` against the queue's close. When
@@ -1206,12 +1216,13 @@ pub async fn host<S: WatchLog + 'static>(
         authorisation_revoked: None,
         membership_changes: None,
         settings_pushes: None,
+        echo_links: None,
     };
     host_hooked(store, senders, deliveries, api, retention, hooks, report).await
 }
 
-/// [`host`] with `hooks`: the relay, the installation, revocation and membership hooks its
-/// ingest awaits, and the settings-push hook.
+/// [`host`] with `hooks`: the relay, the installation, revocation, membership and echo linking
+/// hooks its ingest awaits, and the settings-push hook.
 async fn host_hooked<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: ProjectSenders,
@@ -1227,6 +1238,7 @@ async fn host_hooked<S: WatchLog + 'static>(
         authorisation_revoked,
         membership_changes,
         settings_pushes,
+        echo_links,
     } = hooks;
     let hand_off = relay.as_ref().map(DeliveryRelay::hand_off);
     let report = Arc::new(marking(report, relay));
@@ -1270,6 +1282,9 @@ async fn host_hooked<S: WatchLog + 'static>(
     }
     if let Some(hook) = settings_pushes {
         ingest = ingest.with_settings_pushes(hook);
+    }
+    if let Some(hook) = echo_links {
+        ingest = ingest.with_echo_links(hook);
     }
     let result = drain(
         &ingest,
@@ -1649,6 +1664,25 @@ fn membership_changes(
     let pool = plane::open_pool(database)?;
     let served = config.projects.iter().flat_map(code_repositories);
     Ok(Some(MembershipChanges::new(served).hook(pool)))
+}
+
+/// The ingest hook that links each routed delivery to the user action record of the write it
+/// echoes, with `apps.sign-in.id`, on a pool of its own over `database` that connects when the
+/// hook first runs; `None` without `apps.sign-in`, through which the plane makes no writes as a
+/// person.
+///
+/// # Errors
+///
+/// [`ServeError::Start`] when the pool settings are not valid.
+fn echo_links(
+    config: &PlaneConfig,
+    database: &plane::Config,
+) -> Result<Option<EchoLinksHook>, ServeError> {
+    let Some(app) = config.apps.get(&AppRole::SignIn) else {
+        return Ok(None);
+    };
+    let pool = plane::open_pool(database)?;
+    Ok(Some(EchoLinks::new(pool, app.id).hook()))
 }
 
 /// Where the sign-in App's client secret is kept, and the client it completes: what the edge's
@@ -2912,6 +2946,7 @@ async fn serve_plane(
     ));
     let authorisation_revoked = authorisation_revoked(&config, &secret_store, &database)?;
     let membership_changes = membership_changes(&config, &database)?;
+    let echo_links = echo_links(&config, &database)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
@@ -3280,6 +3315,7 @@ async fn serve_plane(
             authorisation_revoked,
             membership_changes,
             settings_pushes: Some(location_pushes(&marks, &reruns)),
+            echo_links,
         },
         write_report,
     ));
