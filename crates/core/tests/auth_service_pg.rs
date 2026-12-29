@@ -28,8 +28,8 @@ use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::{
     BeginLinkRequest, BeginLoginRequest, ClientKind, CompleteLinkRequest, CompleteLoginRequest,
     GetLinkRequest, GetSessionRequest, ListProvidersRequest, ListSessionsRequest, LogoutRequest,
-    LoopbackRedirect, PollDeviceLinkRequest, PollDeviceLoginRequest, RevokeSessionRequest,
-    SessionGrant, UnlinkRequest,
+    LoopbackRedirect, PollDeviceLinkRequest, PollDeviceLoginRequest, ProviderKind as WireKind,
+    RevokeSessionRequest, SessionGrant, UnlinkRequest,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types;
@@ -441,6 +441,12 @@ async fn the_login_rpcs_answer_without_a_session() {
         .map(|provider| provider.id.as_str())
         .collect();
     assert_eq!(ids, [SHORT_IDLE, SHORT_LIFE, TOKEN]);
+    assert!(
+        providers
+            .iter()
+            .all(|provider| provider.kind == WireKind::Token as i32),
+        "every token provider is listed with the token kind: {providers:?}"
+    );
 
     let begun = world
         .service
