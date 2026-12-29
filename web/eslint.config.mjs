@@ -16,7 +16,7 @@ const extraUrl = pathToFileURL(extraPath).href;
 const extra = existsSync(extraPath) ? (await import(extraUrl)).default : [];
 
 export default defineConfig(
-  globalIgnores(["dist/", "coverage/"]),
+  globalIgnores(["dist/", "coverage/", "apps/ui/fixtures/"]),
   js.configs.recommended,
   tseslint.configs.strictTypeChecked,
   tseslint.configs.stylisticTypeChecked,
@@ -41,6 +41,13 @@ export default defineConfig(
         ...["window", "globalThis"].flatMap((object) =>
           STORES.map((property) => ({ object, property, message: SESSION_MESSAGE })),
         ),
+      ],
+      // `cookie` on any object, however `document` is reached: `window.document.cookie`,
+      // `globalThis.document.cookie`, `document["cookie"]`.
+      "no-restricted-syntax": [
+        "error",
+        { selector: "MemberExpression[property.name='cookie']", message: SESSION_MESSAGE },
+        { selector: "MemberExpression[property.value='cookie']", message: SESSION_MESSAGE },
       ],
     },
   },
