@@ -789,6 +789,111 @@
       },
       "span_id": "37918123b9c931f3",
       "fact_id": "268d6ba74b68df8b8f522dc797992a98"
+    },
+    {
+      "fact": {
+        "kind": "dispatch",
+        "item": {
+          "mintswarm.item.tracker": "github.com",
+          "mintswarm.item.repository": "mintswarm/mintswarm",
+          "mintswarm.item.number": 412,
+          "mintswarm.item.kind": "implementation",
+          "mintswarm.item.components": [
+            "domain",
+            "api"
+          ]
+        },
+        "time": 1764151300000000000,
+        "concerns": {
+          "span": "stage_run",
+          "local": [
+            "agent-a1b2"
+          ]
+        },
+        "attributes": {
+          "mintswarm.provenance": "live",
+          "mintswarm.provenance.source": "plane",
+          "mintswarm.dispatch.reason": "ready"
+        }
+      },
+      "span_id": "a2d27391a4fc291f",
+      "fact_id": "8c667daeb96958c6977ab56b93de8afe"
+    },
+    {
+      "fact": {
+        "kind": "error",
+        "item": {
+          "mintswarm.item.tracker": "github.com",
+          "mintswarm.item.repository": "mintswarm/mintswarm",
+          "mintswarm.item.number": 412,
+          "mintswarm.item.kind": "implementation",
+          "mintswarm.item.components": [
+            "domain",
+            "api"
+          ]
+        },
+        "time": 1764151310000000000,
+        "attributes": {
+          "mintswarm.provenance": "live",
+          "mintswarm.provenance.source": "plane",
+          "mintswarm.error.class": "tracker_write_failed"
+        }
+      },
+      "span_id": "37918123b9c931f3",
+      "fact_id": "4949e814d3b4cf446c64652e82fff781"
+    },
+    {
+      "fact": {
+        "kind": "retry",
+        "item": {
+          "mintswarm.item.tracker": "github.com",
+          "mintswarm.item.repository": "mintswarm/mintswarm",
+          "mintswarm.item.number": 412,
+          "mintswarm.item.kind": "implementation",
+          "mintswarm.item.components": [
+            "domain",
+            "api"
+          ]
+        },
+        "time": 1764151320000000000,
+        "concerns": {
+          "span": "stage_run",
+          "local": [
+            "agent-a1b2"
+          ]
+        },
+        "attributes": {
+          "mintswarm.provenance": "live",
+          "mintswarm.provenance.source": "plane",
+          "mintswarm.retry.attempt": 2
+        }
+      },
+      "span_id": "a2d27391a4fc291f",
+      "fact_id": "7d17b37ecca8e9f521a3d5de469176af"
+    },
+    {
+      "fact": {
+        "kind": "rate_limited",
+        "item": {
+          "mintswarm.item.tracker": "github.com",
+          "mintswarm.item.repository": "mintswarm/mintswarm",
+          "mintswarm.item.number": 412,
+          "mintswarm.item.kind": "implementation",
+          "mintswarm.item.components": [
+            "domain",
+            "api"
+          ]
+        },
+        "time": 1764151330000000000,
+        "attributes": {
+          "mintswarm.provenance": "live",
+          "mintswarm.provenance.source": "plane",
+          "mintswarm.rate_limit.limit": "github.core",
+          "mintswarm.rate_limit.reset": 1764154800000000000
+        }
+      },
+      "span_id": "37918123b9c931f3",
+      "fact_id": "819514e31f8f9cb1a476f7f268879ee6"
     }
   ]
 }
