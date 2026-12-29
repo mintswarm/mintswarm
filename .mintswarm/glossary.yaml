@@ -4639,3 +4639,29 @@ terms:
     kind: "domain"
     see: ["pre-session"]
     refs: ["docs/architecture/authentication.md#the-http-edge"]
+
+  - term: "HTTP edge"
+    definition: >-
+      The control plane's hand-written browser routes under /auth/ on its listen address, which
+      start and complete a browser sign-in, link or fresh sign-in, poll the web device fallback,
+      and log out, setting and clearing the session and pre-session cookies.
+    kind: "project"
+    see: ["public origin", "pre-session", "session cookie"]
+    refs: ["docs/architecture/authentication.md#the-http-edge"]
+
+  - term: "session cookie"
+    definition: >-
+      The HttpOnly cookie in which a browser holds its mintswarm session token, set only by the
+      HTTP edge and turned into a Bearer authorisation by the API listener; web code never reads
+      it.
+    kind: "project"
+    see: ["mintswarm session", "HTTP edge", "API listener", "CSRF header"]
+    refs: ["docs/architecture/authentication.md#the-http-edge"]
+
+  - term: "CSRF header"
+    definition: >-
+      The x-mintswarm-csrf request header, of any value, that every state-changing request
+      carrying the session cookie must send, since a cross-site form cannot.
+    kind: "project"
+    see: ["session cookie", "HTTP edge"]
+    refs: ["docs/architecture/authentication.md#the-http-edge"]
