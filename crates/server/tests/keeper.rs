@@ -21,8 +21,10 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::LocationReader;
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError, KeeperLocations};
+use mintswarm_core::keeper_client::{KeeperError, KeeperLocations};
 use mintswarm_core::mint::MintSource;
+use mintswarm_core::tracker::handles::keeper_client_from_config;
+use mintswarm_core::tracker::sources::RecordSources;
 use mintswarm_domain::hosting::{Host, RepoReadError};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::project::Location;
@@ -617,13 +619,15 @@ async fn the_reader_returns_the_file_at_the_given_commit() {
     server.reply(404, not_found);
     server.reply(404, not_found);
 
-    let keeper = KeeperClient::new(
+    let keeper = keeper_client_from_config(
         "octo",
         "widgets",
         &source(&home, &server, 1),
         |_: &str| None::<OsString>,
         home.key_env(),
+        &RecordSources::default(),
     )
+    .await
     .expect("the keeper client");
     let path = RepoPath(b"Cargo.toml".to_vec());
     let [a, b, c, d] = [A, B, C, D].map(|rev| RevId(rev.to_owned()));
@@ -892,13 +896,15 @@ async fn the_keeper_lists_the_files_under_a_directory_at_a_commit() {
     server.reply(404, r#"{"message": "Not Found"}"#);
     server.reply(404, r#"{"message": "Not Found"}"#);
 
-    let keeper = KeeperClient::new(
+    let keeper = keeper_client_from_config(
         "octo",
         "widgets",
         &source(&home, &server, 1),
         |_: &str| None::<OsString>,
         home.key_env(),
+        &RecordSources::default(),
     )
+    .await
     .expect("the keeper client");
     let location = |repository: &str| Location {
         host: Host::Github,

@@ -38,6 +38,7 @@ use mintswarm_core::mint::MintSource;
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_server::land::{self, FAILED, REFUSED};
+use mintswarm_server::records::RecordArgs;
 use support::{
     BEE_SLUG, Home, KEEPER_APP_ID, KEEPER_SLUG, assert_no_leak, binary, pem_body, private_key,
     script_mint, temp_dir, windows,
@@ -135,10 +136,15 @@ fn setup_file_named(home: &Home, name: &str, extra: &str) -> PathBuf {
 }
 
 fn request(home: &Home, repository: &Repository) -> land::Request {
+    let setup = setup_file(home);
     land::Request {
         pr: PR,
         repo: REPO.to_owned(),
-        setup: setup_file(home),
+        records: RecordArgs {
+            config: None,
+            project_setup: Some(setup.clone()),
+        },
+        setup,
         base: repository.first.clone(),
         sha: SHA.to_owned(),
         issue: Some(PR),

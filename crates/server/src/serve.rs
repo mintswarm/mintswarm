@@ -161,6 +161,7 @@ use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
+use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::watch::{
     AuthorisationRevoked, GitHubTrustSource, Ingest, IngestError, InstallationChanges,
     JOB_LOG_TICK, JobLogFollower, JobLogReport, MembershipChanged, PgWatchLog, ProjectAdmission,
@@ -197,8 +198,8 @@ use tonic::service::Routes;
 use crate::auth_edge::{self, Edge};
 use crate::control_api;
 use crate::state_sync::{
-    DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain, Tables,
-    Tracked, load_projects_after,
+    DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, ProjectSources, RELAY_CAPACITY,
+    RelayDrain, Tables, Tracked, load_projects_after,
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
@@ -1995,6 +1996,22 @@ pub(crate) fn tracked(project: &ProjectRecord, repository: String) -> Option<Tra
     })
 }
 
+/// The sources of each of `projects`, as its record names them, resolved through `parents`: the
+/// resolved sources, or why they could not be resolved.
+pub(crate) async fn project_sources(
+    projects: &[ProjectRecord],
+    parents: &impl RepositoryParents,
+) -> ProjectSources {
+    let mut sources = ProjectSources::new();
+    for project in projects {
+        let resolved = resolve(&RecordSources::of_record(project), parents)
+            .await
+            .map_err(|error| chain(&error));
+        sources.insert(project.id().clone(), resolved);
+    }
+    sources
+}
+
 /// `project`'s code repositories hosted on GitHub, the `repository` of each of
 /// [`ProjectRecord::repositories`] on [`Host::Github`], `owner/name`, in the order given.
 pub(crate) fn code_repositories(project: &ProjectRecord) -> Vec<String> {
@@ -2061,6 +2078,8 @@ pub struct StateSyncSetup {
     pub admission: ProjectAdmission,
     /// The repository each project tracks and its work branch.
     pub repositories: HashMap<ProjectId, Tracked>,
+    /// Each project's sources, resolved at start with the keeper's token client.
+    pub sources: ProjectSources,
     /// `approvals.since` of the plane's settings.
     pub commands_since: Option<String>,
     /// The keeper; `None` when `serve` serves no project with a code repository and could not
@@ -2371,6 +2390,7 @@ fn start_state_sync(
             queue: queue.clone(),
             admission: setup.admission,
             repositories: setup.repositories,
+            sources: setup.sources,
             commands_since: setup.commands_since,
             tables: setup.tables,
             relay: setup.relay,
@@ -2692,8 +2712,24 @@ async fn serve_plane(
             tracked_repository(project).map(|repository| (project.id().clone(), repository))
         })
         .collect();
+    // Each project's sources, resolved once at start with the keeper's token client: parents are
+    // read only for a project that names a source tracker, and a project whose read fails is
+    // left off until serve starts again.
+    let sources = match &keeper {
+        Some(keeper) => {
+            let parents = TokenParents::new(
+                Arc::clone(&keeper.tokens),
+                &config.github.api,
+                RetryPolicy::default(),
+                keeper.bot.clone(),
+            );
+            project_sources(&config.projects, &parents).await
+        }
+        None => ProjectSources::new(),
+    };
     // The keeper files submitted tickets in each project's tracked repository; without the
-    // keeper every filer is none, and a submit is `TRACKER_FAILED`.
+    // keeper every filer is none, and a submit is `TRACKER_FAILED`, as it is for a project whose
+    // sources could not be resolved.
     let filers = KeeperFilers::new(
         &config.github.api,
         RetryPolicy::default(),
@@ -2708,6 +2744,12 @@ async fn serve_plane(
             keeper.app_id,
             keeper.bot.clone(),
             keeper.bees.clone(),
+            sources
+                .iter()
+                .filter_map(|(project, resolved)| {
+                    Some((project.clone(), resolved.as_ref().ok()?.clone()))
+                })
+                .collect(),
         ),
         None => filers,
     };
@@ -2726,6 +2768,7 @@ async fn serve_plane(
         loaded: loaded_ids,
         admission: admission.clone(),
         repositories: tracked,
+        sources,
         commands_since: config.approvals.since.clone(),
         keeper: keeper.clone(),
         self_logins,
@@ -3830,6 +3873,7 @@ projects:
             loaded: tokio::sync::mpsc::unbounded_channel().1,
             admission: mintswarm_core::watch::ProjectAdmission::default(),
             repositories: std::collections::HashMap::new(),
+            sources: std::collections::HashMap::new(),
             commands_since: None,
             keeper: None,
             self_logins: Vec::new(),

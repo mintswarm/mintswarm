@@ -26,7 +26,7 @@ use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_server::{pr, review, workflow_runs};
 use serde_json::{Value, json};
-use support::{Home, KEEPER_SLUG, script_mint};
+use support::{Home, KEEPER_SLUG, script_mint, tracking_records};
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
 const REPO: &str = "acme/widgets";
@@ -324,6 +324,7 @@ async fn post_review(
         review: review_file,
         body_file,
         lines: Some(lines_file),
+        records: tracking_records(home.path(), REPO),
     };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let code = review::run(
@@ -523,6 +524,7 @@ async fn run_state(home: &Home, server: &Responder, action: pr::Action) -> (u8, 
     let request = pr::Request {
         repo: REPO.to_owned(),
         pr: 7,
+        records: tracking_records(home.path(), REPO),
     };
     let mut stderr = Vec::new();
     let code = pr::run_state(
@@ -578,6 +580,7 @@ async fn approve(home: &Home, server: &Responder, head: &str) -> (u8, String, St
         repo: REPO.to_owned(),
         pr: 7,
         head: head.to_owned(),
+        records: tracking_records(home.path(), REPO),
     };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let code = workflow_runs::run(

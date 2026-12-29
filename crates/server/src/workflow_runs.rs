@@ -8,11 +8,12 @@
 use std::ffi::OsString;
 use std::io::Write;
 
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::ids::RevId;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, is_commit_id};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached.
@@ -33,6 +34,8 @@ pub struct Request {
     pub pr: u64,
     /// The head whose waiting runs are approved, a full commit id.
     pub head: String,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `workflow-runs approve` did not finish.
@@ -43,6 +46,8 @@ enum CommandError {
     #[error("--head must be a full commit id, not '{0}'")]
     Head(String),
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error("the approved runs could not be written to stdout")]
     Write,
@@ -51,7 +56,7 @@ enum CommandError {
 impl CommandError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Repo(_) | Self::Head(_) => REFUSED,
+            Self::Repo(_) | Self::Records(_) | Self::Head(_) => REFUSED,
             Self::Keeper(error) if error.before_request() => REFUSED,
             Self::Keeper(_) | Self::Write => FAILED,
         }
@@ -93,7 +98,11 @@ async fn approve(
     if !is_commit_id(&request.head) {
         return Err(CommandError::Head(request.head.clone()));
     }
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<CommandError>)?;
     let approved = keeper
         .approve_workflow_runs(&RevId(request.head.clone()))
         .await?;

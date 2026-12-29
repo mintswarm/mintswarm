@@ -318,6 +318,55 @@ pub fn put_project_setup(dir: &Path, repo: &str, named: Named) -> PathBuf {
     path
 }
 
+/// Writes a project setup file `project-setup.yaml` under `dir` whose decision tracker is the
+/// tracking tracker `tracking`, with the code repositories `code` and a source tracker for each
+/// of `sources`, sending its work to `tracking`, and its locations and memories on `tracking`,
+/// and gives its path.
+pub fn put_project_setup_with(
+    dir: &Path,
+    tracking: &str,
+    code: &[&str],
+    sources: &[&str],
+) -> PathBuf {
+    let repositories: String = code
+        .iter()
+        .enumerate()
+        .map(|(n, repo)| format!("  - {{ repo_key: code{n}, repo: {repo}, work_branch: main }}\n"))
+        .collect();
+    let source_trackers: String = sources
+        .iter()
+        .enumerate()
+        .map(|(n, repo)| {
+            format!("  - {{ tracker_key: source{n}, repo: {repo}, role: source, target: own }}\n")
+        })
+        .collect();
+    let text = format!(
+        "project: widgets\n\
+         repositories:\n{repositories}\
+         trackers:\n  - {{ tracker_key: own, repo: {tracking} }}\n{source_trackers}\
+         locations:\n  definitions: {{ repo: {tracking}, ref: main, path: .mintswarm }}\n  \
+         settings: {{ repo: {tracking}, ref: main, path: .mintswarm }}\n\
+         memories: {{ backend: github-branch, repo: {tracking}, branch: mintswarm-memories }}\n\
+         decision_tracker: own\n"
+    );
+    std::fs::create_dir_all(dir).expect("cannot make the setup's directory");
+    let path = dir.join("project-setup.yaml");
+    std::fs::write(&path, text).expect("cannot write the project setup");
+    path
+}
+
+/// The record options of a project setup file under `dir/records` naming `repo` as its
+/// tracking tracker and code repository, with no source: the records a command on `repo` is
+/// resolved against when the test is not about them.
+pub fn tracking_records(dir: &Path, repo: &str) -> mintswarm_server::records::RecordArgs {
+    let records = dir.join("records");
+    std::fs::create_dir_all(&records).expect("cannot make the records directory");
+    mintswarm_server::records::RecordArgs {
+        config: None,
+        project_setup: Some(put_project_setup(&records, repo, Named::Tracking)),
+    }
+}
+
 /// Writes a plane config `mintswarm.yaml` under `dir`, whose one project names `repo` as its
 /// tracking tracker and code repository and whose database is at `url`, and gives its path.
 pub fn put_plane_config(dir: &Path, repo: &str, url: &str) -> PathBuf {

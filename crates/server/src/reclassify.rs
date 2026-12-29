@@ -25,7 +25,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use mintswarm_config::{ProjectConfigError, load_project_setup};
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::keeper_client::KeeperError;
 use mintswarm_core::mint::MintSource;
 use mintswarm_core::reclassify::{
     self, ReclassifyError, SplitError, check_parent, mapping_kinds, report,
@@ -35,6 +35,7 @@ use mintswarm_domain::ids::{IssueNumber, RevId};
 use mintswarm_domain::project::{ProjectRecord, ProjectRecordError};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, is_commit_id};
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached, or of an unusable input.
@@ -57,6 +58,8 @@ pub struct Common {
     pub base: String,
     /// The issue number.
     pub issue: u64,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// What is asked for, as given on the command line.
@@ -109,6 +112,8 @@ enum CommandError {
         source: ProjectRecordError,
     },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error(transparent)]
     Reclassify(#[from] ReclassifyError),
@@ -120,6 +125,7 @@ impl CommandError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Repo(_)
+            | Self::Records(_)
             | Self::Base(_)
             | Self::ReadAnalysis { .. }
             | Self::Split(_)
@@ -244,7 +250,11 @@ async fn act(
         Request::CheckParent(_) => None,
     };
     let record = record(&common.setup)?;
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = common
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<CommandError>)?;
     let kinds = mapping_kinds(&keeper, &record, &common.repo, &base).await?;
     match split {
         Some((split, url)) => {

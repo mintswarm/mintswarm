@@ -23,10 +23,12 @@ use mintswarm_core::state_sync::queue::{Entry, Evaluator};
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::handles::{TrackerHandles, TrackingError};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::AdmissionSettings;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, RevId, TrackerKey};
 use mintswarm_domain::project::TrackerRole;
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::test_fixtures::responder::Responder;
@@ -104,6 +106,7 @@ fn settings() -> Settings {
         state: state(),
         actions: ActionTable::default(),
         commands_since: None,
+        sources: Default::default(),
     }
 }
 
@@ -119,6 +122,7 @@ async fn every_listed_path_refuses_a_source_tracker_and_sends_nothing() {
         &[Login(BEE.to_owned())],
         REPOSITORY,
         &admission(),
+        &ResolvedSources::fixture(SourceRefs::empty()),
     )
     .expect("the tracker is built");
     let key = TrackerKey::new(SOURCE).expect("a tracker key");

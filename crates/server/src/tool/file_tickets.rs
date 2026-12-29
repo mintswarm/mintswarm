@@ -35,7 +35,7 @@ use mintswarm_core::file_tickets::{
     AddedLink, FileTickets, FileTicketsError, Filed, approved_decomposition,
     component_label_pattern, file_tickets,
 };
-use mintswarm_core::keeper_client::{KeeperClient, KeeperError, KeeperLocations};
+use mintswarm_core::keeper_client::{KeeperError, KeeperLocations};
 use mintswarm_core::mint::MintSource;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, RevId};
@@ -44,6 +44,7 @@ use mintswarm_domain::tracker::Issues;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, is_commit_id};
 use serde_json::json;
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached, or of an unusable input.
@@ -72,6 +73,8 @@ pub struct Request {
     pub record_url: String,
     /// The decomposition artefact's number, needed for a record that binds only its digest.
     pub artefact: Option<u64>,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `tool file-tickets` did not finish.
@@ -119,6 +122,8 @@ enum CommandError {
     #[error("#{issue} has no comment {id}, the approval record")]
     NoRecord { issue: u64, id: u64 },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperError),
     #[error(transparent)]
     Filing(#[from] FileTicketsError<KeeperError>),
@@ -132,6 +137,7 @@ impl CommandError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Repo(_)
+            | Self::Records(_)
             | Self::Base(_)
             | Self::RecordUrl { .. }
             | Self::ReadSetup { .. }
@@ -259,7 +265,11 @@ where
     let base = RevId(request.base.clone());
     let parent = IssueNumber(request.issue);
     let record = project_record(&request.setup)?;
-    let keeper = KeeperClient::new(owner, repo, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_client(owner, repo, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<CommandError>)?;
     let key = record
         .repositories()
         .iter()

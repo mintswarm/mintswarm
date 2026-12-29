@@ -41,6 +41,7 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::tracker::handles::TrackingError;
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
     AdmissionSettings, AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission,
     ProjectSenders, Pruned, Retention, Senders, StoreFailure, TrustError, TrustSource,
@@ -49,6 +50,7 @@ use mintswarm_core::watch::{
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, TrackerKey};
 use mintswarm_domain::project::{Tracker, TrackerRole};
+use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
@@ -184,6 +186,7 @@ impl ProjectBuilder for FakeBuilder {
         &self,
         repository: &str,
         _: &AdmissionSettings,
+        _: &ResolvedSources,
     ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
         if self.fail || self.failing.as_deref() == Some(repository) {
             return Err("the tracker cannot be built".to_owned());
@@ -224,6 +227,8 @@ struct World {
     trackers: Vec<Tracker>,
     /// The repository whose build alone fails, when one does.
     failing_build: Option<String>,
+    /// The project's sources as serve resolved them.
+    sources: Result<ResolvedSources, String>,
     lines: Lines,
     reports: Reports,
     // Held for the world's life: dropping them stops the tasks.
@@ -294,6 +299,7 @@ async fn world() -> World {
         fail_build: false,
         trackers: record(PROJECT, &[(REPO, "main")], REPO).trackers().to_vec(),
         failing_build: None,
+        sources: Ok(ResolvedSources::fixture(SourceRefs::empty())),
         lines: Lines::default(),
         reports,
         tasks: vec![drained],
@@ -331,6 +337,7 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
+            sources: HashMap::from([(project(), self.sources.clone())]),
             repositories: HashMap::from([(
                 project(),
                 Tracked {
@@ -1313,6 +1320,26 @@ async fn a_project_whose_builder_fails_is_not_swept_and_its_mark_clears() {
     .await;
     assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 0);
     assert_eq!(world.state_sync_reports(), [(PROJECT.to_owned(), "off")]);
+}
+
+#[tokio::test]
+async fn a_project_whose_sources_failed_gets_a_sources_off_line_and_no_build() {
+    let mut world = world().await;
+    world.sources = Err("the parent of octo/code could not be read".to_owned());
+    world.load().await;
+    assert_eq!(
+        world.state_sync_reports(),
+        [(PROJECT.to_owned(), "sources_off")]
+    );
+    let hand_off = world.tables.hand_offs.get(&project());
+    assert!(
+        hand_off.is_some_and(|hand_off| !hand_off.evaluates()),
+        "a reconcile-only hand-off is loaded"
+    );
+    assert!(world.tables.evaluators.get(&project()).is_none());
+    assert!(world.tables.sweeps.get(&project()).is_none());
+    assert!(world.tables.effects.get(&project()).is_none());
+    assert_eq!(world.jobs("JOB_KIND_SWEEP").await, 0);
 }
 
 /// `config` as a libpq key-value connection string.

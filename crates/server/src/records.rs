@@ -1,6 +1,6 @@
-//! The record options the keeper's `assign`, `release` and `comment` take, shared for any
-//! keeper command that writes: `--config` or `--project-setup`, exactly one of them, give the
-//! project records a command resolves its `--repo` against before anything is sent.
+//! The record options every keeper command takes: `--config` or `--project-setup`, exactly one
+//! of them, give the project records a command resolves its `--repo` against before anything is
+//! sent.
 //!
 //! - `--config PATH` reads the `projects` of the plane's `mintswarm.yaml` at PATH, and the
 //!   trackers the store at its `database` holds in `project_trackers`; a store that cannot be
@@ -14,21 +14,31 @@
 //! store name one locator with different roles, it is read as a source. A repository the
 //! records name only as a code repository is written as one, and any other repository is
 //! refused. Every error here is a refusal before GitHub is reached.
+//!
+//! The handle is built from the matched project's [`RecordSources`], its sources and code
+//! repositories, which the registry's builders resolve, so every text the handle writes is
+//! neutralised for that project.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Args;
 use mintswarm_config::{load_plane_config, load_project_setup};
+use mintswarm_core::keeper::land::{self, KeeperIssueTracker, KeeperTracker, KeeperTrackerError};
+use mintswarm_core::keeper_client::{KeeperClient, KeeperError};
+use mintswarm_core::mint::MintSource;
 use mintswarm_core::plane::{DatabaseConfigError, database_config};
 use mintswarm_core::projects::{StoredTrackersError, stored_trackers};
-use mintswarm_core::tracker::handles::{TrackerHandles, TrackingError};
+use mintswarm_core::tracker::handles::{self, TrackerHandles, TrackingError};
+use mintswarm_core::tracker::sources::RecordSources;
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{ProjectId, TrackerKey};
 use mintswarm_domain::project::{ProjectRecord, ProjectRecordError, TrackerRole};
 use mintswarm_domain::tracker::SourceWriteRefused;
+use mintswarm_github::{KeyStoreEnv, KeyStoreError};
 
 /// The record options: where the project records come from.
 #[derive(Clone, Debug, Default, Args)]
@@ -114,6 +124,17 @@ pub enum HandleError<E> {
     Build(E),
 }
 
+impl<E> HandleError<E> {
+    /// The error as a command's own: a refusal through `From<RecordError>`, a build failure
+    /// through `From<E>`.
+    pub fn into_command<C: From<RecordError> + From<E>>(self) -> C {
+        match self {
+            Self::Record(error) => error.into(),
+            Self::Build(error) => error.into(),
+        }
+    }
+}
+
 /// One tracker as the records name it.
 #[derive(Clone, Debug)]
 struct Named {
@@ -169,6 +190,67 @@ impl RecordArgs {
     }
 }
 
+impl RecordArgs {
+    /// The keeper's client for `owner/name` on GitHub at `source`, once the records the options
+    /// name resolve the repository: built by the registry's
+    /// [`keeper_client_from_config`](handles::keeper_client_from_config) with the matched
+    /// project's sources, `lookup` reading the environment and `key_env` the key store's.
+    pub async fn keeper_client(
+        &self,
+        owner: &str,
+        name: &str,
+        source: &MintSource,
+        lookup: impl Fn(&str) -> Option<OsString>,
+        key_env: Result<KeyStoreEnv, KeyStoreError>,
+    ) -> Result<KeeperClient, HandleError<KeeperError>> {
+        let records = self.load(&lookup).await.map_err(HandleError::Record)?;
+        records
+            .keeper_handle(&format!("{owner}/{name}"), |sources| async move {
+                handles::keeper_client_from_config(owner, name, source, lookup, key_env, &sources)
+                    .await
+            })
+            .await
+    }
+
+    /// The keeper's tracker for `owner/name` on GitHub at `source`, as [`land::keeper_tracker`]
+    /// builds it, once the records the options name resolve the repository, with the matched
+    /// project's sources.
+    pub async fn keeper_tracker(
+        &self,
+        owner: &str,
+        name: &str,
+        source: &MintSource,
+        lookup: impl Fn(&str) -> Option<OsString>,
+        key_env: Result<KeyStoreEnv, KeyStoreError>,
+    ) -> Result<KeeperTracker, HandleError<KeeperTrackerError>> {
+        let records = self.load(&lookup).await.map_err(HandleError::Record)?;
+        records
+            .keeper_handle(&format!("{owner}/{name}"), |sources| async move {
+                land::keeper_tracker(owner, name, source, lookup, key_env, &sources).await
+            })
+            .await
+    }
+
+    /// The keeper's issue tracker for `owner/name` on GitHub at `source`, as
+    /// [`land::keeper_issue_tracker`] builds it, once the records the options name resolve the
+    /// repository, with the matched project's sources.
+    pub async fn keeper_issue_tracker(
+        &self,
+        owner: &str,
+        name: &str,
+        source: &MintSource,
+        lookup: impl Fn(&str) -> Option<OsString>,
+        key_env: Result<KeyStoreEnv, KeyStoreError>,
+    ) -> Result<KeeperIssueTracker, HandleError<KeeperTrackerError>> {
+        let records = self.load(&lookup).await.map_err(HandleError::Record)?;
+        records
+            .keeper_handle(&format!("{owner}/{name}"), |sources| async move {
+                land::keeper_issue_tracker(owner, name, source, lookup, key_env, &sources).await
+            })
+            .await
+    }
+}
+
 impl Records {
     /// The records of `projects`, with no stored trackers.
     pub fn of(projects: Vec<ProjectRecord>) -> Self {
@@ -187,18 +269,25 @@ impl Records {
         Self { projects, trackers }
     }
 
-    /// The write handle for the GitHub repository `repo` (`owner/name`), which `build` makes.
+    /// The write handle for the GitHub repository `repo` (`owner/name`), which `build` makes
+    /// from the matched project's [`RecordSources`].
     ///
     /// A repository a tracker's locator names, in any case, is resolved through that project's
     /// [`TrackerHandles::tracking`] by the tracker's key: a source tracker's is refused with
     /// [`SourceWriteRefused`], and is never built. A locator named both as a source and as a
     /// tracking tracker is a source. A repository named only as a code repository is built as
-    /// one, and any other repository is refused.
-    pub fn keeper_handle<T, E>(
+    /// one of the first project that names it, and any other repository is refused. The sources
+    /// `build` is given are the project's GitHub trackers the same rule reads as sources, and its
+    /// record's GitHub code repositories.
+    pub async fn keeper_handle<T, E, F, Fut>(
         &self,
         repo: &str,
-        build: impl FnOnce() -> Result<T, E>,
-    ) -> Result<Arc<T>, HandleError<E>> {
+        build: F,
+    ) -> Result<T, HandleError<E>>
+    where
+        F: FnOnce(RecordSources) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
         let at =
             |named: &&Named| named.kind == Host::Github && named.locator.eq_ignore_ascii_case(repo);
         let matched: Vec<&Named> = self.trackers.iter().filter(at).collect();
@@ -207,18 +296,12 @@ impl Records {
             .find(|named| named.role == TrackerRole::Source)
             .or_else(|| matched.first())
         else {
-            return if self.names_code_repository(repo) {
-                build().map(Arc::new).map_err(HandleError::Build)
-            } else {
-                Err(HandleError::Record(RecordError::Unnamed(repo.to_owned())))
+            return match self.code_repository_project(repo) {
+                Some(project) => build(self.sources_of(project))
+                    .await
+                    .map_err(HandleError::Build),
+                None => Err(HandleError::Record(RecordError::Unnamed(repo.to_owned()))),
             };
-        };
-        let is_source = |named: &Named| {
-            self.trackers.iter().any(|other| {
-                other.role == TrackerRole::Source
-                    && other.kind == named.kind
-                    && other.locator.eq_ignore_ascii_case(&named.locator)
-            })
         };
         let mut roles: BTreeMap<TrackerKey, TrackerRole> = BTreeMap::new();
         for named in self
@@ -226,7 +309,7 @@ impl Records {
             .iter()
             .filter(|named| named.project == first.project)
         {
-            let role = if is_source(named) {
+            let role = if self.is_source(named) {
                 TrackerRole::Source
             } else {
                 TrackerRole::Tracking
@@ -241,27 +324,62 @@ impl Records {
                 .or_insert(role);
         }
         let key = &first.key;
-        let handle = match roles.get(key) {
-            Some(TrackerRole::Tracking) => Some(Arc::new(build().map_err(HandleError::Build)?)),
-            _ => None,
-        };
+        // The registry decides before anything is built: only a tracking tracker's key gives a
+        // handle, which is then built.
         let handles = TrackerHandles::new(roles.into_iter().map(|(entry, role)| {
-            let built = if &entry == key { handle.clone() } else { None };
+            let built = (&entry == key && role == TrackerRole::Tracking).then(|| Arc::new(()));
             (entry, role, built)
         }));
         handles
             .tracking(key)
-            .map_err(|error| HandleError::Record(error.into()))
+            .map_err(|error| HandleError::Record(error.into()))?;
+        build(self.sources_of(&first.project))
+            .await
+            .map_err(HandleError::Build)
     }
 
-    /// Whether a record names `repo` among its GitHub code repositories, in any case.
-    fn names_code_repository(&self, repo: &str) -> bool {
-        self.projects.iter().any(|project| {
-            project
-                .repositories()
-                .iter()
-                .any(|code| code.host == Host::Github && code.repository.eq_ignore_ascii_case(repo))
+    /// Whether `named` is read as a source: some tracker of the records at its locator, in any
+    /// case, is one.
+    fn is_source(&self, named: &Named) -> bool {
+        self.trackers.iter().any(|other| {
+            other.role == TrackerRole::Source
+                && other.kind == named.kind
+                && other.locator.eq_ignore_ascii_case(&named.locator)
         })
+    }
+
+    /// The sources of `project`: the locators of its GitHub trackers read as sources, and its
+    /// record's GitHub code repositories.
+    fn sources_of(&self, project: &ProjectId) -> RecordSources {
+        let sources = self
+            .trackers
+            .iter()
+            .filter(|named| {
+                &named.project == project && named.kind == Host::Github && self.is_source(named)
+            })
+            .map(|named| named.locator.clone());
+        let code = self
+            .projects
+            .iter()
+            .filter(|record| record.id() == project)
+            .flat_map(|record| record.repositories())
+            .filter(|code| code.host == Host::Github)
+            .map(|code| code.repository.clone())
+            .collect();
+        RecordSources::new(Vec::new(), code).with_sources(sources)
+    }
+
+    /// The first project whose record names `repo` among its GitHub code repositories, in any
+    /// case.
+    fn code_repository_project(&self, repo: &str) -> Option<&ProjectId> {
+        self.projects
+            .iter()
+            .find(|project| {
+                project.repositories().iter().any(|code| {
+                    code.host == Host::Github && code.repository.eq_ignore_ascii_case(repo)
+                })
+            })
+            .map(ProjectRecord::id)
     }
 }
 
@@ -295,6 +413,8 @@ mod tests {
     use mintswarm_domain::ids::{ProjectId, TrackerKey};
     use mintswarm_domain::project::{ProjectRecord, TrackerRole};
 
+    use mintswarm_core::tracker::sources::RecordSources;
+
     use super::{HandleError, Named, RecordError, Records};
 
     /// A record of `widgets` with the code repository `octo/code` and the tracking tracker
@@ -303,33 +423,90 @@ mod tests {
         record("widgets", &[("octo/code", "main")], "octo/widgets")
     }
 
-    fn built(records: &Records, repo: &str) -> Result<String, String> {
+    /// A build that must not run.
+    async fn never_built(_: RecordSources) -> Result<(), ()> {
+        panic!("a refused repository is never built")
+    }
+
+    async fn built(records: &Records, repo: &str) -> Result<(String, RecordSources), String> {
         records
-            .keeper_handle(repo, || Ok::<_, ()>(repo.to_owned()))
-            .map(|handle| (*handle).clone())
+            .keeper_handle(repo, |sources| async move {
+                Ok::<_, ()>((repo.to_owned(), sources))
+            })
+            .await
             .map_err(|error| match error {
                 HandleError::Record(error) => error.to_string(),
                 HandleError::Build(()) => "build".to_owned(),
             })
     }
 
-    #[test]
-    fn a_tracking_tracker_and_a_code_repository_are_built_in_any_case() {
+    #[tokio::test]
+    async fn a_tracking_tracker_and_a_code_repository_are_built_in_any_case() {
         let records = Records::of(vec![widgets()]);
+        let no_sources = RecordSources::new(Vec::new(), vec!["octo/code".to_owned()]);
         assert_eq!(
-            built(&records, "Octo/Widgets").as_deref(),
-            Ok("Octo/Widgets")
+            built(&records, "Octo/Widgets").await,
+            Ok(("Octo/Widgets".to_owned(), no_sources.clone()))
         );
-        assert_eq!(built(&records, "octo/code").as_deref(), Ok("octo/code"));
+        assert_eq!(
+            built(&records, "octo/code").await,
+            Ok(("octo/code".to_owned(), no_sources))
+        );
     }
 
-    #[test]
-    fn an_unnamed_repository_is_refused_and_not_built() {
+    #[tokio::test]
+    async fn the_build_is_given_the_projects_sources_and_code_repositories() {
+        let mut records = Records::of(vec![
+            widgets(),
+            record("gadgets", &[("octo/gadget-code", "main")], "octo/gadgets"),
+        ]);
+        records.trackers.push(Named {
+            project: ProjectId("widgets".to_owned()),
+            key: TrackerKey::new("upstream--widgets").expect("a tracker key"),
+            kind: Host::Github,
+            locator: "upstream/widgets".to_owned(),
+            role: TrackerRole::Source,
+        });
+        records.trackers.push(Named {
+            project: ProjectId("gadgets".to_owned()),
+            key: TrackerKey::new("upstream--gadgets").expect("a tracker key"),
+            kind: Host::Github,
+            locator: "upstream/gadgets".to_owned(),
+            role: TrackerRole::Source,
+        });
+        let widgets_sources = RecordSources::new(
+            vec!["upstream/widgets".to_owned()],
+            vec!["octo/code".to_owned()],
+        );
+        assert_eq!(
+            built(&records, "octo/widgets")
+                .await
+                .map(|(_, sources)| sources),
+            Ok(widgets_sources.clone())
+        );
+        assert_eq!(
+            built(&records, "OCTO/code")
+                .await
+                .map(|(_, sources)| sources),
+            Ok(widgets_sources)
+        );
+        assert_eq!(
+            built(&records, "octo/gadget-code")
+                .await
+                .map(|(_, sources)| sources),
+            Ok(RecordSources::new(
+                vec!["upstream/gadgets".to_owned()],
+                vec!["octo/gadget-code".to_owned()],
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_repository_is_refused_and_not_built() {
         let records = Records::of(vec![record("widgets", &[], "octo/widgets")]);
         let refused = records
-            .keeper_handle("octo/other", || -> Result<(), ()> {
-                panic!("an unnamed repository is never built")
-            })
+            .keeper_handle("octo/other", never_built)
+            .await
             .expect_err("refused");
         assert!(matches!(
             refused,
@@ -337,8 +514,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_locator_the_store_names_as_a_source_is_refused_and_not_built() {
+    #[tokio::test]
+    async fn a_locator_the_store_names_as_a_source_is_refused_and_not_built() {
         let mut records = Records::of(vec![widgets()]);
         records.trackers.push(Named {
             project: ProjectId("widgets".to_owned()),
@@ -348,9 +525,8 @@ mod tests {
             role: TrackerRole::Source,
         });
         let refused = records
-            .keeper_handle("octo/widgets", || -> Result<(), ()> {
-                panic!("a source is never built")
-            })
+            .keeper_handle("octo/widgets", never_built)
+            .await
             .expect_err("refused");
         match refused {
             HandleError::Record(RecordError::Refused(refused)) => {

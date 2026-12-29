@@ -1140,6 +1140,8 @@ fn check_run_takes_no_actions_option() {
         "--external-id",
         "--details-url",
         "--annotations-file",
+        "--config",
+        "--project-setup",
         "--help",
     ]
     .into_iter()

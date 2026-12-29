@@ -58,7 +58,7 @@ use mintswarm_core::keeper::judged::{
 };
 use mintswarm_core::keeper::land::{
     self, HeadBranch, KeeperTrackerError, LandError, Mode, Outcome, Request as LandRequest,
-    TrackerToken, closes, keeper_tracker,
+    TrackerToken, closes,
 };
 use mintswarm_core::keeper::landing_success::{OnWait, RestoreWait};
 use mintswarm_core::keeper::threads::Answered;
@@ -69,6 +69,7 @@ use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, TokenError};
 use tokio::sync::mpsc;
 
+use crate::records::{HandleError, RecordArgs, RecordError};
 use crate::token::{error_line, split_repo};
 
 /// The exit code of a refusal before GitHub is reached, or of an unusable input.
@@ -110,6 +111,8 @@ pub struct Request {
     pub retry_delay: f64,
     /// The git repository `--base` is read in.
     pub work_dir: PathBuf,
+    /// Where the project records `repo` is resolved against come from.
+    pub records: RecordArgs,
 }
 
 /// Why `tool land` did not finish.
@@ -150,6 +153,8 @@ enum CommandError {
     #[error("the project setup {} names no repository {repo}", path.display())]
     NoRepository { path: PathBuf, repo: String },
     #[error(transparent)]
+    Records(#[from] RecordError),
+    #[error(transparent)]
     Keeper(#[from] KeeperTrackerError),
     #[error("cannot read .mintswarm/config.yaml at '{base}' in {}", dir.display())]
     ConfigAt { base: String, dir: PathBuf },
@@ -189,6 +194,7 @@ impl CommandError {
                 REFUSED
             }
             Self::Land(_) | Self::Write => FAILED,
+            Self::Keeper(KeeperTrackerError::Sources(_)) => FAILED,
             _ => REFUSED,
         }
     }
@@ -407,7 +413,11 @@ async fn act(
     let setup = repository_setup(request)?;
     let required_ci = setup.required_ci();
     let work_branch = setup.work_branch;
-    let keeper = keeper_tracker(owner, name, source, lookup, key_env)?;
+    let keeper = request
+        .records
+        .keeper_tracker(owner, name, source, lookup, key_env)
+        .await
+        .map_err(HandleError::into_command::<CommandError>)?;
     let config = base_config(request)?;
     let merge_row = config.actions().get(Action::Merge);
     if !merge_row.apps.contains(&keeper.slug) {

@@ -20,7 +20,9 @@ use mintswarm_core::mint::MintSource;
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_server::request_review::{self, FAILED, PARTIAL, REFUSED};
-use support::{BEE_SLUG, Home, assert_no_leak, pem_body, private_key, script_mint, windows};
+use support::{
+    BEE_SLUG, Home, assert_no_leak, pem_body, private_key, script_mint, tracking_records, windows,
+};
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
 const BEE_TOKEN: &str = "ghs_BeeInheritedT0ken0123456789abcdef";
@@ -65,6 +67,7 @@ async fn run_with(
         repo: repo.to_owned(),
         pr: PR,
         base: base.to_owned(),
+        records: tracking_records(home.path(), repo),
     };
     let vars: HashMap<&str, OsString> = vars.iter().cloned().collect();
     let lookup = |name: &str| vars.get(name).cloned();
