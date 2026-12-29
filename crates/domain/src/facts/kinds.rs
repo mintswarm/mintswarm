@@ -282,6 +282,60 @@ attributes! {
     }
 }
 
+attributes! {
+    /// The plane dispatched a stage run or the item.
+    pub struct Dispatch {
+        groups {
+            provenance: Provenance,
+        }
+        fields {
+            /// Why the plane dispatched, an open set.
+            required reason: String = "mintswarm.dispatch.reason",
+        }
+    }
+}
+
+attributes! {
+    /// The plane met an error on the item.
+    pub struct Error {
+        groups {
+            provenance: Provenance,
+        }
+        fields {
+            /// The error's class, an open set.
+            required class: String = "mintswarm.error.class",
+        }
+    }
+}
+
+attributes! {
+    /// The plane retried a stage run or an act on the item.
+    pub struct Retry {
+        groups {
+            provenance: Provenance,
+        }
+        fields {
+            /// The attempt the retry starts, from 1.
+            required attempt: u32 = "mintswarm.retry.attempt",
+        }
+    }
+}
+
+attributes! {
+    /// The plane hit a rate limit while acting on the item.
+    pub struct RateLimited {
+        groups {
+            provenance: Provenance,
+        }
+        fields {
+            /// The limit hit, an open set.
+            required limit: String = "mintswarm.rate_limit.limit",
+            /// Unix nanoseconds: when the limit resets.
+            required reset: u64 = "mintswarm.rate_limit.reset",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

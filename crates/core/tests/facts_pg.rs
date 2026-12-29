@@ -16,7 +16,7 @@ use mintswarm_core::facts::{PgFacts, StoredFact};
 use mintswarm_core::job_log::{NewEvent, PgJobLog, Source};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::facts::{Fact, Signal};
+use mintswarm_domain::facts::{Fact, FactKind, Signal};
 use mintswarm_proto::otlp::{self, Error, Export, Origin, json};
 use mintswarm_proto::test_fixtures::JOURNAL_LINES;
 use serde_json::{Value, json};
@@ -163,22 +163,27 @@ async fn the_tables_exist_and_retention_leaves_them() {
 async fn the_same_request_twice_is_stored_once() {
     let (_db, facts, admin) = setup().await;
     let lines: Vec<String> = log_lines().into_iter().map(str::to_owned).collect();
-    assert_eq!(lines.len(), 13);
+    let kinds = FactKind::ALL
+        .iter()
+        .filter(|kind| kind.otlp().signal == Signal::Log)
+        .count();
+    assert_eq!(lines.len(), kinds, "one golden line per log kind");
+    let count = u64::try_from(kinds).unwrap();
     let request = joined(&lines);
     let first = facts.append(std::slice::from_ref(&request)).await.unwrap();
-    assert_eq!((first.stored, first.already), (13, 0));
+    assert_eq!((first.stored, first.already), (count, 0));
     assert!(first.refused.is_empty());
     let second = facts.append(&[request]).await.unwrap();
-    assert_eq!((second.stored, second.already), (0, 13));
+    assert_eq!((second.stored, second.already), (0, count));
     assert!(second.refused.is_empty());
-    assert_eq!(rows(&admin).await, 13);
+    assert_eq!(rows(&admin).await, i64::try_from(kinds).unwrap());
 
     let expected: Vec<Fact> = lines
         .iter()
         .map(|line| otlp::decode_line(line).unwrap())
         .collect();
     let stored = every_row(&facts).await;
-    assert_eq!(stored.len(), 13);
+    assert_eq!(stored.len(), kinds);
     for row in &stored {
         assert_eq!(row.signal, Signal::Log);
         let fact = otlp::decode_bytes(row.signal, &row.bytes).expect("the stored bytes decode");
@@ -188,7 +193,7 @@ async fn the_same_request_twice_is_stored_once() {
     let twice = record();
     let appended = facts.append(&[twice.clone(), twice]).await.unwrap();
     assert_eq!((appended.stored, appended.already), (1, 1));
-    assert_eq!(rows(&admin).await, 14);
+    assert_eq!(rows(&admin).await, i64::try_from(kinds).unwrap() + 1);
 }
 
 #[tokio::test]

@@ -58,6 +58,8 @@
 //! with a serves report per tracker. [`trust_permissions`] is intake trust's collaborator
 //! permission cache: a person's permission on a project's tracker, read with the tracker's
 //! installation token and kept for 15 minutes.
+//! [`field_ids`] is the field-id cache: the ids of a tracker mapping's field-mode fields,
+//! resolved from their names per field account and kept per settings commit.
 
 pub mod action_endpoints;
 mod api_write;
@@ -79,6 +81,7 @@ mod engine_writer;
 pub mod executor;
 pub mod ext;
 pub mod facts;
+pub mod field_ids;
 pub mod field_maps;
 pub mod file_tickets;
 pub mod github_status;

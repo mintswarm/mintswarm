@@ -1383,19 +1383,19 @@ terms:
     definition: >-
       A record of one thing that happened to a work item: a span, such as a stage run, turn,
       tool call, phase or wait, or a log record, such as a decision taken or a PR merged,
-      written to the fact journal in OTLP form with its provenance, live or reconstructed. Every
-      metric is derived from facts.
+      written in OTLP form with its provenance, live or reconstructed, to the fact journal and
+      kept by the plane in its facts table. Every metric is derived from facts.
     kind: "project"
-    see: ["fact journal", "stage run"]
+    see: ["fact journal", "facts table", "stage run"]
     refs: ["docs/architecture/metrics.md", "crates/domain/src/facts.rs"]
     symbols: ["Fact", "FactKind"]
 
   - term: "fact journal"
     aliases: ["journal"]
     definition: >-
-      The append-only store of facts: one file of OTLP/JSON lines per UTC day of the write,
-      appended under a lock through the runner's journal module, and read with deduplication by
-      id.
+      The local append-only store of facts: one file of OTLP/JSON lines per UTC day of the
+      write, appended under a lock through the runner's journal module, and read with
+      deduplication by id.
     kind: "project"
     see: ["fact"]
     refs: ["docs/architecture/metrics.md#the-journal", "crates/runner/src/journal.rs"]
@@ -4602,3 +4602,23 @@ terms:
     kind: "project"
     see: ["field account", "field mode"]
     refs: ["docs/architecture/project-trackers.md#the-mapping-document"]
+
+  - term: "operational fact"
+    definition: >-
+      A fact the control plane writes about its own act on a work item that decides something or
+      changes state: a dispatch and its reason, an error, a retry or a rate limit hit. The same
+      events with no item are counted in the running totals and are not written as facts.
+    kind: "project"
+    see: ["fact", "catalogue version"]
+    refs: ["docs/architecture/metrics.md#the-fact-model", "https://github.com/mintswarm/mintswarm/issues/412"]
+
+  - term: "facts table"
+    definition: >-
+      The plane's append-only Postgres table of facts, one row per one-record OTLP export
+      request as protobuf bytes, stored once per exact copy by its SHA-256, ordered by a UUIDv7
+      feed id in commit order, kept apart from the job log and with no retention.
+    kind: "project"
+    see: ["fact", "fact feed"]
+    not: ["job log", "fact journal"]
+    refs: ["docs/architecture/metrics.md"]
+    symbols: ["PgFacts"]

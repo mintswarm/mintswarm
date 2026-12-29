@@ -50,6 +50,7 @@ mintswarm/
 │   │       ├── common/v1/  # shared Secret
 │   │       ├── auth/v1/    # login, sessions, availability
 │   │       ├── control/v1/ # Control API resources, reads
+│   │       ├── facts/v1/   # fact feed, reports
 │   │       ├── job/v1/     # job vocabulary, permission messages
 │   │       ├── watch/v1/   # watch events stream
 │   │       └── runner/

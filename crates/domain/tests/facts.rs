@@ -218,3 +218,12 @@ fn refusal_names_concerns_absent_for_a_span_only_kind() {
     fact.as_object_mut().unwrap().remove("concerns");
     assert_eq!(refused_at(&fact), "concerns");
 }
+
+#[test]
+fn refusal_names_item_for_an_operational_fact_without_one() {
+    for tag in ["dispatch", "error", "retry", "rate_limited"] {
+        let mut fact = example(tag);
+        fact.as_object_mut().unwrap().remove("item");
+        assert_eq!(refused_at(&fact), "item", "{tag}");
+    }
+}

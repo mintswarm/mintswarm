@@ -197,6 +197,7 @@ fn settings() -> AdmissionSettings {
         trust: Trust::default(),
         permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,

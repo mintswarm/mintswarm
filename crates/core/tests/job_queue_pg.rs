@@ -2778,6 +2778,11 @@ const PULL_ESCALATIONS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.up.sql");
 const PULL_ESCALATIONS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.down.sql");
+/// The migration that adds the field-id cache.
+const FIELD_IDS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229022816_field_ids.up.sql");
+const FIELD_IDS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229022816_field_ids.down.sql");
 /// The migration that adds the plane's facts table and its head row.
 const FACTS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229080711_facts.up.sql");
@@ -2880,6 +2885,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
     run_migration(&admin, FACTS_DOWN, "the facts' down migration").await;
+    run_migration(&admin, FIELD_IDS_DOWN, "the field ids' down migration").await;
     run_migration(
         &admin,
         PULL_ESCALATIONS_DOWN,
@@ -3258,6 +3264,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the pull request escalations' up migration",
     )
     .await;
+    run_migration(&admin, FIELD_IDS_UP, "the field ids' up migration").await;
     run_migration(&admin, FACTS_UP, "the facts' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
@@ -4030,6 +4037,22 @@ async fn schema_ready_needs_the_item_sources_table() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, ITEM_SOURCES_UP, "the item sources' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_field_ids_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, FIELD_IDS_DOWN, "the field ids' down migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, FIELD_IDS_UP, "the field ids' up migration").await;
     queue
         .schema_ready()
         .await
