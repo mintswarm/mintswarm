@@ -1,6 +1,7 @@
 import {
   type ActionAvailabilityJson,
   type ClientOptions,
+  ControlApiError,
   createClient,
   isUnauthenticated,
   type ItemKindJson,
@@ -8,6 +9,7 @@ import {
   type SubscribeResponseJson,
 } from "@mintswarm/api";
 import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import { SentActions, SentContext } from "./sent";
 
 /** The watch kinds that tell a client an item's availability may be stale. */
 const INVALIDATIONS = [
@@ -15,6 +17,17 @@ const INVALIDATIONS = [
   "availability.role_changed",
   "availability.item_changed",
 ];
+
+/** The kinds the stream asks for: the invalidations, and the webhook events that echo writes. */
+const KINDS = [...INVALIDATIONS, "github.webhook"];
+
+/** Whether `error` refuses a subscription's `after` cursor as malformed. */
+function refusesCursor(error: unknown): boolean {
+  return (
+    error instanceof ControlApiError &&
+    (error.code === 3 || (error.code === undefined && error.status === 400))
+  );
+}
 
 /** An item whose availability is shown: an issue by its number, or a pull in its repository. */
 export interface ItemRef {
@@ -66,9 +79,13 @@ const sleep = (seconds: number) =>
  * least one item is registered.
  */
 class Store {
+  /** The sent store every event of the stream goes to. */
+  readonly sent = new SentActions();
   private readonly entries = new Set<Entry>();
   private controller: AbortController | undefined;
   private stopping = false;
+  /** The last cursor the stream handled, which a reconnect resumes after. */
+  private cursor: string | undefined;
 
   constructor(private props: AvailabilityProviderProps) {}
 
@@ -108,6 +125,8 @@ class Store {
   private start(): void {
     const controller = new AbortController();
     this.controller = controller;
+    // A new stream starts at the live end.
+    this.cursor = undefined;
     void this.run(controller);
   }
 
@@ -118,12 +137,16 @@ class Store {
     let first = true;
     while (!aborted()) {
       const { options, report, retrySeconds = 5, wait = sleep } = this.props;
+      const after = this.cursor;
+      let received = false;
       try {
         if (!first) {
           this.refetch(() => true, controller);
         }
         first = false;
-        for await (const message of subscribe({ ...options, kinds: INVALIDATIONS, signal })) {
+        const start = after === undefined ? {} : { after };
+        for await (const message of subscribe({ ...options, kinds: KINDS, ...start, signal })) {
+          received = true;
           this.handle(message, controller);
         }
       } catch (error) {
@@ -134,6 +157,11 @@ class Store {
           report(error);
           this.end(controller);
           return;
+        }
+        // Only a refused cursor is dropped, so the next try starts at the live end; any other
+        // failure resumes after it.
+        if (after !== undefined && !received && refusesCursor(error)) {
+          this.cursor = undefined;
         }
       }
       if (aborted()) {
@@ -152,6 +180,11 @@ class Store {
   }
 
   private handle(message: SubscribeResponseJson, controller: AbortController): void {
+    this.sent.observe(message.event);
+    const cursor = message.event?.cursor ?? message.mark?.cursor;
+    if (cursor !== undefined && cursor !== "") {
+      this.cursor = cursor;
+    }
     if (message.mark?.kind === "MARK_KIND_GAP") {
       this.refetch(() => true, controller);
       return;
@@ -219,8 +252,11 @@ const StoreContext = createContext<Store | undefined>(undefined);
 
 /**
  * Keeps the availability of the items its children show fresh: while at least one is registered
- * it holds one watch stream on the three availability invalidations at the live end, and fetches
- * again the items each event affects. A gap mark or a reconnect fetches every item again.
+ * it holds one watch stream, opened at the live end, on the three availability invalidations and
+ * `github.webhook`, and fetches again the items each invalidation affects. It hands every event
+ * to the sent store its children's `useSent` reads. A reconnect resumes after the last cursor
+ * handled, dropping it only when the server refuses it as malformed. A gap mark or a reconnect
+ * fetches every item again.
  */
 export function AvailabilityProvider(props: AvailabilityProviderProps) {
   const [store] = useState(() => new Store(props));
@@ -233,7 +269,11 @@ export function AvailabilityProvider(props: AvailabilityProviderProps) {
     },
     [store],
   );
-  return <StoreContext.Provider value={store}>{props.children}</StoreContext.Provider>;
+  return (
+    <StoreContext.Provider value={store}>
+      <SentContext.Provider value={store.sent}>{props.children}</SentContext.Provider>
+    </StoreContext.Provider>
+  );
 }
 
 /**
