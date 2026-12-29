@@ -37,11 +37,12 @@ use mintswarm_proto::runner::v1::{
     QuestionSetRefusal, QuestionSetRefused, QuestionSetRequest, QuestionSetViolation,
     QuestionShape, Reauthenticate, Reauthenticated, RecordPut, RegisterRequest, RegisterResponse,
     Repository, Resend, RunnerEvent, RunnerMode, RunnerState, SessionLimits, SessionTimings,
-    StageJob, StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob, StepKind,
-    SuspendReason, Telemetry, TrackerBinding, Usage, Warning, assignment, connect_request,
-    connect_response, credential_request, credential_response, credential_target, directive,
-    field_binding, get_blob_response, hello_ack, lease_state, permission_change_file, probe_result,
-    progress, put_blob_request, question_set_acknowledgement, runner_event, step_job, usage,
+    SourceRefs, StageJob, StageResult, StageStatus, StatBlobsRequest, StatBlobsResponse, StepJob,
+    StepKind, SuspendReason, Telemetry, TrackerBinding, Usage, Warning, assignment,
+    connect_request, connect_response, credential_request, credential_response, credential_target,
+    directive, field_binding, get_blob_response, hello_ack, lease_state, permission_change_file,
+    probe_result, progress, put_blob_request, question_set_acknowledgement, runner_event,
+    source_refs, step_job, usage,
 };
 
 const REQUEST: &str = "mintswarm.runner.v1.ConnectRequest";
@@ -407,6 +408,7 @@ fn stage_job() -> StageJob {
         policy_sha256: sha(),
         item_rules: vec![prefix_allow(), raw_deny()],
         tracker: None,
+        sources: None,
     }
 }
 
@@ -594,6 +596,7 @@ fn step_job() -> StepJob {
         inputs: vec![input()],
         parameters: Some(step_job::Parameters::Gates(gates_parameters())),
         tracker: None,
+        sources: None,
     }
 }
 
@@ -4115,4 +4118,142 @@ fn permission_change_parameters_need_the_authorisation_and_their_files() {
             Rule::MalformedCommit,
         );
     }
+}
+
+/// Source references of `sources`, each a locator and its forks.
+fn sources(sources: &[(&str, &[&str])]) -> Option<SourceRefs> {
+    Some(SourceRefs {
+        sources: sources
+            .iter()
+            .map(|(locator, forks)| source_refs::SourceRepo {
+                locator: (*locator).to_owned(),
+                forks: forks.iter().map(|fork| (*fork).to_owned()).collect(),
+            })
+            .collect(),
+    })
+}
+
+/// A stage and a step assignment whose jobs carry `refs`, each with the path
+/// of its job.
+fn with_sources(refs: &Option<SourceRefs>) -> [(Assignment, &'static str); 2] {
+    [
+        (
+            Assignment {
+                work: Some(assignment::Work::Stage(StageJob {
+                    sources: refs.clone(),
+                    ..stage_job()
+                })),
+                ..stage_assignment()
+            },
+            "work.stage",
+        ),
+        (
+            Assignment {
+                work: Some(assignment::Work::Step(StepJob {
+                    sources: refs.clone(),
+                    ..step_job()
+                })),
+                ..step_assignment()
+            },
+            "work.step",
+        ),
+    ]
+}
+
+/// Asserts that a stage and a step assignment carrying `refs` are refused
+/// with `rule` at `field` under `sources` of the job.
+fn refused_sources(refs: Option<SourceRefs>, field: &str, rule: &Rule) {
+    for (message, job) in with_sources(&refs) {
+        refused(
+            message.receive(),
+            ASSIGNMENT,
+            &format!("{job}.sources.{field}"),
+            rule.clone(),
+        );
+    }
+}
+
+#[test]
+fn an_assignment_accepts_well_formed_source_refs() {
+    let good = [
+        None,
+        Some(SourceRefs::default()),
+        sources(&[
+            ("upstream/repo", &["mintswarm/repo", "Mintswarm/Repo"]),
+            ("other/tool", &["mintswarm/repo"]),
+            ("third/lib", &[]),
+        ]),
+    ];
+    for refs in good {
+        for (message, _) in with_sources(&refs) {
+            accepted(message);
+        }
+    }
+}
+
+#[test]
+fn an_assignment_refuses_a_malformed_source_or_fork_locator() {
+    for bad in ["no-slash", "bad owner/x", "owner/", "/name"] {
+        refused_sources(
+            sources(&[(bad, &[])]),
+            "sources[0].locator",
+            &Rule::InvalidRepoLocator,
+        );
+        refused_sources(
+            sources(&[("upstream/repo", &["mintswarm/repo", bad])]),
+            "sources[0].forks[1]",
+            &Rule::InvalidRepoLocator,
+        );
+    }
+    refused_sources(sources(&[("", &[])]), "sources[0].locator", &Rule::Missing);
+    refused_sources(
+        sources(&[("upstream/repo", &[""])]),
+        "sources[0].forks[0]",
+        &Rule::Missing,
+    );
+}
+
+#[test]
+fn an_assignment_refuses_a_source_listed_twice_ignoring_ascii_case() {
+    refused_sources(
+        sources(&[("owner/repo", &[]), ("Owner/Repo", &[])]),
+        "sources[1].locator",
+        &Rule::DuplicateSource,
+    );
+    refused_sources(
+        sources(&[("a/b", &[]), ("owner/repo", &[]), ("owner/repo", &[])]),
+        "sources[2].locator",
+        &Rule::DuplicateSource,
+    );
+}
+
+#[test]
+fn the_source_rules_close_the_stream() {
+    assert!(Rule::InvalidRepoLocator.closes_stream());
+    assert!(Rule::DuplicateSource.closes_stream());
+}
+
+#[test]
+fn a_jobs_source_refs_refuse_at_the_jobs_root() {
+    let refs = sources(&[("owner/repo", &[]), ("OWNER/repo", &[])]);
+    refused(
+        StageJob {
+            sources: refs.clone(),
+            ..stage_job()
+        }
+        .source_refs(),
+        "mintswarm.runner.v1.StageJob",
+        "sources.sources[1].locator",
+        Rule::DuplicateSource,
+    );
+    refused(
+        StepJob {
+            sources: sources(&[("upstream/repo", &["bad"])]),
+            ..step_job()
+        }
+        .source_refs(),
+        "mintswarm.runner.v1.StepJob",
+        "sources.sources[0].forks[0]",
+        Rule::InvalidRepoLocator,
+    );
 }

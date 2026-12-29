@@ -568,6 +568,7 @@ impl<L: PlaneLink<Error = LinkError>> ConformanceTarget for InMemoryTarget<L> {
                 policy_sha256: "cd".repeat(32),
                 item_rules: Vec::new(),
                 tracker: None,
+                sources: None,
             })),
             lease: Some(wire::Lease {
                 epoch,

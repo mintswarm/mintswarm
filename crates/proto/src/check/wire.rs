@@ -6,6 +6,7 @@
 //! own impls too, beside `Assignment`: they are what a `PlaneLink` returns,
 //! outside any envelope, and the conformance suite checks each of them.
 
+use super::sources::source_refs;
 use super::{At, Receive, ReceiveError, Rule, full_name, stage};
 use crate::job::v1::{
     ItemRule, ItemRuleEffect, ItemRuleKind, PermissionAcknowledgement, PermissionAnswer,
@@ -827,7 +828,8 @@ fn stage_job(at: &At<'_>, m: &StageJob) -> Checked {
     at.non_zero("round", m.round.into())?;
     input_refs(at, &m.inputs)?;
     at.sha256("policy_sha256", &m.policy_sha256)?;
-    item_rules(at, "item_rules", &m.item_rules)
+    item_rules(at, "item_rules", &m.item_rules)?;
+    source_refs(at, m.sources.as_ref()).map(drop)
 }
 
 fn step_job(at: &At<'_>, m: &StepJob) -> Checked {
@@ -840,6 +842,7 @@ fn step_job(at: &At<'_>, m: &StepJob) -> Checked {
     }
     at.text("base", &m.base)?;
     input_refs(at, &m.inputs)?;
+    source_refs(at, m.sources.as_ref())?;
     match StepKind::try_from(m.step) {
         Ok(kind) => step_parameters(at, kind, m),
         Err(_) => Ok(()),

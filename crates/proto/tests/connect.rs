@@ -31,11 +31,11 @@ use mintswarm_proto::runner::v1::{
     ProjectRepository, PushBinding, PushParameters, Question, QuestionKind, QuestionOption,
     QuestionRecommendation, QuestionSetAcknowledgement, QuestionSetOpened, QuestionSetRefusal,
     QuestionSetRefused, QuestionSetRequest, QuestionSetViolation, QuestionShape, Reauthenticate,
-    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, StageJob,
-    StepJob, StepKind, SuspendReason, Telemetry, TrackerBinding, assignment, claim_result,
-    connect_request, connect_response, credential_request, credential_response, credential_target,
-    directive, field_binding, hello_ack, lease_state, permission_change_file, probe_result,
-    question_set_acknowledgement, step_job, usage,
+    Reauthenticated, Resend, RunnerMode, RunnerState, SessionLimits, SessionTimings, SourceRefs,
+    StageJob, StepJob, StepKind, SuspendReason, Telemetry, TrackerBinding, assignment,
+    claim_result, connect_request, connect_response, credential_request, credential_response,
+    credential_target, directive, field_binding, hello_ack, lease_state, permission_change_file,
+    probe_result, question_set_acknowledgement, source_refs, step_job, usage,
 };
 use prost::Message;
 use std::collections::{BTreeMap, HashMap};
@@ -174,6 +174,16 @@ fn tracker_binding() -> TrackerBinding {
     }
 }
 
+/// Source references with one source and its fork.
+fn source_refs() -> SourceRefs {
+    SourceRefs {
+        sources: vec![source_refs::SourceRepo {
+            locator: "upstream/repo".to_owned(),
+            forks: vec!["mintswarm/repo".to_owned()],
+        }],
+    }
+}
+
 /// A stage assignment that resumes from a checkpoint.
 fn stage_assignment() -> Assignment {
     Assignment {
@@ -203,6 +213,7 @@ fn stage_assignment() -> Assignment {
                 message: None,
             }],
             tracker: Some(tracker_binding()),
+            sources: Some(source_refs()),
         })),
         lease: Some(Lease {
             epoch: 4,
@@ -237,6 +248,7 @@ fn step_assignment() -> Assignment {
             inputs: Vec::new(),
             parameters: Some(step_job::Parameters::Gates(gates_parameters())),
             tracker: Some(tracker_binding()),
+            sources: Some(source_refs()),
         })),
         lease: Some(Lease {
             epoch: 1,
@@ -273,6 +285,7 @@ fn step_jobs() -> Vec<StepJob> {
         }],
         parameters: Some(parameters),
         tracker: None,
+        sources: None,
     };
     vec![
         job(
@@ -1768,6 +1781,7 @@ fn step_jobs_carry_one_parameters_case_each() {
         inputs,
         parameters,
         tracker,
+        sources,
     } = step_jobs().remove(0);
     assert_eq!(
         (job_id.as_str(), attempt_id.as_str()),
@@ -1792,6 +1806,7 @@ fn step_jobs_carry_one_parameters_case_each() {
     assert_eq!(work_branch, "master");
     assert_eq!(expected_remote_head.map(|head| head.len()), Some(40));
     assert_eq!(tracker, None);
+    assert_eq!(sources, None);
 }
 
 #[test]
@@ -1832,6 +1847,32 @@ fn tracker_binding_has_the_key_the_mapping_and_each_fields_mode() {
         assert!(!tracker.is_list() && !tracker.is_map());
         assert!(tracker.containing_oneof().is_none());
         assert_eq!(message_type(&tracker), "mintswarm.runner.v1.TrackerBinding");
+    }
+}
+
+#[test]
+fn stage_and_step_jobs_carry_the_source_refs() {
+    assert_eq!(fields_of("mintswarm.runner.v1.SourceRefs"), ["sources"]);
+    assert_eq!(
+        fields_of("mintswarm.runner.v1.SourceRefs.SourceRepo"),
+        ["locator", "forks"]
+    );
+    let sources = message("SourceRefs")
+        .get_field_by_name("sources")
+        .expect("SourceRefs has sources");
+    assert!(sources.is_list());
+    assert_eq!(
+        message_type(&sources),
+        "mintswarm.runner.v1.SourceRefs.SourceRepo"
+    );
+
+    for job in ["StageJob", "StepJob"] {
+        let sources = message(job)
+            .get_field_by_name("sources")
+            .unwrap_or_else(|| panic!("{job} has sources"));
+        assert!(!sources.is_list() && !sources.is_map());
+        assert!(sources.containing_oneof().is_none());
+        assert_eq!(message_type(&sources), "mintswarm.runner.v1.SourceRefs");
     }
 }
 
