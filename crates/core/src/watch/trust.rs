@@ -498,7 +498,8 @@ fn slug_actions(
 /// kinds (mapping none, read from issue types, when absent), the state, the short title and the
 /// component label pattern are those of the admission tracker's mapping; and the actions are
 /// one table per code repository, each App role counting only when that repository's account
-/// has an installation of it and given as the App slugs `apps` pairs it with ([`slug_actions`]).
+/// has an installation of it ([`role_installation`]) and given as the App slugs `apps` pairs it
+/// with; a role that resolves to nothing trusts no App.
 pub async fn read_admission_settings(
     reads: &impl LocationReader,
     project: &ProjectRecord,
