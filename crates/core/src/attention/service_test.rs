@@ -36,6 +36,7 @@ use tonic_types::StatusExt;
 
 use super::{AttentionService, CallerLogin, LoginRead, MembersRead, TeamMembers};
 use crate::migrations;
+use crate::probe::ProbeVerdict;
 use crate::queue::{InteractionRecord, NewNotice, PgJobQueue, Raised};
 use crate::runs::{NewRun, OwnerKey, PgRuns, RunFence, RunId, SubjectKind, TriggerKind};
 use crate::testing::pg::{self, TestDatabase};
@@ -92,6 +93,8 @@ async fn world() -> World {
         .expect("the pool settings are valid");
     let admission = ProjectAdmission::default();
     admission.set(&project(), settings());
+    // The probe has passed, so the settings are served.
+    admission.record_verdict(&project(), ProbeVerdict::Passed);
     World {
         _db: db,
         queue: PgJobQueue::new(pool),
