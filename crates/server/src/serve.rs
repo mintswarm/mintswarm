@@ -5,8 +5,8 @@
 //! which answer `503` until the API services resolve. It then spawns the host task, which opens the watch log, ingests the
 //! receiver's deliveries into it, prunes it, follows its head and serves the API listener
 //! ([`ApiListener`]): the watch service and, once a pool of its own opens on the job queue, the
-//! Control API's `ObserveService`, `ControlService` and `IntakeService` and the
-//! `mintswarm.auth.v1.AuthService`, all over gRPC, and the Control API, the watch's `Subscribe`
+//! Control API's `ObserveService`, `ControlService`, `IntakeService` and `AttentionService`
+//! and the `mintswarm.auth.v1.AuthService`, all over gRPC, and the Control API, the watch's `Subscribe`
 //! and the `AuthService`'s annotated routes over HTTP JSON too, through `mintswarm_transcode`.
 //! Only after that does it start the plane under its leader lock. So every instance, standby or
 //! leader, receives from its start, and ingests and serves the API once the stores open;
@@ -129,6 +129,7 @@ use mintswarm_config::{
 };
 use mintswarm_core::app_keys::{AppKeyError, app_token_client, bot_login, read_app_keys};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
+use mintswarm_core::attention::AttentionService;
 use mintswarm_core::auth_service::repo_roles::{
     KeeperRoleReader, RoleRead, RoleReadError, RoleReader,
 };
@@ -196,6 +197,7 @@ use mintswarm_github::{
     UserTokenClient, plane_installation_permissions,
 };
 use mintswarm_proto::auth::v1::auth_service_server::AuthServiceServer;
+use mintswarm_proto::control::v1::attention_service_server::AttentionServiceServer;
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
@@ -1333,6 +1335,8 @@ pub struct ApiServices {
     /// The login providers, the login RPCs and the session RPCs, each guarded RPC behind the
     /// session check.
     pub auth: AuthServiceImpl,
+    /// The attention reads over the open interaction jobs.
+    pub attention: AttentionService,
 }
 
 /// Why `serve` cannot serve its github login providers.
@@ -1489,6 +1493,7 @@ pub fn api_services(
     ApiServices {
         auth: AuthServiceImpl::serving(queue.pool().clone(), providers, github, system_clock()),
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
+        attention: AttentionService::new(queue.clone(), admission.clone()),
         intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
         control: ControlService::new(
             queue,
@@ -1820,6 +1825,7 @@ async fn serve_api<S: WatchLog + 'static>(
             .add_service(ObserveServiceServer::new(services.observe))
             .add_service(ControlServiceServer::new(services.control))
             .add_service(IntakeServiceServer::new(services.intake))
+            .add_service(AttentionServiceServer::new(services.attention))
             .add_service(AuthServiceServer::new(services.auth))
     } else {
         Routes::new(WatchServiceServer::new(watch))
@@ -3189,6 +3195,7 @@ async fn serve_plane(
         }),
         projects: config.projects.clone(),
     };
+    let team_reads = reads.clone();
     let reconcile = ReconcileSetup {
         admission: admission.clone(),
         senders: senders.clone(),
@@ -3242,8 +3249,14 @@ async fn serve_plane(
             if let Some(links) = links {
                 services.auth = services.auth.with_links(links);
             }
-            let availability = availability.on(&reads_queue, &services.auth);
-            services.observe = services.observe.with_availability(Arc::new(availability));
+            let availability = Arc::new(availability.on(&reads_queue, &services.auth));
+            services.observe = services
+                .observe
+                .with_availability(Arc::clone(&availability));
+            services.attention = services.attention.with_caller(availability);
+            if let Some(team_reads) = team_reads {
+                services.attention = services.attention.with_teams(team_reads);
+            }
             edge.serve(services.auth.web_sign_in(installation, code_client));
             services
         }

@@ -1405,11 +1405,13 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261228000051_app_grants` the `app_grants` and `app_grant_epoch` tables, and
 /// `20261228033110_item_drafts_and_steer_messages` the `item_drafts` and `steer_messages` tables,
 /// and `20261228213343_trust_permissions` the `trust_permissions` table, and
-/// `20261228235511_item_sources` the `item_sources` table, is in place: the
+/// `20261228235511_item_sources` the `item_sources` table, and
+/// `20261229010411_pull_escalations` the escalation on a pull request, is in place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
-/// `JOB_KIND_EFFECT`, `INTERACTION_KIND_REVIEW_REQUEST` and `INTERACTION_KIND_NOTICE` beside them,
+/// `JOB_KIND_EFFECT`, `INTERACTION_KIND_REVIEW_REQUEST`, `INTERACTION_KIND_NOTICE` and, with a
+/// number, `INTERACTION_KIND_ESCALATION` beside them,
 /// the `notice_key` column of `interactions`, the runners' `mode` column, the jobs' `refused_at` column, the registration tokens table,
 /// the pins' `job_config` table, the runners' `revoked_at` and `account_nickname` columns, the
 /// records table, the `field_maps` table, the `job_log_follower` table, the `ticket_drafts` table,
@@ -1448,6 +1450,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_constraint \
          WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
          AND pg_get_constraintdef(oid) LIKE '%INTERACTION_KIND_NOTICE%') \
+     AND EXISTS (SELECT 1 FROM pg_constraint \
+         WHERE conname = 'jobs_service_kind' AND conrelid = to_regclass('mintswarm.jobs') \
+         AND pg_get_constraintdef(oid) LIKE '%INTERACTION_KIND_ESCALATION%') \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.interactions') AND attname = 'notice_key' \
          AND NOT attisdropped) \
@@ -2646,6 +2651,7 @@ mod tests {
             "'%JOB_KIND_EFFECT%'",
             "'%INTERACTION_KIND_REVIEW_REQUEST%'",
             "'%INTERACTION_KIND_NOTICE%'",
+            "'%INTERACTION_KIND_ESCALATION%'",
             "'notice_key'",
             "'mode'",
             "'refused_at'",

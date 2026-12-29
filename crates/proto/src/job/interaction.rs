@@ -24,8 +24,8 @@ pub struct NewInteraction {
     /// one of `issue` and `pull`.
     pub issue: Option<IssueNumber>,
     /// The pull request of a record with no work item. A work item's record names none, a review
-    /// request's names its pull request, and a notice's names at most one of `issue` and `pull`, or
-    /// neither.
+    /// request's and an escalation's on a pull request name that pull request, and a notice's
+    /// names at most one of `issue` and `pull`, or neither.
     pub pull: Option<InteractionPull>,
     /// A notice's key and recipients; set exactly for a notice.
     pub notice: Option<NoticeHeader>,
