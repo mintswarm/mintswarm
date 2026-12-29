@@ -501,6 +501,20 @@ pub(super) const NODES_OF: &str = "SELECT n.repository, n.issue, n.state, n.dept
      ON n.repository = c.repository AND n.issue = c.issue \
      WHERE n.project_id = $1";
 
+/// Adds the source items `$4` (repositories) and `$5` (issue numbers) of the node row of a
+/// key, skipping the pairs already held, and gives each pair it added.
+pub(super) const INSERT_SOURCES: &str = "INSERT INTO mintswarm.item_sources \
+     (project_id, repository, issue, source_repository, source_issue) \
+     SELECT $1, $2, $3, s.repository, s.issue \
+     FROM unnest($4::text[], $5::bigint[]) AS s(repository, issue) \
+     ON CONFLICT DO NOTHING RETURNING source_repository, source_issue";
+
+/// The source items of the node row of a key, each as its repository and issue number.
+pub(super) const SOURCES_OF: &str = concat!(
+    "SELECT source_repository, source_issue FROM mintswarm.item_sources WHERE ",
+    node_key!()
+);
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
@@ -539,6 +553,8 @@ const ALL: &[&str] = &[
     PULLS_PAGE,
     PULL_ONE,
     NODES_OF,
+    INSERT_SOURCES,
+    SOURCES_OF,
 ];
 
 #[cfg(test)]
@@ -595,6 +611,7 @@ mod tests {
                 "item_dag_nodes",
                 "item_dag_edges",
                 "item_dag_pulls",
+                "item_sources",
                 "projects",
                 "project_trackers",
                 "project_repositories",
