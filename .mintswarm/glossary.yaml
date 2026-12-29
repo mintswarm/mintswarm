@@ -400,8 +400,8 @@ terms:
     aliases: ["admitted"]
     definition: >-
       The control plane's decision that a work item enters work: the item passes intake trust
-      and has a work kind (design, plan or implementation) mapped under tracker.kinds; the
-      planner is then told to plan its jobs.
+      and has a work kind (design, plan or implementation) mapped by the kinds of its own
+      tracker's mapping; the planner is then told to plan its jobs.
     kind: "project"
     see: ["work item", "de-admission", "planner", "intake trust", "replan"]
 
@@ -4447,12 +4447,12 @@ terms:
 
   - term: "admission settings"
     definition: >-
-      What a project's admission is judged by: its intake trust, issue kinds, de-admission
-      grace, state and short-title locations, component label pattern and actions, with each
-      code repository's App roles resolved through that repository's installations, all read at
-      its settings commit, and its component names, read at its definitions commit.
+      What a project's admission is judged by: its intake trust, the issue kinds of each
+      tracking tracker's mapping, its de-admission grace, state and short-title locations and
+      component label pattern, read at its settings commit, and its component names, read at its
+      definitions commit.
     kind: "project"
-    see: ["admission", "intake trust", "settings-only read", "definitions-only read", "unresolved App role"]
+    see: ["admission", "intake trust", "settings-only read", "definitions-only read"]
     refs: ["crates/core/src/watch/trust.rs"]
     symbols: ["AdmissionSettings", "ProjectAdmission"]
 
@@ -4585,3 +4585,20 @@ terms:
     not: ["watch feed"]
     refs: ["docs/architecture/control-api.md", "https://github.com/mintswarm/mintswarm/issues/545"]
     symbols: ["FactsService"]
+
+  - term: "field account"
+    definition: >-
+      The account whose issue fields a tracker's field-mode fields belong to: the tracker's
+      field_account in the project record, or else the owner of its locator.
+    kind: "project"
+    see: ["field mode", "tracker mapping"]
+    refs: ["docs/architecture/projects.md"]
+
+  - term: "field-id cache"
+    definition: >-
+      The plane's table of tracker field ids resolved from their names, keyed by host, field
+      account and field name within a project, each with the settings commit of the mapping it
+      was resolved for.
+    kind: "project"
+    see: ["field account", "field mode"]
+    refs: ["docs/architecture/project-trackers.md#the-mapping-document"]
