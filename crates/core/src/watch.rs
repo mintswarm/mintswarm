@@ -108,8 +108,9 @@ pub use github::{
     SenderClasses, Senders, StopMark, WEBHOOK_KIND, normalise, untrusted,
 };
 pub use ingest::{
-    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AuthorisationRevoked, HandOff, Ingest, IngestError,
-    InstallationChanges, MembershipChanged, authorisation_revoked, installation_change,
+    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AuthorisationRevoked, ECHO_ATTRIBUTE, EchoDelivery,
+    EchoLinks, HandOff, Ingest, IngestError, InstallationChanges, MembershipChanged, UNMATCHED,
+    authorisation_revoked, installation_change,
 };
 pub use item_availability::AVAILABILITY_ITEM_CHANGED_KIND;
 pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
