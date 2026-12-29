@@ -32,7 +32,7 @@ use mintswarm_domain::field::{
 use mintswarm_domain::ids::{
     IssueNumber, JobId, MappingName, ProjectId, RevId, TrackerKey, WorkItemId,
 };
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::role::{Preset, ReadPoint, Role, SizeRole};
 use mintswarm_domain::scale::Size;
 use mintswarm_domain::tracker::{Fields, Issue, IssueType, Login};
@@ -41,6 +41,11 @@ use mintswarm_proto::job::queue::{JobQueue, NewJob, NewJobScope, NewWorkItem};
 use mintswarm_proto::job::v1::{Executor, JobKind, WorkItemKind};
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
+
+/// The plane's App slug-to-role pairs the pins load with: the keeper's.
+fn pairs() -> Vec<(String, AppRole)> {
+    vec![("mintswarm-dev-keeper".to_owned(), AppRole::Keeper)]
+}
 
 const PROJECT: &str = "p";
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -305,7 +310,7 @@ impl Env {
             .expect("the job inserts")
             .remove(0);
         let item = self.item_of(&id).await;
-        let pins = pin_item(&self.host, &self.record, &self.blobs)
+        let pins = pin_item(&self.host, &self.record, &pairs(), &self.blobs)
             .await
             .expect("the item pins")
             .pins;

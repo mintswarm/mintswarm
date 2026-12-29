@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_proto::job::queue::{AttemptFailure, Job, JobScope};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
@@ -61,6 +61,7 @@ pub struct PinHandler<H, B> {
     blobs: Arc<B>,
     log: PgJobLog,
     projects: Arc<HashMap<ProjectId, ProjectRecord>>,
+    apps: Arc<[(String, AppRole)]>,
 }
 
 impl<H, B> Clone for PinHandler<H, B> {
@@ -71,6 +72,7 @@ impl<H, B> Clone for PinHandler<H, B> {
             blobs: Arc::clone(&self.blobs),
             log: self.log.clone(),
             projects: Arc::clone(&self.projects),
+            apps: Arc::clone(&self.apps),
         }
     }
 }
@@ -86,19 +88,22 @@ impl<H, B> std::fmt::Debug for PinHandler<H, B> {
 
 impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
     /// The handler that reads through `host`, stores pins in `pins` and blobs in `blobs`, logs
-    /// failures to `log`, and pins the items of `projects`.
+    /// failures to `log`, and pins the items of `projects`, loading their settings with the
+    /// plane's App slug-to-role pairs `apps`.
     pub fn new(
         host: Arc<H>,
         pins: PgPins,
         blobs: Arc<B>,
         log: PgJobLog,
         projects: impl IntoIterator<Item = ProjectRecord>,
+        apps: Vec<(String, AppRole)>,
     ) -> Self {
         Self {
             host,
             pins,
             blobs,
             log,
+            apps: apps.into(),
             projects: Arc::new(
                 projects
                     .into_iter()
@@ -136,7 +141,7 @@ impl<H: PinHost + 'static, B: BlobStore + 'static> PinHandler<H, B> {
         };
         let pinned = match self.projects.get(&project) {
             None => Err(PinError::UnknownProject),
-            Some(record) => pin_item(&*self.host, record, &*self.blobs).await,
+            Some(record) => pin_item(&*self.host, record, &self.apps, &*self.blobs).await,
         };
         match pinned {
             Ok(Pinned { pins, dropped }) => {

@@ -2087,7 +2087,8 @@ pub struct ReconcileSetup<R> {
 }
 
 /// What the plane executor's `pin` handler needs beside the job queue: the host it reads
-/// through and the project records it pins items of.
+/// through, the project records it pins items of and the App slug-to-role pairs it loads their
+/// settings with.
 #[derive(Debug)]
 pub struct PinSetup<H> {
     /// The hosting reads; `None` without the keeper App, which `serve` holds whenever it serves
@@ -2095,6 +2096,8 @@ pub struct PinSetup<H> {
     pub host: Option<Arc<H>>,
     /// The projects the plane serves.
     pub projects: Vec<ProjectRecord>,
+    /// The plane's App slug-to-role pairs ([`app_pairs`]).
+    pub apps: Vec<(String, AppRole)>,
 }
 
 /// The open of the watch log the plane's own events are appended to: the keeper's merge
@@ -2305,6 +2308,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                     Arc::new(PgBlobs::new(queue.pool().clone())),
                     PgJobLog::new(queue.pool().clone()),
                     pins.projects,
+                    pins.apps,
                 )),
             );
         }
@@ -2853,6 +2857,7 @@ async fn serve_plane(
             ))
         }),
         projects: config.projects.clone(),
+        apps: app_pairs(&config.apps),
     };
     let reconcile = ReconcileSetup {
         admission: admission.clone(),

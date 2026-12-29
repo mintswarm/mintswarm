@@ -33,10 +33,15 @@ use mintswarm_domain::permissions::{
 use mintswarm_domain::pipeline::load::{
     CompiledProgram, DocumentSet, LoadContext, LoadInput, compile,
 };
-use mintswarm_domain::project::{Location, ProjectRecord};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
 use serde_json::{Value, json};
+
+/// The plane's App slug-to-role pairs the pins load with: the keeper's.
+fn pairs() -> Vec<(String, AppRole)> {
+    vec![("mintswarm-dev-keeper".to_owned(), AppRole::Keeper)]
+}
 
 const BASE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BASE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -201,7 +206,7 @@ fn serve(project: &ProjectRecord, definitions: &str) -> FakeHost {
 
 async fn pinned(project: &ProjectRecord, host: &FakeHost) -> (ItemPins, MemoryBlobs) {
     let blobs = MemoryBlobs::new();
-    let pinned = pin_item(host, project, &blobs)
+    let pinned = pin_item(host, project, &pairs(), &blobs)
         .await
         .expect("the item pins");
     (pinned.pins, blobs)
@@ -432,7 +437,7 @@ async fn a_ceiling_that_is_no_plain_file_fails_the_pin_before_the_compile() {
         host.put_file("o/a", BASE_A, CEILING, "{}\n");
         host.put_entry("o/a", BASE_A, path, kind);
         // The store refuses every put, so a pin that stored a blob first would fail otherwise.
-        let error = pin_item(&host, &project, &MemoryBlobs::with_limit(0))
+        let error = pin_item(&host, &project, &pairs(), &MemoryBlobs::with_limit(0))
             .await
             .expect_err("no plain file");
         assert_eq!(error.class(), "invalid_config", "{path} {kind}");
@@ -652,7 +657,7 @@ async fn a_rate_limit_is_transient_with_the_hosts_wait() {
     let wait = Duration::from_secs(42);
     host.rate_limit(Some(wait));
     let blobs = MemoryBlobs::new();
-    let error = pin_item(&host, &project, &blobs)
+    let error = pin_item(&host, &project, &pairs(), &blobs)
         .await
         .expect_err("a rate limit fails the pin");
     assert_eq!(error.class(), "read_rate_limited");
@@ -665,12 +670,52 @@ async fn a_rate_limit_is_transient_with_the_hosts_wait() {
     // A rate limit on a document read, after the heads, is classed the same.
     let host = serve(&project, BASE_A);
     host.fail_with(mintswarm_domain::hosting::RepoReadError::RateLimited { retry_after: None });
-    let error = pin_item(&host, &project, &blobs)
+    let error = pin_item(&host, &project, &pairs(), &blobs)
         .await
         .expect_err("a rate limit fails the pin");
     assert_eq!(error.class(), "read_rate_limited");
     assert!(error.is_transient());
     assert_eq!(failure(&error).retry_after, None);
+}
+
+/// A `config.yaml` the settings location holds alone: the pipeline settings of [`SETTINGS`],
+/// kinds in labels mode, and a row for every action, the keeper's slug trusted with `merge`.
+fn settings_config_yaml() -> String {
+    format!(
+        "{SETTINGS}tracker:\n  kinds:\n    source: labels\n  actions:\n    \
+         approve_plan: {{ people: issue_owner, apps: [] }}\n    \
+         approve_design: {{ people: issue_owner, apps: [] }}\n    \
+         approve_decomposition: {{ people: issue_owner, apps: [] }}\n    \
+         approve_pr: {{ people: codeowners, apps: [] }}\n    \
+         merge: {{ people: none, apps: [mintswarm-dev-keeper] }}\n"
+    )
+}
+
+#[tokio::test]
+async fn a_settings_config_yaml_naming_the_keepers_slug_pins_through_the_pairs() {
+    let project = one_repo();
+    let host = serve(&project, BASE_A);
+    for name in ["settings.yaml", "mappings/default.yaml"] {
+        host.remove_file("o/a", SETTINGS_HEAD, name);
+    }
+    host.put_file("o/a", SETTINGS_HEAD, "config.yaml", &settings_config_yaml());
+
+    let (pins, _) = pinned(&project, &host).await;
+    assert!(
+        !rows_at(&pins, "config.yaml").is_empty(),
+        "the split documents are pinned from config.yaml"
+    );
+
+    // Pairs that do not name the slug fail the pin, naming it.
+    let others = vec![("another-keeper".to_owned(), AppRole::Keeper)];
+    let error = pin_item(&host, &project, &others, &MemoryBlobs::new())
+        .await
+        .expect_err("the slug has no pair");
+    assert_eq!(error.class(), "invalid_config");
+    let PinError::Config(ProjectConfigError::UnmappedApp { slug, .. }) = &error else {
+        panic!("not an unmapped App: {error}");
+    };
+    assert_eq!(slug, "mintswarm-dev-keeper");
 }
 
 #[tokio::test]
@@ -679,7 +724,7 @@ async fn a_missing_required_document_is_permanent() {
     let host = serve(&project, BASE_A);
     host.remove_file("o/a", SETTINGS_HEAD, "settings.yaml");
     let blobs = MemoryBlobs::new();
-    let error = pin_item(&host, &project, &blobs)
+    let error = pin_item(&host, &project, &pairs(), &blobs)
         .await
         .expect_err("a missing settings.yaml fails the pin");
     assert_eq!(error.class(), "missing_document");
@@ -698,7 +743,7 @@ async fn a_missing_required_document_is_permanent() {
 
     // An inaccessible repository is permanent too.
     host.inaccessible();
-    let error = pin_item(&host, &project, &blobs)
+    let error = pin_item(&host, &project, &pairs(), &blobs)
         .await
         .expect_err("an inaccessible repository fails the pin");
     assert_eq!(error.class(), "read_inaccessible");
@@ -808,7 +853,7 @@ async fn definitions_that_fail_to_compile_are_refused_with_their_errors() {
     for (text, case) in cases {
         let host = serve_program(&project, "judged", text);
         let blobs = MemoryBlobs::new();
-        let error = pin_item(&host, &project, &blobs)
+        let error = pin_item(&host, &project, &pairs(), &blobs)
             .await
             .expect_err("definitions that do not compile fail the pin");
         assert_eq!(error.class(), "pipeline_invalid", "{case}");
@@ -833,7 +878,7 @@ async fn definitions_that_fail_to_compile_are_refused_with_their_errors() {
     // A document that is not YAML.
     let host = serve_program(&project, "judged", "a: [\n");
     let blobs = MemoryBlobs::new();
-    let error = pin_item(&host, &project, &blobs)
+    let error = pin_item(&host, &project, &pairs(), &blobs)
         .await
         .expect_err("a document that is not YAML fails the pin");
     assert_eq!(error.class(), "pipeline_invalid");
@@ -866,7 +911,7 @@ pipelines:
     host.put_file("o/a", BASE_A, CEILING, "capabilities: [read]\n");
     // A wide ceiling at the settings commit allows nothing.
     host.put_file("o/a", SETTINGS_HEAD, "ceiling.yaml", "{}\n");
-    let error = pin_item(&host, &project, &MemoryBlobs::new())
+    let error = pin_item(&host, &project, &pairs(), &MemoryBlobs::new())
         .await
         .expect_err("an agent beyond the ceiling fails the pin");
     assert_eq!(error.class(), "pipeline_invalid");
@@ -896,7 +941,7 @@ async fn definitions_with_imports_are_refused() {
     let text = verdict_pipeline("imports:\n  - { pack: \"@acme/base\", version: v1 }\n");
     let host = serve_program(&project, "judged", &text);
     let blobs = MemoryBlobs::new();
-    let error = pin_item(&host, &project, &blobs)
+    let error = pin_item(&host, &project, &pairs(), &blobs)
         .await
         .expect_err("definitions with imports fail the pin");
     assert_eq!(error.class(), "pipeline_imports");
@@ -955,7 +1000,7 @@ async fn only_the_documents_and_the_referenced_files_are_read() {
         ".mintswarm/agents/w.md",
         RepoReadError::TooLarge,
     );
-    let error = pin_item(&host, &project, &MemoryBlobs::new())
+    let error = pin_item(&host, &project, &pairs(), &MemoryBlobs::new())
         .await
         .expect_err("the referenced file cannot be read");
     assert_eq!(error.class(), "read_too_large");
@@ -988,7 +1033,7 @@ async fn no_pipeline_definitions_pin_with_no_program() {
     // An unrelated failure has no pipeline errors.
     let host = serve(&project, BASE_A);
     host.remove_file("o/a", SETTINGS_HEAD, "settings.yaml");
-    let error = pin_item(&host, &project, &MemoryBlobs::new())
+    let error = pin_item(&host, &project, &pairs(), &MemoryBlobs::new())
         .await
         .expect_err("a missing settings.yaml fails the pin");
     assert!(!error.is_refused());
@@ -1048,7 +1093,7 @@ async fn a_rate_limited_listing_is_transient_with_the_hosts_wait() {
     assert_eq!(failure_body(&error)["path"], ".mintswarm");
     // A host rate limit fails the pin as transient too.
     host.rate_limit(Some(wait));
-    let error = pin_item(&host, &project, &MemoryBlobs::new())
+    let error = pin_item(&host, &project, &pairs(), &MemoryBlobs::new())
         .await
         .expect_err("a rate limit fails the pin");
     assert!(error.is_transient());
@@ -1161,7 +1206,7 @@ async fn a_referenced_file_with_the_name_of_a_split_document_fails_the_pin() {
     // The store refuses every put, so a pin that stored a blob first would fail as
     // `blob_refused`.
     let blobs = MemoryBlobs::with_limit(0);
-    let error = pin_item(&collide(), &project, &blobs)
+    let error = pin_item(&collide(), &project, &pairs(), &blobs)
         .await
         .expect_err("the name is taken");
     assert_eq!(
@@ -1180,7 +1225,7 @@ async fn a_referenced_file_with_the_name_of_a_split_document_fails_the_pin() {
     assert_eq!(attempt.class, RetryClass::Retryable);
     assert_eq!(attempt.retry_after, Some(PENDING_RETRY));
 
-    let refused = pin_item(&serve(&project, BASE_A), &project, &blobs)
+    let refused = pin_item(&serve(&project, BASE_A), &project, &pairs(), &blobs)
         .await
         .expect_err("the store refuses every put");
     assert_eq!(refused.class(), "blob_refused");
@@ -1270,7 +1315,7 @@ async fn stored_policy(pins: &ItemPins, blobs: &MemoryBlobs) -> Policy {
 /// The error of pinning `project` on `host`, with a store that refuses every put: a pin that
 /// stored a blob before it failed would fail as `blob_refused`.
 async fn refused_pin(host: &FakeHost, project: &ProjectRecord) -> PinError {
-    let error = pin_item(host, project, &MemoryBlobs::with_limit(0)).await;
+    let error = pin_item(host, project, &pairs(), &MemoryBlobs::with_limit(0)).await;
     error.expect_err("the pin fails")
 }
 
@@ -1305,7 +1350,7 @@ async fn the_policy_holds_the_capabilities_the_ceiling_and_the_grants_with_their
     for (path, text) in [&deny, &allow] {
         host.put_file("o/a", SETTINGS_HEAD, path, text);
     }
-    let pinned = pin_item(&host, &project, &MemoryBlobs::new()).await;
+    let pinned = pin_item(&host, &project, &pairs(), &MemoryBlobs::new()).await;
     assert_eq!(pinned.expect("the item pins").dropped, []);
     let (pins, blobs) = self::pinned(&project, &host).await;
     let policy = stored_policy(&pins, &blobs).await;
@@ -1489,7 +1534,7 @@ async fn a_tolerated_error_drops_its_grant_and_keeps_a_deny_that_still_guards() 
     put(&redundant.0, &redundant.1);
 
     let blobs = MemoryBlobs::new();
-    let pinned = pin_item(&host, &project, &blobs).await;
+    let pinned = pin_item(&host, &project, &pairs(), &blobs).await;
     let pinned = pinned.expect("the item pins");
     let mut found: Vec<_> = pinned
         .dropped

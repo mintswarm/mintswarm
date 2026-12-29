@@ -71,7 +71,7 @@ use mintswarm_domain::pipeline::load::{
     CompiledProgram, DocumentSet, FileOrigin, LoadContext, LoadError, LoadInput, compile,
     document_set,
 };
-use mintswarm_domain::project::{CodeRepository, Location, ProjectRecord};
+use mintswarm_domain::project::{AppRole, CodeRepository, Location, ProjectRecord};
 use mintswarm_domain::vcs::{BranchName, Entry, Listing, RepoPath};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
@@ -1036,9 +1036,9 @@ async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result
 /// 1. the head of every code repository's work branch, its base;
 /// 2. each location's commit: its repository's base when it is in tree
 ///    ([`ProjectRecord::in_tree`]), and the head of its ref otherwise;
-/// 3. [`load_project_config`] at both commits, with no App slug pairs: the pin records the
-///    documents as read, and actions a `config.yaml` split names by slug stay unmapped, for
-///    [`ProjectConfig::actions`] to name when they are read;
+/// 3. [`load_project_config`] at both commits, with the plane's App slug-to-role pairs `apps`:
+///    the pin records the documents as read, the actions a `config.yaml` split names by slug
+///    mapped to App roles through `apps`, and a slug no pair maps fails the pin;
 /// 4. the listing of the definitions location, with nothing but a regular file, or nothing at all,
 ///    in each stage file's place ([`refused_stage_files`]); a file it shows that step 3 read as
 ///    absent is an unexpected read error, so that neither an agent nor a document is lost;
@@ -1062,6 +1062,7 @@ async fn put_blob<B: BlobStore>(blobs: &B, sha256: &str, bytes: &[u8]) -> Result
 pub async fn pin_item<H: PinHost, B: BlobStore>(
     host: &H,
     record: &ProjectRecord,
+    apps: &[(String, AppRole)],
     blobs: &B,
 ) -> Result<Pinned, PinError> {
     let mut bases = BTreeMap::new();
@@ -1097,7 +1098,7 @@ pub async fn pin_item<H: PinHost, B: BlobStore>(
         .await?,
     };
     let reads = HostedLocations::new(host);
-    let config = load_project_config(&reads, record, &pins, None)
+    let config = load_project_config(&reads, record, &pins, Some(apps))
         .await
         .map_err(PinError::Config)?;
     let listed = list_definitions(host, record.definitions(), &pins).await?;
