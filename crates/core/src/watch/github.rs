@@ -18,7 +18,8 @@
 //! `app`, `check_name`, `head_sha` and `pull_requests`, and a `requested_action` also its
 //! button's `action_identifier`; its `external_id` stays in `detail`. The rest of the
 //! GitHub-written text stays in `detail` as untrusted text, the branch names `head_branch` and
-//! `ref` included, which are only form-checked.
+//! `ref` included, which are only form-checked. A ninth attribute, `echo`, is set by ingest's
+//! echo linking, never here.
 //!
 //! [`Senders`] says who the sender is, and [`ProjectSenders`] says it per project, resolving the
 //! event's repository to its project through the [`ProjectRoutes`]. With no authors listed, a
