@@ -8,6 +8,7 @@
 //! | `USAGE`, `CONFIG` | 2 |
 //! | `UNREACHABLE` | 3 |
 //! | the gRPC code, then the `ErrorInfo` reason when there is one | 1 |
+//! | `UNAUTHENTICATED`, then the reason, for a stored session that has ended | 1 |
 //! | `INTERNAL` | 1 |
 //!
 //! A failed write, `tickets draft` or `tickets submit`, ends its line with the ids it sent,
@@ -38,7 +39,19 @@ pub enum Error {
     /// The plane answered the call with an error.
     #[error("{}", .0.message())]
     Rpc(tonic::Status),
-    /// The CLI could not write the plane's answer.
+    /// The plane refused the session stored for `origin`: it expired, was revoked or is no
+    /// longer admitted.
+    #[error(
+        "the session stored for {origin} has ended (expired, revoked or no longer admitted): \
+         run mintswarm login to sign in again"
+    )]
+    SessionEnded {
+        /// The plane's origin, which keys the stored session.
+        origin: String,
+        /// The plane's `UNAUTHENTICATED` answer.
+        status: tonic::Status,
+    },
+    /// The CLI could not write the plane's answer, or the plane's answer is unusable.
     #[error("{0}")]
     Internal(String),
     /// A write failed with `error`, after sending `session` and `request_id`.
@@ -59,7 +72,7 @@ impl Error {
         match self {
             Self::Usage(_) | Self::Config(_) => 2,
             Self::Unreachable { .. } => 3,
-            Self::Rpc(_) | Self::Internal(_) => 1,
+            Self::Rpc(_) | Self::SessionEnded { .. } | Self::Internal(_) => 1,
             Self::Sent { error, .. } => error.exit_code(),
         }
     }
@@ -73,14 +86,18 @@ impl Error {
             Self::Unreachable { .. } => "UNREACHABLE".to_owned(),
             Self::Internal(_) => "INTERNAL".to_owned(),
             Self::Sent { error, .. } => error.class(),
-            Self::Rpc(status) => {
-                let code = code_name(status.code());
-                match status.get_details_error_info() {
-                    Some(info) if !info.reason.is_empty() => format!("{code} {}", info.reason),
-                    _ => code.to_owned(),
-                }
-            }
+            Self::Rpc(status) | Self::SessionEnded { status, .. } => rpc_class(status),
         }
+    }
+}
+
+/// The class of an RPC error: the gRPC code's name, then the `ErrorInfo` reason when the
+/// status carries one.
+fn rpc_class(status: &tonic::Status) -> String {
+    let code = code_name(status.code());
+    match status.get_details_error_info() {
+        Some(info) if !info.reason.is_empty() => format!("{code} {}", info.reason),
+        _ => code.to_owned(),
     }
 }
 
@@ -164,6 +181,28 @@ mod tests {
                 .to_string()
                 .ends_with(" [session s request_id r]")
         );
+    }
+
+    #[test]
+    fn an_ended_session_says_to_log_in_again() {
+        let ended = Error::SessionEnded {
+            origin: "http://127.0.0.1:8788".to_owned(),
+            status: Status::with_error_details(
+                Code::Unauthenticated,
+                "expired",
+                ErrorDetails::with_error_info("SESSION_EXPIRED", "mintswarm.dev", HashMap::new()),
+            ),
+        };
+        assert_eq!(
+            (ended.class(), ended.exit_code()),
+            ("UNAUTHENTICATED SESSION_EXPIRED".to_owned(), 1)
+        );
+        assert!(ended.to_string().contains("mintswarm login"));
+        let bare = Error::SessionEnded {
+            origin: String::new(),
+            status: Status::unauthenticated("no session"),
+        };
+        assert_eq!(bare.class(), "UNAUTHENTICATED");
     }
 
     #[test]

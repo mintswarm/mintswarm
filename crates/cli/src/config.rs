@@ -59,7 +59,7 @@ impl Config {
             Some(path) => read(path)?.ok_or_else(|| {
                 Error::Config(format!("the config file {} does not exist", path.display()))
             })?,
-            None => match default_path() {
+            None => match config_dir().map(|dir| dir.join(FILE)) {
                 Some(path) => read(&path)?.unwrap_or_default(),
                 None => File::default(),
             },
@@ -83,15 +83,29 @@ impl Config {
             timeout: Duration::from_secs(timeout),
         })
     }
+
+    /// The plane's origin, which keys the session store: `http://`, the address's host in lower
+    /// case and, when the address names one, `:` and its port as written, with no path and no
+    /// trailing slash.
+    pub fn origin(&self) -> String {
+        // `load` has checked that the address parses as an `http` URI with a host.
+        let uri = Endpoint::from_shared(self.address.clone())
+            .map(|endpoint| endpoint.uri().clone())
+            .unwrap_or_default();
+        let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+        match uri.port() {
+            Some(port) => format!("http://{host}:{}", port.as_str()),
+            None => format!("http://{host}"),
+        }
+    }
 }
 
-/// The default config path, when `XDG_CONFIG_HOME` or `HOME` is set.
-fn default_path() -> Option<PathBuf> {
+/// The user's config directory, `$XDG_CONFIG_HOME`, else `$HOME/.config`, when either is set.
+pub(crate) fn config_dir() -> Option<PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     set("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|dir| dir.join(FILE))
 }
 
 /// Reads and parses the file at `path`, `None` when it does not exist.
@@ -171,6 +185,24 @@ mod tests {
                 "{timeout}"
             );
         }
+    }
+
+    #[test]
+    fn origin_is_scheme_host_and_port() {
+        let origin = |address: &str| {
+            Config {
+                address: address.to_owned(),
+                project: None,
+                timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            }
+            .origin()
+        };
+        assert_eq!(origin("http://127.0.0.1:8788/"), "http://127.0.0.1:8788");
+        assert_eq!(
+            origin("http://Plane.Example:80/x"),
+            "http://plane.example:80"
+        );
+        assert_eq!(origin("http://plane.example"), "http://plane.example");
     }
 
     #[test]

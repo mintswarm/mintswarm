@@ -1,0 +1,351 @@
+//! `login` and `logout`, over `AuthService`.
+//!
+//! `login` picks the provider, the one the plane offers or `--provider`, and makes one
+//! `BeginLogin` with `CLIENT_KIND_CLI` and the host's name. A device challenge is shown on
+//! stderr, the plane's request description first, and polled until it grants a session or
+//! expires; a poll is tried again only after a failure that may clear. A credentials answer
+//! reads the login token from stdin, with echo off at a terminal, and sends it in
+//! `CompleteLogin`. The granted session is stored for the plane's origin (see
+//! [`crate::store`]), and stdout gets the grant without its token.
+//!
+//! `logout` makes one `Logout` with the stored session and removes it once the plane has ended
+//! it, or had already.
+
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::time::{Duration, SystemTime};
+
+use mintswarm_proto::auth::v1::auth_service_client::AuthServiceClient;
+use mintswarm_proto::auth::v1::begin_login_response::Start;
+use mintswarm_proto::auth::v1::complete_login_request::Credentials;
+use mintswarm_proto::auth::v1::poll_device_login_response::Result as Poll;
+use mintswarm_proto::auth::v1::{
+    BeginLoginRequest, ClientKind, CompleteLoginRequest, DeviceChallenge, ListProvidersRequest,
+    LogoutRequest, LogoutResponse, PollDeviceLoginRequest, SessionGrant,
+};
+use mintswarm_proto::common::v1::Secret;
+use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+use tokio::signal::unix::{SignalKind, signal};
+use tonic::{Code, Status};
+
+use crate::commands::{Connection, call, print, send};
+use crate::error::Error;
+use crate::store::SessionToken;
+
+/// The poll interval when the challenge gives none.
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The shortest poll interval.
+const MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The signals that end the login at the token prompt, after the terminal is restored, with
+/// the exit code 128 plus the signal's number.
+const ENDING: [fn() -> SignalKind; 3] = [
+    SignalKind::interrupt,
+    SignalKind::quit,
+    SignalKind::terminate,
+];
+
+/// Signs in to the plane with `provider`, or the one provider it offers, and stores the
+/// session granted. `connection` carries no session.
+///
+/// # Errors
+///
+/// [`Error::Usage`] when no provider is given and the plane offers none or several, when the
+/// provider signs in through a browser, or when the login token read is empty;
+/// [`Error::Internal`] when the plane's answer is unusable, such as a device challenge
+/// without a handle; [`Error::Config`] when the session cannot be stored; and otherwise the
+/// errors of [`call`], the expired device code as [`Error::Rpc`] with `DEADLINE_EXCEEDED`.
+pub async fn login(connection: Connection, provider: Option<String>) -> Result<(), Error> {
+    let provider = match provider {
+        Some(provider) => provider,
+        None => only_provider(&connection).await?,
+    };
+    let host = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    let begin = BeginLoginRequest {
+        provider: provider.clone(),
+        client_kind: ClientKind::Cli as i32,
+        host: host.clone(),
+    };
+    let started = call(
+        &connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.begin_login(begin).await },
+    )
+    .await?;
+    let grant = match started.start {
+        Some(Start::Device(challenge)) => device(&connection, challenge).await?,
+        Some(Start::Credentials(_)) => {
+            let token = read_token().await?;
+            let complete = CompleteLoginRequest {
+                provider,
+                client_kind: ClientKind::Cli as i32,
+                host,
+                credentials: Some(Credentials::Token(Secret { value: token })),
+            };
+            call(
+                &connection,
+                AuthServiceClient::new,
+                |mut client| async move { client.complete_login(complete).await },
+            )
+            .await?
+            .session
+            .ok_or_else(|| Error::Internal("the plane granted no session".to_owned()))?
+        }
+        Some(Start::Redirect(_)) => {
+            return Err(Error::Usage(format!(
+                "the provider {provider} signs in through a browser, which the CLI does not offer"
+            )));
+        }
+        None => {
+            return Err(Error::Internal(
+                "the plane's BeginLogin answer starts no login".to_owned(),
+            ));
+        }
+    };
+    keep(&connection, grant).await
+}
+
+/// Ends the stored session with one `Logout` and removes it; with none stored, says so and
+/// makes no call.
+///
+/// # Errors
+///
+/// The errors of [`call`] but [`Error::SessionEnded`], which still removes the token, and
+/// [`Error::Config`] when the token cannot be removed.
+pub async fn logout(connection: Connection) -> Result<(), Error> {
+    let origin = connection.config.origin();
+    let Some(token) = connection.store.read(&origin).await else {
+        eprintln!("mintswarm: no session is stored for {origin}, so there is none to end");
+        return Ok(());
+    };
+    let connection = connection.with_session(Some(token));
+    let answer = match call(
+        &connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.logout(LogoutRequest {}).await },
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        Err(Error::SessionEnded { .. }) => LogoutResponse {},
+        Err(error) => return Err(error),
+    };
+    connection.store.remove(&origin).await?;
+    print(&answer)
+}
+
+/// The one provider the plane offers.
+async fn only_provider(connection: &Connection) -> Result<String, Error> {
+    let providers = call(
+        connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.list_providers(ListProvidersRequest {}).await },
+    )
+    .await?
+    .providers;
+    match providers.as_slice() {
+        [only] => Ok(only.id.clone()),
+        [] => Err(Error::Usage(
+            "the plane offers no login provider".to_owned(),
+        )),
+        several => Err(Error::Usage(format!(
+            "the plane offers several login providers, {}: pass --provider ID",
+            several
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// Shows the device challenge on stderr and polls it until it grants a session.
+async fn device(
+    connection: &Connection,
+    challenge: DeviceChallenge,
+) -> Result<SessionGrant, Error> {
+    let handle = challenge
+        .handle
+        .filter(|handle| !handle.value.is_empty())
+        .ok_or_else(|| Error::Internal("the plane's device challenge has no handle".to_owned()))?;
+    let mut stderr = std::io::stderr().lock();
+    if !challenge.description.is_empty() {
+        let _ = writeln!(stderr, "{}", challenge.description);
+    }
+    let _ = writeln!(
+        stderr,
+        "Open {} and enter the code {}",
+        challenge.verification_url, challenge.user_code
+    );
+    let _ = writeln!(stderr, "Waiting for the sign-in to be approved...");
+    drop(stderr);
+    let interval = challenge
+        .interval
+        .and_then(|interval| Duration::try_from(interval).ok())
+        .filter(|interval| !interval.is_zero())
+        .unwrap_or(DEFAULT_INTERVAL)
+        .max(MIN_INTERVAL);
+    let expires_at = challenge
+        .expires_at
+        .and_then(|expires_at| SystemTime::try_from(expires_at).ok());
+    loop {
+        tokio::time::sleep(interval).await;
+        if expires_at.is_some_and(|expires_at| SystemTime::now() >= expires_at) {
+            return Err(Error::Rpc(Status::deadline_exceeded(
+                "the device code expired before the sign-in was approved: run mintswarm login \
+                 again",
+            )));
+        }
+        let poll = PollDeviceLoginRequest {
+            handle: Some(handle.clone()),
+        };
+        match call(
+            connection,
+            AuthServiceClient::new,
+            |mut client| async move { client.poll_device_login(poll).await },
+        )
+        .await
+        {
+            Ok(answer) => match answer.result {
+                Some(Poll::Pending(_)) => {}
+                Some(Poll::Session(grant)) => return Ok(grant),
+                None => {
+                    return Err(Error::Internal(
+                        "the plane's PollDeviceLogin answer is empty".to_owned(),
+                    ));
+                }
+            },
+            Err(error) if transient(&error) => {
+                eprintln!(
+                    "mintswarm: warning: the poll failed with {}, so it is tried again",
+                    error.class()
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Whether a failed poll may clear: `UNAVAILABLE` from the plane, no answer at its address, or
+/// a `DEADLINE_EXCEEDED` the transport raised, which carries its cause.
+fn transient(error: &Error) -> bool {
+    match error {
+        Error::Unreachable { .. } => true,
+        Error::Rpc(status) => {
+            status.code() == Code::Unavailable
+                || (status.code() == Code::DeadlineExceeded
+                    && std::error::Error::source(status).is_some())
+        }
+        _ => false,
+    }
+}
+
+/// Stores the grant's token for the plane's origin and prints the grant without it; when the
+/// store cannot keep it, ends the new session with a best-effort `Logout`.
+async fn keep(connection: &Connection, mut grant: SessionGrant) -> Result<(), Error> {
+    let token = grant
+        .token
+        .take()
+        .and_then(|token| SessionToken::new(token.value))
+        .ok_or_else(|| Error::Internal("the plane's session token is unusable".to_owned()))?;
+    let origin = connection.config.origin();
+    if let Err(error) = connection.store.write(&origin, &token).await {
+        let _ = send(
+            &connection.config,
+            Some(&token),
+            AuthServiceClient::new,
+            |mut client| async move { client.logout(LogoutRequest {}).await },
+        )
+        .await;
+        return Err(error);
+    }
+    print(&grant)
+}
+
+/// Reads the login token: at a terminal with echo off behind the prompt `Login token: `, else
+/// one line from stdin. Ctrl-C, `Ctrl-\` or SIGTERM at the prompt restores the terminal and
+/// exits with 128 plus the signal's number.
+async fn read_token() -> Result<String, Error> {
+    let line = if std::io::stdin().is_terminal() {
+        prompt().await?
+    } else {
+        read_line().await?
+    };
+    let token = line
+        .strip_suffix('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .unwrap_or(&line)
+        .to_owned();
+    if token.is_empty() {
+        return Err(Error::Usage("no login token was given on stdin".to_owned()));
+    }
+    Ok(token)
+}
+
+/// The terminal settings to restore once the token is read.
+struct Restore(Termios);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &self.0);
+    }
+}
+
+/// Clears `ECHO` on the terminal, dropping input typed ahead, then writes the prompt and reads
+/// one line; the settings are restored on every return, and by the handler of SIGINT
+/// (Ctrl-C), SIGQUIT (`Ctrl-\`) or SIGTERM before it exits with 128 plus the signal's number.
+async fn prompt() -> Result<String, Error> {
+    let terminal = |error: rustix::io::Errno| {
+        Error::Internal(format!("cannot turn the terminal's echo off: {error}"))
+    };
+    let saved = tcgetattr(std::io::stdin()).map_err(terminal)?;
+    let mut handlers = Vec::with_capacity(ENDING.len());
+    for kind in ENDING.map(|kind| kind()) {
+        let handler = signal(kind).map_err(|error| {
+            Error::Internal(format!(
+                "cannot handle signal {}: {error}",
+                kind.as_raw_value()
+            ))
+        })?;
+        handlers.push((kind.as_raw_value(), handler));
+    }
+    let mut quiet = saved.clone();
+    quiet.local_modes.remove(LocalModes::ECHO);
+    tcsetattr(std::io::stdin(), OptionalActions::Flush, &quiet).map_err(terminal)?;
+    let restore = Restore(saved.clone());
+    // The handlers stay for the rest of the login, so the signals still end it; restoring
+    // the saved settings again then changes nothing.
+    for (number, mut handler) in handlers {
+        let saved = saved.clone();
+        tokio::spawn(async move {
+            if handler.recv().await.is_some() {
+                let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &saved);
+                eprintln!();
+                std::process::exit(128 + number);
+            }
+        });
+    }
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(stderr, "Login token: ");
+    let _ = stderr.flush();
+    drop(stderr);
+    let line = read_line().await;
+    drop(restore);
+    eprintln!();
+    line
+}
+
+/// One line from stdin, read on a blocking thread.
+async fn read_line() -> Result<String, Error> {
+    let failed = |error: String| Error::Internal(format!("cannot read stdin: {error}"));
+    tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).map(|_| line)
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))?
+    .map_err(|error| failed(error.to_string()))
+}
