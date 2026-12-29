@@ -115,21 +115,26 @@ mod pg_tests {
         ListProvidersRequest,
     };
     use mintswarm_proto::common::v1::Secret as ProtoSecret;
+    use mintswarm_proto::control::v1::attention_service_client::AttentionServiceClient;
     use mintswarm_proto::control::v1::control_service_client::ControlServiceClient;
     use mintswarm_proto::control::v1::intake_service_client::IntakeServiceClient;
     use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
     use mintswarm_proto::control::v1::{
-        AcknowledgeDirectiveRequest, DirectiveState, DraftTicketRequest, GetItemRequest,
-        GetPullRequest, Item, ListItemsRequest, ListItemsResponse, ListPullsRequest,
-        ListPullsResponse, Pull, PullPhase, ReleaseDirectiveResponse, RenewDirectivesResponse,
-        SearchTicketsRequest, SearchTicketsResponse, SubmitTicketRequest, TicketDraft,
-        ValidateTicketResponse, lease_state,
+        AcknowledgeDirectiveRequest, AttentionView, DirectiveState, DraftTicketRequest,
+        GetItemAttentionRequest, GetItemAttentionResponse, GetItemRequest, GetPullRequest, Item,
+        ListAttentionRequest, ListAttentionResponse, ListItemsRequest, ListItemsResponse,
+        ListPullsRequest, ListPullsResponse, Pull, PullPhase, ReleaseDirectiveResponse,
+        RenewDirectivesResponse, SearchTicketsRequest, SearchTicketsResponse, SubmitTicketRequest,
+        TicketDraft, ValidateTicketResponse, attention_row::Subject as AttentionSubject,
+        lease_state,
     };
+    use mintswarm_proto::job::interaction::{InteractionPull, NewInteraction, RecordedJob};
     use mintswarm_proto::job::kind::Kind;
     use mintswarm_proto::job::queue::{
         AffinityGraces, AssignSettings, JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings,
+        ServiceScope,
     };
-    use mintswarm_proto::job::v1::{Executor, JobKind, JobStatus, WorkItemKind};
+    use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, JobStatus, WorkItemKind};
     use mintswarm_proto::watch::v1::watch_service_client::WatchServiceClient;
     use mintswarm_proto::watch::v1::{
         GetServerInfoRequest, ListWatchEventsRequest, MarkKind, SubscribeRequest, WatchFilter,
@@ -1560,5 +1565,212 @@ mod pg_tests {
             .expect("the host stops in time")
             .expect("the host task ends")
             .expect("the host stops cleanly");
+    }
+
+    /// Opens an assumption on item [`BLOCKED`] and an escalation on pull request [`PULL`], both
+    /// assigned to someone other than any caller.
+    async fn open_attention(queue: &PgJobQueue) {
+        let job = |scope, kind| NewJob {
+            scope,
+            kind: Kind::Interaction(kind),
+            executor: Executor::Interactive,
+            requirements: serde_json::json!({}),
+            payload: serde_json::json!({}),
+            priority: 0,
+            delay: Duration::ZERO,
+            coalesce_key: None,
+        };
+        let assigned = vec![MAINTAINER.to_owned()];
+        queue
+            .insert(
+                vec![
+                    RecordedJob {
+                        job: job(
+                            NewJobScope::Item(NewWorkItem {
+                                project: project(),
+                                issue: IssueNumber(BLOCKED),
+                                kind: WorkItemKind::Implementation,
+                                parent: None,
+                            }),
+                            InteractionKind::Assumption,
+                        ),
+                        record: Some(NewInteraction {
+                            assigned_logins: assigned.clone(),
+                            subject: serde_json::json!({ "question": "keep the old reader?" }),
+                            ..NewInteraction::default()
+                        }),
+                    },
+                    RecordedJob {
+                        job: job(
+                            NewJobScope::Service(ServiceScope {
+                                project: project(),
+                                issue: Some(IssueNumber(PULL)),
+                            }),
+                            InteractionKind::Escalation,
+                        ),
+                        record: Some(NewInteraction {
+                            pull: Some(InteractionPull {
+                                repository: REPO.to_owned(),
+                                number: PrNumber(PULL),
+                            }),
+                            assigned_logins: assigned,
+                            subject: serde_json::json!({ "reason": "the retries ran out" }),
+                            ..NewInteraction::default()
+                        }),
+                    },
+                ],
+                Vec::new(),
+            )
+            .await
+            .expect("the interactions are stored");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_attention_reads_are_the_same_over_grpc_and_http_json() {
+        let db = database().await;
+        let (admission, senders) = admission_and_senders();
+        fill(&db, tracker(), &admission, &senders).await;
+        let queue = queue_on(&db).await;
+        open_attention(&queue).await;
+
+        let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("bound");
+        let services = async move {
+            let pool = queue.pool().clone();
+            let mut services = api_services(
+                queue,
+                admission,
+                GitHost::default(),
+                no_filers(),
+                &BTreeMap::new(),
+                None,
+            );
+            let availability = Availability::new(AvailabilityParts::of(
+                pool,
+                &services.auth,
+                AvailabilityRest {
+                    grants: None,
+                    act_as_user: true,
+                    accepted: Arc::new(NoAcceptedState),
+                    codeowners: BTreeMap::new(),
+                    confirm: never_confirm(),
+                    git: GitHost::default(),
+                },
+            ));
+            services.attention = services.attention.with_caller(Arc::new(availability));
+            services
+        };
+        let hosted = tokio::spawn(host(
+            Arc::new(MemoryWatchLog::new()),
+            senders,
+            deliveries,
+            ApiListener::with_api(listener, services),
+            Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
+            None,
+            |_| {},
+        ));
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        let mut client = AttentionServiceClient::new(channel);
+        let mut grpc_lists = Vec::new();
+        for view in [AttentionView::Default, AttentionView::Full] {
+            grpc_lists.push(
+                client
+                    .list_attention(ListAttentionRequest {
+                        project: PROJECT.to_owned(),
+                        view: view as i32,
+                        ..ListAttentionRequest::default()
+                    })
+                    .await
+                    .expect("ListAttention is answered")
+                    .into_inner(),
+            );
+        }
+        let grpc_item = client
+            .get_item_attention(GetItemAttentionRequest {
+                project: PROJECT.to_owned(),
+                number: BLOCKED,
+            })
+            .await
+            .expect("GetItemAttention is answered")
+            .into_inner();
+        let mut http_lists: Vec<ListAttentionResponse> = Vec::new();
+        for view in ["ATTENTION_VIEW_DEFAULT", "ATTENTION_VIEW_FULL"] {
+            http_lists.push(
+                http(
+                    addr,
+                    &format!("/v1/projects/{PROJECT}/attention?view={view}"),
+                    "ListAttentionResponse",
+                )
+                .await
+                .transcode_to()
+                .expect("a ListAttentionResponse"),
+            );
+        }
+        let http_item: GetItemAttentionResponse = http(
+            addr,
+            &format!("/v1/projects/{PROJECT}/items/{BLOCKED}/attention"),
+            "GetItemAttentionResponse",
+        )
+        .await
+        .transcode_to()
+        .expect("a GetItemAttentionResponse");
+        let body = reqwest::get(format!("http://{addr}/openapi.json"))
+            .await
+            .expect("the API listener answers HTTP")
+            .text()
+            .await
+            .expect("a body");
+        let document: serde_json::Value = serde_json::from_str(&body).expect("a JSON document");
+        receiver.close_queue();
+        tokio::time::timeout(DEADLINE, hosted)
+            .await
+            .expect("the host stops in time")
+            .expect("the host task ends")
+            .expect("the host stops cleanly");
+
+        assert_eq!(http_lists, grpc_lists);
+        assert_eq!(http_item, grpc_item);
+        let [default, full] = grpc_lists.as_slice() else {
+            panic!("two lists: {grpc_lists:?}");
+        };
+        let rows = |list: &ListAttentionResponse| -> Vec<String> {
+            list.rows.iter().map(|row| row.row.clone()).collect()
+        };
+        assert_eq!(
+            rows(full),
+            [format!("{REPO}#{PULL}"), BLOCKED.to_string()],
+            "{full:?}"
+        );
+        let Some(AttentionSubject::Pull(pull)) = &full.rows[0].subject else {
+            panic!("a pull row: {full:?}");
+        };
+        assert_ne!(
+            pull.pull.as_ref().map(|pull| pull.phase),
+            Some(PullPhase::Unspecified as i32),
+            "the row holds the pull row's phase: {pull:?}"
+        );
+        assert!(!pull.head_sha.is_empty(), "{pull:?}");
+        // A request without `authorization` names no caller, so the default view holds every
+        // entry the full view does.
+        assert_eq!(default.rows, full.rows, "{default:?}");
+        assert_eq!(grpc_item.entries.len(), 1, "{grpc_item:?}");
+        for path in [
+            "/v1/projects/{project}/attention",
+            "/v1/projects/{project}/items/{number}/attention",
+        ] {
+            assert!(
+                document["paths"][path]["get"].is_object(),
+                "{path} is in the OpenAPI document"
+            );
+        }
     }
 }

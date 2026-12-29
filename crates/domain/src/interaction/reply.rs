@@ -336,7 +336,7 @@ pub struct RunEnded<R> {
 ///    admitted first; [`RunEnded`] with them when it is not;
 /// 2. else the one live run that every entry it came with shares, `entry_runs` giving each
 ///    entry's run;
-/// 3. else the first-admitted live run;
+/// 3. else the item's [`default_run`], its first-admitted live run;
 /// 4. else none.
 pub fn message_run<R: Clone + PartialEq>(
     named: Option<&R>,
@@ -358,7 +358,14 @@ pub fn message_run<R: Clone + PartialEq>(
     {
         return Ok(Some(first.clone()));
     }
-    Ok(live.first().cloned())
+    Ok(default_run(live).cloned())
+}
+
+/// The default run of an item whose `live` runs are given first admitted first: the first of
+/// them, the item's first-admitted live run; `None` when it has no live run. A message that names
+/// no run and whose sets share no live run goes to it, and the Control API marks it.
+pub fn default_run<R>(live: &[R]) -> Option<&R> {
+    live.first()
 }
 
 /// `draft` without what `sent` sent: the entries with a reference `sent` holds, and the message

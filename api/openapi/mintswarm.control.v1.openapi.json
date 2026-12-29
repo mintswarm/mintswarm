@@ -154,6 +154,172 @@
         },
         "type": "object"
       },
+      "AttentionCount": {
+        "properties": {
+          "count": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "INTERACTION_KIND_UNSPECIFIED",
+              "INTERACTION_KIND_ANSWER",
+              "INTERACTION_KIND_APPROVE_DESIGN",
+              "INTERACTION_KIND_APPROVE_DECOMPOSITION",
+              "INTERACTION_KIND_APPROVE_PLAN",
+              "INTERACTION_KIND_REVIEW_PR",
+              "INTERACTION_KIND_EXTERNAL_STEPS",
+              "INTERACTION_KIND_ESCALATION",
+              "INTERACTION_KIND_CANCELLED",
+              "INTERACTION_KIND_CAPACITY",
+              "INTERACTION_KIND_PERMISSION",
+              "INTERACTION_KIND_HUMAN_CALL",
+              "INTERACTION_KIND_ASSUMPTION",
+              "INTERACTION_KIND_REVIEW_REQUEST",
+              "INTERACTION_KIND_NOTICE"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AttentionEntry": {
+        "properties": {
+          "answered": {
+            "type": "boolean"
+          },
+          "assignedLogins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "callPath": {
+            "type": "string"
+          },
+          "interaction": {
+            "type": "string"
+          },
+          "job": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "INTERACTION_KIND_UNSPECIFIED",
+              "INTERACTION_KIND_ANSWER",
+              "INTERACTION_KIND_APPROVE_DESIGN",
+              "INTERACTION_KIND_APPROVE_DECOMPOSITION",
+              "INTERACTION_KIND_APPROVE_PLAN",
+              "INTERACTION_KIND_REVIEW_PR",
+              "INTERACTION_KIND_EXTERNAL_STEPS",
+              "INTERACTION_KIND_ESCALATION",
+              "INTERACTION_KIND_CANCELLED",
+              "INTERACTION_KIND_CAPACITY",
+              "INTERACTION_KIND_PERMISSION",
+              "INTERACTION_KIND_HUMAN_CALL",
+              "INTERACTION_KIND_ASSUMPTION",
+              "INTERACTION_KIND_REVIEW_REQUEST",
+              "INTERACTION_KIND_NOTICE"
+            ],
+            "type": "string"
+          },
+          "notice": {
+            "$ref": "#/components/schemas/NoticeDetail"
+          },
+          "openedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "pullEscalation": {
+            "$ref": "#/components/schemas/PullEscalationDetail"
+          },
+          "resumesAfter": {
+            "type": "string"
+          },
+          "reviewRequest": {
+            "$ref": "#/components/schemas/ReviewRequestDetail"
+          },
+          "run": {
+            "type": "string"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "subjectSha256": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AttentionPull": {
+        "properties": {
+          "headSha": {
+            "type": "string"
+          },
+          "pull": {
+            "$ref": "#/components/schemas/PullRef"
+          }
+        },
+        "type": "object"
+      },
+      "AttentionRow": {
+        "properties": {
+          "counts": {
+            "items": {
+              "$ref": "#/components/schemas/AttentionCount"
+            },
+            "type": "array"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AttentionEntry"
+            },
+            "type": "array"
+          },
+          "group": {
+            "enum": [
+              "ATTENTION_GROUP_UNSPECIFIED",
+              "ATTENTION_GROUP_BLOCKING",
+              "ATTENTION_GROUP_REVIEW_REQUEST",
+              "ATTENTION_GROUP_ASSUMPTION",
+              "ATTENTION_GROUP_NOTICE"
+            ],
+            "type": "string"
+          },
+          "item": {
+            "$ref": "#/components/schemas/ItemRef"
+          },
+          "oldest": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "pull": {
+            "$ref": "#/components/schemas/AttentionPull"
+          },
+          "row": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AttentionRun": {
+        "properties": {
+          "admittedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "defaultRun": {
+            "type": "boolean"
+          },
+          "pipeline": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Budget": {
         "properties": {
           "accounts": {
@@ -436,6 +602,26 @@
               "GATE_REPORT_VERDICT_FAILED"
             ],
             "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "GetItemAttentionResponse": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AttentionEntry"
+            },
+            "type": "array"
+          },
+          "item": {
+            "$ref": "#/components/schemas/ItemRef"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/AttentionRun"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -829,6 +1015,23 @@
         },
         "type": "object"
       },
+      "ListAttentionResponse": {
+        "properties": {
+          "nextPageToken": {
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/AttentionRow"
+            },
+            "type": "array"
+          },
+          "waitingForRunner": {
+            "$ref": "#/components/schemas/WaitingForRunner"
+          }
+        },
+        "type": "object"
+      },
       "ListDirectivesResponse": {
         "properties": {
           "directives": {
@@ -937,6 +1140,63 @@
               "$ref": "#/components/schemas/Warning"
             },
             "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "NoticeDetail": {
+        "properties": {
+          "facts": {
+            "items": {
+              "$ref": "#/components/schemas/NoticeFact"
+            },
+            "type": "array"
+          },
+          "incident": {
+            "type": "boolean"
+          },
+          "links": {
+            "items": {
+              "$ref": "#/components/schemas/NoticeLink"
+            },
+            "type": "array"
+          },
+          "recipientLogins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recipientTeams": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "$ref": "#/components/schemas/UntrustedText"
+          }
+        },
+        "type": "object"
+      },
+      "NoticeFact": {
+        "properties": {
+          "label": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "value": {
+            "$ref": "#/components/schemas/UntrustedText"
+          }
+        },
+        "type": "object"
+      },
+      "NoticeLink": {
+        "properties": {
+          "label": {
+            "$ref": "#/components/schemas/UntrustedText"
+          },
+          "url": {
+            "type": "string"
           }
         },
         "type": "object"
@@ -1122,6 +1382,20 @@
           },
           "url": {
             "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PullEscalationDetail": {
+        "properties": {
+          "assignee": {
+            "type": "string"
+          },
+          "headSha": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/UntrustedText"
           }
         },
         "type": "object"
@@ -1349,6 +1623,17 @@
         },
         "type": "object"
       },
+      "ReviewRequestDetail": {
+        "properties": {
+          "reviewer": {
+            "type": "string"
+          },
+          "team": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "ReviewRound": {
         "properties": {
           "counts": {
@@ -1373,6 +1658,23 @@
       },
       "Revoked": {
         "properties": {},
+        "type": "object"
+      },
+      "RunnerRequirement": {
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "probes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "SearchTicketsResponse": {
@@ -1690,6 +1992,25 @@
         },
         "type": "object"
       },
+      "WaitingForRunner": {
+        "properties": {
+          "jobs": {
+            "format": "uint32",
+            "type": "integer"
+          },
+          "oldest": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "requirements": {
+            "items": {
+              "$ref": "#/components/schemas/RunnerRequirement"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "Warning": {
         "properties": {
           "fieldDrift": {
@@ -1993,6 +2314,82 @@
         "summary": "ListProjects",
         "tags": [
           "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/attention": {
+      "get": {
+        "operationId": "AttentionService.ListAttention",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "enum": [
+                "ATTENTION_VIEW_UNSPECIFIED",
+                "ATTENTION_VIEW_DEFAULT",
+                "ATTENTION_VIEW_FULL"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListAttentionResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "ListAttention",
+        "tags": [
+          "AttentionService"
         ]
       }
     },
@@ -2352,6 +2749,62 @@
         "summary": "GetItem",
         "tags": [
           "ObserveService"
+        ]
+      }
+    },
+    "/v1/projects/{project}/items/{number}/attention": {
+      "get": {
+        "operationId": "AttentionService.GetItemAttention",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "number",
+            "required": true,
+            "schema": {
+              "description": "64-bit unsigned integer (string-encoded)",
+              "format": "uint64",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetItemAttentionResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid argument"
+          },
+          "401": {
+            "description": "Unauthenticated"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "503": {
+            "description": "Service unavailable"
+          }
+        },
+        "summary": "GetItemAttention",
+        "tags": [
+          "AttentionService"
         ]
       }
     },
@@ -3418,6 +3871,9 @@
     }
   },
   "tags": [
+    {
+      "name": "AttentionService"
+    },
     {
       "name": "ControlService"
     },

@@ -309,8 +309,8 @@ fn short_references_name_the_set_and_its_questions() {
 mod reply {
     use mintswarm_domain::ids::RunId;
     use mintswarm_domain::interaction::reply::{
-        FaultKind, Reference, Reply, ReplyEntry, ReplyFault, RunEnded, Source, message_run,
-        structure_faults, trim,
+        FaultKind, Reference, Reply, ReplyEntry, ReplyFault, RunEnded, Source, default_run,
+        message_run, structure_faults, trim,
     };
 
     fn answer(set: u64, question: &str, labels: &[&str]) -> ReplyEntry {
@@ -492,6 +492,18 @@ mod reply {
     #[test]
     fn with_no_live_run_a_message_is_for_none() {
         assert_eq!(message_run::<RunId>(None, &[], &[None]), Ok(None));
+    }
+
+    #[test]
+    fn the_default_run_is_the_first_admitted_live_run() {
+        let live = [run("a"), run("b")];
+        assert_eq!(default_run(&live), Some(&run("a")));
+        assert_eq!(default_run(&live[1..]), Some(&run("b")));
+    }
+
+    #[test]
+    fn an_item_with_no_live_run_has_no_default_run() {
+        assert_eq!(default_run::<RunId>(&[]), None);
     }
 
     #[test]

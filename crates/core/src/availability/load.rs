@@ -255,6 +255,13 @@ impl Availability {
         Some(facts)
     }
 
+    /// The login of `caller`'s active GitHub link; `None` for a caller without one, with a link
+    /// in any other state, or when the link cannot be read.
+    pub async fn github_login(&self, caller: &Caller) -> Option<String> {
+        let link = self.link(caller).await??;
+        (LinkState::from_str_name(&link.state.0) == Some(LinkState::Active)).then_some(link.login)
+    }
+
     /// The caller's link, read in a transaction of its own; `None` inside when it has none, and
     /// `None` outside when the read failed.
     async fn link(&self, caller: &Caller) -> Option<Option<GitHubLink>> {
