@@ -1,6 +1,7 @@
 import { ControlApiError, CSRF_HEADER, WatchStreamError } from "@mintswarm/api";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { useAvailability } from "./availability";
 import { SessionGate, useSession } from "./session";
 
 type Reply = readonly [number, unknown];
@@ -43,9 +44,21 @@ const PROVIDERS: Reply = [
   200,
   { providers: [{ id: "github", displayName: "GitHub", kind: "PROVIDER_KIND_GITHUB" }] },
 ];
-const SESSION: Reply = [200, { session: { id: "s", provider: "github" } }];
+const SESSION: Reply = [200, { session: { id: "s", provider: "github", interactive: true } }];
+const NON_INTERACTIVE: Reply = [200, { session: { id: "s", provider: "github" } }];
 const LINKED: Reply = [200, { link: { state: "LINK_STATE_ACTIVE", login: "octocat" } }];
 const UNLINKED: Reply = [200, {}];
+
+/** The `METHOD /path` of each request. */
+function routesOf(requests: readonly Request[]): string[] {
+  return requests.map((request) => `${request.method} ${new URL(request.url).pathname}`);
+}
+
+/** A child that shows one item, so the availability stream opens. */
+function ItemView() {
+  useAvailability({ project: "p", repository: "a/b", kind: "issue", number: 7 }, []);
+  return <p>the item</p>;
+}
 
 /** A child that reports `error` when its button is clicked. */
 function Reporter({ error }: { readonly error: unknown }) {
@@ -186,6 +199,7 @@ test("a session without an active GitHub link gets the read-only notice", async 
   const { fetch } = stubFetch({
     "GET /v1/auth/session": [SESSION],
     "GET /v1/auth/link": [UNLINKED],
+    "GET /v1/auth/providers": [PROVIDERS],
   });
 
   render(<SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()} />);
@@ -210,4 +224,78 @@ test("a plane that serves no login provider opens the read-only view", async () 
 
   expect((await screen.findByRole("status")).textContent).toContain("serves no login provider");
   expect(screen.getByText("the reads")).toBeDefined();
+});
+
+test("an unlinked interactive session gets a Link GitHub entry to the start route", async () => {
+  const { fetch } = stubFetch({
+    "GET /v1/auth/session": [SESSION],
+    "GET /v1/auth/link": [UNLINKED],
+    "GET /v1/auth/providers": [PROVIDERS],
+  });
+  const navigate = vi.fn();
+
+  render(<SessionGate options={{ baseUrl: "", fetch }} navigate={navigate} />);
+  const entry = await screen.findByRole("button", { name: "Link GitHub" });
+  window.history.pushState({}, "", "/items?state=open");
+  fireEvent.click(entry);
+
+  expect(navigate).toHaveBeenCalledExactlyOnceWith(
+    "/auth/github/start?provider=github&return_to=%2Fitems%3Fstate%3Dopen&purpose=link",
+  );
+});
+
+test("a session that is not interactive gets no entry and reads no providers", async () => {
+  const { fetch, requests } = stubFetch({
+    "GET /v1/auth/session": [NON_INTERACTIVE],
+    "GET /v1/auth/link": [UNLINKED],
+    "GET /v1/auth/providers": [PROVIDERS],
+  });
+
+  render(<SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()} />);
+
+  expect(await screen.findByRole("status")).toBeDefined();
+  expect(screen.queryByRole("button", { name: "Link GitHub" })).toBeNull();
+  expect(routesOf(requests)).toEqual(["GET /v1/auth/session", "GET /v1/auth/link"]);
+});
+
+test.each([
+  ["a linked session", LINKED, PROVIDERS],
+  [
+    "a plane with no github provider",
+    UNLINKED,
+    [200, { providers: [{ id: "t", kind: "PROVIDER_KIND_TOKEN" }] }] as Reply,
+  ],
+])("%s gets no entry", async (_, link, providers) => {
+  const { fetch } = stubFetch({
+    "GET /v1/auth/session": [SESSION],
+    "GET /v1/auth/link": [link],
+    "GET /v1/auth/providers": [providers],
+  });
+
+  render(<SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()} />);
+
+  expect(await screen.findByRole("button", { name: "Log out" })).toBeDefined();
+  expect(screen.queryByRole("button", { name: "Link GitHub" })).toBeNull();
+});
+
+test("a child's link_changed event reads the link again", async () => {
+  const { fetch, requests } = stubFetch({
+    "GET /v1/auth/session": [SESSION],
+    "GET /v1/auth/link": [UNLINKED, LINKED],
+    "GET /v1/auth/providers": [PROVIDERS],
+    "GET /v1/watch/events:subscribe": [
+      [200, { event: { kind: "availability.link_changed", subject: {} } }],
+    ],
+  });
+
+  render(
+    <SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()}>
+      <ItemView />
+    </SessionGate>,
+  );
+
+  expect(await screen.findByText("Signed in as octocat on GitHub.")).toBeDefined();
+  await waitFor(() => {
+    expect(routesOf(requests).filter((route) => route === "GET /v1/auth/link")).toHaveLength(2);
+  });
 });
