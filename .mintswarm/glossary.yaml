@@ -4631,3 +4631,11 @@ terms:
     kind: "project"
     see: ["device flow", "device login"]
     refs: ["docs/architecture/authentication.md#messages"]
+
+  - term: "login CSRF"
+    definition: >-
+      A cross-site request forgery that signs a victim's browser in to an account the attacker
+      controls, so that what the victim then does is recorded under the attacker's account.
+    kind: "domain"
+    see: ["pre-session"]
+    refs: ["docs/architecture/authentication.md#the-http-edge"]
