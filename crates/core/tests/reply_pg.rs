@@ -1193,7 +1193,9 @@ async fn an_emptied_item_closes_its_messages_and_drops_its_drafts() {
         RespondRefusal::ItemEnded
     );
     assert_eq!(
-        asking.save_draft_with(&ann(), None, &message("After.")).await,
+        asking
+            .save_draft_with(&ann(), None, &message("After."))
+            .await,
         DraftSaved::ItemEnded
     );
 }
@@ -1213,7 +1215,9 @@ async fn a_draft_save_needs_the_revision_the_draft_holds() {
     assert_eq!(asking.stored_draft(&ann()).await, None);
     assert_eq!(asking.latest_revision().await, None);
 
-    let DraftSaved::Saved(first) = asking.save_draft_with(&ann(), None, &message("First.")).await
+    let DraftSaved::Saved(first) = asking
+        .save_draft_with(&ann(), None, &message("First."))
+        .await
     else {
         panic!("a new draft is saved");
     };
@@ -1222,7 +1226,9 @@ async fn a_draft_save_needs_the_revision_the_draft_holds() {
 
     // No etag over a draft that exists is refused.
     assert_eq!(
-        asking.save_draft_with(&ann(), None, &message("Again.")).await,
+        asking
+            .save_draft_with(&ann(), None, &message("Again."))
+            .await,
         DraftSaved::EtagStale
     );
     let DraftSaved::Saved(second) = asking
