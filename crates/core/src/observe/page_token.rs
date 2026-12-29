@@ -11,7 +11,7 @@
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
 //!   [`ticket_filter_form`], [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
 //!   [`directive_filter_form`], [`warning_filter_form`], [`review_log_filter_form`],
-//!   [`attention_filter_form`]), so a token
+//!   [`attention_filter_form`], [`drafts_filter_form`]), so a token
 //!   is refused under any other filter;
 //! - `after` is the cursor: `{ "u", "i" }` for items and tickets, `{ "u", "r", "n" }` for pulls,
 //!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, `{ "s", "a" }` for stage runs,
@@ -19,14 +19,16 @@
 //!   a pending directive's rank or 0 for a held one, and the job id, `{ "o", "w" }` for
 //!   warnings, the opening in integer microseconds and the warning's id, and `{ "e" }` for the
 //!   review log, the entry's id, and `{ "g", "o", "k" }` for the attention list, a row's group,
-//!   its oldest entry's opening in integer microseconds and its row key, `u` being integer
+//!   its oldest entry's opening in integer microseconds and its row key, and `{ "d" }` for
+//!   drafts, the issue number, `u` being integer
 //!   microseconds or `null`. A number above a
 //!   `bigint`, a time a `timestamptz` cannot hold, an empty attempt or warning id, or an entry id
 //!   that is not a hyphenated lower-case UUID is refused, since no stored row has one. A
 //!   warning's opening may be any `bigint`: the warnings are paged in memory.
 //!
 //! The page size and the view are not bound: a client may change them between pages. The
-//! attention list's view is the exception: it is its filter form ([`attention_filter_form`]). The token
+//! attention list's view is the exception: it is its filter form ([`attention_filter_form`]), as
+//! the drafts' session is theirs ([`drafts_filter_form`]). The token
 //! is not signed: it names only where a page starts, and a forged one reads nothing the caller
 //! could not read with the first page.
 
@@ -77,6 +79,7 @@ pub(crate) enum Rpc {
     Warnings,
     ReviewLog,
     Attention,
+    Drafts,
 }
 
 impl Rpc {
@@ -92,6 +95,7 @@ impl Rpc {
             Self::Warnings => "ListWarnings",
             Self::ReviewLog => "ListReviewLog",
             Self::Attention => "ListAttention",
+            Self::Drafts => "ListDrafts",
         }
     }
 }
@@ -110,6 +114,8 @@ pub(crate) enum After {
     /// The id of the previous page's last review log entry.
     Entry(Uuid),
     Attention(AttentionCursor),
+    /// The issue number of the previous page's last draft.
+    Draft(IssueNumber),
 }
 
 /// Where a page of attention rows starts: after the row of this group, oldest entry and key.
@@ -335,6 +341,13 @@ pub(crate) fn attention_filter_form(full: bool) -> Value {
     sorted(vec![("view", json!(if full { "FULL" } else { "DEFAULT" }))])
 }
 
+/// The canonical form of a drafts read's filter: the session whose drafts it lists, in its
+/// canonical text, which binds the token, so a page of one session's drafts never continues
+/// another's.
+pub(crate) fn drafts_filter_form(session: &str) -> Value {
+    sorted(vec![("session", json!(session))])
+}
+
 /// The hex SHA-256 of `form`'s JSON text.
 fn digest(form: &Value) -> String {
     Sha256::digest(form.to_string().as_bytes())
@@ -361,6 +374,7 @@ pub(crate) fn encode(rpc: Rpc, project: &str, form: &Value, after: &After) -> St
         After::Attention(cursor) => {
             json!({ "g": cursor.group, "o": cursor.oldest, "k": cursor.row })
         }
+        After::Draft(issue) => json!({ "d": issue.0 }),
     };
     let record = sorted(vec![
         ("after", after),
@@ -475,6 +489,7 @@ pub(crate) fn decode(
                 .filter(|row| !row.is_empty())
                 .ok_or(InvalidToken)?,
         }),
+        Rpc::Drafts => After::Draft(IssueNumber(number(after, "d")?)),
         Rpc::ReviewLog => {
             let text = text(after, "e")?;
             After::Entry(
@@ -639,6 +654,59 @@ mod tests {
             decode(&token, Rpc::Attention, "p", &full),
             Err(InvalidToken)
         );
+    }
+
+    #[test]
+    fn a_drafts_token_is_bound_to_its_session_and_names_an_issue() {
+        let after = After::Draft(IssueNumber(12));
+        let mine = drafts_filter_form("0190f1d2-0000-7000-8000-000000000001");
+        let token = encode(Rpc::Drafts, "p", &mine, &after);
+        assert_eq!(decode(&token, Rpc::Drafts, "p", &mine), Ok(after));
+        let theirs = drafts_filter_form("0190f1d2-0000-7000-8000-000000000002");
+        let record = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
+        let foreign = |after: Value| {
+            record(json!({
+                "v": 1, "rpc": "ListDrafts", "project": "p", "filter": digest(&mine),
+                "after": after,
+            }))
+        };
+        let refused = [
+            ("another session", decode(&token, Rpc::Drafts, "p", &theirs)),
+            ("another project", decode(&token, Rpc::Drafts, "q", &mine)),
+            ("another RPC", decode(&token, Rpc::Attention, "p", &mine)),
+            (
+                "an item token",
+                decode(
+                    &encode(
+                        Rpc::Items,
+                        "p",
+                        &mine,
+                        &After::Item(ItemCursor {
+                            updated_at: None,
+                            issue: IssueNumber(12),
+                        }),
+                    ),
+                    Rpc::Drafts,
+                    "p",
+                    &mine,
+                ),
+            ),
+            (
+                "a negative issue",
+                decode(&foreign(json!({ "d": -1 })), Rpc::Drafts, "p", &mine),
+            ),
+            (
+                "a huge issue",
+                decode(&foreign(json!({ "d": u64::MAX })), Rpc::Drafts, "p", &mine),
+            ),
+            (
+                "no issue",
+                decode(&foreign(json!({ "i": 12 })), Rpc::Drafts, "p", &mine),
+            ),
+        ];
+        for (what, result) in refused {
+            assert_eq!(result, Err(InvalidToken), "{what}");
+        }
     }
 
     #[test]

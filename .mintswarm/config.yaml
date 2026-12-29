@@ -251,7 +251,7 @@ pipeline:
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && build/target/debug/mintswarm-runner tool check experimental --worktree . --config .mintswarm/config.yaml --markdown .claude/agents --markdown .claude/skills --markdown .mintswarm/pipelines --markdown defaults"
       - name: agents-drift
         command: "python3 .mintswarm/dogfood/render-agents.py --check"
-        paths: [".mintswarm/dogfood/render-agents.py", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**", ".claude/agents/**"]
+        paths: [".mintswarm/dogfood/render-agents.py", ".mintswarm/pipelines/agents/**", ".mintswarm/pipelines/fragments/**", ".claude/agents/**", ".mintswarm/dogfood/errors.py"]
       - name: packs-check
         command: "make -f Makefile cargo-build -- -p mintswarm-runner && python3 -I .mintswarm/dogfood/project-setup.py packs-check"
         crates: [mintswarm-runner]

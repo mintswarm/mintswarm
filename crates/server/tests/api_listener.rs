@@ -121,11 +121,13 @@ mod pg_tests {
     use mintswarm_proto::control::v1::intake_service_client::IntakeServiceClient;
     use mintswarm_proto::control::v1::observe_service_client::ObserveServiceClient;
     use mintswarm_proto::control::v1::{
-        AcknowledgeDirectiveRequest, AttentionView, DirectiveState, DraftTicketRequest,
-        GetItemAttentionRequest, GetItemAttentionResponse, GetItemRequest, GetPullRequest, Item,
-        ListAttentionRequest, ListAttentionResponse, ListItemsRequest, ListItemsResponse,
+        AcknowledgeDirectiveRequest, AnswerPermissionRequest, AttentionView, DirectiveState,
+        DraftTicketRequest, GetItemAttentionRequest, GetItemAttentionResponse, GetItemRequest,
+        GetPullRequest, Item, ItemDraft, ListAttentionRequest, ListAttentionResponse,
+        ListDraftsRequest, ListDraftsResponse, ListItemsRequest, ListItemsResponse,
         ListPullsRequest, ListPullsResponse, Pull, PullPhase, ReleaseDirectiveResponse,
-        RenewDirectivesResponse, SearchTicketsRequest, SearchTicketsResponse, SubmitTicketRequest,
+        RenewDirectivesResponse, Reply as AttentionReply, RespondRequest, RespondResponse,
+        SaveDraftRequest, SearchTicketsRequest, SearchTicketsResponse, SubmitTicketRequest,
         TicketDraft, ValidateTicketResponse, attention_row::Subject as AttentionSubject,
         lease_state,
     };
@@ -1772,6 +1774,254 @@ mod pg_tests {
             assert!(
                 document["paths"][path]["get"].is_object(),
                 "{path} is in the OpenAPI document"
+            );
+        }
+    }
+
+    /// `request` with the client header, as a gRPC client sends it.
+    fn with_client<T>(request: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(request);
+        request
+            .metadata_mut()
+            .insert("x-mintswarm-client", CLIENT.parse().expect("a value"));
+        request
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_attention_writes_answer_the_same_over_grpc_and_http_json() {
+        let db = database().await;
+        let (admission, senders) = admission_and_senders();
+        let queue = queue_on(&db).await;
+        open_attention(&queue).await;
+        let escalation: uuid::Uuid = queue
+            .pool()
+            .get()
+            .await
+            .expect("a connection")
+            .query_one(
+                "SELECT interaction_id FROM mintswarm.interactions \
+                 WHERE kind = 'INTERACTION_KIND_ESCALATION'",
+                &[],
+            )
+            .await
+            .expect("the escalation is stored")
+            .get(0);
+
+        let secret = Secret::new(b"an API listener test secret".to_vec()).expect("a secret");
+        let (receiver, deliveries) = Receiver::channel(secret, Limits::default());
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("a port");
+        let addr = listener.local_addr().expect("bound");
+        let services = async move {
+            api_services(
+                queue,
+                admission,
+                GitHost::default(),
+                no_filers(),
+                &BTreeMap::new(),
+                None,
+            )
+        };
+        let hosted = tokio::spawn(host(
+            Arc::new(MemoryWatchLog::new()),
+            senders,
+            deliveries,
+            ApiListener::with_api(listener, services),
+            Retention::new(Duration::from_secs(86_400), 100).expect("valid retention"),
+            None,
+            |_| {},
+        ));
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("a URL")
+            .connect()
+            .await
+            .expect("the API listener accepts connections");
+        let mut client = AttentionServiceClient::new(channel);
+
+        // Each write is sent over gRPC, then over HTTP JSON with the same request id, which
+        // replays the first answer only when the route names the same target.
+        let reply = || AttentionReply {
+            message: Some("Noted.".to_owned()),
+            ..AttentionReply::default()
+        };
+        let respond_id = "0193b6f0-7c3e-7a52-9c1d-000000000101";
+        let grpc_respond = client
+            .respond(with_client(RespondRequest {
+                project: PROJECT.to_owned(),
+                number: BLOCKED,
+                session: SESSION.to_owned(),
+                request_id: respond_id.to_owned(),
+                reply: Some(reply()),
+                ..RespondRequest::default()
+            }))
+            .await
+            .expect("Respond is answered")
+            .into_inner();
+        assert!(grpc_respond.message.is_some(), "{grpc_respond:?}");
+        let http_respond: RespondResponse = post(
+            addr,
+            &format!("/v1/projects/{PROJECT}/items/{BLOCKED}:respond"),
+            serde_json::json!({
+                "session": SESSION,
+                "requestId": respond_id,
+                "reply": { "message": "Noted." },
+            })
+            .to_string(),
+            "RespondResponse",
+        )
+        .await
+        .transcode_to()
+        .expect("a RespondResponse");
+
+        let (owner, name) = REPO.split_once('/').expect("owner/name");
+        let pull_id = "0193b6f0-7c3e-7a52-9c1d-000000000102";
+        let grpc_pull = client
+            .respond(with_client(RespondRequest {
+                project: PROJECT.to_owned(),
+                number: PULL,
+                owner: owner.to_owned(),
+                repo: name.to_owned(),
+                session: SESSION.to_owned(),
+                request_id: pull_id.to_owned(),
+                reply: Some(reply()),
+            }))
+            .await
+            .expect("Respond on a pull request is answered")
+            .into_inner();
+        let http_pull: RespondResponse = post(
+            addr,
+            &format!("/v1/projects/{PROJECT}/pulls/{REPO}/{PULL}:respond"),
+            serde_json::json!({
+                "session": SESSION,
+                "requestId": pull_id,
+                "reply": { "message": "Noted." },
+            })
+            .to_string(),
+            "RespondResponse",
+        )
+        .await
+        .transcode_to()
+        .expect("a RespondResponse");
+
+        let save_id = "0193b6f0-7c3e-7a52-9c1d-000000000103";
+        let grpc_draft = client
+            .save_draft(with_client(SaveDraftRequest {
+                project: PROJECT.to_owned(),
+                number: BLOCKED,
+                session: SESSION.to_owned(),
+                request_id: save_id.to_owned(),
+                etag: String::new(),
+                reply: Some(reply()),
+            }))
+            .await
+            .expect("SaveDraft is answered")
+            .into_inner();
+        let http_draft: ItemDraft = post(
+            addr,
+            &format!("/v1/projects/{PROJECT}/items/{BLOCKED}/draft:save"),
+            serde_json::json!({
+                "session": SESSION,
+                "requestId": save_id,
+                "reply": { "message": "Noted." },
+            })
+            .to_string(),
+            "ItemDraft",
+        )
+        .await
+        .transcode_to()
+        .expect("an ItemDraft");
+
+        let grpc_drafts = client
+            .list_drafts(ListDraftsRequest {
+                project: PROJECT.to_owned(),
+                session: SESSION.to_owned(),
+                ..ListDraftsRequest::default()
+            })
+            .await
+            .expect("ListDrafts is answered")
+            .into_inner();
+        let http_drafts: ListDraftsResponse = http(
+            addr,
+            &format!("/v1/projects/{PROJECT}/drafts?session={SESSION}"),
+            "ListDraftsResponse",
+        )
+        .await
+        .transcode_to()
+        .expect("a ListDraftsResponse");
+
+        // The escalation is no permission request: both transports refuse it alike.
+        let answer = AnswerPermissionRequest {
+            project: PROJECT.to_owned(),
+            interaction: escalation.to_string(),
+            subject_sha256: "0".repeat(64),
+            session: SESSION.to_owned(),
+            request_id: "0193b6f0-7c3e-7a52-9c1d-000000000104".to_owned(),
+            decision: mintswarm_proto::job::v1::PermissionDecision::Allow as i32,
+            ..AnswerPermissionRequest::default()
+        };
+        let grpc_refusal = client
+            .answer_permission(with_client(answer.clone()))
+            .await
+            .expect_err("AnswerPermission refuses an escalation");
+        let (http_code, http_refusal) = post_refused(
+            addr,
+            &format!(
+                "/v1/projects/{PROJECT}/interactions/{}:answerPermission",
+                answer.interaction
+            ),
+            serde_json::json!({
+                "subjectSha256": answer.subject_sha256,
+                "session": SESSION,
+                "requestId": answer.request_id,
+                "decision": "PERMISSION_DECISION_ALLOW",
+            })
+            .to_string(),
+        )
+        .await;
+
+        let body = reqwest::get(format!("http://{addr}/openapi.json"))
+            .await
+            .expect("the API listener answers HTTP")
+            .text()
+            .await
+            .expect("a body");
+        let document: serde_json::Value = serde_json::from_str(&body).expect("a JSON document");
+        receiver.close_queue();
+        tokio::time::timeout(DEADLINE, hosted)
+            .await
+            .expect("the host stops in time")
+            .expect("the host task ends")
+            .expect("the host stops cleanly");
+
+        assert_eq!(http_respond, grpc_respond);
+        assert_eq!(http_pull, grpc_pull);
+        assert_eq!(http_draft, grpc_draft);
+        assert!(!grpc_draft.etag.is_empty(), "{grpc_draft:?}");
+        assert_eq!(http_drafts, grpc_drafts);
+        assert_eq!(grpc_drafts.drafts, [grpc_draft]);
+        assert_eq!(grpc_refusal.code(), Code::FailedPrecondition);
+        assert_eq!(http_code, 400, "{http_refusal}");
+        assert_eq!(
+            http_refusal["details"][0]["reason"], "NOT_PERMISSION_REQUEST",
+            "{http_refusal}"
+        );
+        for (path, verb) in [
+            ("/v1/projects/{project}/items/{number}:respond", "post"),
+            (
+                "/v1/projects/{project}/pulls/{owner}/{repo}/{number}:respond",
+                "post",
+            ),
+            ("/v1/projects/{project}/items/{number}/draft:save", "post"),
+            ("/v1/projects/{project}/drafts", "get"),
+            (
+                "/v1/projects/{project}/interactions/{interaction}:answerPermission",
+                "post",
+            ),
+        ] {
+            assert!(
+                document["paths"][path][verb].is_object(),
+                "{verb} {path} is in the OpenAPI document"
             );
         }
     }

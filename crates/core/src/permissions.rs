@@ -6,7 +6,10 @@
 //!   queue's `answer_in`, and ends every other open request of the same item and agent that the
 //!   new rule settles, with the same decision and message, all in one locked transaction. A
 //!   surface ends a permission interaction only through it, never through the generic answer,
-//!   which makes no rule.
+//!   which makes no rule. A surface may name the interaction's project, and an interaction of
+//!   another project is then refused as not found, whatever its state; and it may give the
+//!   subject digest it served, and a digest other than the record's is refused as a stale
+//!   subject. Both are refused before anything is written.
 //! - **Reading.** The unrevoked rules of an item and agent are read in the order they were made,
 //!   which is the order the decision is given them, so the row that settled a decision is the
 //!   first one equal to the rule its trace holds.
@@ -21,8 +24,9 @@
 
 use std::time::SystemTime;
 
-use mintswarm_domain::ids::{InteractionId, WorkItemId};
+use mintswarm_domain::ids::{InteractionId, ProjectId, WorkItemId};
 use mintswarm_domain::interaction::InteractionEnding;
+use mintswarm_domain::interaction::attention::{Joined, served_sha256};
 use mintswarm_domain::interaction::{AnswerRefusal as InteractionRefusal, Answerer};
 use mintswarm_domain::permissions::{
     AnswerRefusal, AskedCommand, Decision, ItemRule, PersonAnswer, Policy, Trace, answer_rule,
@@ -285,7 +289,8 @@ impl PgItemRules {
         source_url: Option<String>,
     ) -> Result<AnswerOutcome, ItemRulesError> {
         let tx = self.queue.begin_locked().await?;
-        let result = Self::answer_in(&tx, interaction, answer, answerer, source_url).await;
+        let result =
+            Self::answer_in(&tx, interaction, answer, answerer, source_url, None, None).await;
         match result {
             Ok(AnswerOutcome::Refused(refused)) => {
                 tx.rollback().await?;
@@ -295,20 +300,42 @@ impl PgItemRules {
         }
     }
 
-    async fn answer_in(
+    /// [`PgItemRules::answer`] in the caller's locked transaction. With `project`, an
+    /// interaction that is not of that project is refused as not found before anything else is
+    /// read of it; with `subject_sha256`, a digest other than the one served of the record's
+    /// subject is refused as a stale subject. A refusal writes nothing, and the caller rolls back
+    /// on it.
+    pub(crate) async fn answer_in(
         tx: &LockedTx,
         interaction: &InteractionId,
         answer: &PersonAnswer,
         answerer: &Answerer,
         source_url: Option<String>,
+        project: Option<&ProjectId>,
+        subject_sha256: Option<&str>,
     ) -> Result<AnswerOutcome, ItemRulesError> {
         let refused = |refused| Ok(AnswerOutcome::Refused(refused));
+        let not_found = || refused(AnswerRefused::Interaction(InteractionRefusal::NotFound));
+        if let Some(project) = project {
+            let Ok(id) = Uuid::parse_str(&interaction.0) else {
+                return not_found();
+            };
+            match PgJobQueue::interaction_in(tx.client(), id).await? {
+                Some(record) if record.project == *project => {}
+                _ => return not_found(),
+            }
+        }
         let record = match PgJobQueue::answerable_in(tx, interaction).await? {
             Answered::Accepted(record) => record,
             Answered::Refused(refusal) => return refused(AnswerRefused::Interaction(refusal)),
         };
         if record.kind != InteractionKind::Permission {
             return refused(AnswerRefused::NotPermission);
+        }
+        if let Some(given) = subject_sha256
+            && given != served_sha256(&record.subject, Joined::Nothing)
+        {
+            return refused(AnswerRefused::Interaction(InteractionRefusal::StaleSubject));
         }
         let id = Uuid::parse_str(&record.id.0)
             .map_err(|_| ItemRulesError::OutOfRange(format!("interaction {}", record.id.0)))?;

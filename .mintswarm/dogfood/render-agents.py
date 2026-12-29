@@ -39,15 +39,47 @@ The renderer owns .claude/agents/msw-*.md and nothing else in .claude/agents/.
 Without arguments it writes every rendered file and removes msw-*.md files
 that have no source. With --check it writes nothing and reports drift.
 
+Every message is the tool's own: a failed read, write or removal is reported
+as `cannot read PATH`, `cannot write PATH` or `cannot remove PATH` with the
+fixed phrase of .mintswarm/dogfood/errors.py, loaded by path, as
+crates/runner/src/tool/render_agents.rs words it, and an exception it did not
+expect prints only its class.
+
 Exits 0 on success (or no drift), 1 on drift (--check only), 2 when the
 sources are unusable. Standard library only.
 """
 
 import difflib
+import importlib.util
 import re
 import sys
 import unicodedata
 from pathlib import Path
+
+
+def load_errors():
+    """errors.py from beside this script, loaded by path without writing bytecode.
+
+    Run as a script, a failure prints a fixed line and exits 2; imported by another tool, it raises
+    ImportError."""
+    written = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to errors.py
+    try:
+        path = Path(__file__).resolve().parent / "errors.py"
+        spec = importlib.util.spec_from_file_location("msw_dogfood_errors", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        if __name__ == "__main__":
+            print("render-agents: cannot load errors.py", file=sys.stderr)
+            sys.exit(2)
+        raise ImportError("cannot load errors.py") from exc
+    finally:
+        sys.dont_write_bytecode = written
+    return module
+
+
+E = load_errors()
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = ROOT / ".mintswarm" / "pipelines" / "agents"
@@ -75,18 +107,27 @@ FRAGMENT_NAME_RULE = "ASCII lowercase letters, digits and `-`, starting with a l
 MARKER = re.compile(r"<!-- fragment: (.*) -->")
 
 
-class SourceError(Exception):
+class SourceError(E.DomainError):
     pass
 
 
-def read_text(path: Path) -> str:
-    with path.open(encoding="utf-8", newline="") as f:
-        return f.read()
+def read_text(path: Path, not_utf8=None) -> str:
+    """The file's text; a failed read or undecodable bytes raise a SourceError in the tool's words."""
+    try:
+        with path.open(encoding="utf-8", newline="") as f:
+            return f.read()
+    except UnicodeDecodeError as exc:
+        raise SourceError(not_utf8 or f"cannot read {rel(path)}: {E.NOT_UTF8}") from exc
+    except OSError as exc:
+        raise SourceError(f"cannot read {rel(path)}: {E.read_phrase(exc)}") from exc
 
 
 def write_text(path: Path, text: str) -> None:
-    with path.open("w", encoding="utf-8", newline="") as f:
-        f.write(text)
+    try:
+        with path.open("w", encoding="utf-8", newline="") as f:
+            f.write(text)
+    except OSError as exc:
+        raise SourceError(f"cannot write {rel(path)}: {E.write_phrase(exc)}") from exc
 
 
 def rel(path: Path) -> str:
@@ -95,7 +136,7 @@ def rel(path: Path) -> str:
 
 def parse(path: Path) -> dict:
     where = rel(path)
-    text = read_text(path)
+    text = read_text(path, f"{where}: the stage definition is not UTF-8")
     # Split on LF only: str.splitlines() also breaks at U+2028, U+0085 and
     # the like, which must be reported as characters, not as line ends.
     pieces = text.split("\n")
@@ -180,10 +221,7 @@ def load_fragments() -> dict:
         where = rel(path)
         if not FRAGMENT_NAME.fullmatch(path.stem):
             raise SourceError(f"{where}: `{path.stem}` is not a fragment name: {FRAGMENT_NAME_RULE}")
-        try:
-            text = read_text(path)
-        except UnicodeDecodeError:
-            raise SourceError(f"{where} is not UTF-8") from None
+        text = read_text(path, f"{where} is not UTF-8")
         if text.split("\n", 1)[0].removesuffix("\r") == "---":
             raise SourceError(f"{where}: a fragment must not have frontmatter")
         fragments[path.stem] = text.rstrip("\r\n")
@@ -246,8 +284,11 @@ def render(stage: dict) -> str:
 def opens_with_frontmatter(path: Path) -> bool:
     """Whether the file opens with the `---` line a stage definition starts with; a .md that does not,
     such as a pack agent fragment, is not a stage definition."""
-    with path.open("rb") as handle:
-        first = handle.readline()
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline()
+    except OSError as exc:
+        raise SourceError(f"cannot read {rel(path)}: {E.read_phrase(exc)}") from exc
     return first.removesuffix(b"\n").removesuffix(b"\r") == b"---"
 
 
@@ -299,13 +340,19 @@ def check(rendered: dict) -> int:
 
 
 def write(rendered: dict) -> int:
-    TARGET.mkdir(parents=True, exist_ok=True)
+    try:
+        TARGET.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SourceError(f"cannot write {rel(TARGET)}: {E.write_phrase(exc)}") from exc
     for path, text in rendered.items():
         write_text(path, text)
         print(f"wrote {rel(path)}")
     for path in sorted(TARGET.glob("msw-*.md")):
         if path not in rendered:
-            path.unlink()
+            try:
+                path.unlink()
+            except OSError as exc:
+                raise SourceError(f"cannot remove {rel(path)}: {E.write_phrase(exc)}") from exc
             print(f"removed {rel(path)}")
     return 0
 
@@ -316,10 +363,13 @@ def main(argv: list) -> int:
         return 2
     try:
         rendered = load()
-    except (OSError, SourceError) as exc:
+        return check(rendered) if argv else write(rendered)
+    except SourceError as exc:
         print(f"render-agents: {exc}", file=sys.stderr)
         return 2
-    return check(rendered) if argv else write(rendered)
+    except Exception as exc:
+        print(E.crash_line("render-agents", exc), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
