@@ -558,15 +558,9 @@ async fn a_rerun_of_a_supersede_finishes_without_reopening() {
         issue_500(Some("Decision"), &[], "duplicate", "Old body."),
     );
     responder.reply(200, values("superseded"));
-    responder.reply(
-        200,
-        json!([{
-            "id": 6010, "number": 601, "title": STATEMENT, "body": decision_body(None),
-            "html_url": URL_601, "state": "closed", "state_reason": "completed",
-            "user": { "login": "acme-bee[bot]" }, "created_at": "2026-12-01T10:00:00Z",
-        }])
-        .to_string(),
-    );
+    // The key's lookup finds this filing, so #500's supersede was this one's.
+    responder.reply(200, json!([found_601()]).to_string());
+    responder.reply(200, json!([found_601()]).to_string());
     responder.reply(200, values("standing"));
     responder.reply(200, created(&[], Some("Decision")));
     responder.reply(200, values("superseded"));
@@ -576,7 +570,8 @@ async fn a_rerun_of_a_supersede_finishes_without_reopening() {
         .await;
     assert_eq!(ran.code, decision::FOUND, "{ran:?}");
     let requests = responder.requests();
-    assert_eq!(requests.len(), 7, "{requests:?}");
+    assert_eq!(requests.len(), 8, "{requests:?}");
+    assert_eq!(requests[2].path, LISTING);
     // The state already holds: no field write, only the close of #500 again.
     assert_eq!(
         requests.iter().filter(|r| r.method != "GET").count(),
@@ -584,6 +579,37 @@ async fn a_rerun_of_a_supersede_finishes_without_reopening() {
         "{requests:?}"
     );
     assert!(!reopens(&requests));
+}
+
+/// The listing entry of #601, the decision filed from [`SOURCE`], carrying its key.
+fn found_601() -> Value {
+    json!({
+        "id": 6010, "number": 601, "title": STATEMENT, "body": decision_body(None),
+        "html_url": URL_601, "state": "closed", "state_reason": "completed",
+        "user": { "login": "acme-bee[bot]" }, "created_at": "2026-12-01T10:00:00Z",
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decision_another_one_superseded_is_refused_before_any_write() {
+    let fixture = Fixture::new(&config(Mode::Field));
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        issue_500(Some("Decision"), &[], "duplicate", "Old body."),
+    );
+    responder.reply(200, values("superseded"));
+    // No issue carries this filing's key: another decision superseded #500.
+    responder.reply(200, "[]");
+    let ran = fixture
+        .run(&responder.base, fixture.file_args(&["--supersedes", "500"]))
+        .await;
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(ran.stderr.starts_with("decision file: #500 "), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1062,6 +1088,7 @@ async fn every_refusal_exits_2_before_any_request() {
         fixture.args(&["cite", "x"], &["--source", SOURCE]),
         fixture.args(&["reword", "500"], &[]),
         fixture.args(&["revoke", "500"], &[]),
+        fixture.args(&["revoke", "500"], &["--reason", "   "]),
         fixture.args(&["list"], &["--component", "web"]),
     ];
     for args in cases {

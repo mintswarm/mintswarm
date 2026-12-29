@@ -7,7 +7,9 @@
 //! - `file --statement TEXT --sections FILE --source URL --components X,Y --base COMMIT [--part
 //!   ID] [--supersedes N]` files a standing decision, born closed as completed, once for the key
 //!   [`decision_key`] derives from `--source` and `--part`. With `--supersedes N`, N is then set
-//!   to superseded and closed as a duplicate of the new decision.
+//!   to superseded and closed as a duplicate of the new decision. N must be standing, or already
+//!   superseded on a rerun, when the key is already filed; a decision another one superseded is
+//!   refused before any write.
 //! - `cite N --source URL --base COMMIT` adds a source to N's Sources section.
 //! - `reword N [--statement TEXT] [--sections FILE] --base COMMIT` replaces N's title, its
 //!   wording sections, or both, in place.
@@ -62,7 +64,7 @@ use mintswarm_domain::corpus::document::DecisionState;
 use mintswarm_domain::decision::{DecisionBody, check_line, check_text, decision_key, split_key};
 use mintswarm_domain::field::{FieldRead, FieldSource, LabelPattern, read_labels};
 use mintswarm_domain::ids::{IssueNumber, RevId};
-use mintswarm_domain::issue_key::{IssueKey, with_key};
+use mintswarm_domain::issue_key::{IssueKey, key_of, with_key};
 use mintswarm_domain::tracker::{Issue, KindSource, Kinds, Login};
 use mintswarm_github::{
     AppConfig, Clock, Closed, ContentLimiter, FieldClient, Filing, FilingError, IssueClose,
@@ -343,6 +345,9 @@ fn command(
         }
         Sub::Revoke => {
             let reason = flags.required("--reason").trim().to_owned();
+            if reason.is_empty() {
+                return Err(Stop::Unusable("--reason is blank".to_owned()));
+            }
             check_text(&reason).map_err(|e| Stop::Unusable(format!("--reason: {e}")))?;
             Ask::Revoke { issue, reason }
         }
@@ -638,13 +643,21 @@ async fn file(
     }
     if let Some(old) = supersedes {
         tracker.read_decision(old).await?;
-        tracker
+        let state = tracker
             .state_among(
                 &states,
                 old,
                 &[DecisionState::Standing, DecisionState::Superseded],
             )
             .await?;
+        // A superseded N is taken only on a rerun: this filing's key is already filed, so the
+        // supersede that left N superseded was this one's. Another decision's replacement stands.
+        if state == DecisionState::Superseded && !filed_already(tracker, creator, key).await? {
+            return Err(Stop::Failed(format!(
+                "#{old} is already superseded by another decision; supersede its replacement \
+                 instead"
+            )));
+        }
     }
     let rendered = body.render();
     let filing = IssueFiling::new(tracker.writes()?, tracker.fields()?);
@@ -699,6 +712,18 @@ async fn file(
         lines,
         found: filed.outcome == FilingOutcome::Found,
     })
+}
+
+/// Whether one of `creator`'s issues already carries `key`, from the whole creator listing.
+async fn filed_already(tracker: &Tracker, creator: &Login, key: &IssueKey) -> Result<bool, Stop> {
+    let listed = tracker
+        .writes()?
+        .recent_issues(&tracker.token, creator, UNIX_EPOCH)
+        .await
+        .map_err(|e| Stop::Failed(format!("cannot list the issues for the key {key}: {e}")))?;
+    Ok(listed
+        .iter()
+        .any(|issue| key_of(&issue.body).as_ref() == Some(key)))
 }
 
 /// The body of the decision `issue` as the template reads it, with its key.
