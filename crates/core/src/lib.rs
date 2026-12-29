@@ -27,13 +27,15 @@
 //! `ControlService`, a console session's directive writes over the job queue's locked writes and
 //! the `actions` table. [`intake`] holds its `IntakeService`, the ticket drafts a client writes
 //! and checks, and submits to be filed as the keeper in the project's tracker repository, and the
-//! private `api_write` the rules the two services' writes share. [`runs`] holds the pipeline engine's state tables, its runs, frames,
+//! private `api_write` the rules the writes of `ControlService`, `IntakeService` and
+//! `AttentionService` share. [`runs`] holds the pipeline engine's state tables, its runs, frames,
 //! counters, revisions, resources, limits, ownership and pending events, written under the job
 //! queue's lock with every write of a run fenced by its ownership epoch, and the Control API's
 //! review log read over its revisions. [`reply`] settles a work item's question sets from one
 //! person's reply in one locked transaction, with the message it carries and the person's drafts.
-//! [`attention`] holds the Control API's `AttentionService`, the attention list and an item's
-//! attention, read lock-free over the open interaction jobs.
+//! [`attention`] holds the Control API's `AttentionService`: the attention list and an item's
+//! attention, read lock-free over the open interaction jobs, and the responses, drafts and
+//! permission answers, served over the reply and item rules stores' locked writes.
 //! [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
 //! [`action_endpoints`] is the action endpoint table: for each `ActionKind`, the `permissions()`
