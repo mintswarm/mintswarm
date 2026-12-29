@@ -48,9 +48,8 @@ use tonic::Code;
 use tonic::metadata::{MetadataMap, MetadataValue};
 
 use super::check::{database_unavailable, store_status};
-use super::github::{
-    DevicePollError, DevicePollOutcome, GitHubProvider, GrantedLogin, GrantedPoll,
-};
+use super::device::DevicePollError;
+use super::github::{DevicePollOutcome, GitHubProvider, GrantedLogin, GrantedPoll};
 use super::links::{self, LinkOutcome};
 use super::{AuthServiceImpl, OpenedLogin, ServedProvider, mint_token};
 use crate::auth_store::{Consumed, device_logins, pre_sessions, sessions};

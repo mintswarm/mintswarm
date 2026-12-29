@@ -74,6 +74,7 @@
 //! ([`web::WebSignIn`]).
 
 mod check;
+mod device;
 mod github;
 mod link_refresh;
 mod links;
@@ -114,9 +115,10 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
+pub use device::DevicePollError;
 pub use github::{
-    AdmittedLogin, DevicePollError, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin,
-    GitHubProvider, GrantedLogin, GrantedPoll,
+    AdmittedLogin, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin, GitHubProvider,
+    GrantedLogin, GrantedPoll,
 };
 pub use link_refresh::{REFRESH_MARGIN, mark_link_broken};
 pub use links::GitHubLinks;
