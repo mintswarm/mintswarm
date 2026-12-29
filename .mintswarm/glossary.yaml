@@ -4665,3 +4665,13 @@ terms:
     kind: "project"
     see: ["session cookie", "HTTP edge"]
     refs: ["docs/architecture/authentication.md#the-http-edge"]
+
+  - term: "availability invalidation"
+    aliases: ["invalidation"]
+    definition: >-
+      A watch event of kind availability.link_changed, availability.role_changed or
+      availability.item_changed. It tells a client that the action availability of an identity,
+      a repository or an item may be stale and must be fetched again.
+    kind: "project"
+    see: ["action availability", "GitHub link", "watch log"]
+    refs: ["docs/architecture/authentication.md#the-github-link", "docs/architecture/control-api.md"]
