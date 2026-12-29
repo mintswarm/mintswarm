@@ -68,8 +68,8 @@ use mintswarm_config::Eligibility;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldSource, read_labels};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::item_dag::{
-    self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, Observed, ObservedIssue,
-    ReplanCause, RowWrite, Surface, TrackedItem, TrackerFields, diff,
+    self, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemState, NodeKind, Observed,
+    ObservedIssue, ReplanCause, RowWrite, Surface, TrackedItem, TrackerFields, diff,
 };
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::retry::Failure;
@@ -100,7 +100,7 @@ use crate::state_sync::queue::PENDING_RETRY;
 use crate::tracker::{ReadFailure, ReadFailureKind};
 use crate::watch::item_events::Changes;
 use crate::watch::{
-    AdmissionLookup, AdmissionSettings, ProjectAdmission, ProjectSenders, SenderClasses,
+    AdmissionLookup, AdmissionSettings, ItemKinds, ProjectAdmission, ProjectSenders, SenderClasses,
     TRANSIENT_RETRY_MIN,
 };
 
@@ -865,6 +865,28 @@ pub(crate) fn parent_owner(
     )
 }
 
+/// The issue type name and work kind of `issue`, the item `key`: under [`ItemKinds::Shared`] by
+/// the settings' one `kinds`, and under [`ItemKinds::ByTracker`] by the kinds of the mapping of
+/// the tracking tracker its repository is, its kind read again by them, with no kind when no
+/// tracking tracker is.
+fn item_type(
+    key: &ItemKey,
+    settings: &AdmissionSettings,
+    issue: &Issue,
+) -> (Option<String>, Option<NodeKind>) {
+    if settings.item_kinds == ItemKinds::Shared {
+        return item_dag::node_type(&settings.kinds, issue);
+    }
+    let Some(kinds) = settings.kinds_of(key.repository()) else {
+        return (issue.type_name.clone(), None);
+    };
+    let classified = Issue {
+        issue_type: kinds.resolve(issue.type_name.as_deref(), &issue.labels),
+        ..issue.clone()
+    };
+    item_dag::node_type(kinds, &classified)
+}
+
 /// The observed issue [`diff`] compares with the row `current`: `issue` as `judged`, with the
 /// `blockers` read of it, its `parent` and the field-mode roles' values `fields`.
 #[expect(
@@ -882,7 +904,7 @@ pub(crate) fn observe(
     current: Option<&TrackedItem>,
 ) -> ObservedIssue {
     let listed = u64::try_from(blockers.len()).unwrap_or(u64::MAX);
-    let (issue_type, kind) = item_dag::node_type(&settings.kinds, issue);
+    let (issue_type, kind) = item_type(key, settings, issue);
     ObservedIssue {
         key: key.clone(),
         state: issue_state(issue),

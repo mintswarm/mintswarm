@@ -578,10 +578,10 @@ impl PgJobQueue {
     /// `20261228033110_item_drafts_and_steer_messages`, the `trust_permissions` table of
     /// `20261228213343_trust_permissions`, the `item_sources` table of
     /// `20261228235511_item_sources`, the escalation on a pull request that
-    /// `20261229010411_pull_escalations` admits without a work item, the `item_drafts.revision`
-    /// column and the `item_draft_revision` table of `20261229063854_item_draft_revision`, the
-    /// jobs' statuses stored by
-    /// their generated `job/v1` names, and the
+    /// `20261229010411_pull_escalations` admits without a work item, the `field_ids` table of
+    /// `20261229022816_field_ids`, the `item_drafts.revision` column and the
+    /// `item_draft_revision` table of `20261229063854_item_draft_revision`, the jobs' statuses
+    /// stored by their generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with
     /// [`PgJobQueueError::NotMigrated`] before that, a missing ledger included.

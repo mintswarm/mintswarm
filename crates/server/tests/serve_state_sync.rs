@@ -119,6 +119,7 @@ fn admission_settings() -> AdmissionSettings {
         },
         permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {
             source: field_source(),
@@ -221,6 +222,7 @@ impl TrustSource for Loads {
             trust: settings.trust,
             permission: TrustPermission::Off,
             kinds: settings.kinds,
+            item_kinds: settings.item_kinds,
             grace: settings.grace,
             state: settings.state,
             short_title: settings.short_title,

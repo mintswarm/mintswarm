@@ -227,6 +227,7 @@ impl Sweep {
                 trust: trust(),
                 permission: TrustPermission::Off,
                 kinds: Kinds::issue_types([]),
+                item_kinds: Default::default(),
                 grace: Duration::from_secs(600),
                 state: Some(state(StatusMode::IssueStatus)),
                 actions: ProjectActions::default(),
