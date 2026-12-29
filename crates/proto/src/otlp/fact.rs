@@ -603,6 +603,10 @@ fn encode_at(fact: &Fact, origin: &Origin, version: u32) -> Result<Export, Error
         Fact::PrMerged(f) => encode_log(fact, f, origin, version),
         Fact::PrReverted(f) => encode_log(fact, f, origin, version),
         Fact::RegressionLinked(f) => encode_log(fact, f, origin, version),
+        Fact::Dispatch(f) => encode_log(fact, f, origin, version),
+        Fact::Error(f) => encode_log(fact, f, origin, version),
+        Fact::Retry(f) => encode_log(fact, f, origin, version),
+        Fact::RateLimited(f) => encode_log(fact, f, origin, version),
     }
 }
 

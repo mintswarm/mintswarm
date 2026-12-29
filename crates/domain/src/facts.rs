@@ -167,7 +167,7 @@ use ids::{FactId, ItemKey, SpanId, SpanKind, TraceId};
 
 /// The catalogue's version: the scope version of every fact, raised with each addition from the
 /// first written fact on.
-pub const CATALOGUE_VERSION: u32 = 1;
+pub const CATALOGUE_VERSION: u32 = 2;
 
 /// The OTLP instrumentation scope name of every fact.
 pub const SCOPE_NAME: &str = "mintswarm.facts";
@@ -762,7 +762,7 @@ macro_rules! fact_kinds {
         impl TryFrom<Unchecked> for Fact {
             type Error = String;
 
-            fn try_from(fact: Unchecked) -> Result<Self, Self::Error> {
+            fn try_from(fact: Unchecked) -> Result<Self, String> {
                 let fact = match fact {
                     $( Unchecked::$variant(fact) => Fact::$variant(fact), )+
                 };
@@ -1064,6 +1064,26 @@ fact_kinds! {
         Log "mintswarm.regression.linked",
         attaches [Root],
         key ["mintswarm.regression.of"];
+    /// The plane dispatched a stage run or the item, for a reason.
+    Dispatch: LogFact = "dispatch",
+        Log "mintswarm.dispatch",
+        attaches [Span(StageRun), Root],
+        key ["concerns", "mintswarm.dispatch.reason"];
+    /// The plane met an error on a stage run or the item.
+    Error: LogFact = "error",
+        Log "mintswarm.error",
+        attaches [Span(StageRun), Root],
+        key ["concerns", "mintswarm.error.class", "time"];
+    /// The plane retried a stage run or an act on the item.
+    Retry: LogFact = "retry",
+        Log "mintswarm.retry",
+        attaches [Span(StageRun), Root],
+        key ["concerns", "mintswarm.retry.attempt"];
+    /// The plane hit a rate limit on a stage run or the item.
+    RateLimited: LogFact = "rate_limited",
+        Log "mintswarm.rate_limited",
+        attaches [Span(StageRun), Root],
+        key ["concerns", "mintswarm.rate_limit.limit", "time"];
 }
 
 impl Fact {
@@ -1310,6 +1330,11 @@ mod tests {
         "mintswarm.pr.authored_by",
         "mintswarm.revert.pr",
         "mintswarm.regression.of",
+        "mintswarm.dispatch.reason",
+        "mintswarm.error.class",
+        "mintswarm.retry.attempt",
+        "mintswarm.rate_limit.limit",
+        "mintswarm.rate_limit.reset",
         "mintswarm.fact.id",
     ];
 
@@ -1329,8 +1354,8 @@ mod tests {
     ];
 
     #[test]
-    fn catalogue_version_is_one() {
-        assert_eq!(CATALOGUE_VERSION, 1_u32);
+    fn catalogue_version_is_two() {
+        assert_eq!(CATALOGUE_VERSION, 2_u32);
     }
 
     #[test]
@@ -1358,6 +1383,10 @@ mod tests {
                 "pr_merged",
                 "pr_reverted",
                 "regression_linked",
+                "dispatch",
+                "error",
+                "retry",
+                "rate_limited",
             ]
         );
         for fact in [log_fact(), span_fact(), root_fact()] {
@@ -1365,6 +1394,20 @@ mod tests {
             assert_eq!(value["kind"], json!(fact.kind().tag()));
             let back: Fact = serde_json::from_value(value).unwrap();
             assert_eq!(back, fact);
+        }
+    }
+
+    #[test]
+    fn operational_kinds_attach_to_a_stage_run_or_the_root() {
+        for kind in [
+            FactKind::Dispatch,
+            FactKind::Error,
+            FactKind::Retry,
+            FactKind::RateLimited,
+        ] {
+            let otlp = kind.otlp();
+            assert_eq!(otlp.signal, Signal::Log, "{}", kind.tag());
+            assert_eq!(otlp.attaches_to, &[Span(StageRun), Root], "{}", kind.tag());
         }
     }
 
