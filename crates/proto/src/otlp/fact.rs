@@ -603,6 +603,10 @@ fn encode_at(fact: &Fact, origin: &Origin, version: u32) -> Result<Export, Error
         Fact::PrMerged(f) => encode_log(fact, f, origin, version),
         Fact::PrReverted(f) => encode_log(fact, f, origin, version),
         Fact::RegressionLinked(f) => encode_log(fact, f, origin, version),
+        Fact::Dispatch(f) => encode_log(fact, f, origin, version),
+        Fact::Error(f) => encode_log(fact, f, origin, version),
+        Fact::Retry(f) => encode_log(fact, f, origin, version),
+        Fact::RateLimited(f) => encode_log(fact, f, origin, version),
     }
 }
 
@@ -963,11 +967,11 @@ pub(super) fn records(export: &Export) -> Vec<Export> {
 mod tests {
     use super::*;
     use crate::otlp::json;
-    use crate::test_fixtures::JOURNAL_LINES;
+    use crate::test_fixtures::JOURNAL_V1_LINES;
 
-    /// The golden lines with their requests.
+    /// The frozen version-1 lines with their requests.
     fn lines() -> Vec<(&'static str, Export)> {
-        JOURNAL_LINES
+        JOURNAL_V1_LINES
             .lines()
             .map(|line| (line, json::from_json(line).expect("a golden line reads")))
             .collect()

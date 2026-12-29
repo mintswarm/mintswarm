@@ -173,7 +173,13 @@ fn id_fixture_entries_match() {
     }
 
     let entries = fixture_facts();
-    assert_eq!(entries.len(), 20);
+    let tags: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .map(|entry| entry["fact"]["kind"].as_str().expect("a kind tag"))
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> =
+        FactKind::ALL.iter().map(|kind| kind.tag()).collect();
+    assert_eq!(tags, kinds, "the fixture has an example of every kind");
     for entry in entries {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let printed = append(&entry["fact"], dir.path(), &fact::origin());
