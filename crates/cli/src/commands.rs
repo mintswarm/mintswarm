@@ -1,6 +1,6 @@
 //! The commands: each builds one request, makes its one `ObserveService` or `IntakeService`
-//! call and prints the answer. The ticket commands are in [`crate::tickets`], and `login` and
-//! `logout` in [`crate::auth`].
+//! call and prints the answer. The ticket commands are in [`crate::tickets`], and `login`,
+//! `logout`, `link` and `unlink` in [`crate::auth`].
 //!
 //! Every call carries the stored session, when there is one, as `authorization: Bearer`. A
 //! command's first call is preceded by one `AuthService.GetSession` check of that session, so a
@@ -193,6 +193,8 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
         Command::Tickets(command) => tickets::run(&connection, project, *command).await,
         Command::Login { provider } => auth::login(connection.without_session(), provider).await,
         Command::Logout => auth::logout(connection).await,
+        Command::Link => auth::link(connection).await,
+        Command::Unlink => auth::unlink(connection).await,
     }
 }
 

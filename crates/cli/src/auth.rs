@@ -1,4 +1,4 @@
-//! `login` and `logout`, over `AuthService`.
+//! `login`, `logout`, `link` and `unlink`, over `AuthService`.
 //!
 //! `login` picks the provider, the one the plane offers or `--provider`, and makes one
 //! `BeginLogin` with `CLIENT_KIND_CLI` and the host's name. A device challenge is shown on
@@ -10,17 +10,27 @@
 //!
 //! `logout` makes one `Logout` with the stored session and removes it once the plane has ended
 //! it, or had already.
+//!
+//! `link` and `unlink` need a stored session, which they send unchecked, as `logout` does;
+//! with none stored they end with a usage error before any call. `link` makes one `BeginLink`
+//! with `CLIENT_KIND_CLI` and the host's name, shows the device challenge and polls it with
+//! `PollDeviceLink` as `login` does, and prints the `Link`; a poll answered `NOT_FOUND`, the
+//! handle unknown, expired or spent, says to run `mintswarm link` again. `unlink` makes one
+//! `Unlink` and prints its empty answer.
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_proto::auth::v1::auth_service_client::AuthServiceClient;
+use mintswarm_proto::auth::v1::begin_link_response::Start as LinkStart;
 use mintswarm_proto::auth::v1::begin_login_response::Start;
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
+use mintswarm_proto::auth::v1::poll_device_link_response::Result as LinkPoll;
 use mintswarm_proto::auth::v1::poll_device_login_response::Result as Poll;
 use mintswarm_proto::auth::v1::{
-    BeginLoginRequest, ClientKind, CompleteLoginRequest, DeviceChallenge, ListProvidersRequest,
-    LogoutRequest, LogoutResponse, PollDeviceLoginRequest, SessionGrant,
+    BeginLinkRequest, BeginLoginRequest, ClientKind, CompleteLoginRequest, DeviceChallenge, Link,
+    ListProvidersRequest, LogoutRequest, LogoutResponse, PollDeviceLinkRequest,
+    PollDeviceLoginRequest, SessionGrant, UnlinkRequest,
 };
 use mintswarm_proto::common::v1::Secret;
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
@@ -60,10 +70,7 @@ pub async fn login(connection: Connection, provider: Option<String>) -> Result<(
         Some(provider) => provider,
         None => only_provider(&connection).await?,
     };
-    let host = rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned();
+    let host = host();
     let begin = BeginLoginRequest {
         provider: provider.clone(),
         client_kind: ClientKind::Cli as i32,
@@ -143,6 +150,115 @@ pub async fn logout(connection: Connection) -> Result<(), Error> {
     };
     connection.store.remove(&origin).await?;
     print(&answer)
+}
+
+/// Links the signed-in identity to a GitHub account by device flow and prints the `Link`.
+///
+/// # Errors
+///
+/// [`Error::Usage`] when no session is stored; [`Error::Internal`] when the plane's answer is
+/// unusable, such as a `redirect` start or a device challenge without a handle; the poll's
+/// `NOT_FOUND` and the expired device code as [`Error::Rpc`], each saying to run
+/// `mintswarm link` again; and otherwise the errors of [`call`], an account linked to another
+/// identity as [`Error::Rpc`] with `ALREADY_EXISTS`.
+pub async fn link(connection: Connection) -> Result<(), Error> {
+    let connection = signed_in(connection).await?;
+    let begin = BeginLinkRequest {
+        client_kind: ClientKind::Cli as i32,
+        host: host(),
+    };
+    let started = call(
+        &connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.begin_link(begin).await },
+    )
+    .await?;
+    let link = match started.start {
+        Some(LinkStart::Device(challenge)) => {
+            device(
+                challenge,
+                "link",
+                "Waiting for the link to be approved...",
+                |handle| poll_link(&connection, handle),
+            )
+            .await?
+        }
+        Some(LinkStart::Redirect(_)) => {
+            return Err(Error::Internal(
+                "the plane's BeginLink answer is a redirect, which the CLI does not follow"
+                    .to_owned(),
+            ));
+        }
+        None => {
+            return Err(Error::Internal(
+                "the plane's BeginLink answer starts no link".to_owned(),
+            ));
+        }
+    };
+    print(&link)
+}
+
+/// Drops the GitHub link with one `Unlink` and prints its empty answer.
+///
+/// # Errors
+///
+/// [`Error::Usage`] when no session is stored, and otherwise the errors of [`call`].
+pub async fn unlink(connection: Connection) -> Result<(), Error> {
+    let connection = signed_in(connection).await?;
+    let answer = call(
+        &connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.unlink(UnlinkRequest {}).await },
+    )
+    .await?;
+    print(&answer)
+}
+
+/// The connection with the stored session, sent unchecked; [`Error::Usage`] when none is
+/// stored.
+async fn signed_in(connection: Connection) -> Result<Connection, Error> {
+    let origin = connection.config.origin();
+    let Some(token) = connection.store.read(&origin).await else {
+        return Err(Error::Usage(format!(
+            "no session is stored for {origin}, so run mintswarm login first"
+        )));
+    };
+    Ok(connection.with_session(Some(token)))
+}
+
+/// One `PollDeviceLink` with `handle`: `None` while pending, else the new link. `NOT_FOUND`
+/// says to run `mintswarm link` again.
+async fn poll_link(connection: &Connection, handle: Secret) -> Result<Option<Link>, Error> {
+    let poll = PollDeviceLinkRequest {
+        handle: Some(handle),
+    };
+    let answer = call(
+        connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.poll_device_link(poll).await },
+    )
+    .await
+    .map_err(|error| match error {
+        Error::Rpc(status) if status.code() == Code::NotFound => Error::Rpc(Status::not_found(
+            "the link request is unknown, expired or spent: run mintswarm link again",
+        )),
+        error => error,
+    })?;
+    match answer.result {
+        Some(LinkPoll::Pending(_)) => Ok(None),
+        Some(LinkPoll::Link(link)) => Ok(Some(link)),
+        None => Err(Error::Internal(
+            "the plane's PollDeviceLink answer is empty".to_owned(),
+        )),
+    }
+}
+
+/// The host's name, sent with a login or link.
+fn host() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The one provider the plane offers.
