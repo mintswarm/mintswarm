@@ -67,7 +67,7 @@ mintswarm/
 │   ├── rules/              # shared pure rules, PR labels
 │   ├── tenets/             # tenet validation, generated schemas, rendering
 │   ├── glossary/           # glossary checks, `mintswarm-glossary`
-│   ├── proto/              # protos and job rules
+│   ├── proto/              # protos, job rules, journal reader
 │   ├── transcode/          # gRPC and HTTP JSON transcoder
 │   ├── core/               # control plane library
 │   │   ├── migrations/     # append-only SQL migrations
