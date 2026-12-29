@@ -201,8 +201,8 @@ use tonic::service::Routes;
 use crate::auth_edge::{self, Edge};
 use crate::control_api;
 use crate::state_sync::{
-    DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, ProjectSources, RELAY_CAPACITY,
-    RelayDrain, Tables, Tracked, load_projects_after,
+    DeliveryRelay, GitHubBuilder, LoadSetup, PrioritySetup, RELAY_CAPACITY, RelayDrain,
+    ResolvedProjectSources, Tables, Tracked, load_projects_after,
 };
 use crate::webhooks::{
     self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
@@ -2042,8 +2042,8 @@ pub(crate) fn tracked(project: &ProjectRecord, repository: String) -> Option<Tra
 pub(crate) async fn project_sources(
     projects: &[ProjectRecord],
     parents: &impl RepositoryParents,
-) -> ProjectSources {
-    let mut sources = ProjectSources::new();
+) -> ResolvedProjectSources {
+    let mut sources = ResolvedProjectSources::new();
     for project in projects {
         let resolved = resolve(&RecordSources::of_record(project), parents)
             .await
@@ -2122,7 +2122,7 @@ pub struct StateSyncSetup {
     /// The repository each project tracks and its work branch.
     pub repositories: HashMap<ProjectId, Tracked>,
     /// Each project's sources, resolved at start with the keeper's token client.
-    pub sources: ProjectSources,
+    pub sources: ResolvedProjectSources,
     /// `approvals.since` of the plane's settings.
     pub commands_since: Option<String>,
     /// The keeper; `None` when `serve` serves no project with a code repository and could not
@@ -2773,7 +2773,7 @@ async fn serve_plane(
             );
             project_sources(&config.projects, &parents).await
         }
-        None => ProjectSources::new(),
+        None => ResolvedProjectSources::new(),
     };
     // The keeper files submitted tickets in each project's tracked repository; without the
     // keeper every filer is none, and a submit is `TRACKER_FAILED`, as it is for a project whose
