@@ -4602,3 +4602,12 @@ terms:
     kind: "project"
     see: ["field account", "field mode"]
     refs: ["docs/architecture/project-trackers.md#the-mapping-document"]
+
+  - term: "operational fact"
+    definition: >-
+      A fact the control plane writes about its own act on a work item that decides something or
+      changes state: a dispatch and its reason, an error, a retry or a rate limit hit. The same
+      events with no item are counted in the running totals and are not written as facts.
+    kind: "project"
+    see: ["fact", "catalogue version"]
+    refs: ["docs/architecture/metrics.md#the-fact-model", "https://github.com/mintswarm/mintswarm/issues/412"]
