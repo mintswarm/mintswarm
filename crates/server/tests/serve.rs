@@ -43,6 +43,7 @@ use mintswarm_server::serve::{
     github_login, host, host_when_open, load_keeper, needs_keeper, router, routes, run,
     spawn_trust,
 };
+use mintswarm_server::state_sync::LoadedOnce;
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -834,7 +835,10 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
         &senders,
         &ProjectAdmission::default(),
         &SettingsMarks::default(),
-        &tokio::sync::mpsc::unbounded_channel().0,
+        &LoadedOnce::new(
+            tokio::sync::mpsc::unbounded_channel().0,
+            ProjectAdmission::default(),
+        ),
         &keeper.tokens,
         &keeper.bot,
         &keeper.bees,

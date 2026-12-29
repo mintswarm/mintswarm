@@ -19,6 +19,7 @@ use mintswarm_core::intake::{
     DRAFT_TICKET_RPC, ENTRIES_MAX, IntakeService, KeeperFilers, NAME_MAX_CHARS,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{AdmissionSettings, ProjectActions, ProjectAdmission};
@@ -117,6 +118,7 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
             definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         },
     );
+    admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
     (
         db,
         IntakeService::new(

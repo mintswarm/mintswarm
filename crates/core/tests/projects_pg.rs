@@ -3,7 +3,8 @@
 //! `mintswarm.yaml` text, a second run writing nothing, a removed repository deleted, a changed
 //! target written, the required CI checks stored with an absent key kept apart from an empty
 //! list, and the refusals of a shared repository and of an installation given two
-//! accounts or two roles.
+//! accounts or two roles. `projects::project_observed` answers from the stored mode and the probe
+//! verdict.
 
 #![cfg(feature = "pg-tests")]
 
@@ -12,9 +13,10 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::load_plane_config;
 use mintswarm_core::plane;
+use mintswarm_core::probe::{ProbeVerdict, ProbeVerdicts};
 use mintswarm_core::projects::{
-    ReconcileError, Reconciled, SharedRepository, StoredTracker, StoredTrackersError, reconcile,
-    stored_trackers,
+    ReconcileError, Reconciled, SharedRepository, StoredTracker, StoredTrackersError,
+    project_observed, reconcile, stored_trackers,
 };
 use mintswarm_core::testing::pg;
 use mintswarm_core::testing::project::{parts, record};
@@ -681,4 +683,43 @@ async fn the_required_ci_is_stored_apart_from_absent_and_a_reordered_list_writes
     assert_eq!(after[..2], stored[..2], "the other rows are not written");
     assert_eq!(after[2].1, Some(vec!["gates".to_owned(), "ci".to_owned()]));
     assert_ne!(after[2].2, stored[2].2, "the reordered row is written");
+}
+
+#[tokio::test]
+async fn a_project_is_observed_only_when_stored_observed_and_its_probe_passed() {
+    let (db, client, pool) = migrated().await;
+    reconcile(&pool, &one_project()).await.expect("reconciles");
+    let project = one_project()[0].id().clone();
+    let verdicts = ProbeVerdicts::default();
+    let observed = || async {
+        project_observed(db.config(), &project, &verdicts)
+            .await
+            .expect("answers")
+    };
+    assert!(!observed().await, "no verdict yet");
+    verdicts.record(&project, ProbeVerdict::Held);
+    assert!(!observed().await, "held");
+    verdicts.record(&project, ProbeVerdict::Passed);
+    assert!(observed().await, "passed");
+
+    client
+        .execute(
+            "UPDATE mintswarm.projects SET mode = 'owned' WHERE project_id = $1",
+            &[&project.0],
+        )
+        .await
+        .expect("updates the mode");
+    verdicts.record(&project, ProbeVerdict::Held);
+    assert!(!observed().await, "owned and held");
+    verdicts.record(&project, ProbeVerdict::Passed);
+    assert!(!observed().await, "owned and passed");
+
+    let unknown = id("unknown");
+    verdicts.record(&unknown, ProbeVerdict::Passed);
+    assert!(
+        !project_observed(db.config(), &unknown, &verdicts)
+            .await
+            .expect("answers"),
+        "no stored row"
+    );
 }

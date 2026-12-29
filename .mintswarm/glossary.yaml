@@ -4443,10 +4443,11 @@ terms:
   - term: "admission settings"
     definition: >-
       What a project's admission is judged by: its intake trust, issue kinds, de-admission
-      grace, state and short-title locations and component label pattern, read at its settings
-      commit, and its component names, read at its definitions commit.
+      grace, state and short-title locations, component label pattern and actions, with each
+      code repository's App roles resolved through that repository's installations, all read at
+      its settings commit, and its component names, read at its definitions commit.
     kind: "project"
-    see: ["admission", "intake trust", "settings-only read", "definitions-only read"]
+    see: ["admission", "intake trust", "settings-only read", "definitions-only read", "unresolved App role"]
     refs: ["crates/core/src/watch/trust.rs"]
     symbols: ["AdmissionSettings", "ProjectAdmission"]
 

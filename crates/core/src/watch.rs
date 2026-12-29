@@ -12,7 +12,8 @@
 //! drops an event from a repository no project names, and hands a stored push of a routed
 //! project to its settings-push hook, which marks the project's loop through [`SettingsMarks`].
 //! The same reads fill the project's [`AdmissionSettings`] in a [`ProjectAdmission`], whose
-//! lookup is [`AdmissionLookup::NotLoaded`] until then. A `github_app_authorization`
+//! lookup is [`AdmissionLookup::NotLoaded`] until then, and until the project's latest probe
+//! verdict has passed. A `github_app_authorization`
 //! `revoked` delivery to the sign-in App's path ([`Ingest::ingest_from`]) awaits its
 //! [`AuthorisationRevoked`] hook, which revokes the sender's GitHub link, and a `member`,
 //! `membership`, `organization` or `team` delivery to that path that [`membership_change`] reads
@@ -133,7 +134,8 @@ pub use trust::{
     ProjectActions, ProjectAdmission, ReadTrustError, SETTINGS_CHECK, SettingsAdmission,
     SettingsMarks, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, bee_configs,
     bee_paths, keeper_config, load_admission, load_error, read_admission_components,
-    read_admission_settings, read_error, settings_push, token_error, token_read_error, trust_loop,
+    read_admission_settings, read_error, settings_push, token_error, token_read_error,
+    transient_wait, trust_loop,
 };
 
 /// A watch request or value that breaks the shared rules.

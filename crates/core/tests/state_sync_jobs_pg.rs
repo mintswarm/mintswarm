@@ -32,6 +32,7 @@ use mintswarm_core::item_dag::sweep::{SweepCommitHandler, SweepHandler, SweepPro
 use mintswarm_core::item_dag::trigger::reconcile_job;
 use mintswarm_core::item_dag::{ItemDag, PgItemDag};
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
@@ -723,6 +724,7 @@ fn admission() -> ProjectAdmission {
             component_names: BTreeSet::new(),
         };
         admission.set(&ProjectId(project.to_owned()), settings);
+        admission.record_verdict(&ProjectId(project.to_owned()), ProbeVerdict::Passed);
     }
     admission
 }

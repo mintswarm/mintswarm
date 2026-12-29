@@ -23,6 +23,7 @@ use mintswarm_core::item_dag::{
     ItemDag, LockedItems, Mark, PgItemDag, PullWrite, StoredItem, TrackedItems,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
@@ -240,6 +241,7 @@ impl Fixture {
             .expect("the pool settings are valid");
         let admission = ProjectAdmission::default();
         admission.set(&project(), settings(kinds));
+        admission.record_verdict(&project(), ProbeVerdict::Passed);
         let routes = ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)])
             .expect("no repository is shared");
         let senders =
@@ -1553,6 +1555,8 @@ fn with_roles(fx: &Fixture, state: FieldSource, short_title: FieldSource) {
             ..settings(Kinds::issue_types([]))
         },
     );
+    fx.admission
+        .record_verdict(&project(), ProbeVerdict::Passed);
 }
 
 /// Both roles in field mode.
