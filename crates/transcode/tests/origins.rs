@@ -508,7 +508,9 @@ fn origins_parse_and_compare() -> TestResult {
 /// A `GET` route must change nothing: browsers send no `Origin` on some `GET`s, such as those of
 /// an image or a script, so a page of any origin can make one run. Add a call here only when that
 /// holds for it.
-const READS: [&str; 19] = [
+const READS: [&str; 21] = [
+    "AttentionService.GetItemAttention",
+    "AttentionService.ListAttention",
     "AuthService.GetLink",
     "AuthService.GetSession",
     "AuthService.ListProviders",
