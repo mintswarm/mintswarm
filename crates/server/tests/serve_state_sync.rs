@@ -38,7 +38,7 @@ use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::store::MemoryCheckpoints;
 use mintswarm_core::state_sync::{EvaluateHandler, Served};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_core::testing::project::record;
+use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
 use mintswarm_core::tracker::handles::TrackingError;
 use mintswarm_core::watch::{
@@ -48,7 +48,7 @@ use mintswarm_core::watch::{
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, TrackerKey};
-use mintswarm_domain::project::{Tracker, TrackerRole};
+use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
@@ -544,8 +544,11 @@ async fn hosted<S: WatchLog + 'static>(world: &World, store: Arc<S>) -> Hosted {
     let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .expect("a port");
-    let routes =
-        ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)]).expect("one project");
+    // The project's record with the world's trackers, so each tracker's deliveries route to it.
+    let mut parts = parts(PROJECT, &[(REPO, "main")], REPO);
+    parts.trackers.clone_from(&world.trackers);
+    let routes = ProjectRoutes::new(&[ProjectRecord::new(parts).expect("a valid project record")])
+        .expect("one project");
     let reports = collect(&world.reports);
     let relay = world.relay.clone();
     let task = tokio::spawn(async move {
@@ -1318,6 +1321,82 @@ async fn a_source_whose_build_fails_loses_its_handle_and_the_project_still_loads
     ));
     assert!(effect.trackers.tracking(&decision_tracker()).is_ok());
     assert!(world.tables.evaluators.get(&project()).is_some());
+}
+
+/// The source tracker `upstream` on [`SOURCE`], whose target is the decision tracker.
+fn source_tracker(world: &World) -> Tracker {
+    let mut source = world.trackers[0].clone();
+    source.tracker_key = TrackerKey::new("upstream").expect("a tracker key");
+    source.locator = SOURCE.to_owned();
+    source.role = TrackerRole::Source;
+    source.target = Some(decision_tracker());
+    source
+}
+
+/// A source tracker's locator.
+const SOURCE: &str = "up/widgets";
+
+#[tokio::test]
+async fn a_source_trackers_label_and_comment_plan_no_evaluation_and_the_tracked_repository_still_does()
+ {
+    let mut world = world().await;
+    let source = source_tracker(&world);
+    world.trackers.push(source);
+    world.load().await;
+    let store = Arc::new(MemoryWatchLog::new());
+    let host = hosted(&world, Arc::clone(&store)).await;
+    let on_source = |mut body: Value| {
+        body["repository"] = repository(SOURCE);
+        body
+    };
+    let labeled = json!({
+        "action": "labeled",
+        "issue": { "number": 7 },
+        "label": { "name": "mintswarm" },
+        "repository": repository(REPO),
+        "sender": sender(MAINTAINER),
+    });
+    let comment = json!({
+        "action": "created",
+        "issue": { "number": 7, "user": sender(MAINTAINER) },
+        "comment": { "id": 11, "body": "Approve", "user": sender(MAINTAINER) },
+        "repository": repository(REPO),
+        "sender": sender(MAINTAINER),
+    });
+    for (event, delivery, body) in [
+        ("issues", "d-source-labeled", on_source(labeled)),
+        ("issue_comment", "d-source-comment", on_source(comment)),
+        (
+            "issues",
+            "d-source-queued",
+            on_source(set_to(7, QUEUED, BEE)),
+        ),
+        ("issues", "d-tracked-queued", set_to(8, QUEUED, BEE)),
+    ] {
+        assert_eq!(
+            post(&host.receiver, event, delivery, &body).await,
+            StatusCode::ACCEPTED
+        );
+    }
+    // The tracked repository's pick-up plans its evaluation as before; the deliveries are
+    // handed off in order, so the source's are handed off by then.
+    until("the tracked issue's evaluation", async || {
+        world.jobs_keyed(&evaluate_key(8)).await == 1
+    })
+    .await;
+    // The source's deliveries are stored, and plan nothing.
+    assert_eq!(stored(&store).await, 4);
+    assert_eq!(world.jobs_keyed(&evaluate_key(7)).await, 0);
+    assert_eq!(
+        world
+            .jobs_keyed(&format!("reconcile:{PROJECT}:{SOURCE}#7"))
+            .await,
+        0
+    );
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 1);
+    assert_eq!(world.jobs_keyed(&reconcile_key(8)).await, 1);
+    let sweep = world.tables.sweeps.get(&project()).expect("a sweep entry");
+    assert_eq!(sweep.repository, REPO);
 }
 
 #[tokio::test]

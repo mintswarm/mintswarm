@@ -58,12 +58,12 @@ const INPUT_SCHEMA: ObjectSchema = {
 };
 
 /** A successful result of `value` as JSON. */
-function answer(value: JsonValue): CallToolResult {
+export function answer(value: JsonValue): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
 }
 
 /** `timestamp` as RFC 3339 text, or null when unset. */
-function timeJson(timestamp: Timestamp | undefined): JsonValue {
+export function timeJson(timestamp: Timestamp | undefined): JsonValue {
   return timestamp === undefined ? null : timestampDate(timestamp).toISOString();
 }
 

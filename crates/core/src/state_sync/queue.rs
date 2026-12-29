@@ -20,6 +20,11 @@
 //!   project's code repositories, which [`StateSync::with_code_repositories`] gives, gets its
 //!   `reconcile_pull`, raised as a held evaluation is, with no edge to any `evaluate`.
 //!
+//! A delivery whose subject is an item of one of the project's source trackers, which
+//! [`StateSync::with_source_repositories`] gives, plans no pick-up and no approvals cause: a
+//! source tracker's items, comments and approvals never admit, approve or steer. The reconciles
+//! it names and its `reconcile_pull` stay.
+//!
 //! The sweep plans its evaluations at the lower [`SWEEP_PRIORITY`], and [`plan_evaluate`] and
 //! [`plan_pair`] raise a held job to the priority of the planner that merges into it, in the
 //! coalesce's transaction, so a triggered evaluation never waits behind a sweep's backlog. A
@@ -714,6 +719,9 @@ pub struct StateSync {
     /// The project's code repositories, `owner/name`, whose pull requests plan
     /// `reconcile_pull`; empty by default.
     code_repositories: Vec<String>,
+    /// The locators of the project's source trackers, `owner/name`, whose items' deliveries
+    /// plan no pick-up and no approvals cause; empty by default.
+    source_repositories: Vec<String>,
 }
 
 /// What a hand-off with an evaluator reads.
@@ -755,6 +763,7 @@ impl StateSync {
             }),
             approvals: false,
             code_repositories: Vec::new(),
+            source_repositories: Vec::new(),
         }
     }
 
@@ -769,6 +778,7 @@ impl StateSync {
             evaluating: None,
             approvals: false,
             code_repositories: Vec::new(),
+            source_repositories: Vec::new(),
         }
     }
 
@@ -789,6 +799,24 @@ impl StateSync {
         self
     }
 
+    /// The hand-off whose deliveries with a subject in one of `repositories` (`owner/name`, the
+    /// locators of the project's source trackers, compared ignoring ASCII case) plan no pick-up
+    /// and no approvals cause. Without them every subject is reduced alike.
+    #[must_use]
+    pub fn with_source_repositories(mut self, repositories: Vec<String>) -> Self {
+        self.source_repositories = repositories;
+        self
+    }
+
+    /// Whether the delivery's subject is an item of one of the project's source trackers.
+    fn subject_on_source(&self, delivery: &Normalised) -> bool {
+        delivery.event.subject.as_ref().is_some_and(|subject| {
+            self.source_repositories
+                .iter()
+                .any(|source| source.eq_ignore_ascii_case(&subject.repository))
+        })
+    }
+
     /// Whether the hand-off plans `evaluate` jobs: false for [`StateSync::reconcile_only`].
     pub fn evaluates(&self) -> bool {
         self.evaluating.is_some()
@@ -797,7 +825,9 @@ impl StateSync {
     /// The targets `delivery` gives, without any tracker call: [`trigger::reduce`]'s, with the
     /// pick-up's entries, and, with approvals switched on, theirs merged into their numbers'
     /// targets in the repository, which are added when absent. Without an evaluator no target
-    /// has an entry.
+    /// has an entry. A delivery whose subject is an item of a source tracker
+    /// ([`StateSync::with_source_repositories`]) gives no pick-up and no approvals entry; its
+    /// other targets stay.
     pub fn reduce(&self, delivery: &Normalised) -> Vec<Target> {
         let Some(evaluating) = &self.evaluating else {
             let mut targets = trigger::reduce(delivery, &self.repository, None);
@@ -810,6 +840,9 @@ impl StateSync {
             source: &evaluating.source,
             keeper: &evaluating.keeper,
         };
+        if self.subject_on_source(delivery) {
+            return trigger::reduce(delivery, &self.repository, None);
+        }
         let mut targets = trigger::reduce(delivery, &self.repository, Some(pick_up));
         if self.approvals {
             for (issue, entry) in approvals_trigger::reduce(
@@ -838,8 +871,9 @@ impl StateSync {
     /// alone for one without, and the `evaluate` alone ([`plan_evaluate`]) for a pull request,
     /// whose entry has the PR cause only. The pull request [`trigger::reduce_pull`] names in a
     /// code repository gets its `reconcile_pull` ([`reconcile_pull_job`]) at
-    /// [`TRIGGERED_PRIORITY`] too, raising a held one. Every plan is tried; the first queue
-    /// error is returned.
+    /// [`TRIGGERED_PRIORITY`] too, raising a held one. A delivery whose subject is an item of a
+    /// source tracker plans no pick-up and no approvals cause, its reconciles still planned.
+    /// Every plan is tried; the first queue error is returned.
     pub async fn on_delivery(&self, delivery: &Normalised) -> Result<(), PgJobQueueError> {
         let mut first = Ok(());
         for target in self.reduce(delivery) {

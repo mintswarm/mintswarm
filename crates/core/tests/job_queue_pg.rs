@@ -2740,6 +2740,11 @@ const REPLY_TABLES_UP: &str = include_str!(
 const REPLY_TABLES_DOWN: &str = include_str!(
     "../migrations/mintswarm/migrations/20261228033110_item_drafts_and_steer_messages.down.sql"
 );
+/// The migration that adds intake trust's collaborator permission cache.
+const TRUST_PERMISSIONS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261228213343_trust_permissions.up.sql");
+const TRUST_PERMISSIONS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261228213343_trust_permissions.down.sql");
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2836,6 +2841,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        TRUST_PERMISSIONS_DOWN,
+        "the trust permissions' down migration",
+    )
+    .await;
     run_migration(
         &admin,
         REPLY_TABLES_DOWN,
@@ -3171,6 +3182,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     .await;
     run_migration(&admin, APP_GRANTS_UP, "the app grants' up migration").await;
     run_migration(&admin, REPLY_TABLES_UP, "the reply tables' up migration").await;
+    run_migration(
+        &admin,
+        TRUST_PERMISSIONS_UP,
+        "the trust permissions' up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -3865,6 +3882,32 @@ async fn schema_ready_needs_the_runner_directives_table() {
         &admin,
         RUNNER_DIRECTIVES_UP,
         "the runner directives' up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_trust_permissions_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        TRUST_PERMISSIONS_DOWN,
+        "the trust permissions' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        TRUST_PERMISSIONS_UP,
+        "the trust permissions' up migration",
     )
     .await;
     queue
