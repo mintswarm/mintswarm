@@ -30,6 +30,7 @@ use crate::executor::reconcile::pull::{PullReads, ReconcilePull, reconcile_pull_
 use crate::executor::{Done, PlaneJobHandler};
 use crate::item_dag::postgres::PgTrackedItems;
 use crate::item_dag::{ItemWrite, TrackedItems};
+use crate::probe::ProbeVerdict;
 use crate::testing::item_dag::full_row;
 use crate::testing::tracker::FakeTracker;
 use crate::watch::{AdmissionSettings, ProjectAdmission};
@@ -394,6 +395,7 @@ impl Observing {
         });
         let admission = ProjectAdmission::default();
         admission.set(&project(), settings(people));
+        admission.record_verdict(&project(), ProbeVerdict::Passed);
         let handler = ReconcilePull::new(
             world.queue.clone(),
             Arc::clone(&reads),

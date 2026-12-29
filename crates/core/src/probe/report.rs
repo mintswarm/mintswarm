@@ -2,6 +2,13 @@
 //! which leave the verdict alone, the checks it could not run, and one [`ServesReport`] per
 //! tracker. Each entry names its subject, and an entry a read caused carries that read error's
 //! class, such as `read_rate_limited` or `read_transport`.
+//!
+//! A report also keeps the longest wait a rate-limited read of its run asked for, and says
+//! whether every failure is transient ([`ProbeReport::all_transient`]), which a timed rerun waits
+//! on. Each failure and warning gives a snake-case check name ([`ProbeFailure::check`]) and a
+//! one-line subject ([`ProbeFailure::subject`]), which serve's report lines carry.
+
+use std::time::Duration;
 
 use mintswarm_config::{Action, LocationKind};
 use mintswarm_domain::ids::{InstallationId, MappingName, RepoKey, TrackerKey};
@@ -19,6 +26,8 @@ pub struct ProbeReport {
     pub not_run: Vec<NotRun>,
     /// One report per tracker, in the record's order.
     pub serves: Vec<ServesReport>,
+    /// The longest wait any rate-limited read of the run asked for, `None` when none asked.
+    pub retry_after: Option<Duration>,
 }
 
 impl ProbeReport {
@@ -26,6 +35,45 @@ impl ProbeReport {
     pub fn passed(&self) -> bool {
         self.failures.is_empty()
     }
+
+    /// Whether the run failed only on transient reads: there is at least one failure, and every
+    /// failure is transient ([`ProbeFailure::is_transient`]).
+    pub fn all_transient(&self) -> bool {
+        !self.failures.is_empty() && self.failures.iter().all(ProbeFailure::is_transient)
+    }
+
+    /// Keeps `wait` when it is longer than the wait kept so far.
+    pub(super) fn note_wait(&mut self, wait: Option<Duration>) {
+        self.retry_after = self.retry_after.max(wait);
+    }
+}
+
+/// Whether a read error's class is one a retry may cure: a rate limit or a transport failure.
+fn transient_class(class: &str) -> bool {
+    matches!(class, "read_rate_limited" | "read_transport")
+}
+
+/// The locations `kinds` name, such as `settings location` or `definitions and settings
+/// locations`.
+fn locations(kinds: &[LocationKind]) -> String {
+    let names: Vec<&str> = kinds
+        .iter()
+        .map(|kind| match kind {
+            LocationKind::Definitions => "definitions",
+            LocationKind::Settings => "settings",
+        })
+        .collect();
+    let noun = if names.len() > 1 {
+        "locations"
+    } else {
+        "location"
+    };
+    format!("{} {noun}", names.join(" and "))
+}
+
+/// ` (read_<class>)` for a read error's class, or nothing.
+fn class_suffix(class: Option<&str>) -> String {
+    class.map_or_else(String::new, |class| format!(" ({class})"))
 }
 
 /// A failed check, which fails the probe's verdict.
@@ -125,6 +173,125 @@ pub enum ProbeFailure {
     },
 }
 
+impl ProbeFailure {
+    /// Whether a retry may cure it: its read class is `read_rate_limited` or `read_transport`,
+    /// or it is a [`ProbeFailure::TrackerRefused`] whose every reason is a
+    /// [`MissingCapability::ReadFailed`] of those classes. Every other failure, such as a
+    /// missing ref or a missing document, is permanent.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::NotCovered { class, .. } | Self::NotShownCovered { class, .. } => {
+                class.is_some_and(transient_class)
+            }
+            Self::Unreachable { class, .. }
+            | Self::HeadNotRead { class, .. }
+            | Self::DocumentNotLoaded { class, .. } => transient_class(class),
+            Self::TrackerRefused { reasons, .. } => {
+                !reasons.is_empty()
+                    && reasons.iter().all(|reason| {
+                        matches!(reason, MissingCapability::ReadFailed { class, .. } if transient_class(class))
+                    })
+            }
+            Self::MissingRef { .. }
+            | Self::MissingRepositoryFile { .. }
+            | Self::MissingRepositorySettings { .. }
+            | Self::MissingMapping { .. }
+            | Self::DuplicateComponent { .. } => false,
+        }
+    }
+
+    /// The check that failed, one snake-case name per variant, such as `missing_ref`.
+    pub fn check(&self) -> &'static str {
+        match self {
+            Self::NotCovered { .. } => "not_covered",
+            Self::NotShownCovered { .. } => "not_shown_covered",
+            Self::Unreachable { .. } => "unreachable",
+            Self::MissingRef { .. } => "missing_ref",
+            Self::HeadNotRead { .. } => "head_not_read",
+            Self::MissingRepositoryFile { .. } => "missing_repository_file",
+            Self::MissingRepositorySettings { .. } => "missing_repository_settings",
+            Self::MissingMapping { .. } => "missing_mapping",
+            Self::DocumentNotLoaded { .. } => "document_not_loaded",
+            Self::DuplicateComponent { .. } => "duplicate_component",
+            Self::TrackerRefused { .. } => "tracker_refused",
+        }
+    }
+
+    /// What the failure names, on one line, such as `settings location acme/widgets ref
+    /// mintswarm-settings (can be created as an orphan branch)`.
+    pub fn subject(&self) -> String {
+        match self {
+            Self::NotCovered {
+                repository,
+                installation,
+                class,
+            } => {
+                let named = installation.as_ref().map_or_else(
+                    || "no installation named".to_owned(),
+                    |id| format!("installation {}", id.0),
+                );
+                format!("{repository}, {named}{}", class_suffix(*class))
+            }
+            Self::NotShownCovered {
+                installation,
+                repositories,
+                class,
+            } => format!(
+                "installation {} for {}{}",
+                installation.0,
+                repositories.join(", "),
+                class_suffix(*class)
+            ),
+            Self::Unreachable {
+                kinds,
+                repository,
+                class,
+            } => format!("{} {repository} ({class})", locations(kinds)),
+            Self::MissingRef {
+                kinds,
+                repository,
+                git_ref,
+                ..
+            } => format!(
+                "{} {repository} ref {git_ref} (can be created as an orphan branch)",
+                locations(kinds)
+            ),
+            Self::HeadNotRead {
+                kinds,
+                repository,
+                git_ref,
+                class,
+            } => format!("{} {repository} ref {git_ref} ({class})", locations(kinds)),
+            Self::MissingRepositoryFile { repo_key } => {
+                format!("definitions location repositories/{repo_key}.yaml")
+            }
+            Self::MissingRepositorySettings { repo_key } => {
+                format!("settings location repository-settings/{repo_key}.yaml")
+            }
+            Self::MissingMapping { tracker, mapping } => {
+                format!("tracker {tracker} mapping {mapping}")
+            }
+            Self::DocumentNotLoaded {
+                location,
+                document,
+                class,
+            } => match location {
+                Some(kind) => format!("{} {document} ({class})", locations(&[*kind])),
+                None => format!("{document} ({class})"),
+            },
+            Self::DuplicateComponent { component } => format!("component {component}"),
+            Self::TrackerRefused {
+                tracker,
+                role,
+                reasons,
+            } => {
+                let reasons: Vec<String> = reasons.iter().map(MissingCapability::name).collect();
+                format!("tracker {tracker} as {role}: {}", reasons.join(", "))
+            }
+        }
+    }
+}
+
 /// The offer a missing location ref carries: the ref can be created as an orphan branch. The
 /// probe only offers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +325,34 @@ pub enum ProbeWarning {
         /// The missing labels, in the mapping's order.
         labels: Vec<String>,
     },
+}
+
+impl ProbeWarning {
+    /// The check that warned, one snake-case name per variant, such as `unresolved_role`.
+    pub fn check(&self) -> &'static str {
+        match self {
+            Self::UnresolvedRole { .. } => "unresolved_role",
+            Self::LabelsToCreate { .. } => "labels_to_create",
+        }
+    }
+
+    /// What the warning names, on one line.
+    pub fn subject(&self) -> String {
+        match self {
+            Self::UnresolvedRole {
+                action,
+                repo_key,
+                repository,
+                role,
+            } => format!(
+                "action {} on {repository} ({repo_key}) names role {role}",
+                action.as_str()
+            ),
+            Self::LabelsToCreate { tracker, labels } => {
+                format!("tracker {tracker} labels {}", labels.join(", "))
+            }
+        }
+    }
 }
 
 /// A check the probe could not run, and why.
@@ -267,6 +462,30 @@ pub enum MissingCapability {
     },
 }
 
+impl MissingCapability {
+    /// The capability, on one line: a snake-case name per variant, followed by what it names,
+    /// such as `issues_unreadable 403` or `read_failed labels (read_rate_limited)`.
+    pub fn name(&self) -> String {
+        match self {
+            Self::NotCovered => "not_covered".to_owned(),
+            Self::MappingUnavailable => "mapping_unavailable".to_owned(),
+            Self::IssuesUnreadable { status } => format!("issues_unreadable {status}"),
+            Self::IssuesDisabled => "issues_disabled".to_owned(),
+            Self::NoIssuesWrite => "no_issues_write".to_owned(),
+            Self::NoMetadataRead => "no_metadata_read".to_owned(),
+            Self::NoKinds => "no_kinds".to_owned(),
+            Self::NoState => "no_state".to_owned(),
+            Self::IssueTypesMissing { names } => {
+                format!("issue_types_missing {}", names.join(" "))
+            }
+            Self::LabelsMissing { labels } => format!("labels_missing {}", labels.join(" ")),
+            Self::ReadFailed { read, class } => {
+                format!("read_failed {} ({class})", read.as_str())
+            }
+        }
+    }
+}
+
 /// A read of the project probe's host beyond the pin host's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProbeRead {
@@ -282,4 +501,18 @@ pub enum ProbeRead {
     IssueTypes,
     /// A repository's labels.
     Labels,
+}
+
+impl ProbeRead {
+    /// The read's snake-case name, such as `issue_types`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Installation => "installation",
+            Self::BranchHead => "branch_head",
+            Self::RepositoryFacts => "repository_facts",
+            Self::IssuesReadable => "issues_readable",
+            Self::IssueTypes => "issue_types",
+            Self::Labels => "labels",
+        }
+    }
 }

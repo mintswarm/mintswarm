@@ -29,6 +29,7 @@ use mintswarm_core::item_dag::{
     ItemDag, ItemWrite, LockedItems, Mark, PgItemDag, PullWrite, TrackedItems,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::{SWEEP_PRIORITY, evaluate_key};
@@ -291,6 +292,7 @@ async fn world() -> World {
     tracker.set_now(NOW);
     let admission = ProjectAdmission::default();
     admission.set(&project(), admission_settings());
+    admission.record_verdict(&project(), ProbeVerdict::Passed);
     World {
         queue: PgJobQueue::new(pool_on(&db)),
         dag: PgItemDag::new(pool_on(&db)),

@@ -37,6 +37,7 @@ use mintswarm_core::item_dag::{
 };
 use mintswarm_core::migrations;
 use mintswarm_core::observe::ObserveService;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::item_dag::{PROJECT, full_row, key};
@@ -651,6 +652,7 @@ impl World {
         seed(&dag).await;
         let admission = ProjectAdmission::default();
         admission.set(&ProjectId(PROJECT.to_owned()), settings());
+        admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
         let observe = ObserveService::new(
             dag,
             PgJobQueue::new(pool.clone()),

@@ -19,6 +19,7 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ActionTable, Trust};
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{AdmissionSettings, ComponentLabels, ProjectAdmission};
@@ -99,7 +100,9 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
         &ProjectId(PROJECT.to_owned()),
         settings(Some("component:{name}")),
     );
+    admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
     admission.set(&ProjectId(BARE.to_owned()), settings(None));
+    admission.record_verdict(&ProjectId(BARE.to_owned()), ProbeVerdict::Passed);
     (
         db,
         IntakeService::new(

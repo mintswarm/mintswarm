@@ -1,12 +1,14 @@
 //! The project routes: every repository a project names, in each role, resolves to it, compared
 //! in ASCII lower case; an unknown or empty repository does not; and two projects naming one
-//! repository are refused, naming both.
+//! repository are refused, naming both. Whether a project is observed, over every pair of stored
+//! mode and probe verdict.
 
-use mintswarm_core::projects::{ProjectRoutes, Route, SharedRepository};
+use mintswarm_core::probe::ProbeVerdict;
+use mintswarm_core::projects::{ProjectRoutes, Route, SharedRepository, observed};
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
-use mintswarm_domain::project::ProjectRecord;
+use mintswarm_domain::project::{ProjectMode, ProjectRecord};
 
 fn id(id: &str) -> ProjectId {
     ProjectId(id.to_owned())
@@ -126,5 +128,26 @@ fn two_projects_naming_one_repository_are_refused_naming_both() {
             message.contains(&format!("{:?}", other.id().0)),
             "{message}"
         );
+    }
+}
+
+#[test]
+fn only_a_stored_observed_project_whose_probe_passed_is_observed() {
+    let modes = [
+        None,
+        Some(ProjectMode::Observed),
+        Some(ProjectMode::Owned),
+        Some(ProjectMode::Released),
+    ];
+    let verdicts = [None, Some(ProbeVerdict::Held), Some(ProbeVerdict::Passed)];
+    for mode in modes {
+        for verdict in verdicts {
+            let expected =
+                mode == Some(ProjectMode::Observed) && verdict == Some(ProbeVerdict::Passed);
+            assert_eq!(observed(mode, verdict), expected, "{mode:?} {verdict:?}");
+        }
+    }
+    for mode in modes {
+        assert!(!observed(mode, Some(ProbeVerdict::Held)), "{mode:?}");
     }
 }

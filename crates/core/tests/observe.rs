@@ -22,6 +22,7 @@ use mintswarm_core::item_dag::{
     TrackedItems,
 };
 use mintswarm_core::observe::{ERROR_DOMAIN, ObserveService, PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX};
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::{
     DirectiveQuery, DirectiveRow, JobReads, JobSelect, ListedBudget, ListedDirectives, ListedJob,
     ListedJobs, ListedRuns, PgJobQueueError, RunQuery, RunRow,
@@ -159,6 +160,7 @@ fn service_on(git: GitHost) -> (MemoryItemDag, ObserveService<MemoryItemDag, Fak
     let dag = MemoryItemDag::new().with_project(project_view());
     let admission = ProjectAdmission::default();
     admission.set(&ProjectId(PROJECT.to_owned()), settings());
+    admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
     (
         dag.clone(),
         ObserveService::new(dag, FakeJobs::default(), retries(), admission, git),

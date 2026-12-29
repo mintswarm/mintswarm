@@ -21,6 +21,7 @@ use mintswarm_core::item_dag::{
     ItemDag, ItemWrite, LockedItems, PgItemDag, StoredPull, TrackedItems,
 };
 use mintswarm_core::migrations;
+use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::item_dag::{self as spec, PROJECT, full_row};
@@ -182,6 +183,7 @@ impl Fixture {
             .expect("the pool settings are valid");
         let admission = ProjectAdmission::default();
         admission.set(&project(), settings());
+        admission.record_verdict(&project(), ProbeVerdict::Passed);
         Self {
             _db: db,
             admin,

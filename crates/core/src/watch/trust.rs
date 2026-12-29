@@ -32,7 +32,9 @@
 //! [`PERMANENT_RETRY`] after any other. Until the trust loads the project's events are classed
 //! with the base senders, so one project's failure holds back no other, and until both halves
 //! load its admission lookup is [`AdmissionLookup::NotLoaded`]: a project is never judged before
-//! its settings load.
+//! its settings load. The lookup also waits on the probe hold: it is
+//! [`AdmissionLookup::NotLoaded`] until the project's latest probe verdict, which
+//! [`ProjectAdmission`] keeps beside the settings, has passed.
 //!
 //! [`load_admission`] is the repository-config read the board uses: it reads
 //! `.mintswarm/config.yaml` once, at a branch's head, through any [`RepoReads`], and fills every
@@ -70,6 +72,7 @@ use tokio::time::Instant;
 
 use super::{Normalised, ProjectSenders, chain};
 use crate::pins::{HostedLocations, HostedRepo, PinHost};
+use crate::probe::{ProbeVerdict, ProbeVerdicts};
 
 /// The least wait after a transient error: 30 s, or the host's `retry_after` when longer.
 pub const TRANSIENT_RETRY_MIN: Duration = Duration::from_secs(30);
@@ -480,12 +483,16 @@ impl TrustError {
     /// How long to wait before the next try.
     pub fn wait(&self) -> Duration {
         match self {
-            Self::Transient { retry_after, .. } => {
-                retry_after.map_or(TRANSIENT_RETRY_MIN, |wait| wait.max(TRANSIENT_RETRY_MIN))
-            }
+            Self::Transient { retry_after, .. } => transient_wait(*retry_after),
             Self::Permanent { .. } => PERMANENT_RETRY,
         }
     }
+}
+
+/// The wait after a transient failure: [`TRANSIENT_RETRY_MIN`], or `retry_after` when the host
+/// asked for longer. The trust loop and the probe loop both wait it.
+pub fn transient_wait(retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(TRANSIENT_RETRY_MIN, |wait| wait.max(TRANSIENT_RETRY_MIN))
 }
 
 impl fmt::Display for TrustError {
@@ -676,21 +683,26 @@ impl<H: PinHost> TrustSource for LocationTrustSource<H> {
 /// A project's admission settings as a [`ProjectAdmission`] lookup finds them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdmissionLookup {
-    /// The project's settings have not loaded on this instance, or it is no known project: it
-    /// is not judged.
+    /// The project's settings have not loaded on this instance, its probe has not passed there,
+    /// or it is no known project: it is not judged.
     NotLoaded,
     /// The settings the project's trust loop loaded.
     Loaded(Arc<AdmissionSettings>),
 }
 
-/// Each project's loaded admission settings, keyed by project; shared by the trust loops that
-/// set them and whatever judges admission. A clone is a handle on the same table.
+/// Each project's loaded admission settings, keyed by project, and each project's latest probe
+/// verdict ([`ProbeVerdicts`]); shared by the trust loops and the probe loops that set them and
+/// whatever judges admission. A clone is a handle on the same tables.
 ///
-/// Unlike [`ProjectSenders`], it has no fallback: a project with no entry is
-/// [`AdmissionLookup::NotLoaded`].
+/// Unlike [`ProjectSenders`], it has no fallback: a project is [`AdmissionLookup::Loaded`] only
+/// when its settings are set and its latest probe verdict is [`ProbeVerdict::Passed`]. A project
+/// with no entry, with no verdict yet, or held by a failing probe run is
+/// [`AdmissionLookup::NotLoaded`], so every reader of the lookup waits on the probe hold as on
+/// settings that have not loaded.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectAdmission {
     projects: Arc<RwLock<HashMap<ProjectId, Arc<AdmissionSettings>>>>,
+    verdicts: ProbeVerdicts,
 }
 
 impl ProjectAdmission {
@@ -703,8 +715,21 @@ impl ProjectAdmission {
             .insert(project.clone(), Arc::new(settings));
     }
 
-    /// The settings of `project`.
+    /// Records `verdict` as the latest probe verdict of `project`.
+    pub fn record_verdict(&self, project: &ProjectId, verdict: ProbeVerdict) {
+        self.verdicts.record(project, verdict);
+    }
+
+    /// A handle on the probe verdicts the lookup reads.
+    pub fn verdicts(&self) -> ProbeVerdicts {
+        self.verdicts.clone()
+    }
+
+    /// The settings of `project`, when they are set and its latest probe verdict passed.
     pub fn get(&self, project: &ProjectId) -> AdmissionLookup {
+        if self.verdicts.get(project) != Some(ProbeVerdict::Passed) {
+            return AdmissionLookup::NotLoaded;
+        }
         self.projects
             .read()
             .unwrap_or_else(PoisonError::into_inner)
