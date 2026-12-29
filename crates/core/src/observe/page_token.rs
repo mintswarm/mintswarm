@@ -10,19 +10,23 @@
 //! - `rpc` names the list read, and `project` the project it read (empty for `ListProjects`);
 //! - `filter` is the hex SHA-256 of the read's canonical filter form ([`item_filter_form`],
 //!   [`ticket_filter_form`], [`pull_filter_form`], [`job_filter_form`], [`run_filter_form`],
-//!   [`directive_filter_form`], [`warning_filter_form`], [`review_log_filter_form`]), so a token
+//!   [`directive_filter_form`], [`warning_filter_form`], [`review_log_filter_form`],
+//!   [`attention_filter_form`]), so a token
 //!   is refused under any other filter;
 //! - `after` is the cursor: `{ "u", "i" }` for items and tickets, `{ "u", "r", "n" }` for pulls,
 //!   `{ "p" }` for projects, `{ "j" }` for jobs, the job id, `{ "s", "a" }` for stage runs,
 //!   the start in integer microseconds and the attempt id, `{ "r", "j" }` for directives,
 //!   a pending directive's rank or 0 for a held one, and the job id, `{ "o", "w" }` for
 //!   warnings, the opening in integer microseconds and the warning's id, and `{ "e" }` for the
-//!   review log, the entry's id, `u` being integer microseconds or `null`. A number above a
+//!   review log, the entry's id, and `{ "g", "o", "k" }` for the attention list, a row's group,
+//!   its oldest entry's opening in integer microseconds and its row key, `u` being integer
+//!   microseconds or `null`. A number above a
 //!   `bigint`, a time a `timestamptz` cannot hold, an empty attempt or warning id, or an entry id
 //!   that is not a hyphenated lower-case UUID is refused, since no stored row has one. A
 //!   warning's opening may be any `bigint`: the warnings are paged in memory.
 //!
-//! The page size and the view are not bound: a client may change them between pages. The token
+//! The page size and the view are not bound: a client may change them between pages. The
+//! attention list's view is the exception: it is its filter form ([`attention_filter_form`]). The token
 //! is not signed: it names only where a page starts, and a forged one reads nothing the caller
 //! could not read with the first page.
 
@@ -72,6 +76,7 @@ pub(crate) enum Rpc {
     Directives,
     Warnings,
     ReviewLog,
+    Attention,
 }
 
 impl Rpc {
@@ -86,6 +91,7 @@ impl Rpc {
             Self::Directives => "ListDirectives",
             Self::Warnings => "ListWarnings",
             Self::ReviewLog => "ListReviewLog",
+            Self::Attention => "ListAttention",
         }
     }
 }
@@ -103,6 +109,18 @@ pub(crate) enum After {
     Warning(WarningCursor),
     /// The id of the previous page's last review log entry.
     Entry(Uuid),
+    Attention(AttentionCursor),
+}
+
+/// Where a page of attention rows starts: after the row of this group, oldest entry and key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttentionCursor {
+    /// The previous page's last row's group, its `AttentionGroup` value.
+    pub(crate) group: i32,
+    /// When its oldest entry opened, in integer microseconds.
+    pub(crate) oldest: i64,
+    /// Its row key, never empty.
+    pub(crate) row: String,
 }
 
 /// Where a page of directives starts: after the directive of this rank and job. A pending
@@ -311,6 +329,12 @@ pub(crate) fn review_log_filter_form(filter: &ReviewLogFilter) -> Value {
     ])
 }
 
+/// The canonical form of an attention read's filter: its view, which binds the token, so a page
+/// of one view never continues another.
+pub(crate) fn attention_filter_form(full: bool) -> Value {
+    sorted(vec![("view", json!(if full { "FULL" } else { "DEFAULT" }))])
+}
+
 /// The hex SHA-256 of `form`'s JSON text.
 fn digest(form: &Value) -> String {
     Sha256::digest(form.to_string().as_bytes())
@@ -334,6 +358,9 @@ pub(crate) fn encode(rpc: Rpc, project: &str, form: &Value, after: &After) -> St
         After::Directive(cursor) => json!({ "r": cursor.rank, "j": cursor.job }),
         After::Warning(cursor) => json!({ "o": cursor.opened_at, "w": cursor.id }),
         After::Entry(id) => json!({ "e": id.hyphenated().to_string() }),
+        After::Attention(cursor) => {
+            json!({ "g": cursor.group, "o": cursor.oldest, "k": cursor.row })
+        }
     };
     let record = sorted(vec![
         ("after", after),
@@ -435,6 +462,17 @@ pub(crate) fn decode(
             opened_at: after.get("o").and_then(Value::as_i64).ok_or(InvalidToken)?,
             id: Some(text(after, "w")?)
                 .filter(|id| !id.is_empty())
+                .ok_or(InvalidToken)?,
+        }),
+        Rpc::Attention => After::Attention(AttentionCursor {
+            group: after
+                .get("g")
+                .and_then(Value::as_i64)
+                .and_then(|group| i32::try_from(group).ok())
+                .ok_or(InvalidToken)?,
+            oldest: after.get("o").and_then(Value::as_i64).ok_or(InvalidToken)?,
+            row: Some(text(after, "k")?)
+                .filter(|row| !row.is_empty())
                 .ok_or(InvalidToken)?,
         }),
         Rpc::ReviewLog => {
@@ -554,6 +592,15 @@ mod tests {
                 After::Entry(Uuid::from_u128(0x0192_3456_789a_7bcd_8ef0_1234_5678_9abc)),
             ),
             (Rpc::ReviewLog, "p", After::Entry(Uuid::nil())),
+            (
+                Rpc::Attention,
+                "p",
+                After::Attention(AttentionCursor {
+                    group: 2,
+                    oldest: -5,
+                    row: "o/code#12".to_owned(),
+                }),
+            ),
         ]);
         for (rpc, project, after) in cursors {
             let token = encode(rpc, project, &items(), &after);
@@ -565,6 +612,33 @@ mod tests {
             );
             assert_eq!(decode(&token, rpc, project, &items()), Ok(after));
         }
+    }
+
+    #[test]
+    fn an_attention_token_is_bound_to_its_view_and_names_a_row() {
+        let after = After::Attention(AttentionCursor {
+            group: 1,
+            oldest: 7,
+            row: "12".to_owned(),
+        });
+        let full = attention_filter_form(true);
+        let token = encode(Rpc::Attention, "p", &full, &after);
+        assert_eq!(decode(&token, Rpc::Attention, "p", &full), Ok(after));
+        let default = attention_filter_form(false);
+        assert_eq!(
+            decode(&token, Rpc::Attention, "p", &default),
+            Err(InvalidToken)
+        );
+        let empty = After::Attention(AttentionCursor {
+            group: 1,
+            oldest: 7,
+            row: String::new(),
+        });
+        let token = encode(Rpc::Attention, "p", &full, &empty);
+        assert_eq!(
+            decode(&token, Rpc::Attention, "p", &full),
+            Err(InvalidToken)
+        );
     }
 
     #[test]

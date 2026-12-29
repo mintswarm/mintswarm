@@ -189,9 +189,10 @@ message AttentionEntry {
   string interaction = 1;
   // Its kind.
   mintswarm.job.v1.InteractionKind kind = 2;
-  // Its job, `jobs.id` as text; the asking job's for an answered set.
+  // Its job, `jobs.id` as text, which an answered set's no longer has.
   string job = 3;
-  // The run that waits or asked, a UUID; empty for none.
+  // The run that waits or asked, a UUID, or for an answered set the run its
+  // asking job is bound to; empty for none.
   string run = 4;
   // Its call in that run; empty for none.
   string call_path = 5;

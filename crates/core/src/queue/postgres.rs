@@ -498,6 +498,29 @@ impl PgJobQueue {
         row.map_or(Ok(None), |row| rows::interaction(&row, 0))
     }
 
+    /// [`PgJobQueue::interaction_jobs`] of every kind and login, on the caller's snapshot
+    /// connection `client`, so the attention reads see the interactions in the same snapshot as
+    /// their other reads.
+    pub(crate) async fn interactions_in(
+        client: &LimitedClient,
+        project: &ProjectId,
+    ) -> Result<ListedInteractions, PgJobQueueError> {
+        read_interactions(client, project, None, None).await
+    }
+
+    /// [`PgJobQueue::interaction`] of the interaction `id`, on the caller's connection `client`.
+    pub(crate) async fn interaction_in(
+        client: &LimitedClient,
+        id: uuid::Uuid,
+    ) -> Result<Option<InteractionRecord>, PgJobQueueError> {
+        let statement = client
+            .prepare_cached(sql::INTERACTION_ONE)
+            .await
+            .map_err(pg)?;
+        let row = client.query_opt(&statement, &[&id]).await.map_err(pg)?;
+        row.map_or(Ok(None), |row| rows::interaction(&row, 0))
+    }
+
     /// The plane's clock, Postgres `now()`: the time `HeartbeatAck.plane_time` reports.
     pub async fn plane_time(&self) -> Result<SystemTime, PgJobQueueError> {
         let client = self.single().await?;

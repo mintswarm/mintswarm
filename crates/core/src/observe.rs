@@ -402,7 +402,7 @@ pub(crate) fn node_kind(value: i32) -> Option<NodeKind> {
     }
 }
 
-fn pull_phase(phase: PullPhase) -> pb::PullPhase {
+pub(crate) fn pull_phase(phase: PullPhase) -> pb::PullPhase {
     match phase {
         PullPhase::Merged => pb::PullPhase::Merged,
         PullPhase::Closed => pb::PullPhase::Closed,
