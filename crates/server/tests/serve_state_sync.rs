@@ -24,9 +24,8 @@ use axum::http::{Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust,
+    StatusMode, Trust, TrustPermission,
 };
-use mintswarm_config::TrustPermission;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
@@ -357,6 +356,7 @@ impl World {
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
+            senders: ProjectSenders::default(),
             repositories: HashMap::from([(
                 project(),
                 Tracked {

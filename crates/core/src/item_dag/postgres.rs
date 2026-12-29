@@ -47,6 +47,7 @@ use crate::queue::{
     LimitedClient, LockBounds, LockReport, LockedTx, Snapshot, StatementError, tx_error,
 };
 use crate::store::RowVersion;
+use crate::trust_permissions::{permission_name, permission_named};
 use crate::watch::PgWatchLogError;
 use crate::watch::postgres::append_locked;
 
@@ -214,6 +215,13 @@ fn stored_item(
         msw_state_since: get(row, 19)?,
         waiting_since: get(row, 21)?,
         judged_with: get(row, 13)?,
+        admitted_permission: get::<Option<&str>>(row, 24)?
+            .map(|name| {
+                permission_named(name).ok_or_else(|| {
+                    TrackedItemsError::OutOfRange(format!("admitted_permission {name}"))
+                })
+            })
+            .transpose()?,
         reconciled_at: get(row, 14)?,
         version: RowVersion(get(row, 15)?),
     })
@@ -534,7 +542,7 @@ async fn read_list(
     };
     let issues = rows
         .iter()
-        .map(|row| get(row, 24))
+        .map(|row| get(row, 25))
         .collect::<Result<Vec<i64>, _>>()?;
     let mut outgoing = page_edges(
         client,
@@ -845,6 +853,7 @@ impl<'a> PgTrackedItems<'a> {
         let msw_state_mark = write.bookkeeping.msw_state_since.as_str();
         let waiting_mark = write.bookkeeping.waiting_since.as_str();
         let judged_with = &write.bookkeeping.judged_with;
+        let admitted_permission = write.bookkeeping.admitted_permission.map(permission_name);
 
         let mut version = match &write.row {
             RowWrite::Insert(row) => {
@@ -878,6 +887,7 @@ impl<'a> PgTrackedItems<'a> {
                             &p.closed_at,
                             &msw_state_mark,
                             &waiting_mark,
+                            &admitted_permission,
                         ],
                     )
                     .await?;
@@ -926,6 +936,7 @@ impl<'a> PgTrackedItems<'a> {
                                 &p.closed_at,
                                 &msw_state_mark,
                                 &waiting_mark,
+                                &admitted_permission,
                                 &expected.0,
                             ],
                         )
@@ -941,7 +952,14 @@ impl<'a> PgTrackedItems<'a> {
                         };
                         tx.query(
                             statement,
-                            &[&project, &repository, &issue, &expected.0, judged_with],
+                            &[
+                                &project,
+                                &repository,
+                                &issue,
+                                &expected.0,
+                                judged_with,
+                                &admitted_permission,
+                            ],
                         )
                         .await?
                     }

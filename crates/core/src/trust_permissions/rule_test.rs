@@ -157,12 +157,7 @@ async fn admitted_by_is_the_role_of_the_trusted_setter() {
     let source = FakePermissions::new()
         .with("lead", Some(RepoRole::Admin))
         .with("writer", Some(RepoRole::Write));
-    let rule = rule_of(
-        &[LABEL, "ready"],
-        &[],
-        TrustPermission::Maintain,
-        &source,
-    );
+    let rule = rule_of(&[LABEL, "ready"], &[], TrustPermission::Maintain, &source);
     let mut setters = set_by("writer");
     setters.insert("ready", setter("lead"));
     let labels = [LABEL.to_owned(), "ready".to_owned()];

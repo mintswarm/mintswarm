@@ -62,9 +62,12 @@
 //! GitHub with: the sign-in App's user-token client on `github.web` and `github.api`, and the
 //! RepoRole cache's reader, the keeper's token client over every project's code repositories, so
 //! that role reads mint within the plane permission set, metadata read only. [`spawn_trust`] starts one trust loop per project, which reads the
-//! project's trusted authors at its settings location's head through the keeper App, and again
-//! on each new commit a settings push or the periodic head check finds; until a project's read
-//! succeeds, its senders are SELF-only. [`spawn_executor`] waits for
+//! project's trusted authors and trust permission at its settings location's head through the
+//! keeper App, and again on each new commit a settings push or the periodic head check finds;
+//! until a project's read succeeds, its senders are SELF-only. With the keeper, the senders read
+//! permissions on each project's tracking trackers through the collaborator permission cache,
+//! on a pool of its own, minting from each tracker's installation with the keeper's token
+//! client; without it every permission is unknown. [`spawn_executor`] waits for
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
 //! which prunes the attempt log, folds the job log's old attempts into summaries, polls GitHub's
 //! status page, runs `reconcile` jobs and completes `replan` jobs, and the instance's assigner
@@ -162,6 +165,7 @@ use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::tracker::github::InstallationTokens;
+use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
     AuthorisationRevoked, HandOff, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK,
     JobLogFollower, JobLogReport, LocationTrustSource, MembershipChanged, Normalised, PgWatchLog,
@@ -2394,7 +2398,7 @@ fn start_state_sync(
             queue.item_dag(),
             reads,
             setup.admission.clone(),
-            senders,
+            senders.clone(),
             Arc::clone(&sink),
         );
         let builder = GitHubBuilder::new(
@@ -2410,6 +2414,7 @@ fn start_state_sync(
             builder,
             queue: queue.clone(),
             admission: setup.admission,
+            senders,
             repositories: setup.repositories,
             commands_since: setup.commands_since,
             tables: setup.tables,
@@ -2688,6 +2693,22 @@ async fn serve_plane(
         Senders::new(&Trust::default(), settings.self_logins),
         project_routes,
     );
+    // With the keeper, permissions on the tracking trackers are read through the collaborator
+    // permission cache; without it every permission is unknown, which trusts no one.
+    let senders = match &keeper {
+        Some(keeper) => {
+            let reader =
+                InstallationPermissionReader::new(&config.github.api, Arc::clone(&keeper.tokens))
+                    .with_retry(RetryPolicy::default());
+            let cache = TrustPermissionCache::new(
+                plane::open_pool(&database)?,
+                Arc::new(reader),
+                system_clock(),
+            );
+            senders.with_permissions(Arc::new(cache), &config.projects)
+        }
+        None => senders,
+    };
     // Held until `run` returns, which aborts the loops still retrying.
     let admission = ProjectAdmission::default();
     // Each project's settings location and the wake of its trust loop, marked by settings pushes.

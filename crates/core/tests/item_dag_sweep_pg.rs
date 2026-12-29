@@ -15,9 +15,8 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
-    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust,
+    ActionTable, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
 };
-use mintswarm_config::TrustPermission;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::{

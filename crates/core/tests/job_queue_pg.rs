@@ -2745,6 +2745,12 @@ const TRUST_PERMISSIONS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261228213343_trust_permissions.up.sql");
 const TRUST_PERMISSIONS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261228213343_trust_permissions.down.sql");
+const ADMITTED_PERMISSION_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261229010240_item_dag_admitted_permission.up.sql"
+);
+const ADMITTED_PERMISSION_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261229010240_item_dag_admitted_permission.down.sql"
+);
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2841,6 +2847,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        ADMITTED_PERMISSION_DOWN,
+        "the admitted permission's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         TRUST_PERMISSIONS_DOWN,
@@ -3186,6 +3198,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         TRUST_PERMISSIONS_UP,
         "the trust permissions' up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ADMITTED_PERMISSION_UP,
+        "the admitted permission's up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);

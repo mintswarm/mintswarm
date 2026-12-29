@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, StateOption, StateSettings, StatusMode, Trust};
-use mintswarm_config::TrustPermission;
+use mintswarm_config::{
+    ActionTable, StateOption, StateSettings, StatusMode, Trust, TrustPermission,
+};
 use mintswarm_core::executor::priority_read::plan_priority_read;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
@@ -26,6 +27,7 @@ use mintswarm_core::migrations;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
+use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
 use mintswarm_core::testing::tracker::{FakeCall, FakeTracker};
@@ -44,7 +46,7 @@ use mintswarm_domain::item_dag::{
 use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{
     Assignee, Dependency, Direction, Issue, IssueType, Kinds, LabelSetter, Link, LinkKind, Login,
-    SetBy,
+    RepoRole, SetBy,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -707,6 +709,85 @@ fn label_set_by(fake: &FakeTracker, number: u64, login: Option<&str>) {
             })
         }),
     );
+}
+
+/// A fixture whose project lists no authors, trusts setters with write on its tracker, and
+/// reads their permissions from `source`.
+async fn by_permission(source: &FakePermissions) -> Fixture {
+    let mut fx = Fixture::new().await;
+    fx.admission.set(
+        &project(),
+        AdmissionSettings {
+            trust: Trust {
+                labels: vec![TRUSTED_LABEL.to_owned()],
+                ..Trust::default()
+            }
+            .with_own(vec![login(KEEPER), login(BEE)]),
+            permission: TrustPermission::Write,
+            ..settings(Kinds::issue_types([]))
+        },
+    );
+    let records = [record(PROJECT, &[(REPO, "main")], REPO)];
+    let routes = ProjectRoutes::new(&records).expect("no repository is shared");
+    fx.senders = ProjectSenders::new(Senders::new(&Trust::default(), vec![login(BEE)]), routes)
+        .with_permissions(source.shared(), &records);
+    fx.senders
+        .set(&project(), &Trust::default(), TrustPermission::Write);
+    fx
+}
+
+#[tokio::test]
+async fn reconcile_records_the_admitting_permission_beside_the_settings_commit() {
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .with("reader", Some(RepoRole::Read));
+    let fx = by_permission(&source).await;
+    fx.tracker
+        .add_issue(issue(1, &[], Some(IssueType::Plan), "writer"));
+    label_set_by(&fx.tracker, 1, Some("writer"));
+    fx.run(1).await.unwrap();
+    let stored = fx.row(&key(1)).await.expect("a full row");
+    assert_eq!(stored.item.row.depth, Depth::Full);
+    assert!(stored.item.row.admissible);
+    assert_eq!(stored.judged_with.as_deref(), Some(COMMIT));
+    assert_eq!(stored.admitted_permission, Some(RepoRole::Write));
+
+    // A child points at it, so a demotion keeps it as a stub.
+    fx.tracker
+        .add_issue(issue(2, &[], Some(IssueType::Implementation), "writer"));
+    label_set_by(&fx.tracker, 2, Some("writer"));
+    fx.tracker.set_links(
+        &IssueNumber(2),
+        vec![Link {
+            kind: LinkKind::Parent,
+            number: 1,
+        }],
+    );
+    fx.run(2).await.unwrap();
+    assert_eq!(fx.row(&key(2)).await.unwrap().item.parent, Some(key(1)));
+
+    // A reader set the label again: the issue is untrusted and the row demoted.
+    label_set_by(&fx.tracker, 1, Some("reader"));
+    fx.run(1).await.unwrap();
+    let stub = fx.row(&key(1)).await.expect("the pointed-at stub stays");
+    assert_eq!(stub.item.row.depth, Depth::Stub);
+    assert_eq!(stub.judged_with, None);
+    assert_eq!(stub.admitted_permission, None);
+}
+
+#[tokio::test]
+async fn reconcile_does_not_admit_when_the_setter_permission_is_unknown() {
+    let source = FakePermissions::new().with("writer", None);
+    let fx = by_permission(&source).await;
+    fx.tracker
+        .add_issue(issue(1, &[], Some(IssueType::Plan), "writer"));
+    label_set_by(&fx.tracker, 1, Some("writer"));
+    fx.run(1).await.unwrap();
+    assert!(
+        fx.row(&key(1)).await.is_none(),
+        "an untrusted issue gets no row"
+    );
+    assert!(source.calls() > 0, "the permission was looked up");
 }
 
 #[tokio::test]

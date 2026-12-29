@@ -18,9 +18,8 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     Action, ActionTable, ActionTrust, GitHubAdmission, People, ProviderKind, ProviderSettings,
-    Trust,
+    Trust, TrustPermission,
 };
-use mintswarm_config::TrustPermission;
 use mintswarm_core::auth_service::repo_roles::{RepoRoleCache, RoleRead, RoleReader};
 use mintswarm_core::auth_service::{AuthServiceImpl, Caller, Clock, GitHubLogin};
 use mintswarm_core::auth_store::{identities, links, login_tokens, repo_roles, sessions};

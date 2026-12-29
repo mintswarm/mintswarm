@@ -13,8 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
-use mintswarm_config::TrustPermission;
+use mintswarm_config::{ActionTable, Trust, TrustPermission};
 use mintswarm_core::executor::reconcile::TrackerReads;
 use mintswarm_core::executor::reconcile::pull::{PullReads, ReconcilePull, reconcile_pull_job};
 use mintswarm_core::executor::{Done, PlaneJobHandler};

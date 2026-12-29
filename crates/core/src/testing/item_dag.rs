@@ -83,7 +83,7 @@ use mintswarm_domain::item_dag::{
     Blocker, Depth, Edge, EdgeKind, ItemKey, ItemProvenance, ItemRow, ItemState, NodeKind,
     RowWrite, Surface, TrackerFields,
 };
-use mintswarm_domain::tracker::{Assignee, Login};
+use mintswarm_domain::tracker::{Assignee, Login, RepoRole};
 use mintswarm_proto::watch::v1::{WatchEvent, WatchFilter};
 
 use crate::item_dag::{
@@ -305,6 +305,7 @@ where
     main.stub_states = BTreeMap::from([(key(3), ItemState::Closed)]);
     main.bookkeeping = Bookkeeping {
         judged_with: Some("abc123".to_owned()),
+        admitted_permission: None,
         inadmissible_since: Mark::Now,
         msw_state_since: Mark::Keep,
         waiting_since: Mark::Keep,
@@ -802,6 +803,7 @@ where
     let mut main = insert(full_row(key(1)), [blocked_by(key(3))]);
     main.bookkeeping = Bookkeeping {
         judged_with: Some("abc123".to_owned()),
+        admitted_permission: None,
         inadmissible_since: Mark::Now,
         msw_state_since: Mark::Keep,
         waiting_since: Mark::Keep,
@@ -829,6 +831,85 @@ where
     assert!(item.item.blockers.is_empty());
     assert_eq!(item.item.blocking, BTreeSet::from([key(2)]));
     assert_eq!(read(&dag, &key(3)).await, None);
+}
+
+/// `admitted_permission` is written as given beside `judged_with` by an insert, an update and
+/// an `Unchanged` write, reads back through a list page with each row's issue in place, is
+/// cleared by a demotion to a stub, and is held by no stub the store creates.
+pub async fn admitted_permission_is_kept_beside_judged_with_and_cleared_on_demotion<D, F, Fut>(
+    make: F,
+) where
+    D: ItemDag,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = D>,
+{
+    let dag = make().await;
+    let mut main = insert(full_row(key(1)), [blocked_by(key(3))]);
+    main.bookkeeping.judged_with = Some("aaa".to_owned());
+    main.bookkeeping.admitted_permission = Some(RepoRole::Write);
+    seed(&dag, [main, insert(full_row(key(2)), [blocked_by(key(1))])]).await;
+    let inserted = stored(&dag, &key(1)).await;
+    assert_eq!(inserted.judged_with.as_deref(), Some("aaa"));
+    assert_eq!(inserted.admitted_permission, Some(RepoRole::Write));
+    assert_eq!(stored(&dag, &key(2)).await.admitted_permission, None);
+    let stub = stored(&dag, &key(3)).await;
+    assert_eq!(stub.item.row.depth, Depth::Stub);
+    assert_eq!(stub.admitted_permission, None);
+
+    let listed = list(&dag, &page(ItemFilter::default(), None, 10)).await;
+    let mut held: Vec<(u64, Option<RepoRole>)> = listed
+        .rows
+        .iter()
+        .map(|item| {
+            (
+                item.stored.item.row.key.issue().0,
+                item.stored.admitted_permission,
+            )
+        })
+        .collect();
+    held.sort_by_key(|(issue, _)| *issue);
+    assert_eq!(held, [(1, Some(RepoRole::Write)), (2, None)]);
+
+    let mut update = ItemWrite::new(
+        key(1),
+        RowWrite::Update(full_row(key(1))),
+        Some(RowVersion::FIRST),
+    );
+    update.bookkeeping.judged_with = Some("bbb".to_owned());
+    update.bookkeeping.admitted_permission = Some(RepoRole::Admin);
+    let (_, updated) = write_alone(&dag, update).await;
+    assert_eq!(updated.judged_with.as_deref(), Some("bbb"));
+    assert_eq!(updated.admitted_permission, Some(RepoRole::Admin));
+
+    let mut unchanged = ItemWrite::new(key(1), RowWrite::Unchanged, Some(updated.version));
+    unchanged.bookkeeping.judged_with = Some("ccc".to_owned());
+    let (_, stamped) = write_alone(&dag, unchanged).await;
+    assert_eq!(stamped.judged_with.as_deref(), Some("ccc"));
+    assert_eq!(stamped.admitted_permission, None);
+
+    let mut again = ItemWrite::new(key(1), RowWrite::Unchanged, Some(stamped.version));
+    again.bookkeeping.judged_with = Some("ccc".to_owned());
+    again.bookkeeping.admitted_permission = Some(RepoRole::Maintain);
+    let (_, restamped) = write_alone(&dag, again).await;
+    assert_eq!(restamped.admitted_permission, Some(RepoRole::Maintain));
+
+    seed(
+        &dag,
+        [ItemWrite::new(
+            key(1),
+            RowWrite::Demote {
+                state: ItemState::Closed,
+            },
+            Some(restamped.version),
+        )],
+    )
+    .await;
+    let demoted = read(&dag, &key(1))
+        .await
+        .expect("the pointed-at stub stays");
+    assert_eq!(demoted.item.row.depth, Depth::Stub);
+    assert_eq!(demoted.judged_with, None);
+    assert_eq!(demoted.admitted_permission, None);
 }
 
 /// A demoted full row that no edge points at is deleted, with the stubs only it pointed at.
@@ -1010,6 +1091,7 @@ where
         let mut write = ItemWrite::new(key(1), RowWrite::Update(row), Some(RowVersion(version)));
         write.bookkeeping = Bookkeeping {
             judged_with: judged_with.map(str::to_owned),
+            admitted_permission: None,
             inadmissible_since: mark,
             msw_state_since: Mark::Keep,
             waiting_since: Mark::Keep,
@@ -1051,6 +1133,7 @@ where
     let mut first = insert(full_row(key(1)), [blocked_by(key(2))]);
     first.bookkeeping = Bookkeeping {
         judged_with: Some("aaa".to_owned()),
+        admitted_permission: None,
         inadmissible_since: Mark::Now,
         msw_state_since: Mark::Keep,
         waiting_since: Mark::Keep,
@@ -1064,6 +1147,7 @@ where
     let mut unchanged = ItemWrite::new(key(1), RowWrite::Unchanged, Some(RowVersion::FIRST));
     unchanged.bookkeeping = Bookkeeping {
         judged_with: Some("bbb".to_owned()),
+        admitted_permission: None,
         inadmissible_since: Mark::Clear,
         msw_state_since: Mark::Keep,
         waiting_since: Mark::Keep,

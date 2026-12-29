@@ -25,10 +25,7 @@ pub struct Roles(HashMap<String, Option<RepoRole>>);
 impl Roles {
     /// The role read of `login`, `None` when it is unknown or was not read.
     pub fn of(&self, login: &Login) -> Option<RepoRole> {
-        self.0
-            .get(&login.0.to_ascii_lowercase())
-            .copied()
-            .flatten()
+        self.0.get(&login.0.to_ascii_lowercase()).copied().flatten()
     }
 
     /// Records `role` as the role of `login`.
@@ -159,7 +156,9 @@ impl TrustRule {
 
     /// [`TrustRule::judge`] with the roles of the known setters of the carried labels read now.
     pub async fn judge_now(&self, labels: &[String], setters: &LabelSetters) -> Judgement {
-        let roles = self.roles_of(&Self::setters_of(&self.carried(labels), setters)).await;
+        let roles = self
+            .roles_of(&Self::setters_of(&self.carried(labels), setters))
+            .await;
         self.judge(labels, setters, &roles)
     }
 

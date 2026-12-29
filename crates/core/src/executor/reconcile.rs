@@ -9,7 +9,9 @@
 //!    as transient, waiting at least [`TRANSIENT_RETRY_MIN`], before any read or write, so a
 //!    project is never judged without them (D4).
 //! 2. **Reads, outside any lock.** For a number in the project's repository: the issue itself,
-//!    without its comments, then who set the trusted labels it carries, its blockers and its
+//!    without its comments, then who set the trusted labels it carries and, when the intake
+//!    trust lists no authors, their permissions on the tracker through the
+//!    [`TrustRule`](crate::trust_permissions::TrustRule), its blockers and its
 //!    parent, and the parent's state when the DAG has no row for it. An issue the tracker does not find is `gone`. When a
 //!    `tracker.state` or `tracker.short_title` role is in field mode and the row is predicted
 //!    full, by the same judge the write uses over the lock-free rows, the field-mode roles are
@@ -68,7 +70,7 @@ use mintswarm_domain::retry::Failure;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
     Collaborators, Dependency, Direction, Issue, Issues, LabelHistory, LabelSetters, Links, Login,
-    ParentIssue,
+    ParentIssue, RepoRole,
 };
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -364,7 +366,8 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             }
             Err(error) => return Err(failure(&error)),
         };
-        let carried = settings.trust.carried(&issue.labels);
+        let rule = settings.rule(self.senders.roles(own));
+        let carried = rule.carried(&issue.labels);
         let setters = if carried.is_empty() {
             LabelSetters::default()
         } else {
@@ -373,7 +376,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 .await
                 .map_err(|error| failure(&error))?
         };
-        let trusted = settings.trust.eligible(&issue.labels, &setters) == Eligibility::Trusted;
+        let judgement = rule.judge_now(&issue.labels, &setters).await;
+        let trusted = judgement.eligibility == Eligibility::Trusted;
+        let admitted_by = judgement.admitted_by;
         let blockers = self
             .reads
             .read_blockers(own, settings, key.issue().clone())
@@ -446,6 +451,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         Ok(Read::Full(Box::new(FullRead {
             issue,
             trusted,
+            admitted_by,
             blockers,
             parent,
             parent_state,
@@ -500,6 +506,10 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
         let current = items.item(key).await?;
         let mut stub_states = BTreeMap::new();
         let mut foreign = Vec::new();
+        let admitted_by = match &read {
+            Read::Full(full) => full.admitted_by,
+            Read::Gone | Read::Foreign(_) => None,
+        };
         let observed = match read {
             Read::Full(full) => {
                 let parent_key = full
@@ -577,8 +587,9 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     .unwrap_or_default();
             if let Some(stored) = &current {
                 let mark = mark(&stored.item.row, &change.row);
-                let judged_with =
-                    full_after(stored, &change.row).then(|| settings.settings_commit.0.clone());
+                let full = full_after(stored, &change.row);
+                let judged_with = full.then(|| settings.settings_commit.0.clone());
+                let admitted_permission = full.then_some(admitted_by).flatten();
                 let write = ItemWrite {
                     key: key.clone(),
                     row: change.row.clone(),
@@ -587,6 +598,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     stub_states,
                     bookkeeping: Bookkeeping {
                         judged_with,
+                        admitted_permission,
                         inadmissible_since: mark,
                         msw_state_since,
                         waiting_since,
@@ -631,6 +643,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                 write.stub_states = stub_states;
                 write.bookkeeping = Bookkeeping {
                     judged_with: Some(settings.settings_commit.0.clone()),
+                    admitted_permission: admitted_by,
                     inadmissible_since: Mark::Keep,
                     msw_state_since,
                     waiting_since,
@@ -716,6 +729,8 @@ struct FullRead {
     issue: Issue,
     /// Whether it passes intake trust, by who set its trusted labels.
     trusted: bool,
+    /// The role of the setter that made it eligible by the trust permission, if one did.
+    admitted_by: Option<RepoRole>,
     blockers: Vec<Dependency>,
     parent: Option<ParentIssue>,
     /// The parent's state, read when the DAG held no row for it.

@@ -15,8 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{ActionTable, PrioritySettings, Trust};
-use mintswarm_config::TrustPermission;
+use mintswarm_config::{ActionTable, PrioritySettings, Trust, TrustPermission};
 use mintswarm_core::field_maps::DriftEntry;
 use mintswarm_core::item_dag::{
     Bookkeeping, ItemDag, ItemWrite, LockedItems, Mark, MemoryItemDag, ProjectView, PullWrite,

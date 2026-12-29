@@ -25,8 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{ActionTable, Trust};
-use mintswarm_config::TrustPermission;
+use mintswarm_config::{ActionTable, Trust, TrustPermission};
 use mintswarm_core::control::CLIENT_HEADER;
 use mintswarm_core::intake::{IntakeService, SUBMIT_TICKET_RPC, TicketFiler, TicketFilers};
 use mintswarm_core::migrations;

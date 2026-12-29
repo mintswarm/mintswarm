@@ -87,9 +87,9 @@ mod memory;
 pub mod merge_refused;
 pub(crate) mod postgres;
 pub mod role_changed;
-mod service;
 #[cfg(test)]
 mod senders_test;
+mod service;
 mod store;
 mod subscribe;
 mod trust;

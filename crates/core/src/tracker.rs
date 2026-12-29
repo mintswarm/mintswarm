@@ -11,7 +11,7 @@ mod handles_test;
 use std::future::Future;
 use std::time::Duration;
 
-use mintswarm_config::{Eligibility, Trust};
+use mintswarm_config::Eligibility;
 use mintswarm_domain::engine::IssueFacts;
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::hosting::RepoReadError;
@@ -23,37 +23,42 @@ use mintswarm_github::{
     CheckRunContent, CheckRunState, IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary,
 };
 
-/// Whether `issue` passes the intake trust `trust`, with the setters of its trusted labels read
-/// now: the one way a single issue is judged. An issue that carries no trusted label fails it
-/// with no request. A failed read is an error, never an answer.
+use crate::trust_permissions::TrustRule;
+
+/// Whether `issue` passes the intake trust rule `rule`, with the setters of its trusted labels
+/// read now and their roles read through the rule ([`TrustRule::judge_now`]): the one way a
+/// single issue is judged. An issue that carries no trusted label fails it with no request. A
+/// failed setter read is an error, never an answer; an unknown role trusts no one.
 pub async fn is_eligible<T: LabelHistory>(
     tracker: &T,
-    trust: &Trust,
+    rule: &TrustRule,
     issue: &Issue,
 ) -> Result<bool, T::Error> {
-    let carried = trust.carried(&issue.labels);
+    let carried = rule.carried(&issue.labels);
     if carried.is_empty() {
         return Ok(false);
     }
     let setters = tracker
         .read_label_setters(issue.number.clone(), &carried)
         .await?;
-    Ok(trust.eligible(&issue.labels, &setters) == Eligibility::Trusted)
+    let judged = rule.judge_now(&issue.labels, &setters).await;
+    Ok(judged.eligibility == Eligibility::Trusted)
 }
 
 /// What the issue triggers of a pipeline run's entry match `issue` on, read now from `tracker`:
 /// its type, as the tracker's raw type name gives it (empty when it has none, which no trigger
-/// matches), its labels, and whether it passes the intake trust `trust` by [`is_eligible`]. The
-/// caller reads it outside any lock, beside the pin's other reads, and gives `trust` with
-/// mintswarm's own logins added ([`Trust::with_own`]). The stored work-item row is never the
+/// matches), its labels, and whether it passes the intake trust rule `rule` by
+/// [`is_eligible`]. The caller reads it outside any lock, beside the pin's other reads, and
+/// gives `rule` a trust with mintswarm's own logins added
+/// ([`Trust::with_own`](mintswarm_config::Trust::with_own)). The stored work-item row is never the
 /// source, so a type set a moment earlier is the type read. A failed read is an error.
 pub async fn issue_facts<T: Issues + LabelHistory>(
     tracker: &T,
-    trust: &Trust,
+    rule: &TrustRule,
     issue: IssueNumber,
 ) -> Result<IssueFacts, T::Error> {
     let read = tracker.read_issue(issue, None).await?.issue;
-    let trusted = is_eligible(tracker, trust, &read).await?;
+    let trusted = is_eligible(tracker, rule, &read).await?;
     Ok(IssueFacts {
         type_: read.type_name.clone().unwrap_or_default(),
         labels: read.labels,

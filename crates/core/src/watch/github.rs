@@ -1097,7 +1097,11 @@ mod tests {
             authors: vec![login("bob")],
             ..Trust::default()
         };
-        handle.set(&ProjectId("gadgets".to_owned()), &trust, TrustPermission::Off);
+        handle.set(
+            &ProjectId("gadgets".to_owned()),
+            &trust,
+            TrustPermission::Off,
+        );
         assert_eq!(
             senders.class_of("acme/gadgets", "bob", false),
             ActorClass::Maintainer

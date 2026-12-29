@@ -20,9 +20,8 @@ use std::time::Duration;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
-    Trust,
+    Trust, TrustPermission,
 };
-use mintswarm_config::TrustPermission;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{NamedFieldReads, Reconcile, TrackerReads};
@@ -505,7 +504,7 @@ fn settings(repository: &str) -> Settings {
         repository: repository.to_owned(),
         bot: Login(BOT.to_owned()),
         peer_logins: Vec::new(),
-        trust: trust(),
+        trust: trust().into(),
         state: StateSettings {
             source: field_source(),
             status: StatusMode::IssueStatus,

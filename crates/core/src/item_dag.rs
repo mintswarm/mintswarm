@@ -73,6 +73,7 @@ use mintswarm_domain::item_dag::pull::{PullKey, PullPhase, PullRow, PullRowWrite
 use mintswarm_domain::item_dag::{
     Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, NodeKind, RowWrite, TrackedItem,
 };
+use mintswarm_domain::tracker::RepoRole;
 use mintswarm_proto::watch::v1::WatchEvent;
 
 use crate::queue::{TxError, TxFailure, Unanswered};
@@ -91,6 +92,11 @@ pub struct StoredItem {
     pub version: RowVersion,
     /// The settings commit the intake trust and the issue kinds were read at; `None` on a stub.
     pub judged_with: Option<String>,
+    /// The role of the setter whose trusted label made the issue eligible by the trust
+    /// permission at the judgement `judged_with` records; `None` when the author list or one of
+    /// mintswarm's own Apps made it eligible, when that judgement admitted no one by
+    /// permission, and on a stub.
+    pub admitted_permission: Option<RepoRole>,
     /// Since when the row has been inadmissible while admitted (D3).
     pub inadmissible_since: Option<SystemTime>,
     /// Since when the row's `msw-state` has held its value; `None` on a stub.
@@ -127,13 +133,16 @@ impl Mark {
 }
 
 /// The bookkeeping a write gives beside the row. An `Insert` or `Update` writes `judged_with`
-/// and applies the three marks, an `Unchanged` write writes `judged_with` and keeps every mark
-/// whatever it says, and a demotion to a stub clears all of them, as a stub the store creates
-/// holds none.
+/// and `admitted_permission` and applies the three marks, an `Unchanged` write writes
+/// `judged_with` and `admitted_permission` and keeps every mark whatever it says, and a demotion
+/// to a stub clears all of them, as a stub the store creates holds none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bookkeeping {
     /// The settings commit the row was judged with, written as given.
     pub judged_with: Option<String>,
+    /// The role that admitted the row by the trust permission, written as given beside
+    /// `judged_with`.
+    pub admitted_permission: Option<RepoRole>,
     /// How an `Insert` or `Update` changes `inadmissible_since`.
     pub inadmissible_since: Mark,
     /// How an `Insert` or `Update` changes `msw_state_since`.
@@ -1183,6 +1192,7 @@ mod tests {
             item: with_edges(row, [], []),
             version: RowVersion::FIRST,
             judged_with: None,
+            admitted_permission: None,
             inadmissible_since: None,
             msw_state_since: None,
             waiting_since: Some(at(1)),

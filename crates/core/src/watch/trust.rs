@@ -54,7 +54,8 @@ use std::time::Duration;
 use mintswarm_config::{
     Action, ActionTable, ActionTrust, CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, LocationReader,
     ProjectConfigError, ProjectSettings, RoleActionTable, RoleActionTrust, StateSettings,
-    TrackerMapping, Trust, TrustPermission, load_repo_config, read_component_names, read_project_settings,
+    TrackerMapping, Trust, TrustPermission, load_repo_config, read_component_names,
+    read_project_settings,
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError, RepoReads};

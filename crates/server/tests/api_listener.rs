@@ -22,7 +22,6 @@
 //! item and a pull request over gRPC and over HTTP JSON with the same Bearer token, for a token
 //! login's session and an unlinked github session, which answer the same non-empty availability.
 
-use mintswarm_config::TrustPermission;
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mintswarm-server");
@@ -66,7 +65,7 @@ mod pg_tests {
 
     use mintswarm_config::{
         ActionTable, GitHubAdmission, PLANNING, ProviderKind, ProviderSettings, REQUIRED_OPTIONS,
-        StateOption, StateSettings, StatusMode, Trust,
+        StateOption, StateSettings, StatusMode, Trust, TrustPermission,
     };
     use mintswarm_core::auth_service::repo_roles::{RepoRoleCache, RoleRead, RoleReader};
     use mintswarm_core::auth_service::{GitHubLogin, system_clock};

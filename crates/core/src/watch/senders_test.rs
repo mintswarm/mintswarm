@@ -29,7 +29,11 @@ fn login(name: &str) -> Login {
 
 /// A table over `widgets` and `gadgets`, reading permissions from `source`, with each
 /// project's trust listing `authors` and trust permission `permission`.
-fn table(source: &FakePermissions, authors: &[&str], permission: TrustPermission) -> ProjectSenders {
+fn table(
+    source: &FakePermissions,
+    authors: &[&str],
+    permission: TrustPermission,
+) -> ProjectSenders {
     let records = [
         record("widgets", &[(WIDGETS, "main")], WIDGETS),
         record("gadgets", &[(GADGETS, "main")], "acme/gadget-issues"),
@@ -111,7 +115,8 @@ async fn permission_write_classes_a_writer_maintainer_and_a_reader_person_or_app
 async fn the_body_author_is_classed_by_permission_too() {
     let source = FakePermissions::new().with("writer", Some(RepoRole::Admin));
     let senders = table(&source, &[], TrustPermission::Maintain);
-    let (sender, author) = classes(&senders, comment(WIDGETS, "other", false, "Writer"), None).await;
+    let (sender, author) =
+        classes(&senders, comment(WIDGETS, "other", false, "Writer"), None).await;
     assert_eq!(sender, ActorClass::Person);
     assert_eq!(author, Some(ActorClass::Maintainer));
 }
@@ -198,7 +203,11 @@ async fn a_repository_that_is_no_tracking_tracker_looks_nothing_up() {
 async fn a_table_without_a_source_looks_nothing_up() {
     let senders = ProjectSenders::default();
     let looked = senders
-        .look_up("issue_comment", &comment(WIDGETS, "writer", false, "x"), None)
+        .look_up(
+            "issue_comment",
+            &comment(WIDGETS, "writer", false, "x"),
+            None,
+        )
         .await;
     let normalised = normalise(
         "d1",

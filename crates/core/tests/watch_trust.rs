@@ -16,8 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use mintswarm_config::{Action, ActionTable, People, Trust};
-use mintswarm_config::TrustPermission;
+use mintswarm_config::{Action, ActionTable, People, Trust, TrustPermission};
 use mintswarm_core::pins::{HostedLocations, HostedRepo, PinHost};
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::host::FakeHost;
@@ -616,14 +615,9 @@ async fn the_settings_hold_the_trust_permission_of_trust_yaml() {
         .expect("the settings read");
     assert!(settings.trust.authors.is_empty());
     assert_eq!(settings.permission, TrustPermission::Maintain);
-    let listed = read_admission_settings(
-        &reads,
-        &widgets(),
-        &RevId(SETTINGS_HEAD.to_owned()),
-        &[],
-    )
-    .await
-    .expect("the settings read");
+    let listed = read_admission_settings(&reads, &widgets(), &RevId(SETTINGS_HEAD.to_owned()), &[])
+        .await
+        .expect("the settings read");
     assert_eq!(listed.permission, TrustPermission::Write);
 }
 

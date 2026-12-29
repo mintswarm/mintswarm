@@ -98,7 +98,8 @@ fn settings() -> Settings {
             labels: vec!["mintswarm".to_owned()],
             authors: vec![Login(fixture::APPROVER.to_owned())],
             ..Trust::default()
-        },
+        }
+        .into(),
         state: StateSettings {
             source: field_source(),
             status: StatusMode::Off,

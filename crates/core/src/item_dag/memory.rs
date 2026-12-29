@@ -25,6 +25,7 @@ use std::time::SystemTime;
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::item_dag::pull::{PullKey, PullRowWrite};
 use mintswarm_domain::item_dag::{Depth, Edge, EdgeKind, ItemKey, ItemRow, ItemState, RowWrite};
+use mintswarm_domain::tracker::RepoRole;
 use mintswarm_proto::watch::v1::WatchEvent;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -44,6 +45,7 @@ struct Node {
     row: ItemRow,
     version: RowVersion,
     judged_with: Option<String>,
+    admitted_permission: Option<RepoRole>,
     inadmissible_since: Option<SystemTime>,
     msw_state_since: Option<SystemTime>,
     waiting_since: Option<SystemTime>,
@@ -393,6 +395,7 @@ impl State {
             item: with_edges(node.row.clone(), outgoing, incoming),
             version: node.version,
             judged_with: node.judged_with.clone(),
+            admitted_permission: node.admitted_permission,
             inadmissible_since: node.inadmissible_since,
             msw_state_since: node.msw_state_since,
             waiting_since: node.waiting_since,
@@ -445,6 +448,7 @@ impl State {
                         row: row.clone(),
                         version: RowVersion::FIRST,
                         judged_with: write.bookkeeping.judged_with.clone(),
+                        admitted_permission: write.bookkeeping.admitted_permission,
                         inadmissible_since: mark(write.bookkeeping.inadmissible_since, None),
                         msw_state_since: mark(write.bookkeeping.msw_state_since, None),
                         waiting_since: mark(write.bookkeeping.waiting_since, None),
@@ -464,6 +468,7 @@ impl State {
                     RowWrite::Update(row) => {
                         node.row = row.clone();
                         node.judged_with = write.bookkeeping.judged_with.clone();
+                        node.admitted_permission = write.bookkeeping.admitted_permission;
                         node.inadmissible_since = mark(
                             write.bookkeeping.inadmissible_since,
                             node.inadmissible_since,
@@ -479,6 +484,7 @@ impl State {
                     // only stamps the row.
                     RowWrite::Unchanged => {
                         node.judged_with = write.bookkeeping.judged_with.clone();
+                        node.admitted_permission = write.bookkeeping.admitted_permission;
                         if write.edges.is_some() {
                             node.version = node.version.next();
                         }
@@ -504,6 +510,7 @@ impl State {
                 node.row = stub_row(key.clone(), state);
                 node.version = node.version.next();
                 node.judged_with = None;
+                node.admitted_permission = None;
                 node.inadmissible_since = None;
                 node.msw_state_since = None;
                 node.waiting_since = None;
@@ -530,6 +537,7 @@ impl State {
                             row: stub_row(edge.to.clone(), state),
                             version: RowVersion::FIRST,
                             judged_with: None,
+                            admitted_permission: None,
                             inadmissible_since: None,
                             msw_state_since: None,
                             waiting_since: None,

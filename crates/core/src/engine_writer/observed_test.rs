@@ -7,8 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use mintswarm_config::{Action, ActionTable, ActionTrust, People, Trust};
-use mintswarm_config::TrustPermission;
+use mintswarm_config::{Action, ActionTable, ActionTrust, People, Trust, TrustPermission};
 use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::item_dag::pull::{self, PullKey};

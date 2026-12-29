@@ -9,8 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mintswarm_config::{ActionTable, Eligibility, Trust};
-use mintswarm_config::TrustPermission;
+use mintswarm_config::{ActionTable, Eligibility, Trust, TrustPermission};
 use mintswarm_core::executor::reconcile::ReconcileReads;
 use mintswarm_core::executor::reconcile::github::GitHubReconcileReads;
 use mintswarm_core::executor::reconcile::pull::PullReads;

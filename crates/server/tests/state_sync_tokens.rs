@@ -13,9 +13,8 @@ use std::time::Duration;
 
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, NONE, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings,
-    StatusMode, Trust,
+    StatusMode, Trust, TrustPermission,
 };
-use mintswarm_config::TrustPermission;
 use mintswarm_core::state_sync::evaluate::evaluate;
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::{Outcome, Settings};
@@ -260,7 +259,7 @@ fn settings() -> Settings {
         repository: REPOSITORY.to_owned(),
         bot: Login(KEEPER.to_owned()),
         peer_logins: vec![Login(BEE.to_owned())],
-        trust: trust(),
+        trust: trust().into(),
         state: state(),
         actions: ActionTable::default(),
         commands_since: None,

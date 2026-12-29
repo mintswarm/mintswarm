@@ -344,7 +344,8 @@ impl<S: WatchLog> Ingest<S> {
         deadline: Option<Instant>,
     ) -> Result<AppendOutcome, IngestError<S::Error>> {
         let classes = self.senders.look_up(event, &body, deadline).await;
-        let normalised = normalise(delivery, event, body, &classes).map_err(IngestError::Payload)?;
+        let normalised =
+            normalise(delivery, event, body, &classes).map_err(IngestError::Payload)?;
         let repository = normalised
             .event
             .subject
