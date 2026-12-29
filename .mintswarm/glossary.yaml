@@ -4027,11 +4027,13 @@ terms:
 
   - term: "item draft"
     definition: >-
-      A person's unsent reply for one work item, at most one per person and item. Sending a
-      reply removes the parts it sent, and the draft goes with its work item.
+      A person's unsent reply for one work item, at most one per person and item, versioned by
+      an etag, the revision it holds, which every write of it changes and no later draft reuses.
+      Sending a reply removes the parts it sent, and the draft goes with its work item.
     kind: "project"
     see: ["reply"]
     not: ["ticket draft"]
+    refs: ["docs/architecture/job-queue.md#replies"]
 
   - term: "steer message"
     definition: >-
