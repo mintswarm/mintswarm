@@ -47,6 +47,39 @@ test("open_on_github renders a link to the given URL and no button", () => {
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+test("act with sent shows the Sent status and no button", () => {
+  render(
+    <ActionControl
+      availability={{ action: "ACTION_KIND_COMMENT", state: "AVAILABILITY_STATE_ACT" }}
+      label="Comment"
+      onAct={vi.fn()}
+      sent
+    />,
+  );
+
+  expect(screen.getByRole("status").textContent).toBe("Sent");
+  expect(screen.queryByRole("button")).toBeNull();
+});
+
+test("open_on_github with sent shows the Sent status and no link", () => {
+  render(
+    <ActionControl
+      availability={{
+        action: "ACTION_KIND_REVIEW",
+        state: "AVAILABILITY_STATE_OPEN_ON_GITHUB",
+        url: URL_ON_GITHUB,
+        reason: "AVAILABILITY_REASON_NO_LINK",
+      }}
+      label="Review"
+      onAct={vi.fn()}
+      sent
+    />,
+  );
+
+  expect(screen.getByRole("status").textContent).toBe("Sent");
+  expect(screen.queryByRole("link")).toBeNull();
+});
+
 test.each<[string, ActionAvailabilityJson | undefined]>([
   [
     "hidden",
