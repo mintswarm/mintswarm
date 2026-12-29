@@ -361,8 +361,9 @@ message Reply {
   repeated ReplyEntry entries = 1;
   // The message, when there is one; a blank message counts as none.
   optional string message = 2;
-  // The live run the message is for, a UUID; empty when the person names
-  // none.
+  // The live run the reply is for, a UUID; empty when the person names
+  // none. It is checked whatever the message: a run that is no live run of
+  // the item refuses the reply as `RUN_ENDED`.
   string run = 3;
 }
 

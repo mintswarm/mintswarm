@@ -919,6 +919,56 @@ async fn a_refused_write_leaves_neither_its_effect_nor_its_action() {
 }
 
 #[tokio::test]
+async fn a_reply_with_answers_alone_and_a_gone_run_is_run_ended_and_changes_nothing() {
+    let world = world().await;
+    world.opens().await;
+    let live = world.admit("").await;
+    let session = fresh();
+    let rows = async || {
+        [
+            world.count("SELECT count(*) FROM mintswarm.actions").await,
+            world
+                .count("SELECT count(*) FROM mintswarm.steer_messages")
+                .await,
+            world
+                .count("SELECT count(*) FROM mintswarm.interaction_outcomes")
+                .await,
+        ]
+    };
+    let before = rows().await;
+
+    let status = world
+        .respond(
+            &session,
+            &fresh(),
+            pb::Reply {
+                run: fresh(),
+                ..entries(vec![answer(1, "Option a")])
+            },
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(reason(&status), "RUN_ENDED");
+    assert_eq!(rows().await, before);
+    assert!(!world.ended(&world.first_set().await).await);
+
+    // The same answers for the live run are taken.
+    world
+        .respond(
+            &session,
+            &fresh(),
+            pb::Reply {
+                run: live.0.to_string(),
+                ..entries(vec![answer(1, "Option a")])
+            },
+        )
+        .await
+        .expect("the reply is accepted");
+    assert!(world.ended(&world.first_set().await).await);
+}
+
+#[tokio::test]
 async fn a_repeated_request_id_gets_the_first_answer_and_changes_nothing_more() {
     let world = world().await;
     world.opens().await;

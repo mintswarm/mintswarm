@@ -9,7 +9,7 @@
 //!      being a fault; each named set's `answer` interaction must be answerable, and any late set
 //!      refuses the reply with every late set and its refusal; then every fault, as
 //!      `REPLY_INVALID`, the domain's structure faults and [`check`]'s over the stored questions;
-//!      then the message's run, as `RUN_ENDED`; then an issue with no work item, as `ITEM_ENDED`;
+//!      then the reply's run, whatever the message, and the message's run, as `RUN_ENDED`; then an issue with no work item, as `ITEM_ENDED`;
 //!   3. each named set ends through the queue's `answer_in`, as `answered`, with the outcome
 //!      `answered` and each question's options, text and source, or `investigate` with its text;
 //!   4. which deletes the set's job and so unblocks the asking job;
@@ -525,30 +525,35 @@ impl<B: BlobStore> PgReplies<B> {
             return refused(RespondRefusal::Invalid(faults));
         }
 
-        // The message's run, then the item it needs.
+        // The reply's run, whatever the message, then the message's run and the item it needs.
+        let named = reply
+            .run
+            .as_ref()
+            .map(|run| Uuid::parse_str(&run.0).unwrap_or(Uuid::nil()));
         let mut message_for: Option<Option<RunId>> = None;
-        if reply.message_text().is_some() {
+        if named.is_some() || reply.message_text().is_some() {
             let live = match issue {
                 Some(issue) => live_runs_in(client, project, issue).await?,
                 None => Vec::new(),
             };
             let ids: Vec<Uuid> = live.iter().map(|run| run.run.0).collect();
-            let named = reply
-                .run
-                .as_ref()
-                .map(|run| Uuid::parse_str(&run.0).unwrap_or(Uuid::nil()));
-            let entry_runs: Vec<Option<Uuid>> = by_set
-                .keys()
-                .map(|rank| sets.get(rank).and_then(|set| set.run))
-                .collect();
-            match message_run(named.as_ref(), &ids, &entry_runs) {
-                Ok(run) => message_for = Some(run.map(RunId)),
-                Err(_) => return refused(RespondRefusal::RunEnded(live)),
+            if named.is_some_and(|named| !ids.contains(&named)) {
+                return refused(RespondRefusal::RunEnded(live));
             }
-            if let Some(issue) = issue
-                && !has_item_in(client, project, issue).await?
-            {
-                return refused(RespondRefusal::ItemEnded);
+            if reply.message_text().is_some() {
+                let entry_runs: Vec<Option<Uuid>> = by_set
+                    .keys()
+                    .map(|rank| sets.get(rank).and_then(|set| set.run))
+                    .collect();
+                match message_run(named.as_ref(), &ids, &entry_runs) {
+                    Ok(run) => message_for = Some(run.map(RunId)),
+                    Err(_) => return refused(RespondRefusal::RunEnded(live)),
+                }
+                if let Some(issue) = issue
+                    && !has_item_in(client, project, issue).await?
+                {
+                    return refused(RespondRefusal::ItemEnded);
+                }
             }
         }
 
