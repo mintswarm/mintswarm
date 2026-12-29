@@ -909,3 +909,90 @@ fn decode_upto(export: &Export, highest: u32) -> Result<Fact, Error> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::otlp::json;
+    use crate::test_fixtures::JOURNAL_LINES;
+
+    /// The golden lines with their requests.
+    fn lines() -> Vec<(&'static str, Export)> {
+        JOURNAL_LINES
+            .lines()
+            .map(|line| (line, json::from_json(line).expect("a golden line reads")))
+            .collect()
+    }
+
+    /// `export` with the resource of `from`, as decoding ignores it.
+    fn with_resource_of(mut export: Export, from: &Export) -> Export {
+        match (&mut export, from) {
+            (Export::Traces(to), Export::Traces(from)) => {
+                to.resource_spans[0]
+                    .resource
+                    .clone_from(&from.resource_spans[0].resource);
+            }
+            (Export::Logs(to), Export::Logs(from)) => {
+                to.resource_logs[0]
+                    .resource
+                    .clone_from(&from.resource_logs[0].resource);
+            }
+            _ => panic!("the signals differ"),
+        }
+        export
+    }
+
+    /// `export` with its one scope's version set to `version`.
+    fn at_version(mut export: Export, version: &str) -> Export {
+        let scope = match &mut export {
+            Export::Traces(request) => request.resource_spans[0].scope_spans[0].scope.as_mut(),
+            Export::Logs(request) => request.resource_logs[0].scope_logs[0].scope.as_mut(),
+        };
+        scope.expect("a golden line has a scope").version = version.to_owned();
+        export
+    }
+
+    #[test]
+    fn older_versions_decode_and_re_encode_at_their_own_version() {
+        for (line, export) in lines() {
+            let fact = decode_upto(&export, 2).expect("a version-1 line decodes under 2");
+            let again = encode_at(&fact, &Origin::default(), 1).expect("the fact encodes");
+            assert_eq!(json::to_json(&with_resource_of(again, &export)), line);
+        }
+    }
+
+    #[test]
+    fn a_version_2_record_decodes_only_up_to_2() {
+        for (_, export) in lines() {
+            let fact = decode_upto(&export, 1).expect("a golden line decodes");
+            let newer = with_resource_of(
+                encode_at(&fact, &Origin::default(), 2).expect("the fact encodes"),
+                &export,
+            );
+            assert_eq!(decode_upto(&newer, 2), Ok(fact));
+            assert!(matches!(decode_upto(&newer, 1), Err(Error::Shape(_))));
+        }
+    }
+
+    #[test]
+    fn scope_versions_outside_the_range_are_refused() {
+        let all = lines();
+        let span = all
+            .iter()
+            .find(|(_, export)| matches!(export, Export::Traces(_)))
+            .expect("a span line");
+        let log = all
+            .iter()
+            .find(|(_, export)| matches!(export, Export::Logs(_)))
+            .expect("a log line");
+        for (_, export) in [span, log] {
+            for version in ["0", "3", "01", "+1", " 1", "x", "", "4294967296"] {
+                let edited = at_version(export.clone(), version);
+                assert!(
+                    matches!(decode_upto(&edited, 2), Err(Error::Shape(_))),
+                    "version `{version}`"
+                );
+            }
+        }
+    }
+}
