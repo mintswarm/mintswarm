@@ -259,3 +259,44 @@ test("the stream closes when the last item unmounts", async () => {
     expect(signal?.aborted).toBe(true);
   });
 });
+
+/** An item that passes a new, empty initial list on each render, as `item.availability ?? []`. */
+function InlineItem({ item }: { readonly item: ItemRef }) {
+  const availability = useAvailability(item, []);
+  return (
+    <div data-testid="inline">
+      <ActionControl availability={availability[0]} label="Comment" onAct={vi.fn()} />
+    </div>
+  );
+}
+
+test("an item passing a new initial list on each render registers once and shows its refetch", async () => {
+  const stub = stubFetch();
+  const { rerender } = render(
+    <AvailabilityProvider options={{ baseUrl: "", fetch: stub.fetch }} report={vi.fn()}>
+      <InlineItem item={ISSUE} />
+    </AvailabilityProvider>,
+  );
+  await opened(stub);
+  expect(screen.getByTestId("inline").innerHTML).toBe("");
+
+  rerender(
+    <AvailabilityProvider options={{ baseUrl: "", fetch: stub.fetch }} report={vi.fn()}>
+      <InlineItem item={ISSUE} />
+    </AvailabilityProvider>,
+  );
+  act(() => {
+    stub.send({
+      event: {
+        kind: "availability.item_changed",
+        subject: { repository: "a/b", itemKind: "ITEM_KIND_ISSUE", number: "7" },
+      },
+    });
+  });
+
+  await waitFor(() => {
+    expect(screen.getByTestId("inline").querySelector("a")?.textContent).toBe("Open on GitHub");
+  });
+  expect(stub.fetched()).toEqual([ISSUE_PATH]);
+  expect(stub.subscriptions()).toHaveLength(1);
+});

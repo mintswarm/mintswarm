@@ -7,7 +7,7 @@ import {
   subscribe,
   type SubscribeResponseJson,
 } from "@mintswarm/api";
-import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
 
 /** The watch kinds that tell a client an item's availability may be stale. */
 const INVALIDATIONS = [
@@ -238,15 +238,21 @@ export function AvailabilityProvider(props: AvailabilityProviderProps) {
 
 /**
  * The availability of `ref`: `initial` until an invalidation's refetch replaces it, and `initial`
- * again whenever `initial` changes. Outside an {@link AvailabilityProvider} it is `initial`.
+ * again whenever `initial` changes in content. Only the content counts, so a caller may pass a new
+ * array on each render. Outside an {@link AvailabilityProvider} it is `initial`.
  */
 export function useAvailability(
   ref: ItemRef,
   initial: readonly ActionAvailabilityJson[],
 ): readonly ActionAvailabilityJson[] {
   const store = useContext(StoreContext);
+  const key = JSON.stringify(initial);
+  const current = useRef(key);
+  useEffect(() => {
+    current.current = key;
+  });
   const [fetched, setFetched] = useState<{
-    readonly initial: readonly ActionAvailabilityJson[];
+    readonly key: string;
     readonly value: readonly ActionAvailabilityJson[];
   }>();
   const { project, repository, kind, number } = ref;
@@ -257,9 +263,9 @@ export function useAvailability(
     return store.register({
       ref: { project, repository, kind, number },
       set: (value) => {
-        setFetched({ initial, value });
+        setFetched({ key: current.current, value });
       },
     });
-  }, [store, project, repository, kind, number, initial]);
-  return fetched?.initial === initial ? fetched.value : initial;
+  }, [store, project, repository, kind, number]);
+  return fetched?.key === key ? fetched.value : initial;
 }
