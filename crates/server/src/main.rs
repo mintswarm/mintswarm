@@ -37,6 +37,7 @@ use mintswarm_server::review;
 use mintswarm_server::secret;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
+use mintswarm_server::setup_apps;
 use mintswarm_server::setup_landing;
 use mintswarm_server::setup_memories;
 use mintswarm_server::state_sync;
@@ -167,6 +168,46 @@ enum Command {
     Approvals(ApprovalsArgs),
     /// Work on the SecretStore's entries
     Secret(SecretArgs),
+    /// Set up the installation's own GitHub Apps
+    Setup(HostSetupArgs),
+}
+
+/// The `setup` options.
+#[derive(Debug, Args)]
+struct HostSetupArgs {
+    #[command(subcommand)]
+    action: HostSetupAction,
+}
+
+/// The `setup` subcommands.
+#[derive(Debug, Subcommand)]
+enum HostSetupAction {
+    /// Create the installation's sign-in App through GitHub's manifest flow: check that the
+    /// SecretStore opens, apply the migrations and probe the store's writes, serve a page that
+    /// posts the manifest (also written to setup-apps-page.html beside the settings file), take
+    /// the code from GitHub's redirect or pasted at the prompt, convert it once, store the App's
+    /// private key, client secret and webhook secret in the SecretStore, add apps.sign-in with
+    /// only their references to the settings file, and walk through turning on Device Flow until
+    /// a device-code request succeeds. With apps.sign-in already set it only runs that check.
+    /// Exit 0 when done, 2 for a refusal before anything is created, 1 after
+    Apps(SetupAppsArgs),
+}
+
+/// The `setup apps` options.
+#[derive(Debug, Args)]
+struct SetupAppsArgs {
+    /// The plane's settings file, which gains apps.sign-in
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    /// The installation's base name, such as mintswarm-acme, which the App names are built from
+    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    base_name: String,
+    /// The organisation that owns the App; without it, the signed-in person does
+    #[arg(long, value_name = "ORG")]
+    owner: Option<String>,
+    /// Where the page that posts the manifest listens
+    #[arg(long, value_name = "ADDR", default_value = setup_apps::DEFAULT_PAGE_LISTEN)]
+    page_listen: SocketAddr,
 }
 
 /// The `secret` options.
@@ -1397,6 +1438,9 @@ fn main() -> ExitCode {
             action: SecretAction::Set(args),
         }) => run_secret_set(args),
         Command::Serve(args) => exit_code("serve", run_serve(&args)),
+        Command::Setup(HostSetupArgs {
+            action: HostSetupAction::Apps(args),
+        }) => run_setup_apps(args),
         Command::Migrate(args) => run_migrate(args),
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
         Command::Check(args) => run_check(args),
@@ -1635,6 +1679,36 @@ fn run_secret_set(args: SecretSetArgs) -> ExitCode {
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),
     ));
+    ExitCode::from(code)
+}
+
+/// Runs `setup apps` on the settings at `--config`, with stdin, stdout and stderr: exit 0 when
+/// done, 2 for a refusal before anything is created, 1 after.
+fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server setup apps: cannot start the runtime");
+        return ExitCode::from(setup_apps::REFUSED);
+    };
+    let request = setup_apps::Request {
+        config: args.config,
+        base_name: args.base_name,
+        owner: args.owner,
+        page_listen: args.page_listen,
+    };
+    let host = setup_apps::HostEnv {
+        lookup: |name: &str| std::env::var_os(name),
+        tools: &Tools::default(),
+        env: KeyStoreEnv::from_process(),
+    };
+    let code = runtime.block_on(setup_apps::run(
+        &request,
+        host,
+        std::io::stdin(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ));
+    // The stdin thread may still wait on a line; it ends with the process.
+    runtime.shutdown_timeout(RUNTIME_STOP);
     ExitCode::from(code)
 }
 
