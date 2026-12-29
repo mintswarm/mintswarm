@@ -11,6 +11,7 @@
 mod commands;
 mod config;
 mod error;
+mod store;
 mod tickets;
 
 use std::path::PathBuf;
