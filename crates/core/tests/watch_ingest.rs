@@ -619,6 +619,62 @@ async fn ingest_classes_the_sender_by_permission_when_no_authors_are_listed() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_delivery_whose_lookup_a_stop_cuts_is_stored_with_the_sender_unknown() {
+    let record = widgets();
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .delayed(Duration::from_secs(60));
+    let senders = ProjectSenders::new(
+        senders(),
+        ProjectRoutes::new(std::slice::from_ref(&record)).expect("one project"),
+    )
+    .with_permissions(source.shared(), std::slice::from_ref(&record));
+    senders.set(record.id(), &Trust::default(), TrustPermission::Write);
+    let store = Arc::new(MemoryWatchLog::new());
+    let (head, _) = watch::channel(None);
+    let (mark, stop) = watch::channel(None);
+    let ingest = Ingest::new(Arc::clone(&store), Arc::new(head), senders).with_stop(stop);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let stopping = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        mark.send_replace(Some(deadline));
+    };
+    let (outcome, ()) = tokio::join!(
+        ingest.ingest(
+            "d-1",
+            "issue_comment",
+            body_on("acme/issues", "writer"),
+            SystemTime::now(),
+            None,
+        ),
+        stopping
+    );
+    assert!(
+        matches!(outcome, Ok(AppendOutcome::Appended(_))),
+        "{outcome:?}"
+    );
+    assert!(
+        Instant::now() <= deadline,
+        "the lookup ended at the stop's deadline"
+    );
+    let page = store
+        .read_after(None, &webhooks(), 10, false)
+        .await
+        .expect("the store reads");
+    let classes: Vec<i32> = page
+        .events
+        .iter()
+        .map(|event| event.actor.as_ref().expect("an actor").class)
+        .collect();
+    assert_eq!(
+        classes,
+        [i32::from(ActorClass::Person)],
+        "the sender is unknown"
+    );
+}
+
 #[tokio::test]
 async fn an_event_from_an_unknown_repository_is_refused_and_not_stored() {
     let store = Arc::new(MemoryWatchLog::new());

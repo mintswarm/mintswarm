@@ -1104,7 +1104,7 @@ async fn host_hooked<S: WatchLog + 'static>(
             }
         },
     ));
-    let mut ingest = Ingest::new(store, head, senders);
+    let mut ingest = Ingest::new(store, head, senders).with_stop(deliveries.stop_mark());
     if let Some(hand_off) = hand_off {
         ingest = ingest.with_hand_off(hand_off);
     }

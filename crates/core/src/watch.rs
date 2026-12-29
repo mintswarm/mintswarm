@@ -98,8 +98,8 @@ pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
 pub use filter::Filter;
 pub(crate) use github::untrusted_within;
 pub use github::{
-    BODY_LIMIT, LookedUp, Normalised, ProjectSenders, SenderClasses, Senders, WEBHOOK_KIND,
-    normalise, untrusted,
+    BODY_LIMIT, LOOKUP_BUDGET, LookedUp, Normalised, ProjectSenders, SenderClasses, Senders,
+    StopMark, WEBHOOK_KIND, normalise, untrusted,
 };
 pub use ingest::{
     APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AuthorisationRevoked, HandOff, Ingest, IngestError,

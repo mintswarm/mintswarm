@@ -10,9 +10,10 @@ use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_proto::watch::v1::{ActorClass, watch_event};
 use serde_json::json;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{ProjectSenders, Senders, normalise};
+use super::{LOOKUP_BUDGET, ProjectSenders, Senders, normalise};
 use crate::projects::ProjectRoutes;
 use crate::testing::permissions::FakePermissions;
 use crate::testing::project::record;
@@ -75,7 +76,9 @@ async fn classes(
     body: Vec<u8>,
     deadline: Option<Instant>,
 ) -> (ActorClass, Option<ActorClass>) {
-    let looked = senders.look_up("issue_comment", &body, deadline).await;
+    let looked = senders
+        .look_up("issue_comment", &body, deadline, None)
+        .await;
     let normalised = normalise("d1", "issue_comment", body, &looked).expect("a delivery");
     let sender = normalised.event.actor.expect("a sender").class();
     let Some(watch_event::Body::GithubWebhook(webhook)) = normalised.event.body else {
@@ -177,6 +180,57 @@ async fn a_lookup_past_the_deadline_is_not_maintainer() {
     assert_eq!(sender, ActorClass::Person);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lookup_past_its_budget_is_unknown_while_the_queue_is_open() {
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .with("author", Some(RepoRole::Write))
+        .delayed(Duration::from_secs(60));
+    let senders = table(&source, &[], TrustPermission::Write);
+    let started = Instant::now();
+    let (sender, author) =
+        classes(&senders, comment(WIDGETS, "writer", false, "author"), None).await;
+    assert_eq!(sender, ActorClass::Person);
+    assert_eq!(author, Some(ActorClass::Person));
+    assert_eq!(started.elapsed(), LOOKUP_BUDGET);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_within_its_budget_is_read() {
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .delayed(LOOKUP_BUDGET / 4);
+    let senders = table(&source, &[], TrustPermission::Write);
+    let (sender, _) = classes(&senders, comment(WIDGETS, "writer", false, "someone"), None).await;
+    assert_eq!(sender, ActorClass::Maintainer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_in_flight_when_a_stop_begins_ends_at_its_deadline() {
+    let source = FakePermissions::new()
+        .with("writer", Some(RepoRole::Write))
+        .delayed(Duration::from_secs(60));
+    let senders = table(&source, &[], TrustPermission::Write);
+    let (mark, stop) = watch::channel(None);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(1500);
+    let stopping = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        mark.send_replace(Some(deadline));
+    };
+    let body = comment(WIDGETS, "writer", false, "someone");
+    let (looked, ()) = tokio::join!(
+        senders.look_up("issue_comment", &body, None, Some(&stop)),
+        stopping
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(1500));
+    let normalised = normalise("d1", "issue_comment", body, &looked).expect("a delivery");
+    assert_eq!(
+        normalised.event.actor.expect("a sender").class(),
+        ActorClass::Person
+    );
+}
+
 #[tokio::test]
 async fn own_logins_stay_self_and_are_never_looked_up() {
     let source = FakePermissions::new().with("mintswarm-dev-keeper[bot]", Some(RepoRole::Admin));
@@ -206,6 +260,7 @@ async fn a_table_without_a_source_looks_nothing_up() {
         .look_up(
             "issue_comment",
             &comment(WIDGETS, "writer", false, "x"),
+            None,
             None,
         )
         .await;

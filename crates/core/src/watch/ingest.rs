@@ -58,7 +58,9 @@ use tokio::time::Instant;
 use super::membership::{MembershipChange, membership_change};
 use super::service::advance;
 use super::store::{AppendOutcome, StoreFailure, WatchLog};
-use super::{Cursor, Normalised, ProjectSenders, WatchError, chain, item_availability, normalise};
+use super::{
+    Cursor, Normalised, ProjectSenders, StopMark, WatchError, chain, item_availability, normalise,
+};
 use crate::projects::Route;
 
 /// How long [`Ingest::ingest`] waits between two tries of an append that failed with a
@@ -206,6 +208,8 @@ pub struct Ingest<S> {
     authorisation_revoked: Option<AuthorisationRevoked>,
     membership_changes: Option<MembershipChanged>,
     settings_pushes: Option<HandOff>,
+    /// The mark a stop sets with its drain deadline, which cuts the permission lookups in flight.
+    stop: Option<StopMark>,
 }
 
 impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
@@ -222,6 +226,7 @@ impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
             )
             .field("membership_changes", &self.membership_changes.is_some())
             .field("settings_pushes", &self.settings_pushes.is_some())
+            .field("stop", &self.stop)
             .finish()
     }
 }
@@ -243,7 +248,16 @@ impl<S: WatchLog> Ingest<S> {
             authorisation_revoked: None,
             membership_changes: None,
             settings_pushes: None,
+            stop: None,
         }
+    }
+
+    /// The ingest whose permission lookups end at the deadline `stop` is marked with once a
+    /// stop begins, even those already in flight ([`ProjectSenders::look_up`]).
+    #[must_use]
+    pub fn with_stop(mut self, stop: StopMark) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// The ingest handing each `push` delivery of a routed project to `hook`, once it is appended
@@ -292,7 +306,8 @@ impl<S: WatchLog> Ingest<S> {
     /// Stores the delivery `delivery` of `event` with the verified raw `body`, received at `at`.
     ///
     /// It reads the permissions its senders' classes wait on ([`ProjectSenders::look_up`]),
-    /// each racing `deadline` and unknown when it loses, normalises once, then resolves the event's repository through the senders' routes: an
+    /// within [`LOOKUP_BUDGET`](super::LOOKUP_BUDGET), each racing `deadline` and the stop's mark
+    /// ([`Ingest::with_stop`]) and unknown when it loses, normalises once, then resolves the event's repository through the senders' routes: an
     /// unknown one gives [`IngestError::Unrouted`] and stores nothing, and an empty or resolved
     /// one goes on to the append. It appends, retrying a [`StoreFailure::Retry`] or
     /// [`StoreFailure::Unanswered`] error every [`APPEND_RETRY_INTERVAL`] for up to
@@ -343,7 +358,10 @@ impl<S: WatchLog> Ingest<S> {
         at: SystemTime,
         deadline: Option<Instant>,
     ) -> Result<AppendOutcome, IngestError<S::Error>> {
-        let classes = self.senders.look_up(event, &body, deadline).await;
+        let classes = self
+            .senders
+            .look_up(event, &body, deadline, self.stop.as_ref())
+            .await;
         let normalised =
             normalise(delivery, event, body, &classes).map_err(IngestError::Payload)?;
         let repository = normalised

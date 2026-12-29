@@ -30,6 +30,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use mintswarm_config::{Trust, TrustPermission};
 use mintswarm_domain::hosting::Host;
@@ -39,6 +40,7 @@ use mintswarm_domain::tracker::{Login, RepoRole, is_bot};
 use mintswarm_github::CHECK_RUN_ACTIONS;
 use mintswarm_proto::watch::v1;
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::WatchError;
@@ -265,9 +267,19 @@ impl ProjectSenders {
     /// The classes of the delivery of `event` with the raw `body`: the permissions of its
     /// `sender` and of its body's author are read first, each only when its project's senders
     /// look it up ([`Senders::looks_up`]) and [`ProjectSenders::roles`] gives a tracker to read
-    /// on. A lookup still pending at `deadline` is unknown. A body that is not a JSON object
-    /// reads nothing, and [`normalise`] refuses it.
-    pub async fn look_up(&self, event: &str, body: &[u8], deadline: Option<Instant>) -> LookedUp {
+    /// on. The delivery's lookups share [`LOOKUP_BUDGET`] from the start of the call, cut sooner
+    /// by `deadline` and by the deadline `stop` is marked with once a stop begins, even while a
+    /// lookup is in flight; a lookup still pending when the earliest of them passes is unknown.
+    /// A body that is not a JSON object reads nothing, and [`normalise`] refuses it.
+    pub async fn look_up(
+        &self,
+        event: &str,
+        body: &[u8],
+        deadline: Option<Instant>,
+        stop: Option<&StopMark>,
+    ) -> LookedUp {
+        let budget = Instant::now() + LOOKUP_BUDGET;
+        let limit = deadline.map_or(budget, |deadline| deadline.min(budget));
         let mut looked = LookedUp {
             senders: self.clone(),
             classed: None,
@@ -298,15 +310,41 @@ impl ProjectSenders {
                 break;
             };
             let login = Login(login.to_owned());
-            let read = roles.role(&login);
-            let role = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, read).await.ok().flatten(),
-                None => read.await,
-            };
+            let role = within(limit, stop.cloned(), roles.role(&login)).await;
             looked.roles.insert(lower, role);
         }
         looked.classed = Some((repository.to_owned(), senders));
         looked
+    }
+}
+
+/// How long the permission lookups of one delivery may take together in
+/// [`ProjectSenders::look_up`], from its start: past it a pending lookup is unknown, so one slow
+/// read never holds the deliveries queued behind it.
+pub const LOOKUP_BUDGET: Duration = Duration::from_secs(5);
+
+/// The mark a stop sets with its drain deadline, `None` while deliveries are still taken.
+pub type StopMark = watch::Receiver<Option<Instant>>;
+
+/// The role `read` gives, or `None` when `limit` comes first, or the deadline `stop` is marked
+/// with, once it is.
+async fn within<F>(limit: Instant, stop: Option<StopMark>, read: F) -> Option<RepoRole>
+where
+    F: Future<Output = Option<RepoRole>>,
+{
+    let stopped = async move {
+        let Some(mut stop) = stop else {
+            return std::future::pending().await;
+        };
+        let Ok(mark) = stop.wait_for(Option::is_some).await.map(|mark| *mark) else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(mark.unwrap_or_else(Instant::now)).await;
+    };
+    tokio::select! {
+        role = read => role,
+        () = tokio::time::sleep_until(limit) => None,
+        () = stopped => None,
     }
 }
 
