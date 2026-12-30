@@ -165,6 +165,10 @@ The ledger, every figure's definition, numerator, denominator, attribution, wind
 
 The plane serves the same report as `FactsService.GetReport` ([facts](control-api.md#facts)): it reads every row of [the facts table](#the-planes-facts-table) in feed order, decodes each, and folds, reports and renders them through the same `rules::metrics` calls, `fold`, `report` and `render`, so for the same facts its text is byte for byte the tool's. It renders at the request's `at`, or at the plane's clock when `at` is unset, and caches nothing: each request folds the whole table.
 
+## Totals
+
+The plane's running totals are served as `FactsService.GetTotals` ([facts](control-api.md#facts)), the totals snapshot: one OTLP `ExportMetricsServiceRequest` holding one `ResourceMetrics` per live plane instance, keyed by its `service.instance.id` with `service.name` set, and one per runner, with the runner's own resource. Cumulative counters and histograms carry their instance's start as `start_time_unix_nano`. The snapshot is the same whichever plane instance serves it. Planned: serving it ([#2605](https://github.com/mintswarm/mintswarm/issues/2605)); until then the plane answers `GetTotals` with `UNIMPLEMENTED`, after the session check.
+
 ## The plane's log
 
 The `tracing` events of `mintswarm-server` at warn and error are diagnostics, not facts, so they never go to the journal. Every subcommand writes each one to its stderr as one compact JSON line, beside `serve`'s own reports, and whatever runs the process keeps that output. Lower levels and spans are not written. A line holds:
