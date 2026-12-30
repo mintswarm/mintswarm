@@ -94,8 +94,12 @@ impl Loopback {
                     }
                     Err(error) => return Err(Wait::Failed(error)),
                 },
-                Some(Ok(Some(callback))) = answers.join_next(), if !answers.is_empty() => {
-                    return Ok(callback);
+                // Every answer matches here: a refutable pattern would turn the branch off for
+                // the rest of this `select!` on the first `None`, and hide a later callback.
+                Some(joined) = answers.join_next(), if !answers.is_empty() => {
+                    if let Ok(Some(callback)) = joined {
+                        return Ok(callback);
+                    }
                 }
                 () = &mut deadline => return Err(Wait::TimedOut),
             }
@@ -259,6 +263,49 @@ mod tests {
             Callback::Code("c-1".to_owned())
         );
         assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_does_not_hide_a_later_callback() {
+        let loopback = Loopback::open().await.expect("bind");
+        let address = loopback.listener.local_addr().expect("address");
+        let redirect = async {
+            // The redirect's connection is accepted first and sends nothing yet.
+            let mut stream = TcpStream::connect(address).await.expect("connect");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Then a wrong-path and a wrong-state request are answered.
+            for request in [
+                &b"GET /favicon.ico HTTP/1.1\r\nhost: x\r\n\r\n"[..],
+                &b"GET /callback?state=other&code=c-0 HTTP/1.1\r\nhost: x\r\n\r\n"[..],
+            ] {
+                let mut other = TcpStream::connect(address).await.expect("other connect");
+                other.write_all(request).await.expect("other write");
+                let mut answer = String::new();
+                let _ = other.read_to_string(&mut answer).await;
+                assert!(answer.starts_with("HTTP/1.1 4"), "{answer}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stream
+                .write_all(b"GET /callback?state=s-1&code=c-1 HTTP/1.1\r\nhost: x\r\n\r\n")
+                .await
+                .expect("write");
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer).await;
+            answer
+        };
+        let started = tokio::time::Instant::now();
+        let (callback, answer) =
+            tokio::join!(loopback.wait("s-1", Duration::from_secs(5)), redirect);
+        assert_eq!(
+            callback.expect("callback"),
+            Callback::Code("c-1".to_owned())
+        );
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
