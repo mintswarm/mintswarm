@@ -325,8 +325,14 @@ struct World {
 
 /// A migrated database holding [`PROJECT`], with the decision tracker `O/p` and full DAG rows of
 /// the [`SEEDED`] issues, which the fake holds too; the service over it, filing through hooked
-/// filers on the fake, whose pause records its waits without sleeping.
+/// filers on the fake, whose pause records its waits without sleeping. Its components are
+/// labelled `component:{name}`.
 async fn setup() -> World {
+    setup_with(serde_json::json!({ "source": "labels", "label": "component:{name}" })).await
+}
+
+/// [`setup`], with the `tracker.components` block `components`.
+async fn setup_with(components: serde_json::Value) -> World {
     let (db, _) = pg::migrated_database(migrations::embedded())
         .await
         .expect("the test database is migrated");
@@ -381,8 +387,8 @@ async fn setup() -> World {
             state: None,
             short_title: None,
             actions: ProjectActions::default(),
-            components: ComponentLabels::parse("component:{name}"),
-            component_names: BTreeSet::from(["core".to_owned(), "docs".to_owned()]),
+            components: ComponentLabels::from_block(Some(&components)).ok(),
+            component_names: BTreeSet::from(["core", "docs", "station"].map(str::to_owned)),
             settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
             definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         },
@@ -793,6 +799,29 @@ async fn top_level_and_sub_issue_with_blockers() {
         .await
         .expect("the dependencies");
     assert_eq!(blockers(deps), [2]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn components_are_filed_under_the_labels_tracker_components_builds() {
+    let world = setup_with(serde_json::json!({
+        "source": "labels",
+        "label": "{name}",
+        "labels": { "station": "svc:station" },
+    }))
+    .await;
+    let draft = drafted(
+        &world,
+        pb::DraftTicketRequest {
+            components: vec!["station".to_owned(), "core".to_owned()],
+            ..ticket()
+        },
+    )
+    .await;
+    Call::of(&draft).send(&world.service).await.expect("filed");
+    assert_eq!(
+        issue(&world.fake, FIRST).await.labels,
+        ["svc:station", "core"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

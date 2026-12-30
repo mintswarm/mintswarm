@@ -1,13 +1,14 @@
 //! Each project's admission settings, read through the keeper App (design 5.3, 6.2, #892 §5).
 //! The settings are its trust, with the trusted authors its events' senders are classed by, its
 //! [`Kinds`], its de-admission grace, its state, short-title and action settings, which
-//! state-sync is built from, the label pattern of its components ([`ComponentLabels`]), the
-//! names of its components, and the two commits they were read at.
+//! state-sync is built from, the label template and per-name labels of its components
+//! ([`ComponentLabels`]), the names of its components, and the two commits they were read at.
 //!
 //! [`read_admission_settings`] reads all but the names at one commit of the project's settings
 //! location, through the settings-only read ([`read_project_settings`]), reading no path outside
 //! that location: the labels, authors and trust permission of `trust.yaml` `ingest`, the grace of `settings.yaml`,
-//! the kinds, state, short title and component label pattern of the admission tracker's mapping,
+//! the kinds, state, short title and component label template and per-name labels of the
+//! admission tracker's mapping,
 //! and the actions as [`ProjectActions`], one table per code repository, in which each App role
 //! counts only when that repository's account has an installation of the role
 //! ([`role_installation`]) and is given as the App slugs the plane's slug-to-role pairs pair it
@@ -61,6 +62,7 @@ use mintswarm_config::{
     TrackerMapping, Trust, TrustPermission, load_repo_config, read_component_names,
     read_project_settings, role_installation,
 };
+pub use mintswarm_domain::component_label::ComponentLabels;
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{ProjectId, RevId};
@@ -69,7 +71,6 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{AppConfig, ConfigError, Kinds, TokenError, valid_slug};
 use mintswarm_proto::watch::v1;
-use mintswarm_rules::pr_labels;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -115,9 +116,9 @@ pub struct AdmissionSettings {
     /// Who is trusted with each decision action on each repository, App roles given as App
     /// slugs.
     pub actions: ProjectActions,
-    /// The label pattern the admission tracker names components by in labels mode, not the
-    /// components' names; `None` in field mode, when the block is absent, and when its label
-    /// pattern does not hold `{name}` exactly once.
+    /// The component labels of the admission tracker's `components` block, its label template
+    /// and per-name labels, in either mode; the field-mode default when the block is absent, and
+    /// `None` only when the block does not resolve ([`ComponentLabels::from_block`]).
     pub components: Option<ComponentLabels>,
     /// The names of the project's components.
     pub component_names: BTreeSet<String>,
@@ -144,6 +145,17 @@ impl AdmissionSettings {
             component_names: names.names,
             settings_commit: settings.commit,
             definitions_commit: names.commit,
+        }
+    }
+
+    /// The declared components `labels` name, in label order and each once, when the components
+    /// are read from labels; none in field mode and when the block does not resolve.
+    pub fn components_of(&self, labels: &[String]) -> Vec<String> {
+        match &self.components {
+            Some(components) if components.reads_labels() => {
+                components.names_of(labels, &self.component_names)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -234,78 +246,11 @@ pub struct ComponentNames {
     pub commit: RevId,
 }
 
-/// The label pattern `tracker.components` names an item's components by in labels mode, such
-/// as `component:{name}`: the text before and after its one `{name}`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComponentLabels {
-    /// The text before `{name}`.
-    pub prefix: String,
-    /// The text after `{name}`.
-    pub suffix: String,
-}
-
-impl ComponentLabels {
-    /// The pattern `pattern`, or `None` unless it holds `{name}` exactly once.
-    pub fn parse(pattern: &str) -> Option<Self> {
-        let (prefix, suffix) = pattern.split_once("{name}")?;
-        if suffix.contains("{name}") {
-            return None;
-        }
-        Some(Self {
-            prefix: prefix.to_owned(),
-            suffix: suffix.to_owned(),
-        })
-    }
-
-    /// The label that names the component `name`: the pattern `components` with `name` in place
-    /// of its `{name}`.
-    ///
-    /// With no pattern, [`pr_labels::FIELD_COMPONENT_LABEL`] is used. The pull request label
-    /// rule's `view_of` uses it in field mode and when `tracker.components` names no source or
-    /// is absent. `label` also uses it when the label pattern is one [`parse`](Self::parse)
-    /// refuses, where `view_of` would refuse the config. A pattern `parse` accepts but `view_of`
-    /// refuses, such as a bare `{name}`, is used as written.
-    pub fn label(components: Option<&Self>, name: &str) -> String {
-        match components {
-            Some(pattern) => format!("{}{name}{}", pattern.prefix, pattern.suffix),
-            None => {
-                pr_labels::FIELD_COMPONENT_LABEL.replace(pr_labels::COMPONENT_PLACEHOLDER, name)
-            }
-        }
-    }
-
-    /// The component names `labels` carry under the pattern, in label order and each once; a
-    /// label whose name would be empty names none.
-    pub fn of(&self, labels: &[String]) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        for label in labels {
-            let name = label
-                .strip_prefix(self.prefix.as_str())
-                .and_then(|rest| rest.strip_suffix(self.suffix.as_str()));
-            if let Some(name) = name
-                && !name.is_empty()
-                && !names.iter().any(|known| known == name)
-            {
-                names.push(name.to_owned());
-            }
-        }
-        names
-    }
-}
-
 /// A components block, `tracker.components` of a repository config or `components` of a
-/// mapping, in labels mode, as [`ComponentLabels`]. The config crate checks the block only as
-/// strings, so the pattern is read here.
-fn labels_of(block: &serde_json::Value) -> Option<ComponentLabels> {
-    if block.get("source")?.as_str()? != "labels" {
-        return None;
-    }
-    ComponentLabels::parse(block.get("label")?.as_str()?)
-}
-
-/// `tracker.components` of the validated config `config` in labels mode, as [`ComponentLabels`].
-fn component_labels(config: &serde_json::Value) -> Option<ComponentLabels> {
-    labels_of(config.get("tracker")?.get("components")?)
+/// mapping, as [`ComponentLabels`]; `None` when it does not resolve. The config crate checks the
+/// block only for its shape, so the labels are resolved here.
+fn labels_of(block: Option<&serde_json::Value>) -> Option<ComponentLabels> {
+    ComponentLabels::from_block(block).ok()
 }
 
 /// Why [`load_admission`] could not load the admission settings.
@@ -360,7 +305,7 @@ pub async fn load_admission(
         state: config.state().cloned(),
         short_title: config.short_title().cloned(),
         actions: ProjectActions::uniform(config.actions().clone()),
-        components: component_labels(config.value()),
+        components: labels_of(config.value().pointer("/tracker/components")),
         component_names: config.components().keys().cloned().collect(),
         settings_commit: head.clone(),
         definitions_commit: head,
@@ -539,7 +484,7 @@ pub async fn read_admission_settings(
         state: typed.state().cloned(),
         short_title: typed.short_title().cloned(),
         actions,
-        components: mapping.typed().components.as_ref().and_then(labels_of),
+        components: labels_of(mapping.typed().components.as_ref()),
         commit: commit.clone(),
     })
 }

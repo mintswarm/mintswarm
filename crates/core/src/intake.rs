@@ -72,7 +72,7 @@ use crate::observe::{
     page_size, project_not_found, timestamp,
 };
 use crate::queue::{ActionKey, PgJobQueue, PgJobQueueError};
-use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
+use crate::watch::{AdmissionLookup, AdmissionSettings, ProjectAdmission, untrusted};
 use drafts::DraftKey;
 use search::{Components, TicketRow};
 use submit::Pause;
@@ -473,8 +473,8 @@ impl<F: TicketFilers> IntakeService<F> {
         }
         .await;
         let (repository, page) = snapshot.end(read).await.map_err(jobs_error)??;
-        let pattern = match &lookup {
-            AdmissionLookup::Loaded(settings) => settings.components.as_ref(),
+        let settings = match &lookup {
+            AdmissionLookup::Loaded(settings) => Some(settings.as_ref()),
             AdmissionLookup::NotLoaded => None,
         };
         let next_page_token = match page.rows.last() {
@@ -490,18 +490,19 @@ impl<F: TicketFilers> IntakeService<F> {
             tickets: page
                 .rows
                 .into_iter()
-                .map(|row| self.ticket(row, &repository, pattern))
+                .map(|row| self.ticket(row, &repository, settings))
                 .collect(),
             next_page_token,
         }))
     }
 
-    /// The ticket of `row`, an issue of `repository`, its components named under `pattern`.
+    /// The ticket of `row`, an issue of `repository`, its components the declared ones its
+    /// labels name under `settings`, none when they have not loaded.
     fn ticket(
         &self,
         row: TicketRow,
         repository: &str,
-        pattern: Option<&ComponentLabels>,
+        settings: Option<&AdmissionSettings>,
     ) -> pb::Ticket {
         let number = row.issue.0;
         pb::Ticket {
@@ -515,8 +516,8 @@ impl<F: TicketFilers> IntakeService<F> {
             }),
             title: row.title.as_deref().map(untrusted),
             short_title: row.short_title.unwrap_or_default(),
-            components: pattern
-                .map(|pattern| pattern.of(&row.labels))
+            components: settings
+                .map(|settings| settings.components_of(&row.labels))
                 .unwrap_or_default(),
             url: format!("https://{}/{repository}/issues/{number}", self.git),
         }

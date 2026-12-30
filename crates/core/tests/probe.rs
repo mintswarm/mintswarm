@@ -783,6 +783,27 @@ async fn labels_mode_missing_label_warns_or_refuses() {
 }
 
 #[tokio::test]
+async fn labels_mode_names_each_components_per_name_label() {
+    let record = one_repo();
+    let host = serve_passing(&record);
+    let text = format!(
+        "{}components:\n  source: labels\n  label: \"{{name}}\"\n  labels:\n    api: \"svc:api\"\n",
+        mapping()
+    );
+    put_setting(&host, &record, "mappings/default.yaml", &text);
+    let report = probe(&record, &host).await;
+    assert_eq!(
+        report.warnings,
+        [ProbeWarning::LabelsToCreate {
+            tracker: tracking_key(),
+            labels: vec!["svc:api".to_owned()],
+        }]
+    );
+    host.set_labels(REPO, &["SVC:api"]);
+    assert_eq!(probe(&record, &host).await.warnings, []);
+}
+
+#[tokio::test]
 async fn labels_mode_expands_verdicts_and_fields() {
     let record = one_repo();
     let host = serve_passing(&record);

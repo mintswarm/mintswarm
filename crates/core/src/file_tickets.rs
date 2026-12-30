@@ -45,6 +45,7 @@ use std::future::Future;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use mintswarm_domain::component_label::ComponentLabels;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::record_kinds::{TicketRef, TicketRefsData};
 use mintswarm_domain::tracker::{
@@ -190,12 +191,13 @@ pub async fn approved_decomposition<T: ArtifactReads>(
     })
 }
 
-/// The component label pattern of a loaded repository `config`, as the pull request labelling
-/// rule reads it: `tracker.components.label` in labels mode, `component:{name}` otherwise; why it
-/// is unusable otherwise.
-pub fn component_label_pattern(config: &mintswarm_config::RepoConfig) -> Result<String, String> {
+/// The component labels of a loaded repository `config`, checked as the pull request labelling
+/// rule checks them: the template and per-name labels of `tracker.components`, in either mode,
+/// with `component:{name}` the template when none is set outside labels mode; why they are
+/// unusable otherwise.
+pub fn component_labels(config: &mintswarm_config::RepoConfig) -> Result<ComponentLabels, String> {
     pr_labels::view_of(config)
-        .map(|view| view.label)
+        .map(|view| view.labels)
         .map_err(|error| error.to_string())
 }
 
@@ -216,8 +218,8 @@ pub struct FileTickets<'a> {
     pub repository: &'a str,
     /// The labels every child carries, `tracker.ingest.trusted.labels`.
     pub trusted_labels: &'a [String],
-    /// The component label pattern, holding `{name}` once.
-    pub component_label_pattern: &'a str,
+    /// The component labels each child's components are labelled by.
+    pub component_labels: &'a ComponentLabels,
 }
 
 /// How a child came to have its issue.
@@ -334,7 +336,7 @@ where
         approval_sentence: sentence,
         decomposition_url: &decomposition.url,
         trusted_labels: input.trusted_labels,
-        component_label_pattern: input.component_label_pattern,
+        component_labels: input.component_labels,
     };
     children::render(&decomposition.text, &inputs(""))
         .map_err(|refused| unusable(format!("the decomposition: {refused}")))?;
