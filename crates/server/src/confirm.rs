@@ -10,7 +10,8 @@
 //!    purpose that is not a plane administration action and a session or identity that is gone;
 //!    nothing is asked.
 //! 2. **Prompt.** It prints the session's identity, provider, client kind, host, creation time
-//!    and the purpose, one line each, then asks for `yes` and reads one line. No transaction or
+//!    and the purpose, one line each, the client kind and the purpose as their value names in
+//!    lower case without their prefix, then asks for `yes` and reads one line. No transaction or
 //!    lock is held while it waits. Only `yes`, trimmed and in any ASCII case, goes on; anything
 //!    else, or the end of input, declines with nothing written.
 //! 3. **Confirm.** In a new transaction it uses the code and opens the window through
@@ -194,7 +195,11 @@ fn prompt(facts: &Facts, stdout: &mut impl Write) -> std::io::Result<()> {
         facts.identity.display_name, facts.identity.id.0
     )?;
     writeln!(stdout, "provider: {}", session.provider.0)?;
-    writeln!(stdout, "client kind: {}", session.client_kind.0)?;
+    writeln!(
+        stdout,
+        "client kind: {}",
+        value_label(&session.client_kind.0, "CLIENT_KIND_")
+    )?;
     writeln!(
         stdout,
         "host: {}",
@@ -215,9 +220,12 @@ fn prompt(facts: &Facts, stdout: &mut impl Write) -> std::io::Result<()> {
 
 /// `purpose` as printed: its value name in lower case, without `ACTION_KIND_`.
 fn purpose_label(purpose: &AdminPurpose) -> String {
-    purpose
-        .0
-        .strip_prefix("ACTION_KIND_")
-        .unwrap_or(&purpose.0)
+    value_label(&purpose.0, "ACTION_KIND_")
+}
+
+/// An auth.v1 enum value name `name` as printed: in lower case, without its `prefix`.
+fn value_label(name: &str, prefix: &str) -> String {
+    name.strip_prefix(prefix)
+        .unwrap_or(name)
         .to_ascii_lowercase()
 }
