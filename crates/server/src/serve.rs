@@ -200,6 +200,7 @@ use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::telemetry_sink::PgTelemetrySink;
+use mintswarm_core::totals::{FLUSH_INTERVAL, PgTotals, Totals, flush_periodically};
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
@@ -406,6 +407,8 @@ pub enum Report {
     },
     /// A prune failed, for this reason; the next one is due in ten minutes.
     PruneFailed(String),
+    /// A flush of the running totals failed, for this reason; the next tick tries again.
+    TotalsFlushFailed(String),
     /// Reading the store's head started failing, for this reason.
     HeadFailing(String),
     /// Reading the store's head works again.
@@ -719,6 +722,14 @@ struct JobLogFollowerLine<'a> {
     error: &'a str,
 }
 
+/// A running totals line.
+#[derive(Serialize)]
+struct TotalsLine<'a> {
+    at: String,
+    totals: &'static str,
+    error: &'a str,
+}
+
 /// A development runner line.
 #[derive(Serialize)]
 struct RunnerLine<'a> {
@@ -870,6 +881,11 @@ impl Report {
                 event: event.as_deref(),
             }),
             Self::PruneFailed(error) => serde_json::to_string(&store("prune_failed", Some(error))),
+            Self::TotalsFlushFailed(error) => serde_json::to_string(&TotalsLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                totals: "flush_failed",
+                error,
+            }),
             Self::HeadFailing(error) => serde_json::to_string(&store("head_failing", Some(error))),
             Self::HeadRecovered => serde_json::to_string(&store("head_recovered", None)),
             Self::StoreWaiting(error) => {
@@ -1171,6 +1187,64 @@ impl Drop for DevelopmentTask {
         self.stop.send_replace(true);
         self.task.abort();
     }
+}
+
+/// How long [`run`] gives the running totals' task to make its stop flush once its stop signal
+/// fires, after the development `RunnerService` has stopped; it is aborted then.
+const TOTALS_STOP: Duration = Duration::from_secs(5);
+
+/// The running totals' flush task and its stop signal. [`TotalsTask::stop`] ends it with its stop
+/// flush in time; dropping it without that aborts the task.
+struct TotalsTask {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl TotalsTask {
+    /// Fires the stop signal, which makes the task's stop flush, and waits for that within
+    /// [`TOTALS_STOP`], aborting the task if it still runs then.
+    async fn stop(mut self) {
+        self.stop.send_replace(true);
+        if tokio::time::timeout(TOTALS_STOP, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
+
+impl Drop for TotalsTask {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        self.task.abort();
+    }
+}
+
+/// Flushes `totals` on the queue `open_queue` opens, with [`flush_periodically`] every
+/// [`FLUSH_INTERVAL`] and once on stop, each failed flush reported as
+/// [`Report::TotalsFlushFailed`]. A stop before the queue opens ends the task with no flush.
+fn spawn_totals(
+    totals: Arc<Totals>,
+    open_queue: impl Future<Output = PgJobQueue> + Send + 'static,
+) -> TotalsTask {
+    let (stop, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut stopped = stop_rx.clone();
+        let queue = tokio::select! {
+            queue = open_queue => queue,
+            _ = stopped.wait_for(|stopped| *stopped) => return,
+        };
+        flush_periodically(
+            PgTotals::new(queue.pool().clone()),
+            totals,
+            FLUSH_INTERVAL,
+            stop_rx,
+            |error| write_report(&Report::TotalsFlushFailed(chain(&error))),
+        )
+        .await;
+    });
+    TotalsTask { stop, task }
 }
 
 /// What the host hands its ingest beyond the deliveries: the relay, whose hand-off gets each
@@ -3214,9 +3288,14 @@ fn start_state_sync(
 /// A delivery log that cannot be opened fails it with [`ServeError::DeliveryLog`]; once bound,
 /// it says on stderr that it appends to the log.
 ///
+/// Once it has bound, it makes the instance's running [`Totals`], which draw its
+/// `service.instance.id`, and flushes them on a queue pool of their own every
+/// [`FLUSH_INTERVAL`] and once on stop, each failure a [`Report::TotalsFlushFailed`] line.
+///
 /// A stop at any point returns `Ok` once the servers, the host task and the log writer have
 /// stopped, within twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`], and then the development
 /// `RunnerService`, whose open `Connect` streams end with `UNAVAILABLE`, within [`RUNNER_STOP`]
+/// more, and the running totals' task, which makes its stop flush, within [`TOTALS_STOP`]
 /// more. An error from the start, the server, the host task or the log writer, or a lost lock
 /// once leader, stops them the same way and returns the error.
 pub async fn run(
@@ -3237,21 +3316,34 @@ async fn run_with_log(
     stop: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
     let mut development = None;
-    let result = serve_plane(config, settings, open_log, stop, &mut development).await;
+    let mut totals = None;
+    let result = serve_plane(
+        config,
+        settings,
+        open_log,
+        stop,
+        &mut development,
+        &mut totals,
+    )
+    .await;
     if let Some(development) = development {
         development.stop().await;
+    }
+    if let Some(totals) = totals {
+        totals.stop().await;
     }
     result
 }
 
 /// [`run`] up to the development `RunnerService`'s stop: the service it starts, if any, is left
-/// in `development` for [`run`] to stop.
+/// in `development`, and the running totals' task in `totals`, for [`run`] to stop.
 async fn serve_plane(
     config: PlaneConfig,
     settings: ServeSettings,
     open_log: impl FnOnce() -> Result<Option<DeliveryLog>, webhooks::LogError>,
     stop: impl Future<Output = ()> + Send,
     development: &mut Option<DevelopmentTask>,
+    totals_task: &mut Option<TotalsTask>,
 ) -> Result<(), ServeError> {
     check_development_runner(&config)?;
     let project_routes = ProjectRoutes::new(&config.projects).map_err(ServeError::Projects)?;
@@ -3435,6 +3527,13 @@ async fn serve_plane(
         )),
         _ => None,
     };
+    // This instance's running totals, under the `service.instance.id` they draw, flushed on
+    // their own queue's pool from now on and once more when `run` stops the task.
+    let totals = Arc::new(Totals::new());
+    *totals_task = Some(spawn_totals(
+        Arc::clone(&totals),
+        plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
+    ));
 
     let (receiver, deliveries, mut writer) = match log {
         Some(log) => {
@@ -4644,6 +4743,26 @@ projects:
             assert!(at.is_string(), "{line}");
             assert_eq!(value, expected, "{line}");
         }
+    }
+
+    #[test]
+    fn the_totals_report_is_one_json_line_with_its_keys() {
+        let line = Report::TotalsFlushFailed("the totals database failed".to_owned()).line();
+        assert!(!line.contains('\n'), "{line}");
+        let mut value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+        let at = value
+            .as_object_mut()
+            .and_then(|object| object.remove("at"))
+            .expect("an at key");
+        assert!(at.is_string(), "{line}");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "totals": "flush_failed",
+                "error": "the totals database failed",
+            }),
+            "{line}"
+        );
     }
 
     #[test]

@@ -172,6 +172,20 @@ The plane's running totals and the runners' routine metrics, kept so that any pl
 
 The plane's running totals are served as `FactsService.GetTotals` ([facts](control-api.md#facts)), the totals snapshot: one OTLP `ExportMetricsServiceRequest` holding one `ResourceMetrics` per live plane instance, keyed by its `service.instance.id` with `service.name` set, and one per runner, with the runner's own resource. Cumulative counters and histograms carry their instance's start as `start_time_unix_nano`. The snapshot is the same whichever plane instance serves it. Planned: serving it ([#2605](https://github.com/mintswarm/mintswarm/issues/2605)); until then the plane answers `GetTotals` with `UNIMPLEMENTED`, after the session check.
 
+### The plane's running totals
+
+Each plane instance keeps cumulative counters and fixed-bucket histograms of its own, its running totals, and flushes them to one shared table, so any instance can read every live instance's series.
+
+- **Where it lives:** `Totals`, `PgTotals` and `flush_periodically` in [`crates/core/src/totals.rs`](../../crates/core/src/totals.rs) and [`crates/core/src/totals/store.rs`](../../crates/core/src/totals/store.rs), with every SQL text the store sends; the migration `crates/core/migrations/mintswarm/migrations/20261230183125_totals.up.sql`; the accumulator's tests in [`crates/core/src/totals/accumulator_test.rs`](../../crates/core/src/totals/accumulator_test.rs) and the Postgres tests in [`crates/core/tests/totals_pg.rs`](../../crates/core/tests/totals_pg.rs). `mintswarm-server serve` runs the flush.
+- **The identity:** each process's `Totals` draws a UUIDv7 as its `service.instance.id`. Its start time is plane time, Postgres `now()`, read once when the flush task's pool first answers, so the start is the instance's first plane-time read, a few seconds after the process began.
+- **The accumulator:** each series is keyed by its metric's name and its labels, and holds a counter's value or a histogram's bucket counts and sum, as plain values under one lock. Label keys and values are static strings, so only the counting code's fixed label enums give them and the number of series stays bounded. A histogram's ascending bounds are fixed in code, with one bucket more than bounds: bucket `i` counts the values above bound `i - 1` up to and including bound `i`, as OTLP's explicit buckets do.
+- **The rows:** one per series of an instance, in `totals`: `instance_id`, `name` and `labels`, a `jsonb` object, the primary key; `started_at`; `kind`, `counter` or `histogram`; `value`, the counter's value or the histogram's count; `counts` and `sum`, a histogram's bucket counts and sum, null for a counter; and `last_flush`, indexed. The bucket bounds are not stored.
+- **The flush:** every `FLUSH_INTERVAL`, 30 s, the first at start, and once on graceful stop, one statement writes every series of this instance as absolute values, `ON CONFLICT … DO UPDATE SET value = excluded.value`, so a repeated or retried flush never counts anything twice. An instance writes only its own rows, and a restarted instance, with a new id and start time, starts its series at zero. A failed flush is reported on stderr as a `{"totals":"flush_failed"}` line with its error, and tried again on the next tick.
+- **The expiry:** a series whose last flush is older than `EXPIRY`, 10 minutes, is left out of the read, and the same flush statement of any other instance deletes it. An instance never deletes its own rows: an instance cut off for longer than the expiry writes them back on its next flush, at their cumulative values and its own start time.
+- **The read:** `PgTotals::read` gives every live instance's series as plain values, grouped by instance, each with its own start time. Each histogram is paired with its bounds in code by its name; a row whose name the code does not know, or whose counts are not one more than the code's bounds, as after a rolling upgrade that changed them, is left out of the series and listed apart.
+- **The lock rule:** the flush is one statement on its own and takes no other plane lock, so it never joins the [lock order](job-log.md#sequencing) of the queue, the facts head and the job log's head.
+- **The loss:** what was counted since the last flush is lost when the process dies, or when its stop flush fails or outlasts its 5 s: up to one `FLUSH_INTERVAL` of counts.
+
 ### Runner telemetry
 
 The telemetry sink keeps the `Telemetry` exports runners send ([the session](runner-protocol.md#session)), each runner's latest and its recent window, so that every instance sharing the database reads every runner's samples, whichever instance holds the runner's stream.
@@ -198,7 +212,7 @@ The `tracing` events of `mintswarm-server` at warn and error are diagnostics, no
 {"at":"2026-12-14T10:00:00.123Z","level":"WARN","target":"mintswarm_core::observe","message":"a Control API read failed","error":"…"}
 ```
 
-A failed prune of the watch log, a failed sweep step and a wait before `mintswarm/landing` is set back each have a report line of their own and raise no event beside it.
+A failed prune of the watch log, a failed flush of the [running totals](#the-planes-running-totals), a failed sweep step and a wait before `mintswarm/landing` is set back each have a report line of their own and raise no event beside it.
 
 ## The runner's log
 
