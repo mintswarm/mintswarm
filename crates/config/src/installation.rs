@@ -2,7 +2,8 @@
 //! `installation` (the public origin, each App role's webhook URL, the config repository, the
 //! ownership policy `installation.ownership` and the admin window length
 //! `installation.admin_window`),
-//! `providers` (the login providers with their admission rules and session limits) and
+//! `providers` (the login providers with their admission rules or claim rules and session
+//! limits) and
 //! `bootstrap_operators`. [`load_plane_config`](crate::load_plane_config) reads them through
 //! [`installation_sections`] once `listen` and `projects` are known.
 //!
@@ -14,7 +15,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use mintswarm_domain::auth::{
-    AcceptancePolicy, DEFAULT_ADMIN_WINDOW, OwnershipChanges, SessionLimits,
+    AcceptancePolicy, DEFAULT_ADMIN_WINDOW, OwnershipChanges, SecretRef, SessionLimits,
 };
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
@@ -260,8 +261,56 @@ pub struct ProviderSettings {
 pub enum ProviderKind {
     /// `github`: sign-in with a GitHub account, under its admission rule.
     GitHub(GitHubAdmission),
+    /// `oidc`: sign-in at an OpenID Connect issuer, under its claim rule.
+    Oidc(OidcSettings),
     /// `token`: sign-in with a token.
     Token,
+}
+
+/// What an oidc provider takes: its issuer, its client at that issuer and its claim rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcSettings {
+    /// `issuer`: the issuer identifier, an `https` URL, or `http` on a loopback host, with no
+    /// user info, query or fragment, kept exactly as written. The issuer's metadata must name
+    /// the same text byte for byte.
+    pub issuer: String,
+    /// `client_id`: the plane's client id at the issuer.
+    pub client_id: String,
+    /// `client_secret`: the entry in the store of secrets that holds the plane's client secret;
+    /// absent for a public client.
+    pub client_secret: Option<SecretRef>,
+    /// `scopes`: the scopes asked for beside `openid`; empty when absent.
+    pub scopes: Vec<String>,
+    /// `admission.claims`: who may sign in.
+    pub admission: ClaimRule,
+}
+
+/// An oidc provider's claim rule, its `admission.claims`: a mapping of ID token claim names to
+/// the values that admit. A claim admits when its string value, or any string element of its
+/// array value, is listed; any one listed claim admits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRule {
+    /// Each claim name with its accepted values, none empty.
+    pub claims: BTreeMap<String, Vec<String>>,
+}
+
+impl ClaimRule {
+    /// Whether the ID token claims `claims` meet the rule.
+    #[must_use]
+    pub fn admits(&self, claims: &Map<String, Value>) -> bool {
+        self.claims.iter().any(|(name, accepted)| {
+            let listed = |value: &Value| {
+                value
+                    .as_str()
+                    .is_some_and(|text| accepted.iter().any(|one| one == text))
+            };
+            match claims.get(name) {
+                Some(Value::Array(values)) => values.iter().any(listed),
+                Some(value) => listed(value),
+                None => false,
+            }
+        })
+    }
 }
 
 /// A github provider's `admission`: who may sign in through it. At least one rule is given;
@@ -587,20 +636,26 @@ fn provider(value: &Value, path: &Path) -> Result<ProviderSettings, Error> {
     let map = mapping(value, path)?;
     let kind_path = path.key("kind");
     let kind = match map.get("kind") {
-        Some(Value::String(kind)) if kind == "github" || kind == "token" => kind.as_str(),
-        Some(_) => return Err(Error::schema(&kind_path, "must be github or token")),
+        Some(Value::String(kind)) if ["github", "oidc", "token"].contains(&kind.as_str()) => {
+            kind.as_str()
+        }
+        Some(_) => return Err(Error::schema(&kind_path, "must be github, oidc or token")),
         None => return Err(Error::schema(&kind_path, "is missing")),
     };
-    let kind = if kind == "github" {
-        only_keys(map, path, &["kind", "admission", "session_limits"])?;
-        let admission_path = path.key("admission");
-        let admission = map
-            .get("admission")
-            .ok_or_else(|| Error::schema(&admission_path, "is missing"))?;
-        ProviderKind::GitHub(admission_rule(admission, &admission_path)?)
-    } else {
-        only_keys(map, path, &["kind", "session_limits"])?;
-        ProviderKind::Token
+    let kind = match kind {
+        "github" => {
+            only_keys(map, path, &["kind", "admission", "session_limits"])?;
+            let admission_path = path.key("admission");
+            let admission = map
+                .get("admission")
+                .ok_or_else(|| Error::schema(&admission_path, "is missing"))?;
+            ProviderKind::GitHub(admission_rule(admission, &admission_path)?)
+        }
+        "oidc" => ProviderKind::Oidc(oidc(map, path)?),
+        _ => {
+            only_keys(map, path, &["kind", "session_limits"])?;
+            ProviderKind::Token
+        }
     };
     let session_limits = match map.get("session_limits") {
         None | Some(Value::Null) => SessionLimits::default(),
@@ -610,6 +665,124 @@ fn provider(value: &Value, path: &Path) -> Result<ProviderSettings, Error> {
         kind,
         session_limits,
     })
+}
+
+/// What the oidc `providers` entry `map` at `path` takes.
+fn oidc(map: &Map<String, Value>, path: &Path) -> Result<OidcSettings, Error> {
+    only_keys(
+        map,
+        path,
+        &[
+            "kind",
+            "issuer",
+            "client_id",
+            "client_secret",
+            "scopes",
+            "admission",
+            "session_limits",
+        ],
+    )?;
+    let issuer_path = path.key("issuer");
+    let issuer = match map.get("issuer") {
+        None | Some(Value::Null) => return Err(Error::schema(&issuer_path, "is missing")),
+        Some(value) => oidc_issuer(value, &issuer_path)?,
+    };
+    let client_id_path = path.key("client_id");
+    let client_id = match map.get("client_id") {
+        Some(Value::String(id)) if !id.is_empty() => id.clone(),
+        None | Some(Value::Null) => return Err(Error::schema(&client_id_path, "is missing")),
+        Some(_) => return Err(Error::schema(&client_id_path, "must be a non-empty string")),
+    };
+    let client_secret = match map.get("client_secret") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.is_empty() => Some(SecretRef(name.clone())),
+        Some(_) => {
+            return Err(Error::schema(
+                &path.key("client_secret"),
+                "must be a non-empty string",
+            ));
+        }
+    };
+    let scopes = match map.get("scopes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => strings(value, &path.key("scopes"))?,
+    };
+    let admission_path = path.key("admission");
+    let admission = match map.get("admission") {
+        None | Some(Value::Null) => return Err(Error::schema(&admission_path, "is missing")),
+        Some(value) => claim_rule(value, &admission_path)?,
+    };
+    Ok(OidcSettings {
+        issuer,
+        client_id,
+        client_secret,
+        scopes,
+        admission,
+    })
+}
+
+/// An oidc provider's `issuer` at `path`: an `https` URL, or `http` on a loopback host, with no
+/// user info, query or fragment, kept as written.
+fn oidc_issuer(value: &Value, path: &Path) -> Result<String, Error> {
+    const MESSAGE: &str =
+        "must be an https URL, or http on a loopback host, with no user info, query or fragment";
+    let Some(text) = value.as_str() else {
+        return Err(Error::schema(path, MESSAGE));
+    };
+    let Some((host, after)) = split_url(text) else {
+        return Err(Error::schema(path, MESSAGE));
+    };
+    let secure = text.starts_with("https://") || is_loopback_host(host);
+    if !secure || after.contains(['?', '#']) {
+        return Err(Error::schema(path, MESSAGE));
+    }
+    Ok(text.to_owned())
+}
+
+/// An oidc provider's `admission` at `path`: a mapping with `claims`, a non-empty mapping of
+/// claim names to non-empty lists of non-empty strings.
+fn claim_rule(value: &Value, path: &Path) -> Result<ClaimRule, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["claims"])?;
+    let claims_path = path.key("claims");
+    let claims_map = match map.get("claims") {
+        None | Some(Value::Null) => return Err(Error::schema(&claims_path, "is missing")),
+        Some(value) => mapping(value, &claims_path)?,
+    };
+    if claims_map.is_empty() {
+        return Err(Error::schema(
+            &claims_path,
+            "must name at least one claim and the values that admit",
+        ));
+    }
+    let mut claims = BTreeMap::new();
+    for (name, accepted) in claims_map {
+        let name_path = claims_path.key(name);
+        if name.is_empty() {
+            return Err(Error::schema(&name_path, "a claim name must not be empty"));
+        }
+        claims.insert(name.clone(), strings(accepted, &name_path)?);
+    }
+    Ok(ClaimRule { claims })
+}
+
+/// A non-empty list of non-empty strings at `path`.
+fn strings(value: &Value, path: &Path) -> Result<Vec<String>, Error> {
+    let items = sequence(value, path)?;
+    if items.is_empty() {
+        return Err(Error::schema(path, "must not be empty"));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Value::String(text) if !text.is_empty() => Ok(text.clone()),
+            _ => Err(Error::schema(
+                &path.index(index),
+                "must be a non-empty string",
+            )),
+        })
+        .collect()
 }
 
 /// A github provider's `admission` at `path`.

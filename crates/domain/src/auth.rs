@@ -115,14 +115,16 @@ pub enum PreSessionPurpose {
     DeviceFallback,
 }
 
-/// The server-side state of one browser flow of a login provider, single-use with a lifetime of
-/// [`ONE_TIME_LIFETIME`].
+/// The server-side state of one sign-in, link or fresh sign-in flow of a login provider, keyed by
+/// the hash of a random secret (its cookie, a device link's handle or a loopback redirect's
+/// `state`), single-use with a lifetime of [`ONE_TIME_LIFETIME`].
 ///
 /// Its serde form is for storage only; it is never logged, and its `Debug` output redacts
 /// `state`, the PKCE verifier and the `nonce`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreSession {
-    /// The hash of the pre-session cookie's random value.
+    /// The hash of the pre-session's random key: the pre-session cookie's value, a device
+    /// link's handle, or a loopback redirect's `state`.
     pub cookie_hash: TokenHash,
     /// The login provider whose flow it is, whose admission its callback applies.
     pub provider: ProviderId,
@@ -140,6 +142,11 @@ pub struct PreSession {
     pub created_at: SystemTime,
     /// When the pre-session was used; it is single-use.
     pub used_at: Option<SystemTime>,
+    /// The 127.0.0.1 listener URI of a CLI or console MCP loopback redirect, which the code
+    /// exchange sends again; absent for every browser flow, which never completes a pre-session
+    /// that has one.
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
 }
 
 impl fmt::Debug for PreSession {
@@ -156,6 +163,7 @@ impl fmt::Debug for PreSession {
             .field("session", &self.session)
             .field("created_at", &self.created_at)
             .field("used_at", &self.used_at)
+            .field("redirect_uri", &self.redirect_uri)
             .finish()
     }
 }
@@ -325,6 +333,16 @@ pub struct ActionRecord {
     pub github_object_id: Option<String>,
     /// The delivery id of the matched webhook echo; absent until matched.
     pub echo_delivery_id: Option<String>,
+    /// The project whose request made the write; absent on records written before it was kept,
+    /// which no echo matches.
+    pub project: Option<ProjectId>,
+    /// What the write's echo names of it: a label's name, a field's `<name>=<option>` (or
+    /// `<name>=` for a clear), a labels-mode field's option label, or a review's commit; absent
+    /// for every other write.
+    pub value: Option<String>,
+    /// The GitHub object id of the echo whose delivery claimed the record; absent until a
+    /// delivery claims it, and for an echo with no object id.
+    pub echo_object_id: Option<String>,
 }
 
 /// A static login token of a token login provider: named uniquely across the installation, kept

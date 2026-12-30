@@ -160,6 +160,39 @@ fn issue_comment_created_maps_envelope() {
     assert!(!body.truncated);
 }
 
+/// A comment via the sign-in App is classed by its sender's login, as the same comment made on
+/// GitHub directly is: MAINTAINER with the sender listed as an author, PERSON with no author
+/// listed and the trust permission off. The via-sign-in fixture is a derived copy of the
+/// recorded one, not a recording.
+#[test]
+fn a_comment_via_the_sign_in_app_is_classed_as_one_made_on_github() {
+    let unlisted = Senders::new(
+        &mintswarm_config::Trust::default(),
+        vec![Login("mintswarm-dev-keeper[bot]".to_owned())],
+    );
+    for name in ["issue_comment.created.via_sign_in", "issue_comment.created"] {
+        let payload = json_of(&fixture(name));
+        assert_eq!(
+            payload["comment"]["performed_via_github_app"]["id"].is_u64(),
+            name.ends_with("via_sign_in"),
+            "{name}"
+        );
+        let listed = run("issue_comment", fixture(name));
+        assert_eq!(
+            listed.event.actor.as_ref().expect("an actor").class(),
+            ActorClass::Maintainer,
+            "{name}"
+        );
+        let untrusted = normalise(DELIVERY, "issue_comment", fixture(name), &unlisted)
+            .expect("the delivery normalises");
+        assert_eq!(
+            untrusted.event.actor.as_ref().expect("an actor").class(),
+            ActorClass::Person,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn issue_comment_created_fills_webhook_body() {
     let bytes = fixture("issue_comment.created");

@@ -95,9 +95,9 @@ pub use homes::{
     normalise, split,
 };
 pub use installation::{
-    BootstrapOperator, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationContent,
-    InstallationSettings, OwnershipSettings, ProviderKind, ProviderSettings, StatedRules,
-    WEBHOOK_PATH, WEBHOOK_ROLES, read_installation, webhook_path,
+    BootstrapOperator, ClaimRule, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationContent,
+    InstallationSettings, OidcSettings, OwnershipSettings, ProviderKind, ProviderSettings,
+    StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, read_installation, webhook_path,
 };
 pub use mapping::TrackerMapping;
 pub use permission_sources::{

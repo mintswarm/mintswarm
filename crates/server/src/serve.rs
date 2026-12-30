@@ -32,8 +32,12 @@
 //! stops it ([`ServeError::WebhookSecret`]). Each role path is verified against its App's own
 //! secret, or else the shared one ([`Secrets`]). It never reads `apps.sign-in.private_key`.
 //!
-//! When a github provider is served, it logs [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
-//! at start, beside the webhook warning. Once the API services resolve, it reads
+//! When a github or an oidc provider is configured, it logs
+//! [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
+//! at start, beside the webhook warning ([`web_sign_in_warning`]). Once the API services resolve,
+//! [`oidc_login`] reads each oidc provider's `client_secret` from the store of secrets; a
+//! provider whose entry is missing, empty or unreadable is not served, with one warning line,
+//! and one with no `client_secret` is served as a public client. Once the API services resolve, it reads
 //! `apps.sign-in.client_secret` from the SecretStore for the edge's redirect flow; without one,
 //! or when the read fails, with one warning line, the edge uses the web device fallback. With a
 //! github provider served, the `AuthService` also serves the GitHub link
@@ -49,7 +53,12 @@
 //! `organization` or `team` delivery to the envoy's path: a removal ends the sessions its
 //! organisation admitted, and every change drops the RepoRole entries it names and appends
 //! `availability.role_changed`. The drain ingests each delivery as one of the App its path
-//! names, so neither hook runs for the bee's or the keeper's path.
+//! names, so neither hook runs for the bee's or the keeper's path. With `apps.sign-in` set, its
+//! ingest also awaits the echo linking hook
+//! ([`EchoLinks::hook`](mintswarm_core::echo_links::EchoLinks::hook)), on a pool of its own,
+//! with `apps.sign-in.id`, for each routed delivery on every App path before its append: it
+//! links the delivery to the user action record of the write it echoes, or flags a created
+//! comment via the sign-in App that no record matched.
 //!
 //! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
 //! `apps.keeper.private_key` names when there are projects and [`needs_keeper`] holds or
@@ -141,7 +150,8 @@ use mintswarm_core::auth_service::repo_roles::{
 };
 use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{
-    AuthServiceImpl, GitHubLinks, GitHubLogin, MembershipChanges, system_clock,
+    AuthServiceImpl, ClientSecret, GitHubLinks, GitHubLogin, IssuerHttp, MembershipChanges,
+    OidcLogin, system_clock,
 };
 use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
 use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
@@ -149,6 +159,7 @@ use mintswarm_core::availability::never_confirm;
 use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners, NoAcceptedState};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
+use mintswarm_core::echo_links::EchoLinks;
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
@@ -185,11 +196,11 @@ use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
-    AuthorisationRevoked, HandOff, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK,
-    JobLogFollower, JobLogReport, LocationTrustSource, MembershipChanged, Normalised, PgWatchLog,
-    ProjectAdmission, ProjectSenders, Retention, SESSION_RECHECK_INTERVAL, Senders, SettingsMarks,
-    TrustReport, TrustSource, WatchLog, WatchService, appender, follow_head, prune_periodically,
-    settings_push, trust_loop,
+    AuthorisationRevoked, EchoLinks as EchoLinksHook, HandOff, Ingest, IngestError,
+    InstallationChanges, JOB_LOG_TICK, JobLogFollower, JobLogReport, LocationTrustSource,
+    MembershipChanged, Normalised, PgWatchLog, ProjectAdmission, ProjectSenders, Retention,
+    SESSION_RECHECK_INTERVAL, Senders, SettingsMarks, TrustReport, TrustSource, WatchLog,
+    WatchService, appender, follow_head, prune_periodically, settings_push, trust_loop,
 };
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::hosting::{GitHost, Host};
@@ -1126,7 +1137,9 @@ impl Drop for DevelopmentTask {
 /// each stored membership or collaborator delivery to the envoy's path, where `serve` ends the
 /// sessions of a removal and drops RepoRole entries, and the settings-push hook, given each stored
 /// `push` delivery of a project, where `serve` marks the project's trust loop for a re-read when
-/// the push moved its settings location ([`settings_pushes`]).
+/// the push moved its settings location ([`settings_pushes`]), and the echo linking hook,
+/// awaited for each routed delivery before its append, where `serve` links the delivery to the
+/// user action record of the write it echoes ([`EchoLinks::hook`]).
 #[derive(Default)]
 pub struct IngestHooks {
     /// The delivery relay.
@@ -1139,6 +1152,8 @@ pub struct IngestHooks {
     pub membership_changes: Option<MembershipChanged>,
     /// The settings-push hook.
     pub settings_pushes: Option<HandOff>,
+    /// The echo linking hook.
+    pub echo_links: Option<EchoLinksHook>,
 }
 
 /// The host task over a store still opening: it races `open` against the queue's close. When
@@ -1218,12 +1233,13 @@ pub async fn host<S: WatchLog + 'static>(
         authorisation_revoked: None,
         membership_changes: None,
         settings_pushes: None,
+        echo_links: None,
     };
     host_hooked(store, senders, deliveries, api, retention, hooks, report).await
 }
 
-/// [`host`] with `hooks`: the relay, the installation, revocation and membership hooks its
-/// ingest awaits, and the settings-push hook.
+/// [`host`] with `hooks`: the relay, the installation, revocation, membership and echo linking
+/// hooks its ingest awaits, and the settings-push hook.
 async fn host_hooked<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: ProjectSenders,
@@ -1239,6 +1255,7 @@ async fn host_hooked<S: WatchLog + 'static>(
         authorisation_revoked,
         membership_changes,
         settings_pushes,
+        echo_links,
     } = hooks;
     let hand_off = relay.as_ref().map(DeliveryRelay::hand_off);
     let report = Arc::new(marking(report, relay));
@@ -1282,6 +1299,9 @@ async fn host_hooked<S: WatchLog + 'static>(
     }
     if let Some(hook) = settings_pushes {
         ingest = ingest.with_settings_pushes(hook);
+    }
+    if let Some(hook) = echo_links {
+        ingest = ingest.with_echo_links(hook);
     }
     let result = drain(
         &ingest,
@@ -1486,6 +1506,99 @@ pub fn github_login(
     }))
 }
 
+/// The start-up warning web sign-in gives on `config`'s public origin:
+/// [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
+/// when `providers` holds a github or an oidc entry, through which browsers sign in, and `None`
+/// otherwise.
+#[must_use]
+pub fn web_sign_in_warning(config: &PlaneConfig) -> Option<String> {
+    let signs_in = config.providers.values().any(|provider| {
+        matches!(
+            provider.kind,
+            ProviderKind::GitHub(_) | ProviderKind::Oidc(_)
+        )
+    });
+    if signs_in {
+        config.installation.insecure_origin_warning()
+    } else {
+        None
+    }
+}
+
+/// What the oidc login providers of `config` reach their issuers with, or `None` when no
+/// provider is of kind oidc: one issuer client, and the client secret of each provider whose
+/// `client_secret` names an entry that `store` holds, read on `queue`'s pool. A provider whose
+/// entry is missing, empty, not UTF-8 or unreadable is left without one, so it is not served,
+/// with one warning line naming `providers.<id>.client_secret`; a provider with no
+/// `client_secret` is a public client. When the issuer client cannot be built, one warning line
+/// says so and no oidc provider is served. It sends no request to an issuer.
+pub async fn oidc_login(
+    config: &PlaneConfig,
+    store: &PgSecretStore,
+    queue: &PgJobQueue,
+) -> Option<OidcLogin> {
+    let oidc: Vec<_> = config
+        .providers
+        .iter()
+        .filter_map(|(id, provider)| match &provider.kind {
+            ProviderKind::Oidc(settings) => Some((id, settings)),
+            _ => None,
+        })
+        .collect();
+    if oidc.is_empty() {
+        return None;
+    }
+    let http = match IssuerHttp::new() {
+        Ok(http) => http,
+        Err(error) => {
+            tracing::warn!(
+                "the oidc issuer client cannot be built, so no oidc provider is served: {}",
+                chain(&error)
+            );
+            return None;
+        }
+    };
+    let mut login = OidcLogin::new(http);
+    for (id, settings) in oidc {
+        let Some(secret) = &settings.client_secret else {
+            continue;
+        };
+        let read = match PgTx::begin(queue.pool()).await {
+            Ok(tx) => {
+                let read = store.read(&tx, secret).await.map_err(|error| chain(&error));
+                // Read only: a failed rollback closes the connection, and nothing is lost.
+                let _ = tx.rollback().await;
+                read
+            }
+            Err(error) => Err(chain(&error)),
+        };
+        let value = match read {
+            Ok(Some(entry)) if !entry.value.expose().is_empty() => {
+                String::from_utf8(entry.value.expose().to_vec()).map_err(|_| "it is not UTF-8")
+            }
+            Ok(Some(_)) => Err("its entry is empty"),
+            Ok(None) => Err("its entry is missing"),
+            Err(error) => {
+                tracing::warn!(
+                    "providers.{id}.client_secret cannot be read, so provider {id} is not served: {error}",
+                    id = id.0
+                );
+                continue;
+            }
+        };
+        match value {
+            Ok(value) => login = login.with_secret(id.clone(), ClientSecret::new(value)),
+            Err(why) => {
+                tracing::warn!(
+                    "providers.{id}.client_secret cannot be used, so provider {id} is not served: {why}",
+                    id = id.0
+                );
+            }
+        }
+    }
+    Some(login)
+}
+
 /// The Control API's services over `queue`'s pool: [`observe_service`]; the `ControlService`
 /// over the same queue, failing released jobs under the executor's default retry settings,
 /// granting and renewing a console session's leases for [`control::session_lease`], and naming
@@ -1661,6 +1774,25 @@ fn membership_changes(
     let pool = plane::open_pool(database)?;
     let served = config.projects.iter().flat_map(code_repositories);
     Ok(Some(MembershipChanges::new(served).hook(pool)))
+}
+
+/// The ingest hook that links each routed delivery to the user action record of the write it
+/// echoes, with `apps.sign-in.id`, on a pool of its own over `database` that connects when the
+/// hook first runs; `None` without `apps.sign-in`, through which the plane makes no writes as a
+/// person.
+///
+/// # Errors
+///
+/// [`ServeError::Start`] when the pool settings are not valid.
+fn echo_links(
+    config: &PlaneConfig,
+    database: &plane::Config,
+) -> Result<Option<EchoLinksHook>, ServeError> {
+    let Some(app) = config.apps.get(&AppRole::SignIn) else {
+        return Ok(None);
+    };
+    let pool = plane::open_pool(database)?;
+    Ok(Some(EchoLinks::new(pool, app.id).hook()))
 }
 
 /// Where the sign-in App's client secret is kept, and the client it completes: what the edge's
@@ -3055,6 +3187,7 @@ async fn serve_plane(
     ));
     let authorisation_revoked = authorisation_revoked(&config, &secret_store, &database)?;
     let membership_changes = membership_changes(&config, &database)?;
+    let echo_links = echo_links(&config, &database)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
@@ -3106,9 +3239,7 @@ async fn serve_plane(
     if let Some(warning) = config.installation.webhook_warning() {
         tracing::warn!("{warning}");
     }
-    if github.is_some()
-        && let Some(warning) = config.installation.insecure_origin_warning()
-    {
+    if let Some(warning) = web_sign_in_warning(&config) {
         tracing::warn!("{warning}");
     }
     if let Some(log) = &log {
@@ -3377,6 +3508,7 @@ async fn serve_plane(
         let providers = config.providers.clone();
         let installation = config.installation.clone();
         let sign_in = SignInSecret::of(&config);
+        let oidc_config = config.clone();
         async move {
             let queue = open_reads.await;
             let code_client = match &github {
@@ -3391,9 +3523,20 @@ async fn serve_plane(
                 )),
                 _ => None,
             };
+            let oidc = oidc_login(&oidc_config, &secret_store, &queue).await;
             let github = github.map(|github| github.on(&queue));
             let reads_queue = queue.clone();
-            let mut services = api_services(queue, admission, git, filers, &providers, github);
+            let mut services =
+                api_services(queue, admission, git, filers, &providers, github.clone());
+            if let Some(oidc) = oidc {
+                services.auth = AuthServiceImpl::serving_oidc(
+                    reads_queue.pool().clone(),
+                    &providers,
+                    github,
+                    oidc,
+                    system_clock(),
+                );
+            }
             if let Some(links) = links {
                 services.auth = services.auth.with_links(links);
             }
@@ -3423,6 +3566,7 @@ async fn serve_plane(
             authorisation_revoked,
             membership_changes,
             settings_pushes: Some(location_pushes(&marks, &reruns)),
+            echo_links,
         },
         write_report,
     ));

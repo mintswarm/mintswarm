@@ -1,13 +1,13 @@
-//! Device logins, in `device_logins`: one device-flow login of a github login provider in
-//! progress, until it is granted, refused or expires. `BeginLogin`, the HTTP edge's web device
+//! Device logins, in `device_logins`: one device-flow login of a login provider in progress,
+//! until it is granted, refused or expires. `BeginLogin`, the HTTP edge's web device
 //! fallback and `BeginLink` start one. The web device fallback's and `BeginLink`'s device login is
 //! paired with a pre-session whose key hash is its handle hash, and the pre-session sweep
 //! deletes it together with that pre-session.
 //!
 //! A device login is found by the SHA-256 of the handle its client polls with, which is never
-//! stored. GitHub's device code is held only sealed, with the nonce it was sealed under; the key
+//! stored. The issuer's device code is held only sealed, with the nonce it was sealed under; the key
 //! is derived from the handle, so the row alone never reveals the code. [`claim_poll`] takes the
-//! next poll in one statement, so of two concurrent polls only one goes to GitHub, and
+//! next poll in one statement, so of two concurrent polls only one goes to the issuer, and
 //! [`consume`] deletes the row and returns it in one statement, so of two concurrent consumes
 //! only one finds it.
 //!
@@ -35,21 +35,21 @@ pub const NONCE_LEN: usize = 24;
 pub struct DeviceLogin {
     /// The SHA-256 of the handle the client polls with.
     pub handle_hash: TokenHash,
-    /// The github login provider the login goes through.
+    /// The login provider the login goes through.
     pub provider: ProviderId,
     /// The client kind, as its auth.v1 `ClientKind` value name.
     pub client_kind: ClientKindName,
     /// The requesting host; absent when the login named none.
     pub host: Option<String>,
-    /// GitHub's device code, sealed under a key derived from the handle.
+    /// The issuer's device code, sealed under a key derived from the handle.
     pub sealed_code: Vec<u8>,
     /// The nonce the device code was sealed under.
     pub nonce: [u8; NONCE_LEN],
-    /// The least time between two polls to GitHub.
+    /// The least time between two polls to the issuer.
     pub interval: Duration,
-    /// The earliest time of the next poll to GitHub.
+    /// The earliest time of the next poll to the issuer.
     pub next_poll_at: SystemTime,
-    /// When GitHub's device code expires.
+    /// When the issuer's device code expires.
     pub expires_at: SystemTime,
     pub created_at: SystemTime,
     /// What the person enters at GitHub, kept for a web device login only.

@@ -3075,7 +3075,7 @@ terms:
       A watch event that reflects a write the plane made, and names that write's action id in
       its action reference.
     kind: "project"
-    see: ["action record", "Control API"]
+    see: ["user action record", "Control API"]
     refs: ["docs/architecture/control-api.md#the-watch-stream"]
     symbols: ["ActionRef"]
 
@@ -3747,8 +3747,8 @@ terms:
   - term: "user action record"
     definition: >-
       The plane's audit and correlation row for one GitHub write it makes as a person through
-      their GitHub link, with the identity, session, GitHub user, action kind, target, outcome
-      and the matched webhook echo.
+      their GitHub link, with the identity, session, project, GitHub user, action kind, target,
+      value, outcome and the matched webhook echo.
     kind: "project"
     see: ["GitHub link"]
     not: ["action record"]
@@ -4768,3 +4768,41 @@ terms:
     kind: "domain"
     see: ["device flow", "login provider", "pre-session"]
     refs: ["https://www.rfc-editor.org/rfc/rfc8252#section-7.3", "docs/architecture/authentication.md#messages"]
+
+  - term: "echo linking"
+    definition: >-
+      Matching a verified webhook delivery to the user action record of the write it reflects,
+      within the delivery's project: by the GitHub object id for created comments, approvals and
+      reviews, or by their still-started record within a time window; by comment, GitHub user
+      and time window for comment edits; and by item, action kind, value, GitHub user and time
+      window for labels and fields. Each record is claimed by one delivery, whose claim sets the
+      record's echo delivery id; every link sets the watch event's action reference.
+    kind: "project"
+    see: ["echo", "user action record"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "admin window"
+    definition: >-
+      The span during which a mintswarm session may perform admin-level actions, opened by a
+      fresh sign-in or a host confirmation, lasting 2 hours by default and reset by each admin
+      action, after GitHub's sudo mode.
+    kind: "project"
+    see: ["mintswarm session", "fresh sign-in", "host confirmation"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "fresh sign-in"
+    definition: >-
+      A new authorisation by the same account, with the session's provider or its GitHub link,
+      that opens the calling session's admin window without creating a session.
+    kind: "project"
+    see: ["admin window", "GitHub link", "login provider"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "plane administration action"
+    definition: >-
+      An action on the plane's own records that only its administrators may perform: accepting
+      owners, runner registration tokens, static login tokens, revoking another person's
+      session, and the other settings that are plane records.
+    kind: "project"
+    see: ["bootstrap operator", "config repository", "admin window"]
+    refs: ["docs/architecture/authentication.md"]
