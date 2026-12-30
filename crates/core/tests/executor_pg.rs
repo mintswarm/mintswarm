@@ -1442,6 +1442,8 @@ fn plane_fact(to: &str) -> Export {
                 provenance,
                 from: "ready".to_owned(),
                 to: to.to_owned(),
+                cause: None,
+                delivery: None,
             },
         })
     })
