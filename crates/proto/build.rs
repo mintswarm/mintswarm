@@ -117,6 +117,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             ".mintswarm.watch.v1.WatchEvent.body",
             "#[allow(clippy::large_enum_variant)]",
         )
+        // One answer per poll, so the finished case's `Session` stays unboxed
+        // beside the empty `DevicePending`.
+        .enum_attribute(
+            ".mintswarm.auth.v1.PollFreshSignInResponse.result",
+            "#[allow(clippy::large_enum_variant)]",
+        )
         .compile_fds_with_config(fds, config)?;
     Ok(())
 }

@@ -1,7 +1,8 @@
 //! The action endpoint table, design #634 §9 input 6 and §12: for each `ActionKind`, the
 //! permissions its GitHub endpoint needs, the least repository role it is offered to, whether
 //! that endpoint accepts a user token (R11), and whether a person is ever offered the action
-//! (N2).
+//! (N2). The plane administration values of §10.1 (`AcceptOwners`, `RunnerRegistrationToken`,
+//! `LoginToken`, `RevokeAnySession` and `PlaneSettings`) call no GitHub endpoint and have no row.
 //!
 //! The rows name the `permissions()` functions of the `crates/github` operation families and
 //! never spell out a permission, so each permission set has one source. The roles are GitHub's
@@ -38,13 +39,19 @@ const fn offered(permissions: fn() -> Permissions, role: RepoRole, user_token: b
     }
 }
 
-/// The row of `kind`, or `None` for `Unspecified`, which is never sent.
+/// The row of `kind`, or `None` for `Unspecified`, which is never sent, and for the plane
+/// administration values of §10.1, which call no GitHub endpoint.
 ///
-/// The match has one arm per value and no wildcard, so a new `ActionKind` value does not
-/// compile until it has a row.
+/// The match names every value and has no wildcard, so a new `ActionKind` value does not
+/// compile until it has a row or joins the `None` arm.
 pub fn endpoint(kind: ActionKind) -> Option<Endpoint> {
     match kind {
-        ActionKind::Unspecified => None,
+        ActionKind::Unspecified
+        | ActionKind::AcceptOwners
+        | ActionKind::RunnerRegistrationToken
+        | ActionKind::LoginToken
+        | ActionKind::RevokeAnySession
+        | ActionKind::PlaneSettings => None,
         ActionKind::Comment
         | ActionKind::ApproveDesign
         | ActionKind::ApprovePlan
