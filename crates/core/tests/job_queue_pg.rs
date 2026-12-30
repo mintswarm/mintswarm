@@ -2707,6 +2707,15 @@ const PRE_SESSION_PROVIDER_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113121_pre_session_provider.up.sql");
 const PRE_SESSION_PROVIDER_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113121_pre_session_provider.down.sql");
+/// The migration that adds a loopback redirect's redirect URI to the pre-sessions.
+const OIDC_LOGIN_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229210114_oidc_login.up.sql");
+const OIDC_LOGIN_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229210114_oidc_login.down.sql");
+const ADMIN_WINDOW_OPENER_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261230041118_admin_window_opener.up.sql");
+const ADMIN_WINDOW_OPENER_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261230041118_admin_window_opener.down.sql");
 /// The migration that adds the item rules of permission requests.
 const ITEM_RULES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
@@ -2778,6 +2787,26 @@ const PULL_ESCALATIONS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.up.sql");
 const PULL_ESCALATIONS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261229010411_pull_escalations.down.sql");
+/// The migration that adds the field-id cache.
+const FIELD_IDS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229022816_field_ids.up.sql");
+const FIELD_IDS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229022816_field_ids.down.sql");
+/// The migration that gives drafts a revision and the plane its highest issued revision.
+const DRAFT_REVISION_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229063854_item_draft_revision.up.sql");
+const DRAFT_REVISION_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229063854_item_draft_revision.down.sql");
+/// The migration that adds the plane's facts table and its head row.
+const FACTS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229080711_facts.up.sql");
+const FACTS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229080711_facts.down.sql");
+/// The migration that adds the user action records' echo linking columns and indexes.
+const USER_ACTION_ECHOES_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229195848_user_action_echoes.up.sql");
+const USER_ACTION_ECHOES_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229195848_user_action_echoes.down.sql");
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2874,6 +2903,27 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        ADMIN_WINDOW_OPENER_DOWN,
+        "the admin window opener's down migration",
+    )
+    .await;
+    run_migration(&admin, OIDC_LOGIN_DOWN, "the oidc login's down migration").await;
+    run_migration(
+        &admin,
+        USER_ACTION_ECHOES_DOWN,
+        "the user action echoes' down migration",
+    )
+    .await;
+    run_migration(&admin, FACTS_DOWN, "the facts' down migration").await;
+    run_migration(
+        &admin,
+        DRAFT_REVISION_DOWN,
+        "the draft revision's down migration",
+    )
+    .await;
+    run_migration(&admin, FIELD_IDS_DOWN, "the field ids' down migration").await;
     run_migration(
         &admin,
         PULL_ESCALATIONS_DOWN,
@@ -3250,6 +3300,27 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         PULL_ESCALATIONS_UP,
         "the pull request escalations' up migration",
+    )
+    .await;
+    run_migration(&admin, FIELD_IDS_UP, "the field ids' up migration").await;
+    run_migration(
+        &admin,
+        DRAFT_REVISION_UP,
+        "the draft revision's up migration",
+    )
+    .await;
+    run_migration(&admin, FACTS_UP, "the facts' up migration").await;
+    run_migration(
+        &admin,
+        USER_ACTION_ECHOES_UP,
+        "the user action echoes' up migration",
+    )
+    .await;
+    run_migration(&admin, OIDC_LOGIN_UP, "the oidc login's up migration").await;
+    run_migration(
+        &admin,
+        ADMIN_WINDOW_OPENER_UP,
+        "the admin window opener's up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);
@@ -3827,6 +3898,13 @@ async fn schema_ready_needs_the_ticket_drafts_table() {
 async fn schema_ready_needs_the_reply_tables() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
+    // The draft revision is a column of the drafts, so it goes first and comes back last.
+    run_migration(
+        &admin,
+        DRAFT_REVISION_DOWN,
+        "the draft revision's down migration",
+    )
+    .await;
     run_migration(
         &admin,
         REPLY_TABLES_DOWN,
@@ -3838,10 +3916,87 @@ async fn schema_ready_needs_the_reply_tables() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, REPLY_TABLES_UP, "the reply tables' up migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        DRAFT_REVISION_UP,
+        "the draft revision's up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await
         .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_draft_revision() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(
+            &admin,
+            DRAFT_REVISION_DOWN,
+            "the draft revision's down migration",
+        )
+        .await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(
+            &admin,
+            DRAFT_REVISION_UP,
+            "the draft revision's up migration",
+        )
+        .await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
+}
+
+/// The draft revision's up migration deletes the drafts written before it, which no served call
+/// wrote, and starts the plane's highest issued revision as NULL.
+#[tokio::test]
+async fn the_draft_revision_migration_deletes_the_old_drafts_and_starts_the_revision_empty() {
+    let (_db, _queue, admin) = setup().await;
+    run_migration(
+        &admin,
+        DRAFT_REVISION_DOWN,
+        "the draft revision's down migration",
+    )
+    .await;
+    admin
+        .execute(
+            "INSERT INTO mintswarm.item_drafts (project_id, issue, identity, reply, updated_at) \
+             VALUES ($1, 7, 'session:x', '{}'::jsonb, now())",
+            &[&PROJECT],
+        )
+        .await
+        .expect("a draft is stored without a revision");
+    run_migration(
+        &admin,
+        DRAFT_REVISION_UP,
+        "the draft revision's up migration",
+    )
+    .await;
+    let drafts: i64 = admin
+        .query_one("SELECT count(*) FROM mintswarm.item_drafts", &[])
+        .await
+        .expect("the drafts read")
+        .get(0);
+    assert_eq!(drafts, 0, "the up migration deletes the old drafts");
+    let rows = admin
+        .query("SELECT latest FROM mintswarm.item_draft_revision", &[])
+        .await
+        .expect("the high-water row reads");
+    assert_eq!(rows.len(), 1, "the high-water table holds one row");
+    assert_eq!(rows[0].get::<_, Option<uuid::Uuid>>(0), None);
 }
 
 #[tokio::test]
@@ -3925,6 +4080,52 @@ async fn schema_ready_needs_the_pre_session_provider() {
 }
 
 #[tokio::test]
+async fn schema_ready_needs_the_oidc_login() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(&admin, OIDC_LOGIN_DOWN, "the oidc login's down migration").await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(&admin, OIDC_LOGIN_UP, "the oidc login's up migration").await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_admin_window_opener() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(
+            &admin,
+            ADMIN_WINDOW_OPENER_DOWN,
+            "the admin window opener's down migration",
+        )
+        .await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(
+            &admin,
+            ADMIN_WINDOW_OPENER_UP,
+            "the admin window opener's up migration",
+        )
+        .await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
+}
+
+#[tokio::test]
 async fn schema_ready_needs_the_item_rules_table() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
@@ -3993,6 +4194,48 @@ async fn schema_ready_needs_the_trust_permissions_table() {
 }
 
 #[tokio::test]
+async fn schema_ready_needs_the_facts_tables() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, FACTS_DOWN, "the facts' down migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, FACTS_UP, "the facts' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_user_action_echo_columns() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        USER_ACTION_ECHOES_DOWN,
+        "the user action echoes' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        USER_ACTION_ECHOES_UP,
+        "the user action echoes' up migration",
+    )
+    .await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
 async fn schema_ready_needs_the_item_sources_table() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
@@ -4007,6 +4250,22 @@ async fn schema_ready_needs_the_item_sources_table() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, ITEM_SOURCES_UP, "the item sources' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_field_ids_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, FIELD_IDS_DOWN, "the field ids' down migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, FIELD_IDS_UP, "the field ids' up migration").await;
     queue
         .schema_ready()
         .await

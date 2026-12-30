@@ -142,3 +142,13 @@ pub mod user_token {
     /// The person behind a user token, from `GET /user`.
     pub const USER: &str = include_str!("../tests/fixtures/user-token/user.json");
 }
+
+/// Manifest conversion answers, shaped after GitHub's documented response, under
+/// `tests/fixtures/app-manifests/`. Their `pem` is placeholder text, not a key.
+pub mod app_manifests {
+    /// A created App with its webhook secret.
+    pub const CONVERSION: &str = include_str!("../tests/fixtures/app-manifests/conversion.json");
+    /// A created App whose `webhook_secret` is `null`.
+    pub const CONVERSION_NO_WEBHOOK_SECRET: &str =
+        include_str!("../tests/fixtures/app-manifests/conversion-no-webhook-secret.json");
+}

@@ -15,7 +15,6 @@ use mintswarm_domain::facts::catalogue::{LinkKind, LinkOp, ProvenanceKind, Prove
 use mintswarm_domain::tracker::IssueType;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_rules::exit;
-use mintswarm_runner::journal;
 use mintswarm_runner::tool::related;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -183,9 +182,9 @@ impl Setup {
         if !self.journal.exists() {
             return Vec::new();
         }
-        journal::read(&self.journal)
+        mintswarm_proto::otlp::journal::read(&self.journal)
             .unwrap()
-            .flat_map(|day| day.unwrap().facts)
+            .flat_map(|day| day.unwrap().into_facts())
             .collect()
     }
 }

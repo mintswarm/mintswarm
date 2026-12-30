@@ -8095,6 +8095,11 @@ def test_message_templates(tmp: Path):
               in_order(seen, f"may {named} have", cap["recommendation"]["reason"], "Cap: 3 review rounds", "Last round: 4",
                        cap["url"], "1 major, 1 nit", cap["reason"]), seen)  # fmt: skip
         check(f"rust: review-cap of {named} folds the findings", "F1" not in seen and any("F1" in b and "F2" in b for b in blocks.values()), seen)  # fmt: skip
+        if kind == "code":
+            check(f"rust: review-cap of {named} lists no steer", "`steer`" not in seen, seen)
+        else:
+            check(f"rust: review-cap of {named} lists continue, accept and steer",
+                  all(f"`{a}`" in seen for a in ("continue", "accept", "steer")), seen)  # fmt: skip
     text = message_text(tmp, "review-cap", {"findings": [], "counts": [], "recommendation": None, "reason": None})
     check("rust: review-cap without findings says none and has no fold", "last round: none" in text
           and "<details>" not in text and "Recommended" not in text, text)  # fmt: skip

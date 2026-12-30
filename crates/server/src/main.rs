@@ -26,6 +26,8 @@ use mintswarm_server::check;
 use mintswarm_server::check_run;
 use mintswarm_server::cla;
 use mintswarm_server::comment;
+use mintswarm_server::confirm;
+use mintswarm_server::facts_import;
 use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::login_tokens;
@@ -37,6 +39,7 @@ use mintswarm_server::review;
 use mintswarm_server::secret;
 use mintswarm_server::serve::{self, ServeSettings};
 use mintswarm_server::setup;
+use mintswarm_server::setup_apps;
 use mintswarm_server::setup_landing;
 use mintswarm_server::setup_memories;
 use mintswarm_server::state_sync;
@@ -141,9 +144,20 @@ enum Command {
     /// Move the plane's CLA records between its database and the files `tool cla check` reads
     /// and prints
     Cla(ClaArgs),
+    /// Work on the plane's facts table
+    Facts(FactsArgs),
     /// Create, revoke, remove or list the static login tokens of the plane's token login
     /// providers
     LoginTokens(LoginTokensArgs),
+    /// Confirm an administration action on the plane's host with the one-time code CODE that
+    /// `BeginHostConfirm` gave: print the code's session's identity, provider, client kind, host,
+    /// creation time and purpose, ask for `yes`, and only then use the code and open the
+    /// session's admin window for that purpose alone, opened by `host_confirmation`, in one
+    /// transaction. Exit 0 when confirmed, 2 for a bad argument, settings that do not load or a
+    /// runtime that cannot start, 1 for an unknown, used or expired code, a purpose that is not a
+    /// plane administration action, a session or identity that is gone, a declined prompt or a
+    /// database failure
+    Confirm(ConfirmArgs),
     /// Run one of the plane's jobs or built-ins for one subject, as the plane runs it
     Tool(ToolArgs),
     /// Apply the msw-state rule once to each issue given: plan each issue's pair on the plane's
@@ -167,6 +181,46 @@ enum Command {
     Approvals(ApprovalsArgs),
     /// Work on the SecretStore's entries
     Secret(SecretArgs),
+    /// Set up the installation's own GitHub Apps
+    Setup(HostSetupArgs),
+}
+
+/// The `setup` options.
+#[derive(Debug, Args)]
+struct HostSetupArgs {
+    #[command(subcommand)]
+    action: HostSetupAction,
+}
+
+/// The `setup` subcommands.
+#[derive(Debug, Subcommand)]
+enum HostSetupAction {
+    /// Create the installation's sign-in App through GitHub's manifest flow: check that the
+    /// SecretStore opens, apply the migrations and probe the store's writes, serve a page that
+    /// posts the manifest (also written to setup-apps-page.html beside the settings file), take
+    /// the code from GitHub's redirect or pasted at the prompt, convert it once, store the App's
+    /// private key, client secret and webhook secret in the SecretStore, add apps.sign-in with
+    /// only their references to the settings file, and walk through turning on Device Flow until
+    /// a device-code request succeeds. With apps.sign-in already set it only runs that check.
+    /// Exit 0 when done, 2 for a refusal before anything is created, 1 after
+    Apps(SetupAppsArgs),
+}
+
+/// The `setup apps` options.
+#[derive(Debug, Args)]
+struct SetupAppsArgs {
+    /// The plane's settings file, which gains apps.sign-in
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    /// The installation's base name, such as mintswarm-acme, which the App names are built from
+    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    base_name: String,
+    /// The organisation that owns the App; without it, the signed-in person does
+    #[arg(long, value_name = "ORG")]
+    owner: Option<String>,
+    /// Where the page that posts the manifest listens
+    #[arg(long, value_name = "ADDR", default_value = setup_apps::DEFAULT_PAGE_LISTEN)]
+    page_listen: SocketAddr,
 }
 
 /// The `secret` options.
@@ -524,6 +578,46 @@ struct LoginTokensNameArgs {
 #[derive(Debug, Args)]
 struct LoginTokensListArgs {
     /// The plane's settings file, whose database is used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+}
+
+/// The `confirm` options.
+#[derive(Debug, Args)]
+struct ConfirmArgs {
+    /// The one-time code `BeginHostConfirm` gave
+    #[arg(value_name = "CODE", value_parser = NonEmptyStringValueParser::new())]
+    code: String,
+    /// The plane's settings file, whose database is used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+}
+
+/// The `facts` options.
+#[derive(Debug, Args)]
+struct FactsArgs {
+    #[command(subcommand)]
+    action: FactsAction,
+}
+
+/// The `facts` subcommands.
+#[derive(Debug, Subcommand)]
+enum FactsAction {
+    /// Load the fact journal's day files into the facts table, oldest day first and each day in
+    /// line order, storing each exact copy once; print one line per skipped line and then the
+    /// count of records stored, already there and skipped: exit 0 when imported, skipped lines
+    /// included, 2 for settings that do not load, 1 for a journal that cannot be read or a
+    /// database failure
+    Import(FactsImportArgs),
+}
+
+/// The `facts import` options.
+#[derive(Debug, Args)]
+struct FactsImportArgs {
+    /// The fact journal's directory, holding its `<YYYY-MM-DD>.jsonl` day files
+    #[arg(long, value_name = "DIR")]
+    journal: PathBuf,
+    /// The plane's settings file, of which the database is used
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
 }
@@ -1397,6 +1491,9 @@ fn main() -> ExitCode {
             action: SecretAction::Set(args),
         }) => run_secret_set(args),
         Command::Serve(args) => exit_code("serve", run_serve(&args)),
+        Command::Setup(HostSetupArgs {
+            action: HostSetupAction::Apps(args),
+        }) => run_setup_apps(args),
         Command::Migrate(args) => run_migrate(args),
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
         Command::Check(args) => run_check(args),
@@ -1438,7 +1535,11 @@ fn main() -> ExitCode {
         }) => run_project_setup_landing(args),
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
         Command::Cla(ClaArgs { action }) => run_cla(action),
+        Command::Facts(FactsArgs {
+            action: FactsAction::Import(args),
+        }) => run_facts_import(args),
         Command::LoginTokens(LoginTokensArgs { action }) => run_login_tokens(action),
+        Command::Confirm(args) => run_confirm(&args),
         Command::Tool(ToolArgs {
             action: ToolAction::FileTickets(args),
         }) => run_file_tickets(args),
@@ -1604,6 +1705,32 @@ fn run_cla(action: ClaAction) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Runs `facts import` on the database of the settings at `--config`: exit 0 when imported,
+/// with its report on stdout, or one line on stderr and exit 2 for settings that do not load or a
+/// runtime that cannot start, 1 for anything else.
+fn run_facts_import(args: FactsImportArgs) -> ExitCode {
+    let database = match load_config(&args.config)
+        .and_then(|config| Ok(plane::database_config(&config.database)?))
+    {
+        Ok(database) => database,
+        Err(error) => {
+            eprintln!("mintswarm-server facts import: {error}");
+            return ExitCode::from(facts_import::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server facts import: cannot start the runtime");
+        return ExitCode::from(facts_import::REFUSED);
+    };
+    let code = runtime.block_on(facts_import::run(
+        &args.journal,
+        &database,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
+    ExitCode::from(code)
+}
+
 /// Runs `secret set` with the settings at `args.config` and the process's key-store
 /// environment: exit 0, 1 or 2 as the subcommand's help says.
 fn run_secret_set(args: SecretSetArgs) -> ExitCode {
@@ -1632,6 +1759,73 @@ fn run_secret_set(args: SecretSetArgs) -> ExitCode {
         &config.secret_store,
         &Tools::default(),
         KeyStoreEnv::from_process(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `setup apps` on the settings at `--config`, with stdin, stdout and stderr: exit 0 when
+/// done, 2 for a refusal before anything is created, 1 after.
+fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server setup apps: cannot start the runtime");
+        return ExitCode::from(setup_apps::REFUSED);
+    };
+    let request = setup_apps::Request {
+        config: args.config,
+        base_name: args.base_name,
+        owner: args.owner,
+        page_listen: args.page_listen,
+    };
+    let host = setup_apps::HostEnv {
+        lookup: |name: &str| std::env::var_os(name),
+        tools: &Tools::default(),
+        env: KeyStoreEnv::from_process(),
+    };
+    let code = runtime.block_on(async {
+        // Watched before the run starts, so a SIGINT or SIGTERM drops the run, and with it the
+        // page file, instead of killing the process.
+        let Ok(mut stop) = Stop::watch() else {
+            eprintln!("mintswarm-server setup apps: cannot watch the signals; no App was created");
+            return setup_apps::REFUSED;
+        };
+        setup_apps::run(
+            &request,
+            host,
+            std::io::stdin(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            stop.next(),
+        )
+        .await
+    });
+    // The stdin thread may still wait on a line; it ends with the process.
+    runtime.shutdown_timeout(RUNTIME_STOP);
+    ExitCode::from(code)
+}
+
+/// Runs `confirm` on the database of the settings at `--config`: exit 0 when confirmed, or one
+/// line on stderr and exit 2 for a refusal before the database is reached, 1 for anything else.
+fn run_confirm(args: &ConfirmArgs) -> ExitCode {
+    let loaded =
+        load_config(&args.config).and_then(|config| Ok(plane::database_config(&config.database)?));
+    let database = match loaded {
+        Ok(database) => database,
+        Err(error) => {
+            eprintln!("mintswarm-server confirm: {error}");
+            return ExitCode::from(confirm::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server confirm: cannot start the runtime");
+        return ExitCode::from(confirm::REFUSED);
+    };
+    let code = runtime.block_on(confirm::run(
+        &args.code,
+        &database,
+        &SystemTime::now,
+        &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),
     ));
@@ -2400,8 +2594,8 @@ fn stopped_line(stopped: Stopped, deadline: u64) -> String {
     format!("mintswarm-server webhooks: stopped; {how}; every queued delivery was handled")
 }
 
-/// The signals that stop `webhooks` or `serve`, watched from before either listens, so a stop
-/// always takes the subcommand's graceful path instead of killing it outright.
+/// The signals that stop `webhooks`, `serve` or `setup apps`, watched before any of them listens,
+/// so a stop always takes the subcommand's graceful path instead of killing it outright.
 struct Stop {
     interrupt: Signal,
     terminate: Signal,

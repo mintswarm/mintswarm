@@ -84,9 +84,16 @@ It keeps no state.
 With --dry-run, assign prints the approvers and release the logins it would
 remove, one per line, and nothing is changed on GitHub.
 
-Exits 0 on success or a no-op; 1 when git or a request fails or GitHub does
-not do what was asked; 2 on bad arguments, CODEOWNERS, paths or logins, or
-when nobody is left to assign. Standard library only.
+Every message is the tool's own: a failed git or gh call is named with its exit
+status only (gh-errors.py, loaded by path without writing bytecode), a reply
+that is not JSON with the line and column, and an operating-system error with a
+fixed phrase; gh's stderr is read only for a 404, never printed. An unexpected
+exception prints one line naming its class.
+
+Exits 0 on success or a no-op; 1 when git or a request fails, GitHub does not
+do what was asked or an unexpected exception occurs; 2 on bad arguments,
+CODEOWNERS, paths or logins, when nobody is left to assign, or when
+gh-errors.py cannot be loaded. Standard library only.
 """
 
 import argparse
@@ -110,8 +117,38 @@ REASONS = ("plan", "needs_input", "pr", "external_steps")
 SLUG = re.compile(r"[A-Za-z0-9-]+")
 
 
+def load_gh_errors():
+    """gh-errors.py from beside this script, loaded by path without writing bytecode.
+
+    Run as a script, a failure prints a fixed line and exits 2; imported by another tool, it raises
+    ImportError."""
+    written = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to gh-errors.py or errors.py
+    try:
+        spec = importlib.util.spec_from_file_location("msw_github_errors", HERE / "gh-errors.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        if __name__ == "__main__":
+            print("assign-approvers.py: cannot load gh-errors.py", file=sys.stderr)
+            sys.exit(2)
+        raise ImportError("cannot load gh-errors.py") from exc
+    finally:
+        sys.dont_write_bytecode = written
+    return module
+
+
+G = load_gh_errors()
+DomainError = G.DomainError
+run = G.run
+
+
 class UsageError(Exception):
     pass
+
+
+class Failure(DomainError):
+    """A failure in the tool's own words."""
 
 
 @functools.lru_cache(maxsize=None)
@@ -119,27 +156,24 @@ def bee_slug() -> str:
     """The bee's slug from its config, read at the first comparison that needs it, never at import."""
     path = Path(os.environ.get("MSW_APP_CONFIG") or Path.home() / ".config" / "mintswarm" / "bee-app.json")
     try:
-        config = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        raise RuntimeError(f"cannot read the bee's config {path}: {exc} (see README.md, Roles)") from exc
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Failure(f"cannot read the bee's config {path}: {G.read_phrase(exc)} (see README.md, Roles)") from None
+    try:
+        config = json.loads(text)
+    except json.JSONDecodeError as exc:
+        line, column = G.decode_position(exc)
+        raise Failure(
+            f"the bee's config {path} is not valid JSON (line {line}, column {column}) (see README.md, Roles)"
+        ) from None
     slug = config.get("slug") if isinstance(config, dict) else None
     if not isinstance(slug, str) or not SLUG.fullmatch(slug):
-        raise RuntimeError(f"the bee's config {path} has no usable slug ({slug!r}; see README.md, Roles)")
+        raise Failure(f"the bee's config {path} has no usable slug ({slug!r}; see README.md, Roles)")
     return slug
 
 
 def bee_login() -> str:
     return f"{bee_slug()}[bot]"
-
-
-def run(argv: list, data: str = None) -> str:
-    try:
-        proc = subprocess.run(argv, input=data, capture_output=True, text=True)
-    except OSError as exc:
-        raise RuntimeError(f"cannot run {argv[0]}: {exc}") from exc
-    if proc.returncode != 0:
-        raise RuntimeError(f"{' '.join(argv[:2])} failed: {proc.stderr.strip()}")
-    return proc.stdout
 
 
 def note(text: str) -> None:
@@ -152,14 +186,17 @@ def note(text: str) -> None:
 def resolve_base(ref: str) -> str:
     try:
         return run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"]).strip()
-    except RuntimeError as exc:
+    except G.CommandFailed as exc:
         raise UsageError(f"base ref {ref!r} does not resolve to a commit") from exc
 
 
 def read_codeowners(commit: str):
     """The location and text of the first CODEOWNERS present at COMMIT, or (None, "")."""
     for location in LOCATIONS:
-        probe = subprocess.run(["git", "cat-file", "-e", f"{commit}:{location}"], capture_output=True)
+        try:
+            probe = subprocess.run(["git", "cat-file", "-e", f"{commit}:{location}"], capture_output=True)
+        except OSError as exc:
+            raise G.OsFailure.cannot_run("git", exc) from None
         if probe.returncode == 0:
             return location, run(["git", "show", f"{commit}:{location}"])
     return None, ""
@@ -327,21 +364,17 @@ def gh(args: list, body: dict = None, missing_ok: bool = False):
     if body is not None:
         argv += ["--input", "-"]
     try:
-        proc = subprocess.run(
-            argv, input=json.dumps(body) if body is not None else None, capture_output=True, text=True
-        )
-    except OSError as exc:
-        raise RuntimeError(f"cannot run {argv[0]}: {exc}") from exc
-    if proc.returncode != 0:
-        if missing_ok and "HTTP 404" in proc.stderr:
+        out = run(argv, json.dumps(body) if body is not None else None)
+    except G.CommandFailed as exc:
+        if missing_ok and exc.http_status == 404:
             return None
-        raise RuntimeError(f"bot-gh.sh api failed: {proc.stderr.strip()}")
-    return json.loads(proc.stdout or "null")
+        raise
+    return G.reply(out, "GitHub's reply")
 
 
 def assignee_logins(issue) -> list:
     if not isinstance(issue, dict):
-        raise RuntimeError("GitHub returned no issue")
+        raise Failure("GitHub returned no issue")
     return [a.get("login", "") for a in issue.get("assignees") or [] if isinstance(a, dict)]
 
 
@@ -394,7 +427,7 @@ def issue_owner(number: int) -> str:
     """
     issue = gh([f"repos/{{owner}}/{{repo}}/issues/{number}"])
     if not isinstance(issue, dict):
-        raise RuntimeError("GitHub returned no issue")
+        raise Failure("GitHub returned no issue")
     return item_owner(number, issue)
 
 
@@ -409,7 +442,7 @@ def assign(number: int, reason: str, base: str, paths: list, branch: str, dry_ru
             raise UsageError(f"{reason} takes no --paths or --branch: it waits on the item's owner")
         issue = gh([f"repos/{{owner}}/{{repo}}/issues/{number}"])
         if not isinstance(issue, dict):
-            raise RuntimeError("GitHub returned no issue")
+            raise Failure("GitHub returned no issue")
         logins = [item_owner(number, issue)]
     if dry_run:
         print("\n".join(logins))
@@ -482,18 +515,18 @@ def add_paths(parser: argparse.ArgumentParser, required: bool) -> None:
 
 
 def default_base() -> str:
-    """origin/ and the work branch, read by ../project-setup.py loaded by path; RuntimeError when it cannot be."""
+    """origin/ and the work branch, read by ../project-setup.py loaded by path; Failure when it cannot be."""
     sys.dont_write_bytecode = True  # leave no __pycache__ next to project-setup.py
     try:
         spec = importlib.util.spec_from_file_location("msw_project_setup", HERE.parent / "project-setup.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     except Exception:
-        raise RuntimeError("cannot load project-setup.py") from None
+        raise Failure("cannot load project-setup.py") from None
     try:
         return "origin/" + module.work_branch()
     except module.SetupError as err:
-        raise RuntimeError(f"cannot read the work branch: {err}") from None
+        raise Failure(f"cannot read the work branch: {err}") from None
 
 
 def main(argv: list) -> int:
@@ -529,8 +562,11 @@ def main(argv: list) -> int:
     except UsageError as err:
         note(str(err))
         return 2
-    except (RuntimeError, json.JSONDecodeError, OSError) as err:
+    except DomainError as err:
         note(str(err))
+        return 1
+    except Exception as exc:
+        print(G.crash_line("assign-approvers.py", exc), file=sys.stderr)
         return 1
 
 

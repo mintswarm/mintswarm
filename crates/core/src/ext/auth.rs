@@ -43,6 +43,10 @@ pub enum AuthError {
     /// enabled, or a client id GitHub does not accept; the message names the setting.
     #[error("the login provider's settings refuse the login: {0}")]
     Misconfigured(String),
+    /// The request lacks what the provider needs, such as an oidc login without a loopback
+    /// redirect URI on an issuer that offers no device grant; the message names the field.
+    #[error("the login request is not valid: {0}")]
+    BadRequest(String),
 }
 
 /// A login provider: how a person signs in to the control plane.

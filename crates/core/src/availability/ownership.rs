@@ -2,12 +2,14 @@
 //! CODEOWNERS file at the accepted commit of a project's default branch names a person for the
 //! mintswarm config.
 //!
-//! The commit comes only from an [`AcceptedStateSource`], never from a request. Until the
-//! administration plan replaces it, the source is [`NoAcceptedState`], which gives none: then no
-//! file is read and ownership is empty, the §14 case of no config owners. With a commit, the
-//! file is read through [`CodeOwnersAt`] and judged with `CodeOwners::matching_rule` on
-//! [`CONFIG_PATH`], counting individual logins with write access only, as the approval cover
-//! does: teams are not resolved and e-mail owners never count.
+//! The commit comes only from an [`AcceptedStateSource`], never from a request. The plane serves
+//! the store-backed
+//! [`StoredAcceptedStates`](crate::accepted_states::StoredAcceptedStates), which the
+//! accepted-state recompute keeps up to date; [`NoAcceptedState`] gives none, for the tests that
+//! need no state. With no commit no file is read and ownership is empty, the §14 case of no
+//! config owners. With a commit, the file is read through [`CodeOwnersAt`] and judged with
+//! [`named_owners`] on [`CONFIG_PATH`], counting individual logins with write access only, as the
+//! approval cover does: teams are not resolved and e-mail owners never count.
 
 use std::fmt;
 use std::future::Future;
@@ -26,19 +28,27 @@ pub const CONFIG_PATH: &str = ".mintswarm/config.yaml";
 /// A boxed future of a source or reader, its error as text.
 pub type Read<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
-/// What gives the accepted commit of a project's default branch.
+/// What gives the accepted commits of a project's default branch and of its settings location.
 pub trait AcceptedStateSource: Send + Sync {
     /// The accepted commit of `project`'s default branch, or `None` when it has no accepted
     /// state.
     fn default_branch<'a>(&'a self, project: &'a ProjectId) -> Read<'a, Option<RevId>>;
+
+    /// The accepted commit of `project`'s settings location, or `None` when it has no accepted
+    /// state: the default branch's for a settings location on the default branch.
+    fn settings_location<'a>(&'a self, project: &'a ProjectId) -> Read<'a, Option<RevId>>;
 }
 
-/// The accepted-state source until the administration plan: no branch has an accepted state.
+/// The accepted-state source of the tests that need no state: no branch has an accepted state.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoAcceptedState;
 
 impl AcceptedStateSource for NoAcceptedState {
     fn default_branch<'a>(&'a self, _project: &'a ProjectId) -> Read<'a, Option<RevId>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn settings_location<'a>(&'a self, _project: &'a ProjectId) -> Read<'a, Option<RevId>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -160,11 +170,26 @@ pub async fn config_owner(
     if !role.can_write() {
         return Ok(false);
     }
-    let parsed = codeowners::parse(&file.text);
-    Ok(parsed.rules.matching_rule(CONFIG_PATH).is_some_and(|rule| {
-        rule.owners.iter().any(|owner| match owner {
-            Owner::User(named) => named.0.eq_ignore_ascii_case(&login.0),
-            Owner::Team(_) | Owner::Email(_) => false,
+    Ok(named_owners(&file.text, CONFIG_PATH)
+        .iter()
+        .any(|named| named.0.eq_ignore_ascii_case(&login.0)))
+}
+
+/// The individual logins that the last rule of the CODEOWNERS `text` matching `path` names, in
+/// the rule's order: none when no rule matches. Teams and e-mail owners are left out.
+pub fn named_owners(text: &str, path: &str) -> Vec<Login> {
+    let parsed = codeowners::parse(text);
+    parsed
+        .rules
+        .matching_rule(path)
+        .map(|rule| {
+            rule.owners
+                .iter()
+                .filter_map(|owner| match owner {
+                    Owner::User(named) => Some(named.clone()),
+                    Owner::Team(_) | Owner::Email(_) => None,
+                })
+                .collect()
         })
-    }))
+        .unwrap_or_default()
 }

@@ -245,6 +245,7 @@ fn admission() -> AdmissionSettings {
             (IssueType::Implementation, "Task".to_owned()),
             (IssueType::Plan, "Plan".to_owned()),
         ]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(60),
         state: Some(state()),
         actions: ProjectActions::default(),

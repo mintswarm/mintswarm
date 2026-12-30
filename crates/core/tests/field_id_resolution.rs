@@ -1,8 +1,8 @@
 //! The installation tracker's field id resolution against a scripted local server, as the
 //! shared resolution the user-token field write also uses leaves it: the order (the learned id,
-//! then the issue's values, then the organisation's list), what is learned, and the deferral log,
-//! which names the operator's step once per deferred call and only for a field the organisation's
-//! list refuses or does not name. Log lines are caught by a subscriber of the test's own.
+//! then the issue's values, then the repository's issue fields, then the organisation's list),
+//! what is learned, and the deferral log, which names the operator's step once per deferred call
+//! and only for a field neither the repository nor the organisation's list gives. Log lines are caught by a subscriber of the test's own.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -27,6 +27,10 @@ const ISSUE: IssueNumber = IssueNumber(7);
 const VALUES_PATH: &str = "/repos/acme/widgets/issues/7/issue-field-values";
 const ORG_FIELDS_PATH: &str = "/orgs/acme/issue-fields?per_page=100&page=1";
 const FORBIDDEN: &str = r#"{"message":"Resource not accessible by integration"}"#;
+const GRAPHQL_PATH: &str = "/graphql";
+/// The repository's issue fields refused, as GitHub's GraphQL API answers a token that may not
+/// read them.
+const REPO_REFUSED: &str = r#"{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","path":["repository"],"message":"Resource not accessible by integration"}]}"#;
 /// Issue 7's field values: Effort is `M` under id 101.
 const VALUES: &str = r#"[
   {"issue_field_id":101,"issue_field_name":"Effort","data_type":"single_select","value":"M",
@@ -185,6 +189,7 @@ async fn a_refused_organisation_read_logs_the_deferral_once_per_call() {
     let responder = Responder::start().await;
     for _ in 0..2 {
         responder.reply(200, "[]");
+        responder.reply(200, REPO_REFUSED);
         responder.reply(403, FORBIDDEN);
     }
     let tracker = tracker(&responder);
@@ -205,8 +210,10 @@ async fn a_refused_organisation_read_logs_the_deferral_once_per_call() {
         summary(&responder.requests()),
         [
             format!("GET {VALUES_PATH}"),
+            format!("POST {GRAPHQL_PATH}"),
             format!("GET {ORG_FIELDS_PATH}"),
             format!("GET {VALUES_PATH}"),
+            format!("POST {GRAPHQL_PATH}"),
             format!("GET {ORG_FIELDS_PATH}"),
         ]
     );
@@ -218,6 +225,7 @@ async fn an_organisation_list_without_the_field_logs_the_deferral() {
     let _guard = tracing::subscriber::set_default(lines.clone());
     let responder = Responder::start().await;
     responder.reply(200, "[]");
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, r#"[{"id":202,"name":"Priority"}]"#);
     let error = tracker(&responder)
         .set_field(ISSUE, &effort(), Some("L"))
@@ -233,6 +241,7 @@ async fn a_failed_organisation_read_is_no_deferral() {
     let _guard = tracing::subscriber::set_default(lines.clone());
     let responder = Responder::start().await;
     responder.reply(200, "[]");
+    responder.reply(200, REPO_REFUSED);
     responder.reply(502, "");
     let error = tracker(&responder)
         .set_field(ISSUE, &effort(), Some("L"))
@@ -277,4 +286,61 @@ async fn the_issue_values_come_before_the_organisation_and_their_id_is_learned()
         assert!(write.body.contains(r#""field_id":101"#), "{}", write.body);
     }
     assert!(lines.deferrals().is_empty());
+}
+
+#[tokio::test]
+async fn a_user_account_s_field_id_comes_from_the_repository() {
+    let lines = Lines::default();
+    let _guard = tracing::subscriber::set_default(lines.clone());
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    // The repository's issue fields in the shape of GitHub's GraphQL schema: a connection over
+    // the field union, each field's id in `fullDatabaseId` as a BigInt string.
+    responder.reply(
+        200,
+        r#"{"data":{"repository":{"issueFields":{
+             "pageInfo":{"hasNextPage":false,"endCursor":null},
+             "nodes":[{"__typename":"IssueFieldSingleSelect","fullDatabaseId":"101",
+                       "name":"Effort","options":[{"databaseId":1004,"name":"L"}]}]}}}}"#,
+    );
+    responder.reply(200, WRITTEN_101);
+    tracker(&responder)
+        .set_field(ISSUE, &effort(), Some("L"))
+        .await
+        .unwrap();
+    let requests = responder.requests();
+    assert_eq!(
+        summary(&requests),
+        [
+            format!("GET {VALUES_PATH}"),
+            format!("POST {GRAPHQL_PATH}"),
+            format!("POST {VALUES_PATH}"),
+        ]
+    );
+    assert!(
+        requests[2].body.contains(r#""field_id":101"#),
+        "{}",
+        requests[2].body
+    );
+    assert!(!requests.iter().any(|r| r.path.starts_with("/orgs/")));
+    assert!(lines.deferrals().is_empty());
+}
+
+#[tokio::test]
+async fn a_user_account_with_neither_source_defers() {
+    let lines = Lines::default();
+    let _guard = tracing::subscriber::set_default(lines.clone());
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    responder.reply(200, REPO_REFUSED);
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    let error = tracker(&responder)
+        .set_field(ISSUE, &effort(), Some("L"))
+        .await
+        .unwrap_err();
+    assert_eq!(error, FieldError::Field(FieldFinding::FieldMissing));
+    let deferrals = lines.deferrals();
+    assert_eq!(deferrals.len(), 1, "{deferrals:?}");
+    assert!(deferrals[0].contains("repository"), "{}", deferrals[0]);
+    assert!(deferrals[0].contains("organisation"), "{}", deferrals[0]);
 }

@@ -31,8 +31,10 @@ use mintswarm_core::watch::{
 };
 use mintswarm_domain::field::FieldSource;
 use mintswarm_domain::hosting::{Host, RepoReadError};
-use mintswarm_domain::ids::{InstallationId, ProjectId, RevId};
-use mintswarm_domain::project::{AppRole, Installation, Location, ProjectRecord};
+use mintswarm_domain::ids::{InstallationId, MappingName, ProjectId, RevId, TrackerKey};
+use mintswarm_domain::project::{
+    AppRole, Installation, Location, ProjectRecord, Tracker, TrackerRole,
+};
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
 use mintswarm_proto::watch::v1::{ActorClass, WatchFilter};
@@ -814,6 +816,7 @@ fn with_components(components: Option<ComponentLabels>, names: &[&str]) -> Admis
             trust: Trust::default(),
             permission: TrustPermission::Off,
             kinds: Kinds::issue_types([]),
+            item_kinds: Default::default(),
             grace: Duration::ZERO,
             state: None,
             short_title: None,
@@ -1330,6 +1333,7 @@ fn trusting(name: &str, commit: &RevId) -> SettingsAdmission {
         },
         permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         actions: ProjectActions::default(),
@@ -1514,5 +1518,84 @@ async fn a_failing_project_stays_self_only_and_holds_back_no_other() {
             (loaded.to_owned(), ActorClass::Maintainer),
             (loaded.to_owned(), ActorClass::Person),
         ]
+    );
+}
+
+#[tokio::test]
+async fn each_tracking_tracker_s_mapping_gives_its_repository_s_kinds() {
+    let host = FakeHost::new();
+    put_settings(&host, SETTINGS_HEAD, MAPPING, &trust_yaml(&["alice"]));
+    let put = |name: &str, text: &str| {
+        host.put_file(
+            SETTINGS_REPO,
+            SETTINGS_HEAD,
+            &format!("{SETTINGS_DIR}/mappings/{name}.yaml"),
+            text,
+        );
+    };
+    put("a", MAPPING);
+    put(
+        "b",
+        "kinds:\n  source: issue_types\n  design: { issue_type: Design }\n",
+    );
+    let mut parts = parts(
+        "widgets",
+        &[(WIDGETS, WORK_BRANCH), (GADGETS, WORK_BRANCH)],
+        WIDGETS,
+    );
+    parts.settings = Some(Location {
+        host: Host::Github,
+        repository: SETTINGS_REPO.to_owned(),
+        git_ref: BranchName(SETTINGS_REF.to_owned()),
+        path: SETTINGS_DIR.to_owned(),
+        installation_id: None,
+    });
+    let widgets_tracker = parts.trackers[0].clone();
+    let tracker = |key: &str, locator: &str, mapping: &str| Tracker {
+        tracker_key: TrackerKey::new(key).expect("a tracker key"),
+        locator: locator.to_owned(),
+        mapping: MappingName::new(mapping).expect("a mapping name"),
+        ..widgets_tracker.clone()
+    };
+    parts.trackers = vec![
+        tracker(widgets_tracker.tracker_key.as_str(), WIDGETS, "a"),
+        tracker("gadgets", GADGETS, "b"),
+        Tracker {
+            role: TrackerRole::Source,
+            target: Some(widgets_tracker.tracker_key.clone()),
+            ..tracker("upstream", "upstream/widgets", "a")
+        },
+    ];
+    let project = ProjectRecord::new(parts).expect("a valid project record");
+    let reads = HostedLocations::new(&host);
+    let settings =
+        read_admission_settings(&reads, &project, &RevId(SETTINGS_HEAD.to_owned()), &pairs())
+            .await
+            .expect("the settings read");
+    let admission = AdmissionSettings::of(
+        settings,
+        ComponentNames {
+            names: BTreeSet::new(),
+            commit: RevId(DEFINITIONS_HEAD.to_owned()),
+        },
+    );
+    let task = |repository: &str| {
+        admission
+            .kinds_of(repository)
+            .map(|kinds| kinds.resolve(Some("Task"), &[]))
+    };
+    assert_eq!(task(WIDGETS), Some(Some(IssueType::Implementation)));
+    assert_eq!(task("ACME/Widgets"), Some(Some(IssueType::Implementation)));
+    assert_eq!(task(GADGETS), Some(None), "mapping b maps no Task");
+    assert_eq!(
+        admission
+            .kinds_of(GADGETS)
+            .map(|kinds| kinds.resolve(Some("Design"), &[])),
+        Some(Some(IssueType::Design))
+    );
+    assert_eq!(
+        task("upstream/widgets"),
+        None,
+        "a source tracker has no kinds"
     );
 }

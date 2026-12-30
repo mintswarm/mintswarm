@@ -1,4 +1,7 @@
-//! Accepted ownership states, in `accepted_states`: one per project and branch.
+//! Accepted ownership states, in `accepted_states`: one per project and branch, added or
+//! replaced with [`upsert`], read with [`find`] and dropped with [`remove`]. A recompute takes
+//! the project's [`lock`] before it writes, so two plane instances never write an older state
+//! over a newer one.
 
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, OwnershipChanges,
@@ -24,6 +27,39 @@ const UPSERT: &str = "INSERT INTO mintswarm.accepted_states (project, branch, co
 const FIND: &str = "SELECT project, branch, commit_id, origin_kind, origin_operator, origin_by, \
      policy_changes, bypass_by_owner, drift FROM mintswarm.accepted_states \
      WHERE project = $1::text AND branch = $2::text";
+
+/// Drops the accepted state of project `$1` and branch `$2`.
+const REMOVE: &str =
+    "DELETE FROM mintswarm.accepted_states WHERE project = $1::text AND branch = $2::text";
+
+/// Takes the transaction-level advisory lock of project `$1`'s accepted states.
+const LOCK: &str = "SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))";
+
+/// The class of the accepted states' advisory locks, the first key of [`lock`]: the ASCII bytes
+/// `msac`, apart from the `mswm` keys of the leader, migration, job-queue and watch-log locks.
+pub const ACCEPTED_LOCK_CLASS: i32 = 0x6d73_6163;
+
+/// Takes the advisory lock of `project`'s accepted states until `tx` ends, waiting for a
+/// transaction that holds it, within the transaction's lock wait.
+pub async fn lock(tx: &PgTx, project: &ProjectId) -> Result<(), AuthStoreError> {
+    tx.limited()
+        .execute(LOCK, &[&ACCEPTED_LOCK_CLASS, &project.0])
+        .await?;
+    Ok(())
+}
+
+/// Drops the accepted state of `project`'s `branch`, and says whether there was one.
+pub async fn remove(
+    tx: &PgTx,
+    project: &ProjectId,
+    branch: AcceptedBranch,
+) -> Result<bool, AuthStoreError> {
+    let removed = tx
+        .limited()
+        .execute(REMOVE, &[&project.0, &branch_name(branch)])
+        .await?;
+    Ok(removed > 0)
+}
 
 /// Adds `state`, or replaces the state of its project and branch.
 pub async fn upsert(tx: &PgTx, state: &AcceptedState) -> Result<(), AuthStoreError> {

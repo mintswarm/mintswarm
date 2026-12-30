@@ -10,6 +10,10 @@
 //! component states the status poll reads, and the outages it finds. [`job_log`] is the job log:
 //! the append-only log of job events, sequenced across the whole log, deduplicated on the
 //! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
+//! [`facts`] is the plane's facts table: the append-only store of the facts it is given, one
+//! row per exact copy of a record, in commit order, kept apart from the job log.
+//! Its [`FactsServiceImpl`](facts::FactsServiceImpl) serves the fact feed,
+//! `mintswarm.facts.v1.FactsService`, over it.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
 //! through the job log and the blob store. [`runner_service`] holds the plane's
@@ -27,22 +31,30 @@
 //! `ControlService`, a console session's directive writes over the job queue's locked writes and
 //! the `actions` table. [`intake`] holds its `IntakeService`, the ticket drafts a client writes
 //! and checks, and submits to be filed as the keeper in the project's tracker repository, and the
-//! private `api_write` the rules the two services' writes share. [`runs`] holds the pipeline engine's state tables, its runs, frames,
+//! private `api_write` the rules the writes of `ControlService`, `IntakeService` and
+//! `AttentionService` share. [`runs`] holds the pipeline engine's state tables, its runs, frames,
 //! counters, revisions, resources, limits, ownership and pending events, written under the job
 //! queue's lock with every write of a run fenced by its ownership epoch, and the Control API's
 //! review log read over its revisions. [`reply`] settles a work item's question sets from one
 //! person's reply in one locked transaction, with the message it carries and the person's drafts.
-//! [`attention`] holds the Control API's `AttentionService`, the attention list and an item's
-//! attention, read lock-free over the open interaction jobs.
+//! [`attention`] holds the Control API's `AttentionService`: the attention list and an item's
+//! attention, read lock-free over the open interaction jobs, and the responses, drafts and
+//! permission answers, served over the reply and item rules stores' locked writes.
 //! [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
-//! [`action_endpoints`] is the action endpoint table: for each `ActionKind`, the `permissions()`
-//! function its endpoint needs, the least role it is offered to, whether the endpoint accepts a
-//! user token (R11), and whether a person is ever offered it. [`availability`] decides each
-//! action's availability for a caller on an item or pull request, with its fallback URLs,
-//! CODEOWNERS ownership at accepted states, the envoy's grants cache and the per-request loader.
+//! [`action_endpoints`] is the action endpoint table: for each `ActionKind` of §12, the
+//! `permissions()` function its endpoint needs, the least role it is offered to, whether the
+//! endpoint accepts a user token (R11), and whether a person is ever offered it.
+//! [`accepted_states`] keeps each project's accepted ownership states of its default branch and
+//! settings location up to date on pushes, with drift, and gives their config owners.
+//! [`availability`] decides each action's availability for a caller on an item or pull request,
+//! with its fallback URLs, CODEOWNERS ownership at accepted states, the envoy's grants cache and
+//! the per-request loader. [`admin_window`] holds the admin window's rules for actions: the
+//! endpoint admin rows, an action's purpose, the confirm hook and the window step an admin
+//! action performs under the session's row lock.
 //! [`user_writes`] makes the GitHub writes a person starts with their user token, keeping a user
-//! action record of each.
+//! action record of each, and [`echo_links`] links each webhook echo of those writes to its
+//! record before ingest appends it.
 //! [`ext`] holds the extension traits, `Tenancy`, `AuthProvider` and `SecretStore`, with their
 //! self-hosted implementations: one tenant, and the encrypted, versioned SecretStore in
 //! Postgres, written in the caller's transaction. [`auth_store`] keeps
@@ -56,8 +68,12 @@
 //! with a serves report per tracker. [`trust_permissions`] is intake trust's collaborator
 //! permission cache: a person's permission on a project's tracker, read with the tracker's
 //! installation token and kept for 15 minutes.
+//! [`field_ids`] is the field-id cache: the ids of a tracker mapping's field-mode fields,
+//! resolved from their names per field account and kept per settings commit.
 
+pub mod accepted_states;
 pub mod action_endpoints;
+pub mod admin_window;
 mod api_write;
 pub mod app_keys;
 pub mod approvals;
@@ -69,6 +85,7 @@ pub mod availability;
 pub mod blob;
 pub mod cla;
 pub mod control;
+pub mod echo_links;
 #[cfg_attr(
     not(all(test, feature = "pg-tests")),
     expect(dead_code, reason = "only tests call the writer until #1253 lands")
@@ -76,6 +93,8 @@ pub mod control;
 mod engine_writer;
 pub mod executor;
 pub mod ext;
+pub mod facts;
+pub mod field_ids;
 pub mod field_maps;
 pub mod file_tickets;
 pub mod github_status;

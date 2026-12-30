@@ -18,7 +18,10 @@
 //! [`AuthorisationRevoked`] hook, which revokes the sender's GitHub link, and a `member`,
 //! `membership`, `organization` or `team` delivery to that path that [`membership_change`] reads
 //! awaits its [`MembershipChanged`] hook, which ends the sessions an organisation admitted on a
-//! removal and drops RepoRole entries.
+//! removal and drops RepoRole entries. Before the append, a routed delivery's echo linking hook
+//! ([`Ingest::with_echo_links`]) links it to the user action record of the write it echoes, as
+//! [`echo_query`] reads it, or flags a created comment via the sign-in App that no record
+//! matched.
 //!
 //! [`merge_refused::event`] turns a merge refusal the keeper posted into a `plane.merge_refused`
 //! plane event, which the keeper's evaluation appends through an [`appender`]'s
@@ -75,6 +78,7 @@ use mintswarm_proto::watch::v1;
 use uuid::{Uuid, Variant};
 
 pub mod directive_pending;
+mod echo;
 mod filter;
 mod github;
 mod ingest;
@@ -96,6 +100,7 @@ mod subscribe;
 mod trust;
 
 pub use directive_pending::{DIRECTIVE_PENDING_KIND, pending_events};
+pub use echo::{ECHO_WINDOW, EchoLink, EchoQuery, EchoRule, echo_query};
 pub use filter::Filter;
 pub(crate) use github::untrusted_within;
 pub use github::{
@@ -103,8 +108,9 @@ pub use github::{
     SenderClasses, Senders, StopMark, WEBHOOK_KIND, normalise, untrusted,
 };
 pub use ingest::{
-    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AuthorisationRevoked, HandOff, Ingest, IngestError,
-    InstallationChanges, MembershipChanged, authorisation_revoked, installation_change,
+    APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AuthorisationRevoked, ECHO_ATTRIBUTE, EchoDelivery,
+    EchoLinks, HandOff, Ingest, IngestError, InstallationChanges, MembershipChanged, UNMATCHED,
+    authorisation_revoked, installation_change,
 };
 pub use item_availability::AVAILABILITY_ITEM_CHANGED_KIND;
 pub use item_events::{ITEM_CHANGED_KIND, PULL_CHANGED_KIND};
@@ -129,11 +135,11 @@ pub use subscribe::{
     SUBSCRIBE_STREAMS_MAX, SUBSCRIBE_UNREAD_TIMEOUT,
 };
 pub use trust::{
-    AdmissionLookup, AdmissionSettings, BEE_CONFIG_VAR, ComponentLabels, ComponentNames,
+    AdmissionLookup, AdmissionSettings, BEE_CONFIG_VAR, ComponentLabels, ComponentNames, ItemKinds,
     KEEPER_CONFIG_VAR, KeeperConfigError, LoadTrustError, LocationTrustSource, PERMANENT_RETRY,
     ProjectActions, ProjectAdmission, ReadTrustError, SETTINGS_CHECK, SettingsAdmission,
-    SettingsMarks, TRANSIENT_RETRY_MIN, TrustError, TrustReport, TrustSource, bee_configs,
-    bee_paths, keeper_config, load_admission, load_error, read_admission_components,
+    SettingsMarks, TRANSIENT_RETRY_MIN, TrackerKinds, TrustError, TrustReport, TrustSource,
+    bee_configs, bee_paths, keeper_config, load_admission, load_error, read_admission_components,
     read_admission_settings, read_error, settings_push, token_error, token_read_error,
     transient_wait, trust_loop,
 };

@@ -56,6 +56,7 @@ fn settings(block: Option<serde_json::Value>) -> AdmissionSettings {
             (IssueType::Implementation, "Task".to_owned()),
         ])
         .with_idea("Idea".to_owned()),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,

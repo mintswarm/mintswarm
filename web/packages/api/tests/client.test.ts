@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, expectTypeOf, it } from "vitest";
+import { CSRF_HEADER, openRequest } from "../src/client";
 import { ControlApiError, createClient } from "../src/index";
 
 interface Document {
@@ -115,5 +116,43 @@ describe("createClient", () => {
 
     expect(error).toBeInstanceOf(ControlApiError);
     expect(error).toMatchObject({ status: 502, code: undefined, reason: undefined });
+  });
+});
+
+describe("openRequest", () => {
+  it("sends a generated read with credentials, and with no CSRF or authorization header", async () => {
+    const { fetch, requests } = stubFetch(200, "{}");
+
+    await createClient({ baseUrl, fetch }).listProjects({});
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.credentials).toBe("include");
+    expect(requests[0]?.headers.has(CSRF_HEADER)).toBe(false);
+    expect(requests[0]?.headers.has("authorization")).toBe(false);
+  });
+
+  it.each(["POST", "PUT", "PATCH", "DELETE"])(
+    "sends the CSRF header and credentials with %s",
+    async (method) => {
+      const { fetch, requests } = stubFetch(200, "{}");
+
+      await openRequest({ baseUrl, fetch }, { method, path: "/v1/x", accept: "application/json" });
+
+      expect(requests[0]?.method).toBe(method);
+      expect(requests[0]?.url).toBe(`${baseUrl}/v1/x`);
+      expect(requests[0]?.headers.get(CSRF_HEADER)).toBe("1");
+      expect(requests[0]?.credentials).toBe("include");
+      expect(requests[0]?.headers.has("authorization")).toBe(false);
+    },
+  );
+
+  it.each(["GET", "HEAD", "OPTIONS"])("sends no CSRF header with %s", async (method) => {
+    const { fetch, requests } = stubFetch(200, "");
+
+    await openRequest({ baseUrl, fetch }, { method, path: "/v1/x", accept: "application/json" });
+
+    expect(requests[0]?.method).toBe(method);
+    expect(requests[0]?.headers.has(CSRF_HEADER)).toBe(false);
+    expect(requests[0]?.credentials).toBe("include");
   });
 });

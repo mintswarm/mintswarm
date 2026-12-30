@@ -3311,6 +3311,542 @@
         ],
         "signal": "log"
       }
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "attributes": {
+          "additionalProperties": false,
+          "properties": {
+            "mintswarm.dispatch.reason": {
+              "type": "string"
+            },
+            "mintswarm.provenance": {
+              "enum": [
+                "live",
+                "reconstructed"
+              ],
+              "type": "string"
+            },
+            "mintswarm.provenance.gaps": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mintswarm.provenance.source": {
+              "enum": [
+                "session",
+                "tool",
+                "runner",
+                "plane",
+                "transcript",
+                "github",
+                "job_record"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "mintswarm.provenance",
+            "mintswarm.provenance.source",
+            "mintswarm.dispatch.reason"
+          ],
+          "type": "object"
+        },
+        "concerns": {
+          "additionalProperties": false,
+          "properties": {
+            "local": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "span": {
+              "enum": [
+                "stage_run"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "span",
+            "local"
+          ],
+          "type": "object"
+        },
+        "item": {
+          "additionalProperties": false,
+          "properties": {
+            "mintswarm.item.components": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mintswarm.item.kind": {
+              "enum": [
+                "design",
+                "plan",
+                "implementation"
+              ],
+              "type": "string"
+            },
+            "mintswarm.item.number": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "mintswarm.item.repository": {
+              "pattern": "^[^/#\\s]+/[^/#\\s]+$",
+              "type": "string"
+            },
+            "mintswarm.item.tracker": {
+              "pattern": "^[^/#\\s]+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mintswarm.item.tracker",
+            "mintswarm.item.repository",
+            "mintswarm.item.number",
+            "mintswarm.item.kind",
+            "mintswarm.item.components"
+          ],
+          "type": "object"
+        },
+        "kind": {
+          "const": "dispatch",
+          "type": "string"
+        },
+        "time": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "item",
+        "time",
+        "attributes"
+      ],
+      "type": "object",
+      "x-otlp": {
+        "attaches_to": [
+          "stage_run",
+          "root"
+        ],
+        "name": "mintswarm.dispatch",
+        "natural_key": [
+          "concerns",
+          "mintswarm.dispatch.reason"
+        ],
+        "signal": "log"
+      }
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "attributes": {
+          "additionalProperties": false,
+          "properties": {
+            "mintswarm.error.class": {
+              "type": "string"
+            },
+            "mintswarm.provenance": {
+              "enum": [
+                "live",
+                "reconstructed"
+              ],
+              "type": "string"
+            },
+            "mintswarm.provenance.gaps": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mintswarm.provenance.source": {
+              "enum": [
+                "session",
+                "tool",
+                "runner",
+                "plane",
+                "transcript",
+                "github",
+                "job_record"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "mintswarm.provenance",
+            "mintswarm.provenance.source",
+            "mintswarm.error.class"
+          ],
+          "type": "object"
+        },
+        "concerns": {
+          "additionalProperties": false,
+          "properties": {
+            "local": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "span": {
+              "enum": [
+                "stage_run"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "span",
+            "local"
+          ],
+          "type": "object"
+        },
+        "item": {
+          "additionalProperties": false,
+          "properties": {
+            "mintswarm.item.components": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mintswarm.item.kind": {
+              "enum": [
+                "design",
+                "plan",
+                "implementation"
+              ],
+              "type": "string"
+            },
+            "mintswarm.item.number": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "mintswarm.item.repository": {
+              "pattern": "^[^/#\\s]+/[^/#\\s]+$",
+              "type": "string"
+            },
+            "mintswarm.item.tracker": {
+              "pattern": "^[^/#\\s]+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mintswarm.item.tracker",
+            "mintswarm.item.repository",
+            "mintswarm.item.number",
+            "mintswarm.item.kind",
+            "mintswarm.item.components"
+          ],
+          "type": "object"
+        },
+        "kind": {
+          "const": "error",
+          "type": "string"
+        },
+        "time": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "item",
+        "time",
+        "attributes"
+      ],
+      "type": "object",
+      "x-otlp": {
+        "attaches_to": [
+          "stage_run",
+          "root"
+        ],
+        "name": "mintswarm.error",
+        "natural_key": [
+          "concerns",
+          "mintswarm.error.class",
+          "time"
+        ],
+        "signal": "log"
+      }
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "attributes": {
+          "additionalProperties": false,
+          "properties": {
+            "mintswarm.provenance": {
+              "enum": [
+                "live",
+                "reconstructed"
+              ],
+              "type": "string"
+            },
+            "mintswarm.provenance.gaps": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mintswarm.provenance.source": {
+              "enum": [
+                "session",
+                "tool",
+                "runner",
+                "plane",
+                "transcript",
+                "github",
+                "job_record"
+              ],
+              "type": "string"
+            },
+            "mintswarm.retry.attempt": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "mintswarm.provenance",
+            "mintswarm.provenance.source",
+            "mintswarm.retry.attempt"
+          ],
+          "type": "object"
+        },
+        "concerns": {
+          "additionalProperties": false,
+          "properties": {
+            "local": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "span": {
+              "enum": [
+                "stage_run"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "span",
+            "local"
+          ],
+          "type": "object"
+        },
+        "item": {
+          "additionalProperties": false,
+          "properties": {
+            "mintswarm.item.components": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mintswarm.item.kind": {
+              "enum": [
+                "design",
+                "plan",
+                "implementation"
+              ],
+              "type": "string"
+            },
+            "mintswarm.item.number": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "mintswarm.item.repository": {
+              "pattern": "^[^/#\\s]+/[^/#\\s]+$",
+              "type": "string"
+            },
+            "mintswarm.item.tracker": {
+              "pattern": "^[^/#\\s]+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mintswarm.item.tracker",
+            "mintswarm.item.repository",
+            "mintswarm.item.number",
+            "mintswarm.item.kind",
+            "mintswarm.item.components"
+          ],
+          "type": "object"
+        },
+        "kind": {
+          "const": "retry",
+          "type": "string"
+        },
+        "time": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "item",
+        "time",
+        "attributes"
+      ],
+      "type": "object",
+      "x-otlp": {
+        "attaches_to": [
+          "stage_run",
+          "root"
+        ],
+        "name": "mintswarm.retry",
+        "natural_key": [
+          "concerns",
+          "mintswarm.retry.attempt"
+        ],
+        "signal": "log"
+      }
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "attributes": {
+          "additionalProperties": false,
+          "properties": {
+            "mintswarm.provenance": {
+              "enum": [
+                "live",
+                "reconstructed"
+              ],
+              "type": "string"
+            },
+            "mintswarm.provenance.gaps": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mintswarm.provenance.source": {
+              "enum": [
+                "session",
+                "tool",
+                "runner",
+                "plane",
+                "transcript",
+                "github",
+                "job_record"
+              ],
+              "type": "string"
+            },
+            "mintswarm.rate_limit.limit": {
+              "type": "string"
+            },
+            "mintswarm.rate_limit.reset": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "mintswarm.provenance",
+            "mintswarm.provenance.source",
+            "mintswarm.rate_limit.limit",
+            "mintswarm.rate_limit.reset"
+          ],
+          "type": "object"
+        },
+        "concerns": {
+          "additionalProperties": false,
+          "properties": {
+            "local": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "span": {
+              "enum": [
+                "stage_run"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "span",
+            "local"
+          ],
+          "type": "object"
+        },
+        "item": {
+          "additionalProperties": false,
+          "properties": {
+            "mintswarm.item.components": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mintswarm.item.kind": {
+              "enum": [
+                "design",
+                "plan",
+                "implementation"
+              ],
+              "type": "string"
+            },
+            "mintswarm.item.number": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "mintswarm.item.repository": {
+              "pattern": "^[^/#\\s]+/[^/#\\s]+$",
+              "type": "string"
+            },
+            "mintswarm.item.tracker": {
+              "pattern": "^[^/#\\s]+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mintswarm.item.tracker",
+            "mintswarm.item.repository",
+            "mintswarm.item.number",
+            "mintswarm.item.kind",
+            "mintswarm.item.components"
+          ],
+          "type": "object"
+        },
+        "kind": {
+          "const": "rate_limited",
+          "type": "string"
+        },
+        "time": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "item",
+        "time",
+        "attributes"
+      ],
+      "type": "object",
+      "x-otlp": {
+        "attaches_to": [
+          "stage_run",
+          "root"
+        ],
+        "name": "mintswarm.rate_limited",
+        "natural_key": [
+          "concerns",
+          "mintswarm.rate_limit.limit",
+          "time"
+        ],
+        "signal": "log"
+      }
     }
   ]
 }

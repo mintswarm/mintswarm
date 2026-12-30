@@ -1,6 +1,6 @@
 # Job log
 
-The job log is the control plane's single append-only history log: every event about a job or a runner, from runners' outboxes and from the plane itself. One UUIDv7 sequence orders it across the whole log, in commit order. A runner's events are deduplicated on their outbox position, every stored event is notified on `msw_job_log`, and each attempt's events are folded into one summary row 90 days after its newest one; a runner's own events are kept. This document describes its tables, the subjects of its rows, the sequencing, the `append_in` contract and the batch append of the interaction rows, dedupe, the acknowledgement watermark, the notification, the job-log follower, the retention and the records an observer puts. The design is §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155).
+The job log is the control plane's single append-only history log: every event about a job or a runner, from runners' outboxes and from the plane itself. One UUIDv7 sequence orders it across the whole log, in commit order. A runner's events are deduplicated on their outbox position, every stored event is notified on `msw_job_log`, and each attempt's events are folded into one summary row 90 days after its newest one; a runner's own events are kept. This document describes its tables, the subjects of its rows, the sequencing, the `append_in` contract and the batch append of the interaction rows, dedupe, the acknowledgement watermark, the notification, the job-log follower, the retention and the records an observer puts. The design is §5.3 of [#155](https://github.com/mintswarm/mintswarm/issues/155). Facts live apart from the job log, in the plane's [facts table](metrics.md#the-planes-facts-table): neither the log's retention nor its head touches them.
 
 ## Where it lives
 
@@ -50,7 +50,7 @@ Every row is about a job, a runner or both:
 
 Every append locks `job_log_head` `FOR UPDATE`, takes the id after the head's (a fresh UUIDv7, or the value just after the head's when the fresh one does not sort after it), inserts and advances the head in the same transaction. A second appender waits on the row until the first commits, then reads the advanced head and gets a later id, so `item_seq` order is commit order. A reader orders and resumes by `item_seq` alone; `recorded_at` drives only retention. A rolled-back append leaves the head as it was, and since the head is never pruned, the sequence stays monotonic after retention empties the log.
 
-The one row serialises every append in the plane: the price of one commit-ordered sequence. The lock is taken last, so it is held only from the append to the commit.
+The one row serialises every append in the plane: the price of one commit-ordered sequence. The lock is taken last, after the facts table's `facts_head` when the transaction appends facts ([rule 3](#the-append_in-contract)), so it is held only from the append to the commit.
 
 ## The `append_in` contract
 
@@ -58,12 +58,12 @@ The one row serialises every append in the plane: the price of one commit-ordere
 
 1. `tx` must be READ COMMITTED. The first statement reads `transaction_isolation` and returns `PgJobLogError::Isolation` for any other level, without writing: under REPEATABLE READ the head lock would fail whenever another append committed first, and the duplicate check would read a stale snapshot.
 2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt or `runner_job`, return `PgJobLogError::OutOfRange`, and an event with neither a job nor a runner `PgJobLogError::NoSubject`, before any statement runs.
-3. The head lock is the last lock `tx` takes. A caller that also takes the job queue's advisory lock takes that one first, then calls `append_in`, and takes no further lock before it commits. The lock order is therefore always queue lock, then head row, and neither can deadlock against the other. Only the isolation level is enforced in code.
+3. The job-log head lock is the last lock `tx` takes, and `facts_head` the only one that may come just before it. A transaction takes the job queue's advisory lock and its row locks first. If it appends facts, it does so after every other locking statement and immediately before its first call that takes the job-log head (`append_in`, `append_plane_in`, `mark_handled_in`, or a locked transaction's finish, which calls `append_interactions_in`), with no other lock between them. It takes no further lock before it commits. The lock order is therefore the queue lock and any row locks, then `facts_head`, then the job-log head. Only the isolation level is enforced in code.
 4. Commit or rollback is the caller's.
 
 `PgJobLog::append` runs `append_in` in a READ COMMITTED transaction of its own, a `LimitedTx` with a local `lock_timeout` (5 s by default), and commits it.
 
-`PgJobLog::mark_handled_in(tx, runner_id, outbox_epoch, runner_seq)`, crate-internal too and on a `LimitedTx`, records a runner's event that gets no row (fenced or ignored). It has the same isolation check, conversion and lock rule, takes the head lock, and only moves the watermark.
+`PgJobLog::mark_handled_in(tx, runner_id, outbox_epoch, runner_seq)`, crate-internal too and on a `LimitedTx`, records a runner's event that gets no row (fenced or ignored). It has the same isolation check, conversion and lock rule ([rule 3](#the-append_in-contract)), takes the head lock, and only moves the watermark.
 
 ### The answer limit
 
@@ -74,13 +74,13 @@ Every call of `PgJobLog` waits for each of the server's answers no longer than i
 
 ### The batch append
 
-`append_interactions_in` is crate-internal and has one caller, the `finish` of a [locked transaction of the job queue](job-queue.md#the-postgres-store), which appends the interaction rows with it just before the commit. The contract is that of `append_in`, the head lock last included, with these differences:
+`append_interactions_in` is crate-internal and has one caller, the `finish` of a [locked transaction of the job queue](job-queue.md#the-postgres-store), which appends the interaction rows with it just before the commit. The contract is that of `append_in`, the head lock last as [rule 3](#the-append_in-contract) orders it included, with these differences:
 
 - It runs on the connection of a `LockedTx`, which sends its own `BEGIN` at READ COMMITTED, so no isolation check is sent.
 - It locks the head row, makes the ids in Rust, each after the one before, and sends one statement, which stores every row, reads each one's project and issue from `interactions`, moves the head to the last id and notifies each row in `item_seq` order. The head row is therefore locked for two round trips, however many rows there are. Both statements are prepared before the lock.
 - With no rows it sends nothing and leaves the head row alone.
 
-`PgJobLog::append_plane_in(client, events)`, crate-internal too, appends any number of plane events, each with a kind and a body, about one job. Its caller is `PgPins::insert_with`, which appends the [`grant_dropped` events](projects.md#pins) of a pin in the transaction that writes the pins. It appends as `append_interactions_in` does, in one statement after the head lock, and keeps the contract of `append_in`, the isolation check included.
+`PgJobLog::append_plane_in(client, events)`, crate-internal too, appends any number of plane events, each with a kind and a body, about one job. Its caller is `PgPins::insert_with`, which appends the [`grant_dropped` events](projects.md#pins) of a pin in the transaction that writes the pins. It appends as `append_interactions_in` does, in one statement after the head lock, and keeps the contract of `append_in`, the isolation check and [rule 3](#the-append_in-contract)'s lock order included.
 
 ## Dedupe
 

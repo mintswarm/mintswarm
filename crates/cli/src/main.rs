@@ -1,16 +1,24 @@
-//! `mintswarm`, the client people run to read the factory and file tickets through the Control
-//! API.
+//! `mintswarm`, the client people run to sign in to the plane, read the factory and file
+//! tickets through the Control API.
 //!
 //! Each command makes one `mintswarm.control.v1.ObserveService` or
 //! `mintswarm.control.v1.IntakeService` call over gRPC to the plane's API listener, whose
 //! address comes from the CLI's own config (see [`config`]), and prints the answer on stdout as
 //! ProtoJSON with default values written. A failure prints one line on stderr and exits with
 //! its class's code (see [`error`]). The `tickets` commands draft, check, search for and file
-//! tickets (see [`tickets`]).
+//! tickets (see [`tickets`]). `login` and `logout` sign in and out, and `link` and `unlink`
+//! link GitHub and drop the link, through `mintswarm.auth.v1.AuthService` (see [`auth`]); the
+//! item and pull request reads leave out the actions not offered (see [`availability`]). The
+//! session is kept in the keychain or a 0600 file (see [`store`]), and every call carries it,
+//! checked before a command's first call (see [`commands`]).
 
+mod auth;
+mod availability;
 mod commands;
 mod config;
 mod error;
+mod loopback;
+mod store;
 mod tickets;
 
 use std::path::PathBuf;
@@ -18,7 +26,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-/// Read the mintswarm factory and file tickets through the Control API
+/// Sign in to the mintswarm plane, read the factory and file tickets through the Control API
 #[derive(Debug, Parser)]
 #[command(name = "mintswarm", version, arg_required_else_help = true)]
 struct Cli {
@@ -54,6 +62,20 @@ enum Command {
     /// Draft, check, search for and file tickets
     #[command(subcommand)]
     Tickets(Box<Tickets>),
+    /// Sign in to the plane and store the session (ListProviders, BeginLogin, PollDeviceLogin,
+    /// CompleteLogin); a login token is read from stdin, never from the command line
+    Login {
+        /// The login provider, needed when the plane offers several
+        #[arg(long, value_name = "ID")]
+        provider: Option<String>,
+    },
+    /// End the stored session and remove it (Logout)
+    Logout,
+    /// Link the signed-in identity to a GitHub account by device flow (BeginLink,
+    /// PollDeviceLink)
+    Link,
+    /// Drop the GitHub link (Unlink)
+    Unlink,
 }
 
 /// `projects` verbs.

@@ -146,6 +146,7 @@ fn admission_settings() -> AdmissionSettings {
         },
         permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: Some(StateSettings {
             source: field_source(),

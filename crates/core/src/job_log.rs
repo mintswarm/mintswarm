@@ -6,7 +6,9 @@
 //!
 //! - **Sequencing.** Every row's `item_seq` is a UUIDv7 from one sequence across the whole log.
 //!   Each append locks the one-row `job_log_head` `FOR UPDATE` as the last lock of its
-//!   transaction, takes the id after the head's with [`next_id`], inserts and advances the head.
+//!   transaction: after the job queue's lock and every row lock, then the facts table's
+//!   `facts_head` when the transaction appends facts ([`crate::facts`]), then the head. It takes
+//!   the id after the head's with [`next_id`], inserts and advances the head.
 //!   A second appender waits for the first to commit and then gets a later id, so `item_seq`
 //!   order is commit order. A locked transaction of the job queue appends the rows of its
 //!   interaction changes as one batch, and the events a locked write makes about its job as
@@ -501,8 +503,9 @@ async fn lock_and_count(
 ///    head row is locked for two round trips whatever the number of rows. Both statements are
 ///    prepared before the lock.
 ///
-/// The head lock is the last lock of the transaction: the caller takes no other one before it
-/// commits. Commit or rollback is the caller's.
+/// The head lock is the last lock of the transaction: the queue lock and any row locks come
+/// first, then `facts_head` if the transaction appends facts, then the head, and the caller takes
+/// no other one before it commits. Commit or rollback is the caller's.
 pub(crate) async fn append_interactions_in(
     client: &LimitedClient,
     rows: &[(i64, &'static str)],
@@ -567,10 +570,12 @@ impl PgJobLog {
     /// 2. A `runner_seq`, `issue` or `lease_epoch` above `i64::MAX`, and an empty attempt or
     ///    runner job, return [`PgJobLogError::OutOfRange`], and an event with neither a job nor
     ///    a runner [`PgJobLogError::NoSubject`], before any statement runs.
-    /// 3. The head lock is the last lock `tx` takes. A caller that also takes the job queue's
-    ///    transaction advisory lock takes that one first, then calls `append_in`, and takes no
-    ///    further lock before it commits, so the lock order is always queue lock, then head
-    ///    row.
+    /// 3. The head lock is the last lock `tx` takes, and `facts_head` the only one that may come
+    ///    just before it. A caller takes the job queue's transaction advisory lock and its row
+    ///    locks first; if it appends facts, it does so after every other locking statement and
+    ///    immediately before its first call that takes the head, with no other lock between
+    ///    them; and it takes no further lock before it commits. The lock order is therefore the
+    ///    queue lock and any row locks, then `facts_head`, then the head row.
     /// 4. In order: the head row is locked, the next `item_seq` made after it, and the event
     ///    inserted unless its outbox position is stored; under the head lock that check sees
     ///    only committed rows. A stored event advances the head and notifies `msw_job_log`
@@ -688,8 +693,9 @@ impl PgJobLog {
     /// The contract is [`PgJobLog::append_in`]'s: READ COMMITTED only, checked; an issue or a lease
     /// epoch above `i64::MAX` and an empty attempt refused before any statement runs; the head lock
     /// the last lock of the transaction; commit or rollback left to the caller. So the caller holds
-    /// the queue's lock, has made all its other writes before the call, and takes no other lock
-    /// before it commits. The rows are stored, the head moved and the notifications sent in one
+    /// the queue's lock, has made all its other writes before the call, appends its facts, if any,
+    /// immediately before it, and takes no other lock before it commits: the queue lock and any
+    /// row locks, then `facts_head`, then the head. The rows are stored, the head moved and the notifications sent in one
     /// statement after the head lock, whatever the number of events, and both are prepared before
     /// it.
     pub(crate) async fn append_plane_in(
@@ -773,7 +779,8 @@ impl PgJobLog {
     /// Records that the runner's event at `runner_seq` was handled without a row: fenced or
     /// ignored. The same contract as [`PgJobLog::append_in`]: READ COMMITTED only, checked;
     /// `runner_seq` above `i64::MAX` refused; the head lock taken last, after the queue's
-    /// advisory lock, with no lock after it; commit left to the caller. Under the head lock it
+    /// advisory lock, any row locks and `facts_head` when the transaction appends facts, with no
+    /// lock after it; commit left to the caller. Under the head lock it
     /// only moves the watermark to `runner_seq` if that is the next seq.
     #[cfg_attr(
         not(all(test, feature = "pg-tests")),

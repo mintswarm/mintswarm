@@ -10,12 +10,13 @@ use std::time::{Duration, UNIX_EPOCH};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
+use mintswarm_config::SIGN_IN_EVENTS;
 use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_server::webhooks::{
     APP_LEVEL, App, BODY_LIMIT, DEFAULT_READ_TIMEOUT, Deliveries, DeliveryLog, ENVOY_SUBSCRIBED,
-    Limits, PATH, Receiver, Secret, SecretError, SecretSource, ServeError, Stopped, Verdict,
-    Writer, bind, delivery_line, load_secret, log_line, parse_signature, router, serve,
-    unexpected_line, verify,
+    KEEPER_SUBSCRIBED, Limits, PATH, Receiver, Secret, SecretError, SecretSource, Secrets,
+    ServeError, Stopped, Verdict, Writer, bind, delivery_line, load_secret, log_line,
+    parse_signature, router, serve, unexpected_line, verify,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -1095,23 +1096,82 @@ fn app_level_events_are_expected_from_every_role() {
 
 #[test]
 fn the_membership_events_are_expected_from_the_envoy_only() {
-    assert_eq!(
-        ENVOY_SUBSCRIBED,
-        ["member", "membership", "organization", "team"]
-    );
+    assert_eq!(ENVOY_SUBSCRIBED, SIGN_IN_EVENTS);
     for event in ENVOY_SUBSCRIBED {
         assert_eq!(
             unexpected_line("t", App::Envoy, Some("d"), Some(event)),
             None,
             "{event}"
         );
-        for app in [App::Bee, App::Keeper] {
+        for (app, own) in [(App::Bee, &[][..]), (App::Keeper, &KEEPER_SUBSCRIBED[..])] {
+            if own.contains(&event) {
+                continue;
+            }
             assert!(
                 unexpected_line("t", app, Some("d"), Some(event)).is_some(),
                 "{app:?} {event}"
             );
         }
     }
+}
+
+/// A delivery of `ping` to `app`'s path, signed with `key`.
+fn signed_with(app: App, key: &[u8]) -> Request<Body> {
+    let body = br#"{"zen":"Keep it simple."}"#;
+    Request::post(format!("{PATH}/{}", app.name()))
+        .header("x-github-event", "ping")
+        .header("x-github-delivery", "d-1")
+        .header("x-hub-signature-256", signature(key, body))
+        .body(Body::from(body.to_vec()))
+        .expect("a valid request")
+}
+
+const ENVOY_SECRET: &[u8] = b"the envoy's own secret";
+
+fn envoy_secret() -> Secret {
+    Secret::new(ENVOY_SECRET.to_vec()).expect("the test secret is not empty")
+}
+
+#[tokio::test]
+async fn an_app_with_its_own_secret_is_verified_against_it() {
+    let secrets = Secrets::from(secret()).with_app(App::Envoy, envoy_secret());
+    let (receiver, _deliveries) = Receiver::channel(secrets, Limits::default());
+    assert_eq!(
+        send(&receiver, signed_with(App::Envoy, ENVOY_SECRET)).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        send(&receiver, signed_with(App::Keeper, SECRET)).await,
+        StatusCode::ACCEPTED,
+        "the keeper falls back to the shared secret"
+    );
+    assert_eq!(
+        send(&receiver, signed_with(App::Envoy, SECRET)).await,
+        StatusCode::UNAUTHORIZED,
+        "the envoy refuses the shared secret when it has its own"
+    );
+    assert_eq!(
+        send(&receiver, signed_with(App::Keeper, ENVOY_SECRET)).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn a_path_with_no_secret_refuses_every_delivery() {
+    let secrets = Secrets::new(None).with_app(App::Envoy, envoy_secret());
+    let (receiver, _deliveries) = Receiver::channel(secrets, Limits::default());
+    for key in [SECRET, ENVOY_SECRET] {
+        assert_eq!(
+            send(&receiver, signed_with(App::Bee, key)).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        send(&receiver, signed_with(App::Envoy, ENVOY_SECRET)).await,
+        StatusCode::ACCEPTED
+    );
+    let secrets = Secrets::default();
+    assert!(secrets.for_app(App::Keeper).is_none());
 }
 
 #[tokio::test]

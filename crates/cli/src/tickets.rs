@@ -12,8 +12,7 @@ use mintswarm_proto::control::v1::{
 };
 use tonic::metadata::MetadataValue;
 
-use crate::commands::{call, paging, print};
-use crate::config::Config;
+use crate::commands::{Connection, call, paging, print};
 use crate::error::Error;
 use crate::{Content, Identity, TicketKind, Tickets};
 
@@ -28,7 +27,7 @@ const CLIENT: &str = "cli";
 /// [`Error::Usage`] before any connect, and otherwise the errors of [`call`] and [`print`],
 /// wrapped in [`Error::Sent`] for a write.
 pub async fn run(
-    config: &Config,
+    connection: &Connection,
     project: impl Fn() -> Result<String, Error>,
     command: Tickets,
 ) -> Result<(), Error> {
@@ -51,9 +50,11 @@ pub async fn run(
             let request = draft_request(parent, name, etag, content, &session, &request_id);
             sent(&session, &request_id, async {
                 print(
-                    &call(config, IntakeServiceClient::new, |mut client| async move {
-                        client.draft_ticket(with_client(request)).await
-                    })
+                    &call(
+                        connection,
+                        IntakeServiceClient::new,
+                        |mut client| async move { client.draft_ticket(with_client(request)).await },
+                    )
                     .await?,
                 )
             })
@@ -62,9 +63,11 @@ pub async fn run(
         Tickets::Validate { name } => {
             let request = ValidateTicketRequest { name };
             print(
-                &call(config, IntakeServiceClient::new, |mut client| async move {
-                    client.validate_ticket(with_client(request)).await
-                })
+                &call(
+                    connection,
+                    IntakeServiceClient::new,
+                    |mut client| async move { client.validate_ticket(with_client(request)).await },
+                )
                 .await?,
             )
         }
@@ -91,9 +94,11 @@ pub async fn run(
                 page_token,
             };
             print(
-                &call(config, IntakeServiceClient::new, |mut client| async move {
-                    client.search_tickets(with_client(request)).await
-                })
+                &call(
+                    connection,
+                    IntakeServiceClient::new,
+                    |mut client| async move { client.search_tickets(with_client(request)).await },
+                )
                 .await?,
             )
         }
@@ -111,7 +116,7 @@ pub async fn run(
             };
             sent(&session, &request_id, async {
                 print(
-                    &call(config, IntakeServiceClient::new, |mut client| async move {
+                    &call(connection, IntakeServiceClient::new, |mut client| async move {
                         client.submit_ticket(with_client(request)).await
                     })
                     .await?,

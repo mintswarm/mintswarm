@@ -1,6 +1,7 @@
-//! The action endpoint table: a row for every `ActionKind` value but `Unspecified`, no wildcard
-//! arm and no spelled-out permission, each row's family permission set and least role, and R11
-//! and N2.
+//! The action endpoint table: a row for every `ActionKind` value but `Unspecified` and the five
+//! plane administration values of §10.1, which call no GitHub endpoint, no wildcard arm and no
+//! spelled-out permission, each row's family permission set and least role, and R11 and N2,
+//! which the checks of every row skip the rowless values for.
 
 use mintswarm_core::action_endpoints::{Endpoint, endpoint};
 use mintswarm_domain::tracker::RepoRole;
@@ -28,6 +29,20 @@ fn action_kinds() -> Vec<ActionKind> {
         .collect()
 }
 
+/// The plane administration values of design #634 §10.1, which call no GitHub endpoint.
+const PLANE_ADMINISTRATION: [ActionKind; 5] = [
+    ActionKind::AcceptOwners,
+    ActionKind::RunnerRegistrationToken,
+    ActionKind::LoginToken,
+    ActionKind::RevokeAnySession,
+    ActionKind::PlaneSettings,
+];
+
+/// Whether `kind` has no row: `Unspecified` and the plane administration values.
+fn rowless(kind: ActionKind) -> bool {
+    kind == ActionKind::Unspecified || PLANE_ADMINISTRATION.contains(&kind)
+}
+
 /// The row of `kind`, which must exist.
 fn row(kind: ActionKind) -> Endpoint {
     endpoint(kind).unwrap_or_else(|| panic!("{kind:?} has a row"))
@@ -36,10 +51,13 @@ fn row(kind: ActionKind) -> Endpoint {
 #[test]
 fn every_action_kind_value_but_unspecified_has_a_row() {
     let kinds = action_kinds();
-    assert!(kinds.len() >= 18, "only {} ActionKind values", kinds.len());
+    assert!(kinds.len() >= 23, "only {} ActionKind values", kinds.len());
+    for kind in PLANE_ADMINISTRATION {
+        assert!(kinds.contains(&kind), "the descriptor holds {kind:?}");
+    }
     for kind in kinds {
-        if kind == ActionKind::Unspecified {
-            assert!(endpoint(kind).is_none(), "Unspecified has no row");
+        if rowless(kind) {
+            assert!(endpoint(kind).is_none(), "{kind:?} has no row");
         } else {
             assert!(endpoint(kind).is_some(), "{kind:?} has no row");
         }
@@ -149,7 +167,7 @@ fn each_row_takes_its_least_role() {
 #[test]
 fn each_row_states_user_token_acceptance_and_merge_is_never_offered() {
     for kind in action_kinds() {
-        if kind == ActionKind::Unspecified {
+        if rowless(kind) {
             continue;
         }
         let row = row(kind);

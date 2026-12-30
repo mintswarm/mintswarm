@@ -7,7 +7,7 @@
     "lint": "pnpm --filter @mintswarm/api generate && eslint .",
     "format": "prettier --check .",
     "test": "pnpm --filter @mintswarm/api test && pnpm --filter @mintswarm/ui test",
-    "build": "pnpm --filter @mintswarm/ui build"
+    "build": "pnpm --filter @mintswarm/api generate && pnpm --filter @mintswarm/ui build"
   },
   "devDependencies": {
     "@bufbuild/buf": "1.75.0",

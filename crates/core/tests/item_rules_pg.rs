@@ -1,6 +1,8 @@
 //! The plane's side of permission requests and item rules, end to end through the runner link
 //! and the item rules store: answers that become item rules, requests answered at once, the
-//! stage jobs' policy and rules, the policy blob download, revocation and the rules' end.
+//! stage jobs' policy and rules, the policy blob download, revocation and the rules' end; and the
+//! answer's project and subject digest checks, through `AttentionService`'s `AnswerPermission`,
+//! the surface that names them.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -10,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::attention::AttentionService;
 use mintswarm_core::migrations;
 use mintswarm_core::permissions::{AnswerOutcome, AnswerRefused, PgItemRules, RuleAnswered};
 use mintswarm_core::pins::PgPins;
@@ -22,9 +25,11 @@ use mintswarm_core::runner_link::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::policy::{pin_policy, policy};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_core::watch::ProjectAdmission;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{InteractionId, IssueNumber, JobId, ProjectId, RunnerId, WorkItemId};
 use mintswarm_domain::interaction::Answerer;
+use mintswarm_domain::interaction::attention::{Joined, served_sha256};
 use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::permissions::{
     AnswerRefusal, Effect, ItemRuleTarget, NarrowRefusal, PersonAnswer, ShellMatcher,
@@ -1109,4 +1114,126 @@ async fn a_revoked_runner_opens_nothing() {
         .await;
     assert!(matches!(blob, Err(RunnerLinkError::Revoked(_))), "{blob:?}");
     assert_eq!(plane.interactions().await, before);
+}
+
+/// A second project, which holds no interaction.
+const OTHER: &str = "q";
+
+impl Plane {
+    /// The digest a surface serves of the subject of `interaction`.
+    async fn served_digest(&self, interaction: &InteractionId) -> String {
+        let id = Uuid::parse_str(&interaction.0).expect("a UUID");
+        let subject: String = self
+            .admin
+            .query_one(
+                "SELECT subject::text FROM mintswarm.interactions WHERE interaction_id = $1",
+                &[&id],
+            )
+            .await
+            .expect("the test database answers")
+            .get(0);
+        let subject = serde_json::from_str(&subject).expect("a stored subject is JSON");
+        served_sha256(&subject, Joined::Nothing)
+    }
+
+    /// Allows `interaction` through `AnswerPermission` under `project` with `subject_sha256`,
+    /// and gives the refusal's code and reason, or `None` when it was accepted.
+    async fn allow_served(
+        &self,
+        project: &str,
+        interaction: &InteractionId,
+        subject_sha256: &str,
+    ) -> Option<(tonic::Code, String)> {
+        use tonic_types::StatusExt;
+        let service = AttentionService::new(self.queue.clone(), ProjectAdmission::default());
+        let mut request =
+            tonic::Request::new(mintswarm_proto::control::v1::AnswerPermissionRequest {
+                project: project.to_owned(),
+                interaction: interaction.0.clone(),
+                subject_sha256: subject_sha256.to_owned(),
+                session: Uuid::now_v7().to_string(),
+                request_id: Uuid::now_v7().to_string(),
+                decision: PermissionDecision::Allow as i32,
+                message: None,
+                prefix: Vec::new(),
+            });
+        request
+            .metadata_mut()
+            .insert("x-mintswarm-client", "ui".parse().expect("a value"));
+        match service.answer_permission(request).await {
+            Ok(_) => None,
+            Err(status) => Some((
+                status.code(),
+                status
+                    .get_details_error_info()
+                    .map(|info| info.reason)
+                    .unwrap_or_default(),
+            )),
+        }
+    }
+
+    async fn actions(&self) -> i64 {
+        self.admin
+            .query_one("SELECT count(*) FROM mintswarm.actions", &[])
+            .await
+            .expect("the test database answers")
+            .get(0)
+    }
+}
+
+#[tokio::test]
+async fn a_stale_subject_digest_writes_no_rule_and_leaves_the_request_open() {
+    let (plane, stage, _) = one_job(&[]).await;
+    let interaction = plane.opens(&request(&stage, &["git", "status"])).await;
+    let served = plane.served_digest(&interaction).await;
+    assert_eq!(
+        plane
+            .allow_served(PROJECT, &interaction, &"0".repeat(64))
+            .await,
+        Some((tonic::Code::Aborted, "STALE_SUBJECT".to_owned()))
+    );
+    assert_eq!(plane.rule_rows().await, 0);
+    assert_eq!(plane.outcome(&interaction).await, None);
+    assert_eq!(plane.actions().await, 0);
+    assert_eq!(
+        plane.allow_served(PROJECT, &interaction, &served).await,
+        None
+    );
+    assert_eq!(plane.rule_rows().await, 1);
+    assert!(plane.outcome(&interaction).await.is_some());
+}
+
+#[tokio::test]
+async fn another_projects_request_is_not_found_whether_open_or_ended() {
+    let (plane, stage, _) = one_job(&[]).await;
+    plane
+        .admin
+        .execute(
+            "INSERT INTO mintswarm.projects \
+             (project_id, name, weight, row_version) VALUES ($1, $1, 1, 1)",
+            &[&OTHER],
+        )
+        .await
+        .expect("the test database answers");
+    let interaction = plane.opens(&request(&stage, &["git", "status"])).await;
+    let served = plane.served_digest(&interaction).await;
+    let not_found = Some((tonic::Code::NotFound, "INTERACTION_NOT_FOUND".to_owned()));
+    assert_eq!(
+        plane.allow_served(OTHER, &interaction, &served).await,
+        not_found
+    );
+    assert_eq!(plane.rule_rows().await, 0);
+    assert_eq!(plane.outcome(&interaction).await, None);
+    assert_eq!(plane.actions().await, 0);
+
+    plane.answer(&interaction, PersonAnswer::Allow).await;
+    let ended = plane.outcome(&interaction).await;
+    assert!(ended.is_some());
+    assert_eq!(
+        plane.allow_served(OTHER, &interaction, &served).await,
+        not_found
+    );
+    assert_eq!(plane.rule_rows().await, 1);
+    assert_eq!(plane.outcome(&interaction).await, ended);
+    assert_eq!(plane.actions().await, 0);
 }

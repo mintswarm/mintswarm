@@ -10,13 +10,16 @@ use std::sync::{Arc, Mutex};
 use mintswarm_proto::auth::v1::auth_service_client::AuthServiceClient;
 use mintswarm_proto::auth::v1::auth_service_server::{AuthService, AuthServiceServer};
 use mintswarm_proto::auth::v1::{
-    BeginLinkRequest, BeginLinkResponse, BeginLoginRequest, BeginLoginResponse,
+    AcceptOwnersRequest, AcceptOwnersResponse, BeginFreshSignInRequest, BeginFreshSignInResponse,
+    BeginHostConfirmRequest, BeginHostConfirmResponse, BeginLinkRequest, BeginLinkResponse,
+    BeginLoginRequest, BeginLoginResponse, CompleteFreshSignInRequest, CompleteFreshSignInResponse,
     CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
-    GetLinkRequest, GetLinkResponse, GetSessionRequest, GetSessionResponse, ListProvidersRequest,
-    ListProvidersResponse, ListSessionsRequest, ListSessionsResponse, LogoutRequest,
-    LogoutResponse, PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest,
-    PollDeviceLoginResponse, RevokeSessionRequest, RevokeSessionResponse, UnlinkRequest,
-    UnlinkResponse,
+    GetAcceptedStateRequest, GetAcceptedStateResponse, GetLinkRequest, GetLinkResponse,
+    GetSessionRequest, GetSessionResponse, ListProvidersRequest, ListProvidersResponse,
+    ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse,
+    PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse,
+    PollFreshSignInRequest, PollFreshSignInResponse, RevokeSessionRequest, RevokeSessionResponse,
+    UnlinkRequest, UnlinkResponse,
 };
 use mintswarm_transcode::{ApiInfo, Transcoder};
 use serde_json::Value;
@@ -159,6 +162,48 @@ impl AuthService for Recording {
         &self,
         _request: Request<GetLinkRequest>,
     ) -> Result<Response<GetLinkResponse>, Status> {
+        unimplemented()
+    }
+
+    async fn begin_fresh_sign_in(
+        &self,
+        _request: Request<BeginFreshSignInRequest>,
+    ) -> Result<Response<BeginFreshSignInResponse>, Status> {
+        unimplemented()
+    }
+
+    async fn poll_fresh_sign_in(
+        &self,
+        _request: Request<PollFreshSignInRequest>,
+    ) -> Result<Response<PollFreshSignInResponse>, Status> {
+        unimplemented()
+    }
+
+    async fn complete_fresh_sign_in(
+        &self,
+        _request: Request<CompleteFreshSignInRequest>,
+    ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
+        unimplemented()
+    }
+
+    async fn begin_host_confirm(
+        &self,
+        _request: Request<BeginHostConfirmRequest>,
+    ) -> Result<Response<BeginHostConfirmResponse>, Status> {
+        unimplemented()
+    }
+
+    async fn get_accepted_state(
+        &self,
+        _request: Request<GetAcceptedStateRequest>,
+    ) -> Result<Response<GetAcceptedStateResponse>, Status> {
+        unimplemented()
+    }
+
+    async fn accept_owners(
+        &self,
+        _request: Request<AcceptOwnersRequest>,
+    ) -> Result<Response<AcceptOwnersResponse>, Status> {
         unimplemented()
     }
 }

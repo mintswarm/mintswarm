@@ -5,7 +5,8 @@
 //! before a drop storing nothing; then a token-provider session hidden, an unlinked session
 //! served every item and pull with every action Open on GitHub, and an installation event
 //! through `Ingest` turning a removed permission, and a removed repository, into
-//! `app_permission_missing`. No real credential or network is used.
+//! `app_permission_missing`; and the loaded facts carrying the caller's admin window, the
+//! plane's window length and the time of the read. No real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -27,7 +28,7 @@ use mintswarm_core::availability::grants::{
     APP_GRANTS_TTL, AppGrants, InstallationRead, InstallationReads, drop_installation,
 };
 use mintswarm_core::availability::load::{
-    Availability, AvailabilityParts, TokenRead, UserTokenSource,
+    Availability, AvailabilityParts, AvailabilityRest, TokenRead, UserTokenSource,
 };
 use mintswarm_core::availability::never_confirm;
 use mintswarm_core::availability::ownership::NoAcceptedState;
@@ -48,8 +49,9 @@ use mintswarm_core::watch::{
     ProjectAdmission, ProjectSenders, Senders,
 };
 use mintswarm_domain::auth::{
-    ClientKindName, GitHubLink, GitHubSessionFacts, Identity, LinkStateName, LoginToken, SecretRef,
-    Session, SessionLimits, TokenHash,
+    AdminPurpose, AdminWindowOpener, AdminWindowState, ClientKindName, GitHubLink,
+    GitHubSessionFacts, Identity, LinkStateName, LoginToken, SecretRef, Session, SessionLimits,
+    TokenHash,
 };
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{
@@ -562,6 +564,7 @@ fn settings() -> AdmissionSettings {
         trust: Trust::default(),
         permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
@@ -650,6 +653,7 @@ impl World {
             codeowners: BTreeMap::new(),
             confirm: never_confirm(),
             git: GitHost::default(),
+            admin_window: auth.admin_window(),
         });
         let dag = MemoryItemDag::new().with_project(project_view());
         seed(&dag).await;
@@ -707,6 +711,7 @@ impl World {
                 login_fresh_at: Some(now),
                 admin_window_at: None,
                 admin_purpose: None,
+                admin_window_opener: None,
                 admitted_at: Some(now),
                 interactive: true,
                 github: Some(GitHubSessionFacts {
@@ -920,6 +925,68 @@ async fn a_read_without_a_session_is_served_with_its_lists_empty() {
     let refused = world.get_item(Some("no-such-session"), 1).await;
     assert_eq!(refused.number, 1, "a refused session still reads");
     assert!(refused.availability.is_empty());
+}
+
+#[tokio::test]
+async fn the_loaded_facts_carry_the_callers_admin_window_and_the_plane_length() {
+    let world = World::new(true).await;
+    let length = Duration::from_secs(45 * 60);
+    let auth = world.auth.clone().with_admin_window(length);
+    let availability = Availability::new(AvailabilityParts::of(
+        world.pool.clone(),
+        &auth,
+        AvailabilityRest {
+            grants: None,
+            act_as_user: true,
+            accepted: Arc::new(NoAcceptedState),
+            codeowners: BTreeMap::new(),
+            confirm: never_confirm(),
+            git: GitHost::default(),
+        },
+    ));
+    let token = world.github_session("windowed", false).await;
+    let opened_at = world.clock.now();
+    let tx = PgTx::begin(&world.pool).await.expect("a transaction");
+    let purpose = AdminPurpose("ACTION_KIND_RULESETS".to_owned());
+    assert!(
+        sessions::open_admin_window(
+            &tx,
+            &SessionId("session-windowed".to_owned()),
+            AdminWindowOpener::GithubFreshSignIn,
+            Some(&purpose),
+            opened_at,
+        )
+        .await
+        .expect("the window opens")
+    );
+    tx.commit().await.expect("the transaction commits");
+    world.clock.advance(Duration::from_secs(60));
+
+    let request = with_bearer((), Some(&token));
+    let caller = availability
+        .caller(request.metadata())
+        .await
+        .expect("the session check admits the caller");
+    let facts = availability
+        .facts(
+            &caller,
+            &ProjectId(PROJECT.to_owned()),
+            REPO,
+            &[ActionKind::Rulesets],
+            None,
+        )
+        .await
+        .expect("the facts load");
+    assert_eq!(
+        facts.admin_window,
+        AdminWindowState {
+            at: Some(opened_at),
+            purpose: Some(purpose),
+            opener: Some(AdminWindowOpener::GithubFreshSignIn),
+        }
+    );
+    assert_eq!(facts.admin_window_length, length);
+    assert_eq!(facts.now, world.clock.now());
 }
 
 #[tokio::test]

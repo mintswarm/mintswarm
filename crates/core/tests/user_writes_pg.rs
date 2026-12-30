@@ -40,8 +40,8 @@ use mintswarm_core::watch::{
     AdmissionSettings, LINK_CHANGED_KIND, ProjectActions, ProjectAdmission,
 };
 use mintswarm_domain::auth::{
-    ActionOutcome, ClientKindName, GitHubLink, GitHubSessionFacts, Identity, LinkStateName,
-    SecretRef, Session, TokenHash,
+    ActionOutcome, ActionRecord, ClientKindName, GitHubLink, GitHubSessionFacts, Identity,
+    LinkStateName, SecretRef, Session, TokenHash,
 };
 use mintswarm_domain::field::{FieldRef, FieldSource};
 use mintswarm_domain::hosting::GitHost;
@@ -197,6 +197,7 @@ fn settings() -> AdmissionSettings {
         trust: Trust::default(),
         permission: TrustPermission::Off,
         kinds: Kinds::issue_types([]),
+        item_kinds: Default::default(),
         grace: Duration::from_secs(600),
         state: None,
         short_title: None,
@@ -305,6 +306,7 @@ impl World {
             codeowners: BTreeMap::new(),
             confirm: never_confirm(),
             git: GitHost::default(),
+            admin_window: auth.admin_window(),
         });
         let admission = ProjectAdmission::default();
         admission.set(&ProjectId(PROJECT.to_owned()), settings());
@@ -377,13 +379,18 @@ impl World {
     }
 
     async fn outcome(&self, action: &str) -> (ActionOutcome, Option<String>) {
+        let record = self.record(action).await;
+        (record.outcome, record.github_object_id)
+    }
+
+    async fn record(&self, action: &str) -> ActionRecord {
         let tx = PgTx::begin(&self.pool).await.expect("a transaction");
         let record = actions::find(&tx, &mintswarm_domain::ids::ActionId(action.to_owned()))
             .await
             .expect("the record reads")
             .expect("the record is stored");
         tx.rollback().await.expect("the transaction rolls back");
-        (record.outcome, record.github_object_id)
+        record
     }
 
     /// The outcome of the one record there is.
@@ -494,6 +501,7 @@ async fn linked_caller(pool: &Pool, now: SystemTime) -> Caller {
         login_fresh_at: Some(now),
         admin_window_at: None,
         admin_purpose: None,
+        admin_window_opener: None,
         admitted_at: Some(now),
         interactive: true,
         github: Some(GitHubSessionFacts {
@@ -747,6 +755,69 @@ async fn label_done_without_id() {
     assert_user_token(&world.sent());
 }
 
+#[test]
+fn a_write_value_is_what_its_echo_names() {
+    let labels = |option: Option<&str>| UserWrite::SetField {
+        field: FieldRef {
+            source: FieldSource::Labels {
+                label: "effort:{option}".into(),
+            },
+            options: ["S", "M", "L"].map(String::from).to_vec(),
+        },
+        option: option.map(str::to_owned),
+    };
+    let cleared = UserWrite::SetField {
+        field: FieldRef {
+            source: FieldSource::Field {
+                name: "Effort".into(),
+            },
+            options: Vec::new(),
+        },
+        option: None,
+    };
+    assert_eq!(set_effort().value().as_deref(), Some("Effort=L"));
+    assert_eq!(cleared.value().as_deref(), Some("Effort="));
+    assert_eq!(labels(Some("M")).value().as_deref(), Some("effort:M"));
+    assert_eq!(labels(None).value(), None);
+    assert_eq!(
+        UserWrite::RemoveLabel {
+            label: "bug".to_owned()
+        }
+        .value()
+        .as_deref(),
+        Some("bug")
+    );
+    assert_eq!(comment().value(), None);
+    assert_eq!(UserWrite::React.value(), None);
+}
+
+#[tokio::test]
+async fn label_and_review_records_hold_their_project_and_value() {
+    let world = World::new(true).await;
+    world.github.reply(200, LABELS);
+    let label = UserWrite::AddLabel {
+        label: "mintswarm".to_owned(),
+    };
+    let written = world.write(pull(), label).await.expect("written");
+    let record = world.record(&written.action).await;
+    assert_eq!(record.project, Some(ProjectId(PROJECT.to_owned())));
+    assert_eq!(record.value.as_deref(), Some("mintswarm"));
+    assert_eq!(record.echo_delivery_id, None);
+    assert_eq!(record.echo_object_id, None);
+
+    world.github.reply(200, REVIEWED);
+    let review = UserWrite::Review {
+        commit: RevId(HEAD.to_owned()),
+        event: ReviewEvent::Comment,
+        body: "Reviewed.".to_owned(),
+        comments: Vec::new(),
+    };
+    let written = world.write(pull(), review).await.expect("written");
+    let record = world.record(&written.action).await;
+    assert_eq!(record.project, Some(ProjectId(PROJECT.to_owned())));
+    assert_eq!(record.value.as_deref(), Some(HEAD));
+}
+
 /// Asserts a GitHub refusal of a comment: the record refused, the refusal answered, and the
 /// role dropped; and whether the grants were dropped too.
 async fn assert_github_refused(world: &World, status: &Status, grants_dropped: bool) {
@@ -911,4 +982,125 @@ async fn mismatched_target_is_invalid() {
     );
     assert_eq!(world.records().await, 0);
     assert!(world.sent().is_empty());
+}
+
+/// The placeholder sign-in App's id the derived via-sign-in comment fixture names.
+const SIGN_IN_APP: u64 = 2_000_001;
+
+/// The webhook fixture `name`, a derived copy or a recording, moved onto the world's
+/// repository and issue and sent by the linked person.
+fn echo_of(name: &str) -> serde_json::Value {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/webhooks")
+        .join(format!("{name}.json"));
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut payload: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+    payload["repository"]["full_name"] = serde_json::json!(REPO);
+    payload["issue"]["number"] = serde_json::json!(ISSUE);
+    payload["sender"]["login"] = serde_json::json!(PERSON);
+    payload["sender"]["id"] = serde_json::json!(PERSON_ID);
+    payload
+}
+
+/// The stored event's action id after ingesting `payload` as `event` through the Postgres
+/// echo linker, received at `at`.
+async fn echo_action(
+    world: &World,
+    event: &str,
+    payload: &serde_json::Value,
+    at: SystemTime,
+) -> Option<String> {
+    use mintswarm_core::echo_links::EchoLinks;
+    use mintswarm_core::projects::ProjectRoutes;
+    use mintswarm_core::testing::project::record;
+    use mintswarm_core::watch::{
+        Filter, Ingest, MemoryWatchLog, ProjectSenders, Senders, WEBHOOK_KIND, WatchLog,
+    };
+    use mintswarm_proto::watch::v1::WatchFilter;
+
+    let store = Arc::new(MemoryWatchLog::new());
+    let routes =
+        ProjectRoutes::new(&[record(PROJECT, &[(REPO, "main")], REPO)]).expect("one project");
+    let (head, _) = tokio::sync::watch::channel(None);
+    let ingest = Ingest::new(
+        Arc::clone(&store),
+        Arc::new(head),
+        ProjectSenders::new(Senders::default(), routes),
+    )
+    .with_echo_links(EchoLinks::new(world.pool.clone(), SIGN_IN_APP).hook());
+    ingest
+        .ingest(
+            "d-echo",
+            event,
+            serde_json::to_vec(payload).expect("serialises"),
+            at,
+            None,
+        )
+        .await
+        .expect("the echo is stored");
+    let filter = Filter::new(WatchFilter {
+        kinds: vec![WEBHOOK_KIND.to_owned()],
+        ..WatchFilter::default()
+    })
+    .expect("a valid filter");
+    let events = store
+        .read_after(None, &filter, 10, false)
+        .await
+        .expect("the store reads")
+        .events;
+    assert_eq!(events.len(), 1);
+    events[0]
+        .action
+        .as_ref()
+        .map(|action| action.action_id.clone())
+}
+
+#[tokio::test]
+async fn a_written_comments_echo_carries_the_written_action_id() {
+    let world = World::new(true).await;
+    let payload = echo_of("issue_comment.created.via_sign_in");
+    let posted = serde_json::json!({
+        "id": payload["comment"]["id"],
+        "html_url": "https://github.com/acme/widgets/issues/7#issuecomment-7187926184",
+        "user": {"login": PERSON, "id": PERSON_ID, "type": "User"},
+        "body": "Approve",
+        "created_at": "2026-11-26T12:00:02Z", "updated_at": "2026-11-26T12:00:02Z"
+    });
+    world.github.reply(201, posted.to_string());
+    let written = world.write(own_item(), comment()).await.expect("written");
+    assert_eq!(
+        written.object_id.as_deref(),
+        Some(payload["comment"]["id"].to_string().as_str())
+    );
+    world.clock.advance(Duration::from_secs(3));
+    assert_eq!(
+        echo_action(&world, "issue_comment", &payload, world.clock.now()).await,
+        Some(written.action.clone())
+    );
+    assert_eq!(
+        world
+            .record(&written.action)
+            .await
+            .echo_delivery_id
+            .as_deref(),
+        Some("d-echo")
+    );
+}
+
+#[tokio::test]
+async fn a_written_labels_echo_carries_the_written_action_id() {
+    let world = World::new(true).await;
+    world.github.reply(200, LABELS);
+    let mut payload = echo_of("issues.labeled");
+    payload["label"]["name"] = serde_json::json!("mintswarm");
+    let write = UserWrite::AddLabel {
+        label: "mintswarm".to_owned(),
+    };
+    let written = world.write(own_item(), write).await.expect("written");
+    assert_eq!(written.object_id, None);
+    world.clock.advance(Duration::from_secs(3));
+    assert_eq!(
+        echo_action(&world, "issues", &payload, world.clock.now()).await,
+        Some(written.action.clone())
+    );
 }

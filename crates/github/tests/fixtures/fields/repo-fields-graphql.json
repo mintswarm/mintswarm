@@ -1,0 +1,39 @@
+{
+  "data": {
+    "repository": {
+      "issueFields": {
+        "pageInfo": { "hasNextPage": false, "endCursor": null },
+        "nodes": [
+          {
+            "__typename": "IssueFieldSingleSelect",
+            "fullDatabaseId": "202",
+            "name": "Priority",
+            "options": [
+              { "databaseId": 2001, "name": "P0" },
+              { "databaseId": 2002, "name": "P1" },
+              { "databaseId": 2003, "name": "P2" }
+            ]
+          },
+          {
+            "__typename": "IssueFieldSingleSelect",
+            "fullDatabaseId": "101",
+            "name": "Effort",
+            "options": [
+              { "databaseId": 1001, "name": "XS" },
+              { "databaseId": 1002, "name": "S" },
+              { "databaseId": 1003, "name": "M" },
+              { "databaseId": 1004, "name": "L" },
+              { "databaseId": 1005, "name": "Huge" }
+            ]
+          },
+          {
+            "__typename": "IssueFieldText",
+            "fullDatabaseId": "303",
+            "name": "msw-short-title"
+          },
+          { "__typename": "IssueFieldDate" }
+        ]
+      }
+    }
+  }
+}

@@ -480,13 +480,19 @@ cat > "$stubs/gh" <<'EOF'
 # with no single_select_option. The repository's labels are in labels.json (served and
 # POSTed at repos/.../labels) and its issue statuses in statuses.json
 # ([{"id", "name", "category"}], four by default); api graphql with --input -
-# answers the planningStatuses query from them and applies setIssueStatus to the issue whose
+# answers the planningStatuses query from them (with errors and exit 0 while
+# statuses-errors exists) and applies setIssueStatus to the issue whose
 # node id is I_<n>, unless that issue has "status_ignores_set". The organisation's
 # field table is org-fields.json ([{"id", "name"}], msw-state, msw-plan,
 # msw-decomp and msw-short-title by default); orgs/<owner>/issue-fields lists it only while
 # org-fields-readable exists, and answers HTTP 403 otherwise, as it does for a bot
-# without read:org. repos/<owner>/<repo> answers the owner login in repo-owner
-# (mintswarm by default).
+# without read:org. api graphql answers the repository's issueFields query from the
+# same table only while repo-fields-readable exists, in the shape of GitHub's GraphQL
+# schema as introspected (a connection with pageInfo and nodes, each node's
+# __typename IssueFieldText for msw-short-title and IssueFieldSingleSelect otherwise,
+# its fullDatabaseId the id as a decimal string, and its name); otherwise it prints a
+# FORBIDDEN error and exits 1, as gh does for a GraphQL error.
+# repos/<owner>/<repo> answers the owner login in repo-owner (mintswarm by default).
 import json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from stublib import STATE, record, record_stdin, opt
@@ -523,7 +529,9 @@ elif argv[:2] == ["api", "graphql"]:
     spath = os.path.join(STATE, "statuses.json")
     statuses = json.load(open(spath)) if os.path.exists(spath) else STATUSES
     req = json.loads(data)
-    if "planningStatuses" in req["query"]:
+    if "planningStatuses" in req["query"] and os.path.exists(os.path.join(STATE, "statuses-errors")):
+        print(json.dumps({"data": None, "errors": [{"message": "x"}]}))
+    elif "planningStatuses" in req["query"]:
         print(json.dumps({"data": {"node": {"repository": {"planningStatuses": {"nodes": statuses}}}}}))
     elif "setIssueStatus" in req["query"]:
         n = req["variables"]["issue"][len("I_"):]
@@ -536,6 +544,16 @@ elif argv[:2] == ["api", "graphql"]:
             item["status"] = match[0]["name"]
         json.dump(issues, open(store, "w"))
         print(json.dumps({"data": {"setIssueStatus": {"clientMutationId": None}}}))
+    elif "issueFields" in req["query"]:
+        if not os.path.exists(os.path.join(STATE, "repo-fields-readable")):
+            print(json.dumps({"data": {"repository": None}, "errors": [{"type": "FORBIDDEN"}]}))
+            sys.exit(1)
+        opath = os.path.join(STATE, "org-fields.json")
+        table = json.load(open(opath)) if os.path.exists(opath) else ORG_FIELDS
+        nodes = [{"__typename": "IssueFieldText" if f["name"] in TEXT_FIELDS else "IssueFieldSingleSelect",
+                  "fullDatabaseId": str(f["id"]), "name": f["name"]} for f in table]
+        page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}
+        print(json.dumps({"data": {"repository": {"issueFields": page}}}))
     else:
         sys.exit(1)
 elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/(issue-field-values|labels)", a) for a in argv):
@@ -731,6 +749,12 @@ exits_2() {  # exits_2 COMMAND...: COMMAND fails as bad usage
   local rc=0
   "$@" </dev/null >/dev/null 2>&1 || rc=$?
   eq "$rc" 2
+}
+err_is() {  # err_is RC WANT COMMAND...: COMMAND exits RC and its stderr is exactly WANT; its stdout is not compared
+  local want_rc="$1" want="$2" rc=0; shift 2
+  "$@" </dev/null 2>"$sandbox/err.out" >/dev/null || rc=$?
+  cat "$sandbox/err.out"
+  eq "$rc" "$want_rc" && eq "$(cat "$sandbox/err.out")" "$want"
 }
 fails_saying() {  # fails_saying TEXT COMMAND...: COMMAND fails and its output contains TEXT
   local text="$1"; shift
@@ -1287,6 +1311,23 @@ check "create refuses a public App" \
 check "create refuses an invalid MSW_MANIFEST_TIMEOUT" \
   refused_early "MSW_MANIFEST_TIMEOUT must be a whole number" env MSW_MANIFEST_TIMEOUT=0 MSW_APP_CONFIG="$sandbox/none/bee-app.json" \
   "$S" create bee "$(manifest_copy mintswarm-dev-bee)"
+
+# An unexpected exception in the listener: with stdout closed, writing the code
+# raises AttributeError after the 200, and the listener prints only the crash line.
+ml_state=0123456789abcdef0123456789abcdef
+lport="$(free_port)"
+check "the listener with stdout closed starts" \
+  start_create ml-closed sh -c 'printf "%s\n" "$1" | exec python3 -I "$2" "$3" 30 page >&-' sh "$ml_state" "$here/manifest-listener.py" "$lport"
+check "and answers the matching redirect with 200" \
+  eq "$(probe get "$lport" "/?code=x&state=$ml_state" "127.0.0.1:$lport" | jq -c .status)" 200
+ml_crashed() {  # the listener exits 1, its last stderr line the crash line, with no traceback
+  local rc=0
+  finish_create || rc=$?
+  cat "$create_out.err"
+  eq "$rc" 1 && eq "$(tail -n 1 "$create_out.err")" "manifest-listener.py: internal error: unexpected AttributeError" &&
+    ! grep -qF Traceback "$create_out.err"
+}
+check "an unexpected exception prints only the crash line and exits 1" ml_crashed
 
 # mintswarm-dev-bee: the bee-app.json the later checks use.
 m_dev="$(manifest_copy mintswarm-dev-bee)"
@@ -2917,6 +2958,55 @@ check "re-requests a reviewer who has already reviewed" rerequests_once
 
 # --- assign-approvers.py -----------------------------------------------------
 
+# --- gh-errors.py ------------------------------------------------------------
+
+check "gh-errors.py compiles" \
+  python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+  "$here/gh-errors.py" "$sandbox/gh-errors.pyc"
+cat > "$sandbox/gh-errors-check.py" <<'EOF'
+# gh-errors.py's messages, compared exactly with its own words: a failed call
+# through bot-gh.sh to the gh stub, which answers 404 for a missing parent and
+# exits 1 with no stderr for an unknown GraphQL query.
+import importlib.util, json, sys
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("msw_github_errors", sys.argv[1] + "/gh-errors.py")
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+bot_gh = sys.argv[1] + "/bot-gh.sh"
+failures = []
+
+
+def eq(name, got, want):
+    if got != want:
+        failures.append("%s: expected %r, got %r" % (name, want, got))
+
+
+def raised(call):
+    try:
+        call()
+    except g.DomainError as exc:
+        return exc
+    failures.append("no DomainError from %r" % call)
+    return g.DomainError("")
+
+
+exc = raised(lambda: g.run([bot_gh, "api", "repos/{owner}/{repo}/issues/999/parent"]))
+eq("a refused call", (type(exc).__name__, str(exc), exc.http_status), ("CommandFailed", "bot-gh.sh api failed: exit 1", 404))
+exc = raised(lambda: g.run([bot_gh, "api", "graphql", "--input", "-"], json.dumps({"query": "x"})))
+eq("a failed call with no HTTP status", (str(exc), exc.http_status), ("bot-gh.sh api failed: exit 1", None))
+exc = raised(lambda: g.run(["/nonexistent/x"]))
+eq("a program that cannot be run", (type(exc).__name__, str(exc)), ("OsFailure", "cannot run x: no such file"))
+exc = raised(lambda: g.reply('{\n  "a": }', "GitHub's reply"))
+eq("a reply that is not JSON", (type(exc).__name__, str(exc)), ("BadJson", "GitHub's reply is not valid JSON (line 2, column 8)"))
+eq("an empty reply", g.reply("", "GitHub's reply"), None)
+for failure in failures:
+    print(failure)
+sys.exit(1 if failures else 0)
+EOF
+check "gh-errors.py words a failed call, a program that cannot run and bad JSON in its own words" \
+  env MSW_TOKEN="$DUMMY" python3 -I "$sandbox/gh-errors-check.py" "$here"
+
 A="$here/assign-approvers.py"
 check "assign-approvers.py compiles" \
   python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
@@ -3175,6 +3265,20 @@ release_no_config() {  # release with a malformed bee config exits 1, naming the
   eq "$rc" 1 && grep -qF "$sandbox/bad-bee-app.json has no usable slug" "$sandbox/aa.out"
 }
 check "release with a malformed bee config exits 1, naming it" release_no_config
+mkdir -p "$sandbox/bee-config-dir"
+printf '{' > "$sandbox/bee-config-bad.json"
+aa_bee_dir() { MSW_TOKEN="$DUMMY" MSW_APP_CONFIG="$sandbox/bee-config-dir" aa release 17 plan --dry-run; }
+aa_bee_json() { MSW_TOKEN="$DUMMY" MSW_APP_CONFIG="$sandbox/bee-config-bad.json" aa release 17 plan --dry-run; }
+check "an unreadable bee config is named with a fixed phrase" \
+  err_is 1 "assign-approvers.py: cannot read the bee's config $sandbox/bee-config-dir: read failed (see README.md, Roles)" aa_bee_dir
+check "a bee config that is not JSON is named with its line and column" \
+  err_is 1 "assign-approvers.py: the bee's config $sandbox/bee-config-bad.json is not valid JSON (line 1, column 2) (see README.md, Roles)" aa_bee_json
+aa_mint_fails() { MSW_STUB_CURL_FAIL=1 aa assign 14 pr --base "$ab_base" --paths a/x b/y; }
+check "a failed gh call is named with its exit status only" err_is 1 "assign-approvers.py: alice covers the group alice
+assign-approvers.py: bob covers the group bob
+assign-approvers.py: bot-gh.sh api failed: exit 1" aa_mint_fails
+check "an unresolvable base exits 2 in the tool's words" \
+  err_is 2 "assign-approvers.py: base ref 'no-such-ref' does not resolve to a commit" aa owners --base no-such-ref --paths a/x
 seed 16 '{"assignees": ["Alice", "Bob"], "events": [
   {"event": "assigned", "actor": {"login": "dave"}, "assignee": {"login": "Alice"}},
   {"event": "assigned", "actor": {"login": "dave"}, "assignee": {"login": "Bob"}}]}'
@@ -3389,6 +3493,29 @@ msw-plan: 50375240 (from the organisation)
 msw-decomp: 50375368 (from the organisation)
 msw-short-title: 50411001 (from the organisation) 50375368'
 rm -f "$MSW_STUB_STATE/org-fields-readable"
+cp "$MSW_FIELD_CACHE" "$sandbox/field-cache.saved"
+touch "$MSW_STUB_STATE/repo-fields-readable"
+check "fields resolve learns from the repository's issue fields when the organisation's are refused" \
+  eq "$(ms fields resolve --base "$real_base" 2>&1)" \
+  'msw-state: 50325307 (from the repository)
+msw-plan: 50375240 (from the repository)
+msw-decomp: 50375368 (from the repository)
+msw-short-title: 50411001 (from the repository)'
+printf '%s\n' '{"mintswarm": {}}' > "$MSW_FIELD_CACHE"
+seed 58 '{}'
+out="$(ms set 58 implementing --base "$off_base" 2>/dev/null)" || out="(failed) $out"
+check "set resolves an uncached id through the repository" \
+  eq "$out $(last_stdin) $(field_of 58) $(jq -c .mintswarm "$MSW_FIELD_CACHE")" \
+  'set #58 msw-state to implementing (was none) {"issue_field_values": [{"field_id": 50325307, "value": "implementing"}]} implementing {"msw-state":50325307}'
+rm -f "$MSW_STUB_STATE/repo-fields-readable"
+printf '%s\n' '{"mintswarm": {}}' > "$MSW_FIELD_CACHE"
+seed 59 '{}'
+posts_before="$(field_posts)"
+check "with neither readable, the error names the repository and the organisation" ms_rc 1 set 59 implementing --base "$off_base"
+check "naming the repository's issue fields and the organisation's, and writing nothing" \
+  eq "$(grep -c "repository's issue fields" "$sandbox/ms.out") $(grep -c 'organisation' "$sandbox/ms.out") $(( $(field_posts) - posts_before )) $(field_of 59)" \
+  '1 1 0 '
+mv "$sandbox/field-cache.saved" "$MSW_FIELD_CACHE"
 printf 'someone-else\n' > "$MSW_STUB_STATE/repo-owner"
 seed 56 '{}'
 check "the cache is keyed by account: another owner's id is not used" ms_rc 1 set 56 implementing --base "$off_base"
@@ -3398,9 +3525,27 @@ seed 57 '{"field_post_fails": true}'
 touch "$MSW_STUB_STATE/org-fields-readable"
 check "a POST failure other than an id refusal exits 1" ms_rc 1 set 57 implementing --base "$off_base"
 check "keeping the cached id, with no retry and nothing written" \
-  eq "$(grep -c 'dropped' "$sandbox/ms.out") $(grep -c 'HTTP 502' "$sandbox/ms.out") $(jq -c '.mintswarm."msw-state"' "$MSW_FIELD_CACHE") $(field_of 57)" \
-  '0 1 50325307 '
+  eq "$(grep -c 'dropped' "$sandbox/ms.out") $(jq -c '.mintswarm."msw-state"' "$MSW_FIELD_CACHE") $(field_of 57)" \
+  '0 50325307 '
+check "naming the failed call by its exit status only" eq "$(cat "$sandbox/ms.out")" \
+  'msw-state.py: bot-gh.sh api failed: exit 1; where issue fields are unavailable, set tracker.state.source: labels (#57)'
 rm -f "$MSW_STUB_STATE/org-fields-readable"
+seed 59 '{"status": "Todo"}'
+touch "$MSW_STUB_STATE/statuses-errors"
+check "a GraphQL answer with errors is refused in the tool's words" \
+  err_is 1 "msw-state.py: GitHub's GraphQL API refused a request for #59" ms set 59 implementing --base "$real_base"
+rm -f "$MSW_STUB_STATE/statuses-errors"
+mkdir -p "$sandbox/cache-dir"
+seed 60 '{}'
+ms_cache_dir() { MSW_FIELD_CACHE="$sandbox/cache-dir" ms set 60 implementing --base "$off_base"; }
+check "an unreadable field id cache is named with a fixed phrase" \
+  err_is 1 "msw-state.py: cannot read the field id cache $sandbox/cache-dir: read failed" ms_cache_dir
+printf '#!/bin/sh\necho boom >&2\nexit 2\n' > "$sandbox/fake-runner"
+chmod 755 "$sandbox/fake-runner"
+printf 'any text\n' > "$sandbox/fr.md"
+ms_fake_runner() { MSW_RUST_BIN="$sandbox/fake-runner" python3 -I "$MS" short-title read "$sandbox/fr.md"; }
+check "a runner's own stderr is not relayed" \
+  err_is 1 "msw-state.py: the analysis: the frontmatter is not usable: the runner exited 2" ms_fake_runner
 
 seed 43 '{"fields_unavailable": true}'
 check "unavailable issue fields exit 1" ms_rc 1 set 43 implementing --base "$real_base"
@@ -3738,6 +3883,7 @@ dev="$sandbox/dev-tools"
 mkdir -p "$dev"
 cp -R "$here" "$dev/github"
 cp "$here/../project-setup.py" "$dev/project-setup.py"
+cp "$here/../errors.py" "$dev/errors.py"
 cat > "$dev/project-setup.yaml" <<'EOF'
 project: widgets
 repositories:

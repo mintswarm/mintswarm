@@ -1,6 +1,6 @@
-//! A stub `ObserveService` and `IntakeService` on loopback, which log every request with its
-//! `x-mintswarm-client` value and answer fixed responses, and a temporary home to run the
-//! built `mintswarm` binary in.
+//! A stub `ObserveService`, `IntakeService` and `AuthService` on loopback, which log every
+//! request with its `x-mintswarm-client` and `authorization` values and answer fixed responses,
+//! and a temporary home to run the built `mintswarm` binary in, with fake keychain tools.
 //!
 //! `GetItem` for [`MISSING_ITEM`] answers `NOT_FOUND` with the `ErrorInfo` reason
 //! `ITEM_NOT_FOUND`, and `GetJob` for [`BAD_JOB`] answers `INVALID_ARGUMENT` with no details.
@@ -11,13 +11,62 @@
 //! `DRAFT_NOT_FOUND`. `SearchTickets` answers one fixed ticket. `SubmitTicket` answers the draft
 //! submitted, with an issue number kept per `(session, request_id)`: a new pair gets the next
 //! number from 100 up, and a pair seen before gets its own number again.
+//!
+//! `ListProviders` answers the providers [`Stub::set_providers`] set, `github` alone by default.
+//! `BeginLogin` answers a device challenge for `github`, `slow`, `flaky` and `refused`, one
+//! without a handle for `nohandle`, `credentials` for `token`, and for `oidc` a `redirect` to an
+//! authorise URL carrying [`OIDC_STATE`] and the request's loopback URI. A challenge has
+//! [`USER_CODE`], [`VERIFY_URL`] and [`DESCRIPTION`], an interval of 1 s and expires in 60 s, or
+//! in 1 s for `slow`. `PollDeviceLogin` answers `pending` once and then a grant for `github`,
+//! `UNAVAILABLE` once and then a grant for `flaky`, `INVALID_ARGUMENT` for `refused`, and
+//! `pending` always for `slow`. `CompleteLogin` grants a session for [`LOGIN_TOKEN`], and for a
+//! loopback redirect with [`OIDC_CODE`] and [`OIDC_STATE`], and
+//! answers `UNAUTHENTICATED` otherwise. Every grant carries [`SESSION_TOKEN`]. `GetSession`
+//! answers a session for the bearer [`SESSION_TOKEN`], and `UNAUTHENTICATED` otherwise.
+//! `Logout` answers `OK` for [`SESSION_TOKEN`], `UNAVAILABLE` for [`FAILING_TOKEN`] and
+//! `UNAUTHENTICATED` otherwise, [`EXPIRED_TOKEN`] included.
+//!
+//! `BeginLink` and `Unlink` answer `UNAUTHENTICATED` for any bearer but [`SESSION_TOKEN`].
+//! `BeginLink` answers a device challenge with the handle [`LINK_HANDLE`], [`USER_CODE`] and
+//! [`VERIFY_URL`], no description, an interval of 1 s, and an expiry of 60 s, or 1 s in
+//! [`LinkMode::Slow`]. `PollDeviceLink` answers as [`Stub::set_link_mode`] set, and `NOT_FOUND`
+//! for any other handle: [`LinkMode::Granted`], the default, answers `pending` and then the
+//! link of `octocat`; [`LinkMode::Taken`] `pending` and then `ALREADY_EXISTS`;
+//! [`LinkMode::Spent`] `UNAVAILABLE` and then `NOT_FOUND`, as when a grant spends the handle
+//! before the poll is tried again; and [`LinkMode::Slow`] `pending` always. `Unlink` answers
+//! `{}`.
+//!
+//! The items and pull requests `GetItem`, `ListItems`, `GetPull` and `ListPulls` answer carry
+//! the availability [`Stub::set_availability`] set, none by default. `SubmitTicket` refuses a
+//! name ending in [`REFUSED_DRAFT`] as the plane refuses a person's write, with
+//! `PERMISSION_DENIED`, `ACTION_REFUSED` and an `ActionRefusal` of `comment`, `link_broken` and
+//! [`REFUSED_URL`].
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 
+use mintswarm_proto::auth::v1::auth_service_server::{AuthService, AuthServiceServer};
+use mintswarm_proto::auth::v1::{
+    AcceptOwnersRequest, AcceptOwnersResponse, ActionAvailability, ActionKind, ActionRefusal,
+    AvailabilityReason, BeginFreshSignInRequest, BeginFreshSignInResponse, BeginHostConfirmRequest,
+    BeginHostConfirmResponse, BeginLinkRequest, BeginLinkResponse, BeginLoginRequest,
+    BeginLoginResponse, CompleteFreshSignInRequest, CompleteFreshSignInResponse,
+    CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
+    CredentialsExpected, DeviceChallenge, DevicePending, GetAcceptedStateRequest,
+    GetAcceptedStateResponse, GetLinkRequest, GetLinkResponse, GetSessionRequest,
+    GetSessionResponse, Link, LinkState, ListProvidersRequest, ListProvidersResponse,
+    ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse,
+    PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse,
+    PollFreshSignInRequest, PollFreshSignInResponse, Provider, ProviderKind as WireKind, Redirect,
+    RevokeSessionRequest, RevokeSessionResponse, Session, SessionGrant, UnlinkRequest,
+    UnlinkResponse, begin_link_response, begin_login_response, complete_login_request,
+    poll_device_link_response, poll_device_login_response,
+};
+use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::control::v1::intake_service_server::{IntakeService, IntakeServiceServer};
 use mintswarm_proto::control::v1::observe_service_server::{ObserveService, ObserveServiceServer};
 use mintswarm_proto::control::v1::{
@@ -30,8 +79,10 @@ use mintswarm_proto::control::v1::{
     SubmitTicketRequest, Ticket, TicketDraft, TicketDraftState, TicketFinding,
     ValidateTicketRequest, ValidateTicketResponse,
 };
+use mintswarm_proto::prost_types;
 use mintswarm_proto::watch::v1::UntrustedText;
-use prost::Message;
+use prost::{Message, Name as _};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -51,8 +102,48 @@ pub const STALE_DRAFT: &str = "/stale";
 /// The name suffix `ValidateTicket` refuses with `NOT_FOUND` and `DRAFT_NOT_FOUND`.
 pub const MISSING_DRAFT: &str = "/missing";
 
+/// The name suffix `SubmitTicket` refuses with `PERMISSION_DENIED` and `ACTION_REFUSED`.
+#[allow(dead_code, reason = "tests/availability.rs alone uses it")]
+pub const REFUSED_DRAFT: &str = "/refused";
+
+/// The fallback URL of the refused `SubmitTicket`.
+pub const REFUSED_URL: &str = "https://github.com/acme/widgets/issues/42#new_comment_field";
+
+/// The handle of the link's device challenge.
+pub const LINK_HANDLE: &str = "link-handle";
+
 /// The first issue number `SubmitTicket` answers.
 const FIRST_ISSUE: u64 = 100;
+
+/// The session token every grant carries, which `GetSession` and `Logout` accept.
+pub const SESSION_TOKEN: &str = "c2Vzc2lvbi10b2tlbg";
+
+/// A token whose session has ended: `GetSession` and `Logout` answer `UNAUTHENTICATED`.
+#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+pub const EXPIRED_TOKEN: &str = "ZXhwaXJlZC10b2tlbg";
+
+/// A token `Logout` answers `UNAVAILABLE` for.
+pub const FAILING_TOKEN: &str = "ZmFpbGluZy10b2tlbg";
+
+/// The login token `CompleteLogin` grants a session for.
+pub const LOGIN_TOKEN: &str = "bG9naW4tdG9rZW4";
+
+/// The `state` of the `oidc` provider's authorise URL.
+#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+pub const OIDC_STATE: &str = "c3RhdGUtb2YtdGhlLWZsb3c";
+
+/// The authorisation code the `oidc` provider's `CompleteLogin` grants a session for.
+#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+pub const OIDC_CODE: &str = "b2lkYy1jb2Rl";
+
+/// The device challenge's user code.
+pub const USER_CODE: &str = "WDJB-MJHT";
+
+/// The device challenge's verification URL.
+pub const VERIFY_URL: &str = "https://github.com/login/device";
+
+/// The device challenge's request description.
+pub const DESCRIPTION: &str = "Sign-in request from the mintswarm CLI on testhost at 12:00 UTC";
 
 /// One request the stub received, by its RPC.
 #[derive(Debug)]
@@ -69,6 +160,30 @@ pub enum Logged {
     ValidateTicket(ValidateTicketRequest),
     SearchTickets(SearchTicketsRequest),
     SubmitTicket(SubmitTicketRequest),
+    ListProviders(ListProvidersRequest),
+    BeginLogin(BeginLoginRequest),
+    PollDeviceLogin(PollDeviceLoginRequest),
+    CompleteLogin(CompleteLoginRequest),
+    GetSession(GetSessionRequest),
+    Logout(LogoutRequest),
+    BeginLink(BeginLinkRequest),
+    PollDeviceLink(PollDeviceLinkRequest),
+    Unlink(UnlinkRequest),
+}
+
+/// How the stub's link flow answers.
+#[allow(dead_code, reason = "tests/link.rs alone uses it")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkMode {
+    /// `pending`, then the link of `octocat`.
+    #[default]
+    Granted,
+    /// `pending`, then `ALREADY_EXISTS`: the account is linked to another identity.
+    Taken,
+    /// `UNAVAILABLE`, then `NOT_FOUND`: a grant spent the handle.
+    Spent,
+    /// A challenge that expires in 1 s, `pending` always.
+    Slow,
 }
 
 impl Logged {
@@ -87,6 +202,15 @@ impl Logged {
             Self::ValidateTicket(request) => ("ValidateTicket", request.encode_to_vec()),
             Self::SearchTickets(request) => ("SearchTickets", request.encode_to_vec()),
             Self::SubmitTicket(request) => ("SubmitTicket", request.encode_to_vec()),
+            Self::ListProviders(request) => ("ListProviders", request.encode_to_vec()),
+            Self::BeginLogin(request) => ("BeginLogin", request.encode_to_vec()),
+            Self::PollDeviceLogin(request) => ("PollDeviceLogin", request.encode_to_vec()),
+            Self::CompleteLogin(request) => ("CompleteLogin", request.encode_to_vec()),
+            Self::GetSession(request) => ("GetSession", request.encode_to_vec()),
+            Self::Logout(request) => ("Logout", request.encode_to_vec()),
+            Self::BeginLink(request) => ("BeginLink", request.encode_to_vec()),
+            Self::PollDeviceLink(request) => ("PollDeviceLink", request.encode_to_vec()),
+            Self::Unlink(request) => ("Unlink", request.encode_to_vec()),
         }
     }
 }
@@ -172,8 +296,16 @@ pub fn runs() -> ListStageRunsResponse {
     }
 }
 
-/// Every request the stub received, in order, each with its `x-mintswarm-client` value.
-type Log = Arc<Mutex<Vec<(Logged, Option<String>)>>>;
+/// One logged request, with its `x-mintswarm-client` and `authorization` values.
+struct Entry {
+    logged: Logged,
+    client: Option<String>,
+    #[allow(dead_code, reason = "tests/login.rs and tests/link.rs alone read it")]
+    authorization: Option<String>,
+}
+
+/// Every request the stub received, in order.
+type Log = Arc<Mutex<Vec<Entry>>>;
 
 /// The text as an untruncated `UntrustedText`.
 fn untrusted(text: &str) -> UntrustedText {
@@ -269,26 +401,100 @@ fn refusal(code: Code, message: &str, reason: &str) -> Status {
     )
 }
 
-/// The service: logs the request with its `x-mintswarm-client` value, then answers.
+/// The refusal of a person's write, as the plane's `user_writes::refusal` builds it: an
+/// `ActionRefusal` of `comment`, `link_broken` and [`REFUSED_URL`].
+fn refused_write() -> Status {
+    let message = "the write is refused; perform it on GitHub";
+    let info = tonic_types::pb::ErrorInfo {
+        reason: "ACTION_REFUSED".to_owned(),
+        domain: "mintswarm.dev".to_owned(),
+        metadata: HashMap::new(),
+    };
+    let detail = ActionRefusal {
+        action: ActionKind::Comment as i32,
+        reason: AvailabilityReason::LinkBroken as i32,
+        url: REFUSED_URL.to_owned(),
+    };
+    let status = tonic_types::pb::Status {
+        code: Code::PermissionDenied.into(),
+        message: message.to_owned(),
+        details: vec![
+            prost_types::Any {
+                type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+                value: info.encode_to_vec(),
+            },
+            prost_types::Any {
+                type_url: format!("type.googleapis.com/{}", ActionRefusal::full_name()),
+                value: detail.encode_to_vec(),
+            },
+        ],
+    };
+    Status::with_details(
+        Code::PermissionDenied,
+        message,
+        status.encode_to_vec().into(),
+    )
+}
+
+/// The service: logs the request with its `x-mintswarm-client` and `authorization` values,
+/// then answers.
 #[derive(Clone)]
 struct Service {
     log: Log,
     issues: Arc<Mutex<HashMap<(String, String), u64>>>,
+    providers: Arc<Mutex<Vec<String>>>,
+    polls: Arc<Mutex<HashMap<String, u32>>>,
+    link_mode: Arc<Mutex<LinkMode>>,
+    availability: Arc<Mutex<Vec<ActionAvailability>>>,
 }
 
 impl Service {
-    /// Logs `request` as `wrap` makes it, with its client value, and returns its message.
-    fn record<M: Clone>(&self, request: Request<M>, wrap: impl FnOnce(M) -> Logged) -> M {
-        let client = request
-            .metadata()
-            .get("x-mintswarm-client")
-            .map(|value| value.to_str().expect("an ASCII client value").to_owned());
+    /// The availability every item and pull request carries.
+    fn availability(&self) -> Vec<ActionAvailability> {
+        self.availability
+            .lock()
+            .expect("the availability is not poisoned")
+            .clone()
+    }
+
+    /// The number of polls of `handle` so far, this one included.
+    fn count_poll(&self, handle: &str) -> u32 {
+        let mut polls = self.polls.lock().expect("the polls are not poisoned");
+        let count = polls.entry(handle.to_owned()).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    /// Logs `request` as `wrap` makes it, with its client and authorization values, and
+    /// returns its message and authorization value.
+    fn logged<M: Clone>(
+        &self,
+        request: Request<M>,
+        wrap: impl FnOnce(M) -> Logged,
+    ) -> (M, Option<String>) {
+        let value = |name: &str| {
+            request
+                .metadata()
+                .get(name)
+                .map(|value| value.to_str().expect("an ASCII value").to_owned())
+        };
+        let client = value("x-mintswarm-client");
+        let authorization = value("authorization");
         let message = request.into_inner();
         self.log
             .lock()
             .expect("the log is not poisoned")
-            .push((wrap(message.clone()), client));
-        message
+            .push(Entry {
+                logged: wrap(message.clone()),
+                client,
+                authorization: authorization.clone(),
+            });
+        (message, authorization)
+    }
+
+    /// Logs `request` as `wrap` makes it, with its client value, and returns its message.
+    fn record<M: Clone>(&self, request: Request<M>, wrap: impl FnOnce(M) -> Logged) -> M {
+        self.logged(request, wrap).0
     }
 }
 
@@ -307,7 +513,11 @@ impl ObserveService for Service {
         request: Request<ListItemsRequest>,
     ) -> Result<Response<ListItemsResponse>, Status> {
         self.record(request, Logged::ListItems);
-        Ok(Response::new(items()))
+        let mut answer = items();
+        for item in &mut answer.items {
+            item.availability = self.availability();
+        }
+        Ok(Response::new(answer))
     }
 
     async fn get_item(&self, request: Request<GetItemRequest>) -> Result<Response<Item>, Status> {
@@ -315,7 +525,10 @@ impl ObserveService for Service {
         if request.number == MISSING_ITEM {
             return Err(refusal(Code::NotFound, "no such item", "ITEM_NOT_FOUND"));
         }
-        Ok(Response::new(item()))
+        Ok(Response::new(Item {
+            availability: self.availability(),
+            ..item()
+        }))
     }
 
     async fn list_pulls(
@@ -323,12 +536,19 @@ impl ObserveService for Service {
         request: Request<ListPullsRequest>,
     ) -> Result<Response<ListPullsResponse>, Status> {
         self.record(request, Logged::ListPulls);
-        Ok(Response::new(pulls()))
+        let mut answer = pulls();
+        for pull in &mut answer.pulls {
+            pull.availability = self.availability();
+        }
+        Ok(Response::new(answer))
     }
 
     async fn get_pull(&self, request: Request<GetPullRequest>) -> Result<Response<Pull>, Status> {
         self.record(request, Logged::GetPull);
-        Ok(Response::new(pull()))
+        Ok(Response::new(Pull {
+            availability: self.availability(),
+            ..pull()
+        }))
     }
 
     async fn list_jobs(
@@ -421,6 +641,9 @@ impl IntakeService for Service {
         request: Request<SubmitTicketRequest>,
     ) -> Result<Response<TicketDraft>, Status> {
         let request = self.record(request, Logged::SubmitTicket);
+        if request.name.ends_with(REFUSED_DRAFT) {
+            return Err(refused_write());
+        }
         let issue = {
             let mut issues = self.issues.lock().expect("the issues are not poisoned");
             let next = FIRST_ISSUE + u64::try_from(issues.len()).expect("a few issues");
@@ -432,10 +655,333 @@ impl IntakeService for Service {
     }
 }
 
+/// A session grant carrying [`SESSION_TOKEN`].
+fn grant() -> SessionGrant {
+    SessionGrant {
+        session_id: "session-1".to_owned(),
+        token: Some(Secret {
+            value: SESSION_TOKEN.to_owned(),
+        }),
+        expires_at: Some(in_seconds(3600)),
+        idle_limit: Some(prost_types::Duration {
+            seconds: 600,
+            nanos: 0,
+        }),
+    }
+}
+
+/// The time `seconds` from now.
+fn in_seconds(seconds: i64) -> prost_types::Timestamp {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is past the epoch");
+    prost_types::Timestamp {
+        seconds: i64::try_from(now.as_secs()).expect("a recent time") + seconds,
+        nanos: 0,
+    }
+}
+
+/// The bearer value of `token`.
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+#[tonic::async_trait]
+impl AuthService for Service {
+    async fn list_providers(
+        &self,
+        request: Request<ListProvidersRequest>,
+    ) -> Result<Response<ListProvidersResponse>, Status> {
+        self.record(request, Logged::ListProviders);
+        let providers = self
+            .providers
+            .lock()
+            .expect("the providers are not poisoned")
+            .iter()
+            .map(|id| Provider {
+                id: id.clone(),
+                display_name: id.clone(),
+                kind: WireKind::Token as i32,
+            })
+            .collect();
+        Ok(Response::new(ListProvidersResponse { providers }))
+    }
+
+    async fn begin_login(
+        &self,
+        request: Request<BeginLoginRequest>,
+    ) -> Result<Response<BeginLoginResponse>, Status> {
+        let request = self.record(request, Logged::BeginLogin);
+        let challenge = |handle: bool, expires: i64| {
+            begin_login_response::Start::Device(DeviceChallenge {
+                user_code: USER_CODE.to_owned(),
+                verification_url: VERIFY_URL.to_owned(),
+                interval: Some(prost_types::Duration {
+                    seconds: 1,
+                    nanos: 0,
+                }),
+                expires_at: Some(in_seconds(expires)),
+                handle: handle.then(|| Secret {
+                    value: format!("handle-{}", request.provider),
+                }),
+                description: DESCRIPTION.to_owned(),
+            })
+        };
+        let start = match request.provider.as_str() {
+            "github" | "flaky" | "refused" => challenge(true, 60),
+            "slow" => challenge(true, 1),
+            "nohandle" => challenge(false, 60),
+            "token" => begin_login_response::Start::Credentials(CredentialsExpected {}),
+            "oidc" => begin_login_response::Start::Redirect(Redirect {
+                url: format!(
+                    "https://id.example.test/authorize?client_id=mintswarm&state={OIDC_STATE}&redirect_uri={}",
+                    request.loopback_redirect_uri
+                ),
+            }),
+            _ => return Err(Status::invalid_argument("no such provider")),
+        };
+        Ok(Response::new(BeginLoginResponse { start: Some(start) }))
+    }
+
+    async fn poll_device_login(
+        &self,
+        request: Request<PollDeviceLoginRequest>,
+    ) -> Result<Response<PollDeviceLoginResponse>, Status> {
+        let request = self.record(request, Logged::PollDeviceLogin);
+        let handle = request
+            .handle
+            .map(|handle| handle.value)
+            .unwrap_or_default();
+        let count = self.count_poll(&handle);
+        let pending = || poll_device_login_response::Result::Pending(DevicePending {});
+        let granted = || poll_device_login_response::Result::Session(grant());
+        let result = match (handle.as_str(), count) {
+            ("handle-github", 1) | ("handle-slow", _) => pending(),
+            ("handle-flaky", 1) => return Err(Status::unavailable("try again")),
+            ("handle-github" | "handle-flaky", _) => granted(),
+            ("handle-refused", _) => return Err(Status::invalid_argument("refused")),
+            _ => return Err(Status::not_found("no such login")),
+        };
+        Ok(Response::new(PollDeviceLoginResponse {
+            result: Some(result),
+        }))
+    }
+
+    async fn complete_login(
+        &self,
+        request: Request<CompleteLoginRequest>,
+    ) -> Result<Response<CompleteLoginResponse>, Status> {
+        let request = self.record(request, Logged::CompleteLogin);
+        match request.credentials {
+            Some(complete_login_request::Credentials::Token(token))
+                if token.value == LOGIN_TOKEN =>
+            {
+                Ok(Response::new(CompleteLoginResponse {
+                    session: Some(grant()),
+                }))
+            }
+            Some(complete_login_request::Credentials::Redirect(redirect))
+                if redirect
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| code.value == OIDC_CODE)
+                    && redirect.state == OIDC_STATE =>
+            {
+                Ok(Response::new(CompleteLoginResponse {
+                    session: Some(grant()),
+                }))
+            }
+            _ => Err(Status::unauthenticated("the login token is not valid")),
+        }
+    }
+
+    async fn get_session(
+        &self,
+        request: Request<GetSessionRequest>,
+    ) -> Result<Response<GetSessionResponse>, Status> {
+        let (_, authorization) = self.logged(request, Logged::GetSession);
+        if authorization != Some(bearer(SESSION_TOKEN)) {
+            return Err(Status::unauthenticated("no session"));
+        }
+        Ok(Response::new(GetSessionResponse {
+            session: Some(Session {
+                id: "session-1".to_owned(),
+                provider: "github".to_owned(),
+                current: true,
+                ..Session::default()
+            }),
+        }))
+    }
+
+    async fn list_sessions(
+        &self,
+        _request: Request<ListSessionsRequest>,
+    ) -> Result<Response<ListSessionsResponse>, Status> {
+        Err(Status::unimplemented("the CLI lists no sessions"))
+    }
+
+    async fn revoke_session(
+        &self,
+        _request: Request<RevokeSessionRequest>,
+    ) -> Result<Response<RevokeSessionResponse>, Status> {
+        Err(Status::unimplemented("the CLI revokes no sessions"))
+    }
+
+    async fn logout(
+        &self,
+        request: Request<LogoutRequest>,
+    ) -> Result<Response<LogoutResponse>, Status> {
+        let (_, authorization) = self.logged(request, Logged::Logout);
+        match authorization {
+            Some(value) if value == bearer(SESSION_TOKEN) => Ok(Response::new(LogoutResponse {})),
+            Some(value) if value == bearer(FAILING_TOKEN) => {
+                Err(Status::unavailable("the database is unreachable"))
+            }
+            _ => Err(Status::unauthenticated("no session")),
+        }
+    }
+
+    async fn begin_link(
+        &self,
+        request: Request<BeginLinkRequest>,
+    ) -> Result<Response<BeginLinkResponse>, Status> {
+        let (_, authorization) = self.logged(request, Logged::BeginLink);
+        if authorization != Some(bearer(SESSION_TOKEN)) {
+            return Err(Status::unauthenticated("no session"));
+        }
+        let mode = *self.link_mode.lock().expect("the mode is not poisoned");
+        let expires = if mode == LinkMode::Slow { 1 } else { 60 };
+        let challenge = DeviceChallenge {
+            user_code: USER_CODE.to_owned(),
+            verification_url: VERIFY_URL.to_owned(),
+            interval: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            expires_at: Some(in_seconds(expires)),
+            handle: Some(Secret {
+                value: LINK_HANDLE.to_owned(),
+            }),
+            description: String::new(),
+        };
+        Ok(Response::new(BeginLinkResponse {
+            start: Some(begin_link_response::Start::Device(challenge)),
+        }))
+    }
+
+    async fn poll_device_link(
+        &self,
+        request: Request<PollDeviceLinkRequest>,
+    ) -> Result<Response<PollDeviceLinkResponse>, Status> {
+        let request = self.record(request, Logged::PollDeviceLink);
+        let handle = request
+            .handle
+            .map(|handle| handle.value)
+            .unwrap_or_default();
+        if handle != LINK_HANDLE {
+            return Err(Status::not_found("no such link"));
+        }
+        let count = self.count_poll(&handle);
+        let mode = *self.link_mode.lock().expect("the mode is not poisoned");
+        let pending = poll_device_link_response::Result::Pending(DevicePending {});
+        let result = match (mode, count) {
+            (LinkMode::Granted | LinkMode::Taken, 1) | (LinkMode::Slow, _) => pending,
+            (LinkMode::Granted, _) => poll_device_link_response::Result::Link(Link {
+                state: LinkState::Active as i32,
+                login: "octocat".to_owned(),
+                github_user_id: 1,
+            }),
+            (LinkMode::Taken, _) => {
+                return Err(Status::already_exists(
+                    "the GitHub account is linked to another identity",
+                ));
+            }
+            (LinkMode::Spent, 1) => return Err(Status::unavailable("try again")),
+            (LinkMode::Spent, _) => return Err(Status::not_found("no such link")),
+        };
+        Ok(Response::new(PollDeviceLinkResponse {
+            result: Some(result),
+        }))
+    }
+
+    async fn complete_link(
+        &self,
+        _request: Request<CompleteLinkRequest>,
+    ) -> Result<Response<CompleteLinkResponse>, Status> {
+        Err(Status::unimplemented("the CLI does not link"))
+    }
+
+    async fn unlink(
+        &self,
+        request: Request<UnlinkRequest>,
+    ) -> Result<Response<UnlinkResponse>, Status> {
+        let (_, authorization) = self.logged(request, Logged::Unlink);
+        if authorization != Some(bearer(SESSION_TOKEN)) {
+            return Err(Status::unauthenticated("no session"));
+        }
+        Ok(Response::new(UnlinkResponse {}))
+    }
+
+    async fn get_link(
+        &self,
+        _request: Request<GetLinkRequest>,
+    ) -> Result<Response<GetLinkResponse>, Status> {
+        Err(Status::unimplemented("the CLI does not link"))
+    }
+
+    async fn begin_fresh_sign_in(
+        &self,
+        _request: Request<BeginFreshSignInRequest>,
+    ) -> Result<Response<BeginFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn poll_fresh_sign_in(
+        &self,
+        _request: Request<PollFreshSignInRequest>,
+    ) -> Result<Response<PollFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn complete_fresh_sign_in(
+        &self,
+        _request: Request<CompleteFreshSignInRequest>,
+    ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn begin_host_confirm(
+        &self,
+        _request: Request<BeginHostConfirmRequest>,
+    ) -> Result<Response<BeginHostConfirmResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn get_accepted_state(
+        &self,
+        _request: Request<GetAcceptedStateRequest>,
+    ) -> Result<Response<GetAcceptedStateResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn accept_owners(
+        &self,
+        _request: Request<AcceptOwnersRequest>,
+    ) -> Result<Response<AcceptOwnersResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+}
+
 /// A served stub; stops when dropped.
 pub struct Stub {
     addr: SocketAddr,
     log: Log,
+    #[allow(dead_code, reason = "tests/login.rs alone sets it")]
+    providers: Arc<Mutex<Vec<String>>>,
+    #[allow(dead_code, reason = "tests/link.rs alone sets it")]
+    link_mode: Arc<Mutex<LinkMode>>,
+    #[allow(dead_code, reason = "tests/availability.rs alone sets it")]
+    availability: Arc<Mutex<Vec<ActionAvailability>>>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -447,15 +993,23 @@ impl Stub {
             .expect("a loopback port is free");
         let addr = listener.local_addr().expect("the listener has an address");
         let log = Arc::new(Mutex::new(Vec::new()));
+        let providers = Arc::new(Mutex::new(vec!["github".to_owned()]));
+        let link_mode = Arc::new(Mutex::new(LinkMode::default()));
+        let availability = Arc::new(Mutex::new(Vec::new()));
         let service = Service {
             log: Arc::clone(&log),
             issues: Arc::new(Mutex::new(HashMap::new())),
+            providers: Arc::clone(&providers),
+            polls: Arc::new(Mutex::new(HashMap::new())),
+            link_mode: Arc::clone(&link_mode),
+            availability: Arc::clone(&availability),
         };
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(
             Server::builder()
                 .add_service(ObserveServiceServer::new(service.clone()))
-                .add_service(IntakeServiceServer::new(service))
+                .add_service(IntakeServiceServer::new(service.clone()))
+                .add_service(AuthServiceServer::new(service))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                     let _ = stopped.await;
                 }),
@@ -463,6 +1017,9 @@ impl Stub {
         Self {
             addr,
             log,
+            providers,
+            link_mode,
+            availability,
             _stop: stop,
         }
     }
@@ -477,12 +1034,12 @@ impl Stub {
     pub fn requests<M: Message + Default>(&self, rpc: &str) -> Vec<(M, Option<String>)> {
         let log = self.log.lock().expect("the log is not poisoned");
         log.iter()
-            .filter_map(|(logged, client)| {
-                let (name, bytes) = logged.parts();
+            .filter_map(|entry| {
+                let (name, bytes) = entry.logged.parts();
                 (name == rpc).then(|| {
                     let message =
                         M::decode(bytes.as_slice()).expect("the request decodes as its own type");
-                    (message, client.clone())
+                    (message, entry.client.clone())
                 })
             })
             .collect()
@@ -504,8 +1061,78 @@ impl Stub {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "some test files alone use them, and every test crate compiles the whole stub"
+)]
+impl Stub {
+    /// Sets how the link flow answers.
+    pub fn set_link_mode(&self, mode: LinkMode) {
+        *self.link_mode.lock().expect("the mode is not poisoned") = mode;
+    }
+
+    /// Sets the availability every item and pull request carries.
+    pub fn set_availability(&self, entries: Vec<ActionAvailability>) {
+        *self
+            .availability
+            .lock()
+            .expect("the availability is not poisoned") = entries;
+    }
+
+    /// Sets the providers `ListProviders` answers.
+    pub fn set_providers(&self, ids: &[&str]) {
+        *self
+            .providers
+            .lock()
+            .expect("the providers are not poisoned") =
+            ids.iter().map(|&id| id.to_owned()).collect();
+    }
+
+    /// The stub's origin, which keys the CLI's stored session.
+    pub fn origin(&self) -> String {
+        self.address()
+    }
+
+    /// The number of requests the stub received, of any RPC.
+    pub fn total(&self) -> usize {
+        self.log.lock().expect("the log is not poisoned").len()
+    }
+
+    /// The RPC names of every request the stub received, in order.
+    pub fn rpcs(&self) -> Vec<&'static str> {
+        let log = self.log.lock().expect("the log is not poisoned");
+        log.iter().map(|entry| entry.logged.parts().0).collect()
+    }
+
+    /// The `authorization` value of every request of `rpc` the stub received, in order.
+    pub fn authorizations(&self, rpc: &str) -> Vec<Option<String>> {
+        let log = self.log.lock().expect("the log is not poisoned");
+        log.iter()
+            .filter(|entry| entry.logged.parts().0 == rpc)
+            .map(|entry| entry.authorization.clone())
+            .collect()
+    }
+}
+
+/// The fake keychain tool, `security` and `secret-tool` alike: it logs its argv, keeps one
+/// entry in a state file, takes a token on stdin as each tool does, and prints the entry and a
+/// newline on a read, as `security -w` does.
+#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+const FAKE_TOOL: &str = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+echo "$*" >> 'ARGV'
+case "$1" in
+  -i) read -r line; printf '%s' "${line##* }" > 'STATE' ;;
+  store) cat > 'STATE' ;;
+  find-generic-password|lookup) [ -s 'STATE' ] || exit 44; cat 'STATE'; echo ;;
+  delete-generic-password|clear) [ -e 'STATE' ] || exit 44; rm -f 'STATE' ;;
+  *) exit 2 ;;
+esac
+"#;
+
 /// A temporary `HOME` and `XDG_CONFIG_HOME` for the binary, so a developer's own config is
-/// never read.
+/// never read, and a `PATH` of its own `bin` directory, empty unless [`Home::fake_keychain`]
+/// fills it, so no test reaches the developer's keychain.
 pub struct Home {
     dir: tempfile::TempDir,
 }
@@ -513,9 +1140,16 @@ pub struct Home {
 impl Home {
     /// A new, empty home.
     pub fn new() -> Self {
-        Self {
+        let home = Self {
             dir: tempfile::tempdir().expect("a temporary directory"),
-        }
+        };
+        std::fs::create_dir_all(home.bin()).expect("the bin directory is created");
+        home
+    }
+
+    /// The only directory on the binary's `PATH`.
+    fn bin(&self) -> PathBuf {
+        self.dir.path().join("bin")
     }
 
     /// The `HOME` the binary runs with.
@@ -542,16 +1176,27 @@ impl Home {
         self.write(&self.xdg().join("mintswarm/cli.toml"), contents)
     }
 
-    /// Runs the binary with `args`, with `HOME` set and `XDG_CONFIG_HOME` set when `xdg`.
-    pub async fn run_with(&self, xdg: bool, args: &[&str]) -> Output {
+    /// The binary with `args`, `PATH` and `HOME` set, and `XDG_CONFIG_HOME` set when `xdg`.
+    fn command_with(&self, xdg: bool, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mintswarm"));
-        command.args(args).env("HOME", self.home());
+        command
+            .args(args)
+            .env("HOME", self.home())
+            .env("PATH", self.bin());
         if xdg {
             command.env("XDG_CONFIG_HOME", self.xdg());
         } else {
             command.env_remove("XDG_CONFIG_HOME");
         }
-        command.output().await.expect("the binary runs")
+        command
+    }
+
+    /// Runs the binary with `args`, with `HOME` set and `XDG_CONFIG_HOME` set when `xdg`.
+    pub async fn run_with(&self, xdg: bool, args: &[&str]) -> Output {
+        self.command_with(xdg, args)
+            .output()
+            .await
+            .expect("the binary runs")
     }
 
     /// Runs the binary with `args`, with `HOME` and `XDG_CONFIG_HOME` set.
@@ -560,12 +1205,88 @@ impl Home {
     }
 }
 
-/// The class of the error line on `output`'s stderr, `mintswarm: CLASS: message`.
+#[allow(
+    dead_code,
+    reason = "tests/login.rs alone uses them, and every test crate compiles the whole stub"
+)]
+impl Home {
+    /// Writes the fake `security` and `secret-tool` on the binary's `PATH`.
+    pub fn fake_keychain(&self) {
+        let script = FAKE_TOOL
+            .replace("ARGV", &self.dir.path().join("argv").display().to_string())
+            .replace(
+                "STATE",
+                &self.dir.path().join("keychain").display().to_string(),
+            );
+        for name in ["security", "secret-tool"] {
+            let tool = self.bin().join(name);
+            std::fs::write(&tool, &script).expect("the fake tool is written");
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+                .expect("the fake tool is executable");
+        }
+    }
+
+    /// The fake keychain's entry, `None` when it holds none.
+    pub fn keychain_entry(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.path().join("keychain")).ok()
+    }
+
+    /// Every argv the fake tools ran with, one per line.
+    pub fn tool_argv(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("argv")).unwrap_or_default()
+    }
+
+    /// The CLI's tokens file under `XDG_CONFIG_HOME`.
+    pub fn tokens_file(&self) -> PathBuf {
+        self.xdg().join("mintswarm/cli/tokens.json")
+    }
+
+    /// Stores `token` for `origin` in the tokens file, as a write without a keychain does.
+    pub fn store_token(&self, origin: &str, token: &str) {
+        let entries = serde_json::json!({ origin: token });
+        self.write(&self.tokens_file(), &entries.to_string());
+    }
+
+    /// The tokens file's entry for `origin`, `None` when there is none.
+    pub fn stored_token(&self, origin: &str) -> Option<String> {
+        let text = std::fs::read_to_string(self.tokens_file()).ok()?;
+        let entries: HashMap<String, String> =
+            serde_json::from_str(&text).expect("the tokens file parses");
+        entries.get(origin).cloned()
+    }
+
+    /// The binary with `args`, with `PATH`, `HOME` and `XDG_CONFIG_HOME` set, to run as the
+    /// caller wishes.
+    pub fn command(&self, args: &[&str]) -> tokio::process::Command {
+        self.command_with(true, args)
+    }
+
+    /// Runs the binary with `args` and `stdin` on its stdin.
+    pub async fn run_stdin(&self, args: &[&str], stdin: &[u8]) -> Output {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary starts");
+        let mut input = child.stdin.take().expect("the stdin is piped");
+        input.write_all(stdin).await.expect("the stdin is written");
+        drop(input);
+        child.wait_with_output().await.expect("the binary runs")
+    }
+}
+
+/// The class of the error line on `output`'s stderr, `mintswarm: CLASS: message`: the last
+/// line that starts with `mintswarm: ` and is no `mintswarm: warning:` line.
 pub fn class(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let rest = stderr
-        .strip_prefix("mintswarm: ")
-        .expect("stderr starts with the error line");
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("mintswarm: ") && !line.starts_with("mintswarm: warning:"))
+        .and_then(|line| line.strip_prefix("mintswarm: "))
+        .expect("stderr holds the error line");
     rest.split_once(": ")
         .map(|(class, _)| class)
         .unwrap_or(rest)

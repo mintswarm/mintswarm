@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 use mintswarm_config::test_fixtures::REPO_CONFIG;
 use mintswarm_proto::schema::{data_schemas, frontmatter_schemas, stage_result_schema};
 use mintswarm_server::check::{
-    ACTION_KIND_HEADER, CODEC_LINK, CONTRACT_NAMES, JOURNAL_HEADING, SECTION_12, auth_methods,
+    ACTION_KIND_HEADER, ACTION_ROWS, CODEC_LINK, CONTRACT_NAMES, JOURNAL_HEADING, auth_methods,
 };
 use mintswarm_server::control_api::{OPENAPI_FILE, openapi_document, services};
 use mintswarm_server::webhooks::KEEPER_SUBSCRIBED;
@@ -26,7 +26,7 @@ const FINDINGS: i32 = 1;
 const UNUSABLE: i32 = 2;
 
 /// The golden journal line of the `pr_merged` example.
-const PR_MERGED: &str = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"mintswarm-session"}},{"key":"service.version","value":{"stringValue":"0.1.0"}},{"key":"service.instance.id","value":{"stringValue":"00000000-0000-4000-8000-000000000001"}},{"key":"host.name","value":{"stringValue":"host.example"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"mintswarm.item.tracker","value":{"stringValue":"github.com"}},{"key":"mintswarm.item.repository","value":{"stringValue":"mintswarm/mintswarm"}},{"key":"mintswarm.item.number","value":{"intValue":"412"}},{"key":"mintswarm.item.kind","value":{"stringValue":"implementation"}},{"key":"mintswarm.item.components","value":{"arrayValue":{"values":[{"stringValue":"domain"},{"stringValue":"api"}]}}},{"key":"mintswarm.fact.id","value":{"stringValue":"db63123d3cce46e88f34b2ad5b9da373"}},{"key":"mintswarm.provenance","value":{"stringValue":"live"}},{"key":"mintswarm.provenance.source","value":{"stringValue":"session"}},{"key":"mintswarm.pr.number","value":{"intValue":"531"}},{"key":"mintswarm.pr.authored_by","value":{"stringValue":"factory"}}],"eventName":"mintswarm.pr.merged","spanId":"37918123b9c931f3","timeUnixNano":"1764151200000000000","traceId":"fb343d9dee5c0c0dde897ba9e839efff"}],"schemaUrl":"https://opentelemetry.io/schemas/1.40.0","scope":{"name":"mintswarm.facts","version":"1"}}]}]}"#;
+const PR_MERGED: &str = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"mintswarm-session"}},{"key":"service.version","value":{"stringValue":"0.1.0"}},{"key":"service.instance.id","value":{"stringValue":"00000000-0000-4000-8000-000000000001"}},{"key":"host.name","value":{"stringValue":"host.example"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"mintswarm.item.tracker","value":{"stringValue":"github.com"}},{"key":"mintswarm.item.repository","value":{"stringValue":"mintswarm/mintswarm"}},{"key":"mintswarm.item.number","value":{"intValue":"412"}},{"key":"mintswarm.item.kind","value":{"stringValue":"implementation"}},{"key":"mintswarm.item.components","value":{"arrayValue":{"values":[{"stringValue":"domain"},{"stringValue":"api"}]}}},{"key":"mintswarm.fact.id","value":{"stringValue":"db63123d3cce46e88f34b2ad5b9da373"}},{"key":"mintswarm.provenance","value":{"stringValue":"live"}},{"key":"mintswarm.provenance.source","value":{"stringValue":"session"}},{"key":"mintswarm.pr.number","value":{"intValue":"531"}},{"key":"mintswarm.pr.authored_by","value":{"stringValue":"factory"}}],"eventName":"mintswarm.pr.merged","spanId":"37918123b9c931f3","timeUnixNano":"1764151200000000000","traceId":"fb343d9dee5c0c0dde897ba9e839efff"}],"schemaUrl":"https://opentelemetry.io/schemas/1.40.0","scope":{"name":"mintswarm.facts","version":"2"}}]}]}"#;
 
 /// The eight inputs, each passing unless a test replaces it.
 struct Fixtures {
@@ -40,7 +40,7 @@ impl Fixtures {
         };
         fixtures.put("config.yaml", REPO_CONFIG);
         fixtures.put("keeper.json", manifest(&KEEPER_SUBSCRIBED));
-        fixtures.put("authentication.md", authentication(&SECTION_12));
+        fixtures.put("authentication.md", authentication(&ACTION_ROWS));
         fixtures.put("metrics.md", metrics(PR_MERGED));
         fixtures.put(
             "schema.json",
@@ -105,7 +105,8 @@ fn manifest(events: &[&str]) -> String {
 
 /// An authentication doc with the `ActionKind` table of `rows`, naming every required name.
 fn authentication(rows: &[(&str, &str)]) -> String {
-    let mut doc = format!("# Authentication\n\n{ACTION_KIND_HEADER} Action (§12) | Note |\n");
+    let mut doc =
+        format!("# Authentication\n\n{ACTION_KIND_HEADER} Action (§12 or §10.1) | Note |\n");
     doc.push_str("| --- | --- | --- |\n");
     for (value, label) in rows {
         writeln!(doc, "| `{value}` | {label} | |").expect("writes to a string");
@@ -183,14 +184,14 @@ fn a_manifest_missing_an_event_is_a_finding() {
 #[test]
 fn a_doc_missing_an_action_kind_row_is_a_finding() {
     let fixtures = Fixtures::new();
-    fixtures.put("authentication.md", authentication(&SECTION_12[1..]));
+    fixtures.put("authentication.md", authentication(&ACTION_ROWS[1..]));
     assert_finding(&fixtures.run_all(), "authentication");
 }
 
 #[test]
 fn a_doc_describing_the_edge_passes_and_one_naming_a_trait_is_a_finding() {
     let fixtures = Fixtures::new();
-    let mut doc = authentication(&SECTION_12);
+    let mut doc = authentication(&ACTION_ROWS);
     doc.push_str(
         "\nThe edge's `/auth/github/callback` checks the pre-session cookie and the PKCE \
          verifier, then sets the session cookie.\n",

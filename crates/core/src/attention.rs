@@ -1,6 +1,8 @@
-//! The Control API's `AttentionService` (design #926, §10): `ListAttention` and `GetItemAttention`,
-//! served over the open interaction jobs, lock-free, with the domain's rules of
-//! [`mintswarm_domain::interaction::attention`].
+//! The Control API's `AttentionService` (design #926, §8.1 and §10): the reads `ListAttention`
+//! and `GetItemAttention`, served over the open interaction jobs, lock-free, with the domain's
+//! rules of [`mintswarm_domain::interaction::attention`]; and the writes `Respond`, `SaveDraft`
+//! and `AnswerPermission`, with the read `ListDrafts`, served in `attention/write.rs` over the
+//! replies' store ([`PgReplies`], on the queue's blob store) and the item rules' locked writes.
 //!
 //! - **One snapshot per call.** Each call reads, in one snapshot of the job queue's database: the
 //!   project's open interaction jobs with their records ([`PgJobQueue::interactions_in`]); the
@@ -32,11 +34,13 @@
 //!   asking job is bound to a live run that does not hold the item's default owner row, as
 //!   answered, with `resumes_after` naming the run that holds it.
 //!
-//! Errors are `ObserveService`'s: `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` for an issue with no
-//! full row in the tracker repository, `PAGE_SIZE_INVALID`, `PAGE_TOKEN_INVALID`,
-//! `FILTER_INVALID` for an unknown view, `DATABASE_UNAVAILABLE` and `DATABASE_FAILED`.
+//! The reads' errors are `ObserveService`'s: `PROJECT_NOT_FOUND`, `ITEM_NOT_FOUND` for an issue
+//! with no full row in the tracker repository, `PAGE_SIZE_INVALID`, `PAGE_TOKEN_INVALID`,
+//! `FILTER_INVALID` for an unknown view, `DATABASE_UNAVAILABLE` and `DATABASE_FAILED`. The
+//! writes' are listed in `attention/write.rs`.
 
 mod sql;
+mod write;
 
 #[cfg(all(test, feature = "pg-tests"))]
 mod service_test;
@@ -69,6 +73,7 @@ use tonic::metadata::MetadataMap;
 use tonic::{Code, Request, Response, Status};
 
 use crate::availability::load::Availability;
+use crate::blob::PgBlobs;
 use crate::executor::reconcile::github::GitHubReconcileReads;
 use crate::executor::reconcile::pull::PullReads;
 use crate::item_dag::micros;
@@ -80,7 +85,7 @@ use crate::observe::{
 use crate::queue::{
     InteractionRecord, LimitedClient, ListedInteraction, PgJobQueue, PgJobQueueError, tx_error,
 };
-use crate::reply::{self, RepliesError};
+use crate::reply::{self, PgReplies, RepliesError};
 use crate::tracker::github::InstallationTokens;
 use crate::watch::{AdmissionLookup, AdmissionSettings, ProjectAdmission, untrusted};
 
@@ -138,10 +143,13 @@ impl CallerLogin for Availability {
     }
 }
 
-/// The Control API's attention reads over the job queue.
+pub use write::{ANSWER_PERMISSION_RPC, RESPOND_RPC, SAVE_DRAFT_RPC};
+
+/// The Control API's attention reads and writes over the job queue.
 #[derive(Clone)]
 pub struct AttentionService {
     queue: PgJobQueue,
+    replies: PgReplies<PgBlobs>,
     admission: ProjectAdmission,
     teams: Option<Arc<dyn TeamMembers>>,
     caller: Option<Arc<dyn CallerLogin>>,
@@ -576,9 +584,11 @@ fn row_key(row: &ListedInteraction, entry: &Entry<'_>) -> Option<RowKey> {
 impl AttentionService {
     /// The service over `queue`, reading team reads' settings from `admission`, with no team
     /// reads and no caller identification until [`AttentionService::with_teams`] and
-    /// [`AttentionService::with_caller`] give them.
+    /// [`AttentionService::with_caller`] give them. Its replies read pinned programs from the
+    /// blob store on `queue`'s database.
     pub fn new(queue: PgJobQueue, admission: ProjectAdmission) -> Self {
         Self {
+            replies: PgReplies::new(queue.clone(), PgBlobs::new(queue.pool().clone())),
             queue,
             admission,
             teams: None,
@@ -1114,5 +1124,33 @@ impl pb::attention_service_server::AttentionService for AttentionService {
         request: Request<pb::GetItemAttentionRequest>,
     ) -> Result<Response<pb::GetItemAttentionResponse>, Status> {
         Self::get_item_attention(self, request).await
+    }
+
+    async fn respond(
+        &self,
+        request: Request<pb::RespondRequest>,
+    ) -> Result<Response<pb::RespondResponse>, Status> {
+        Self::respond(self, request).await
+    }
+
+    async fn save_draft(
+        &self,
+        request: Request<pb::SaveDraftRequest>,
+    ) -> Result<Response<pb::ItemDraft>, Status> {
+        Self::save_draft(self, request).await
+    }
+
+    async fn list_drafts(
+        &self,
+        request: Request<pb::ListDraftsRequest>,
+    ) -> Result<Response<pb::ListDraftsResponse>, Status> {
+        Self::list_drafts(self, request).await
+    }
+
+    async fn answer_permission(
+        &self,
+        request: Request<pb::AnswerPermissionRequest>,
+    ) -> Result<Response<pb::AnswerPermissionResponse>, Status> {
+        Self::answer_permission(self, request).await
     }
 }

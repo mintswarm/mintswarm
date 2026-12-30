@@ -2,7 +2,9 @@
 //! API's item and pull reads.
 //!
 //! [`Availability::caller`] runs the session check when the request carries `authorization`,
-//! and [`Availability::facts`] then reads, in order: the caller's GitHub link; its role on the
+//! and [`Availability::facts`] then takes the calling session's admin window, the plane's window
+//! length and the session check's time of the read, and reads, in order: the caller's GitHub
+//! link; its role on the
 //! repository, only when some action reaches the role step; and the envoy's grants with the
 //! person's user token, only when some action the role allows is offered to a person. The trust
 //! rows are the project's admission settings, which the caller passes in. CODEOWNERS ownership
@@ -18,6 +20,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use deadpool_postgres::Pool;
 use mintswarm_config::ActionTable;
@@ -75,11 +78,13 @@ pub struct AvailabilityParts {
     pub confirm: ConfirmHook,
     /// The git host of the fallback URLs.
     pub git: GitHost,
+    /// How long an admin window stays open: `installation.admin_window`.
+    pub admin_window: Duration,
 }
 
 impl AvailabilityParts {
-    /// The parts with `auth`'s session check, RepoRole cache and user tokens on `pool`, and the
-    /// other inputs as given.
+    /// The parts with `auth`'s session check, RepoRole cache, user tokens and admin window length
+    /// on `pool`, and the other inputs as given.
     pub fn of(pool: Pool, auth: &AuthServiceImpl, rest: AvailabilityRest) -> Self {
         let AvailabilityRest {
             grants,
@@ -100,6 +105,7 @@ impl AvailabilityParts {
             codeowners,
             confirm,
             git,
+            admin_window: auth.admin_window(),
         }
     }
 }
@@ -194,6 +200,9 @@ impl Availability {
         );
         facts.confirm = Arc::clone(&parts.confirm);
         facts.trust = trust;
+        facts.admin_window = session.admin_window();
+        facts.admin_window_length = parts.admin_window;
+        facts.now = parts.check.now();
         if !session.interactive || !parts.act_as_user {
             return Some(facts);
         }
