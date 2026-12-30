@@ -2,6 +2,8 @@
 //! into the settings text, added, replaced and refused, each edited text loaded back; the resolve
 //! step's path, text and placement; and the run's refusals before any prompt, each with its own
 //! line, against a database at a closed local port.
+// Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
+#![cfg(test)]
 
 use std::ffi::OsString;
 use std::io::Cursor;

@@ -976,17 +976,11 @@ pub fn insert_ownership(text: &str, ownership: &OwnershipSettings) -> Result<Str
                     let replaced = match children.as_slice() {
                         [] => None,
                         [child] => {
-                            let mut end = *child;
-                            for i in child + 1..body.end {
-                                let content = lines[i].content;
-                                if !is_content(content) {
-                                    continue;
-                                }
-                                if indent_of(content) <= width {
-                                    break;
-                                }
-                                end = i;
-                            }
+                            let end = (child + 1..body.end)
+                                .filter(|&i| is_content(lines[i].content))
+                                .take_while(|&i| indent_of(lines[i].content) > width)
+                                .last()
+                                .unwrap_or(*child);
                             Some((*child, end))
                         }
                         _ => return Err(EditError::Repeated),
