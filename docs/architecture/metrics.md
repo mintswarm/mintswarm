@@ -53,6 +53,7 @@ The plane keeps the facts it is given in its own append-only table, apart from t
 - **The read:** `PgFacts::page` returns the committed rows after a feed id, in feed order, at most a page, as bytes with their signal.
 - **The lock rule:** `facts_head` is the last lock a transaction takes but the job log's head: after the queue's lock and every row lock, and immediately before the first call that takes the job log's head ([rule 3](job-log.md#the-append_in-contract)). `PgFacts::append` appends facts alone, in a transaction of its own.
 - **No retention:** nothing prunes, updates or deletes a row of either table, and the job log's retention never reads them.
+- **The import:** `mintswarm-server facts import --journal DIR`, in [`crates/server/src/facts_import.rs`](../../crates/server/src/facts_import.rs), loads the journal's day files into the table. It reads every day file through `proto::otlp::journal::read` before it stores anything, then stores through `PgFacts::append`, one append per day file, oldest day first and each day in line order, so feed order is journal write order while nothing else appends meanwhile. A second import stores nothing. Its report and exit codes are in the [server's README](../../crates/server/README.md#importing-the-fact-journal-with-facts-import).
 
 ## Who records what
 
