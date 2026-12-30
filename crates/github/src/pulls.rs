@@ -97,6 +97,17 @@ pub struct Comparison {
     pub ahead_by: u64,
 }
 
+/// The status GitHub's compare API names `status`; `None` for one it does not document.
+pub(crate) fn compare_status(status: &str) -> Option<CompareStatus> {
+    match status {
+        "ahead" => Some(CompareStatus::Ahead),
+        "behind" => Some(CompareStatus::Behind),
+        "identical" => Some(CompareStatus::Identical),
+        "diverged" => Some(CompareStatus::Diverged),
+        _ => None,
+    }
+}
+
 /// A pull request as a listing shows it, without its title, body or any login.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullSummary {
@@ -456,13 +467,8 @@ impl GitHubReads {
         );
         let endpoint = format!("GET {path}");
         let body = self.get(token, &path).await?;
-        let status = match str_at(&body, "status", &endpoint)?.as_str() {
-            "ahead" => CompareStatus::Ahead,
-            "behind" => CompareStatus::Behind,
-            "identical" => CompareStatus::Identical,
-            "diverged" => CompareStatus::Diverged,
-            _ => return Err(unexpected(&endpoint)),
-        };
+        let status = compare_status(&str_at(&body, "status", &endpoint)?)
+            .ok_or_else(|| unexpected(&endpoint))?;
         Ok(Comparison {
             status,
             ahead_by: u64_at(&body, "ahead_by", &endpoint)?,

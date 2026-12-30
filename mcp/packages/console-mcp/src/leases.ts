@@ -14,11 +14,14 @@ import { fenceKey, requestId, type Fence, type SessionRecord } from "./identity.
 import { holdLimitSeconds, type Limits } from "./limits.js";
 import type { Clients } from "./plane.js";
 
-/** The only two timers the console MCP runs. */
-export type Slot = "renewal" | "hold-limit";
+/**
+ * The only timers the console MCP runs: the lease renewal, the hold limit, and the lifetime of a
+ * login's loopback listener.
+ */
+export type Slot = "renewal" | "hold-limit" | "login-redirect";
 
 /**
- * The clock and the two timers. Arming a slot replaces what it held; disarming an empty slot is
+ * The clock and the timers. Arming a slot replaces what it held; disarming an empty slot is
  * no failure.
  */
 export interface Scheduler {

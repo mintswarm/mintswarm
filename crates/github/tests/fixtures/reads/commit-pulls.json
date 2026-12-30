@@ -1,0 +1,111 @@
+[
+  {
+    "active_lock_reason": null,
+    "assignee": null,
+    "assignees": [],
+    "author_association": "CONTRIBUTOR",
+    "auto_merge": null,
+    "base": {
+      "label": "acme:master",
+      "ref": "master",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "1f2e3d4c5b6a79881726354453627180a9b8c7d6",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "body": "Adds `carol` to `.github/CODEOWNERS`.",
+    "closed_at": "2026-12-20T12:00:00Z",
+    "comments_url": "https://api.github.com/repos/acme/widgets/issues/412/comments",
+    "commits_url": "https://api.github.com/repos/acme/widgets/pulls/412/commits",
+    "created_at": "2026-12-20T09:00:00Z",
+    "diff_url": "https://github.com/acme/widgets/pull/412.diff",
+    "draft": false,
+    "head": {
+      "label": "acme:chore/owners",
+      "ref": "chore/owners",
+      "repo": {
+        "default_branch": "master",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "id": 1000200,
+        "name": "widgets",
+        "node_id": "R_placeholder1000200",
+        "owner": {
+          "gravatar_id": "",
+          "id": 1000100,
+          "login": "acme",
+          "node_id": "O_placeholder1000100",
+          "site_admin": false,
+          "type": "Organization",
+          "user_view_type": "public"
+        },
+        "private": false,
+        "url": "https://api.github.com/repos/acme/widgets"
+      },
+      "sha": "9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+      "user": {
+        "gravatar_id": "",
+        "id": 1000100,
+        "login": "acme",
+        "node_id": "O_placeholder1000100",
+        "site_admin": false,
+        "type": "Organization",
+        "user_view_type": "public"
+      }
+    },
+    "html_url": "https://github.com/acme/widgets/pull/412",
+    "id": 1000300,
+    "issue_url": "https://api.github.com/repos/acme/widgets/issues/412",
+    "labels": [],
+    "locked": false,
+    "merge_commit_sha": "5e7f3a91c04b2d68e1f0a9b8c7d6e5f4a3b2c1d0",
+    "merged_at": "2026-12-20T12:00:00Z",
+    "milestone": null,
+    "node_id": "PR_placeholder1000300",
+    "number": 412,
+    "patch_url": "https://github.com/acme/widgets/pull/412.patch",
+    "requested_reviewers": [],
+    "requested_teams": [],
+    "review_comment_url": "https://api.github.com/repos/acme/widgets/pulls/comments{/number}",
+    "review_comments_url": "https://api.github.com/repos/acme/widgets/pulls/412/comments",
+    "state": "closed",
+    "statuses_url": "https://api.github.com/repos/acme/widgets/statuses/9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+    "title": "chore: name the owners of the settings",
+    "updated_at": "2026-12-20T12:00:01Z",
+    "url": "https://api.github.com/repos/acme/widgets/pulls/412",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000001,
+      "login": "bob",
+      "node_id": "U_placeholder1000001",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    }
+  }
+]

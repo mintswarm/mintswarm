@@ -119,7 +119,12 @@
               "ACTION_KIND_REPOSITORY_SETTINGS",
               "ACTION_KIND_ISSUE_TYPES",
               "ACTION_KIND_ISSUE_FIELDS",
-              "ACTION_KIND_MERGE"
+              "ACTION_KIND_MERGE",
+              "ACTION_KIND_ACCEPT_OWNERS",
+              "ACTION_KIND_RUNNER_REGISTRATION_TOKEN",
+              "ACTION_KIND_LOGIN_TOKEN",
+              "ACTION_KIND_REVOKE_ANY_SESSION",
+              "ACTION_KIND_PLANE_SETTINGS"
             ],
             "type": "string"
           },

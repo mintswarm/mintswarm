@@ -1,0 +1,95 @@
+{
+  "ref": "refs/heads/main",
+  "before": "0000000000000000000000000000000000000001",
+  "after": "0000000000000000000000000000000000000002",
+  "repository": {
+    "id": 123456789,
+    "node_id": "R_kgDOExample",
+    "name": "widgets",
+    "full_name": "acme/widgets",
+    "private": true,
+    "owner": {
+      "name": "acme",
+      "login": "acme",
+      "id": 1001,
+      "type": "Organization"
+    },
+    "html_url": "https://github.com/acme/widgets",
+    "url": "https://github.com/acme/widgets",
+    "default_branch": "main",
+    "master_branch": "main",
+    "pushed_at": 1798300000
+  },
+  "pusher": {
+    "name": "alice",
+    "email": "alice@example.com"
+  },
+  "organization": {
+    "login": "acme",
+    "id": 1001,
+    "url": "https://api.github.com/orgs/acme"
+  },
+  "installation": {
+    "id": 42,
+    "node_id": "MDIzOkludGVncmF0aW9uSW5zdGFsbGF0aW9uNDI="
+  },
+  "sender": {
+    "login": "alice",
+    "id": 2001,
+    "type": "User",
+    "site_admin": false
+  },
+  "created": false,
+  "deleted": false,
+  "forced": false,
+  "base_ref": null,
+  "compare": "https://github.com/acme/widgets/compare/000000000000...000000000000",
+  "commits": [
+    {
+      "id": "0000000000000000000000000000000000000002",
+      "tree_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6",
+      "distinct": true,
+      "message": "Merge pull request #7 from acme/widgets-change",
+      "timestamp": "2026-12-20T10:00:00Z",
+      "url": "https://github.com/acme/widgets/commit/0000000000000000000000000000000000000002",
+      "author": {
+        "name": "Alice",
+        "email": "alice@example.com",
+        "username": "alice"
+      },
+      "committer": {
+        "name": "GitHub",
+        "email": "noreply@github.com",
+        "username": "web-flow"
+      },
+      "added": [],
+      "removed": [],
+      "modified": [
+        "src/widgets.rs"
+      ]
+    }
+  ],
+  "head_commit": {
+    "id": "0000000000000000000000000000000000000002",
+    "tree_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6",
+    "distinct": true,
+    "message": "Merge pull request #7 from acme/widgets-change",
+    "timestamp": "2026-12-20T10:00:00Z",
+    "url": "https://github.com/acme/widgets/commit/0000000000000000000000000000000000000002",
+    "author": {
+      "name": "Alice",
+      "email": "alice@example.com",
+      "username": "alice"
+    },
+    "committer": {
+      "name": "GitHub",
+      "email": "noreply@github.com",
+      "username": "web-flow"
+    },
+    "added": [],
+    "removed": [],
+    "modified": [
+      "src/widgets.rs"
+    ]
+  }
+}

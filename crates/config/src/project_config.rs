@@ -1602,7 +1602,8 @@ pub async fn load_project_config<R: LocationReader>(
                 | DocumentKind::Mapping
                 | DocumentKind::Trust
                 | DocumentKind::RepositorySettings
-                | DocumentKind::Ceiling => settings_raw.source.name.clone(),
+                | DocumentKind::Ceiling
+                | DocumentKind::Installation => settings_raw.source.name.clone(),
             };
             return Err(ProjectConfigError::Document { document, error });
         }

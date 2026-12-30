@@ -1,10 +1,13 @@
 //! A receiver for the GitHub Apps' webhooks. Each App role posts to its own path,
 //! `/github/webhook/bee`, `/github/webhook/keeper` or `/github/webhook/envoy`, and [`PATH`] is
-//! kept as the keeper's; one handler serves them all, and they share one secret for now. It
-//! checks each delivery's `X-Hub-Signature-256` against the secret in constant time. A verified
+//! kept as the keeper's; one handler serves them all. Each role path is verified against its
+//! App's own secret, falls back to the shared secret when the App has none, and answers `401`
+//! when it has neither ([`Secrets`]). It checks each delivery's `X-Hub-Signature-256` against
+//! that secret in constant time. A verified
 //! delivery is put on a bounded queue as it came and answered `202` at once; one its App is not
 //! expected to send is still accepted, with a stderr line naming the App and the event, as a
-//! likely App misconfiguration. A missing or bad signature gets `401` and one JSON line on
+//! likely App misconfiguration. A missing secret, or a missing or bad signature, gets `401` and
+//! one JSON line on
 //! stderr without the body; a body over [`BODY_LIMIT`] gets `413`, and a request not answered
 //! within [`Limits::read_timeout`] gets `408`. When the queue is full, or [`Limits::in_flight`]
 //! requests are already being read, the request gets `429`.
@@ -15,6 +18,7 @@
 //! queue drained to the log file as [`Receiver::start`] drains its one: a delivery is answered
 //! `202` only once both queues have taken it, and when either is full neither gains it.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -76,12 +80,12 @@ pub const KEEPER_SUBSCRIBED: [&str; 12] = [
     "sub_issues",
 ];
 
-/// The events the envoy App subscribes to so far: the membership and collaborator events, which
-/// need the Members organisation permission at read (#634 decisions 17 and 18).
-pub const ENVOY_SUBSCRIBED: [&str; 4] = ["member", "membership", "organization", "team"];
+/// The events the envoy App subscribes to: the `default_events` of its manifest,
+/// [`mintswarm_config::SIGN_IN_EVENTS`] (#634 decision 18).
+pub const ENVOY_SUBSCRIBED: [&str; 8] = mintswarm_config::SIGN_IN_EVENTS;
 
 /// The App role a delivery's path names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum App {
     /// The runner's App.
@@ -124,6 +128,44 @@ impl App {
             Self::Bee => &[],
         };
         APP_LEVEL.iter().chain(subscribed).copied()
+    }
+}
+
+/// The secrets the receiver verifies deliveries against: an optional shared secret, and each
+/// App's own. A role path is verified against its App's own secret, or else the shared one, and
+/// a path with neither answers `401` to every delivery.
+#[derive(Clone, Debug, Default)]
+pub struct Secrets {
+    shared: Option<Secret>,
+    apps: HashMap<App, Secret>,
+}
+
+impl Secrets {
+    /// The secrets with `shared`, when given, and no App's own.
+    pub fn new(shared: Option<Secret>) -> Self {
+        Self {
+            shared,
+            apps: HashMap::new(),
+        }
+    }
+
+    /// The secrets with `secret` as `app`'s own, in place of any it had.
+    #[must_use]
+    pub fn with_app(mut self, app: App, secret: Secret) -> Self {
+        self.apps.insert(app, secret);
+        self
+    }
+
+    /// The secret `app`'s path is verified against: its own, or else the shared one.
+    pub fn for_app(&self, app: App) -> Option<&Secret> {
+        self.apps.get(&app).or(self.shared.as_ref())
+    }
+}
+
+impl From<Secret> for Secrets {
+    /// The shared secret alone.
+    fn from(shared: Secret) -> Self {
+        Self::new(Some(shared))
     }
 }
 
@@ -551,11 +593,11 @@ impl Closing {
     }
 }
 
-/// What the receiver's handler shares: the secret, the queue, its closing mark and the gate on
+/// What the receiver's handler shares: the secrets, the queue, its closing mark and the gate on
 /// requests in flight. Clones share them all.
 #[derive(Clone, Debug)]
 pub struct Receiver {
-    secret: Arc<Secret>,
+    secrets: Arc<Secrets>,
     queue: mpsc::Sender<Item>,
     /// The queue to the log writer of [`Receiver::logged`], beside `queue`.
     log: Option<mpsc::Sender<Item>>,
@@ -693,9 +735,9 @@ fn spawn_writer(mut deliveries: Deliveries, log: DeliveryLog) -> Writer {
 }
 
 impl Receiver {
-    /// A receiver that checks signatures with `secret` within `limits`, and the queue of the
+    /// A receiver that checks signatures with `secrets` within `limits`, and the queue of the
     /// deliveries it verifies.
-    pub fn channel(secret: Secret, limits: Limits) -> (Self, Deliveries) {
+    pub fn channel(secrets: impl Into<Secrets>, limits: Limits) -> (Self, Deliveries) {
         let (queue, drain) = mpsc::channel::<Item>(limits.queued.max(1));
         let (mark, watched) = watch::channel(None);
         let closing = Arc::new(Closing {
@@ -703,7 +745,7 @@ impl Receiver {
             stop_deadline: limits.stop_deadline(),
         });
         let receiver = Self {
-            secret: Arc::new(secret),
+            secrets: Arc::new(secrets.into()),
             queue,
             log: None,
             closing: Arc::clone(&closing),
@@ -722,17 +764,21 @@ impl Receiver {
     }
 
     /// Starts the writer that drains the queue to `log`, and returns a receiver that checks
-    /// signatures with `secret` within `limits`. Call it inside a Tokio runtime.
-    pub fn start(secret: Secret, log: DeliveryLog, limits: Limits) -> (Self, Writer) {
-        let (receiver, deliveries) = Self::channel(secret, limits);
+    /// signatures with `secrets` within `limits`. Call it inside a Tokio runtime.
+    pub fn start(secrets: impl Into<Secrets>, log: DeliveryLog, limits: Limits) -> (Self, Writer) {
+        let (receiver, deliveries) = Self::channel(secrets, limits);
         (receiver, spawn_writer(deliveries, log))
     }
 
     /// [`Receiver::channel`] with a second queue, of the same bound, that a writer started here
     /// drains to `log` as [`Receiver::start`]'s does. Each verified delivery goes to both queues,
     /// or to neither. [`Receiver::stop_log`] stops the writer. Call it inside a Tokio runtime.
-    pub fn logged(secret: Secret, limits: Limits, log: DeliveryLog) -> (Self, Deliveries, Writer) {
-        let (mut receiver, deliveries) = Self::channel(secret, limits);
+    pub fn logged(
+        secrets: impl Into<Secrets>,
+        limits: Limits,
+        log: DeliveryLog,
+    ) -> (Self, Deliveries, Writer) {
+        let (mut receiver, deliveries) = Self::channel(secrets, limits);
         let (queue, drain) = mpsc::channel::<Item>(limits.queued.max(1));
         let logged = Deliveries {
             queue: drain,
@@ -811,8 +857,9 @@ async fn limit_in_flight(State(gate): State<Gate>, request: Request, next: Next)
     }
 }
 
-/// Checks the signature, queues a verified delivery from `app`, and answers at once: `202`
-/// when queued, `401` for a missing or bad signature, `429` when the queue is full and `500`
+/// Checks the signature against `app`'s secret, queues a verified delivery from `app`, and
+/// answers at once: `202` when queued, `401` when `app` has no secret or for a missing or bad
+/// signature, `429` when the queue is full and `500`
 /// once it is closed. With the log queue of [`Receiver::logged`], a place is reserved on both
 /// queues before either gains the delivery, so a full or closed log queue refuses it too. An event `app` is not expected to send gets a stderr line too. Only the
 /// HMAC runs here; the sink parses the body.
@@ -825,7 +872,11 @@ async fn receive(
     let now = SystemTime::now();
     let received_at = format_rfc3339_utc(now);
     let signature = headers.get(SIGNATURE_HEADER).map(|value| value.as_bytes());
-    let verdict = verify(&receiver.secret, &body, signature);
+    let Some(secret) = receiver.secrets.for_app(app) else {
+        report(&received_at, &headers, Outcome::Rejected("no_secret"));
+        return StatusCode::UNAUTHORIZED;
+    };
+    let verdict = verify(secret, &body, signature);
     if let Some(rejected) = verdict.rejection() {
         report(&received_at, &headers, Outcome::Rejected(rejected));
         return StatusCode::UNAUTHORIZED;

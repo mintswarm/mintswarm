@@ -6,7 +6,9 @@
 //! dropped after signing; or [`TokenClient::with_app_key`] holds it in memory as
 //! [`SecretBytes`], with the App id as the JWT's issuer. [`BotIdentity`] resolves the bee's bot
 //! login and noreply e-mail from its role config, without its key or a token. [`EnvoyConfig`] is
-//! the envoy's key-less role config, which the device flow's client id comes from. [`FieldClient`]
+//! the envoy's key-less role config, which the device flow's client id comes from.
+//! [`convert_manifest`] converts a manifest flow's code into the created App's identifiers and
+//! secrets, once and with no credential. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //! [`IssueFieldWrites`] creates an organisation's issue fields and adds options to them with the
@@ -39,7 +41,10 @@
 //! [`CorpusComment`] with each author's `author_association`, the milestone and `merged_at`.
 //! [`GitHubRepoReads`] reads a branch's head, the default branch's name, a file's bytes or text
 //! and the CODEOWNERS file in force at a commit through the same GET path, so the plane needs no
-//! clone.
+//! clone, and the history the accepted-state recompute walks: a branch head that tells a missing
+//! branch apart, a commit's parents, tree and changed paths as a [`CommitChange`], and a
+//! comparison's status, total and merge base as a [`CommitRange`] with its listed commits as
+//! [`RangeCommit`]s.
 //!
 //! [`MergeClient`] squash-merges a pull request pinned to a head sha with a token its caller
 //! passes in; its PUT is never sent again after an attempt that may have landed, and GitHub's
@@ -92,7 +97,11 @@
 //! order, and [`GitHubReads::read_review_timeline`] reads a pull request's review requests,
 //! reviews and dismissals as
 //! [`ReviewTimelineEvent`](mintswarm_domain::tracker::ReviewTimelineEvent)s, in timeline order
-//! too.
+//! too. For the ownership rule (R20), [`GitHubReads::read_commit_pulls`] lists a commit's pull
+//! requests as [`CommitPull`]s, [`GitHubReads::read_review_states`] reads a pull request's reviews
+//! and dismissals with their ids and times, and [`GitHubReads::read_merged_change`] reads the
+//! merged pull request a commit came from, with its opener, its merger and its reviews at the
+//! merge, as a [`MergedChange`](mintswarm_domain::auth::MergedChange).
 //! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
 //! read-only GraphQL queries, as
 //! [`EditHistory`](mintswarm_domain::cla::EditHistory): each edit's editor and time, whether the
@@ -161,6 +170,7 @@
 //! memory chain's REST calls, the device flow and git.
 
 mod admin;
+mod app_manifest;
 mod assignees;
 mod catalogue;
 mod check_runs;
@@ -186,6 +196,7 @@ mod label_setters;
 mod labels;
 mod limit;
 mod membership;
+mod merged_change;
 mod merges;
 mod meter;
 mod project_reads;
@@ -214,6 +225,9 @@ mod workflow_runs;
 mod writes;
 
 pub use admin::{OrgAdmin, RepoAdmin, SettingsWrites};
+pub use app_manifest::{
+    AppOwner, CONVERSION_ENDPOINT, ConversionError, ConvertedApp, ManifestCode, convert_manifest,
+};
 pub use assignees::{AssignedEvent, releasable};
 pub use catalogue::GitHubFieldCatalogue;
 pub use check_runs::{
@@ -249,6 +263,7 @@ pub use label_events::LabelEventReads;
 pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use membership::{Membership, MembershipReads};
+pub use merged_change::CommitPull;
 pub use merges::{MergeClient, MergeError};
 pub use meter::{CORE_RESOURCE, GRAPHQL_RESOURCE, Meter, Metered, Quota};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
@@ -263,7 +278,9 @@ pub use reads::{
     GitHubReads, IssueDetails, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES,
     NOTE_MARKER, PER_PAGE, ReadError, STEER_MARKER, comment_mark,
 };
-pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
+pub use repo::{
+    CommitChange, CommitRange, GitHubRepoReads, RangeCommit, is_commit_id, is_readable_path,
+};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
 pub use reviews::{DiffSide, LineComment, ReviewEvent, ReviewWrites};

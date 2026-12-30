@@ -2,6 +2,10 @@
 //! pre-sessions, host confirmations, GitHub links, accepted ownership states, action records and
 //! the token login provider's static login tokens.
 //!
+//! The ownership rule, [`advance`], decides which commits move a branch's accepted state forward
+//! under its [`AcceptancePolicy`], from each commit's CODEOWNERS change flag, its merged change
+//! with the reviews at its merge, and the config owners before it.
+//!
 //! The records are plain data, persisted by `core`. The action kind, the client kind and the
 //! link state are the auth.v1 enums `ActionKind`, `ClientKind` and `LinkState`: `crates/proto`
 //! depends on this crate, so the records hold each value as the enum's proto value name, and
@@ -15,8 +19,13 @@ use sha2::{Digest, Sha256};
 
 use crate::ids::{ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId};
 
+mod acceptance;
 mod rules;
 
+pub use acceptance::{
+    Advance, BranchCommit, MergeReviewState, MergedChange, ReviewAtMerge, TimedReviewEvent,
+    advance, reviews_at_merge, touches_codeowners,
+};
 pub use rules::{
     DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT, LoginTokenRefusal,
     ONE_TIME_LIFETIME, OneTimeRefusal, RETURN_TO_MAX_LEN, ReturnTo, ReturnToRefusal,
@@ -48,8 +57,8 @@ name!(
     LinkStateName
 );
 name!(
-    /// The administration action kind a host confirmation or an admin window is bound to; W9
-    /// fixes its values.
+    /// The administration action kind a host confirmation or an admin window is bound to: an
+    /// auth.v1 `ActionKind` value name, such as `ACTION_KIND_BRANCH_PROTECTION`.
     AdminPurpose
 );
 name!(
@@ -115,14 +124,16 @@ pub enum PreSessionPurpose {
     DeviceFallback,
 }
 
-/// The server-side state of one browser flow of a login provider, single-use with a lifetime of
-/// [`ONE_TIME_LIFETIME`].
+/// The server-side state of one sign-in, link or fresh sign-in flow of a login provider, keyed by
+/// the hash of a random secret (its cookie, a device link's handle or a loopback redirect's
+/// `state`), single-use with a lifetime of [`ONE_TIME_LIFETIME`].
 ///
 /// Its serde form is for storage only; it is never logged, and its `Debug` output redacts
 /// `state`, the PKCE verifier and the `nonce`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreSession {
-    /// The hash of the pre-session cookie's random value.
+    /// The hash of the pre-session's random key: the pre-session cookie's value, a device
+    /// link's handle, or a loopback redirect's `state`.
     pub cookie_hash: TokenHash,
     /// The login provider whose flow it is, whose admission its callback applies.
     pub provider: ProviderId,
@@ -140,6 +151,11 @@ pub struct PreSession {
     pub created_at: SystemTime,
     /// When the pre-session was used; it is single-use.
     pub used_at: Option<SystemTime>,
+    /// The 127.0.0.1 listener URI of a CLI or console MCP loopback redirect, which the code
+    /// exchange sends again; absent for every browser flow, which never completes a pre-session
+    /// that has one.
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
 }
 
 impl fmt::Debug for PreSession {
@@ -156,6 +172,7 @@ impl fmt::Debug for PreSession {
             .field("session", &self.session)
             .field("created_at", &self.created_at)
             .field("used_at", &self.used_at)
+            .field("redirect_uri", &self.redirect_uri)
             .finish()
     }
 }
@@ -248,6 +265,41 @@ pub struct GitHubLink {
     pub state: LinkStateName,
 }
 
+/// What opened a session's admin window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminWindowOpener {
+    /// A fresh GitHub authorisation of the session's linked account; the only opener whose
+    /// window holds the admin-level GitHub actions.
+    GithubFreshSignIn,
+    /// A fresh sign-in through an OIDC login provider.
+    OidcFreshSignIn,
+    /// A host operator's confirmation of a one-time code.
+    HostConfirmation,
+}
+
+/// Which admin window rule an admin-level action is tested under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdminScope {
+    /// An admin-level GitHub action, one of the endpoint table's admin rows: it needs a window
+    /// a GitHub fresh sign-in opened.
+    GitHub,
+    /// A plane administration action: any opener's window holds it.
+    Plane,
+}
+
+/// A session's admin window: when it last opened or was reset, the purpose it holds and what
+/// opened it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminWindowState {
+    /// When the window last opened or was reset; `None` is never opened.
+    pub at: Option<SystemTime>,
+    /// The one purpose the window holds; `None` holds every purpose.
+    pub purpose: Option<AdminPurpose>,
+    /// What opened the window; `None` while it was never opened.
+    pub opener: Option<AdminWindowOpener>,
+}
+
 /// A signed-in session of an identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -271,9 +323,10 @@ pub struct Session {
     pub login_fresh_at: Option<SystemTime>,
     /// When the admin window last opened or was reset; `None` is never opened.
     pub admin_window_at: Option<SystemTime>,
-    /// The confirmed purpose of a window a host confirmation opened; `None` for a window a
-    /// fresh sign-in opened.
+    /// The one purpose the admin window holds; `None` holds every purpose.
     pub admin_purpose: Option<AdminPurpose>,
+    /// What opened the admin window; `None` while it was never opened.
+    pub admin_window_opener: Option<AdminWindowOpener>,
     /// The last admission check.
     pub admitted_at: Option<SystemTime>,
     /// False for token-provider sessions.
@@ -325,6 +378,16 @@ pub struct ActionRecord {
     pub github_object_id: Option<String>,
     /// The delivery id of the matched webhook echo; absent until matched.
     pub echo_delivery_id: Option<String>,
+    /// The project whose request made the write; absent on records written before it was kept,
+    /// which no echo matches.
+    pub project: Option<ProjectId>,
+    /// What the write's echo names of it: a label's name, a field's `<name>=<option>` (or
+    /// `<name>=` for a clear), a labels-mode field's option label, or a review's commit; absent
+    /// for every other write.
+    pub value: Option<String>,
+    /// The GitHub object id of the echo whose delivery claimed the record; absent until a
+    /// delivery claims it, and for an echo with no object id.
+    pub echo_object_id: Option<String>,
 }
 
 /// A static login token of a token login provider: named uniquely across the installation, kept

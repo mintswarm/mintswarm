@@ -27,6 +27,9 @@
 //!   only by the crate-private `links::set_state`, for the broken-link transition.
 //! - **Link lock.** [`links::lock`] takes a link's row with `FOR UPDATE`, waiting at most
 //!   [`LINK_LOCK_WAIT`], and fails as [`AuthStoreError::LockTimeout`] after that.
+//! - **Session lock.** [`sessions::lock`] takes a session's row with `FOR UPDATE`, waiting at
+//!   most [`SESSION_LOCK_WAIT`], and fails as [`AuthStoreError::LockTimeout`] after that. An
+//!   admin action's window step re-checks and resets the admin window under it.
 //! - **Precision.** Times and durations are kept to the microsecond, the precision of
 //!   `timestamptz`.
 //! - **Aborted transactions.** After a [`AuthStoreError::Conflict`] or a
@@ -74,6 +77,16 @@ const _: () = assert!(
     "the link lock wait stays within the PgTx lock wait"
 );
 
+/// How long [`sessions::lock`] waits for a session's row lock: 5 seconds, at most the
+/// [`PgTx`](crate::ext::PgTx)'s lock wait, so the server's lock error always comes before the
+/// answer limit.
+pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+const _: () = assert!(
+    SESSION_LOCK_WAIT.as_nanos() <= LOCK_WAIT_DEFAULT.as_nanos(),
+    "the session lock wait stays within the PgTx lock wait"
+);
+
 /// A uniqueness rule of the auth records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Uniqueness {
@@ -89,6 +102,8 @@ pub enum Uniqueness {
     LoginTokenName,
     /// One static login token per token hash.
     LoginTokenHash,
+    /// One user action record claimed per echo delivery.
+    EchoDelivery,
 }
 
 impl Uniqueness {
@@ -101,6 +116,7 @@ impl Uniqueness {
             "sessions_token_hash_key" => Some(Self::SessionToken),
             "login_tokens_pkey" => Some(Self::LoginTokenName),
             "login_tokens_token_hash_key" => Some(Self::LoginTokenHash),
+            "user_actions_echo_delivery_id" => Some(Self::EchoDelivery),
             _ => None,
         }
     }
@@ -115,6 +131,7 @@ impl std::fmt::Display for Uniqueness {
             Self::SessionToken => "one session per token hash",
             Self::LoginTokenName => "one login token per name",
             Self::LoginTokenHash => "one login token per token hash",
+            Self::EchoDelivery => "one user action record per echo delivery",
         })
     }
 }
@@ -147,9 +164,10 @@ pub enum AuthStoreError {
     /// The write breaks a uniqueness rule; the transaction is aborted.
     #[error("the write breaks the rule of {0}")]
     Conflict(Uniqueness),
-    /// The GitHub link's row lock was not granted within [`LINK_LOCK_WAIT`] (SQLSTATE `55P03`);
-    /// the transaction is aborted, and the call can be retried in a new one.
-    #[error("the GitHub link's row lock was not granted in time")]
+    /// A GitHub link's row lock was not granted within [`LINK_LOCK_WAIT`], or a session's within
+    /// [`SESSION_LOCK_WAIT`] (SQLSTATE `55P03`); the transaction is aborted, and the call can be
+    /// retried in a new one.
+    #[error("the GitHub link's or session's row lock was not granted in time")]
     LockTimeout,
     /// A value of a record cannot be stored in its column's range.
     #[error("{field} cannot be stored in its column's range")]
@@ -212,6 +230,19 @@ impl SessionFailure for AuthStoreError {
             | Self::Unrepresentable { .. }
             | Self::Corrupt { .. } => true,
         }
+    }
+}
+
+/// A lock wait that ran out is [`AuthStoreError::LockTimeout`]; anything else as
+/// [`From<StatementError>`] maps it.
+fn lock_error(error: StatementError) -> AuthStoreError {
+    match &error {
+        StatementError::Postgres(postgres)
+            if postgres.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) =>
+        {
+            AuthStoreError::LockTimeout
+        }
+        _ => error.into(),
     }
 }
 

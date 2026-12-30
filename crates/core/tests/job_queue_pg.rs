@@ -2707,6 +2707,15 @@ const PRE_SESSION_PROVIDER_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113121_pre_session_provider.up.sql");
 const PRE_SESSION_PROVIDER_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113121_pre_session_provider.down.sql");
+/// The migration that adds a loopback redirect's redirect URI to the pre-sessions.
+const OIDC_LOGIN_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229210114_oidc_login.up.sql");
+const OIDC_LOGIN_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229210114_oidc_login.down.sql");
+const ADMIN_WINDOW_OPENER_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261230041118_admin_window_opener.up.sql");
+const ADMIN_WINDOW_OPENER_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261230041118_admin_window_opener.down.sql");
 /// The migration that adds the item rules of permission requests.
 const ITEM_RULES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
@@ -2793,6 +2802,11 @@ const FACTS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229080711_facts.up.sql");
 const FACTS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261229080711_facts.down.sql");
+/// The migration that adds the user action records' echo linking columns and indexes.
+const USER_ACTION_ECHOES_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229195848_user_action_echoes.up.sql");
+const USER_ACTION_ECHOES_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229195848_user_action_echoes.down.sql");
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2889,6 +2903,19 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        ADMIN_WINDOW_OPENER_DOWN,
+        "the admin window opener's down migration",
+    )
+    .await;
+    run_migration(&admin, OIDC_LOGIN_DOWN, "the oidc login's down migration").await;
+    run_migration(
+        &admin,
+        USER_ACTION_ECHOES_DOWN,
+        "the user action echoes' down migration",
+    )
+    .await;
     run_migration(&admin, FACTS_DOWN, "the facts' down migration").await;
     run_migration(
         &admin,
@@ -3283,6 +3310,19 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, FACTS_UP, "the facts' up migration").await;
+    run_migration(
+        &admin,
+        USER_ACTION_ECHOES_UP,
+        "the user action echoes' up migration",
+    )
+    .await;
+    run_migration(&admin, OIDC_LOGIN_UP, "the oidc login's up migration").await;
+    run_migration(
+        &admin,
+        ADMIN_WINDOW_OPENER_UP,
+        "the admin window opener's up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -4040,6 +4080,52 @@ async fn schema_ready_needs_the_pre_session_provider() {
 }
 
 #[tokio::test]
+async fn schema_ready_needs_the_oidc_login() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(&admin, OIDC_LOGIN_DOWN, "the oidc login's down migration").await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(&admin, OIDC_LOGIN_UP, "the oidc login's up migration").await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_admin_window_opener() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(
+            &admin,
+            ADMIN_WINDOW_OPENER_DOWN,
+            "the admin window opener's down migration",
+        )
+        .await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(
+            &admin,
+            ADMIN_WINDOW_OPENER_UP,
+            "the admin window opener's up migration",
+        )
+        .await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
+}
+
+#[tokio::test]
 async fn schema_ready_needs_the_item_rules_table() {
     let (_db, queue, admin) = setup().await;
     queue.schema_ready().await.expect("the schema is ready");
@@ -4117,6 +4203,32 @@ async fn schema_ready_needs_the_facts_tables() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, FACTS_UP, "the facts' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_user_action_echo_columns() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(
+        &admin,
+        USER_ACTION_ECHOES_DOWN,
+        "the user action echoes' down migration",
+    )
+    .await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(
+        &admin,
+        USER_ACTION_ECHOES_UP,
+        "the user action echoes' up migration",
+    )
+    .await;
     queue
         .schema_ready()
         .await

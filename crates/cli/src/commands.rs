@@ -1,12 +1,16 @@
 //! The commands: each builds one request, makes its one `ObserveService` or `IntakeService`
-//! call and prints the answer. The ticket commands are in [`crate::tickets`], and `login` and
-//! `logout` in [`crate::auth`].
+//! call and prints the answer. The ticket commands are in [`crate::tickets`], and `login`,
+//! `logout`, `link` and `unlink` in [`crate::auth`].
 //!
 //! Every call carries the stored session, when there is one, as `authorization: Bearer`. A
 //! command's first call is preceded by one `AuthService.GetSession` check of that session, so a
 //! session that has ended, expired, revoked or no longer admitted, ends the command with
 //! [`Error::SessionEnded`] before its own call is sent; the token stays stored. A command run
 //! without a stored session runs without one.
+//!
+//! The `items` and `pulls` reads leave out each record's `hidden` actions before printing it,
+//! and add one stderr line saying to link GitHub again when an action left is `link_broken`
+//! (see [`crate::availability`]).
 
 use std::io::Write as _;
 use std::time::Duration;
@@ -30,7 +34,7 @@ use tonic::{Code, Request, Response, Status};
 use crate::config::Config;
 use crate::error::Error;
 use crate::store::{SessionToken, Store};
-use crate::{Cli, Command, Items, Jobs, Page, Projects, Pulls, Runs, auth, tickets};
+use crate::{Cli, Command, Items, Jobs, Page, Projects, Pulls, Runs, auth, availability, tickets};
 
 /// How long the connect to the plane may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -85,14 +89,17 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 page_token,
                 ..ListItemsRequest::default()
             };
-            print(
-                &call(
-                    &connection,
-                    ObserveServiceClient::new,
-                    |mut client| async move { client.list_items(request).await },
-                )
-                .await?,
+            let mut answer = call(
+                &connection,
+                ObserveServiceClient::new,
+                |mut client| async move { client.list_items(request).await },
             )
+            .await?;
+            let mut broken = false;
+            for item in &mut answer.items {
+                broken |= availability::offered(&mut item.availability);
+            }
+            print_offered(&answer, broken)
         }
         Command::Items(Items::Get { number }) => {
             let request = GetItemRequest {
@@ -100,14 +107,14 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 number,
                 ..GetItemRequest::default()
             };
-            print(
-                &call(
-                    &connection,
-                    ObserveServiceClient::new,
-                    |mut client| async move { client.get_item(request).await },
-                )
-                .await?,
+            let mut item = call(
+                &connection,
+                ObserveServiceClient::new,
+                |mut client| async move { client.get_item(request).await },
             )
+            .await?;
+            let broken = availability::offered(&mut item.availability);
+            print_offered(&item, broken)
         }
         Command::Pulls(Pulls::List { linked, page }) => {
             let (page_size, page_token) = paging(page);
@@ -118,14 +125,17 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 page_token,
                 ..ListPullsRequest::default()
             };
-            print(
-                &call(
-                    &connection,
-                    ObserveServiceClient::new,
-                    |mut client| async move { client.list_pulls(request).await },
-                )
-                .await?,
+            let mut answer = call(
+                &connection,
+                ObserveServiceClient::new,
+                |mut client| async move { client.list_pulls(request).await },
             )
+            .await?;
+            let mut broken = false;
+            for pull in &mut answer.pulls {
+                broken |= availability::offered(&mut pull.availability);
+            }
+            print_offered(&answer, broken)
         }
         Command::Pulls(Pulls::Get { repository, number }) => {
             let (owner, repo) = split_repository(&repository)?;
@@ -135,14 +145,14 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
                 repo,
                 number,
             };
-            print(
-                &call(
-                    &connection,
-                    ObserveServiceClient::new,
-                    |mut client| async move { client.get_pull(request).await },
-                )
-                .await?,
+            let mut pull = call(
+                &connection,
+                ObserveServiceClient::new,
+                |mut client| async move { client.get_pull(request).await },
             )
+            .await?;
+            let broken = availability::offered(&mut pull.availability);
+            print_offered(&pull, broken)
         }
         Command::Jobs(Jobs::List(page)) => {
             let (page_size, page_token) = paging(page);
@@ -193,6 +203,8 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
         Command::Tickets(command) => tickets::run(&connection, project, *command).await,
         Command::Login { provider } => auth::login(connection.without_session(), provider).await,
         Command::Logout => auth::logout(connection).await,
+        Command::Link => auth::link(connection).await,
+        Command::Unlink => auth::unlink(connection).await,
     }
 }
 
@@ -376,6 +388,16 @@ fn chain(error: &dyn std::error::Error) -> String {
         source = next.source();
     }
     text
+}
+
+/// Prints `message`, whose `hidden` actions are left out, then, when `broken`, one stderr line
+/// saying to link GitHub again.
+fn print_offered<M: Message + Name>(message: &M, broken: bool) -> Result<(), Error> {
+    print(message)?;
+    if broken {
+        eprintln!("mintswarm: {}", availability::READ_PROMPT);
+    }
+    Ok(())
 }
 
 /// Writes `message` on stdout as pretty ProtoJSON with default values written, as the HTTP

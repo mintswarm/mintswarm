@@ -15,7 +15,7 @@ import "mintswarm/watch/v1/common.proto";
 // `event` and `action`.
 //
 // Beside them, `attributes` holds the keys below, each set only when its
-// value passes the server's check. These eight are validated against a
+// value passes the server's check. These nine are validated against a
 // closed set or a fixed form, and safe to show. A `check_run` click is a
 // `check_run` `requested_action` or `rerequested`:
 //
@@ -40,7 +40,11 @@ import "mintswarm/watch/v1/common.proto";
 //   `accept`), absent otherwise;
 // - `comment_url`, for an `issue_comment`, a `pull_request_review` and a
 //   `pull_request_review_comment`: the comment's or review's own web address,
-//   `https://` and 1 to 300 characters of `[A-Za-z0-9./#_?=&%~+-]`.
+//   `https://` and 1 to 300 characters of `[A-Za-z0-9./#_?=&%~+-]`;
+// - `echo`, for an `issue_comment` `created` whose comment was made via the
+//   sign-in App: `unmatched` when no user action record of the plane's
+//   writes matched it, absent otherwise. Ingest's echo linking sets it, not
+//   the normaliser; a matched echo carries the envelope's `action` instead.
 message GitHubWebhook {
   // The X-GitHub-Delivery GUID; unique in the store.
   string delivery = 1;

@@ -16,8 +16,10 @@
 //! 6. the App's grants: `app_permission_missing` when no envoy installation covers the
 //!    repository, when it is suspended, or when it lacks a permission the endpoint needs;
 //! 7. an endpoint that refuses user tokens: `endpoint_refuses_user_token`;
-//! 8. otherwise the confirm hook chooses between `confirm` and `act`. [`never_confirm`], the
-//!    default, never confirms; the administration plan replaces it.
+//! 8. otherwise the confirm hook chooses between `confirm` and `act`. The plane serves
+//!    [`admin_window::confirm_hook`](crate::admin_window::confirm_hook), which gives `confirm`
+//!    for an endpoint admin row outside a session's admin window that holds it;
+//!    [`never_confirm`] is the default of facts built without a window.
 //!
 //! Every reason but the first gives `open_on_github` with the URL of [`urls::fallback_url`].
 //! When a step needs the role or the grants and the facts do not hold them, [`decide`] gives
@@ -35,9 +37,10 @@ pub mod urls;
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::{Action, ActionTable, People};
-use mintswarm_domain::auth::ClientKindName;
+use mintswarm_domain::auth::{AdminWindowState, ClientKindName, DEFAULT_ADMIN_WINDOW};
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::GitHubUserId;
 use mintswarm_domain::tracker::{Login, RepoRole};
@@ -133,8 +136,8 @@ pub fn pull_actions() -> &'static [ActionKind] {
 /// The confirm hook: whether an action that passed every check needs a confirmation first.
 pub type ConfirmHook = Arc<dyn Fn(&Facts, ActionKind) -> bool + Send + Sync>;
 
-/// The confirm hook that never asks for a confirmation, until the administration plan's admin
-/// window replaces it.
+/// The confirm hook that never asks for a confirmation: the default of [`Facts::new`]. The plane
+/// serves [`admin_window::confirm_hook`](crate::admin_window::confirm_hook) instead.
 pub fn never_confirm() -> ConfirmHook {
     Arc::new(|_, _| false)
 }
@@ -161,9 +164,14 @@ pub struct Facts {
     /// What the envoy's installations covering the repository were granted, empty when none
     /// covers it or the one that does is suspended; `None` when it was not read.
     pub grants: Option<Permissions>,
-    /// Whether CODEOWNERS at the accepted state names the person for the config; read only by
-    /// the confirm hook.
+    /// Whether CODEOWNERS at the accepted state names the person for the config.
     pub config_owner: bool,
+    /// The calling session's admin window.
+    pub admin_window: AdminWindowState,
+    /// How long an admin window stays open: `installation.admin_window`.
+    pub admin_window_length: Duration,
+    /// The time the facts were read at, which the confirm hook tests the window at.
+    pub now: SystemTime,
     /// The git host the fallback URLs are on.
     pub git: GitHost,
     /// The endpoint table, [`action_endpoints::endpoint`] unless a test injects another.
@@ -185,6 +193,9 @@ impl fmt::Debug for Facts {
             .field("trust", &self.trust)
             .field("grants", &self.grants)
             .field("config_owner", &self.config_owner)
+            .field("admin_window", &self.admin_window)
+            .field("admin_window_length", &self.admin_window_length)
+            .field("now", &self.now)
             .field("git", &self.git)
             .finish_non_exhaustive()
     }
@@ -192,8 +203,9 @@ impl fmt::Debug for Facts {
 
 impl Facts {
     /// The facts of a session that is `interactive`, of `client_kind`, under the switch
-    /// `act_as_user`, with nothing else known: no link, role, trust or grants, the plane's
-    /// endpoint table and [`never_confirm`].
+    /// `act_as_user`, with nothing else known: no link, role, trust or grants, a closed admin
+    /// window of [`DEFAULT_ADMIN_WINDOW`] read at the epoch, the plane's endpoint table and
+    /// [`never_confirm`].
     pub fn new(
         interactive: bool,
         client_kind: ClientKindName,
@@ -211,6 +223,9 @@ impl Facts {
             trust: None,
             grants: None,
             config_owner: false,
+            admin_window: AdminWindowState::default(),
+            admin_window_length: DEFAULT_ADMIN_WINDOW,
+            now: UNIX_EPOCH,
             git,
             endpoint: action_endpoints::endpoint,
             confirm: never_confirm(),

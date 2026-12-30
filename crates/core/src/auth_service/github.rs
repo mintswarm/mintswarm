@@ -3,9 +3,8 @@
 //! served repository.
 //!
 //! - **Begin.** [`GitHubProvider`]'s `begin` starts GitHub's device flow and stores a device
-//!   login, found by the SHA-256 of a fresh 256-bit handle. GitHub's device code is sealed with
-//!   XChaCha20-Poly1305 under a key derived from the handle with HKDF-SHA256, the handle's hash
-//!   as associated data, so the database alone never reveals it.
+//!   login, found by the SHA-256 of a fresh 256-bit handle, with GitHub's device code sealed as
+//!   the shared device-login bookkeeping in `auth_service/device.rs` seals it.
 //! - **Web device fallback.** [`GitHubProvider::begin_web_device`] starts the device flow for
 //!   the HTTP edge with the pre-session cookie's value as the handle and the `web` client kind,
 //!   and the device login keeps the user code and verification URL the edge's poll route shows.
@@ -13,7 +12,7 @@
 //!   `BeginLink` with a handle the service mints and pairs with a link pre-session.
 //! - **Poll.** [`GitHubProvider::poll_tokens`] polls GitHub at most once per call, never before the
 //!   stored next poll, and honours `slow_down`. A call first claims the due poll in one statement
-//!   ([`device_logins::claim_poll`]), so of concurrent calls only one goes to GitHub and the others
+//!   (`device_logins::claim_poll`), so of concurrent calls only one goes to GitHub and the others
 //!   are pending; once GitHub grants, the next poll moves to the device code's expiry, so no other
 //!   call polls the spent code and deletes the device login this call opens its session with. Before a grant the device login is kept while
 //!   the flow is pending or the poll itself failed. Once GitHub has granted, the device code is
@@ -34,8 +33,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use deadpool_postgres::Pool;
 use mintswarm_config::GitHubAdmission;
 use mintswarm_domain::auth::{ClientKindName, GitHubSessionFacts, TokenHash};
@@ -50,17 +47,14 @@ use mintswarm_proto::auth::v1::{
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types;
-use ring::hkdf;
-use ring::rand::{SecureRandom as _, SystemRandom};
 
 use super::check::Clock;
+use super::device::{DATABASE_FAILED, DeviceLogins, DevicePollError, request_description, unseal};
 use super::mint_token;
 use super::repo_roles::{RefreshError, RepoRoleCache, RoleReader, meets};
-use crate::auth_store::device_logins::{self, DeviceLogin, DeviceShown, NONCE_LEN};
-use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
+use crate::auth_store::device_logins::{DeviceLogin, DeviceShown};
+use crate::ext::{AuthError, AuthProvider, VerifiedSubject};
 
-/// The message of a login the plane's database could not serve.
-const DATABASE_FAILED: &str = "the plane's database failed";
 /// The message of a GitHub failure before any grant.
 const GITHUB_UNAVAILABLE: &str = "GitHub could not be reached";
 /// The message of a failure after GitHub granted, when the device code is spent.
@@ -75,10 +69,6 @@ const CLIENT_REFUSED: &str =
 const DECLINED: &str = "the person declined the authorisation";
 /// The message of a person the admission rule does not admit.
 const NOT_ADMITTED: &str = "the provider's admission rule does not admit the person";
-/// The HKDF salt of a device code's sealing key.
-const SEAL_SALT: &[u8] = b"mintswarm device login";
-/// The HKDF info of a device code's sealing key.
-const SEAL_INFO: &[u8] = b"github device code";
 /// What a `slow_down` adds to the interval when GitHub names none.
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 
@@ -246,9 +236,7 @@ pub struct GitHubProvider {
     id: ProviderId,
     admission: GitHubAdmission,
     login: GitHubLogin,
-    pool: Pool,
-    clock: Clock,
-    random: SystemRandom,
+    devices: DeviceLogins,
 }
 
 impl fmt::Debug for GitHubProvider {
@@ -297,17 +285,6 @@ pub enum DeviceTokens {
     },
 }
 
-/// Why a poll of a device login gave no session. No case carries a credential.
-#[derive(Debug, thiserror::Error)]
-pub enum DevicePollError {
-    /// The handle is unknown or expired, or GitHub no longer knows the device code.
-    #[error("the device-flow handle is not known or has expired")]
-    NotFound,
-    /// The provider refuses or failed the login.
-    #[error(transparent)]
-    Login(AuthError),
-}
-
 impl GitHubProvider {
     /// The github provider `id`, admitting by `admission` over `login`, keeping its device
     /// logins on `pool` and reading time from `clock`.
@@ -322,9 +299,7 @@ impl GitHubProvider {
             id,
             admission,
             login,
-            pool,
-            clock,
-            random: SystemRandom::new(),
+            devices: DeviceLogins::new(pool, clock),
         }
     }
 
@@ -359,7 +334,7 @@ impl GitHubProvider {
                 handle_hash,
             } => (tokens, handle_hash),
         };
-        let now = (self.clock)();
+        let now = self.devices.now();
         match self.login.admit_login(&self.admission, tokens, now).await {
             Ok(GrantedLogin { admitted, tokens }) => {
                 Ok(DevicePollOutcome::Granted(Box::new(GrantedPoll {
@@ -369,7 +344,7 @@ impl GitHubProvider {
                 })))
             }
             Err(error) => {
-                self.forget(&handle_hash).await;
+                self.devices.forget(&handle_hash).await;
                 Err(DevicePollError::Login(match error {
                     AuthError::Unavailable(_) => AuthError::Unavailable(AFTER_GRANT.to_owned()),
                     other => other,
@@ -392,18 +367,18 @@ impl GitHubProvider {
         stored: &DeviceLogin,
         handle: &str,
     ) -> Result<DeviceTokens, DevicePollError> {
-        let now = (self.clock)();
+        let now = self.devices.now();
         if now >= stored.expires_at {
-            self.forget(&stored.handle_hash).await;
+            self.devices.forget(&stored.handle_hash).await;
             return Err(DevicePollError::NotFound);
         }
         // Only the call that claims the due poll goes to GitHub; any other is pending.
-        let Some(claimed) = self.claim(&stored.handle_hash, now).await? else {
+        let Some(claimed) = self.devices.claim(&stored.handle_hash, now).await? else {
             return Ok(DeviceTokens::Pending);
         };
         let stored = &claimed;
         let Some(code) = unseal(handle, stored) else {
-            self.forget(&stored.handle_hash).await;
+            self.devices.forget(&stored.handle_hash).await;
             return Err(DevicePollError::NotFound);
         };
         let expires_at = unix_secs(stored.expires_at);
@@ -421,15 +396,15 @@ impl GitHubProvider {
             Ok(DevicePoll::Pending) => return Ok(DeviceTokens::Pending),
             Ok(DevicePoll::SlowDown { interval }) => {
                 let interval = interval.unwrap_or(stored.interval + SLOW_DOWN_STEP);
-                self.next_poll(stored, now, interval).await?;
+                self.devices.next_poll(stored, now, interval).await?;
                 return Ok(DeviceTokens::Pending);
             }
             Ok(DevicePoll::Granted(tokens)) => {
                 // GitHub has spent the device code: no other call polls it again, so none can
                 // delete the device login this call opens its session with. A failed hold ends
                 // the login as any failure after the grant does.
-                if self.hold(stored).await.is_err() {
-                    self.forget(&stored.handle_hash).await;
+                if self.devices.hold(stored).await.is_err() {
+                    self.devices.forget(&stored.handle_hash).await;
                     return Err(DevicePollError::Login(AuthError::Unavailable(
                         AFTER_GRANT.to_owned(),
                     )));
@@ -437,11 +412,11 @@ impl GitHubProvider {
                 tokens
             }
             Err(UserTokenError::DeviceExpired | UserTokenError::IncorrectDeviceCode) => {
-                self.forget(&stored.handle_hash).await;
+                self.devices.forget(&stored.handle_hash).await;
                 return Err(DevicePollError::NotFound);
             }
             Err(UserTokenError::AccessDenied) => {
-                self.forget(&stored.handle_hash).await;
+                self.devices.forget(&stored.handle_hash).await;
                 return Err(DevicePollError::Login(AuthError::Refused(
                     DECLINED.to_owned(),
                 )));
@@ -450,7 +425,7 @@ impl GitHubProvider {
                 error @ (UserTokenError::DeviceFlowDisabled
                 | UserTokenError::IncorrectClientCredentials),
             ) => {
-                self.forget(&stored.handle_hash).await;
+                self.devices.forget(&stored.handle_hash).await;
                 return Err(DevicePollError::Login(misconfigured(&error)));
             }
             Err(error) => {
@@ -466,84 +441,10 @@ impl GitHubProvider {
         })
     }
 
-    /// Claims the poll of the device login of `hash` due at `now`, or `None` when it is not due
-    /// or another call has claimed it.
-    async fn claim(
-        &self,
-        hash: &TokenHash,
-        now: SystemTime,
-    ) -> Result<Option<DeviceLogin>, DevicePollError> {
-        let unavailable =
-            || DevicePollError::Login(AuthError::Unavailable(DATABASE_FAILED.to_owned()));
-        let tx = PgTx::begin(&self.pool).await.map_err(|_| unavailable())?;
-        match device_logins::claim_poll(&tx, hash, now).await {
-            Ok(claimed) => {
-                tx.commit().await.map_err(|_| unavailable())?;
-                Ok(claimed)
-            }
-            Err(_) => {
-                let _ = tx.rollback().await;
-                Err(unavailable())
-            }
-        }
-    }
-
-    /// Moves the next poll of `stored` to its expiry, once GitHub has granted, so no other call
-    /// claims a poll of it.
-    async fn hold(&self, stored: &DeviceLogin) -> Result<(), DevicePollError> {
-        self.set_next_poll(stored, stored.expires_at, stored.interval)
-            .await
-    }
-
-    /// Sets the next poll of `stored` to `interval` after `now`.
-    async fn next_poll(
-        &self,
-        stored: &DeviceLogin,
-        now: SystemTime,
-        interval: Duration,
-    ) -> Result<(), DevicePollError> {
-        self.set_next_poll(stored, now + interval, interval).await
-    }
-
-    /// Sets the next poll of `stored` to `at`, with `interval`.
-    async fn set_next_poll(
-        &self,
-        stored: &DeviceLogin,
-        at: SystemTime,
-        interval: Duration,
-    ) -> Result<(), DevicePollError> {
-        let unavailable =
-            || DevicePollError::Login(AuthError::Unavailable(DATABASE_FAILED.to_owned()));
-        let tx = PgTx::begin(&self.pool).await.map_err(|_| unavailable())?;
-        match device_logins::set_poll(&tx, &stored.handle_hash, at, interval).await {
-            Ok(_) => tx.commit().await.map_err(|_| unavailable()),
-            Err(_) => {
-                let _ = tx.rollback().await;
-                Err(unavailable())
-            }
-        }
-    }
-
     /// Deletes the device login of `hash` once GitHub has spent its device code, as far as the
     /// database allows: one that stays is refused at its next poll, or deleted once expired.
     pub async fn forget_device_login(&self, hash: &TokenHash) {
-        self.forget(hash).await;
-    }
-
-    /// Deletes the device login of `hash`, as far as the database allows: one that stays is
-    /// refused at its next poll, or deleted once expired.
-    async fn forget(&self, hash: &TokenHash) {
-        let Ok(tx) = PgTx::begin(&self.pool).await else {
-            return;
-        };
-        match device_logins::delete(&tx, hash).await {
-            Ok(_) => {
-                let _ = tx.commit().await;
-            }
-            Err(_) => {
-                let _ = tx.rollback().await;
-            }
-        }
+        self.devices.forget(hash).await;
     }
 
     /// Starts the device flow for `request` and stores its device login.
@@ -557,7 +458,7 @@ impl GitHubProvider {
             .ok_or_else(|| {
                 AuthError::Refused("the device flow serves cli and console_mcp only".to_owned())
             })?;
-        let handle = mint_token(&self.random)
+        let handle = mint_token(self.devices.random())
             .map_err(|_| AuthError::Unavailable("no random handle could be made".to_owned()))?;
         let host = Some(request.host.clone()).filter(|host| !host.is_empty());
         let started = self.start_device_login(&handle, client_kind, host).await?;
@@ -608,17 +509,8 @@ impl GitHubProvider {
         client_kind: ClientKind,
         host: Option<String>,
     ) -> Result<DeviceStarted, AuthError> {
-        let unavailable = |_| AuthError::Unavailable(DATABASE_FAILED.to_owned());
-        let now = (self.clock)();
-        let tx = PgTx::begin(&self.pool).await.map_err(unavailable)?;
-        let swept = device_logins::delete_expired(&tx, now).await;
-        match swept {
-            Ok(_) => tx.commit().await.map_err(unavailable)?,
-            Err(_) => {
-                let _ = tx.rollback().await;
-                return Err(AuthError::Unavailable(DATABASE_FAILED.to_owned()));
-            }
-        }
+        let now = self.devices.now();
+        self.devices.sweep(now).await?;
         let device = self
             .login
             .users
@@ -635,7 +527,9 @@ impl GitHubProvider {
             })?;
         let description = request_description(client_kind, host.as_deref().unwrap_or(""), now);
         let handle_hash = TokenHash::of(handle.as_bytes());
-        let (sealed_code, nonce) = seal(&self.random, handle, &handle_hash, &device.device_code)
+        let (sealed_code, nonce) = self
+            .devices
+            .seal(handle, &handle_hash, device.device_code.expose())
             .ok_or_else(|| {
                 AuthError::Unavailable("the device code could not be sealed".to_owned())
             })?;
@@ -657,14 +551,7 @@ impl GitHubProvider {
             created_at: now,
             shown: (client_kind == ClientKind::Web).then_some(shown),
         };
-        let tx = PgTx::begin(&self.pool).await.map_err(unavailable)?;
-        match device_logins::insert(&tx, &stored).await {
-            Ok(()) => tx.commit().await.map_err(unavailable)?,
-            Err(_) => {
-                let _ = tx.rollback().await;
-                return Err(AuthError::Unavailable(DATABASE_FAILED.to_owned()));
-            }
-        }
+        self.devices.insert(&stored).await?;
         Ok(DeviceStarted {
             user_code: device.user_code,
             verification_uri: device.verification_uri,
@@ -723,149 +610,8 @@ fn misconfigured(error: &UserTokenError) -> AuthError {
     )
 }
 
-/// The longest requesting host, in characters, that a request description names.
-const MAX_DESCRIBED_HOST: usize = 255;
-
-/// The plane's description of a device-flow login request by a `kind` client on `host`, started
-/// `at`. Control characters are dropped from the host and it is cut at [`MAX_DESCRIBED_HOST`]
-/// characters, so the description stays one bounded line; an empty host reads as an unnamed host.
-fn request_description(kind: ClientKind, host: &str, at: SystemTime) -> String {
-    let client = match kind {
-        ClientKind::Cli => "the mintswarm CLI",
-        ClientKind::Web => "the web sign-in",
-        _ => "the console MCP",
-    };
-    let host: String = host
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_DESCRIBED_HOST)
-        .collect();
-    let host = if host.is_empty() {
-        "an unnamed host".to_owned()
-    } else {
-        format!("host {host}")
-    };
-    format!(
-        "mintswarm login from {client} on {host}, started {}",
-        mintswarm_domain::time::format_rfc3339_utc(at)
-    )
-}
-
 /// `at` as whole seconds since the Unix epoch, 0 before it.
 fn unix_secs(at: SystemTime) -> u64 {
     at.duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
-}
-
-/// The cipher of a device code, under the key HKDF-SHA256 derives from `handle`.
-fn cipher(handle: &str) -> Option<XChaCha20Poly1305> {
-    let mut key = [0_u8; 32];
-    hkdf::Salt::new(hkdf::HKDF_SHA256, SEAL_SALT)
-        .extract(handle.as_bytes())
-        .expand(&[SEAL_INFO], hkdf::HKDF_SHA256)
-        .ok()?
-        .fill(&mut key)
-        .ok()?;
-    Some(XChaCha20Poly1305::new(&key.into()))
-}
-
-/// `code` sealed under the key of `handle`, with `handle_hash` as associated data, and the nonce.
-fn seal(
-    random: &SystemRandom,
-    handle: &str,
-    handle_hash: &TokenHash,
-    code: &Token,
-) -> Option<(Vec<u8>, [u8; NONCE_LEN])> {
-    let mut nonce = [0_u8; NONCE_LEN];
-    random.fill(&mut nonce).ok()?;
-    let sealed = cipher(handle)?
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: code.expose().as_bytes(),
-                aad: &handle_hash.0,
-            },
-        )
-        .ok()?;
-    Some((sealed, nonce))
-}
-
-/// The device code `stored` seals, opened with `handle`; `None` when it does not open.
-fn unseal(handle: &str, stored: &DeviceLogin) -> Option<String> {
-    let code = cipher(handle)?
-        .decrypt(
-            XNonce::from_slice(&stored.nonce),
-            Payload {
-                msg: &stored.sealed_code,
-                aad: &stored.handle_hash.0,
-            },
-        )
-        .ok()?;
-    String::from_utf8(code).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 2027-01-15T08:00:00Z.
-    fn start() -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
-    }
-
-    #[test]
-    fn describes_a_console_mcp_login() {
-        assert_eq!(
-            request_description(ClientKind::ConsoleMcp, "laptop", start()),
-            "mintswarm login from the console MCP on host laptop, started 2027-01-15T08:00:00.000Z"
-        );
-    }
-
-    #[test]
-    fn describes_a_cli_login() {
-        assert_eq!(
-            request_description(ClientKind::Cli, "laptop", start()),
-            "mintswarm login from the mintswarm CLI on host laptop, started 2027-01-15T08:00:00.000Z"
-        );
-    }
-
-    #[test]
-    fn an_empty_host_reads_as_unnamed() {
-        assert_eq!(
-            request_description(ClientKind::Cli, "", start()),
-            "mintswarm login from the mintswarm CLI on an unnamed host, started 2027-01-15T08:00:00.000Z"
-        );
-    }
-
-    #[test]
-    fn a_web_device_login_is_described_as_the_web_sign_in() {
-        assert_eq!(
-            request_description(ClientKind::Web, "", start()),
-            "mintswarm login from the web sign-in on an unnamed host, started 2027-01-15T08:00:00.000Z"
-        );
-    }
-
-    #[test]
-    fn a_line_break_in_the_host_is_dropped() {
-        let described = request_description(ClientKind::Cli, "lap\r\ntop\u{7}", start());
-        assert!(described.contains("on host laptop,"), "{described}");
-        assert!(!described.chars().any(char::is_control), "{described}");
-    }
-
-    #[test]
-    fn a_long_host_is_cut() {
-        let long = "h".repeat(MAX_DESCRIBED_HOST + 40);
-        let described = request_description(ClientKind::ConsoleMcp, &long, start());
-        let kept = "h".repeat(MAX_DESCRIBED_HOST);
-        assert!(
-            described.contains(&format!("on host {kept},")),
-            "{described}"
-        );
-    }
-
-    #[test]
-    fn a_host_made_only_of_control_characters_reads_as_unnamed() {
-        let described = request_description(ClientKind::Cli, "\n\t", start());
-        assert!(described.contains("on an unnamed host,"), "{described}");
-    }
 }
