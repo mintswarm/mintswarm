@@ -365,32 +365,6 @@ async fn every_guarded_rpc(service: &AuthServiceImpl) -> Vec<Status> {
             .await
             .map(drop),
     );
-    results
-}
-
-#[tokio::test]
-async fn every_guarded_rpc_without_a_session_is_unauthenticated() {
-    let world = setup().await;
-    let results = every_guarded_rpc(&world.service).await;
-    assert_eq!(results.len(), 9);
-    for status in results {
-        assert_eq!(status.code(), Code::Unauthenticated, "{status:?}");
-    }
-}
-
-/// Every administration RPC's result for a default request, with the session `token` or
-/// none.
-async fn every_administration_rpc(service: &AuthServiceImpl, token: Option<&str>) -> Vec<Status> {
-    fn request<T>(message: T, token: Option<&str>) -> Request<T> {
-        match token {
-            Some(token) => with_bearer(message, token),
-            None => Request::new(message),
-        }
-    }
-    let mut results = Vec::new();
-    let mut push = |result: Result<(), Status>| {
-        results.push(result.expect_err("the RPC is refused"));
-    };
     push(
         service
             .begin_fresh_sign_in(request(BeginFreshSignInRequest::default(), token))
@@ -409,6 +383,32 @@ async fn every_administration_rpc(service: &AuthServiceImpl, token: Option<&str>
             .await
             .map(drop),
     );
+    results
+}
+
+#[tokio::test]
+async fn every_guarded_rpc_without_a_session_is_unauthenticated() {
+    let world = setup().await;
+    let results = every_guarded_rpc(&world.service).await;
+    assert_eq!(results.len(), 12);
+    for status in results {
+        assert_eq!(status.code(), Code::Unauthenticated, "{status:?}");
+    }
+}
+
+/// The result of each administration RPC not built yet for a default request, with the session
+/// `token` or none.
+async fn every_administration_rpc(service: &AuthServiceImpl, token: Option<&str>) -> Vec<Status> {
+    fn request<T>(message: T, token: Option<&str>) -> Request<T> {
+        match token {
+            Some(token) => with_bearer(message, token),
+            None => Request::new(message),
+        }
+    }
+    let mut results = Vec::new();
+    let mut push = |result: Result<(), Status>| {
+        results.push(result.expect_err("the RPC is refused"));
+    };
     push(
         service
             .begin_host_confirm(request(BeginHostConfirmRequest::default(), token))
@@ -439,7 +439,7 @@ async fn the_administration_rpcs_answer_unimplemented() {
     let token = session_token(&world.login(TOKEN, CI_TOKEN, "laptop").await.unwrap());
     for session in [None, Some(token.as_str())] {
         let results = every_administration_rpc(&world.service, session).await;
-        assert_eq!(results.len(), 6);
+        assert_eq!(results.len(), 3);
         for status in results {
             assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
         }
