@@ -1737,13 +1737,15 @@ impl SignInSecret {
 /// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client` and
 /// `authorization` headers as metadata and answers only web pages of the listener's own origin
 /// and of the allowed ones. With them it also answers `AuthService` over gRPC: `ListProviders`
-/// and the login RPCs answer without a session and the others need one, and its six annotated
-/// RPCs also answer over HTTP JSON. While at least one login provider is served, every watch RPC
-/// needs a session too, and an open `Subscribe` stream checks its session again at most every
-/// [`SESSION_RECHECK_INTERVAL`]. With [`ApiListener::with_session_cookie`], an HTTP JSON request
-/// that carries the session cookie and no `authorization` gets the cookie's token as its
-/// `authorization`, and a state-changing one needs the CSRF header. The watch alone, and a
-/// plane serving no provider, answer the watch without a session.
+/// and the login RPCs answer without a session and the others need one, and its nine annotated
+/// RPCs, `ListProviders`, `GetSession`, `ListSessions`, `RevokeSession`, `Unlink`, `GetLink`,
+/// `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners`, also answer over HTTP JSON. While
+/// at least one login provider is served, every watch RPC needs a session too, and an open
+/// `Subscribe` stream checks its session again at most every [`SESSION_RECHECK_INTERVAL`]. With
+/// [`ApiListener::with_session_cookie`], an HTTP JSON request that carries the session cookie and
+/// no `authorization` gets the cookie's token as its `authorization`, and a state-changing one
+/// needs the CSRF header. The watch alone, and a plane serving no provider, answer the watch
+/// without a session.
 pub struct ApiListener {
     listener: TcpListener,
     origins: Vec<AllowedOrigin>,
