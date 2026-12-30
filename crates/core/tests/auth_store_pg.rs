@@ -2,7 +2,8 @@
 //! session token hashes, a session found by its token's hash with the token never stored, the
 //! auth.v1 names refused on write and on read and every value round-tripped, the broken link
 //! state refused by the link insert and update, the link row lock's bounded wait, the single
-//! use of pre-sessions and host confirmations, accepted states, and no pre-session flow value
+//! use of pre-sessions and host confirmations, accepted states with their removal and their
+//! per-project lock, and no pre-session flow value
 //! in any error or `Debug` output; the static login tokens, unique by name and hash, revoked
 //! and removed, found through an identity's binding, with the token never
 //! stored; the sessions of one identity, newest first, and a github session's admission facts;
@@ -1637,6 +1638,91 @@ async fn an_accepted_state_upserts_and_round_trips_for_both_origins() {
         Some(replaced)
     );
     tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn a_removed_accepted_state_is_found_no_more() {
+    let (_db, pool, _admin) = setup().await;
+    let project = ProjectId(PROJECT.to_owned());
+    let state = AcceptedState {
+        project: project.clone(),
+        branch: AcceptedBranch::Settings,
+        commit: RevId("a".repeat(40)),
+        origin: AcceptanceOrigin::Onboarding {
+            operator: "root".to_owned(),
+        },
+        policy: AcceptancePolicy {
+            changes: mintswarm_domain::auth::OwnershipChanges::Github,
+            bypass_by_owner: false,
+        },
+        drift: None,
+    };
+    let tx = begin(&pool).await;
+    accepted::upsert(&tx, &state).await.unwrap();
+    accepted::upsert(
+        &tx,
+        &AcceptedState {
+            branch: AcceptedBranch::Default,
+            ..state.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        accepted::remove(&tx, &project, AcceptedBranch::Settings)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        accepted::find(&tx, &project, AcceptedBranch::Settings)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        !accepted::remove(&tx, &project, AcceptedBranch::Settings)
+            .await
+            .unwrap(),
+        "a second remove finds nothing"
+    );
+    assert!(
+        accepted::find(&tx, &project, AcceptedBranch::Default)
+            .await
+            .unwrap()
+            .is_some(),
+        "the other branch's state stays"
+    );
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn a_second_transaction_waits_for_the_projects_accepted_lock_until_the_first_ends() {
+    let (_db, pool, _admin) = setup().await;
+    let project = ProjectId(PROJECT.to_owned());
+    let first = begin(&pool).await;
+    accepted::lock(&first, &project).await.unwrap();
+    // Another project's lock is not held.
+    let other = begin(&pool).await;
+    accepted::lock(&other, &ProjectId("another-project".to_owned()))
+        .await
+        .unwrap();
+    other.commit().await.expect("the transaction commits");
+
+    let second = begin(&pool).await;
+    let waiting = tokio::spawn({
+        let project = project.clone();
+        async move {
+            accepted::lock(&second, &project).await.unwrap();
+            second.commit().await.expect("the transaction commits");
+            Instant::now()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "the second lock waits");
+    let released = Instant::now();
+    first.commit().await.expect("the transaction commits");
+    let granted = waiting.await.expect("the waiting task ends");
+    assert!(granted >= released, "granted only once the first ended");
 }
 
 #[tokio::test]
