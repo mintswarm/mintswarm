@@ -3548,10 +3548,11 @@ terms:
   - term: "login provider"
     aliases: ["provider definition"]
     definition: >-
-      A way of signing in to the control plane that mintswarm.yaml defines under providers, such
-      as github, oidc or token, with its admission rule and session limits.
+      A way of signing in to the control plane, such as github, oidc or token, with its
+      admission rule and session limits, defined under providers in mintswarm.yaml or in the
+      installation document.
     kind: "project"
-    see: ["login admission", "session limits", "bootstrap operator"]
+    see: ["login admission", "session limits", "bootstrap operator", "installation document"]
     refs: ["docs/architecture/authentication.md"]
 
   - term: "login admission"
@@ -4780,3 +4781,52 @@ terms:
     kind: "project"
     see: ["echo", "user action record"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "ownership policy"
+    definition: >-
+      The installation's rule for which changes move an accepted state forward,
+      installation.ownership in mintswarm.yaml: changes, github or reviewed, and under reviewed
+      bypass_by_owner, with any branch rules the operator stated; the host operator sets it with
+      mintswarm-server setup ownership.
+    kind: "project"
+    see: ["accepted state", "config repository"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["AcceptancePolicy", "OwnershipChanges", "OwnershipSettings"]
+
+  - term: "admin window"
+    definition: >-
+      The time after a fresh sign-in or a host confirmation during which a session may perform
+      admin-level actions, installation.admin_window in mintswarm.yaml, 2 hours by default,
+      reset by each admin action performed in it.
+    kind: "project"
+    see: ["bootstrap operator"]
+    refs: ["crates/domain/src/auth/rules.rs"]
+    symbols: ["DEFAULT_ADMIN_WINDOW"]
+
+  - term: "config owner"
+    definition: >-
+      An individual login with write access that the CODEOWNERS rule for the mintswarm config's
+      path names at an accepted state: .mintswarm/config.yaml on the default branch and
+      installation.yaml at the settings location.
+    kind: "project"
+    see: ["accepted state", "config repository"]
+    refs: ["crates/core/src/availability/ownership.rs"]
+
+  - term: "installation document"
+    definition: >-
+      installation.yaml, the project-scoped factory settings document read only at the config
+      repository's settings location, which holds installation-wide settings such as further
+      login providers with their admission rules.
+    kind: "project"
+    see: ["config repository", "login provider", "location"]
+    refs: ["docs/architecture/permissions.md#homes"]
+    symbols: ["InstallationDocument", "InstallationContent", "INSTALLATION_FILE"]
+
+  - term: "home"
+    definition: >-
+      The one document, single file or file tree where a configuration key may be set; a key
+      found anywhere else is refused with an error that names its home.
+    kind: "project"
+    see: ["location"]
+    refs: ["crates/config/src/homes.rs"]
+    symbols: ["HOMES", "DocumentKind"]
