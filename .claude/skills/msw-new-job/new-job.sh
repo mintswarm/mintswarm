@@ -92,14 +92,15 @@ counted() {
 }
 
 # issue_document ISSUE KIND TEXT OUT: the header and the body, from the accepted text in the file
-#   TEXT, and the steer comments and notes that count. The text goes from file to file, never through
+#   TEXT, its Components line the components tool intake-trust named in it, and the steer comments
+#   and notes that count. The text goes from file to file, never through
 #   a shell word. Names each note it leaves out on stderr, by its author's login and its link, never
 #   its text.
 issue_document() {
     local comments steer notes
     comments="$(marked_comments "$1" steer note)"
     # shellcheck disable=SC2016 # a jq program: its $ is jq's
-    jq -r --arg kind "$2" '"# \(.title)\n\n- **Issue:** #\(.number)\n- **Kind:** \($kind)\n- **Components:** \([.labels[] | select(startswith("component:")) | sub("component:";"")] | join(", "))\n- **Labels:** \(.labels | join(", "))\n\n\(.body)"' "$3" >"$4" ||
+    jq -r --arg kind "$2" '"# \(.title)\n\n- **Issue:** #\(.number)\n- **Kind:** \($kind)\n- **Components:** \(.components | join(", "))\n- **Labels:** \(.labels | join(", "))\n\n\(.body)"' "$3" >"$4" ||
         msw_fail "cannot write the text of #$1"
     steer="$(counted steer <<<"$comments")"
     if [ -n "$steer" ]; then

@@ -2069,7 +2069,7 @@ msw_tool() {
             if [ -f "$MSW_STUB/issue-text" ]; then
                 cp "$MSW_STUB/issue-text" "$issue_out"
             else
-                printf '{"number": %s, "title": "An issue", "body": "", "labels": ["mintswarm"]}\n' "$3" >"$issue_out"
+                printf '{"number": %s, "title": "An issue", "body": "", "labels": ["mintswarm"], "components": []}\n' "$3" >"$issue_out"
             fi
             if [ -n "$parent_out" ]; then
                 if [ -f "$MSW_STUB/parent-text" ]; then cp "$MSW_STUB/parent-text" "$parent_out"; else echo null >"$parent_out"; fi
@@ -2584,8 +2584,9 @@ def test_new_job_trust(tmp: Path):
     ran = tmp / "ran"
     body = f"Line `$(touch {ran})` and ${{HOME}} \"quoted\" 'single' \\n\ttabbed — naïve\r\nlast"
     title = f"A title with $(touch {ran}) and `ticks`"
-    labels = ["mintswarm", "component:agents"]
-    write(stub, "issue-text", {"number": 1, "title": title, "body": body, "labels": labels})
+    labels = ["mintswarm", "svc:station"]
+    text = {"number": 1, "title": title, "body": body, "labels": labels, "components": ["station"]}
+    write(stub, "issue-text", text)
     write(stub, "parent-text", {"number": 2, "title": title, "body": body, "labels": ["mintswarm"]})
     write(stub, "comments.json", [[]])
     done, log = stub_run(f'bash "{script}" 1 y implementation', stub, tmp, CLAUDE_CODE_SESSION_ID="s")
@@ -2593,8 +2594,8 @@ def test_new_job_trust(tmp: Path):
     issue_md = (inputs / "issue.md").read_bytes().decode() if (inputs / "issue.md").exists() else ""
     parent_md = inputs / "artefacts" / "parent" / "issue-2.md"
     parent_md = parent_md.read_bytes().decode() if parent_md.exists() else ""
-    header = f"# {title}\n\n- **Issue:** #1\n- **Kind:** implementation\n- **Components:** agents\n"
-    header += "- **Labels:** mintswarm, component:agents\n\n"
+    header = f"# {title}\n\n- **Issue:** #1\n- **Kind:** implementation\n- **Components:** station\n"
+    header += "- **Labels:** mintswarm, svc:station\n\n"
     ok = done.returncode == 0 and log.startswith(asked_both) and "publish-state 1\nstate 1 analysing\n" in log
     ok = ok and worktree.is_dir() and git(worktree, "rev-parse", "HEAD").strip() == base
     ok = ok and git(worktree, "symbolic-ref", "--short", "HEAD").strip() == "mintswarm/1-y"
