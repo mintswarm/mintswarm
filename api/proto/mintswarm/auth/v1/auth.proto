@@ -375,9 +375,10 @@ message Session {
 
 // A session's admin window (§13): opened by a fresh sign-in or a host
 // confirmation. Closed: `open` is false, with no purpose and no closing
-// time. Open with an unspecified purpose: a fresh sign-in opened it, and it
-// covers every purpose. Open with a purpose: a host confirmation opened it,
-// for that purpose only.
+// time. Open with an unspecified purpose: a fresh sign-in, GitHub or OIDC,
+// opened it, and it covers every purpose, but only a GitHub fresh sign-in's
+// holds the admin-level GitHub actions. Open with a purpose: a host
+// confirmation opened it, for that purpose only.
 message AdminWindow {
   // Whether the window is open.
   bool open = 1;

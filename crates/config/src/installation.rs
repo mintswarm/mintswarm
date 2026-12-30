@@ -80,7 +80,8 @@ pub struct InstallationSettings {
     /// block is absent or null. Checked at load and not read yet.
     pub ownership: Option<OwnershipSettings>,
     /// `installation.admin_window`: how long an admin window stays open, whole seconds above 0,
-    /// [`DEFAULT_ADMIN_WINDOW`] (2 hours) when absent. Checked at load and not read yet.
+    /// [`DEFAULT_ADMIN_WINDOW`] (2 hours) when absent; read by the `AuthService` and the
+    /// availability loader.
     pub admin_window: Duration,
 }
 
