@@ -70,7 +70,7 @@ use mintswarm_github::{
     AppConfig, Clock, Closed, ContentLimiter, FieldClient, Filing, FilingError, IssueClose,
     IssueFiling, IssueQuery, IssueState, IssueWrites, Outcome as FilingOutcome, Token,
 };
-use mintswarm_rules::pr_labels::{self, COMPONENT_PLACEHOLDER, View};
+use mintswarm_rules::pr_labels::{self, View};
 use serde_json::Value;
 
 use self::state::States;
@@ -938,7 +938,7 @@ async fn list(
             .paths
             .keys()
             .filter(|component| {
-                let label = view.label.replace(COMPONENT_PLACEHOLDER, component);
+                let label = view.labels.label(component);
                 issue
                     .labels
                     .iter()
@@ -999,7 +999,7 @@ fn component_labels(view: &View, components: &[String], flag: &str) -> Result<Ve
                     "{flag}: the config at the base names no component {component:?}"
                 )));
             }
-            Ok(view.label.replace(COMPONENT_PLACEHOLDER, component))
+            Ok(view.labels.label(component))
         })
         .collect()
 }

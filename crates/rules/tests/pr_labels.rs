@@ -1,6 +1,7 @@
 //! The pull request labelling rule: component labels mirrored from the diff, the band label from
 //! the band, and the labels to create. Errors are checked by variant, never by message.
 
+use mintswarm_domain::component_label::{ComponentLabels, Error as ComponentLabelError};
 use mintswarm_domain::records::Band;
 use mintswarm_rules::exit::Unusable;
 use mintswarm_rules::pr_labels::{
@@ -78,7 +79,7 @@ const ALL_BANDS: [(Band, &str); 5] = [
 #[test]
 fn adds_the_component_label_from_the_pattern() {
     let view = repository();
-    assert_eq!(view.label, "component:{name}");
+    assert_eq!(view.labels.label("runner"), "component:runner");
     let out = run(&view, &["crates/runner/src/x.rs"], None, &[]);
     assert_eq!(out.add, ["component:runner"]);
     assert!(out.remove.is_empty());
@@ -114,11 +115,16 @@ fn shared_and_stray_paths_add_no_label() {
 }
 
 #[test]
-fn field_mode_names_labels_component_name() {
+fn field_mode_takes_the_template_or_the_default() {
     let view = small("    source: field\n    label: \"area/{name}\"\n");
-    assert_eq!(view.label, "component:{name}");
     let out = run(&view, &["web/app.tsx"], None, &[]);
-    assert_eq!(out.add, ["component:web"]);
+    assert_eq!(out.add, ["area/web"]);
+
+    let view = small("    source: field\n");
+    assert_eq!(
+        run(&view, &["web/app.tsx"], None, &[]).add,
+        ["component:web"]
+    );
 
     // No `tracker.components` at all reads as field mode.
     let view = view_of(&one_component("web"));
@@ -139,7 +145,8 @@ fn untouched_component_labels_are_removed() {
         &["component:web", "component:gone", "component:runner"],
     );
     assert!(out.add.is_empty());
-    assert_eq!(out.remove, ["component:gone", "component:web"]);
+    // `gone` is no declared component, so its label is not a component label.
+    assert_eq!(out.remove, ["component:web"]);
 }
 
 #[test]
@@ -159,8 +166,64 @@ fn only_family_labels_are_removed() {
             band.is_some()
         );
     }
-    // A bare `{name}` pattern, which would remove `bug`, is refused: see
-    // `a_pattern_that_would_match_every_label_is_refused`.
+}
+
+#[test]
+fn a_bare_template_leaves_labels_of_no_component_alone() {
+    let view = small("    source: labels\n    label: \"{name}\"\n");
+    let out = run(
+        &view,
+        &["crates/core/lib.rs"],
+        None,
+        &["bug", "mintswarm", "web", "gone"],
+    );
+    assert_eq!(out.add, ["core"]);
+    assert_eq!(out.remove, ["web"]);
+}
+
+#[test]
+fn mixed_per_name_labels_are_added_and_removed() {
+    let view = small(
+        "    source: labels\n    label: \"{name}\"\n    \
+         labels:\n      core: \"svc:core\"\n      web: \"app:web\"\n",
+    );
+    let out = run(
+        &view,
+        &["crates/core/lib.rs"],
+        None,
+        &["bug", "App:Web", "core", "svc:station"],
+    );
+    assert_eq!(out.add, ["svc:core"]);
+    assert_eq!(out.remove, ["App:Web"]);
+    assert_eq!(
+        out.create
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["svc:core"]
+    );
+}
+
+#[test]
+fn a_per_name_label_that_builds_mintswarm_labels_is_refused() {
+    let yaml = config(
+        "    source: labels\n    label: \"{name}\"\n    labels:\n      web: \"msw-verdict:safe\"\n",
+    );
+    assert!(matches!(
+        view(&path(), &yaml),
+        Err(Error::ComponentLabel { component: ref c, .. }) if c == "web"
+    ));
+}
+
+#[test]
+fn a_per_name_label_for_no_component_is_refused() {
+    let yaml = config(
+        "    source: labels\n    label: \"{name}\"\n    labels:\n      gone: \"svc:gone\"\n",
+    );
+    assert!(matches!(
+        view(&path(), &yaml),
+        Err(Error::Components(ComponentLabelError::Undeclared { .. }))
+    ));
 }
 
 #[test]
@@ -178,7 +241,8 @@ fn a_pattern_overlapping_mintswarm_labels_leaves_them_alone() {
             out.remove.iter().any(|r| r == "msw-verdict:blocked"),
             band.is_some()
         );
-        assert!(out.remove.iter().any(|r| r == "msw-gone"));
+        // `gone` is no declared component.
+        assert!(!out.remove.iter().any(|r| r == "msw-gone"));
         assert!(!out.remove.iter().any(|r| r == "msw-web"));
         assert!(out.add.iter().all(|a| a != "msw-web"));
     }
@@ -193,17 +257,17 @@ fn a_pattern_that_builds_mintswarm_labels_is_refused() {
     ] {
         let yaml = config(&format!("    source: labels\n    label: \"{label}\"\n"));
         assert!(
-            matches!(view(&path(), &yaml), Err(Error::Pattern { .. })),
+            matches!(view(&path(), &yaml), Err(Error::ComponentLabel { .. })),
             "{label:?}"
         );
         let by_hand = View {
-            label: label.to_owned(),
+            labels: labels(label),
             ..repository()
         };
         assert!(
             matches!(
                 changes(&by_hand, &["x"], None, &["bug"], &NONE),
-                Err(Error::Pattern { .. })
+                Err(Error::ComponentLabel { .. })
             ),
             "{label:?}"
         );
@@ -244,26 +308,39 @@ fn a_component_name_that_builds_mintswarm_labels_is_refused() {
     }
 }
 
+/// The labels-mode resolver of the template `template`.
+fn labels(template: &str) -> ComponentLabels {
+    ComponentLabels::from_block(Some(&serde_json::json!({
+        "source": "labels",
+        "label": template,
+    })))
+    .expect("the template resolves")
+}
+
 #[test]
-fn a_pattern_that_would_match_every_label_is_refused() {
-    for label in ["{name}", "{name}{name}", "component", ""] {
+fn a_template_without_one_placeholder_is_refused() {
+    for label in ["{name}{name}", "component", ""] {
         let yaml = config(&format!("    source: labels\n    label: \"{label}\"\n"));
         assert!(
-            matches!(view(&path(), &yaml), Err(Error::Pattern { .. })),
+            matches!(
+                view(&path(), &yaml),
+                Err(Error::Components(ComponentLabelError::Template { .. }))
+            ),
             "{label:?}"
         );
     }
     let yaml = config("    source: labels\n");
-    assert!(matches!(view(&path(), &yaml), Err(Error::Pattern { .. })));
+    assert!(matches!(
+        view(&path(), &yaml),
+        Err(Error::Components(ComponentLabelError::MissingTemplate))
+    ));
 
     let by_hand = View {
-        label: "{name}".to_owned(),
+        labels: labels("{name}"),
         ..repository()
     };
-    assert!(matches!(
-        changes(&by_hand, &["x"], None, &["bug"], &NONE),
-        Err(Error::Pattern { .. })
-    ));
+    let out = changes(&by_hand, &["x"], None, &["bug"], &NONE).expect("a bare template");
+    assert!(out.remove.is_empty());
 }
 
 #[test]
@@ -510,7 +587,10 @@ fn a_config_that_does_not_load_is_a_config_error() {
     assert!(matches!(view(&path(), b"a: [1\n"), Err(Error::Config(_))));
     assert!(matches!(view(&path(), b"\xff"), Err(Error::Config(_))));
     let yaml = config("    source: issues\n");
-    assert!(matches!(view(&path(), &yaml), Err(Error::Config(_))));
+    assert!(matches!(
+        view(&path(), &yaml),
+        Err(Error::Components(ComponentLabelError::Source { .. }))
+    ));
 
     // The future tool reports every error as unusable input, exit 2.
     let error = view(&path(), b"a: [1\n").expect_err("does not load");
@@ -518,9 +598,7 @@ fn a_config_that_does_not_load_is_a_config_error() {
         unreachable!()
     };
     assert_eq!(Unusable::from(error), inner);
-    let pattern = Unusable::from(Error::Pattern {
-        pattern: "{name}".to_owned(),
-    });
+    let pattern = Unusable::from(Error::Components(ComponentLabelError::MissingTemplate));
     assert!(!pattern.message().is_empty());
     let component = Unusable::from(Error::ComponentLabel {
         component: "plan:x".to_owned(),

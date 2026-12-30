@@ -525,15 +525,14 @@ impl<F: TicketFilers> Flow<'_, F> {
         work_kind(&self.draft.content.kind)
     }
 
-    /// The labels the issue is filed with: each component's under the settings' pattern, the
-    /// extra labels, and the trusted labels when the draft asks for the `mintswarm` label.
+    /// The labels the issue is filed with: each component's label `tracker.components` builds,
+    /// in either mode and the default's when the block does not resolve, the extra labels, and
+    /// the trusted labels when the draft asks for the `mintswarm` label.
     fn labels(&self) -> Vec<String> {
         let content = &self.draft.content;
-        let pattern = self.settings.components.as_ref();
-        let components = content
-            .components
-            .iter()
-            .map(|name| ComponentLabels::label(pattern, name));
+        let fallback = ComponentLabels::default();
+        let resolver = self.settings.components.as_ref().unwrap_or(&fallback);
+        let components = content.components.iter().map(|name| resolver.label(name));
         let trusted = content
             .mintswarm_label
             .then_some(&self.settings.trust.labels)

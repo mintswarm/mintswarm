@@ -166,6 +166,26 @@ The ledger, every figure's definition, numerator, denominator, attribution, wind
 
 The plane serves the same report as `FactsService.GetReport` ([facts](control-api.md#facts)): it reads every row of [the facts table](#the-planes-facts-table) in feed order, decodes each, and folds, reports and renders them through the same `rules::metrics` calls, `fold`, `report` and `render`, so for the same facts its text is byte for byte the tool's. It renders at the request's `at`, or at the plane's clock when `at` is unset, and caches nothing: each request folds the whole table.
 
+## Totals
+
+The plane's running totals and the runners' routine metrics, kept so that any plane instance can answer for them.
+
+The plane's running totals are served as `FactsService.GetTotals` ([facts](control-api.md#facts)), the totals snapshot: one OTLP `ExportMetricsServiceRequest` holding one `ResourceMetrics` per live plane instance, keyed by its `service.instance.id` with `service.name` set, and one per runner, with the runner's own resource. Cumulative counters and histograms carry their instance's start as `start_time_unix_nano`. The snapshot is the same whichever plane instance serves it. Planned: serving it ([#2605](https://github.com/mintswarm/mintswarm/issues/2605)); until then the plane answers `GetTotals` with `UNIMPLEMENTED`, after the session check.
+
+### Runner telemetry
+
+The telemetry sink keeps the `Telemetry` exports runners send ([the session](runner-protocol.md#session)), each runner's latest and its recent window, so that every instance sharing the database reads every runner's samples, whichever instance holds the runner's stream.
+
+- **Where it lives:** `PgTelemetrySink` in [`crates/core/src/telemetry_sink.rs`](../../crates/core/src/telemetry_sink.rs), with both SQL texts it sends; the migration `crates/core/migrations/mintswarm/migrations/20261230174646_runner_telemetry.up.sql`; and the Postgres tests in [`crates/core/tests/telemetry_sink_pg.rs`](../../crates/core/tests/telemetry_sink_pg.rs). The development `RunnerService` writes to it ([development mode](runner-protocol.md#development-mode)).
+- **The rows:** one per sample in `runner_telemetry`: `sample_id`, a UUIDv7, the primary key; `runner_id`, the runner's id as text, with no foreign key to the runner registry, so a development plane's unrecorded `dev-` ids are accepted; `received_at`; `latest_point`, the export's greatest data-point time to the microsecond, null when it has none; and `bytes`, the export's protobuf bytes. `(runner_id, received_at)` is indexed.
+- **The clock:** `received_at` is the Postgres `statement_timestamp()` of the write, and the window and the expiry are measured against it, so every instance applies them by one clock.
+- **The window:** each write is one statement that inserts its sample and deletes that runner's samples received more than 15 minutes (`WINDOW`) before it. The sample written is the runner's newest and always stays, so a runner that stops sending keeps its latest sample, however old, until the expiry.
+- **The expiry:** the same statement deletes every sample of each runner whose newest sample was received more than one hour (`EXPIRY`) before it, whichever runner writes.
+- **The read:** `TelemetrySink::read` gives every sample of every runner whose newest sample is within the expiry, newest first, so a runner past the expiry is left out between writes too.
+- **The codec:** `proto::otlp::metrics_sample` gives an export's bytes and latest data-point time as a plain `MetricsSample`, and `proto::otlp::metrics_from_bytes` reads the bytes back to the same export, so core names no OTLP type.
+- **No lock:** the write and the read are single statements outside the job queue's lock, under its statement limit, and take no advisory lock.
+- **For tests:** `MemoryTelemetrySink` keeps every sample in memory and applies neither the window nor the expiry, which live only in the Postgres statements.
+
 ## The plane's log
 
 The `tracing` events of `mintswarm-server` at warn and error are diagnostics, not facts, so they never go to the journal. Every subcommand writes each one to its stderr as one compact JSON line, beside `serve`'s own reports, and whatever runs the process keeps that output. Lower levels and spans are not written. A line holds:

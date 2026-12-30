@@ -1,5 +1,6 @@
 //! [`FactsServiceImpl`], the RPCs of `mintswarm.facts.v1.FactsService` over the facts table: the
-//! fact feed's `ListFacts`, and `GetReport`, the report `tool metrics report` prints.
+//! fact feed's `ListFacts`, `GetReport`, the report `tool metrics report` prints, and
+//! `GetTotals`, the totals snapshot.
 //!
 //! - **Cursor.** A page's `next` is its last row's feed id as hyphenated UUID text, and `after`
 //!   on an empty page. An `after` that does not parse as a UUID is `INVALID_ARGUMENT`
@@ -9,7 +10,7 @@
 //! - **Failures.** No connection, a closed one or no answer in time is `UNAVAILABLE`
 //!   `DATABASE_UNAVAILABLE`; any other failure, a stored row that does not decode included, is
 //!   `INTERNAL` `DATABASE_FAILED`. Each failure is logged.
-//! - **Sessions.** With [`FactsServiceImpl::with_sessions`], both RPCs call the session check
+//! - **Sessions.** With [`FactsServiceImpl::with_sessions`], every RPC calls the session check
 //!   first.
 //! - **Report.** `GetReport` reads every row in feed order through [`PgFacts::every`], decodes
 //!   each with [`otlp::decode_bytes`], and folds, reports and renders them with
@@ -21,6 +22,8 @@
 //!   unset, at the service's clock: `SystemTime::now` unless [`FactsServiceImpl::with_clock`]
 //!   sets another. A clock before the Unix epoch is logged and answered `INTERNAL`
 //!   `CLOCK_INVALID`.
+//! - **Totals.** `GetTotals` answers `UNIMPLEMENTED`, after the session check, until the plane
+//!   serves the totals snapshot; it keeps no state, so every instance answers alike.
 //!
 //! The rows' bytes go to [`otlp::list_facts_page`] and [`otlp::decode_bytes`], so this module
 //! names no OTLP type.
@@ -30,8 +33,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_proto::facts::v1::facts_service_server::FactsService;
 use mintswarm_proto::facts::v1::{
-    FactsReportFormat, FactsReportGrouping, GetReportRequest, GetReportResponse, ListFactsRequest,
-    ListFactsResponse,
+    FactsReportFormat, FactsReportGrouping, GetReportRequest, GetReportResponse, GetTotalsRequest,
+    GetTotalsResponse, ListFactsRequest, ListFactsResponse,
 };
 use mintswarm_proto::otlp;
 use mintswarm_proto::prost_types::Timestamp;
@@ -70,7 +73,7 @@ impl FactsServiceImpl {
         self
     }
 
-    /// The service requiring a session on both RPCs through `check`: a refused session is
+    /// The service requiring a session on every RPC through `check`: a refused session is
     /// `UNAUTHENTICATED`, before the request is read.
     #[must_use]
     pub fn with_sessions(mut self, check: SessionCheck) -> Self {
@@ -276,5 +279,13 @@ impl FactsService for FactsServiceImpl {
         let ledger = fold(facts);
         let text = render(&report(&ledger, &window, by), format, at);
         Ok(Response::new(GetReportResponse { text }))
+    }
+
+    async fn get_totals(
+        &self,
+        request: Request<GetTotalsRequest>,
+    ) -> Result<Response<GetTotalsResponse>, Status> {
+        self.authenticate(&request).await?;
+        Err(Status::unimplemented("GetTotals is not built yet"))
     }
 }

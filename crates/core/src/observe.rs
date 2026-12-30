@@ -128,7 +128,7 @@ use crate::queue::{
 };
 use crate::runs::ReviewLogReads;
 use crate::warnings::WarningReads;
-use crate::watch::{AdmissionLookup, ComponentLabels, ProjectAdmission, untrusted};
+use crate::watch::{AdmissionLookup, AdmissionSettings, ProjectAdmission, untrusted};
 use page_token::{After, DirectiveCursor, Rpc};
 use warnings::WarningFilter;
 
@@ -884,11 +884,10 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         self
     }
 
-    /// The project's `tracker.components` pattern, when its settings have loaded and it has
-    /// one.
-    fn components(&self, project: &ProjectId) -> Option<ComponentLabels> {
+    /// The project's admission settings, which name items' components, when they have loaded.
+    fn components(&self, project: &ProjectId) -> Option<Arc<AdmissionSettings>> {
         match self.admission.get(project) {
-            AdmissionLookup::Loaded(settings) => settings.components.clone(),
+            AdmissionLookup::Loaded(settings) => Some(settings),
             AdmissionLookup::NotLoaded => None,
         }
     }
@@ -897,7 +896,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         &self,
         listed: &ListedItem,
         full: bool,
-        components: Option<&ComponentLabels>,
+        components: Option<&AdmissionSettings>,
     ) -> pb::Item {
         let stored = &listed.stored;
         let row = &stored.item.row;
@@ -920,7 +919,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             open_state: item_state(row.state) as i32,
             labels: row.labels.clone(),
             components: components
-                .map(|pattern| pattern.of(&row.labels))
+                .map(|settings| settings.components_of(&row.labels))
                 .unwrap_or_default(),
             state: Some(pb::LifecycleState {
                 value: tracker
@@ -1154,7 +1153,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
         let mut items: Vec<pb::Item> = listed
             .rows
             .iter()
-            .map(|item| self.item_proto(item, full, components.as_ref()))
+            .map(|item| self.item_proto(item, full, components.as_deref()))
             .collect();
         let rows: Vec<&ListedItem> = listed.rows.iter().collect();
         self.fill_items(&metadata, &project, &rows, &mut items)
@@ -1206,7 +1205,7 @@ impl<D: ItemDag, Q: JobReads> ObserveService<D, Q> {
             .filter(|item| item.stored.item.row.depth == Depth::Full)
             .ok_or_else(not_found)?;
         let components = self.components(&project);
-        let mut items = [self.item_proto(item, full, components.as_ref())];
+        let mut items = [self.item_proto(item, full, components.as_deref())];
         self.fill_items(&metadata, &project, &[item], &mut items)
             .await;
         let [item] = items;

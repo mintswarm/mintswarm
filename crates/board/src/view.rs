@@ -1,11 +1,15 @@
-//! The `/api/board` response: [`BoardView`] with its [`ItemView`]s and [`PrView`]s, and the
-//! allowlists that keep anything but short, plain names out of it.
+//! The `/api/board` response: [`BoardView`] with its [`ItemView`]s and [`PrView`]s, the
+//! allowlist that keeps anything but a short, plain name out of a short title, and the
+//! [`ItemComponents`] that name an item's components through the repository config's mapping.
 //!
 //! Every key is snake_case and every field is always written, an absent value as `null`. Times
 //! are `YYYY-MM-DDTHH:MM:SSZ`.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 
+use mintswarm_domain::component_label::ComponentLabels;
 use mintswarm_domain::short_title::sanitise;
 use mintswarm_github::{PullState, PullSummary};
 
@@ -13,12 +17,6 @@ use crate::events::Event;
 
 /// The version of the response's shape.
 pub const VERSION: u32 = 1;
-
-/// The longest component name passed through, in characters.
-pub const COMPONENT_MAX: usize = 40;
-
-/// The label prefix that names a component.
-pub const COMPONENT_PREFIX: &str = "component:";
 
 /// The whole response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -48,7 +46,7 @@ pub struct ItemView {
     pub short_title: Option<String>,
     /// The `msw-state` value as stored.
     pub state: Option<String>,
-    /// The names of its `component:` labels that pass [`component_names`], sorted.
+    /// The declared components its labels name ([`ItemComponents::of`]), sorted.
     pub components: Vec<String>,
     /// Whether a person, not a bot, is assigned.
     pub waiting_on_human: bool,
@@ -144,23 +142,29 @@ pub fn short_title(field: Option<&str>, cut_title: &str) -> Option<String> {
     name.or_else(|| (!cut_title.is_empty()).then(|| cut_title.to_owned()))
 }
 
-/// The names of the `component:` labels among `labels` that are 1 to [`COMPONENT_MAX`] of
-/// `[A-Za-z0-9._-]`, sorted and without duplicates.
-pub fn component_names(labels: &[String]) -> Vec<String> {
-    let mut names = labels
-        .iter()
-        .filter_map(|label| label.strip_prefix(COMPONENT_PREFIX))
-        .filter(|name| {
-            (1..=COMPONENT_MAX).contains(&name.len())
-                && name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        })
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    names
+/// How the board names an item's components: the component labels of the repository config's
+/// `tracker.components` and the names of its components, as the admission settings give them.
+/// The default, before any config loads, names none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemComponents {
+    /// The component labels, `None` when the block does not resolve.
+    pub labels: Option<ComponentLabels>,
+    /// The declared component names.
+    pub names: BTreeSet<String>,
+}
+
+impl ItemComponents {
+    /// The declared components `labels` name, sorted and without duplicates; none unless the
+    /// components are read from labels. The names come from the config, not from the labels,
+    /// so no label anyone sets reaches the view.
+    pub fn of(&self, labels: &[String]) -> Vec<String> {
+        let Some(components) = self.labels.as_ref().filter(|c| c.reads_labels()) else {
+            return Vec::new();
+        };
+        let mut names = components.names_of(labels, &self.names);
+        names.sort();
+        names
+    }
 }
 
 #[cfg(test)]
@@ -198,25 +202,6 @@ mod tests {
             Some("cut title".into())
         );
         assert_eq!(short_title(None, ""), None);
-    }
-
-    #[test]
-    fn component_names_keep_valid_component_labels() {
-        let labels = [
-            "component:core",
-            "component:docs",
-            "component:core",
-            "mintswarm",
-            "component:bad name!",
-            "component:",
-            "component:a.b_c-1",
-        ]
-        .map(String::from);
-        assert_eq!(component_names(&labels), ["a.b_c-1", "core", "docs"]);
-        let long = format!("component:{}", "x".repeat(41));
-        assert!(component_names(&[long]).is_empty());
-        let longest = format!("component:{}", "x".repeat(40));
-        assert_eq!(component_names(&[longest]).len(), 1);
     }
 
     fn pull(state: PullState, draft: bool, merged: bool) -> PullSummary {

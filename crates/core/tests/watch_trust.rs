@@ -605,13 +605,12 @@ async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_their
             name: "msw-short-title".to_owned()
         })
     );
-    assert_eq!(
-        settings.components,
-        Some(ComponentLabels {
-            prefix: "component:".to_owned(),
-            suffix: String::new(),
-        })
-    );
+    let components = settings
+        .components
+        .as_ref()
+        .expect("the mapping's components resolve");
+    assert!(components.reads_labels());
+    assert_eq!(components.label("core"), "component:core");
     let actions = settings.actions.for_repository(WIDGETS);
     assert_eq!(actions.get(Action::ApprovePlan).people, People::IssueOwner);
     // The record has no installation of the keeper role on `acme`, so `merge: apps: [keeper]`
@@ -792,8 +791,8 @@ async fn the_settings_hold_the_trust_permission_of_trust_yaml() {
     assert_eq!(listed.permission, TrustPermission::Write);
 }
 
-/// The component label pattern read from a mapping whose `components` block is `block`, or
-/// that has none when `block` is empty.
+/// The component labels read from a mapping whose `components` block is `block`, or that has
+/// none when `block` is empty; `None` when the block does not resolve.
 async fn components_read(block: &str) -> Option<ComponentLabels> {
     let host = FakeHost::new();
     let mapping = format!("kinds:\n  source: labels\n{block}");
@@ -810,34 +809,58 @@ async fn components_read(block: &str) -> Option<ComponentLabels> {
     .components
 }
 
+/// The settings with the components `components` and the component names `names`.
+fn with_components(components: Option<ComponentLabels>, names: &[&str]) -> AdmissionSettings {
+    AdmissionSettings::of(
+        SettingsAdmission {
+            trust: Trust::default(),
+            permission: TrustPermission::Off,
+            kinds: Kinds::issue_types([]),
+            item_kinds: Default::default(),
+            grace: Duration::ZERO,
+            state: None,
+            short_title: None,
+            actions: Default::default(),
+            components,
+            commit: RevId(SETTINGS_HEAD.to_owned()),
+        },
+        ComponentNames {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            commit: RevId(SETTINGS_HEAD.to_owned()),
+        },
+    )
+}
+
 #[tokio::test]
-async fn component_label_follows_the_pattern_and_falls_back_in_field_mode() {
+async fn component_label_follows_the_template_in_either_mode() {
     let labels =
         components_read("components:\n  source: labels\n  label: \"component:{name}\"\n").await;
-    assert_eq!(
-        ComponentLabels::label(labels.as_ref(), "core"),
-        "component:core"
-    );
+    assert_eq!(labels.expect("resolves").label("core"), "component:core");
     let custom =
         components_read("components:\n  source: labels\n  label: \"area/{name}-x\"\n").await;
+    assert_eq!(custom.expect("resolves").label("core"), "area/core-x");
+    let bare = components_read(
+        "components:\n  source: labels\n  label: \"{name}\"\n  labels:\n    station: \"svc:station\"\n",
+    )
+    .await
+    .expect("resolves");
+    assert_eq!(bare.label("core"), "core");
+    assert_eq!(bare.label("station"), "svc:station");
+    let field = components_read("components:\n  source: field\n  field: Component\n")
+        .await
+        .expect("resolves");
+    assert!(!field.reads_labels());
     assert_eq!(
-        ComponentLabels::label(custom.as_ref(), "core"),
-        "area/core-x"
-    );
-    let field = components_read("components:\n  source: field\n  field: Component\n").await;
-    assert_eq!(field, None);
-    assert_eq!(
-        ComponentLabels::label(field.as_ref(), "core"),
+        field.label("core"),
         "component:core",
-        "field mode falls back to the field-mode label"
+        "field mode builds the default template"
     );
 }
 
 #[tokio::test]
-async fn components_load_in_labels_mode_only() {
-    let field = components_read("components:\n  source: field\n  field: Component\n").await;
-    assert_eq!(field, None, "field mode serves no pattern");
-    assert_eq!(components_read("").await, None, "no block, no pattern");
+async fn components_that_do_not_resolve_read_as_none() {
+    let absent = components_read("").await.expect("no block is field mode");
+    assert!(!absent.reads_labels());
     for label in ["component", "{name}:{name}"] {
         let block = format!("components:\n  source: labels\n  label: \"{label}\"\n");
         assert_eq!(
@@ -849,22 +872,48 @@ async fn components_load_in_labels_mode_only() {
 }
 
 #[test]
-fn component_labels_name_the_components_in_label_order_once() {
-    let pattern = ComponentLabels::parse("component:{name}").expect("one {name}");
+fn component_labels_name_the_declared_components_in_label_order_once() {
+    let block = json!({ "source": "labels", "label": "component:{name}" });
+    let settings = with_components(
+        ComponentLabels::from_block(Some(&block)).ok(),
+        &["core", "docs"],
+    );
     let labels = [
         "mintswarm",
         "component:docs",
-        "component:core",
+        "Component:Core",
         "component:",
+        "component:gone",
         "component:docs",
         "msw-state:queued",
     ]
     .map(str::to_owned);
-    assert_eq!(pattern.of(&labels), ["docs", "core"]);
-    let wrapped = ComponentLabels::parse("[{name}]").expect("one {name}");
-    assert_eq!(wrapped.of(&["[api]".to_owned(), "[x".to_owned()]), ["api"]);
-    assert_eq!(ComponentLabels::parse("component"), None);
-    assert_eq!(ComponentLabels::parse("{name}-{name}"), None);
+    assert_eq!(settings.components_of(&labels), ["docs", "core"]);
+
+    let block = json!({
+        "source": "labels",
+        "label": "{name}",
+        "labels": { "station": "svc:station" },
+    });
+    let settings = with_components(
+        ComponentLabels::from_block(Some(&block)).ok(),
+        &["station", "infra"],
+    );
+    let labels = ["bug", "infra", "svc:station", "station"].map(str::to_owned);
+    assert_eq!(settings.components_of(&labels), ["infra", "station"]);
+
+    let field = with_components(Some(ComponentLabels::default()), &["core"]);
+    assert!(
+        field
+            .components_of(&["component:core".to_owned()])
+            .is_empty()
+    );
+    let unresolved = with_components(None, &["core"]);
+    assert!(
+        unresolved
+            .components_of(&["component:core".to_owned()])
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
