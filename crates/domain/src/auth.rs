@@ -333,6 +333,16 @@ pub struct ActionRecord {
     pub github_object_id: Option<String>,
     /// The delivery id of the matched webhook echo; absent until matched.
     pub echo_delivery_id: Option<String>,
+    /// The project whose request made the write; absent on records written before it was kept,
+    /// which no echo matches.
+    pub project: Option<ProjectId>,
+    /// What the write's echo names of it: a label's name, a field's `<name>=<option>` (or
+    /// `<name>=` for a clear), a labels-mode field's option label, or a review's commit; absent
+    /// for every other write.
+    pub value: Option<String>,
+    /// The GitHub object id of the echo whose delivery claimed the record; absent until a
+    /// delivery claims it, and for an echo with no object id.
+    pub echo_object_id: Option<String>,
 }
 
 /// A static login token of a token login provider: named uniquely across the installation, kept

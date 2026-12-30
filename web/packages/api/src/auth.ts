@@ -14,6 +14,9 @@ const START_PATH = "/auth/github/start";
 /** The oidc providers' start route. */
 const OIDC_START_PATH = "/auth/oidc/start";
 
+/** What a start route sign-in is for: a login, or a GitHub link for the current session. */
+export type StartPurpose = "login" | "link";
+
 /** A device poll the person has not finished: the code to enter at GitHub, and when to ask again. */
 export interface DevicePending {
   readonly state: "pending";
@@ -38,8 +41,11 @@ export interface AuthClient {
   pollDevice(): Promise<DevicePoll>;
   /** `POST /auth/logout`: ends the session and clears its cookie. */
   logout(): Promise<void>;
-  /** The start route's URL for `providerId`, returning to `returnTo` after the sign-in. */
-  startUrl(providerId: string, returnTo: string): string;
+  /**
+   * The start route's URL for `providerId`, returning to `returnTo` after the sign-in, with
+   * `purpose` when it is given.
+   */
+  startUrl(providerId: string, returnTo: string, purpose?: StartPurpose): string;
   /** The oidc start route's URL for `providerId`, returning to `returnTo` after the sign-in. */
   oidcStartUrl(providerId: string, returnTo: string): string;
 }
@@ -95,9 +101,10 @@ export function createAuthClient(options: ClientOptions): AuthClient {
     logout: async () => {
       await post("/auth/logout");
     },
-    startUrl: (providerId, returnTo) =>
+    startUrl: (providerId, returnTo, purpose) =>
       `${options.baseUrl}${START_PATH}?provider=${encodeURIComponent(providerId)}` +
-      `&return_to=${encodeURIComponent(returnTo)}`,
+      `&return_to=${encodeURIComponent(returnTo)}` +
+      (purpose === undefined ? "" : `&purpose=${purpose}`),
     oidcStartUrl: (providerId, returnTo) =>
       `${options.baseUrl}${OIDC_START_PATH}?provider=${encodeURIComponent(providerId)}` +
       `&return_to=${encodeURIComponent(returnTo)}`,

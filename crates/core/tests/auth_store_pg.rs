@@ -165,6 +165,9 @@ fn action(id: &str, identity: &str, session: &str, action_kind: &str) -> ActionR
         outcome: ActionOutcome::Started,
         github_object_id: None,
         echo_delivery_id: None,
+        project: Some(ProjectId(PROJECT.to_owned())),
+        value: None,
+        echo_object_id: None,
     }
 }
 
@@ -730,16 +733,617 @@ async fn a_link_and_an_action_record_update_and_a_link_deletes() {
     assert_eq!(links::find(&tx, &changed.identity).await.unwrap(), None);
 
     let mut record = action("action-1", "identity-1", "session-1", "ACTION_KIND_COMMENT");
+    record.value = Some("bug".to_owned());
     actions::insert(&tx, &record).await.unwrap();
+    assert_eq!(
+        actions::find(&tx, &record.id).await.unwrap(),
+        Some(record.clone()),
+        "the project and the value are stored"
+    );
     record.outcome = ActionOutcome::Done;
     record.github_object_id = Some("IC_kwDO".to_owned());
-    record.echo_delivery_id = Some("delivery-1".to_owned());
     assert!(actions::update(&tx, &record).await.unwrap());
     assert_eq!(
         actions::find(&tx, &record.id).await.unwrap(),
         Some(record.clone())
     );
+
+    // The outcome never writes the echo columns: they are the echo linker's.
+    let mut echoed = record.clone();
+    echoed.echo_delivery_id = Some("delivery-1".to_owned());
+    echoed.echo_object_id = Some("IC_kwDO".to_owned());
+    assert!(actions::update(&tx, &echoed).await.unwrap());
+    assert_eq!(
+        actions::find(&tx, &record.id).await.unwrap(),
+        Some(record.clone())
+    );
     tx.commit().await.expect("the transaction commits");
+}
+
+/// The GitHub user of the echo records.
+const ECHO_USER: GitHubUserId = GitHubUserId(7);
+
+/// The echo window the store tests claim with.
+const WINDOW: Duration = Duration::from_secs(300);
+
+/// A record of `kind` on `target`, by [`ECHO_USER`], requested at `requested_at`, of project
+/// [`PROJECT`], `outcome` with `object` as its object id and `value`.
+fn echo_record(
+    id: &str,
+    kind: &str,
+    target: &str,
+    requested_at: SystemTime,
+    outcome: ActionOutcome,
+    object: Option<&str>,
+    value: Option<&str>,
+) -> ActionRecord {
+    ActionRecord {
+        target: ActionTarget(target.to_owned()),
+        requested_at,
+        outcome,
+        github_object_id: object.map(str::to_owned),
+        value: value.map(str::to_owned),
+        ..action(id, "identity-1", "session-1", kind)
+    }
+}
+
+/// A claim of `delivery` received at `received_at`, of `kinds` on `target` by [`ECHO_USER`] in
+/// `project`.
+fn claim<'a>(
+    project: &'a ProjectId,
+    delivery: &'a str,
+    kinds: &'a [&'a str],
+    target: &'a str,
+    received_at: SystemTime,
+) -> actions::EchoClaim<'a> {
+    actions::EchoClaim {
+        project,
+        delivery,
+        kinds,
+        target,
+        github_user: &ECHO_USER,
+        received_at,
+        window: WINDOW,
+    }
+}
+
+fn echo_project() -> ProjectId {
+    ProjectId(PROJECT.to_owned())
+}
+
+fn id(id: &str) -> Option<ActionId> {
+    Some(ActionId(id.to_owned()))
+}
+
+#[tokio::test]
+async fn a_claim_by_object_takes_its_record_once() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let project = echo_project();
+    let kinds = ["ACTION_KIND_COMMENT"];
+    let tx = begin(&pool).await;
+    let record = echo_record(
+        "a-1",
+        "ACTION_KIND_COMMENT",
+        "O/R#12",
+        now(),
+        ActionOutcome::Done,
+        Some("901"),
+        None,
+    );
+    actions::insert(&tx, &record).await.unwrap();
+    // Long after the window: a match by object id has none.
+    let late = at(1_800_100_000);
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-1", &kinds, "o/r#12", late),
+            "901",
+            true,
+            None
+        )
+        .await
+        .unwrap(),
+        id("a-1")
+    );
+    let stored = actions::find(&tx, &record.id).await.unwrap().unwrap();
+    assert_eq!(stored.echo_delivery_id.as_deref(), Some("d-1"));
+    assert_eq!(stored.echo_object_id.as_deref(), Some("901"));
+    assert_eq!(
+        actions::linked_by(&tx, &project, "d-1").await.unwrap(),
+        id("a-1")
+    );
+    assert_eq!(
+        actions::linked_by(&tx, &ProjectId("other".to_owned()), "d-1")
+            .await
+            .unwrap(),
+        None
+    );
+    // Another delivery claims nothing: the record is claimed.
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-2", &kinds, "O/R#12", late),
+            "901",
+            true,
+            None
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    tx.commit().await.expect("the transaction commits");
+
+    // The same delivery claiming a second record breaks the unique index.
+    let tx = begin(&pool).await;
+    actions::insert(
+        &tx,
+        &echo_record(
+            "a-2",
+            "ACTION_KIND_COMMENT",
+            "O/R#12",
+            now(),
+            ActionOutcome::Done,
+            Some("902"),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_conflict(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-1", &kinds, "O/R#12", now()),
+            "902",
+            true,
+            None,
+        )
+        .await,
+        Uniqueness::EchoDelivery,
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn the_pending_rule_takes_a_started_record_within_its_guards() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let project = echo_project();
+    let comment = ["ACTION_KIND_COMMENT"];
+    let review = ["ACTION_KIND_REVIEW"];
+    let tx = begin(&pool).await;
+    for record in [
+        echo_record(
+            "c-1",
+            "ACTION_KIND_COMMENT",
+            "O/R#12",
+            now(),
+            ActionOutcome::Started,
+            None,
+            None,
+        ),
+        echo_record(
+            "r-1",
+            "ACTION_KIND_REVIEW",
+            "O/R#13",
+            now(),
+            ActionOutcome::Started,
+            None,
+            Some("ABC123"),
+        ),
+    ] {
+        actions::insert(&tx, &record).await.unwrap();
+    }
+    let within = at(1_800_000_299);
+    // The via guard is the caller's: without it the pending rule does not apply.
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-0", &comment, "O/R#12", within),
+            "901",
+            false,
+            None
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // Past the window, and before the request, nothing is claimed.
+    for received in [at(1_800_000_301), at(1_799_999_999)] {
+        assert_eq!(
+            actions::claim_by_object(
+                &tx,
+                &claim(&project, "d-0", &comment, "O/R#12", received),
+                "901",
+                true,
+                None
+            )
+            .await
+            .unwrap(),
+            None
+        );
+    }
+    // A review on another commit is not the plane's.
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-0", &review, "O/R#13", within),
+            "77",
+            true,
+            Some("def456")
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-1", &comment, "O/R#12", within),
+            "901",
+            true,
+            None
+        )
+        .await
+        .unwrap(),
+        id("c-1")
+    );
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-2", &review, "O/R#13", within),
+            "77",
+            true,
+            Some("abc123")
+        )
+        .await
+        .unwrap(),
+        id("r-1")
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn a_claimed_object_takes_no_other_pending_record_and_links_its_copies() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let project = echo_project();
+    let kinds = ["ACTION_KIND_COMMENT"];
+    let tx = begin(&pool).await;
+    for record in [
+        echo_record(
+            "a",
+            "ACTION_KIND_COMMENT",
+            "O/R#12",
+            now(),
+            ActionOutcome::Started,
+            None,
+            None,
+        ),
+        echo_record(
+            "b",
+            "ACTION_KIND_COMMENT",
+            "O/R#12",
+            at(1_800_000_001),
+            ActionOutcome::Started,
+            None,
+            None,
+        ),
+    ] {
+        actions::insert(&tx, &record).await.unwrap();
+    }
+    let within = at(1_800_000_010);
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-1", &kinds, "O/R#12", within),
+            "901",
+            true,
+            None
+        )
+        .await
+        .unwrap(),
+        id("a")
+    );
+    // A copy of object 901 under another delivery claims no pending record.
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-2", &kinds, "O/R#12", within),
+            "901",
+            true,
+            None
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // It links to the record 901 claimed, still started with no object id.
+    let a = actions::find(&tx, &ActionId("a".to_owned()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.github_object_id, None);
+    assert_eq!(a.outcome, ActionOutcome::Started);
+    assert_eq!(
+        actions::linked_by_object(
+            &tx,
+            &claim(&project, "d-2", &kinds, "O/R#12", within),
+            "901"
+        )
+        .await
+        .unwrap(),
+        id("a")
+    );
+    // Neither another object's claim, another project's record nor another kind's or item's
+    // record is linked.
+    let other = ProjectId("other".to_owned());
+    assert_eq!(
+        actions::linked_by_object(
+            &tx,
+            &claim(&project, "d-2", &kinds, "O/R#12", within),
+            "902"
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        actions::linked_by_object(&tx, &claim(&other, "d-2", &kinds, "O/R#12", within), "901")
+            .await
+            .unwrap(),
+        None
+    );
+    for (kinds, target) in [
+        (&["ACTION_KIND_REVIEW"][..], "O/R#12"),
+        (&kinds[..], "O/R#13"),
+    ] {
+        assert_eq!(
+            actions::linked_by_object(&tx, &claim(&project, "d-2", kinds, target, within), "901")
+                .await
+                .unwrap(),
+            None,
+            "{kinds:?} on {target}"
+        );
+    }
+    // B's own echo still claims B.
+    assert_eq!(
+        actions::claim_by_object(
+            &tx,
+            &claim(&project, "d-3", &kinds, "O/R#12", within),
+            "902",
+            true,
+            None
+        )
+        .await
+        .unwrap(),
+        id("b")
+    );
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn the_tuple_and_edit_rules_take_the_oldest_unclaimed_record_in_the_window() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let project = echo_project();
+    let labels = ["ACTION_KIND_ADD_LABEL", "ACTION_KIND_SET_FIELD"];
+    let edits = ["ACTION_KIND_EDIT_COMMENT"];
+    let edit_target = "O/R#12/comments/901";
+    let tx = begin(&pool).await;
+    for record in [
+        echo_record(
+            "l-1",
+            "ACTION_KIND_ADD_LABEL",
+            "O/R#12",
+            now(),
+            ActionOutcome::Done,
+            None,
+            Some("Bug"),
+        ),
+        echo_record(
+            "l-2",
+            "ACTION_KIND_ADD_LABEL",
+            "O/R#12",
+            at(1_800_000_002),
+            ActionOutcome::Started,
+            None,
+            Some("bug"),
+        ),
+        echo_record(
+            "e-1",
+            "ACTION_KIND_EDIT_COMMENT",
+            edit_target,
+            now(),
+            ActionOutcome::Done,
+            Some("901"),
+            None,
+        ),
+    ] {
+        actions::insert(&tx, &record).await.unwrap();
+    }
+    let within = at(1_800_000_100);
+    // Another value, the window's bounds and another kind take nothing.
+    assert_eq!(
+        actions::claim_by_tuple(
+            &tx,
+            &claim(&project, "d-0", &labels, "O/R#12", within),
+            "wontfix"
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        actions::claim_by_tuple(
+            &tx,
+            &claim(&project, "d-0", &labels, "O/R#12", at(1_800_000_303)),
+            "bug"
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        actions::claim_by_tuple(
+            &tx,
+            &claim(
+                &project,
+                "d-0",
+                &["ACTION_KIND_REMOVE_LABEL"],
+                "O/R#12",
+                within
+            ),
+            "bug"
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    // The oldest first, the value in another case; then the next, then none.
+    for (delivery, expected) in [("d-1", id("l-1")), ("d-2", id("l-2")), ("d-3", None)] {
+        assert_eq!(
+            actions::claim_by_tuple(
+                &tx,
+                &claim(&project, delivery, &labels, "o/r#12", within),
+                "BUG"
+            )
+            .await
+            .unwrap(),
+            expected,
+            "{delivery}"
+        );
+    }
+    // The edit rule: within the window, once.
+    assert_eq!(
+        actions::claim_edit(
+            &tx,
+            &claim(&project, "d-4", &edits, edit_target, at(1_800_000_301))
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        actions::claim_edit(&tx, &claim(&project, "d-4", &edits, edit_target, within))
+            .await
+            .unwrap(),
+        id("e-1")
+    );
+    assert_eq!(
+        actions::claim_edit(&tx, &claim(&project, "d-5", &edits, edit_target, within))
+            .await
+            .unwrap(),
+        None
+    );
+    // Neither rule sets the echo's object.
+    for record in ["l-1", "e-1"] {
+        let stored = actions::find(&tx, &ActionId(record.to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.echo_object_id, None, "{record}");
+    }
+    tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn no_claim_takes_a_refused_failed_foreign_or_projectless_record() {
+    let (_db, pool, _admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let project = echo_project();
+    let labels = ["ACTION_KIND_ADD_LABEL"];
+    let comments = ["ACTION_KIND_COMMENT"];
+    let tx = begin(&pool).await;
+    let mut foreign = echo_record(
+        "foreign",
+        "ACTION_KIND_ADD_LABEL",
+        "O/R#12",
+        now(),
+        ActionOutcome::Done,
+        Some("903"),
+        Some("bug"),
+    );
+    foreign.project = Some(ProjectId("other".to_owned()));
+    let mut projectless = echo_record(
+        "none",
+        "ACTION_KIND_ADD_LABEL",
+        "O/R#12",
+        now(),
+        ActionOutcome::Done,
+        Some("903"),
+        Some("bug"),
+    );
+    projectless.project = None;
+    for record in [
+        echo_record(
+            "refused",
+            "ACTION_KIND_ADD_LABEL",
+            "O/R#12",
+            now(),
+            ActionOutcome::Refused,
+            None,
+            Some("bug"),
+        ),
+        echo_record(
+            "failed",
+            "ACTION_KIND_ADD_LABEL",
+            "O/R#12",
+            now(),
+            ActionOutcome::Failed,
+            None,
+            Some("bug"),
+        ),
+        echo_record(
+            "c-refused",
+            "ACTION_KIND_COMMENT",
+            "O/R#12",
+            now(),
+            ActionOutcome::Refused,
+            Some("901"),
+            None,
+        ),
+        echo_record(
+            "c-failed",
+            "ACTION_KIND_COMMENT",
+            "O/R#12",
+            now(),
+            ActionOutcome::Failed,
+            None,
+            None,
+        ),
+        foreign,
+        projectless,
+    ] {
+        actions::insert(&tx, &record).await.unwrap();
+    }
+    let within = at(1_800_000_010);
+    assert_eq!(
+        actions::claim_by_tuple(
+            &tx,
+            &claim(&project, "d-1", &labels, "O/R#12", within),
+            "bug"
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    for (kinds, object) in [(&comments[..], "901"), (&labels[..], "903")] {
+        assert_eq!(
+            actions::claim_by_object(
+                &tx,
+                &claim(&project, "d-1", kinds, "O/R#12", within),
+                object,
+                true,
+                None
+            )
+            .await
+            .unwrap(),
+            None,
+            "{object}"
+        );
+    }
+    tx.rollback().await.expect("the transaction rolls back");
 }
 
 #[tokio::test]

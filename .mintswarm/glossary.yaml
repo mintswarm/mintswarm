@@ -201,7 +201,7 @@ terms:
     definition: >-
       One pass of review findings and the author's answers over an artefact or a change. The
       review cap of the stage that runs the rounds limits them; at the cap the owner chooses to
-      continue or to accept.
+      continue or to accept, and for a plan, design or decomposition also to steer.
     kind: "project"
     see: ["stage", "review cap"]
 
@@ -2045,7 +2045,8 @@ terms:
     aliases: ["round cap"]
     definition: >-
       The number of review rounds one review stage may run before the owner is asked to continue
-      or to accept, set as max_rounds in that stage's stage block.
+      or to accept, and at the review cap of a plan, design or decomposition also to steer, set
+      as max_rounds in that stage's stage block.
     kind: "project"
     see: ["review round", "stage block"]
     refs: [".mintswarm/config.yaml"]
@@ -3074,7 +3075,7 @@ terms:
       A watch event that reflects a write the plane made, and names that write's action id in
       its action reference.
     kind: "project"
-    see: ["action record", "Control API"]
+    see: ["user action record", "Control API"]
     refs: ["docs/architecture/control-api.md#the-watch-stream"]
     symbols: ["ActionRef"]
 
@@ -3548,17 +3549,18 @@ terms:
     aliases: ["provider definition"]
     definition: >-
       A way of signing in to the control plane that mintswarm.yaml defines under providers, such
-      as github or token, with its admission rule and session limits.
+      as github, oidc or token, with its admission rule and session limits.
     kind: "project"
     see: ["login admission", "session limits", "bootstrap operator"]
     refs: ["docs/architecture/authentication.md"]
 
   - term: "login admission"
     definition: >-
-      A github login provider's rule for who may sign in through it: membership of listed
-      organisations, a login list, or a role of write or higher on a served repository.
+      A login provider's rule for who may sign in through it: for github, membership of listed
+      organisations, a login list, or a role of write or higher on a served repository; for
+      oidc, its claim rule.
     kind: "project"
-    see: ["login provider"]
+    see: ["login provider", "claim rule"]
     not: ["admission"]
     refs: ["docs/architecture/authentication.md"]
 
@@ -3715,10 +3717,11 @@ terms:
 
   - term: "pre-session"
     definition: >-
-      The server-side state of one browser sign-in, link or fresh sign-in flow, keyed by the
-      hash of its cookie, single-use and short-lived.
+      The server-side state of one sign-in, link or fresh sign-in flow, keyed by the hash of a
+      random secret (its cookie, a device link's handle or a loopback redirect's state),
+      single-use and short-lived.
     kind: "project"
-    see: ["mintswarm session"]
+    see: ["mintswarm session", "loopback redirect"]
     refs: ["crates/domain/src/auth.rs"]
     symbols: ["PreSession"]
 
@@ -3744,8 +3747,8 @@ terms:
   - term: "user action record"
     definition: >-
       The plane's audit and correlation row for one GitHub write it makes as a person through
-      their GitHub link, with the identity, session, GitHub user, action kind, target, outcome
-      and the matched webhook echo.
+      their GitHub link, with the identity, session, project, GitHub user, action kind, target,
+      value, outcome and the matched webhook echo.
     kind: "project"
     see: ["GitHub link"]
     not: ["action record"]
@@ -4675,3 +4678,105 @@ terms:
     kind: "project"
     see: ["action availability", "GitHub link", "watch log"]
     refs: ["docs/architecture/authentication.md#the-github-link", "docs/architecture/control-api.md"]
+
+  - term: "documented limit"
+    definition: >-
+      An open finding that a person accepted at the review cap instead of having it fixed,
+      recorded in the Q&A record of that cap decision.
+    kind: "project"
+    see: ["finding", "cap decision", "review cap"]
+    refs: [".mintswarm/dogfood/github/README.md"]
+
+  - term: "decision state"
+    definition: >-
+      A decision's standing, superseded or revoked value, held in the issue field or the labels
+      that tracker.decision names (msw-decision here). It is the source of truth, and the
+      issue's close reason only mirrors it.
+    kind: "project"
+    see: ["decision", "standing", "superseded", "revoked"]
+    refs: ["crates/domain/src/corpus/document.rs"]
+
+  - term: "manifest flow"
+    aliases: ["App manifest flow"]
+    definition: >-
+      GitHub's way of creating a GitHub App from a JSON manifest of its name, URLs, permissions
+      and events. A browser posts the manifest to GitHub, a person confirms the App, and GitHub
+      redirects with a one-use code that converts within an hour into the App's id, private key,
+      client secret and webhook secret.
+    kind: "domain"
+    see: ["envoy", "SecretStore"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "webhook secret"
+    definition: >-
+      The secret that signs a GitHub App's webhook deliveries, as the HMAC-SHA256 in the
+      X-Hub-Signature-256 header, which the control plane's receiver checks each delivery
+      against.
+    kind: "domain"
+    see: ["control plane"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "action id"
+    definition: >-
+      The id of the user action record of one write a person makes on GitHub through the plane:
+      the write's response carries it as action_id, and the write's echo names it in its action
+      reference.
+    kind: "project"
+    see: ["user action record", "echo"]
+    refs: ["docs/architecture/control-api.md#rules"]
+
+  - term: "action reference"
+    definition: >-
+      The part of a watch event that names the plane action the event echoes, by its action id;
+      it is unset when the event echoes none.
+    kind: "project"
+    see: ["echo", "action id"]
+    refs: ["api/proto/mintswarm/watch/v1/watch.proto"]
+
+  - term: "sent state"
+    definition: >-
+      How the web UI shows an action a person wrote through the plane, from the write's accepted
+      response until a watch event whose action reference names the response's action id
+      arrives.
+    kind: "project"
+    see: ["action id", "echo"]
+    refs: ["docs/architecture/authentication.md#availability", "docs/architecture/control-api.md#rules"]
+
+  - term: "claim rule"
+    definition: >-
+      An oidc login provider's login admission: a mapping of ID token claims to accepted values,
+      any one of which admits, checked at each login.
+    kind: "project"
+    see: ["login admission", "ID token"]
+    not: ["claim"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "ID token"
+    definition: >-
+      The signed JSON Web Token an OpenID Connect issuer returns beside the access token, which
+      states the person's subject, the issuer, the audience, the nonce of the request and other
+      claims.
+    kind: "domain"
+    see: ["claim rule"]
+    refs: ["https://openid.net/specs/openid-connect-core-1_0.html#IDToken"]
+
+  - term: "loopback redirect"
+    definition: >-
+      A redirect sign-in of a native client in which the browser returns the authorisation code
+      to a listener the client opened on 127.0.0.1; the CLI and the console MCP pass the code to
+      the plane with CompleteLogin.
+    kind: "domain"
+    see: ["device flow", "login provider", "pre-session"]
+    refs: ["https://www.rfc-editor.org/rfc/rfc8252#section-7.3", "docs/architecture/authentication.md#messages"]
+
+  - term: "echo linking"
+    definition: >-
+      Matching a verified webhook delivery to the user action record of the write it reflects,
+      within the delivery's project: by the GitHub object id for created comments, approvals and
+      reviews, or by their still-started record within a time window; by comment, GitHub user
+      and time window for comment edits; and by item, action kind, value, GitHub user and time
+      window for labels and fields. Each record is claimed by one delivery, whose claim sets the
+      record's echo delivery id; every link sets the watch event's action reference.
+    kind: "project"
+    see: ["echo", "user action record"]
+    refs: ["docs/architecture/authentication.md"]

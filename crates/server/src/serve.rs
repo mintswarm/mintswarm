@@ -25,6 +25,12 @@
 //! Right after it loads the webhook secret, still before anything connects or binds, `serve`
 //! opens the SecretStore from the settings' `secret_store` with [`PgSecretStore::open`]. A key
 //! that cannot be read, or is not the base64 of 32 bytes, stops it ([`ServeError::SecretStore`]).
+//! The shared webhook secret's variable may be unset only when every role with an `apps` entry
+//! has a `webhook_secret` ([`shared_secret_needed`]). Right after the App keys, `serve` reads the
+//! entry each set `apps.<role>.webhook_secret` names ([`webhook_secrets`]), waiting while the
+//! database cannot be reached; an entry with no version, an empty one or one that cannot be read
+//! stops it ([`ServeError::WebhookSecret`]). Each role path is verified against its App's own
+//! secret, or else the shared one ([`Secrets`]). It never reads `apps.sign-in.private_key`.
 //!
 //! When a github or an oidc provider is configured, it logs
 //! [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
@@ -47,7 +53,12 @@
 //! `organization` or `team` delivery to the envoy's path: a removal ends the sessions its
 //! organisation admitted, and every change drops the RepoRole entries it names and appends
 //! `availability.role_changed`. The drain ingests each delivery as one of the App its path
-//! names, so neither hook runs for the bee's or the keeper's path.
+//! names, so neither hook runs for the bee's or the keeper's path. With `apps.sign-in` set, its
+//! ingest also awaits the echo linking hook
+//! ([`EchoLinks::hook`](mintswarm_core::echo_links::EchoLinks::hook)), on a pool of its own,
+//! with `apps.sign-in.id`, for each routed delivery on every App path before its append: it
+//! links the delivery to the user action record of the write it echoes, or flags a created
+//! comment via the sign-in App that no record matched.
 //!
 //! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
 //! `apps.keeper.private_key` names when there are projects and [`needs_keeper`] holds or
@@ -148,6 +159,7 @@ use mintswarm_core::availability::never_confirm;
 use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners, NoAcceptedState};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
+use mintswarm_core::echo_links::EchoLinks;
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
@@ -158,7 +170,7 @@ use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::ext::SecretEntry;
-use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _};
+use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _, SecretStoreError};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
@@ -184,12 +196,13 @@ use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
-    AuthorisationRevoked, HandOff, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK,
-    JobLogFollower, JobLogReport, LocationTrustSource, MembershipChanged, Normalised, PgWatchLog,
-    ProjectAdmission, ProjectSenders, Retention, SESSION_RECHECK_INTERVAL, Senders, SettingsMarks,
-    TrustReport, TrustSource, WatchLog, WatchService, appender, follow_head, prune_periodically,
-    settings_push, trust_loop,
+    AuthorisationRevoked, EchoLinks as EchoLinksHook, HandOff, Ingest, IngestError,
+    InstallationChanges, JOB_LOG_TICK, JobLogFollower, JobLogReport, LocationTrustSource,
+    MembershipChanged, Normalised, PgWatchLog, ProjectAdmission, ProjectSenders, Retention,
+    SESSION_RECHECK_INTERVAL, Senders, SettingsMarks, TrustReport, TrustSource, WatchLog,
+    WatchService, appender, follow_head, prune_periodically, settings_push, trust_loop,
 };
+use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
 use mintswarm_domain::project::{AppRole, ProjectRecord};
@@ -225,7 +238,8 @@ use crate::state_sync::{
     ResolvedProjectSources, Tables, Tracked, load_projects_after,
 };
 use crate::webhooks::{
-    self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
+    self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, Secret, SecretSource, Secrets,
+    Writer,
 };
 
 /// How often the host reads the store's head, to see what other instances ingested.
@@ -275,6 +289,10 @@ pub enum ServeError {
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
+    /// An App's own webhook secret, the entry `apps.<role>.webhook_secret` names, could not be
+    /// read.
+    #[error(transparent)]
+    WebhookSecret(WebhookSecretError),
     /// The SecretStore could not be opened: its key cannot be read, or is not the base64 of 32
     /// bytes.
     #[error("the SecretStore cannot be opened from secret_store.key: {}", chain(.0))]
@@ -1119,7 +1137,9 @@ impl Drop for DevelopmentTask {
 /// each stored membership or collaborator delivery to the envoy's path, where `serve` ends the
 /// sessions of a removal and drops RepoRole entries, and the settings-push hook, given each stored
 /// `push` delivery of a project, where `serve` marks the project's trust loop for a re-read when
-/// the push moved its settings location ([`settings_pushes`]).
+/// the push moved its settings location ([`settings_pushes`]), and the echo linking hook,
+/// awaited for each routed delivery before its append, where `serve` links the delivery to the
+/// user action record of the write it echoes ([`EchoLinks::hook`]).
 #[derive(Default)]
 pub struct IngestHooks {
     /// The delivery relay.
@@ -1132,6 +1152,8 @@ pub struct IngestHooks {
     pub membership_changes: Option<MembershipChanged>,
     /// The settings-push hook.
     pub settings_pushes: Option<HandOff>,
+    /// The echo linking hook.
+    pub echo_links: Option<EchoLinksHook>,
 }
 
 /// The host task over a store still opening: it races `open` against the queue's close. When
@@ -1211,12 +1233,13 @@ pub async fn host<S: WatchLog + 'static>(
         authorisation_revoked: None,
         membership_changes: None,
         settings_pushes: None,
+        echo_links: None,
     };
     host_hooked(store, senders, deliveries, api, retention, hooks, report).await
 }
 
-/// [`host`] with `hooks`: the relay, the installation, revocation and membership hooks its
-/// ingest awaits, and the settings-push hook.
+/// [`host`] with `hooks`: the relay, the installation, revocation, membership and echo linking
+/// hooks its ingest awaits, and the settings-push hook.
 async fn host_hooked<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: ProjectSenders,
@@ -1232,6 +1255,7 @@ async fn host_hooked<S: WatchLog + 'static>(
         authorisation_revoked,
         membership_changes,
         settings_pushes,
+        echo_links,
     } = hooks;
     let hand_off = relay.as_ref().map(DeliveryRelay::hand_off);
     let report = Arc::new(marking(report, relay));
@@ -1275,6 +1299,9 @@ async fn host_hooked<S: WatchLog + 'static>(
     }
     if let Some(hook) = settings_pushes {
         ingest = ingest.with_settings_pushes(hook);
+    }
+    if let Some(hook) = echo_links {
+        ingest = ingest.with_echo_links(hook);
     }
     let result = drain(
         &ingest,
@@ -1747,6 +1774,25 @@ fn membership_changes(
     let pool = plane::open_pool(database)?;
     let served = config.projects.iter().flat_map(code_repositories);
     Ok(Some(MembershipChanges::new(served).hook(pool)))
+}
+
+/// The ingest hook that links each routed delivery to the user action record of the write it
+/// echoes, with `apps.sign-in.id`, on a pool of its own over `database` that connects when the
+/// hook first runs; `None` without `apps.sign-in`, through which the plane makes no writes as a
+/// person.
+///
+/// # Errors
+///
+/// [`ServeError::Start`] when the pool settings are not valid.
+fn echo_links(
+    config: &PlaneConfig,
+    database: &plane::Config,
+) -> Result<Option<EchoLinksHook>, ServeError> {
+    let Some(app) = config.apps.get(&AppRole::SignIn) else {
+        return Ok(None);
+    };
+    let pool = plane::open_pool(database)?;
+    Ok(Some(EchoLinks::new(pool, app.id).hook()))
 }
 
 /// Where the sign-in App's client secret is kept, and the client it completes: what the edge's
@@ -2346,6 +2392,127 @@ pub fn app_key_roles(config: &PlaneConfig) -> Vec<AppRole> {
     .collect()
 }
 
+/// Whether `serve` needs the shared webhook secret, from `--secret-env` or `--key-store`, for
+/// `config`: whether some role with an `apps` entry has no `webhook_secret`. When it is not
+/// needed its variable may be unset, and a role path with no secret of either kind answers `401`
+/// to every delivery.
+pub fn shared_secret_needed(config: &PlaneConfig) -> bool {
+    config.apps.values().any(|app| app.webhook_secret.is_none())
+}
+
+/// Why an App's own webhook secret could not be read. It names the role's `apps` key and the
+/// entry, and never carries the secret.
+#[derive(Debug, thiserror::Error)]
+pub enum WebhookSecretError {
+    /// The entry has no version.
+    #[error("the secret entry `{}` that apps.{role}.webhook_secret names has no version", .entry.0)]
+    NoVersion {
+        /// The App's role.
+        role: AppRole,
+        /// The entry.
+        entry: SecretRef,
+    },
+    /// The entry's newest version is empty, or only a newline.
+    #[error("the secret entry `{}` that apps.{role}.webhook_secret names is empty", .entry.0)]
+    Empty {
+        /// The App's role.
+        role: AppRole,
+        /// The entry.
+        entry: SecretRef,
+    },
+    /// The entry could not be read.
+    #[error("the secret entry `{}` that apps.{role}.webhook_secret names cannot be read", .entry.0)]
+    Read {
+        /// The App's role.
+        role: AppRole,
+        /// The entry.
+        entry: SecretRef,
+        /// Why.
+        source: SecretStoreError,
+    },
+}
+
+/// The secrets the receiver verifies deliveries against for `config`: `shared`, when given, and
+/// each App's own, the entry every set `apps.<role>.webhook_secret` names, read with `store` in
+/// `tx`. It never reads `apps.sign-in.private_key`.
+///
+/// # Errors
+///
+/// [`WebhookSecretError`] naming the first entry that has no version, is empty or cannot be read.
+pub async fn webhook_secrets(
+    config: &PlaneConfig,
+    store: &PgSecretStore,
+    tx: &PgTx,
+    shared: Option<Secret>,
+) -> Result<Secrets, WebhookSecretError> {
+    let mut secrets = Secrets::new(shared);
+    for app in App::ALL {
+        let role = app.role();
+        let Some(entry) = config
+            .apps
+            .get(&role)
+            .and_then(|settings| settings.webhook_secret.as_ref())
+        else {
+            continue;
+        };
+        let read = store
+            .read(tx, entry)
+            .await
+            .map_err(|source| WebhookSecretError::Read {
+                role,
+                entry: entry.clone(),
+                source,
+            })?;
+        let Some(read) = read else {
+            return Err(WebhookSecretError::NoVersion {
+                role,
+                entry: entry.clone(),
+            });
+        };
+        let secret =
+            Secret::new(read.value.expose().to_vec()).ok_or_else(|| WebhookSecretError::Empty {
+                role,
+                entry: entry.clone(),
+            })?;
+        secrets = secrets.with_app(app, secret);
+    }
+    Ok(secrets)
+}
+
+/// [`webhook_secrets`] in a transaction of its own on `pool`, rolled back. While the transaction
+/// cannot begin it calls `report` once, waits `interval` and tries again; it never gives up on
+/// its own, so its caller races it against its stop. Without an App's own webhook secret it
+/// neither connects nor waits.
+async fn read_webhook_secrets(
+    config: &PlaneConfig,
+    database: &plane::Config,
+    store: &PgSecretStore,
+    shared: Option<Secret>,
+    interval: Duration,
+) -> Result<Secrets, ServeError> {
+    if !config.apps.values().any(|app| app.webhook_secret.is_some()) {
+        return Ok(Secrets::new(shared));
+    }
+    let pool = plane::open_pool(database)?;
+    let mut reported = false;
+    let tx = loop {
+        match PgTx::begin(&pool).await {
+            Ok(tx) => break tx,
+            Err(error) => {
+                if !reported {
+                    reported = true;
+                    write_report(&Report::StoreWaiting(chain(&error)));
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+    };
+    let secrets = webhook_secrets(config, store, &tx, shared).await;
+    // Nothing was written: a failed rollback closes the connection, and the server rolls back.
+    let _ = tx.rollback().await;
+    secrets.map_err(ServeError::WebhookSecret)
+}
+
 /// The keeper `serve` holds for `config`, from `read`, the keeper's entry as [`read_app_keys`]
 /// read it, or `None` when it was not read. When [`needs_keeper`] holds, a keeper that cannot be
 /// built with [`load_keeper`] is refused; otherwise `serve` starts without it, as no project
@@ -2933,9 +3100,12 @@ async fn serve_plane(
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
-    let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
-        .await
-        .map_err(ServeError::Secret)?;
+    // The shared secret may be unset only when every role with an `apps` entry has its own.
+    let shared = match webhooks::load_secret(&settings.secret, |var| std::env::var_os(var)).await {
+        Ok(secret) => Some(secret),
+        Err(webhooks::SecretError::Unset { .. }) if !shared_secret_needed(&config) => None,
+        Err(error) => return Err(ServeError::Secret(error)),
+    };
     // The App keys' read below and, once the API services resolve, the edge's read of the
     // sign-in App's client secret use it.
     let secret_store = PgSecretStore::open(
@@ -2965,6 +3135,13 @@ async fn serve_plane(
             // Nothing is bound yet, so there is nothing to stop.
             () = &mut stop => return Ok(()),
         }
+    };
+    let secrets = tokio::select! {
+        secrets = read_webhook_secrets(&config, &database, &secret_store, shared, OPEN_INTERVAL) => {
+            secrets?
+        }
+        // Nothing is bound yet, so there is nothing to stop.
+        () = &mut stop => return Ok(()),
     };
     let keeper = build_keeper(&config, keys.remove(&AppRole::Keeper))?;
     let bee_read = keys.remove(&AppRole::Bee);
@@ -3010,6 +3187,7 @@ async fn serve_plane(
     ));
     let authorisation_revoked = authorisation_revoked(&config, &secret_store, &database)?;
     let membership_changes = membership_changes(&config, &database)?;
+    let echo_links = echo_links(&config, &database)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
@@ -3092,11 +3270,11 @@ async fn serve_plane(
 
     let (receiver, deliveries, mut writer) = match log {
         Some(log) => {
-            let (receiver, deliveries, writer) = Receiver::logged(secret, settings.limits, log);
+            let (receiver, deliveries, writer) = Receiver::logged(secrets, settings.limits, log);
             (receiver, deliveries, Some(writer))
         }
         None => {
-            let (receiver, deliveries) = Receiver::channel(secret, settings.limits);
+            let (receiver, deliveries) = Receiver::channel(secrets, settings.limits);
             (receiver, deliveries, None)
         }
     };
@@ -3388,6 +3566,7 @@ async fn serve_plane(
             authorisation_revoked,
             membership_changes,
             settings_pushes: Some(location_pushes(&marks, &reruns)),
+            echo_links,
         },
         write_report,
     ));
@@ -3693,6 +3872,27 @@ mod tests {
             |_| None,
         )
         .expect("the config loads")
+    }
+
+    #[test]
+    fn the_shared_secret_is_needed_only_for_a_role_without_its_own() {
+        use super::shared_secret_needed;
+        assert!(!shared_secret_needed(&plane_config("")), "no apps");
+        let sign_in = "  sign-in: { slug: acme, id: 3, client_id: Iv1, webhook_secret: acme-webhook-secret }\n";
+        assert!(
+            !shared_secret_needed(&plane_config(&format!("apps:\n{sign_in}"))),
+            "sign-in alone with an entry"
+        );
+        let bare = "  bee: { slug: acme-bee, id: 1, private_key: bee-key }\n  keeper: { slug: acme-keeper, id: 2, private_key: keeper-key }\n";
+        assert!(
+            shared_secret_needed(&plane_config(&format!("apps:\n{bare}{sign_in}"))),
+            "bee and keeper without entries"
+        );
+        let all = "  bee: { slug: acme-bee, id: 1, private_key: bee-key, webhook_secret: bee-hook }\n  keeper: { slug: acme-keeper, id: 2, private_key: keeper-key, webhook_secret: keeper-hook }\n";
+        assert!(
+            !shared_secret_needed(&plane_config(&format!("apps:\n{all}{sign_in}"))),
+            "all roles with entries"
+        );
     }
 
     #[test]

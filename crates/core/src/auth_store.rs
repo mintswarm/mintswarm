@@ -89,6 +89,8 @@ pub enum Uniqueness {
     LoginTokenName,
     /// One static login token per token hash.
     LoginTokenHash,
+    /// One user action record claimed per echo delivery.
+    EchoDelivery,
 }
 
 impl Uniqueness {
@@ -101,6 +103,7 @@ impl Uniqueness {
             "sessions_token_hash_key" => Some(Self::SessionToken),
             "login_tokens_pkey" => Some(Self::LoginTokenName),
             "login_tokens_token_hash_key" => Some(Self::LoginTokenHash),
+            "user_actions_echo_delivery_id" => Some(Self::EchoDelivery),
             _ => None,
         }
     }
@@ -115,6 +118,7 @@ impl std::fmt::Display for Uniqueness {
             Self::SessionToken => "one session per token hash",
             Self::LoginTokenName => "one login token per name",
             Self::LoginTokenHash => "one login token per token hash",
+            Self::EchoDelivery => "one user action record per echo delivery",
         })
     }
 }

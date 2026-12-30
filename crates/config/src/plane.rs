@@ -183,7 +183,9 @@ pub struct AppSettings {
     /// `id`: the App's numeric id.
     pub id: u64,
     /// `private_key`: the entry holding the App's private key; required for the bee and the
-    /// keeper, and refused for the sign-in App, which mints nothing.
+    /// keeper, and optional for the sign-in App. The sign-in App acts only through user tokens:
+    /// its key is stored only for its own hook configuration (#663), and nothing in `serve` reads
+    /// it, since `serve` reads App keys by role, the bee's and the keeper's.
     pub private_key: Option<SecretRef>,
     /// `client_secret`: the entry holding the sign-in App's client secret; only the sign-in App
     /// has one.
@@ -362,9 +364,12 @@ struct Override {
 ///
 /// An `apps` entry is a mapping of `slug` (a non-empty string) and `id` (a positive integer),
 /// both required, and SecretStore references, each a non-empty string: `private_key`, required
-/// for `bee` and `keeper` and refused for `sign-in`, `client_secret`, allowed only for
+/// for `bee` and `keeper` and optional for `sign-in`, `client_secret`, allowed only for
 /// `sign-in`, and `webhook_secret`, optional for every role. A `sign-in` entry may also hold
-/// `client_id`, the App's OAuth client id, a non-empty string. `secret_store.key` is a key-store
+/// `client_id`, the App's OAuth client id, a non-empty string. The sign-in App acts only through
+/// user tokens: its `private_key` is stored only for its own hook configuration (#663), and
+/// nothing in `serve` reads it, since `serve` reads App keys by role, the bee's and the keeper's.
+/// `secret_store.key` is a key-store
 /// entry, a mapping of `store` (one of the [`KeyStore`] names), `service` and `account` (names
 /// key stores accept), all required; it is required itself unless [`SECRET_STORE_KEY_ENV`] gives
 /// the key, which then wins over it. The file's `secret_store`, its `key` entry included, is
@@ -611,14 +616,15 @@ fn apps(value: &Value, path: &Path) -> Result<BTreeMap<AppRole, AppSettings>, Er
 fn app(value: &Value, path: &Path, role: AppRole) -> Result<AppSettings, Error> {
     let map = mapping(value, path)?;
     let signs_in = role == AppRole::SignIn;
-    if signs_in && map.contains_key("private_key") {
-        return Err(Error::schema(
-            &path.key("private_key"),
-            "is refused: the sign-in App holds no private key",
-        ));
-    }
     let keys: &[&str] = if signs_in {
-        &["slug", "id", "client_id", "client_secret", "webhook_secret"]
+        &[
+            "slug",
+            "id",
+            "private_key",
+            "client_id",
+            "client_secret",
+            "webhook_secret",
+        ]
     } else {
         &["slug", "id", "private_key", "webhook_secret"]
     };
@@ -632,7 +638,9 @@ fn app(value: &Value, path: &Path, role: AppRole) -> Result<AppSettings, Error> 
         .try_into()
         .expect("a positive i64 fits in u64");
     let private_key = if signs_in {
-        None
+        map.get("private_key")
+            .map(|value| secret_ref(value, &path.key("private_key")))
+            .transpose()?
     } else {
         Some(secret_ref(
             field(map, path, "private_key")?,

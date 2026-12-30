@@ -6,12 +6,14 @@
 //! address comes from the CLI's own config (see [`config`]), and prints the answer on stdout as
 //! ProtoJSON with default values written. A failure prints one line on stderr and exits with
 //! its class's code (see [`error`]). The `tickets` commands draft, check, search for and file
-//! tickets (see [`tickets`]). `login` and `logout` sign in and out through
-//! `mintswarm.auth.v1.AuthService` (see [`auth`]); the session is kept in the keychain or a
-//! 0600 file (see [`store`]), and every call carries it, checked before a command's first call
-//! (see [`commands`]).
+//! tickets (see [`tickets`]). `login` and `logout` sign in and out, and `link` and `unlink`
+//! link GitHub and drop the link, through `mintswarm.auth.v1.AuthService` (see [`auth`]); the
+//! item and pull request reads leave out the actions not offered (see [`availability`]). The
+//! session is kept in the keychain or a 0600 file (see [`store`]), and every call carries it,
+//! checked before a command's first call (see [`commands`]).
 
 mod auth;
+mod availability;
 mod commands;
 mod config;
 mod error;
@@ -69,6 +71,11 @@ enum Command {
     },
     /// End the stored session and remove it (Logout)
     Logout,
+    /// Link the signed-in identity to a GitHub account by device flow (BeginLink,
+    /// PollDeviceLink)
+    Link,
+    /// Drop the GitHub link (Unlink)
+    Unlink,
 }
 
 /// `projects` verbs.

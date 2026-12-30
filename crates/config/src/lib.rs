@@ -2,7 +2,8 @@
 //! the runner config, the control plane's `mintswarm.yaml` ([`load_plane_config`], with the
 //! Apps by role through [`APP_ROLE_SUFFIXES`], the SecretStore settings, and the installation
 //! settings, login providers and bootstrap operators, with each App role's webhook receiver path
-//! in [`WEBHOOK_ROLES`]), the capability
+//! in [`WEBHOOK_ROLES`]), the GitHub App manifests `setup apps` posts, built from one
+//! [`AppSpec`] per role ([`manifest`], with the sign-in App's [`SIGN_IN_SPEC`]), the capability
 //! probe definitions, the activity rules, which share one schema between the runner's defaults
 //! and `metrics.activity` in the repository config, the GitHub host settings both the plane and
 //! the runner read ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the
@@ -42,6 +43,7 @@
 //! it, and the repository config is then checked as the dogfood floors check it.
 
 mod activity;
+mod app_manifest;
 mod app_roles;
 mod cla;
 mod disk;
@@ -68,6 +70,7 @@ mod yaml;
 use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
+pub use app_manifest::{AppSpec, SIGN_IN_EVENTS, SIGN_IN_SPEC, manifest};
 pub use app_roles::{
     UnresolvedRole, missing_repository_settings, role_installation, unresolved_roles,
 };

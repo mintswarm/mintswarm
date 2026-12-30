@@ -13,6 +13,15 @@
 //! `ping` or an `installation` event, is stored as any other. The repository is resolved through
 //! the routes of the [`ProjectSenders`], the one map from an event's repository to its project.
 //!
+//! An echo linking hook set with [`Ingest::with_echo_links`] is awaited for each `issue_comment`,
+//! `pull_request_review`, `issues` or `pull_request` delivery of a routed project after it is
+//! routed and before its first append try, with an [`EchoDelivery`]: the project, the delivery
+//! id, the event, the parsed payload and the receipt time. A [`EchoLink::Matched`] sets the
+//! event's action reference to the record's id, and [`EchoLink::Unmatched`] sets the attribute
+//! `echo` to `unmatched`, so the stored event already carries them and no reader sees it
+//! without. A hook that still fails is logged once with the delivery, and the event is appended
+//! with neither. A redelivery runs the hook again, which finds the record the delivery claimed.
+//!
 //! A hand-off set with [`Ingest::with_hand_off`] is given each delivery of a routed project once
 //! it is stored or found a duplicate, with the normalised event and its raw payload.
 //!
@@ -39,10 +48,12 @@
 //! followed by that item's `availability.item_changed`, appended through the store with no
 //! delivery key, so a redelivery appends it again. The head moves to it once it is appended.
 //!
-//! Each hook, and the `availability.item_changed` append, is tried once whatever the append's retries used, then retried every
+//! Each hook, and the `availability.item_changed` append, is tried once whatever the append's
+//! retries used, or before them for the echo linking hook, then retried every
 //! [`APPEND_RETRY_INTERVAL`] within a window of its own of [`APPEND_RETRY_FOR`], racing the
 //! stop's deadline. A hook or append that still fails is logged once, naming the installation,
-//! the GitHub user id, the event and action, or the item, and the delivery's outcome stands.
+//! the GitHub user id, the event and action, the delivery, or the item, and the delivery's
+//! outcome stands.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -52,9 +63,11 @@ use std::time::{Duration, SystemTime};
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::AppRole;
+use mintswarm_proto::watch::v1;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::echo::EchoLink;
 use super::membership::{MembershipChange, membership_change};
 use super::service::advance;
 use super::store::{AppendOutcome, StoreFailure, WatchLog};
@@ -62,6 +75,13 @@ use super::{
     Cursor, Normalised, ProjectSenders, StopMark, WatchError, chain, item_availability, normalise,
 };
 use crate::projects::Route;
+
+/// The attribute echo linking sets on a created comment via the sign-in App that no user action
+/// record matched.
+pub const ECHO_ATTRIBUTE: &str = "echo";
+
+/// The value of [`ECHO_ATTRIBUTE`] on such a comment.
+pub const UNMATCHED: &str = "unmatched";
 
 /// How long [`Ingest::ingest`] waits between two tries of an append that failed with a
 /// [`StoreFailure::Retry`] or a [`StoreFailure::Unanswered`] error.
@@ -137,6 +157,30 @@ pub enum IngestError<E: std::error::Error + 'static> {
     Undrained,
 }
 
+/// One delivery of a routed project, as the echo linking hook is given it.
+#[derive(Debug, Clone)]
+pub struct EchoDelivery {
+    /// The project the delivery's repository routes to.
+    pub project: ProjectId,
+    /// The delivery's id.
+    pub delivery: String,
+    /// The delivery's event.
+    pub event: String,
+    /// The delivery's payload.
+    pub payload: Arc<serde_json::Value>,
+    /// When the delivery was received.
+    pub received_at: SystemTime,
+}
+
+/// What [`Ingest`] awaits for a routed delivery before its append: given the delivery, the
+/// record of the write it echoes, [`EchoLink::Unmatched`] for one that must be flagged, or
+/// `None`. Its error is logged, never returned.
+pub type EchoLinks = Arc<
+    dyn Fn(EchoDelivery) -> Pin<Box<dyn Future<Output = Result<Option<EchoLink>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// What [`Ingest`] hands each stored delivery of a routed project to: the project and the
 /// delivery. It is called on the ingest path, so it must not wait.
 pub type HandOff = Arc<dyn Fn(&ProjectId, &Normalised) + Send + Sync>;
@@ -208,6 +252,7 @@ pub struct Ingest<S> {
     authorisation_revoked: Option<AuthorisationRevoked>,
     membership_changes: Option<MembershipChanged>,
     settings_pushes: Option<HandOff>,
+    echo_links: Option<EchoLinks>,
     /// The mark a stop sets with its drain deadline, which cuts the permission lookups in flight.
     stop: Option<StopMark>,
 }
@@ -226,6 +271,7 @@ impl<S: std::fmt::Debug> std::fmt::Debug for Ingest<S> {
             )
             .field("membership_changes", &self.membership_changes.is_some())
             .field("settings_pushes", &self.settings_pushes.is_some())
+            .field("echo_links", &self.echo_links.is_some())
             .field("stop", &self.stop)
             .finish()
     }
@@ -248,6 +294,7 @@ impl<S: WatchLog> Ingest<S> {
             authorisation_revoked: None,
             membership_changes: None,
             settings_pushes: None,
+            echo_links: None,
             stop: None,
         }
     }
@@ -257,6 +304,16 @@ impl<S: WatchLog> Ingest<S> {
     #[must_use]
     pub fn with_stop(mut self, stop: StopMark) -> Self {
         self.stop = Some(stop);
+        self
+    }
+
+    /// The ingest awaiting `hook` for each `issue_comment`, `pull_request_review`, `issues` or
+    /// `pull_request` delivery of a routed project before its append, and setting the action
+    /// reference or the `echo` attribute it gives: never for an unrouted delivery or one that
+    /// names no repository.
+    #[must_use]
+    pub fn with_echo_links(mut self, hook: EchoLinks) -> Self {
+        self.echo_links = Some(hook);
         self
     }
 
@@ -362,7 +419,7 @@ impl<S: WatchLog> Ingest<S> {
             .senders
             .look_up(event, &body, deadline, self.stop.as_ref())
             .await;
-        let normalised =
+        let mut normalised =
             normalise(delivery, event, body, &classes).map_err(IngestError::Payload)?;
         let repository = normalised
             .event
@@ -378,6 +435,10 @@ impl<S: WatchLog> Ingest<S> {
             Route::NoRepository => None,
             Route::Project(project) => Some(project.clone()),
         };
+        if let Some(project) = &project {
+            self.echo_linked(project, delivery, event, &mut normalised, at, deadline)
+                .await;
+        }
         let mut retries = Retries::new();
         loop {
             let attempt = self.store.append(
@@ -472,6 +533,64 @@ impl<S: WatchLog> Ingest<S> {
 }
 
 impl<S> Ingest<S> {
+    /// Awaits the echo linking hook for a routed delivery `delivery` of `event` to `project`,
+    /// normalised as `normalised` and received at `at`, when one is set and the event is one an
+    /// echo can be, as [`retried`] does: a match sets the event's action reference, and an
+    /// unmatched echo the attribute `echo`. A hook that still fails is logged once with the
+    /// delivery, and the event is left as it is.
+    async fn echo_linked(
+        &self,
+        project: &ProjectId,
+        delivery: &str,
+        event: &str,
+        normalised: &mut Normalised,
+        at: SystemTime,
+        deadline: Option<Instant>,
+    ) {
+        let Some(hook) = &self.echo_links else {
+            return;
+        };
+        if !matches!(
+            event,
+            "issue_comment" | "pull_request_review" | "issues" | "pull_request"
+        ) {
+            return;
+        }
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&normalised.payload) else {
+            return;
+        };
+        let echo = EchoDelivery {
+            project: project.clone(),
+            delivery: delivery.to_owned(),
+            event: event.to_owned(),
+            payload: Arc::new(payload),
+            received_at: at,
+        };
+        match retried(deadline, || hook(echo.clone())).await {
+            Ok(None) => {}
+            Ok(Some(EchoLink::Matched(action))) => {
+                normalised.event.action = Some(v1::ActionRef {
+                    action_id: action.0,
+                });
+            }
+            Ok(Some(EchoLink::Unmatched)) => {
+                normalised
+                    .event
+                    .attributes
+                    .insert(ECHO_ATTRIBUTE.to_owned(), UNMATCHED.to_owned());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    project = %project.0,
+                    delivery,
+                    event,
+                    error = %error,
+                    "the echo of a delivery could not be linked"
+                );
+            }
+        }
+    }
+
     /// Awaits the membership hook for a stored delivery of `event` with `payload` to the
     /// sign-in App's path, when one is set and [`membership_change`] reads the delivery, as
     /// [`retried`] does, logging a hook that still fails once with the event and action.
@@ -556,14 +675,14 @@ impl<S> Ingest<S> {
 /// Runs `hook` once, unraced, then again every [`APPEND_RETRY_INTERVAL`] while a try begins
 /// within [`APPEND_RETRY_FOR`] of the first, each wait and try racing `deadline`: `Ok` once a
 /// try succeeds, and the last error when the window or the deadline ends the tries.
-async fn retried<F, Fut>(deadline: Option<Instant>, hook: F) -> Result<(), String>
+async fn retried<T, F, Fut>(deadline: Option<Instant>, hook: F) -> Result<T, String>
 where
     F: Fn() -> Fut,
-    Fut: Future<Output = Result<(), String>>,
+    Fut: Future<Output = Result<T, String>>,
 {
     let give_up = Instant::now() + APPEND_RETRY_FOR;
     let mut error = match hook().await {
-        Ok(()) => return Ok(()),
+        Ok(value) => return Ok(value),
         Err(error) => error,
     };
     while Instant::now() + APPEND_RETRY_INTERVAL <= give_up {
@@ -575,7 +694,7 @@ where
         }
         match until(deadline, hook()).await {
             None => break,
-            Some(Ok(())) => return Ok(()),
+            Some(Ok(value)) => return Ok(value),
             Some(Err(again)) => error = again,
         }
     }
