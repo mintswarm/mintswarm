@@ -4935,3 +4935,31 @@ terms:
     kind: "project"
     see: ["GitHub link", "fresh sign-in"]
     refs: ["docs/architecture/authentication.md#the-github-link"]
+
+  - term: "CODEOWNERS change"
+    definition: >-
+      A commit that adds, changes or removes a file at any of the CODEOWNERS paths
+      (.github/CODEOWNERS, CODEOWNERS or docs/CODEOWNERS), including a file that is not the one
+      in force.
+    kind: "project"
+    see: ["accepted state", "ownership policy"]
+    refs: ["crates/domain/src/hosting.rs"]
+
+  - term: "ownership drift"
+    definition: >-
+      The mark an accepted state carries under the reviewed ownership policy once a change on
+      its branch does not count, naming the first such commit; the state stays before that
+      commit.
+    kind: "project"
+    see: ["accepted state", "ownership policy"]
+    not: ["drift check"]
+    refs: ["crates/domain/src/auth.rs"]
+
+  - term: "owner approval"
+    aliases: ["qualifying approval"]
+    definition: >-
+      A review of a merged pull request by a config owner under the accepted state before the
+      change, other than the change's author, submitted before the merge and whose state was
+      APPROVED and not dismissed when the pull request merged, as GitHub reports it.
+    kind: "project"
+    see: ["config owner", "ownership policy"]
