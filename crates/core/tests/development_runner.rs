@@ -3,7 +3,9 @@
 //! headerless `Connect`, each answer passing the runner's receive check; and the credential
 //! handler's grants and refusals, minted through a real `TokenClient` against a scripted
 //! GitHub on loopback, with no token in any captured span or event; and a `HeadPushed` recorded
-//! in the head shapes store, or answered not recorded for an unknown repo key or a failed write.
+//! in the head shapes store, or answered not recorded for an unknown repo key or a failed write;
+//! and a `Telemetry` stored as one sample of the stream's `dev-` runner, a failed write leaving
+//! the stream open.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -22,6 +24,9 @@ use mintswarm_core::mint::MintError;
 use mintswarm_core::runner_service::{
     BeeTokens, DEVELOPMENT_AUDIENCE, DevelopmentRunnerService, serve_grpc, stopped,
 };
+use mintswarm_core::telemetry_sink::{
+    MemoryTelemetrySink, RunnerSample, SinkFuture, StoredSample, TelemetrySink, TelemetrySinkError,
+};
 use mintswarm_core::testing::project::{parts, repo_key};
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::hosting::{GitHost, Host};
@@ -33,16 +38,18 @@ use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{Clock, KeyStoreError, RetryPolicy, SecretBytes, TokenClient};
 use mintswarm_proto::check::Receive;
+use mintswarm_proto::otlp;
 use mintswarm_proto::runner::v1::runner_service_client::RunnerServiceClient;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, Claim, ConnectRequest, ConnectResponse,
     CredentialDenialReason, CredentialFence, CredentialRequest, CredentialTarget, FetchBinding,
     Goodbye, GoodbyeReason, HeadPushed, Heartbeat, Hello, HelloAccepted, LoadSummary, LocationRole,
     LocationTarget, MemoryStoreTarget, OpenPullRequestBinding, ProjectLocation, PushBinding,
-    RegisterRequest, RegisterResponse, RunnerMode, RunnerState, StatBlobsRequest, claim_result,
-    connect_request, connect_response, credential_request, credential_response, credential_target,
-    hello_ack,
+    RegisterRequest, RegisterResponse, RunnerMode, RunnerState, StatBlobsRequest, Telemetry,
+    claim_result, connect_request, connect_response, credential_request, credential_response,
+    credential_target, hello_ack,
 };
+use mintswarm_proto::test_fixtures::metrics_export;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -311,6 +318,8 @@ struct Running {
     served: JoinHandle<Result<(), tonic::transport::Error>>,
     /// The head shapes the service records.
     shapes: MemoryHeadShapes,
+    /// The telemetry samples the service stores.
+    samples: MemoryTelemetrySink,
 }
 
 async fn start(record: ProjectRecord, tokens: BeeTokens) -> Running {
@@ -320,22 +329,35 @@ async fn start(record: ProjectRecord, tokens: BeeTokens) -> Running {
 /// [`start`], with the remotes on the git host `git`.
 async fn start_on(record: ProjectRecord, git: &GitHost, tokens: BeeTokens) -> Running {
     let shapes = MemoryHeadShapes::new();
-    start_with(record, git, tokens, Arc::new(shapes.clone()), shapes).await
+    let samples = MemoryTelemetrySink::new();
+    start_with(
+        record,
+        git,
+        tokens,
+        Arc::new(shapes.clone()),
+        shapes,
+        Arc::new(samples.clone()),
+        samples,
+    )
+    .await
 }
 
-/// [`start_on`] recording head shapes in `store`; `shapes` is what [`Running::shapes`] holds.
+/// [`start_on`] recording head shapes in `store` and storing telemetry in `sink`; `shapes` and
+/// `samples` are what [`Running::shapes`] and [`Running::samples`] hold.
 async fn start_with(
     record: ProjectRecord,
     git: &GitHost,
     tokens: BeeTokens,
     store: Arc<dyn HeadShapes>,
     shapes: MemoryHeadShapes,
+    sink: Arc<dyn TelemetrySink>,
+    samples: MemoryTelemetrySink,
 ) -> Running {
     capture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let (stop, stop_rx) = watch::channel(false);
-    let service = DevelopmentRunnerService::new(record, git, tokens, store, stop_rx.clone());
+    let service = DevelopmentRunnerService::new(record, git, tokens, store, sink, stop_rx.clone());
     let served = tokio::spawn(serve_grpc(listener, service, stopped(stop_rx)));
     let channel = Endpoint::from_shared(format!("http://{addr}"))
         .unwrap()
@@ -347,6 +369,7 @@ async fn start_with(
         stop,
         served,
         shapes,
+        samples,
     }
 }
 
@@ -1281,6 +1304,24 @@ impl HeadShapes for Failing {
     }
 }
 
+impl TelemetrySink for Failing {
+    fn write(&self, _sample: RunnerSample) -> SinkFuture<'_, ()> {
+        Box::pin(async {
+            Err(TelemetrySinkError::Pool(
+                deadpool_postgres::PoolError::Closed,
+            ))
+        })
+    }
+
+    fn read(&self) -> SinkFuture<'_, Vec<StoredSample>> {
+        Box::pin(async {
+            Err(TelemetrySinkError::Pool(
+                deadpool_postgres::PoolError::Closed,
+            ))
+        })
+    }
+}
+
 /// A `HeadPushed` of the job branch from `previous` to `head` of the repository keyed `key`.
 fn head_pushed(request_id: &str, key: &str, previous: char, head: char) -> connect_request::Body {
     connect_request::Body::HeadPushed(HeadPushed {
@@ -1335,6 +1376,8 @@ async fn a_head_pushed_whose_write_fails_is_answered_not_recorded() {
         BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
         Arc::new(Failing),
         MemoryHeadShapes::new(),
+        Arc::new(MemoryTelemetrySink::new()),
+        MemoryTelemetrySink::new(),
     )
     .await;
     let mut stream = Stream::accepted(&mut running).await;
@@ -1346,5 +1389,69 @@ async fn a_head_pushed_whose_write_fails_is_answered_not_recorded() {
             assert!(!recorded.detail.is_empty());
         }
         other => panic!("not a HeadRecorded: {other:?}"),
+    }
+}
+
+/// The samples `sink` holds once it holds any, waiting up to 5 s.
+async fn stored(sink: &MemoryTelemetrySink) -> Vec<StoredSample> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let samples = sink.read().await.unwrap();
+        if !samples.is_empty() || tokio::time::Instant::now() >= deadline {
+            return samples;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_telemetry_is_stored_as_one_sample_of_its_runner() {
+    let mut running = start(
+        project(Some(BEE)),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+    )
+    .await;
+    let stream = Stream::accepted(&mut running).await;
+    let export = metrics_export(&[NOW * 1_000_000_000]);
+    stream.send(connect_request::Body::Telemetry(Telemetry {
+        metrics: Some(export.clone()),
+    }));
+    let samples = stored(&running.samples).await;
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    assert!(samples[0].runner_id.starts_with("dev-"), "{samples:?}");
+    assert_eq!(otlp::metrics_from_bytes(&samples[0].bytes), Ok(export));
+}
+
+#[tokio::test]
+async fn a_telemetry_whose_write_fails_leaves_the_stream_open() {
+    let mut running = start_with(
+        project(Some(BEE)),
+        &GitHost::default(),
+        BeeTokens::Unavailable(MintError::KeyEnv(KeyStoreError::NoHome)),
+        Arc::new(MemoryHeadShapes::new()),
+        MemoryHeadShapes::new(),
+        Arc::new(Failing),
+        MemoryTelemetrySink::new(),
+    )
+    .await;
+    let mut stream = Stream::accepted(&mut running).await;
+    stream.send(connect_request::Body::Telemetry(Telemetry {
+        metrics: Some(metrics_export(&[1])),
+    }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let warned = |line: &String| {
+        line.starts_with("event WARN") && line.contains("a Telemetry sample was not stored")
+    };
+    while !capture().lines().iter().any(warned) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the failed write is logged"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stream.send(connect_request::Body::Heartbeat(heartbeat()));
+    match stream.next().await {
+        connect_response::Body::HeartbeatAck(_) => {}
+        other => panic!("not a HeartbeatAck: {other:?}"),
     }
 }

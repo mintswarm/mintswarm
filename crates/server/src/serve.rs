@@ -199,6 +199,7 @@ use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
+use mintswarm_core::telemetry_sink::PgTelemetrySink;
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
@@ -3861,7 +3862,8 @@ impl Log {
 /// Serves the development `RunnerService` of `project`, whose remotes are on the git host `git`,
 /// on `listener`, after printing its address, minting with `tokens`, the bee's token client built
 /// once from its SecretStore entry or why there is none, recording the pushed heads runners report in the
-/// project's [`PgHeadShapes`] on the queue `open_queue` opens; it serves once that queue is open.
+/// project's [`PgHeadShapes`] and storing the runners' `Telemetry` samples in a
+/// [`PgTelemetrySink`], both on the queue `open_queue` opens; it serves once that queue is open.
 /// A server that stops with an error says so on stderr.
 fn spawn_development_runner(
     project: ProjectRecord,
@@ -3883,9 +3885,16 @@ fn spawn_development_runner(
             queue = open_queue => queue,
             () = runner_service::stopped(stop_rx.clone()) => return,
         };
+        let telemetry = Arc::new(PgTelemetrySink::new(queue.clone()));
         let head_shapes = Arc::new(PgHeadShapes::new(queue, project.id().clone()));
-        let service =
-            DevelopmentRunnerService::new(project, &git, tokens, head_shapes, stop_rx.clone());
+        let service = DevelopmentRunnerService::new(
+            project,
+            &git,
+            tokens,
+            head_shapes,
+            telemetry,
+            stop_rx.clone(),
+        );
         let served =
             runner_service::serve_grpc(listener, service, runner_service::stopped(stop_rx)).await;
         if let Err(error) = served {

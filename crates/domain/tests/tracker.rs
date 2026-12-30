@@ -300,7 +300,7 @@ fn issue_type_has_exactly_three_variants() {
 }
 
 #[test]
-fn goal_and_idea_round_trip_without_touching_resolve() {
+fn goal_idea_and_decision_round_trip_without_touching_resolve() {
     let work = names(&[
         (IssueType::Design, "Design"),
         (IssueType::Plan, "Plan"),
@@ -313,13 +313,18 @@ fn goal_and_idea_round_trip_without_touching_resolve() {
         ),
         (Kinds::labels(work.clone()), Kinds::labels(work.clone())),
     ] {
-        let with = with.with_goal("Goal".into()).with_idea("Idea".into());
+        let with = with
+            .with_goal("Goal".into())
+            .with_idea("Idea".into())
+            .with_decision("Decision".into());
         assert_eq!(with.goal(), Some("Goal"));
         assert_eq!(with.idea(), Some("Idea"));
+        assert_eq!(with.decision(), Some("Decision"));
         assert_eq!(plain.goal(), None);
         assert_eq!(plain.idea(), None);
+        assert_eq!(plain.decision(), None);
 
-        for name in ["Goal", "Idea"] {
+        for name in ["Goal", "Idea", "Decision"] {
             assert_eq!(with.resolve(Some(name), &[]), None);
             assert_eq!(with.resolve(None, &labels(&[name])), None);
         }

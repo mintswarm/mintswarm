@@ -1,13 +1,14 @@
 //! The field maps' pure evaluator, without Postgres: fallback scopes, the report identity, both
 //! shapes of an unmapped option, clearing under the ordering rule, the check rule, transport
-//! errors, and the plane listing no field options.
+//! errors, the operator check's findings and its failing write, and the plane listing no field
+//! options.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_core::field_maps::{
-    FieldMapRow, FieldReading, MapState, Observation, Outcome, ValueSource, covering, evaluate,
-    pass_check,
+    FieldMapRow, FieldReading, MapState, Observation, OperatorFinding, Outcome, ValueSource,
+    covering, evaluate, fail_check, operator_findings, pass_check,
 };
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldMap, FieldMapSpec, FieldRead, FieldValue, SourceSpec,
@@ -367,6 +368,188 @@ fn a_passing_check_clears_mapping_findings() {
     assert!(active(&checked).is_empty());
     assert_eq!(checked.checked_revision, Some(checked.revision));
     assert_eq!(checked.full_checked_at, Some(at(2)));
+}
+
+/// The options a listing of the field gives: each mapped option of `map` but `left_out`, with
+/// ids from 10 up, and `extra` after them.
+fn listing(left_out: &[&str], extra: &[(&str, u64)]) -> Vec<FieldValue> {
+    let mut listed: Vec<FieldValue> = map()
+        .options()
+        .iter()
+        .zip(10..)
+        .filter(|(option, _)| !left_out.contains(&option.name.as_str()))
+        .map(|(option, id)| FieldValue {
+            field_id: Some(1),
+            option_id: Some(id),
+            name: option.name.clone(),
+        })
+        .collect();
+    listed.extend(extra.iter().map(|(name, id)| FieldValue {
+        field_id: Some(1),
+        option_id: Some(*id),
+        name: (*name).to_owned(),
+    }));
+    listed
+}
+
+/// The listed names and ids, as a check records them.
+fn ids(listed: &[FieldValue]) -> std::collections::BTreeMap<String, u64> {
+    listed
+        .iter()
+        .filter_map(|value| Some((value.name.clone(), value.option_id?)))
+        .collect()
+}
+
+fn found(finding: FieldFinding, option: Option<&str>) -> OperatorFinding {
+    OperatorFinding {
+        finding,
+        option: option.map(str::to_owned),
+    }
+}
+
+/// The id `listing` gives the mapped option `name`.
+fn id_of(name: &str) -> u64 {
+    map()
+        .options()
+        .iter()
+        .zip(10..)
+        .find(|(option, _)| option.name == name)
+        .map(|(_, id)| id)
+        .expect("the option is mapped")
+}
+
+#[test]
+fn a_full_listing_of_the_mapped_options_finds_nothing() {
+    assert!(operator_findings(&map(), Some(&listing(&[], &[])), Some(&row())).is_empty());
+    assert!(operator_findings(&map(), Some(&listing(&[], &[])), None).is_empty());
+}
+
+#[test]
+fn a_field_that_is_not_there_is_field_missing_alone() {
+    assert_eq!(
+        operator_findings(&map(), None, Some(&row())),
+        vec![found(FieldFinding::FieldMissing, None)]
+    );
+}
+
+#[test]
+fn a_renamed_option_is_missing_unmapped_and_renamed_when_its_id_was_recorded() {
+    let listed = listing(&["L"], &[("Large", id_of("L"))]);
+    // With no id recorded, only the names tell.
+    assert_eq!(
+        operator_findings(&map(), Some(&listed), Some(&row())),
+        vec![
+            found(FieldFinding::OptionMissing, Some("L")),
+            found(FieldFinding::OptionUnmapped, Some("Large")),
+        ]
+    );
+    let mut recorded = row();
+    recorded.options = ids(&listing(&[], &[]));
+    assert_eq!(
+        operator_findings(&map(), Some(&listed), Some(&recorded)),
+        vec![
+            found(FieldFinding::OptionMissing, Some("L")),
+            found(FieldFinding::OptionRenamed, Some("L")),
+            found(FieldFinding::OptionUnmapped, Some("Large")),
+        ]
+    );
+}
+
+#[test]
+fn a_failing_check_records_its_findings_and_finds_a_rename_again() {
+    // Passive reads left a nameless option_unmapped and a labels conflict.
+    let nameless = step(
+        &row(),
+        &read(7, Err(FieldError::Field(FieldFinding::OptionUnmapped))),
+        1,
+    );
+    let conflicted = step(
+        &nameless.row,
+        &read(8, Ok(FieldRead::Conflict(Vec::new()))),
+        2,
+    );
+    let mut before = conflicted.row.clone();
+    before.options = ids(&listing(&[], &[]));
+    let listed = listing(&["L"], &[("Large", id_of("L"))]);
+    let findings = operator_findings(&map(), Some(&listed), Some(&before));
+    let failed = fail_check(&before, &findings, ids(&listed), at(3));
+    assert_eq!(failed.state, MapState::Drifted);
+    assert_eq!(failed.revision, before.revision + 1);
+    assert_eq!(failed.checked_revision, Some(failed.revision));
+    assert_eq!(failed.full_checked_at, None);
+    assert_eq!(failed.checked_at, Some(at(3)));
+    let mut active_now = active(&failed);
+    active_now.sort_by(|one, other| (one.0.as_str(), &one.1).cmp(&(other.0.as_str(), &other.1)));
+    assert_eq!(
+        active_now,
+        vec![
+            (FieldFinding::LabelsConflict, None),
+            (FieldFinding::OptionMissing, Some("L".to_owned())),
+            (FieldFinding::OptionRenamed, Some("L".to_owned())),
+            (FieldFinding::OptionUnmapped, Some("Large".to_owned())),
+        ]
+    );
+    // The nameless entry cleared: the full listing replaces it.
+    assert!(
+        failed
+            .drift
+            .iter()
+            .any(|entry| entry.is_nameless() && !entry.is_active()),
+        "{:?}",
+        failed.drift
+    );
+    // The id recorded under the missing name is kept beside the listed ones.
+    assert_eq!(failed.options.get("L"), Some(&id_of("L")));
+    assert_eq!(failed.options.get("Large"), Some(&id_of("L")));
+
+    // A second check after the rename finds the same three, and clears none.
+    let again = operator_findings(&map(), Some(&listed), Some(&failed));
+    assert_eq!(again, findings);
+    let second = fail_check(&failed, &again, ids(&listed), at(4));
+    assert_eq!(second.drift, failed.drift);
+    assert_eq!(second.checked_revision, Some(second.revision));
+
+    // An observation read before the check records nothing.
+    let late = evaluate(
+        &failed,
+        &map(),
+        &read(9, Err(FieldError::Field(FieldFinding::FieldMissing))),
+        before.revision,
+        at(5),
+        None,
+    );
+    assert!(!late.records);
+    assert_eq!(late.row, failed);
+
+    // A passing check after it clears every mapping finding and sets ok.
+    let passed = pass_check(&second, ids(&listing(&[], &[])), at(6));
+    assert_eq!(passed.state, MapState::Ok);
+    assert_eq!(active(&passed), vec![(FieldFinding::LabelsConflict, None)]);
+}
+
+#[test]
+fn a_failing_check_revives_a_cleared_finding_and_keeps_full_checked_at() {
+    let passed = pass_check(&row(), Default::default(), at(1));
+    let missing = [found(FieldFinding::FieldMissing, None)];
+    let failed = fail_check(&passed, &missing, Default::default(), at(2));
+    assert_eq!(failed.full_checked_at, Some(at(1)));
+    assert_eq!(active(&failed), vec![(FieldFinding::FieldMissing, None)]);
+    let back = fail_check(
+        &pass_check(&failed, Default::default(), at(3)),
+        &missing,
+        Default::default(),
+        at(4),
+    );
+    let entries: Vec<_> = back
+        .drift
+        .iter()
+        .filter(|entry| entry.finding == FieldFinding::FieldMissing)
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].is_active());
+    assert_eq!(entries[0].opened_at, at(4));
+    assert_eq!(entries[0].reported_at, at(2));
+    assert_eq!(entries[0].since_revision, back.revision);
 }
 
 /// Whether `line` names `word` as a whole identifier.

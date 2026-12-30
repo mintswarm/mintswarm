@@ -181,6 +181,12 @@
 //! mints, prints `N URL` and exits 0 for filed or 3 for found. It is checked by `rust-test`
 //! rather than a self-test.
 //!
+//! [`decision`] has no Python counterpart: `decision file`, `cite`, `reword`, `revoke` and `list`
+//! file and change Decision issues on the project's decision tracker as the bee, over the same
+//! filing, the field writes and field ids of [`field_ids`], and an issue text update, with the
+//! kind, the decision state's mapping and the component labels read at a base commit. It reads
+//! `MSW_TOKEN`, never mints, and is checked by `rust-test` rather than a self-test.
+//!
 //! [`job_agent`] has no Python counterpart: run by the dogfood session, it binds a stage of a job
 //! on the runner daemon over the job tools socket and writes the git-ignored per-job agent
 //! `.claude/agents/msw-job-<job>--<step>.md`, the stage's agent with the job MCP's tools and its
@@ -197,7 +203,7 @@
 //! directory as its checkout. The worker tools require it: msw-vcs, plan-floor,
 //! decomposition-floor, plan-decision, pr-labels, cla, gate-select, gate-launch, glossary, gate-paths,
 //! run-gates, commit, report-gates, keep-round, job-inputs, new-packages, landing-facts,
-//! landing-floor, landing-decision, pr, push, field, issue, ship, address, ancestor-decisions, render-agents, job-agent,
+//! landing-floor, landing-decision, pr, push, field, issue, decision, ship, address, ancestor-decisions, render-agents, job-agent,
 //! intake-trust, readiness and guideline-pack. The path-only tools, which open no checkout and resolve their path operands
 //! against the current directory, refuse it: save-output, artefact, artefact-name, approval-record, size,
 //! frontmatter, check, template, prefetch, screen, metrics and wall-clock. corpus, fact and related decide per subcommand:
@@ -220,6 +226,7 @@ pub mod cla;
 pub mod commit;
 pub(crate) mod composite;
 pub mod corpus;
+pub mod decision;
 pub mod decomposition_floor;
 pub mod dependencies;
 pub mod fact;

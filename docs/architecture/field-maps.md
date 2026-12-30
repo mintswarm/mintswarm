@@ -4,12 +4,12 @@ The plane keeps a drift state for each field role of each tracker of a project. 
 
 ## Where it lives
 
-- [`crates/core/src/field_maps.rs`](../../crates/core/src/field_maps.rs): the model, the pure evaluator `evaluate`, `pass_check`, `covering` and `scope_of`, the canonical entry and its sha256, `PinnedLocations`, `resolve`, the wrappers `read_role`, `read_role_observed` and `observe_write`, `read_resolved_observed`, which reads under a mapping the caller resolved once and gives the `FieldRead` the tracker answered, and the `OperatorWarnings` sink with `TracingWarnings`.
+- [`crates/core/src/field_maps.rs`](../../crates/core/src/field_maps.rs): the model, the pure evaluator `evaluate`, `pass_check`, `covering` and `scope_of`, the operator check's `operator_findings` and `fail_check`, the canonical entry and its sha256, `PinnedLocations`, `resolve` and `resolve_head`, which resolves any role at the head of the settings location, the wrappers `read_role`, `read_role_observed` and `observe_write`, `read_resolved_observed`, which reads under a mapping the caller resolved once and gives the `FieldRead` the tracker answered, and the `OperatorWarnings` sink with `TracingWarnings`.
 - [`crates/core/src/field_maps/postgres.rs`](../../crates/core/src/field_maps/postgres.rs): `PgFieldMaps`, the store in Postgres, with every SQL text it sends in `field_maps/sql.rs`.
 - The table comes from the migration `crates/core/migrations/mintswarm/migrations/20261204153634_field_maps.up.sql`.
 - [`crates/core/tests/field_maps.rs`](../../crates/core/tests/field_maps.rs): the evaluator's tests; [`crates/core/tests/field_maps_pg.rs`](../../crates/core/tests/field_maps_pg.rs): the Postgres tests, and [`crates/core/src/field_maps/postgres/unanswered_test.rs`](../../crates/core/src/field_maps/postgres/unanswered_test.rs) those of the answer limit and of the transactions that roll back.
 
-Priority's reads ([#323](https://github.com/mintswarm/mintswarm/issues/323)) are a live consumer: each pass of the `priority_read` job resolves the `priority` role once and reads every due issue through `read_resolved_observed`, so all of them are checked and recorded under one sha256, and stores the `FieldRead` each read gave so a changed mapping re-resolves it with no tracker request ([Priority reads](job-queue.md#priority-reads)). The size writes and read-back ([#314](https://github.com/mintswarm/mintswarm/issues/314)) and the admission reads are planned consumers. The operator's admin commands, `project fields setup`, `check` and `status` ([#313](https://github.com/mintswarm/mintswarm/issues/313)), are planned; `PgFieldMaps::check_passed` is the state they set.
+Priority's reads ([#323](https://github.com/mintswarm/mintswarm/issues/323)) are a live consumer: each pass of the `priority_read` job resolves the `priority` role once and reads every due issue through `read_resolved_observed`, so all of them are checked and recorded under one sha256, and stores the `FieldRead` each read gave so a changed mapping re-resolves it with no tracker request ([Priority reads](job-queue.md#priority-reads)). The size writes and read-back ([#314](https://github.com/mintswarm/mintswarm/issues/314)) and the admission reads are planned consumers. The operator's admin commands, `project fields setup`, `check` and `status` ([#313](https://github.com/mintswarm/mintswarm/issues/313), [the server's README](../../crates/server/README.md#a-trackers-issue-fields-and-field-roles-project-fields)), are a consumer too: `check` lists each field role's options with the operator's token and records the result, `PgFieldMaps::check_passed` for a pass and `PgFieldMaps::check_failed` for findings, and `status` prints the rows.
 
 ## The table
 
@@ -23,7 +23,7 @@ One `field_maps` row per (`project_id`, `tracker_key`, `role`):
 - `state`: `unverified`, `ok` or `drifted`;
 - `checked_at`: when a read or write last checked the role; `full_checked_at`: when an operator check last passed;
 - `revision`: raised on every change of `drift`, `state`, `options` or the config columns, never by a `checked_at` stamp alone;
-- `checked_revision`: the revision the last passing operator check wrote, null before any.
+- `checked_revision`: the revision the last operator check wrote, passing or failing, null before any.
 
 The only foreign key is to `projects`, `ON DELETE CASCADE`. Reconcile replaces a `project_trackers` row whenever it changes ([projects.md](projects.md)), so a reference to it would wipe the state, and arm its reports again, on an unrelated change. The rows of a tracker key removed from a project stay, never read again, until the project goes.
 
@@ -82,7 +82,7 @@ The current adapters return a value the map does not name as `Err(OptionUnmapped
 
 ## Findings and fallback
 
-A finding is reported once per `config_sha256`: one `field_map_drift` event in the [job log](job-log.md#subjects), with the job that read or wrote as its subject and a body naming the tracker key, role, finding, option, issue and `config_sha256`, and one operator warning through the `OperatorWarnings` sink, which in the plane is a warning in [the plane's log](metrics.md#the-planes-log), after the commit. No tracker issue or comment is written about drift.
+A passive check's finding is reported once per `config_sha256`: one `field_map_drift` event in the [job log](job-log.md#subjects), with the job that read or wrote as its subject and a body naming the tracker key, role, finding, option, issue and `config_sha256`, and one operator warning through the `OperatorWarnings` sink, which in the plane is a warning in [the plane's log](metrics.md#the-planes-log), after the commit. No tracker issue or comment is written about drift. An operator check's findings go to the command's output, with no `field_map_drift` event and no operator warning.
 
 A mapping finding is identified by its finding and option; `labels_conflict` by its issue. Each `drift` entry holds `finding`, `option`, `issue`, `issues`, `since_revision`, `reported_at`, `opened_at` and `cleared_at`, its times in whole microseconds since the Unix epoch. `reported_at` is when the entry was first reported, and `opened_at` when it was added or last came back; an entry stored without `opened_at` reads as opened at its `reported_at`. A cleared entry stays listed, with `cleared_at`, as the marker that it was reported; when its finding comes back under the same sha256 it is revived silently, with a new `since_revision` and a new `opened_at`. `drift` is so bounded by the (finding, option) pairs and the conflicting issues, and resets with the sha256.
 
@@ -98,9 +98,9 @@ The scope a finding puts in fallback, where the consumer uses the map's default 
 | `write_rejected`, `option_missing` | that option, for writes |
 | `labels_conflict` | that issue |
 
-The nameless `option_unmapped` lists each issue it holds a fallback for, with the revision it was added at. An issue leaves the list when it next reads cleanly, and the entry clears when the list empties, on a passing operator check, or on a config change. `PgFieldMaps::scope` gives the scope that covers a read of an option on an issue.
+The nameless `option_unmapped` lists each issue it holds a fallback for, with the revision it was added at. An issue leaves the list when it next reads cleanly, and the entry clears when the list empties, on any operator check, passing or failing, or on a config change. `PgFieldMaps::scope` gives the scope that covers a read of an option on an issue.
 
-`state` is `drifted` while any mapping finding is active, and returns to `unverified` when the last one clears; only a passing operator check sets `ok`. `labels_conflict` never changes `state`.
+`state` is `drifted` while any mapping finding is active, and returns to `unverified` when the last one clears; only a passing operator check sets `ok`, and a failing one sets `drifted` and `checked_revision`. `labels_conflict` never changes `state`.
 
 ## Clearing
 
@@ -108,6 +108,7 @@ The nameless `option_unmapped` lists each issue it holds a fallback for, with th
 - A successful read or write of an option clears that option's findings.
 - An issue that reads cleanly leaves the nameless entries and clears its `labels_conflict`.
 - A passing operator check clears every mapping finding, sets `ok`, `full_checked_at` and `options`, and sets `checked_revision` to the raised revision; a config change resets the row.
+- A failing operator check, `PgFieldMaps::check_failed`, records its findings, adding them or reviving them with a new `since_revision`, and clears every active mapping finding they do not hold, nameless entries included, since a full listing replaces what passive reads could not name; `labels_conflict` stays. It writes the listed names' ids to `options` and keeps the recorded id of every mapped name the listing misses, so a rename found once is found again by the next check. It sets `drifted`, raises the revision, sets `checked_revision` to it and `checked_at`, and leaves `full_checked_at` alone.
 
 Two rules order an observation against newer state. `read_role` and `observe_write` read the row's revision once, without a lock, before they call the tracker, and the observation is judged against that revision read:
 
@@ -118,11 +119,11 @@ Two rules order an observation against newer state. `read_role` and `observe_wri
 
 - A clean observation, one that changes nothing but `checked_at`, takes one transaction with one conditional update that stamps `checked_at` only while `revision` and `config_sha256` are those read, and leaves `revision` alone, so concurrent clean reads do not defeat each other. When it matches nothing, a locked write has happened since the read, and the observation records nothing more.
 - Any other observation takes one READ COMMITTED transaction: it sets the lock wait, reads `statement_timestamp()` once, locks the row `FOR UPDATE`, records nothing under another sha256 or for a revision read below `checked_revision`, evaluates against the locked row, updates it when anything changed, and appends its events last, as the job log's [`append_in` contract](job-log.md#the-append_in-contract) asks.
-- `track_config` and `check_passed` are short transactions of their own.
+- `track_config`, `check_passed` and `check_failed` are short transactions of their own.
 
-A transaction that writes nothing to keep rolls back and returns its connection to the pool: the locked path when the row is gone, under another sha256, or the observation records or changes nothing; a conditional update that matched nothing; a `track_config` that wrote nothing; and a `check_passed` that finds the row gone or under another sha256.
+A transaction that writes nothing to keep rolls back and returns its connection to the pool: the locked path when the row is gone, under another sha256, or the observation records or changes nothing; a conditional update that matched nothing; a `track_config` that wrote nothing; and a `check_passed` or `check_failed` that finds the row gone or under another sha256.
 
-Every write runs in a [`LimitedTx`](job-queue.md#the-postgres-store), which sets the transaction's `lock_timeout` to `FIELD_MAPS_LOCK_WAIT`, one second unless `PgFieldMaps::with_lock_wait` sets another, which in the locked path also bounds the job log's head lock. A timeout is a recording failure, `PgFieldMapsError::Lock` from `check_passed` and `track_config`.
+Every write runs in a [`LimitedTx`](job-queue.md#the-postgres-store), which sets the transaction's `lock_timeout` to `FIELD_MAPS_LOCK_WAIT`, one second unless `PgFieldMaps::with_lock_wait` sets another, which in the locked path also bounds the job log's head lock. A timeout is a recording failure, `PgFieldMapsError::Lock` from `check_passed`, `check_failed` and `track_config`.
 
 Each answer, of a statement and of the commit, is waited for no longer than the lock wait and the queue's [answer margin](job-queue.md#the-postgres-store), 21 s by default, where a silent server once kept the call waiting for ever. A missing answer is `PgFieldMapsError::Unanswered`, and the connection is closed. A commit that got no answer may have happened (`PgFieldMapsError::may_have_committed()`): an observation whose commit got none gives `Recorded::Unconfirmed`, with no finding reported and no operator warning raised, since what it wrote may be recorded or not: on the locked path the row change and its `field_map_drift` events, on the clean path the `checked_at` stamp. It is not a failure that recorded nothing. The only clock is Postgres's `statement_timestamp()`; the times a locked transaction stores, `config_at` aside, are its one reading bound back as a parameter.
 
@@ -136,4 +137,4 @@ Each answer, of a statement and of the commit, is waited for no longer than the 
 
 A recording failure gives the reading evaluated against the unlocked row. Both failures are warnings in [the plane's log](metrics.md#the-planes-log) and record nothing. A read of the row waits no longer than the answer limit above, 21 s by default, before it is a recording failure; an observation whose commit got no answer gives the same reading as `Recorded::Unconfirmed`, with a warning of its own that it may be recorded. Nothing is written to the tracker when the mapping cannot be resolved.
 
-The plane never lists a field's options: no plane code names the `FieldCatalogue` trait, `field_options` or `label_options`, or imports `mintswarm_domain::field::*`, and a scan in each crate's own tests checks it: `crates/core/tests/field_maps.rs` over `crates/core/src`, and `crates/server/tests/field_catalogue.rs` over `crates/server/src`. Resolving a field's id by its name stays in the tracker adapter.
+Only the operator's admin commands, in `crates/server/src/project_fields`, list a field's options. No other plane code names the `FieldCatalogue` trait, `field_options` or `label_options`, or imports `mintswarm_domain::field::*`, and a scan in each crate's own tests checks it: `crates/core/tests/field_maps.rs` over `crates/core/src`, and `crates/server/tests/field_catalogue.rs` over `crates/server/src`, which exempts that module only. Resolving a field's id by its name stays in the tracker adapter.

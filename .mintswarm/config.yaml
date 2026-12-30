@@ -11,14 +11,16 @@ tracker:
     implementation: { issue_type: Task }
     goal:           { issue_type: Goal }   # optional, not work
     idea:           { issue_type: Idea }   # optional, not work
+    decision:       { issue_type: Decision } # optional, not work
   components:
     source: labels                   # labels (per repository) | field (account-wide select or free text)
     label: "component:{name}"        # an issue carries one or more, one label per component
-  # state, plan_verdict, decomp_verdict and short_title are read from the base ref, never the
-  # worktree: all four by .mintswarm/dogfood/github/msw-state.py, and state and short_title also
-  # by mintswarm-runner tool field. Fields are named, never given by id: both resolve the ids per
-  # account, and only msw-state.py writes them to its cache outside the repository, which tool
-  # field only reads (see "Field ids" in .mintswarm/dogfood/github/README.md).
+  # state, plan_verdict, decomp_verdict, short_title and decision are read from the base ref,
+  # never the worktree: all five by .mintswarm/dogfood/github/msw-state.py, state and short_title
+  # also by mintswarm-runner tool field, and decision also by mintswarm-runner tool decision.
+  # Fields are named, never given by id: they resolve the ids per account, and only msw-state.py
+  # writes them to its cache outside the repository, which the runner's tools only read (see
+  # "Field ids" in .mintswarm/dogfood/github/README.md).
   state:
     source: field                    # field (organisation issue field, single select) | labels
     field: msw-state                 # field mode only
@@ -58,6 +60,11 @@ tracker:
     source: field                    # field (organisation issue field, free text) | labels
     field: msw-short-title           # field mode only
     label: "msw-short-title:{option}" # labels mode: at most one per issue
+  decision:                          # a Decision issue's state; the field is the source of truth, the close reason mirrors it
+    source: field                    # field (organisation issue field, single select) | labels
+    field: msw-decision              # field mode only
+    label: "msw-decision:{option}"   # labels mode: exactly one per Decision
+    options: [standing, superseded, revoked]   # each state exactly once
   # Field mappings per role (size and priority here); each role fixes its read point in code (size: the job's pinned base; priority: the settings head).
   # A field is named, never given by id: its id is resolved from the name and cached, never written here.
   fields:

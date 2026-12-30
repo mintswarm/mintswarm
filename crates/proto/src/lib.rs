@@ -561,6 +561,39 @@ pub mod test_fixtures {
     use serde_json::Value;
 
     use crate::frontmatter::{Frontmatter, FrontmatterError};
+    use crate::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
+    use crate::opentelemetry::proto::metrics::v1::{
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
+    };
+
+    /// A metrics export request of one resource, one scope and one gauge, `mintswarm.test`,
+    /// with one data point per time in `points`, in nanoseconds since the Unix epoch, each
+    /// valued by its place. Other crates' tests build a `Telemetry` from it without naming an
+    /// OTLP type.
+    pub fn metrics_export(points: &[u64]) -> ExportMetricsServiceRequest {
+        let data_points = points
+            .iter()
+            .zip(0_i64..)
+            .map(|(time, place)| NumberDataPoint {
+                time_unix_nano: *time,
+                value: Some(number_data_point::Value::AsInt(place)),
+                ..NumberDataPoint::default()
+            })
+            .collect();
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "mintswarm.test".to_owned(),
+                        data: Some(metric::Data::Gauge(Gauge { data_points })),
+                        ..Metric::default()
+                    }],
+                    ..ScopeMetrics::default()
+                }],
+                ..ResourceMetrics::default()
+            }],
+        }
+    }
 
     /// Reads `value` as a `kind` frontmatter whose data keys are the fixture message `message`
     /// with its rules, as [`Frontmatter::from_value`] reads a kind's own data message; an unknown
