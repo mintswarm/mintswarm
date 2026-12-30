@@ -30,6 +30,7 @@ use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
+use mintswarm_core::facts::plane::plane_origin;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::item_dag::sweep::sweep_key;
 use mintswarm_core::migrations;
@@ -386,6 +387,7 @@ impl World {
             tables: self.tables.clone(),
             relay: self.relay.clone(),
             sink: self.sink(),
+            origin: plane_origin("0190a9b8-0000-7000-8000-000000000001", "plane-host"),
             priority,
         };
         let reports = collect(&self.reports);

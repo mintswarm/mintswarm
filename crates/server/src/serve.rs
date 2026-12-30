@@ -177,6 +177,7 @@ use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::ext::SecretEntry;
 use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _, SecretStoreError};
+use mintswarm_core::facts::plane::plane_origin;
 use mintswarm_core::facts::{FactsServiceImpl, PgFacts};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
@@ -232,6 +233,7 @@ use mintswarm_proto::facts::v1::facts_service_server::FactsServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AffinityGraces, AssignSettings, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::otlp::Origin;
 use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_transcode::{AllowedOrigin, Transcoder};
 use serde::Serialize;
@@ -1193,6 +1195,14 @@ impl Drop for DevelopmentTask {
         self.stop.send_replace(true);
         self.task.abort();
     }
+}
+
+/// The machine's host name, its `uname` node name: the `host.name` of the facts the plane writes.
+fn host_name() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// How long [`run`] gives the running totals' task to make its stop flush once its stop signal
@@ -2934,6 +2944,9 @@ pub struct StateSyncSetup {
     /// The reads the sweep lists the code repositories' pull requests with, the same as
     /// [`ReconcileSetup::reads`]; `None` without the keeper App.
     pub reads: Option<Arc<GitHubReconcileReads<TokenClient>>>,
+    /// The plane process as the writer of the facts state-sync's evaluators build: the
+    /// instance's running totals' `service.instance.id` and the machine's host name.
+    pub origin: Origin,
 }
 
 /// What the plane executor's handlers need beside the job queue and its settings: the status
@@ -3241,6 +3254,7 @@ fn start_state_sync(
             tables: setup.tables,
             relay: setup.relay,
             sink,
+            origin: setup.origin,
             priority,
         };
         let report = Arc::clone(report);
@@ -3735,6 +3749,7 @@ async fn serve_plane(
         self_logins,
         api_base: config.github.api.clone(),
         reads: reads.clone(),
+        origin: plane_origin(totals.id().to_string(), host_name()),
     };
     let pins = PinSetup {
         host: keeper.map(|keeper| {
@@ -4974,6 +4989,7 @@ projects:
             self_logins: Vec::new(),
             api_base: "https://api.invalid".to_owned(),
             reads: None,
+            origin: mintswarm_core::facts::plane::plane_origin("i", "h"),
         };
         let mut handlers = super::Handlers::new();
         let report = Arc::new(|_: &Report| {});
