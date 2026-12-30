@@ -40,11 +40,12 @@
 //! permission answers, served over the reply and item rules stores' locked writes.
 //! [`warnings`] reads the
 //! open warnings, the field drift and GitHub outages the Control API lists.
-//! [`action_endpoints`] is the action endpoint table: for each `ActionKind`, the `permissions()`
-//! function its endpoint needs, the least role it is offered to, whether the endpoint accepts a
-//! user token (R11), and whether a person is ever offered it. [`availability`] decides each
-//! action's availability for a caller on an item or pull request, with its fallback URLs,
-//! CODEOWNERS ownership at accepted states, the envoy's grants cache and the per-request loader.
+//! [`action_endpoints`] is the action endpoint table: for each `ActionKind` of §12, the
+//! `permissions()` function its endpoint needs, the least role it is offered to, whether the
+//! endpoint accepts a user token (R11), and whether a person is ever offered it.
+//! [`availability`] decides each action's availability for a caller on an item or pull request,
+//! with its fallback URLs, CODEOWNERS ownership at accepted states, the envoy's grants cache and
+//! the per-request loader.
 //! [`user_writes`] makes the GitHub writes a person starts with their user token, keeping a user
 //! action record of each, and [`echo_links`] links each webhook echo of those writes to its
 //! record before ingest appends it.

@@ -26,10 +26,12 @@ use mintswarm_proto::auth::v1::auth_service_server::AuthService;
 use mintswarm_proto::auth::v1::begin_login_response::Start;
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::{
-    BeginLinkRequest, BeginLoginRequest, ClientKind, CompleteLinkRequest, CompleteLoginRequest,
-    GetLinkRequest, GetSessionRequest, ListProvidersRequest, ListSessionsRequest, LogoutRequest,
-    LoopbackRedirect, PollDeviceLinkRequest, PollDeviceLoginRequest, ProviderKind as WireKind,
-    RevokeSessionRequest, SessionGrant, UnlinkRequest,
+    AcceptOwnersRequest, ActionKind, BeginFreshSignInRequest, BeginHostConfirmRequest,
+    BeginLinkRequest, BeginLoginRequest, ClientKind, CompleteFreshSignInRequest,
+    CompleteLinkRequest, CompleteLoginRequest, GetAcceptedStateRequest, GetLinkRequest,
+    GetSessionRequest, ListProvidersRequest, ListSessionsRequest, LogoutRequest, LoopbackRedirect,
+    PollDeviceLinkRequest, PollDeviceLoginRequest, PollFreshSignInRequest,
+    ProviderKind as WireKind, RevokeSessionRequest, SessionGrant, UnlinkRequest,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types;
@@ -376,6 +378,74 @@ async fn every_guarded_rpc_without_a_session_is_unauthenticated() {
     }
 }
 
+/// Every administration RPC's result for a default request, with the session `token` or
+/// none.
+async fn every_administration_rpc(service: &AuthServiceImpl, token: Option<&str>) -> Vec<Status> {
+    fn request<T>(message: T, token: Option<&str>) -> Request<T> {
+        match token {
+            Some(token) => with_bearer(message, token),
+            None => Request::new(message),
+        }
+    }
+    let mut results = Vec::new();
+    let mut push = |result: Result<(), Status>| {
+        results.push(result.expect_err("the RPC is refused"));
+    };
+    push(
+        service
+            .begin_fresh_sign_in(request(BeginFreshSignInRequest::default(), token))
+            .await
+            .map(drop),
+    );
+    push(
+        service
+            .poll_fresh_sign_in(request(PollFreshSignInRequest::default(), token))
+            .await
+            .map(drop),
+    );
+    push(
+        service
+            .complete_fresh_sign_in(request(CompleteFreshSignInRequest::default(), token))
+            .await
+            .map(drop),
+    );
+    push(
+        service
+            .begin_host_confirm(request(BeginHostConfirmRequest::default(), token))
+            .await
+            .map(drop),
+    );
+    push(
+        service
+            .get_accepted_state(request(GetAcceptedStateRequest::default(), token))
+            .await
+            .map(drop),
+    );
+    push(
+        service
+            .accept_owners(request(AcceptOwnersRequest::default(), token))
+            .await
+            .map(drop),
+    );
+    results
+}
+
+#[tokio::test]
+async fn the_administration_rpcs_answer_unimplemented() {
+    let world = setup().await;
+    world
+        .store_token("ci", TOKEN, CI_TOKEN, t0() + 90 * DAY)
+        .await;
+    let token = session_token(&world.login(TOKEN, CI_TOKEN, "laptop").await.unwrap());
+    for session in [None, Some(token.as_str())] {
+        let results = every_administration_rpc(&world.service, session).await;
+        assert_eq!(results.len(), 6);
+        for status in results {
+            assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_token_provider_session_cannot_begin_a_link() {
     let world = setup().await;
@@ -600,6 +670,13 @@ async fn a_token_login_returns_its_session_once_with_its_limits() {
     let session = world.get_session(&token).await.unwrap();
     assert!(!session.interactive);
     assert!(session.current);
+    let window = session
+        .admin_window
+        .as_ref()
+        .expect("the admin window is set");
+    assert!(!window.open, "the admin window is closed");
+    assert_eq!(window.purpose, ActionKind::Unspecified as i32);
+    assert_eq!(window.closes_at, None);
     let listed = world
         .service
         .list_sessions(with_bearer(ListSessionsRequest {}, &token))

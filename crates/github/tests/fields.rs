@@ -1,5 +1,6 @@
 //! Field and label reads and writes, and the field catalogue, against a scripted local server
-//! answering with hand-written fixtures in the shape of GitHub's issue-fields API.
+//! answering with hand-written fixtures in the shape of GitHub's issue-fields API and of its
+//! GraphQL `repository.issueFields`.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -30,6 +31,16 @@ const EFFORT_ID: Option<u64> = Some(101);
 const PRIORITY_ID: Option<u64> = Some(202);
 /// The organisation's issue fields, as the catalogue lists them to resolve an id by name.
 const ORG_FIELDS: &str = r#"[{"id":202,"name":"Priority"},{"id":101,"name":"Effort"}]"#;
+/// The repository's issue fields as GraphQL `repository.issueFields` gives them, built from
+/// GitHub's GraphQL schema as introspected on 2026-12-30 (`Repository.issueFields`,
+/// `IssueFieldsConnection`, `IssueFieldSingleSelect`, `IssueFieldText`,
+/// `IssueFieldSingleSelectOption`): a connection with `pageInfo` and `nodes` over the
+/// `IssueFields` union, each field's id in `fullDatabaseId` as a BigInt string, each option's in
+/// `databaseId`, and a node of an unasked type with its `__typename` alone.
+const REPO_FIELDS: &str = include_str!("fixtures/fields/repo-fields-graphql.json");
+/// The repository read refused, in the shape of the same schema's error reply.
+const REPO_REFUSED: &str = include_str!("fixtures/fields/repo-fields-forbidden.json");
+const GRAPHQL_PATH: &str = "/graphql";
 
 fn token() -> Token {
     Token::new(TOKEN.to_owned(), 0)
@@ -479,7 +490,7 @@ async fn a_limited_field_read_pauses_the_organisation_s_id_lookup() {
     let pass = client.pass(&token);
     let limited = pass.read_field(ISSUE, &size(), EFFORT_ID).await;
     assert!(limited.is_err(), "{limited:?}");
-    let error = pass.organisation_field_id("Effort").await.unwrap_err();
+    let error = pass.field_id("Effort").await.unwrap_err();
     assert!(unsent(&error), "{error}");
     assert_eq!(responder.requests().len(), 1);
 }
@@ -487,21 +498,156 @@ async fn a_limited_field_read_pauses_the_organisation_s_id_lookup() {
 #[tokio::test]
 async fn a_pass_finds_the_organisation_s_field_id_by_name() {
     let responder = Responder::start().await;
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, ORG_FIELDS);
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, ORG_FIELDS);
     let client = client(&responder);
     let token = token();
     let pass = client.pass(&token);
-    assert_eq!(pass.organisation_field_id("Effort").await, Ok(101));
+    assert_eq!(pass.field_id("Effort").await, Ok(101));
     assert_eq!(
-        pass.organisation_field_id("Missing").await,
+        pass.field_id("Missing").await,
         Err(FieldError::Field(FieldFinding::FieldMissing))
     );
     let requests = responder.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, GRAPHQL_PATH);
     assert_eq!(
-        requests[0].path,
+        requests[1].path,
         "/orgs/acme/issue-fields?per_page=100&page=1"
     );
+}
+
+#[tokio::test]
+async fn a_pass_resolves_a_field_id_through_the_repository() {
+    let responder = Responder::start().await;
+    responder.reply(200, REPO_FIELDS);
+    let client = client(&responder);
+    let token = token();
+    assert_eq!(client.pass(&token).field_id("Effort").await, Ok(101));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, GRAPHQL_PATH);
+    let sent = body(&requests[0]);
+    assert_eq!(sent["variables"]["owner"], "acme");
+    assert_eq!(sent["variables"]["repo"], "widgets");
+    let query = sent["query"].as_str().unwrap();
+    assert!(query.contains("issueFields"), "{query}");
+    for fragment in ["IssueFieldSingleSelect", "IssueFieldText"] {
+        let start = query.find(&format!("... on {fragment}")).unwrap();
+        let fields = &query[start..];
+        // The field's own selections, before its options' or the fragment's end.
+        let end = [fields.find("options"), fields.find('}')]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap();
+        let fields = &fields[..end];
+        assert!(fields.contains("fullDatabaseId"), "{fields}");
+        assert!(!fields.contains(" databaseId"), "{fields}");
+    }
+    assert!(!requests.iter().any(|r| r.path.starts_with("/orgs/")));
+}
+
+/// A repository reply with one `Effort` node whose `fullDatabaseId` is `id`.
+fn repo_effort(id: &serde_json::Value) -> String {
+    serde_json::json!({"data": {"repository": {"issueFields": {
+        "pageInfo": {"hasNextPage": false, "endCursor": null},
+        "nodes": [{"__typename": "IssueFieldSingleSelect", "fullDatabaseId": id, "name": "Effort",
+                   "options": []}],
+    }}}})
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_numeric_full_database_id_is_read_too() {
+    let responder = Responder::start().await;
+    responder.reply(200, repo_effort(&serde_json::json!(101)));
+    let client = client(&responder);
+    let token = token();
+    assert_eq!(client.pass(&token).field_id("Effort").await, Ok(101));
+    assert_eq!(responder.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unparsable_full_database_id_falls_back_to_the_organisation() {
+    let responder = Responder::start().await;
+    responder.reply(200, repo_effort(&serde_json::json!("x1")));
+    responder.reply(200, ORG_FIELDS);
+    let client = client(&responder);
+    let token = token();
+    assert_eq!(client.pass(&token).field_id("Effort").await, Ok(101));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].path.starts_with("/orgs/acme/issue-fields"));
+}
+
+#[tokio::test]
+async fn a_refused_repository_read_falls_back_to_the_organisation() {
+    let responder = Responder::start().await;
+    responder.reply(200, REPO_REFUSED);
+    responder.reply(200, ORG_FIELDS);
+    let client = client(&responder);
+    let token = token();
+    assert_eq!(client.pass(&token).field_id("Effort").await, Ok(101));
+    let requests = responder.requests();
+    assert_eq!(requests[0].path, GRAPHQL_PATH);
+    assert_eq!(
+        requests[1].path,
+        "/orgs/acme/issue-fields?per_page=100&page=1"
+    );
+}
+
+#[tokio::test]
+async fn the_repository_s_second_page_is_read() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        serde_json::json!({"data": {"repository": {"issueFields": {
+            "pageInfo": {"hasNextPage": true, "endCursor": "Y3Vyc29yOjE="},
+            "nodes": [{"__typename": "IssueFieldSingleSelect", "fullDatabaseId": "202",
+                       "name": "Priority", "options": []}],
+        }}}})
+        .to_string(),
+    );
+    responder.reply(200, REPO_FIELDS);
+    let client = client(&responder);
+    let token = token();
+    assert_eq!(client.pass(&token).field_id("Effort").await, Ok(101));
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        body(&requests[0])["variables"]["after"],
+        serde_json::Value::Null
+    );
+    assert_eq!(body(&requests[1])["variables"]["after"], "Y3Vyc29yOjE=");
+}
+
+#[tokio::test]
+async fn a_user_account_with_neither_source_gives_field_missing() {
+    let responder = Responder::start().await;
+    responder.reply(200, REPO_REFUSED);
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    let client = client(&responder);
+    let token = token();
+    let error = client.pass(&token).field_id("Effort").await.unwrap_err();
+    assert_eq!(error, FieldError::Field(FieldFinding::FieldMissing));
+    assert!(error.should_resolve_again());
+}
+
+#[tokio::test]
+async fn a_failed_repository_read_stops_resolution() {
+    let responder = Responder::start().await;
+    responder.reply(502, "");
+    responder.reply(200, ORG_FIELDS);
+    let client = client(&responder);
+    let token = token();
+    let error = client.pass(&token).field_id("Effort").await.unwrap_err();
+    assert!(matches!(error, FieldError::Exhausted(_)), "{error}");
+    assert_eq!(responder.requests().len(), 1);
 }
 
 #[tokio::test]
@@ -762,7 +908,9 @@ async fn a_label_removal_on_a_missing_issue_is_refused() {
 #[tokio::test]
 async fn catalogue_sends_its_token_and_lists_every_option() {
     let responder = Responder::start().await;
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, ORG_FIELDS);
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, ORG_FIELD);
     let catalogue = catalogue(&responder);
     let options = catalogue.options(&size()).await.unwrap();
@@ -777,13 +925,43 @@ async fn catalogue_sends_its_token_and_lists_every_option() {
         ]
     );
     let requests = responder.requests();
-    assert_eq!(requests.len(), 2);
-    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert_eq!(requests.len(), 4);
+    let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["POST", "GET", "POST", "GET"]);
+    assert_eq!(requests[0].path, GRAPHQL_PATH);
     assert_eq!(
-        requests[0].path,
+        requests[1].path,
         "/orgs/acme/issue-fields?per_page=100&page=1"
     );
-    assert_eq!(requests[1].path, "/orgs/acme/issue-fields/101");
+    assert_eq!(requests[2].path, GRAPHQL_PATH);
+    assert_eq!(requests[3].path, "/orgs/acme/issue-fields/101");
+    assert_token_only_in_authorization(&requests);
+}
+
+#[tokio::test]
+async fn the_catalogue_lists_options_through_the_repository() {
+    let responder = Responder::start().await;
+    responder.reply(200, REPO_FIELDS);
+    responder.reply(200, REPO_FIELDS);
+    let catalogue = catalogue(&responder);
+    let options = catalogue.options(&size()).await.unwrap();
+    assert_eq!(
+        options,
+        vec![
+            value(Some(101), Some(1001), "XS"),
+            value(Some(101), Some(1002), "S"),
+            value(Some(101), Some(1003), "M"),
+            value(Some(101), Some(1004), "L"),
+            value(Some(101), Some(1005), "Huge"),
+        ]
+    );
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.method == "POST" && r.path == GRAPHQL_PATH)
+    );
     assert_token_only_in_authorization(&requests);
 }
 
@@ -822,7 +1000,9 @@ async fn invalid_repository_names_are_refused() {
 #[tokio::test]
 async fn catalogue_reads_a_missing_field_as_field_missing() {
     let responder = Responder::start().await;
+    responder.reply(200, REPO_REFUSED);
     responder.reply(404, r#"{"message":"Not Found"}"#);
+    responder.reply(200, REPO_REFUSED);
     responder.reply(502, "");
     let catalogue = catalogue(&responder);
     let error = catalogue.field_options(101).await.unwrap_err();
@@ -835,7 +1015,9 @@ async fn catalogue_reads_a_missing_field_as_field_missing() {
 #[tokio::test]
 async fn catalogue_resolves_a_field_id_by_name() {
     let responder = Responder::start().await;
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, ORG_FIELDS);
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, ORG_FIELDS);
     responder.reply(502, "");
     let catalogue = catalogue(&responder);
@@ -845,7 +1027,10 @@ async fn catalogue_resolves_a_field_id_by_name() {
     assert!(error.should_resolve_again());
     let error = catalogue.field_id("Effort").await.unwrap_err();
     assert!(matches!(error, FieldError::Exhausted(_)), "{error}");
-    assert_token_only_in_authorization(&responder.requests());
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[4].path, GRAPHQL_PATH);
+    assert_token_only_in_authorization(&requests);
 }
 
 #[tokio::test]

@@ -12,7 +12,8 @@
 //!
 //! A field write's client is made
 //! [`with_user_refusals`](mintswarm_github::FieldClient::with_user_refusals): it knows no field
-//! id, so it reads the issue's field values, and maybe the organisation's fields, before it
+//! id, so it reads the issue's field values, and maybe the repository's and then the
+//! organisation's issue fields, before it
 //! writes, and every reply of those reads and of the write is classified in the user-refusal
 //! mode. The id is resolved as the installation's tracker resolves one it does not hold, and is
 //! not kept.

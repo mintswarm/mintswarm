@@ -40,9 +40,9 @@
 //!
 //! A field-mode role is configured by its name only (design §7, "Field ids"). The tracker keeps
 //! the ids it learned for the process, keyed by the field's name, and resolves an id it does not
-//! hold in this order: from the issue's own `issue-field-values`, when they show the field, and
-//! then from the organisation's field list. When that list is refused or does not name the field,
-//! the call is deferred: it logs the operator's step and returns `field_missing`, and nothing is
+//! hold in this order: from the issue's own `issue-field-values`, when they show the field, then
+//! from the repository's issue fields, and then from the organisation's field list. When neither
+//! the repository nor the organisation gives the field's id, the call is deferred: it logs the operator's step and returns `field_missing`, and nothing is
 //! written. An error for which [`FieldError::should_resolve_again`] holds makes the tracker forget
 //! the id it used, so the next call resolves it again.
 //!
@@ -490,8 +490,8 @@ impl<T: InstallationTokens> GitHubTracker<T> {
     }
 
     /// The id of the field named `name`: the stored one, else the one `issue`'s values show,
-    /// else the organisation's, read through the pass's client, so every field request shares one
-    /// pause after a rate limit. A refused or fruitless organisation read defers the call.
+    /// else the repository's or the organisation's, read through the pass's client, so every field
+    /// request shares one pause after a rate limit. When neither gives it, the call is deferred.
     async fn field_id(
         &self,
         pass: &FieldPass<'_>,
@@ -508,8 +508,8 @@ impl<T: InstallationTokens> GitHubTracker<T> {
 }
 
 /// The id of the field named `name`, read through `pass`: the one `issue`'s values show, else
-/// the organisation's. A refused or fruitless organisation read defers the call: it logs the
-/// operator's step and gives `field_missing`. It holds no id; a caller that keeps them learns the
+/// the repository's issue fields', else the organisation's. When neither the repository nor the
+/// organisation gives it, the call is deferred: it logs the operator's step and gives `field_missing`. It holds no id; a caller that keeps them learns the
 /// one it gives.
 pub(super) async fn resolve_field_id(
     pass: &FieldPass<'_>,
@@ -519,14 +519,15 @@ pub(super) async fn resolve_field_id(
     if let Some(id) = pass.issue_field_id(issue.clone(), name).await? {
         return Ok(id);
     }
-    match pass.organisation_field_id(name).await {
+    match pass.field_id(name).await {
         Ok(id) => Ok(id),
         Err(error @ FieldError::Field(FieldFinding::FieldMissing)) => {
             tracing::warn!(
                 field = name,
                 issue = issue.0,
-                "the field's id is not known and the organisation's field list does not \
-                 give it, so the issue is deferred and nothing is written: {FIELD_IDS_STEP}"
+                "the field's id is not known and neither the repository's issue fields nor \
+                 the organisation's field list give it, so the issue is deferred and nothing is \
+                 written: {FIELD_IDS_STEP}"
             );
             Err(error)
         }

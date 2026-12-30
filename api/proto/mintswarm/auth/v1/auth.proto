@@ -5,23 +5,30 @@ package mintswarm.auth.v1;
 import "google/api/annotations.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
+import "mintswarm/auth/v1/availability.proto";
 import "mintswarm/common/v1/secret.proto";
+import "mintswarm/watch/v1/github.proto";
 
-// Logging in to the control plane, its sessions, and the GitHub link
-// (design #634, §6 to §8 and §13), for the CLI and the console MCP over
-// gRPC.
+// Logging in to the control plane, its sessions, the GitHub link and the
+// plane's administration (design #634, §6 to §8, §10 and §13), for the CLI
+// and the console MCP over gRPC.
 //
 // Adding RPCs, fields or enum values is a minor change. A breaking change
 // gets a `v2/` package beside this one.
 //
-// Only these RPCs carry a `google.api.http` annotation (§13, S2):
-// `ListProviders`, `GetSession`, `ListSessions`, `RevokeSession`, `Unlink`
-// and `GetLink`. The others have none.
+// Only these nine RPCs carry a `google.api.http` annotation (§13, S2):
+// `ListProviders`, `GetSession`, `ListSessions`, `RevokeSession`, `Unlink`,
+// `GetLink`, `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners`. The
+// others have none.
 //
 // A session is presented as `authorization: Bearer <token>`. Every RPC except
 // `ListProviders` and the login RPCs (`BeginLogin`, `PollDeviceLogin` and
 // `CompleteLogin`) returns `UNAUTHENTICATED` for an unknown, expired, revoked
-// or no longer admitted session (§8.1). Every RPC returns `UNAVAILABLE` when
+// or no longer admitted session (§8.1). The six administration RPCs
+// (`BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn`,
+// `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners`) need a session
+// once they are built; until then the plane answers each with
+// `UNIMPLEMENTED`, before any session check. Every RPC returns `UNAVAILABLE` when
 // the server is shutting down or its database is unreachable, or when a login
 // provider's own service, such as GitHub, cannot be reached.
 service AuthService {
@@ -120,6 +127,78 @@ service AuthService {
   rpc GetLink(GetLinkRequest) returns (GetLinkResponse) {
     option (google.api.http) = {get: "/v1/auth/link"};
   }
+
+  // Starts a fresh sign-in for the calling session (§10.2, §13): a new
+  // authorisation by the same account, with the session's own provider or
+  // the github provider of its GitHub link, that opens the session's admin
+  // window and creates no session. A redirect to open in a browser, or a
+  // device challenge.
+  //
+  // Errors: `INVALID_ARGUMENT` for a provider that is neither the session's
+  // own nor the github provider of its link; `PERMISSION_DENIED` for a
+  // non-interactive session, such as a token provider's (§6);
+  // `FAILED_PRECONDITION` for a provider whose own settings refuse the
+  // sign-in. The plane answers `UNIMPLEMENTED` until it is built.
+  rpc BeginFreshSignIn(BeginFreshSignInRequest) returns (BeginFreshSignInResponse);
+
+  // Polls a device-flow fresh sign-in with its handle: pending, or the
+  // caller's session with its admin window open.
+  //
+  // Errors: `NOT_FOUND` for an unknown, expired or spent handle, or one
+  // another session began; `PERMISSION_DENIED` when the person denied the
+  // authorisation, or when another account authorised it. The plane answers
+  // `UNIMPLEMENTED` until it is built.
+  rpc PollFreshSignIn(PollFreshSignInRequest) returns (PollFreshSignInResponse);
+
+  // Completes a redirect fresh sign-in with its loopback redirect, returning
+  // the caller's session with its admin window open.
+  //
+  // Errors: `INVALID_ARGUMENT` for a provider that is neither the session's
+  // own nor the github provider of its link; `PERMISSION_DENIED` for refused
+  // credentials, or when another account authorised it. The plane answers
+  // `UNIMPLEMENTED` until it is built.
+  rpc CompleteFreshSignIn(CompleteFreshSignInRequest) returns (CompleteFreshSignInResponse);
+
+  // Starts a host confirmation for one purpose (§10.2, §13): a one-time
+  // code, which a person with access to the plane's host enters there to
+  // open the calling session's admin window for that purpose only.
+  //
+  // Errors: `INVALID_ARGUMENT` for an unspecified purpose;
+  // `PERMISSION_DENIED` for a non-interactive session. The plane answers
+  // `UNIMPLEMENTED` until it is built.
+  rpc BeginHostConfirm(BeginHostConfirmRequest) returns (BeginHostConfirmResponse) {
+    option (google.api.http) = {
+      post: "/v1/auth/host-confirmations"
+      body: "*"
+    };
+  }
+
+  // Returns a repository's accepted states (§10.1, §13): the ownership
+  // policy in force and, per branch, the accepted commit, its drift, the
+  // owners it gives, the pending change, the branch's rules and the
+  // caller's availability for `accept_owners`.
+  //
+  // Errors: `INVALID_ARGUMENT` for a repository that is not `owner/name`;
+  // `NOT_FOUND` for a repository the plane does not serve. The plane answers
+  // `UNIMPLEMENTED` until it is built.
+  rpc GetAcceptedState(GetAcceptedStateRequest) returns (GetAcceptedStateResponse) {
+    option (google.api.http) = {get: "/v1/auth/accepted-state"};
+  }
+
+  // Accepts the owners of a branch's pending change at the head commit that
+  // `GetAcceptedState` showed (§10.1), a plane administration action.
+  //
+  // Errors: `INVALID_ARGUMENT` for a repository that is not `owner/name` or
+  // an unspecified branch; `PERMISSION_DENIED` with an `ActionRefusal` when
+  // `accept_owners` is not `act` for the caller; `FAILED_PRECONDITION` for a
+  // commit other than the pending head. The plane answers `UNIMPLEMENTED`
+  // until it is built.
+  rpc AcceptOwners(AcceptOwnersRequest) returns (AcceptOwnersResponse) {
+    option (google.api.http) = {
+      post: "/v1/auth/accepted-state/accept"
+      body: "*"
+    };
+  }
 }
 
 // The kind of client a session serves (§5).
@@ -160,6 +239,47 @@ enum ProviderKind {
   // An oidc login provider, which signs a person in at an OpenID Connect
   // issuer and admits them by its claim rule.
   PROVIDER_KIND_OIDC = 3;
+}
+
+// The branch an accepted state is kept for (§10.1).
+enum AcceptedBranch {
+  // Not set; never sent.
+  ACCEPTED_BRANCH_UNSPECIFIED = 0;
+  // The repository's default branch.
+  ACCEPTED_BRANCH_DEFAULT = 1;
+  // The settings branch, when the settings location is not on the default
+  // branch.
+  ACCEPTED_BRANCH_SETTINGS = 2;
+}
+
+// How changes to the owners take effect, by the ownership policy (§10.1).
+enum OwnershipChanges {
+  // Not set; never sent.
+  OWNERSHIP_CHANGES_UNSPECIFIED = 0;
+  // A change counts once it is on the branch, as GitHub counts it.
+  OWNERSHIP_CHANGES_GITHUB = 1;
+  // A change counts only once an administrator accepts it.
+  OWNERSHIP_CHANGES_REVIEWED = 2;
+}
+
+// A branch rule the ownership policy relies on (§10.1).
+enum BranchRuleKind {
+  // Not set; never sent.
+  BRANCH_RULE_KIND_UNSPECIFIED = 0;
+  // A review from Code Owners is required.
+  BRANCH_RULE_KIND_CODE_OWNER_REVIEW = 1;
+  // Stale approvals are dismissed when new commits are pushed.
+  BRANCH_RULE_KIND_DISMISS_STALE_APPROVALS = 2;
+}
+
+// Where a branch rule's value comes from.
+enum RuleSource {
+  // Not set; never sent.
+  RULE_SOURCE_UNSPECIFIED = 0;
+  // Read from GitHub.
+  RULE_SOURCE_GITHUB = 1;
+  // Stated by the operator, because GitHub could not be read.
+  RULE_SOURCE_OPERATOR = 2;
 }
 
 // A login provider the plane offers (§6).
@@ -249,6 +369,22 @@ message Session {
   bool interactive = 9;
   // Whether it is the caller's own session.
   bool current = 10;
+  // The session's admin window (§13); always set.
+  AdminWindow admin_window = 11;
+}
+
+// A session's admin window (§13): opened by a fresh sign-in or a host
+// confirmation. Closed: `open` is false, with no purpose and no closing
+// time. Open with an unspecified purpose: a fresh sign-in opened it, and it
+// covers every purpose. Open with a purpose: a host confirmation opened it,
+// for that purpose only.
+message AdminWindow {
+  // Whether the window is open.
+  bool open = 1;
+  // The purpose a host confirmation opened it for; unspecified otherwise.
+  ActionKind purpose = 2;
+  // When it closes; unset when it is closed.
+  google.protobuf.Timestamp closes_at = 3;
 }
 
 // A GitHub link: its state and login, never its tokens (§5, §13).
@@ -435,3 +571,154 @@ message GetLinkResponse {
   // The caller's link; unset when there is none.
   Link link = 1;
 }
+
+// The `BeginFreshSignIn` request. The client kind and the requesting host
+// are the calling session's own.
+message BeginFreshSignInRequest {
+  // The provider id: the session's own provider, or the github provider of
+  // its GitHub link.
+  string provider = 1;
+}
+
+// The `BeginFreshSignIn` response.
+message BeginFreshSignInResponse {
+  // How the fresh sign-in continues.
+  oneof start {
+    // Open the URL in a browser, then call `CompleteFreshSignIn` with the
+    // loopback redirect.
+    Redirect redirect = 1;
+    // Show the challenge, then poll `PollFreshSignIn` with its handle.
+    DeviceChallenge device = 2;
+  }
+}
+
+// The `PollFreshSignIn` request.
+message PollFreshSignInRequest {
+  // The challenge's handle.
+  mintswarm.common.v1.Secret handle = 1;
+}
+
+// The `PollFreshSignIn` response.
+message PollFreshSignInResponse {
+  // The flow's result so far.
+  oneof result {
+    // Not finished yet.
+    DevicePending pending = 1;
+    // The caller's session, its admin window open.
+    Session session = 2;
+  }
+}
+
+// The `CompleteFreshSignIn` request.
+message CompleteFreshSignInRequest {
+  // The provider id, as `BeginFreshSignIn` named it.
+  string provider = 1;
+  // The loopback redirect of the redirect fresh sign-in.
+  LoopbackRedirect redirect = 2;
+}
+
+// The `CompleteFreshSignIn` response.
+message CompleteFreshSignInResponse {
+  // The caller's session, its admin window open.
+  Session session = 1;
+}
+
+// The `BeginHostConfirm` request.
+message BeginHostConfirmRequest {
+  // The action the window is to be opened for.
+  ActionKind purpose = 1;
+}
+
+// The `BeginHostConfirm` response.
+message BeginHostConfirmResponse {
+  // The one-time code the person enters on the plane's host.
+  string code = 1;
+  // When the code expires.
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+// The ownership policy in force (§10.1).
+message OwnershipPolicy {
+  // How changes to the owners take effect.
+  OwnershipChanges changes = 1;
+  // Whether an owner may bypass the policy for a change of their own.
+  bool bypass_by_owner = 2;
+}
+
+// One rule of a branch and where its value comes from.
+message BranchRule {
+  // The rule.
+  BranchRuleKind rule = 1;
+  // Whether the branch requires it.
+  bool required = 2;
+  // Whether the value was read from GitHub or stated by the operator.
+  RuleSource source = 3;
+}
+
+// The owners an accepted state or a pending change gives.
+message Owners {
+  // The GitHub logins, teams as `org/team`.
+  repeated string logins = 1;
+}
+
+// The change past a branch's accepted state.
+message PendingChange {
+  // The head commit the change is of, which `AcceptOwners` takes.
+  string commit = 1;
+  // What changed.
+  oneof change {
+    // The diff of the owners files or of the settings, as GitHub users
+    // wrote it.
+    mintswarm.watch.v1.UntrustedText diff = 2;
+    // The resulting owners, for a branch with no accepted state yet.
+    Owners resulting_owners = 3;
+  }
+}
+
+// One branch's accepted state.
+message AcceptedBranchState {
+  // The branch.
+  AcceptedBranch branch = 1;
+  // The branch's name.
+  string branch_name = 2;
+  // The accepted commit; empty when no state is accepted yet.
+  string accepted_commit = 3;
+  // The first commit that did not count; empty when there is no drift.
+  string drift = 4;
+  // The owners the accepted state gives.
+  Owners owners = 5;
+  // The pending change; unset when nothing is pending.
+  PendingChange pending = 6;
+  // The branch's rules.
+  repeated BranchRule rules = 7;
+  // The caller's availability for `accept_owners` on the branch.
+  ActionAvailability accept_owners = 8;
+}
+
+// The `GetAcceptedState` request.
+message GetAcceptedStateRequest {
+  // The repository, as `owner/name`.
+  string repository = 1;
+}
+
+// The `GetAcceptedState` response.
+message GetAcceptedStateResponse {
+  // The ownership policy in force.
+  OwnershipPolicy policy = 1;
+  // The repository's branches: the default one, and the settings one when
+  // the settings location is on another branch.
+  repeated AcceptedBranchState branches = 2;
+}
+
+// The `AcceptOwners` request.
+message AcceptOwnersRequest {
+  // The repository, as `owner/name`.
+  string repository = 1;
+  // The branch whose pending change is accepted.
+  AcceptedBranch branch = 2;
+  // The pending head commit that `GetAcceptedState` showed.
+  string commit = 3;
+}
+
+// The `AcceptOwners` response.
+message AcceptOwnersResponse {}
