@@ -2,9 +2,10 @@
 //! endpoint table's admin rows, an action's purpose, availability's confirm hook, and the window
 //! step an admin action performs under the session's row lock.
 //!
-//! The window test itself is the domain's [`AdminWindowState::holds`]. An action's purpose is its
-//! auth.v1 `ActionKind` value name, and its scope is [`AdminScope::GitHub`] for the five
-//! endpoint admin rows, which only a window a GitHub fresh sign-in opened holds, and
+//! The window test itself is the domain's
+//! [`AdminWindowState::holds`](mintswarm_domain::auth::AdminWindowState::holds). An action's
+//! purpose is its auth.v1 `ActionKind` value name, and its scope is [`AdminScope::GitHub`] for
+//! the five endpoint admin rows, which only a window a GitHub fresh sign-in opened holds, and
 //! [`AdminScope::Plane`] for every other action. The hook and the window step both go through
 //! the same test, so they never disagree on the same window at the same time.
 
