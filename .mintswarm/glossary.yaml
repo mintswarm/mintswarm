@@ -5009,3 +5009,55 @@ terms:
     kind: "project"
     see: ["plane administration action", "admin window", "accepted state", "bootstrap fallback"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "running totals"
+    aliases: ["totals"]
+    definition: >-
+      The plane's cumulative counters and fixed-bucket histograms. Each plane instance keeps its
+      own in memory under its service.instance.id and start time and flushes them to a shared
+      Postgres table, from which every live instance's series is read back. A series that goes
+      unflushed for longer than the expiry is dropped.
+    kind: "project"
+    see: ["operational fact", "plane time"]
+    not: ["facts table"]
+    refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2502"]
+
+  - term: "totals snapshot"
+    definition: >-
+      FactsService.GetTotals' answer: one OTLP ExportMetricsServiceRequest holding one
+      ResourceMetrics per live plane instance and one per runner, the same whichever plane
+      instance serves it.
+    kind: "project"
+    see: ["running totals", "fact feed"]
+    refs: ["docs/architecture/control-api.md#facts", "docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2502"]
+
+  - term: "branch rules"
+    definition: >-
+      The rules GitHub applies to one branch, gathered from every active ruleset whose
+      conditions cover it, the organisation's rulesets included, as GitHub's rules-for-a-branch
+      endpoint lists them; classic branch protection is not among them.
+    kind: "domain"
+    see: ["ruleset"]
+    refs: ["https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch"]
+    symbols: ["BranchRule"]
+
+  - term: "stated branch rules"
+    definition: >-
+      Whether a branch requires Code Owners review and whether it dismisses stale approvals, as
+      the host operator stated them at mintswarm-server setup ownership because the plane could
+      not read them from the branch's rules; kept under installation.ownership.stated and shown
+      as stated, not read.
+    kind: "project"
+    see: ["branch rules", "ownership policy"]
+    refs: ["crates/config/src/installation.rs"]
+    symbols: ["StatedRules"]
+
+  - term: "telemetry sink"
+    definition: >-
+      The plane's Postgres store of the Telemetry exports runners send. It keeps each runner's
+      samples from the last 15 minutes and always its latest one, until the runner has sent
+      nothing for the expiry, and every plane instance reads every runner's samples.
+    kind: "project"
+    see: ["control plane", "runner"]
+    not: ["facts table"]
+    refs: ["docs/architecture/runner-protocol.md", "docs/architecture/metrics.md"]

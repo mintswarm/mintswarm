@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use support::{
     Board, Capture, Issue, MARKER, MARKER_LOGIN, MINT, NOW, OPEN_LISTING, POLL_SECS, Pull,
-    TITLE_CUT, World, comment_delivery, item, keys, kinds_of, numbers, repo_config, sorted, time,
+    TITLE_CUT, World, comment_delivery, item, keys, kinds_of, labelled_config, numbers,
+    repo_config, sorted, time,
 };
 
 const ITEM_KEYS: [&str; 11] = [
@@ -107,7 +108,8 @@ async fn item_fields_and_key_sets() {
             Pull::new(10, "mintswarm/1-board").reviews(&["APPROVED", "COMMENTED", "PENDING"]),
             Pull::new(11, "feat/3-x").merged(NOW - 60),
         ],
-    );
+    )
+    .config(&repo_config(&[]));
     let board = Board::ready(&world, None).await;
     let view = board.view().await;
     assert_eq!(
@@ -534,18 +536,46 @@ async fn response_keys_nulls_and_times() {
 }
 
 #[tokio::test]
-async fn short_title_and_components_allowlist() {
+async fn components_are_read_through_the_mapping() {
+    let mut mixed = Issue::new(1);
+    mixed.labels = ["svc:station", "bug", "core", "component:core", "svc:gone"]
+        .map(String::from)
+        .into();
+    let mut bare = Issue::new(2);
+    bare.labels = vec!["station".into(), "mintswarm".into()];
+    let config = labelled_config(
+        &[],
+        "    source: labels\n    label: \"{name}\"\n    labels:\n      station: \"svc:station\"\n",
+        &["core", "station"],
+    );
+    let world = World::with(vec![mixed, bare], Vec::new()).config(&config);
+    let board = Board::ready(&world, None).await;
+    let view = board.view().await;
+    assert_eq!(item(&view, 1)["components"], json!(["core", "station"]));
+    assert_eq!(item(&view, 2)["components"], json!([]));
+
+    let unconfigured = World::with(world.issues.clone(), Vec::new());
+    let view = Board::ready(&unconfigured, None).await.view().await;
+    assert_eq!(
+        item(&view, 1)["components"],
+        json!([]),
+        "no config names none"
+    );
+}
+
+#[tokio::test]
+async fn short_title_allowlist_and_declared_components() {
     let mut good = Issue::new(1);
     good.short_title = Some("Board service".into());
     good.labels = vec!["component:core".into()];
     let mut messy = Issue::new(2);
     messy.short_title = Some("  Börd:  service <b>and a long tail</b>".into());
-    messy.labels = vec!["component:bad name!".into()];
+    messy.labels = vec!["component:bad name!".into(), "component:gone".into()];
     let mut blank = Issue::new(3);
     blank.short_title = Some(" ¿¡ ".into());
     let unnamed = Issue::new(4);
     let board = Board::ready(
-        &World::with(vec![good, messy, blank, unnamed], Vec::new()),
+        &World::with(vec![good, messy, blank, unnamed], Vec::new()).config(&repo_config(&[])),
         None,
     )
     .await;
@@ -750,8 +780,10 @@ async fn an_absent_config_skips_nothing() {
 async fn a_config_that_does_not_load_keeps_the_last_lists() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
-    let world = keeper_failure("mintswarm/review").config(&repo_config(&["mintswarm/cla"]));
+    let mut world = keeper_failure("mintswarm/review").config(&repo_config(&["mintswarm/cla"]));
+    world.issue(1).labels = vec!["component:core".into()];
     let board = Board::ready(&world, None).await;
+    assert_eq!(item(&board.view().await, 1)["components"], json!(["core"]));
     // Other tests running at once may have cached the warning's interest without this
     // subscriber.
     tracing::callsite::rebuild_interest_cache();
@@ -763,6 +795,7 @@ async fn a_config_that_does_not_load_keeps_the_last_lists() {
         item(&view, 1)["pr"]["checks"],
         json!({"total": 1, "completed": 1, "failed": 0})
     );
+    assert_eq!(item(&view, 1)["components"], json!(["core"]));
     let lines = capture.lines();
     assert!(
         lines

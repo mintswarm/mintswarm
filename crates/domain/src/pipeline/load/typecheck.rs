@@ -668,6 +668,7 @@ impl Checker<'_> {
                 );
             }
         }
+        self.one_of(o, signature);
         for param in o.site.params.keys() {
             let Some(sig) = signature.params.iter().find(|p| p.name == param.as_str()) else {
                 self.at(
@@ -697,6 +698,48 @@ impl Checker<'_> {
         }
         if let Some(verdict) = verdict {
             self.verdicts.push(verdict);
+        }
+    }
+
+    /// Refuses a call of a built-in whose signature names [`BuiltinSignature::one_of`]
+    /// parameters unless it gives exactly one of them: none is `missing_param`, more than one
+    /// `param_form`.
+    fn one_of(&mut self, o: &Occurrence<'_>, signature: &BuiltinSignature) {
+        if signature.one_of.is_empty() {
+            return;
+        }
+        let call = signature.name;
+        let given: Vec<&str> = signature
+            .one_of
+            .iter()
+            .copied()
+            .filter(|name| o.site.params.keys().any(|given| given.as_str() == *name))
+            .collect();
+        let names = signature.one_of.join("`, `");
+        match given.as_slice() {
+            [_] => {}
+            [] => {
+                let mut fields = vec![call];
+                fields.extend(signature.one_of);
+                self.at(
+                    o,
+                    LoadErrorCode::MissingParam,
+                    &fields,
+                    format!("`{call}` takes one of `{names}`, and this call gives none"),
+                    None,
+                );
+            }
+            several => {
+                let mut fields = vec![call];
+                fields.extend(several);
+                self.at(
+                    o,
+                    LoadErrorCode::ParamForm,
+                    &fields,
+                    format!("`{call}` takes only one of `{names}`, and this call gives more"),
+                    None,
+                );
+            }
         }
     }
 

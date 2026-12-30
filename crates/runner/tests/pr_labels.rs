@@ -428,6 +428,28 @@ fn components_in_the_tracker_mapping_give_the_same_labels() {
     assert_eq!(names(&outputs[1], "add"), ["area/runner"]);
 }
 
+#[test]
+fn a_bare_template_with_per_name_labels_leaves_other_labels_alone() {
+    let text = format!(
+        "tracker:\n  components:\n    source: labels\n    label: \"{{name}}\"\n    \
+         labels: {{ runner: \"svc:runner\" }}\n{}",
+        config("runner")
+    );
+    let fixture = Fixture::with(&[(".mintswarm/config.yaml", &text)]);
+    let base = fixture.branch();
+    fixture.write("crates/runner/a.rs", "changed\n");
+    fixture.git(&["add", "crates/runner/a.rs"]);
+    fixture.commit("change the runner");
+    let pr = fixture.labels(
+        "pr.json",
+        r#"[{"name": "bug"}, {"name": "mintswarm"}, {"name": "web"}, {"name": "runner"}]"#,
+    );
+    let repo = fixture.labels("repo.json", r#"[{"name": "bug"}]"#);
+    let changes = changes(&fixture.run_with(&base, &pr, &repo, &[]));
+    assert_eq!(names(&changes, "add"), ["svc:runner"]);
+    assert_eq!(names(&changes, "remove"), ["web"]);
+}
+
 /// The network clients nothing that links into the binary may name. Each is matched as a part of
 /// a name, so `hyper-util` and `tokio-hyper` count as `hyper`.
 const NETWORK_CLIENTS: [&str; 3] = ["hyper", "ureq", "octocrab"];

@@ -49,6 +49,7 @@ mod activity;
 mod app_manifest;
 mod app_roles;
 mod cla;
+mod decision;
 mod disk;
 mod documents;
 mod github;
@@ -78,6 +79,7 @@ pub use app_roles::{
     UnresolvedRole, missing_repository_settings, role_installation, unresolved_roles,
 };
 pub use cla::{Cla, ClaVersion, document_holds_line};
+pub use decision::DecisionSettings;
 pub use disk::{DiskError, list_disk};
 pub use documents::{
     AgentBlock, ArtefactReviewSettings, DefinitionsDocument, DesignSettings, GatesSettings,

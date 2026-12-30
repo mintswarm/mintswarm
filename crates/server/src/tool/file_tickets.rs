@@ -32,8 +32,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_config::{Pins, ProjectConfigError, load_project_config, load_project_setup};
 use mintswarm_core::file_tickets::{
-    AddedLink, FileTickets, FileTicketsError, Filed, approved_decomposition,
-    component_label_pattern, file_tickets,
+    AddedLink, FileTickets, FileTicketsError, Filed, approved_decomposition, component_labels,
+    file_tickets,
 };
 use mintswarm_core::keeper_client::{KeeperError, KeeperLocations};
 use mintswarm_core::mint::MintSource;
@@ -297,7 +297,7 @@ where
         .config();
     let trusted = config.intake_trust().labels.clone();
     let kinds = view.kinds().clone();
-    let pattern = component_label_pattern(view).map_err(CommandError::Labels)?;
+    let labels = component_labels(view).map_err(CommandError::Labels)?;
     let keeper = keeper.with_kinds(kinds)?;
     let read = Issues::read_issue(&keeper, parent.clone(), None).await?;
     let comment = read
@@ -325,7 +325,7 @@ where
         filer: &filer,
         repository: &request.repo,
         trusted_labels: &trusted,
-        component_label_pattern: &pattern,
+        component_labels: &labels,
     };
     Ok(file_tickets(&keeper, &input, pause, unix_nanos).await?)
 }

@@ -1,8 +1,9 @@
 //! The field maps against a real database, with the fake tracker, the fake host, the blob store
 //! and a recording warnings sink: drift found by passive reads and writes, reported once per
 //! sha256 with one `field_map_drift` event and one warning, fallback by scope, clearing, the
-//! silent reset, a role turned off and on, the read points and their cache, the ordering and
-//! check rules, the stale-sha guard, the lock wait, and readings that never block.
+//! silent reset, a role turned off and on, the read points and their cache, the head resolve of
+//! any role, the ordering and check rules, a failing operator check, the stale-sha guard, the lock
+//! wait, and readings that never block.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -15,9 +16,9 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::blob::{BlobStore, PgBlobs, PutError};
 use mintswarm_core::field_maps::{
     DriftWarning, FIELD_MAP_DRIFT, FieldMapKey, FieldMapRow, FieldMapsContext, FieldReading,
-    MapState, Observation, ObservingJob, OperatorWarnings, PgFieldMaps, Recorded, ResolveError,
-    Resolved, Standing, ValueSource, config_source, entry_sha256, observe_write, read_role,
-    resolve,
+    MapState, Observation, ObservingJob, OperatorFinding, OperatorWarnings, PgFieldMaps, Recorded,
+    ResolveError, Resolved, Standing, ValueSource, config_source, entry_sha256, observe_write,
+    read_role, resolve, resolve_head as resolve_at_head,
 };
 use mintswarm_core::migrations;
 use mintswarm_core::pins::{PgPins, pin_item};
@@ -1083,6 +1084,196 @@ async fn a_passing_check_clears_mapping_findings() {
             .await
             .unwrap()
     );
+}
+
+/// The findings of a check that found the option `L` renamed to `Large`.
+fn renamed() -> Vec<OperatorFinding> {
+    let named = |finding, option: &str| OperatorFinding {
+        finding,
+        option: Some(option.to_owned()),
+    };
+    vec![
+        named(FieldFinding::OptionMissing, "L"),
+        named(FieldFinding::OptionRenamed, "L"),
+        named(FieldFinding::OptionUnmapped, "Large"),
+    ]
+}
+
+/// The active entries of `row`, with their options.
+fn active_named(row: &FieldMapRow) -> Vec<(FieldFinding, Option<String>)> {
+    let mut entries: Vec<_> = row
+        .drift
+        .iter()
+        .filter(|entry| entry.is_active())
+        .map(|entry| (entry.finding, entry.option.clone()))
+        .collect();
+    entries.sort_by(|one, other| (one.0.as_str(), &one.1).cmp(&(other.0.as_str(), &other.1)));
+    entries
+}
+
+#[tokio::test]
+async fn a_failing_check_records_its_findings_and_appends_no_event() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    env.tracker.fail_fields(
+        &IssueNumber(7),
+        FieldError::Field(FieldFinding::OptionUnmapped),
+    );
+    env.read(&seven).await;
+    let row = env.row().await;
+    assert_eq!(env.events().await, 1);
+    let listed: std::collections::BTreeMap<String, u64> =
+        [("Large".to_owned(), 5), ("M".to_owned(), 6)].into();
+    assert!(
+        env.maps
+            .check_failed(&env.key(), &row.config_sha256, listed.clone(), &renamed())
+            .await
+            .unwrap()
+    );
+    let failed = env.row().await;
+    assert_eq!(failed.state, MapState::Drifted);
+    assert_eq!(failed.revision, row.revision + 1);
+    assert_eq!(failed.checked_revision, Some(failed.revision));
+    assert_eq!(failed.full_checked_at, None);
+    let expected: Vec<(FieldFinding, Option<String>)> = renamed()
+        .into_iter()
+        .map(|found| (found.finding, found.option))
+        .collect();
+    assert_eq!(active_named(&failed), expected);
+    // The nameless entry the passive read left is cleared by the full listing.
+    assert!(
+        failed
+            .drift
+            .iter()
+            .any(|entry| entry.is_nameless() && !entry.is_active())
+    );
+    assert_eq!(failed.options, listed);
+    assert_eq!(env.events().await, 1, "the check appends no event");
+    assert_eq!(env.warnings.count(), 1);
+
+    // A second failing check with the same findings clears none of them.
+    assert!(
+        env.maps
+            .check_failed(&env.key(), &row.config_sha256, listed, &renamed())
+            .await
+            .unwrap()
+    );
+    let again = env.row().await;
+    assert_eq!(active_named(&again), expected);
+    assert_eq!(again.drift, failed.drift);
+
+    // Another sha256 writes nothing.
+    assert!(
+        !env.maps
+            .check_failed(&env.key(), OTHER_SHA, Default::default(), &renamed())
+            .await
+            .unwrap()
+    );
+
+    // A passing check after it clears every mapping finding and sets ok.
+    assert!(
+        env.maps
+            .check_passed(&env.key(), &row.config_sha256, Default::default())
+            .await
+            .unwrap()
+    );
+    let passed = env.row().await;
+    assert_eq!(passed.state, MapState::Ok);
+    assert!(active(&passed).is_empty());
+    assert!(passed.full_checked_at.is_some());
+}
+
+#[tokio::test]
+async fn an_observation_read_before_a_failing_check_records_nothing() {
+    let env = Env::new().await;
+    let seven = env.enter(7).await;
+    env.read(&seven).await;
+    let row = env.row().await;
+    // The failing check commits while the tracker call is in flight, and the call then fails.
+    let during = FailDuring {
+        maps: env.maps.clone(),
+        key: env.key(),
+        sha256: row.config_sha256.clone(),
+        failed: Mutex::new(false),
+    };
+    env.read_with(&during, &seven).await;
+    assert!(*during.failed.lock().expect("the lock is not poisoned"));
+    let checked = env.row().await;
+    assert_eq!(active(&checked), [FieldFinding::OptionMissing]);
+    assert_eq!(env.events().await, 0);
+    assert_eq!(env.warnings.count(), 0);
+}
+
+/// A tracker whose read commits a failing operator check of `L` missing, then fails with
+/// `field_missing`.
+#[derive(Debug)]
+struct FailDuring {
+    maps: PgFieldMaps,
+    key: FieldMapKey,
+    sha256: String,
+    failed: Mutex<bool>,
+}
+
+impl Fields for FailDuring {
+    async fn read_field(
+        &self,
+        _issue: IssueNumber,
+        _field: &FieldRef,
+    ) -> Result<FieldRead, FieldError> {
+        let missing = [OperatorFinding {
+            finding: FieldFinding::OptionMissing,
+            option: Some("L".to_owned()),
+        }];
+        let failed = self
+            .maps
+            .check_failed(&self.key, &self.sha256, Default::default(), &missing)
+            .await
+            .expect("the check is recorded");
+        *self.failed.lock().expect("the lock is not poisoned") = failed;
+        Err(FieldError::Field(FieldFinding::FieldMissing))
+    }
+
+    async fn set_field(
+        &self,
+        _issue: IssueNumber,
+        _field: &FieldRef,
+        _option: Option<&str>,
+    ) -> Result<(), FieldError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_base_role_resolves_at_the_settings_head() {
+    let env = Env::new().await;
+    let resolved = resolve_at_head::<SizeRole, _, _>(
+        &env.maps,
+        &env.host,
+        &env.blobs,
+        &env.record,
+        &env.tracker_key,
+    )
+    .await
+    .expect("the head resolves")
+    .expect("the size role is mapped");
+    assert_eq!(resolved.commit, RevId(HEAD_1.to_owned()));
+    assert_eq!(resolved.standing, Standing::Tracked);
+    let row = env.row().await;
+    assert_eq!(row.config_commit, RevId(HEAD_1.to_owned()));
+    assert_eq!(row.config_sha256, resolved.sha256);
+    // A head that moved to an off entry tracks it, and gives no reading.
+    env.serve(HEAD_2, SETTINGS, OFF);
+    let off = resolve_at_head::<SizeRole, _, _>(
+        &env.maps,
+        &env.host,
+        &env.blobs,
+        &env.record,
+        &env.tracker_key,
+    )
+    .await
+    .expect("the head resolves");
+    assert!(off.is_none());
+    assert_eq!(env.row().await.config_commit, RevId(HEAD_2.to_owned()));
 }
 
 #[tokio::test]

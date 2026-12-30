@@ -5,7 +5,7 @@
 //! hand-written replies holding only the fields the writes read, and so does an issue create and
 //! its probe's listing. A close's request and reply, its status change, and the recent listing's
 //! page are hand-written to GitHub's REST reference for updating and listing issues, not recorded
-//! from a live call.
+//! from a live call, and so are an issue text update's replies.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -18,8 +18,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{Artifact, CloseReason, Comment, IssueState, Login};
 use mintswarm_github::{
-    Clock, ClosedIssue, ContentLimiter, CreatedIssue, Exhausted, Failure, IssueClose, IssueWrites,
-    LISTING_WAITS, LinkWrite, NewIssue, Permissions, RecentIssue, RetryPolicy, Token, WriteError,
+    Clock, ClosedIssue, ContentLimiter, CreatedIssue, EditedIssue, Exhausted, Failure, IssueClose,
+    IssueWrites, LISTING_WAITS, LinkWrite, NewIssue, Permissions, RecentIssue, RetryPolicy, Token,
+    WriteError,
 };
 use support::{Request, Responder};
 
@@ -1248,6 +1249,100 @@ async fn a_refused_close_is_refused() {
         client
             .close_issue(&token(), ISSUE, IssueClose::Completed)
             .await,
+        Err(WriteError::Refused {
+            endpoint: format!("PATCH {ISSUE_PATH}")
+        })
+    );
+}
+
+/// An issue reply holding `title` and `body`.
+fn text_reply(title: &str, body: &str) -> String {
+    serde_json::json!({ "number": 593, "state": "closed", "title": title, "body": body })
+        .to_string()
+}
+
+#[tokio::test]
+async fn an_issue_text_update_sends_the_body_and_the_title_only_when_given() {
+    let responder = Responder::start().await;
+    responder.reply(200, text_reply("Old title", "New body"));
+    responder.reply(200, text_reply("New title", "New body"));
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client
+            .update_issue_text(&token(), ISSUE, None, "New body")
+            .await,
+        Ok(EditedIssue {
+            title: "Old title".to_owned(),
+            body: "New body".to_owned(),
+        })
+    );
+    assert_eq!(
+        client
+            .update_issue_text(&token(), ISSUE, Some("New title"), "New body")
+            .await,
+        Ok(EditedIssue {
+            title: "New title".to_owned(),
+            body: "New body".to_owned(),
+        })
+    );
+    let requests = responder.requests();
+    assert_eq!(methods(&requests), ["PATCH", "PATCH"]);
+    assert!(requests.iter().all(|request| request.path == ISSUE_PATH));
+    assert_eq!(
+        body(&requests[0]),
+        serde_json::json!({ "body": "New body" })
+    );
+    assert_eq!(
+        body(&requests[1]),
+        serde_json::json!({ "body": "New body", "title": "New title" })
+    );
+}
+
+#[tokio::test]
+async fn an_issue_text_update_reads_a_null_body_as_empty_and_refuses_a_missing_title() {
+    let responder = Responder::start().await;
+    responder.reply(
+        200,
+        serde_json::json!({ "number": 593, "title": "T", "body": null }).to_string(),
+    );
+    responder.reply(200, serde_json::json!({ "number": 593 }).to_string());
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.update_issue_text(&token(), ISSUE, None, "").await,
+        Ok(EditedIssue {
+            title: "T".to_owned(),
+            body: String::new(),
+        })
+    );
+    assert!(matches!(
+        client.update_issue_text(&token(), ISSUE, None, "").await,
+        Err(WriteError::Unexpected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_issue_text_update_is_sent_again() {
+    let responder = Responder::start().await;
+    responder.reply(502, "");
+    responder.reply(200, text_reply("T", "B"));
+    let (client, _) = client(&responder, fast_retries());
+    assert_eq!(
+        client
+            .update_issue_text(&token(), ISSUE, None, "B")
+            .await
+            .map(|edited| edited.body),
+        Ok("B".to_owned())
+    );
+    assert_eq!(methods(&responder.requests()), ["PATCH", "PATCH"]);
+}
+
+#[tokio::test]
+async fn a_refused_issue_text_update_is_refused() {
+    let responder = Responder::start().await;
+    responder.reply(403, REFUSED);
+    let (client, _) = client(&responder, single_attempt());
+    assert_eq!(
+        client.update_issue_text(&token(), ISSUE, None, "B").await,
         Err(WriteError::Refused {
             endpoint: format!("PATCH {ISSUE_PATH}")
         })

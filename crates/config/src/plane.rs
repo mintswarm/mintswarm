@@ -11,8 +11,9 @@
 //! providers. The installation settings (`installation`: the public
 //! origin, each App role's webhook URL and the config repository), the login providers
 //! (`providers`) and the bootstrap operators (`bootstrap_operators`) are read by the
-//! `installation` module; the start-up webhook warning reads them, and the session check and the
-//! token and github login providers of `AuthService` read `providers`.
+//! `installation` module; the start-up webhook warning reads them, the admin check of
+//! `mintswarm-core` reads `bootstrap_operators`, and the session check and the token and github
+//! login providers of `AuthService` read `providers`.
 //!
 //! A fixed set of environment variables overrides keys of the file, each also in a `_FILE` form
 //! that names a file holding the value. The database URL and password, and the SecretStore key a
@@ -167,8 +168,8 @@ pub struct PlaneConfig {
     /// providers read them, the github ones with the sign-in App's `client_id`.
     pub providers: BTreeMap<ProviderId, ProviderSettings>,
     /// `bootstrap_operators`: the people who may administer the plane before the config
-    /// repository's owners do, in the file's order, empty when absent. Checked at load and not
-    /// read yet.
+    /// repository's owners do, in the file's order, empty when absent. Checked at load; the admin
+    /// check of `mintswarm-core` reads them.
     pub bootstrap_operators: Vec<BootstrapOperator>,
     /// `act_as_user`: whether the plane acts on GitHub as a linked person, with their user token
     /// (design #634 §9 input 7). False when absent or null, and then every GitHub action a person

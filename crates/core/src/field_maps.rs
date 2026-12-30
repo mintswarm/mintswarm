@@ -36,7 +36,9 @@ use mintswarm_config::{
     load_tracker_mapping,
 };
 use mintswarm_domain::digest::{canonical_json, sha256_hex};
-use mintswarm_domain::field::{FieldError, FieldFinding, FieldMap, FieldOption, FieldRead};
+use mintswarm_domain::field::{
+    FieldError, FieldFinding, FieldMap, FieldOption, FieldRead, FieldValue,
+};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RevId, TrackerKey, WorkItemId};
 use mintswarm_domain::project::{Location, ProjectRecord};
@@ -340,7 +342,7 @@ pub struct FieldMapRow {
     pub config_at: SystemTime,
     /// Raised on every change but a `checked_at` reading.
     pub revision: u64,
-    /// The revision the last passing operator check wrote, `None` before any.
+    /// The revision the last operator check wrote, passing or failing, `None` before any.
     pub checked_revision: Option<u64>,
     /// Option name to the last option id a read observed.
     pub options: BTreeMap<String, u64>,
@@ -761,7 +763,7 @@ fn reading<S: Scale>(
 ///
 /// - **No record.** A transport or `Exhausted` error gives no finding and records nothing. An
 ///   observation whose `revision_read` is below `checked_revision` started before the last
-///   operator check passed, and records nothing either.
+///   operator check committed, and records nothing either.
 /// - **Clearing (the ordering rule).** A success clears an entry, or an issue's place in a
 ///   nameless one, only when its `since_revision` is at or below `revision_read`. Any read or
 ///   write of the field clears the whole-role findings; a read or write of an option clears that
@@ -917,6 +919,148 @@ pub fn pass_check(
     next.checked_revision = Some(next.revision);
     next.checked_at = Some(now);
     next.full_checked_at = Some(now);
+    next
+}
+
+/// One finding of an operator check: what drifted, and the option concerned, by name, `None` for
+/// `field_missing`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorFinding {
+    /// What drifted.
+    pub finding: FieldFinding,
+    /// The option concerned.
+    pub option: Option<String>,
+}
+
+/// What an operator check finds when it compares `listed`, the options the tracker lists for the
+/// role's field, with `map`, the role's mapping; `listed` is `None` when the field is not there.
+/// `row`'s recorded option ids tell a rename.
+///
+/// - `field_missing` alone when the field is not there;
+/// - `option_missing` for each mapped name not listed;
+/// - `option_renamed` beside it when a listed option of another name holds the id `row` recorded
+///   under the missing name;
+/// - `option_unmapped` for each listed name not mapped.
+///
+/// Every option finding is named, so none is nameless. The findings are sorted by finding name,
+/// then option.
+pub fn operator_findings<S: Scale>(
+    map: &FieldMap<S>,
+    listed: Option<&[FieldValue]>,
+    row: Option<&FieldMapRow>,
+) -> Vec<OperatorFinding> {
+    let Some(listed) = listed else {
+        return vec![OperatorFinding {
+            finding: FieldFinding::FieldMissing,
+            option: None,
+        }];
+    };
+    let named = |finding, option: &str| OperatorFinding {
+        finding,
+        option: Some(option.to_owned()),
+    };
+    let mut findings = Vec::new();
+    for option in map.options() {
+        if listed.iter().any(|value| value.name == option.name) {
+            continue;
+        }
+        findings.push(named(FieldFinding::OptionMissing, &option.name));
+        let recorded = row.and_then(|row| row.options.get(&option.name));
+        if recorded.is_some_and(|id| listed.iter().any(|value| value.option_id == Some(*id))) {
+            findings.push(named(FieldFinding::OptionRenamed, &option.name));
+        }
+    }
+    for value in listed {
+        if map.option(&value.name).is_none() {
+            findings.push(named(FieldFinding::OptionUnmapped, &value.name));
+        }
+    }
+    findings.sort_by(|one, other| {
+        (one.finding.as_str(), &one.option).cmp(&(other.finding.as_str(), &other.option))
+    });
+    findings.dedup();
+    findings
+}
+
+/// The row after an operator check failed with `findings` against `listed`, the option ids the
+/// check listed: `drifted`, each finding added, kept or revived under the raised revision, every
+/// other active mapping finding cleared, nameless entries included, since a full listing
+/// replaces what passive reads could not name, and `revision` raised with `checked_revision` set
+/// to it. `labels_conflict` entries are kept, as [`pass_check`] keeps them.
+///
+/// `options` becomes `listed`, and keeps the id recorded under each name an `option_missing`
+/// finding names, so a rename found once is found again on the next check. `full_checked_at`
+/// stays, since the check did not pass.
+pub fn fail_check(
+    row: &FieldMapRow,
+    findings: &[OperatorFinding],
+    listed: BTreeMap<String, u64>,
+    now: SystemTime,
+) -> FieldMapRow {
+    let mut next = row.clone();
+    let revision = row.revision + 1;
+    let found = |entry: &DriftEntry| {
+        entry.issue.is_none()
+            && findings
+                .iter()
+                .any(|found| found.finding == entry.finding && found.option == entry.option)
+    };
+    for entry in next.drift.iter_mut().filter(|entry| {
+        entry.is_active() && entry.finding != FieldFinding::LabelsConflict && !found(entry)
+    }) {
+        entry.cleared_at = Some(now);
+        entry.issues.clear();
+    }
+    for finding in findings {
+        let known = next.drift.iter_mut().find(|entry| {
+            entry.issue.is_none()
+                && entry.finding == finding.finding
+                && entry.option == finding.option
+        });
+        match known {
+            Some(entry) if entry.is_active() => {}
+            Some(entry) => {
+                entry.cleared_at = None;
+                entry.since_revision = revision;
+                entry.opened_at = now;
+                entry.issues.clear();
+            }
+            None => next.drift.push(DriftEntry {
+                finding: finding.finding,
+                option: finding.option.clone(),
+                issue: None,
+                issues: Vec::new(),
+                since_revision: revision,
+                reported_at: now,
+                opened_at: now,
+                cleared_at: None,
+            }),
+        }
+    }
+    let mut options = listed;
+    for finding in findings {
+        if finding.finding != FieldFinding::OptionMissing {
+            continue;
+        }
+        if let Some(name) = &finding.option
+            && let Some(id) = row.options.get(name)
+        {
+            options.entry(name.clone()).or_insert(*id);
+        }
+    }
+    let drifted = next
+        .drift
+        .iter()
+        .any(|entry| entry.is_active() && entry.finding != FieldFinding::LabelsConflict);
+    next.state = if drifted {
+        MapState::Drifted
+    } else {
+        MapState::Unverified
+    };
+    next.options = options;
+    next.revision = revision;
+    next.checked_revision = Some(revision);
+    next.checked_at = Some(now);
     next
 }
 
@@ -1218,6 +1362,10 @@ fn tracked_source<'a>(
     source.ok_or_else(|| ResolveError::Config(format!("the project has no tracker {tracker}")))
 }
 
+/// A role's mapping entry as read at its read point, before the row is moved: the row as read,
+/// the entry and its map, the settings commit and the read point's time.
+type Read<S> = (Option<FieldMapRow>, Value, FieldMap<S>, RevId, SystemTime);
+
 /// Resolves role `R`'s mapping on tracker `tracker` of `record` at its read point, and moves the
 /// row as the sha-then-age rules say. `None` when the entry is absent or `off`, once that is
 /// tracked too: a row under another sha256 no newer than the read is reset, which closes its
@@ -1225,11 +1373,7 @@ fn tracked_source<'a>(
 ///
 /// - `PinnedBase` reads through the work item `item`'s pins and `blobs` ([`PinnedLocations`]),
 ///   with no host call; its time is the item's `pinned_at`.
-/// - `WorkHead` reads the plane's clock, then the head of the settings location through `host`.
-///   When the row's `config_commit` is that head and its `config_source` is what the record now
-///   decides ([`config_source`]), a row tracking the role as off gives `None` at once, and any
-///   other gives the entry from `blobs` under its sha256. Otherwise the entry is read through
-///   `host`, and its canonical bytes are put in `blobs`.
+/// - `WorkHead` reads as [`resolve_head`] does.
 pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
     maps: &PgFieldMaps,
     pins: &PgPins,
@@ -1241,7 +1385,7 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
 ) -> Result<Option<Resolved<R::Scale>>, ResolveError> {
     let key = FieldMapKey::of::<R>(record.id().clone(), tracker.clone());
     let source = config_source(record, tracker);
-    let (row, entry, map, commit, at) = match R::READ_POINT {
+    let read = match R::READ_POINT {
         ReadPoint::PinnedBase => {
             let (row, pinned_at) = maps.get(&key, Some(item)).await?;
             let pinned_at = pinned_at.ok_or(ResolveError::NoPins)?;
@@ -1267,48 +1411,104 @@ pub async fn resolve<R: Role, H: PinHost, B: BlobStore>(
             (row, entry, map, commit, pinned_at)
         }
         ReadPoint::WorkHead => {
-            let now = maps.clock().await?;
-            let location = record.settings();
-            let head = host
-                .branch_head(&HostedRepo::of_location(location), &location.git_ref)
-                .await
-                .map_err(ResolveError::Host)?;
-            let (row, _) = maps.get(&key, None).await?;
-            let cached = match row.as_ref().filter(|row| {
-                row.config_commit == head && Some(&row.config_source) == source.as_ref()
-            }) {
-                Some(row) if row.config_sha256 == off_sha256() => return Ok(None),
-                Some(row) => blobs
-                    .get(&row.config_sha256)
-                    .await
-                    .map_err(|error| ResolveError::Blob(error.to_string()))?
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .and_then(|entry| map_of_entry::<R>(&entry).map(|map| (entry, map))),
-                None => None,
-            };
-            let (entry, map) = match cached {
-                Some(hit) => hit,
-                None => {
-                    let reads = HostedLocations::new(host);
-                    let Some((entry, map)) =
-                        read_entry::<R, _>(&reads, record, tracker, &head).await?
-                    else {
-                        track_off(maps, &key, row.as_ref(), source.as_deref(), &head, now).await?;
-                        return Ok(None);
-                    };
-                    let bytes = canonical_entry(&entry);
-                    blobs
-                        .put(&sha256_hex(&bytes), &bytes)
-                        .await
-                        .map_err(|error| ResolveError::Blob(error.to_string()))?;
-                    (entry, map)
-                }
-            };
-            (row, entry, map, head, now)
+            match read_head::<R, H, B>(maps, host, blobs, record, tracker, &key, source.as_deref())
+                .await?
+            {
+                Some(read) => read,
+                None => return Ok(None),
+            }
         }
     };
+    track(maps, key, source.as_deref(), tracker, read).await
+}
+
+/// Resolves role `R`'s mapping on tracker `tracker` of `record` at the head of the settings
+/// location, whatever the role's read point, and moves the row as [`resolve`] does: the
+/// `WorkHead` read point, which the operator's `project fields check` reads every role at.
+///
+/// It reads the plane's clock, then the head through `host`. When the row's `config_commit` is
+/// that head and its `config_source` is what the record now decides ([`config_source`]), a row
+/// tracking the role as off gives `None` at once, and any other gives the entry from `blobs`
+/// under its sha256. Otherwise the entry is read through `host`, and its canonical bytes are put
+/// in `blobs`.
+pub async fn resolve_head<R: Role, H: PinHost, B: BlobStore>(
+    maps: &PgFieldMaps,
+    host: &H,
+    blobs: &B,
+    record: &ProjectRecord,
+    tracker: &TrackerKey,
+) -> Result<Option<Resolved<R::Scale>>, ResolveError> {
+    let key = FieldMapKey::of::<R>(record.id().clone(), tracker.clone());
+    let source = config_source(record, tracker);
+    match read_head::<R, H, B>(maps, host, blobs, record, tracker, &key, source.as_deref()).await? {
+        Some(read) => track(maps, key, source.as_deref(), tracker, read).await,
+        None => Ok(None),
+    }
+}
+
+/// Reads role `R`'s entry at the head of the settings location, as [`resolve_head`] describes;
+/// `None` when it is absent or `off`, once that is tracked.
+async fn read_head<R: Role, H: PinHost, B: BlobStore>(
+    maps: &PgFieldMaps,
+    host: &H,
+    blobs: &B,
+    record: &ProjectRecord,
+    tracker: &TrackerKey,
+    key: &FieldMapKey,
+    source: Option<&str>,
+) -> Result<Option<Read<R::Scale>>, ResolveError> {
+    let now = maps.clock().await?;
+    let location = record.settings();
+    let head = host
+        .branch_head(&HostedRepo::of_location(location), &location.git_ref)
+        .await
+        .map_err(ResolveError::Host)?;
+    let (row, _) = maps.get(key, None).await?;
+    let cached = match row
+        .as_ref()
+        .filter(|row| row.config_commit == head && Some(row.config_source.as_str()) == source)
+    {
+        Some(row) if row.config_sha256 == off_sha256() => return Ok(None),
+        Some(row) => blobs
+            .get(&row.config_sha256)
+            .await
+            .map_err(|error| ResolveError::Blob(error.to_string()))?
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|entry| map_of_entry::<R>(&entry).map(|map| (entry, map))),
+        None => None,
+    };
+    let (entry, map) = match cached {
+        Some(hit) => hit,
+        None => {
+            let reads = HostedLocations::new(host);
+            let Some((entry, map)) = read_entry::<R, _>(&reads, record, tracker, &head).await?
+            else {
+                track_off(maps, key, row.as_ref(), source, &head, now).await?;
+                return Ok(None);
+            };
+            let bytes = canonical_entry(&entry);
+            blobs
+                .put(&sha256_hex(&bytes), &bytes)
+                .await
+                .map_err(|error| ResolveError::Blob(error.to_string()))?;
+            (entry, map)
+        }
+    };
+    Ok(Some((row, entry, map, head, now)))
+}
+
+/// Moves the row of `key` for the entry `read` as the sha-then-age rules say, and gives the
+/// resolved mapping.
+async fn track<S: Scale>(
+    maps: &PgFieldMaps,
+    key: FieldMapKey,
+    source: Option<&str>,
+    tracker: &TrackerKey,
+    read: Read<S>,
+) -> Result<Option<Resolved<S>>, ResolveError> {
+    let (row, entry, map, commit, at) = read;
     let sha256 = entry_sha256(&entry);
-    let source = tracked_source(source.as_deref(), tracker)?;
+    let source = tracked_source(source, tracker)?;
     let (moves, standing) = standing(row.as_ref(), &sha256, source, &commit, at);
     if moves {
         maps.track_config(&key, &sha256, source, &commit, at)
