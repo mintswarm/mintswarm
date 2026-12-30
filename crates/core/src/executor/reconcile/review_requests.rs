@@ -40,13 +40,13 @@ use mintswarm_proto::job::v1::{Executor, InteractionKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
-use super::failure;
 use super::pull::PullReads;
 use crate::item_dag::TrackedItemsError;
 use crate::queue::{
     ChargedJob, InteractionOutcome, LockedTx, OpenReviewRequest, PgJobQueue, PgJobQueueError,
     TxError, TxFailure,
 };
+use crate::tracker::attempt_failure;
 use crate::watch::AdmissionSettings;
 
 /// What the locked write of a `reconcile_pull` run reads and writes the review requests from:
@@ -154,7 +154,7 @@ pub(super) async fn read<R: PullReads>(
                 teams.members.insert(team.name().to_owned(), read);
             }
             Err(error) => {
-                let failed = failure(&error);
+                let failed = attempt_failure(&error);
                 if failed.outcome == AttemptOutcomeKind::Throttled {
                     // A rate limit's wait wins over an earlier plain failure.
                     teams.failed = Some(failed);
