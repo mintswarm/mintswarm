@@ -4780,3 +4780,29 @@ terms:
     kind: "project"
     see: ["echo", "user action record"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "admin window"
+    definition: >-
+      The span during which a mintswarm session may perform admin-level actions, opened by a
+      fresh sign-in or a host confirmation, lasting 2 hours by default and reset by each admin
+      action, after GitHub's sudo mode.
+    kind: "project"
+    see: ["mintswarm session", "fresh sign-in", "host confirmation"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "fresh sign-in"
+    definition: >-
+      A new authorisation by the same account, with the session's provider or its GitHub link,
+      that opens the calling session's admin window without creating a session.
+    kind: "project"
+    see: ["admin window", "GitHub link", "login provider"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "plane administration action"
+    definition: >-
+      An action on the plane's own records that only its administrators may perform: accepting
+      owners, runner registration tokens, static login tokens, revoking another person's
+      session, and the other settings that are plane records.
+    kind: "project"
+    see: ["bootstrap operator", "config repository", "admin window"]
+    refs: ["docs/architecture/authentication.md"]
