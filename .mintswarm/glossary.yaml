@@ -4873,3 +4873,24 @@ terms:
     kind: "project"
     see: ["fact journal"]
     refs: ["docs/architecture/metrics.md#the-journal", "crates/proto/src/otlp/journal.rs"]
+
+  - term: "metrics report"
+    definition: >-
+      The figures of a window of facts, grouped by item, stage or week and printed as Markdown,
+      JSON Lines or CSV, built by rules::metrics from the ledger of every fact: printed by tool
+      metrics report from the fact journal and served by FactsService.GetReport from the facts
+      table, byte for byte alike for the same facts.
+    kind: "project"
+    see: ["figure", "metrics ledger", "facts table", "fact journal"]
+    refs: ["docs/architecture/metrics.md#reports", "crates/rules/src/metrics.rs"]
+    symbols: ["Report"]
+
+  - term: "metrics ledger"
+    aliases: ["ledger"]
+    definition: >-
+      The facts of a journal or of the facts table, read in write order and folded by id into
+      one copy of each, from which every figure of a metrics report is derived.
+    kind: "project"
+    see: ["fact", "metrics report"]
+    refs: ["crates/rules/src/metrics/fold.rs"]
+    symbols: ["Ledger"]
