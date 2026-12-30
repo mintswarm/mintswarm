@@ -24,11 +24,11 @@ import "mintswarm/watch/v1/github.proto";
 // A session is presented as `authorization: Bearer <token>`. Every RPC except
 // `ListProviders` and the login RPCs (`BeginLogin`, `PollDeviceLogin` and
 // `CompleteLogin`) returns `UNAUTHENTICATED` for an unknown, expired, revoked
-// or no longer admitted session (§8.1). The five administration RPCs
-// (`BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn`,
-// `GetAcceptedState` and `AcceptOwners`) need a session once they are built;
-// until then the plane answers each with `UNIMPLEMENTED`, before any session
-// check. `BeginHostConfirm` needs a session. Every RPC returns `UNAVAILABLE` when
+// or no longer admitted session (§8.1). The six administration RPCs need a
+// session: `BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn` and
+// `BeginHostConfirm` check it, and the other two (`GetAcceptedState` and
+// `AcceptOwners`) will once they are built; until then the plane answers each
+// of them with `UNIMPLEMENTED`, before any session check. Every RPC returns `UNAVAILABLE` when
 // the server is shutting down or its database is unreachable, or when a login
 // provider's own service, such as GitHub, cannot be reached.
 service AuthService {
@@ -138,16 +138,26 @@ service AuthService {
   // own nor the github provider of its link; `PERMISSION_DENIED` for a
   // non-interactive session, such as a token provider's (§6);
   // `FAILED_PRECONDITION` for a provider whose own settings refuse the
-  // sign-in. The plane answers `UNIMPLEMENTED` until it is built.
+  // sign-in, for a linked session of another kind on a plane that serves no
+  // links, and for the github provider of a link that is not active. The
+  // github arm is built; the session's own oidc provider answers
+  // `UNIMPLEMENTED` until it is built.
   rpc BeginFreshSignIn(BeginFreshSignInRequest) returns (BeginFreshSignInResponse);
 
   // Polls a device-flow fresh sign-in with its handle: pending, or the
   // caller's session with its admin window open.
   //
-  // Errors: `NOT_FOUND` for an unknown, expired or spent handle, or one
-  // another session began; `PERMISSION_DENIED` when the person denied the
-  // authorisation, or when another account authorised it. The plane answers
-  // `UNIMPLEMENTED` until it is built.
+  // Errors: `NOT_FOUND` for an unknown, expired or spent handle, one another
+  // session began, or another flow's, before any GitHub call;
+  // `PERMISSION_DENIED` when the person denied the authorisation, when
+  // another account authorised it, or when the account was removed from the
+  // admitting organisation, which ends the sessions it admitted;
+  // `UNAUTHENTICATED` for a session ended meanwhile; `FAILED_PRECONDITION`
+  // for a linked session of another kind whose link is gone or not active;
+  // `ALREADY_EXISTS` when the GitHub account is linked to another identity;
+  // `UNAVAILABLE` after a grant when GitHub or the database fails, the
+  // handle then spent. The github arm is built; the session's own oidc
+  // provider answers `UNIMPLEMENTED` until it is built.
   rpc PollFreshSignIn(PollFreshSignInRequest) returns (PollFreshSignInResponse);
 
   // Completes a redirect fresh sign-in with its loopback redirect, returning
@@ -155,7 +165,9 @@ service AuthService {
   //
   // Errors: `INVALID_ARGUMENT` for a provider that is neither the session's
   // own nor the github provider of its link; `PERMISSION_DENIED` for refused
-  // credentials, or when another account authorised it. The plane answers
+  // credentials, or when another account authorised it; `FAILED_PRECONDITION`
+  // for a github provider, whose fresh sign-in completes by the device flow or
+  // through the HTTP edge (R4). The session's own oidc provider answers
   // `UNIMPLEMENTED` until it is built.
   rpc CompleteFreshSignIn(CompleteFreshSignInRequest) returns (CompleteFreshSignInResponse);
 

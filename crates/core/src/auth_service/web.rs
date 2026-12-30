@@ -12,10 +12,14 @@
 //!   Without it, the web device fallback: it starts GitHub's device flow with the cookie's value
 //!   as the device login's handle and gives the public origin followed by `return_to`. A `link`
 //!   needs an interactive session: a non-interactive one is refused with
-//!   `NON_INTERACTIVE_SESSION`, as `BeginLink` refuses it.
+//!   `NON_INTERACTIVE_SESSION`, as `BeginLink` refuses it. A `fresh_sign_in` is refused before
+//!   any pre-session is stored as `BeginFreshSignIn` refuses it: `NON_INTERACTIVE_SESSION` for a
+//!   non-interactive session, `PROVIDER_INVALID` for a provider neither the session's own nor
+//!   the github provider of its GitHub link, and `FAILED_PRECONDITION` for a linked session of
+//!   another kind on a plane that serves no links or whose link is not active.
 //! - **The callbacks' pre-session check.** Both callbacks run one check, in this order: the
 //!   cookie is present and its pre-session is taken, locked, unused and unexpired; its purpose
-//!   is `login` or `link`; it has no `redirect_uri`, so a CLI or console MCP loopback
+//!   is `login`, `link` or `fresh_sign_in`; it has no `redirect_uri`, so a CLI or console MCP loopback
 //!   pre-session never completes in a browser; `state` matches in constant time; and a
 //!   pre-session whose provider is served with another kind than the route's is refused. Only
 //!   then is it marked used, so every refusal of the check changes nothing.
@@ -28,7 +32,14 @@
 //!   transaction, run once more after a link conflict. It opens no session: the outcome is a
 //!   redirect to `return_to` ([`CallbackOutcome::Linked`]). A GitHub account linked to another
 //!   identity is refused with `GITHUB_ACCOUNT_LINKED`, and a GitHub user id other than the
-//!   link's with `DIFFERENT_GITHUB_ACCOUNT` (the same-account check), each storing nothing.
+//!   link's with `DIFFERENT_GITHUB_ACCOUNT` (the same-account check), each storing nothing. For
+//!   a `fresh_sign_in` pre-session it exchanges the code and runs the fresh sign-in's shared
+//!   core (`auth_service/fresh_sign_in.rs`) on the pre-session's session, which opens that
+//!   session's admin window as `github_fresh_sign_in` and opens no session: the outcome is a
+//!   redirect to `return_to` ([`CallbackOutcome::WindowOpened`]), the session cookie kept. Its
+//!   refusals are `SESSION_REQUIRED` for a session no longer valid, `DIFFERENT_GITHUB_ACCOUNT`
+//!   for another account, `GITHUB_ACCOUNT_LINKED`, and `NOT_ADMITTED` for a removal from the
+//!   admitting organisation, which ends the sessions it admitted.
 //! - **Oidc start.** [`WebSignIn::start_oidc`] refuses an insecure public origin and a bad
 //!   `return_to` as [`WebSignIn::start`] does, and sweeps the same way. It takes only the `login`
 //!   purpose (`PURPOSE_INVALID` otherwise) and a served oidc provider, stores a pre-session with
@@ -62,6 +73,7 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 
 use super::check::{database_unavailable, store_status};
 use super::device::DevicePollError;
+use super::fresh_sign_in::{FreshProvider, FreshRefusal, oidc_not_built};
 use super::github::{DevicePollOutcome, GitHubProvider, GrantedLogin, GrantedPoll};
 use super::links::{self, LinkOutcome};
 use super::oidc::OidcProvider;
@@ -283,6 +295,12 @@ pub enum CallbackOutcome {
         /// The public origin followed by the stored `return_to`.
         location: String,
     },
+    /// A fresh sign-in: the signed-in session's admin window is open, and no new session is
+    /// opened.
+    WindowOpened {
+        /// The public origin followed by the stored `return_to`.
+        location: String,
+    },
 }
 
 /// What a poll of the web device fallback found.
@@ -379,8 +397,11 @@ impl WebSignIn {
     /// `FAILED_PRECONDITION` with reason `INSECURE_PUBLIC_ORIGIN` on a public origin that drops
     /// the `Secure` cookies; `INVALID_ARGUMENT` for a bad `return_to`, an unknown provider or
     /// purpose; `UNAUTHENTICATED` for a `link` or `fresh_sign_in` without a valid session;
-    /// `PERMISSION_DENIED` with reason `NON_INTERACTIVE_SESSION` for a `link` of a
-    /// non-interactive session;
+    /// `PERMISSION_DENIED` with reason `NON_INTERACTIVE_SESSION` for a `link` or `fresh_sign_in`
+    /// of a non-interactive session; `INVALID_ARGUMENT` with `PROVIDER_INVALID` for a
+    /// `fresh_sign_in` through a provider neither the session's own nor the github provider of
+    /// its GitHub link, and `FAILED_PRECONDITION` for one of a linked session of another kind on
+    /// a plane that serves no links or whose link is not active;
     /// `FAILED_PRECONDITION` for those purposes in the device fallback, and for the sign-in App's
     /// own settings; `UNAVAILABLE` when the database or GitHub fails.
     pub async fn start(&self, request: StartRequest<'_>) -> Result<Started, WebRefusal> {
@@ -411,6 +432,16 @@ impl WebSignIn {
                         "NON_INTERACTIVE_SESSION",
                         "a non-interactive session cannot link a GitHub account",
                     ));
+                }
+                // A fresh sign-in is refused as at `BeginFreshSignIn`.
+                if purpose == PreSessionPurpose::FreshSignIn {
+                    match self.service.fresh_provider(&caller, provider).await {
+                        Ok(FreshProvider::GitHub(_)) => {}
+                        Ok(FreshProvider::Oidc) => {
+                            return Err(WebRefusal::of_status(&oidc_not_built()));
+                        }
+                        Err(refusal) => return Err(fresh_refused(&refusal)),
+                    }
                 }
                 Some(caller.session.id)
             }
@@ -549,7 +580,9 @@ impl WebSignIn {
             Ok(Consumed::Taken(pre_session))
                 if matches!(
                     pre_session.purpose,
-                    PreSessionPurpose::Login | PreSessionPurpose::Link
+                    PreSessionPurpose::Login
+                        | PreSessionPurpose::Link
+                        | PreSessionPurpose::FreshSignIn
                 ) =>
             {
                 pre_session
@@ -666,6 +699,11 @@ impl WebSignIn {
     /// then used. For a link, `FAILED_PRECONDITION` with `LINKS_UNAVAILABLE` on a plane that
     /// serves no links, `UNAUTHENTICATED` when its session is no longer valid, `ALREADY_EXISTS`
     /// with `GITHUB_ACCOUNT_LINKED` and `PERMISSION_DENIED` with `DIFFERENT_GITHUB_ACCOUNT`.
+    /// For a fresh sign-in, `UNAUTHENTICATED` with `SESSION_REQUIRED` when its session is no
+    /// longer valid, `PERMISSION_DENIED` with `DIFFERENT_GITHUB_ACCOUNT` for another account and
+    /// with `NOT_ADMITTED` for a removal from the admitting organisation, `ALREADY_EXISTS` with
+    /// `GITHUB_ACCOUNT_LINKED`, and `FAILED_PRECONDITION` for a linked session of another kind
+    /// whose link is gone or not active.
     /// `UNAVAILABLE` when GitHub or the database fails.
     pub async fn callback(
         &self,
@@ -713,6 +751,28 @@ impl WebSignIn {
             )
             .await
             .map_err(|error| exchange_refused(&error))?;
+        if pre_session.purpose == PreSessionPurpose::FreshSignIn {
+            let session = pre_session.session.as_ref().ok_or_else(session_required)?;
+            self.service
+                .fresh_granted(
+                    github,
+                    self.service.links.as_deref(),
+                    session,
+                    None,
+                    &tokens,
+                )
+                .await
+                .map_err(|refusal| fresh_refused(&refusal))?;
+            drop(tokens);
+            return Ok(CallbackOutcome::WindowOpened {
+                location: self.on_origin(
+                    pre_session
+                        .return_to
+                        .as_deref()
+                        .unwrap_or(DEFAULT_RETURN_TO),
+                ),
+            });
+        }
         if let Some(links) = links {
             self.link(&links, github, &pre_session, &tokens).await?;
             return Ok(CallbackOutcome::Linked {
@@ -1173,6 +1233,32 @@ fn link_refused(refusal: &LinkOutcome) -> WebRefusal {
         LinkOutcome::LinkedElsewhere => "GITHUB_ACCOUNT_LINKED",
         LinkOutcome::DifferentAccount => "DIFFERENT_GITHUB_ACCOUNT",
         LinkOutcome::Stored(_) => "INTERNAL",
+    };
+    WebRefusal::new(status.code(), reason, status.message())
+}
+
+/// The refusal of a session a fresh sign-in needs that is no longer valid.
+fn session_required() -> WebRefusal {
+    WebRefusal::new(
+        Code::Unauthenticated,
+        "SESSION_REQUIRED",
+        "a fresh sign-in needs a signed-in session",
+    )
+}
+
+/// The refusal of a fresh sign-in.
+fn fresh_refused(refusal: &FreshRefusal) -> WebRefusal {
+    let status = refusal.status();
+    let reason = match refusal {
+        FreshRefusal::NonInteractive => "NON_INTERACTIVE_SESSION",
+        FreshRefusal::ProviderInvalid => "PROVIDER_INVALID",
+        FreshRefusal::SessionGone => return session_required(),
+        FreshRefusal::DifferentAccount => "DIFFERENT_GITHUB_ACCOUNT",
+        FreshRefusal::LinkedElsewhere => "GITHUB_ACCOUNT_LINKED",
+        FreshRefusal::NotAdmitted => "NOT_ADMITTED",
+        FreshRefusal::NotFound | FreshRefusal::Status(_) => {
+            return WebRefusal::of_status(&status);
+        }
     };
     WebRefusal::new(status.code(), reason, status.message())
 }
