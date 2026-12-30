@@ -780,8 +780,10 @@ async fn an_absent_config_skips_nothing() {
 async fn a_config_that_does_not_load_keeps_the_last_lists() {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
-    let world = keeper_failure("mintswarm/review").config(&repo_config(&["mintswarm/cla"]));
+    let mut world = keeper_failure("mintswarm/review").config(&repo_config(&["mintswarm/cla"]));
+    world.issue(1).labels = vec!["component:core".into()];
     let board = Board::ready(&world, None).await;
+    assert_eq!(item(&board.view().await, 1)["components"], json!(["core"]));
     // Other tests running at once may have cached the warning's interest without this
     // subscriber.
     tracing::callsite::rebuild_interest_cache();
@@ -793,6 +795,7 @@ async fn a_config_that_does_not_load_keeps_the_last_lists() {
         item(&view, 1)["pr"]["checks"],
         json!({"total": 1, "completed": 1, "failed": 0})
     );
+    assert_eq!(item(&view, 1)["components"], json!(["core"]));
     let lines = capture.lines();
     assert!(
         lines

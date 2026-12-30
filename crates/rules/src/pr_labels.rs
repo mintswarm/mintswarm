@@ -142,14 +142,11 @@ pub fn view_of(config: &RepoConfig) -> Result<View, Error> {
     })
 }
 
-/// An error unless `labels` suit the components in `paths` and the label of each is neither a
-/// band label nor another `msw-<family>:<value>` label, which the rule never reads as component
-/// labels.
+/// An error unless the label of each component in `paths` is neither a band label nor another
+/// `msw-<family>:<value>` label, which the rule never reads as component labels. Whether
+/// `labels` suit the components ([`ComponentLabels::checked`]) is not checked here: a [`View`]'s
+/// labels were checked when [`view_of`] built it.
 fn guard(labels: &ComponentLabels, paths: &BTreeMap<String, Vec<String>>) -> Result<(), Error> {
-    labels
-        .clone()
-        .checked(paths.keys())
-        .map_err(Error::Components)?;
     let verdict = verdict_pattern()?;
     for component in paths.keys() {
         let built = labels.label(component);
