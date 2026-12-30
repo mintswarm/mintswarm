@@ -5,7 +5,8 @@
 //! one record. [`encode_line`] writes it as a journal line and [`decode_line`] reads one back
 //! to the same [`Fact`], so the plane and the report tool need no second decoder. A runner's
 //! `Facts` event carries the same messages, but one of its requests may hold several records:
-//! [`split`] divides it into one-record requests and decodes each on its own.
+//! [`split`] divides it into one-record requests and decodes each on its own. [`journal`] reads
+//! the journal's day files of these lines, giving each decoded line's [`Export`] and [`Fact`].
 //!
 //! # The request
 //!
@@ -72,6 +73,7 @@ use crate::opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest;
 use crate::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
 
 mod fact;
+pub mod journal;
 pub mod json;
 
 /// One OTLP export request: spans or log records.

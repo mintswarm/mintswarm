@@ -20,7 +20,6 @@ use std::process::Command;
 use mintswarm_domain::facts::Fact;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_rules::exit;
-use mintswarm_runner::journal;
 use mintswarm_runner::tool::field;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -216,9 +215,9 @@ impl Fixture {
 
     /// The facts in the journal, in line order.
     fn facts(&self) -> Vec<Fact> {
-        journal::read(self.journal.path())
+        mintswarm_proto::otlp::journal::read(self.journal.path())
             .unwrap()
-            .flat_map(|day| day.unwrap().facts)
+            .flat_map(|day| day.unwrap().into_facts())
             .collect()
     }
 

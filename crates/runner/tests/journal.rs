@@ -1,5 +1,6 @@
-//! `mintswarm_runner::journal`: the directory, the UTC day files, the append protocol and the
-//! reader of the fact journal. The reader's lines are the proto crate's golden journal lines.
+//! `mintswarm_runner::journal`: the directory, the UTC day files and the append protocol of the
+//! fact journal. The reader's tests are in `crates/proto/tests/journal.rs`; the day-file names
+//! and the metrics fixture lines are checked here against that reader.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -9,10 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_proto::otlp;
-use mintswarm_proto::test_fixtures::JOURNAL_LINES;
-use mintswarm_runner::journal::{
-    self, DEFAULT_UNDER_HOME, JournalError, LOCK_FILE, SkipReason, Skipped,
-};
+use mintswarm_runner::journal::{self, DEFAULT_UNDER_HOME, JournalError, LOCK_FILE};
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
 
@@ -192,78 +190,38 @@ fn directory_created_when_missing() {
     assert_eq!(fs::read_to_string(path).unwrap(), "{}\n");
 }
 
-/// The first `n` golden journal lines.
-fn golden(n: usize) -> Vec<&'static str> {
-    let lines: Vec<&str> = JOURNAL_LINES.lines().take(n).collect();
-    assert_eq!(lines.len(), n);
-    lines
+#[test]
+fn day_file_names_pass_the_readers_check() {
+    let dir = Path::new("/journal");
+    // 4 102 444 800 is 2100-01-01T00:00:00Z.
+    for secs in [
+        0,
+        DAY * 86_400,
+        DAY * 86_400 + 86_399,
+        4_102_444_800 + 86_400 * 40,
+    ] {
+        let path = journal::day_file(dir, secs);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(otlp::journal::is_day_file(name), "{name}");
+    }
 }
 
 #[test]
-fn read_skips_trailing_partial_line() {
-    let tmp = tempfile::tempdir().unwrap();
-    let lines = golden(2);
-    let path = tmp.path().join("2026-11-26.jsonl");
-    let half = &lines[1][..lines[1].len() / 2];
-    fs::write(&path, format!("{}\n{}\n{half}", lines[0], lines[1])).unwrap();
-    let days: Vec<_> = journal::read(tmp.path())
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(days.len(), 1);
-    let expected: Vec<_> = lines
-        .iter()
-        .map(|line| otlp::decode_line(line).unwrap())
-        .collect();
-    assert_eq!(days[0].facts, expected);
-    assert_eq!(
-        days[0].skipped,
-        [Skipped {
-            path: path.clone(),
-            reason: SkipReason::Partial,
-        }]
-    );
-}
-
-#[test]
-fn read_skips_undecodable_lines() {
-    let tmp = tempfile::tempdir().unwrap();
-    let lines = golden(1);
-    let path = tmp.path().join("2026-11-26.jsonl");
-    fs::write(&path, format!("{{}}\n{}\n\n", lines[0])).unwrap();
-    let day = journal::read(tmp.path()).unwrap().next().unwrap().unwrap();
-    assert_eq!(day.facts.len(), 1);
-    let reasons: Vec<SkipReason> = day.skipped.iter().map(|s| s.reason).collect();
-    assert_eq!(
-        reasons,
-        [SkipReason::Undecodable(1), SkipReason::Undecodable(3)]
-    );
-}
-
-#[test]
-fn read_is_newest_first_and_lazy() {
-    let tmp = tempfile::tempdir().unwrap();
-    let lines = golden(3);
-    let older = tmp.path().join("2026-11-25.jsonl");
-    let newer = tmp.path().join("2026-11-26.jsonl");
-    fs::write(&older, format!("{}\n", lines[0])).unwrap();
-    fs::write(&newer, format!("{}\n", lines[1])).unwrap();
-    fs::write(tmp.path().join("notes.jsonl"), "x").unwrap();
-    fs::write(tmp.path().join(LOCK_FILE), "").unwrap();
-    let mut days = journal::read(tmp.path()).unwrap();
-    let first = days.next().unwrap().unwrap();
-    assert_eq!(first.path, newer);
-    // The older file is read only now, so its new content is what the reader sees.
-    fs::write(&older, format!("{}\n", lines[2])).unwrap();
-    let second = days.next().unwrap().unwrap();
-    assert_eq!(second.path, older);
-    assert_eq!(second.facts, [otlp::decode_line(lines[2]).unwrap()]);
-    assert!(days.next().is_none());
-}
-
-#[test]
-fn read_of_a_missing_directory_is_empty() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut days = journal::read(&tmp.path().join("absent")).unwrap();
-    assert!(days.next().is_none());
+fn metrics_fixture_lines_write_back_byte_for_byte() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/metrics/journal");
+    let mut count = 0;
+    for day in otlp::journal::read(&dir).unwrap() {
+        let day = day.unwrap();
+        assert!(day.skipped.is_empty(), "{:?}", day.skipped);
+        let text = fs::read_to_string(&day.path).unwrap();
+        let expected: Vec<&str> = text.lines().collect();
+        let written: Vec<String> = day
+            .lines
+            .iter()
+            .map(|line| otlp::json::to_json(&line.export))
+            .collect();
+        assert_eq!(written, expected, "{}", day.path.display());
+        count += written.len();
+    }
+    assert!(count > 0, "the fixture journal is empty");
 }

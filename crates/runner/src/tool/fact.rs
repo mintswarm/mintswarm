@@ -366,7 +366,7 @@ pub(crate) fn item_facts(
     stderr: &mut impl Write,
 ) -> Result<Vec<Fact>, Unusable> {
     let mut days = Vec::new();
-    for day in journal::read(dir).map_err(|e| Unusable::new(e.to_string()))? {
+    for day in otlp::journal::read(dir).map_err(|e| Unusable::new(e.to_string()))? {
         let day = day.map_err(|e| Unusable::new(e.to_string()))?;
         for skipped in &day.skipped {
             let _ = writeln!(
@@ -376,7 +376,7 @@ pub(crate) fn item_facts(
                 skipped.reason
             );
         }
-        days.push(day.facts);
+        days.push(day.into_facts());
     }
     Ok(days
         .into_iter()
