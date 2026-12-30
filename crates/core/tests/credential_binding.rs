@@ -212,7 +212,7 @@ fn installation(id: i64, role: AppRole) -> Installation {
         host: Host::Github,
         id: InstallationId(id),
         account: Login("acme".to_owned()),
-        role: Some(role),
+        role,
     }
 }
 

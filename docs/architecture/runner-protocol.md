@@ -30,7 +30,7 @@ The plane serves `RunnerService` in a relaxed development mode when its settings
 - **Credentials.** The fence of a request is trusted and not checked, and credentials are minted for the project's code repositories, its definitions and settings locations and its memory store alike. A fenced push to a code repository or a location reads no bundle and is minted as an unfenced push is, with `contents: write` and never `workflows`, since this mode has no blob RPCs. The plane answers in this order:
   1. a `repo_key` the project does not name, or a location with an unknown role, gets `unknown_target`; a `repo_key` it names stands for that code repository, with its own installation, as the memory store does, and a location stands for its own repository and installation;
   2. a target that names no installation, or one the project does not list, gets `no_installation`;
-  3. an installation whose role is not `bee`, a keeper's or one with no role, gets `policy`;
+  3. an installation whose role is not `bee`, a keeper's or a sign-in's, gets `policy`;
   4. otherwise the plane mints a token from that installation for the target's repository only, narrowed to the intention. The answer's `permissions` are the ones GitHub granted. A plane with no bee token client, or a mint that failed before GitHub was reached, gets `unavailable`, and a mint GitHub refused or failed to answer gets `host_refused`.
 
   The plane's span of a credential request records only its target, its intention and its outcome, and no token is logged. The handler of these rules is the plane's permanent one.

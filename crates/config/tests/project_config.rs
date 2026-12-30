@@ -15,7 +15,7 @@
 //! `stage_capabilities` over the stage files of a loaded config, and `ceiling.yaml`, read from its
 //! own file beside the documents or the transitional `config.yaml` and refused without content.
 //! Also the App-role resolver over a record's installations: a role with no installation on the
-//! repository's account, one only role-less, on another account or of another role, is
+//! repository's account, one on another account or of another role, is
 //! unresolved, one installed on the account in any case resolves, and unmapped actions are an
 //! error; and the repository settings document check, naming the repo key of a missing document.
 //! Also `read_project_settings`, the settings-only read, and `read_component_names`, the
@@ -2802,7 +2802,7 @@ fn a_transitional_config_with_a_ceiling_or_permissions_block_is_refused() {
 
 /// `one_repo`, its repository `a` at `o/a`, with `installations`, each `(account, role)` on
 /// GitHub, built through `ProjectDraft::new`.
-fn one_repo_installed(installations: &[(&str, Option<AppRole>)]) -> ProjectRecord {
+fn one_repo_installed(installations: &[(&str, AppRole)]) -> ProjectRecord {
     let base = one_repo();
     let parts = ProjectParts {
         id: base.id().clone(),
@@ -2852,9 +2852,8 @@ fn a_role_with_no_installation_of_it_on_the_account_is_unresolved() {
     }];
     for installations in [
         &[][..],
-        &[("o", None)][..],
-        &[("elsewhere", Some(AppRole::Keeper))][..],
-        &[("o", Some(AppRole::Bee))][..],
+        &[("elsewhere", AppRole::Keeper)][..],
+        &[("o", AppRole::Bee)][..],
     ] {
         let record = one_repo_installed(installations);
         assert_eq!(unresolved_for(&record), unresolved, "{installations:?}");
@@ -2864,7 +2863,8 @@ fn a_role_with_no_installation_of_it_on_the_account_is_unresolved() {
 #[test]
 fn a_role_installed_on_the_account_resolves_in_any_case() {
     for account in ["o", "O"] {
-        let record = one_repo_installed(&[("o-other", None), (account, Some(AppRole::Keeper))]);
+        let record =
+            one_repo_installed(&[("o-other", AppRole::Keeper), (account, AppRole::Keeper)]);
         assert_eq!(unresolved_for(&record), [], "{account}");
         let repository = &record.repositories()[0];
         assert_eq!(
@@ -2877,7 +2877,7 @@ fn a_role_installed_on_the_account_resolves_in_any_case() {
 
 #[test]
 fn unmapped_actions_are_an_error_not_no_roles() {
-    let record = one_repo_installed(&[("o", Some(AppRole::Keeper))]);
+    let record = one_repo_installed(&[("o", AppRole::Keeper)]);
     let config = load(&config_only(&record), &record).expect("config.yaml loads");
     assert!(
         matches!(

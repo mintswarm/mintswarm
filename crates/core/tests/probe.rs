@@ -1,5 +1,4 @@
-//! `probe_project` against the fake host: coverage by role, role-less and public source
-//! trackers, location refs and the orphan branch offer, the presence reads and the full load with
+//! `probe_project` against the fake host: coverage by role and public source trackers, location refs and the orphan branch offer, the presence reads and the full load with
 //! one entry per document, the repository settings and App-role checks, each tracker's checks
 //! for both roles with its serves report and refusal, the labels-mode expansion, several failures
 //! in one run, and a passing project with or without warnings. Only variants, subjects, classes
@@ -109,7 +108,7 @@ fn tracking_key() -> TrackerKey {
 }
 
 /// An installation `id` on `acme` with `role`.
-fn installation(id: i64, role: Option<AppRole>) -> Installation {
+fn installation(id: i64, role: AppRole) -> Installation {
     Installation {
         host: Host::Github,
         id: InstallationId(id),
@@ -140,7 +139,7 @@ fn name_installation(parts: &mut ProjectParts, id: i64) {
 fn base_parts(repositories: &[&str]) -> ProjectParts {
     let repositories: Vec<(&str, &str)> = repositories.iter().map(|repo| (*repo, "main")).collect();
     let mut parts = parts("p", &repositories, REPO);
-    parts.installations = vec![installation(INSTALLATION, Some(AppRole::Keeper))];
+    parts.installations = vec![installation(INSTALLATION, AppRole::Keeper)];
     name_installation(&mut parts, INSTALLATION);
     parts
 }
@@ -206,8 +205,7 @@ fn named(record: &ProjectRecord) -> Vec<(String, Option<InstallationId>)> {
 /// A host that serves everything a passing `record` needs: the keys of the bee and the keeper,
 /// each role installation on every repository that names it with [`FULL`], issues enabled and
 /// readable and no labels on every tracker and location repository, [`ISSUE_TYPES`] on every
-/// account, both location heads, and every document. A role-less installation is left to the
-/// test.
+/// account, both location heads, and every document.
 fn serve_passing(record: &ProjectRecord) -> FakeHost {
     let host = FakeHost::new();
     serve_passing_on(&host, record);
@@ -223,7 +221,7 @@ fn serve_passing_on(host: &FakeHost, record: &ProjectRecord) {
                 .installations()
                 .iter()
                 .find(|installation| installation.id == *id)
-                .and_then(|installation| installation.role)
+                .map(|installation| installation.role)
         });
         if let (Some(id), Some(role)) = (id, role) {
             host.set_installation(role, &repository, id.0, FULL);
@@ -613,52 +611,6 @@ async fn public_source_passes_coverage_with_its_targets_token() {
 }
 
 #[tokio::test]
-async fn roleless_installation_read_by_a_held_key_covers() {
-    let mut parts = base_parts(&[REPO]);
-    parts.installations = vec![installation(INSTALLATION, None)];
-    let record = build(parts);
-    let host = serve_passing(&record);
-    host.set_installation(AppRole::Keeper, REPO, INSTALLATION, FULL);
-    let report = probe(&record, &host).await;
-    assert_eq!(report.failures, []);
-    assert!(report.passed());
-    let calls = host.probe_calls();
-    assert!(calls.contains(&ProbeCall {
-        read: ProbeRead::Installation,
-        repository: REPO.to_owned(),
-        app: AppRole::Bee,
-        credential: None,
-    }));
-    let credentialed: Vec<&ProbeCall> = calls
-        .iter()
-        .filter(|call| call.credential.is_some())
-        .collect();
-    assert!(!credentialed.is_empty());
-    for call in credentialed {
-        assert_eq!(call.credential, Some(keeper_credential(REPO)), "{call:?}");
-    }
-}
-
-#[tokio::test]
-async fn roleless_installation_no_key_reads_is_not_shown_covered() {
-    let mut parts = base_parts(&[REPO]);
-    parts.repositories.push(code_repository(GADGETS));
-    parts.installations = vec![installation(INSTALLATION, None)];
-    let record = build(parts);
-    let host = serve_passing(&record);
-    let report = probe(&record, &host).await;
-    assert!(!report.passed());
-    assert_eq!(
-        coverage_failures(&report),
-        [&ProbeFailure::NotShownCovered {
-            installation: InstallationId(INSTALLATION),
-            repositories: vec![REPO.to_owned(), GADGETS.to_owned()],
-            class: None,
-        }]
-    );
-}
-
-#[tokio::test]
 async fn tracking_tracker_refused_with_each_reason() {
     let record = one_repo();
     let host = serve_passing(&record);
@@ -704,10 +656,10 @@ async fn tracking_tracker_refused_with_each_reason() {
 #[tokio::test]
 async fn unresolved_role_is_a_warning_only() {
     let mut parts = base_parts(&[REPO]);
-    parts.installations = vec![installation(INSTALLATION, None)];
+    parts.installations = vec![installation(INSTALLATION, AppRole::Bee)];
     let record = build(parts);
     let host = serve_passing(&record);
-    host.set_installation(AppRole::Keeper, REPO, INSTALLATION, FULL);
+    host.set_installation(AppRole::Bee, REPO, INSTALLATION, FULL);
     put_setting(
         &host,
         &record,
@@ -1200,7 +1152,7 @@ fn other_repo() -> ProjectRecord {
         host: Host::Github,
         id: InstallationId(OTHER_INSTALLATION),
         account: Login("other".to_owned()),
-        role: Some(AppRole::Keeper),
+        role: AppRole::Keeper,
     }];
     name_installation(&mut parts, OTHER_INSTALLATION);
     build(parts)

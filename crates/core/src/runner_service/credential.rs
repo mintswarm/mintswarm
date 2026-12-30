@@ -123,7 +123,7 @@ pub trait PushCheck: sealed::Sealed + Send + Sync {
 ///    record's installations, since the record refuses one that is not.
 /// 2. A target that names no installation, or one that is not among the record's
 ///    installations on the target's host, is refused with `NO_INSTALLATION`.
-/// 3. An installation whose role is not `bee` (`keeper`, `sign-in` or none) is refused with
+/// 3. An installation whose role is not `bee` (`keeper` or `sign-in`) is refused with
 ///    `POLICY`.
 /// 4. A push to a code repository or a location with a fence goes through `pushes`, once the
 ///    plane has a bee token client (rule 6), and `pushes` answers whether it changes
@@ -265,7 +265,7 @@ async fn resolve_and_mint<P: PushCheck>(
             "the target's installation is not among the project's installations",
         );
     };
-    if installation.role != Some(AppRole::Bee) {
+    if installation.role != AppRole::Bee {
         return refuse(
             CredentialDenialReason::Policy,
             "the target's installation does not have the bee role",

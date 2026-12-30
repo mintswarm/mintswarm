@@ -2870,8 +2870,8 @@ async fn serve_plane(
     };
     let keeper = build_keeper(&config, keys.remove(&AppRole::Keeper))?;
     let bee_read = keys.remove(&AppRole::Bee);
-    // The probe reads an installation with no role with each App key serve holds: the bee's too
-    // when it was read and its client builds.
+    // The probe reads a bee installation with the bee's key when that key was read and its client
+    // builds.
     let probe_bee = bee_read.as_ref().and_then(|read| {
         let entry = read.as_ref().ok()?;
         let app = config.apps.get(&AppRole::Bee)?;

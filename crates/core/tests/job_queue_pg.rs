@@ -2793,6 +2793,13 @@ const FACTS_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229080711_facts.up.sql");
 const FACTS_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261229080711_facts.down.sql");
+/// The migration that keeps an installation's role from being null.
+const ROLE_REQUIRED_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261230104833_installation_role_required.up.sql"
+);
+const ROLE_REQUIRED_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261230104833_installation_role_required.down.sql"
+);
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2889,6 +2896,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(
+        &admin,
+        ROLE_REQUIRED_DOWN,
+        "the installation role's down migration",
+    )
+    .await;
     run_migration(&admin, FACTS_DOWN, "the facts' down migration").await;
     run_migration(
         &admin,
@@ -3283,6 +3296,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     )
     .await;
     run_migration(&admin, FACTS_UP, "the facts' up migration").await;
+    run_migration(
+        &admin,
+        ROLE_REQUIRED_UP,
+        "the installation role's up migration",
+    )
+    .await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }

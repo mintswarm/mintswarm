@@ -215,21 +215,15 @@ pub(crate) fn optional_target(
     tracker_key(map, path, "target").map(Some)
 }
 
-/// `role` of the installation entry `map` at `path`, when given: `bee`, `keeper` or `sign-in`.
-pub(crate) fn optional_app_role(
-    map: &Map<String, Value>,
-    path: &Path,
-) -> Result<Option<AppRole>, Error> {
-    let Some(value) = map.get("role") else {
-        return Ok(None);
-    };
+/// `role` of the installation entry `map` at `path`, required: `bee`, `keeper` or `sign-in`.
+pub(crate) fn app_role(map: &Map<String, Value>, path: &Path) -> Result<AppRole, Error> {
+    let value = field(map, path, "role")?;
     let role_path = path.key("role");
     let role = string(value, &role_path)?;
     AppRole::ALL
         .iter()
         .copied()
         .find(|known| known.as_str() == role)
-        .map(Some)
         .ok_or_else(|| Error::schema(&role_path, "must be bee, keeper or sign-in"))
 }
 

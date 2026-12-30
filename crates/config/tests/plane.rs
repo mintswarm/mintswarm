@@ -77,6 +77,7 @@ projects:
       - host: github
         installation_id: 4242
         account: mintswarm
+        role: keeper
     repositories:
       - repo_key: mintswarm--mintswarm
         repo: mintswarm/mintswarm
@@ -301,7 +302,7 @@ fn full_document_loads() {
             host: Host::Github,
             id: InstallationId(4242),
             account: Login("mintswarm".to_owned()),
-            role: None,
+            role: AppRole::Keeper,
         }],
         definitions: location("mintswarm/mintswarm", "master", ".mintswarm", Some(4242)),
         settings: Some(location(
@@ -367,7 +368,7 @@ fn absent_memories_take_the_settings_installation_and_given_ones_fill_their_gaps
     );
     let text = text.replace(
         "    decision_tracker: n\n",
-        "    installations:\n      - installation_id: 9\n        account: o\n    decision_tracker: n\n",
+        "    installations:\n      - installation_id: 9\n        account: o\n        role: keeper\n    decision_tracker: n\n",
     );
     let config = load(&text).expect("loads");
     assert_eq!(
@@ -677,7 +678,7 @@ fn unknown_keys_are_refused() {
         ),
         (
             entry(
-                "    installations:\n      - installation_id: 1\n        account: o\n        extra: 1\n",
+                "    installations:\n      - installation_id: 1\n        account: o\n        role: keeper\n        extra: 1\n",
             ),
             "projects[0].installations[0].extra",
         ),
@@ -778,11 +779,15 @@ fn project_values_are_checked() {
             "projects[0].owner.id",
         ),
         (
-            entry("    installations:\n      - installation_id: 0\n        account: o\n"),
+            entry(
+                "    installations:\n      - installation_id: 0\n        account: o\n        role: keeper\n",
+            ),
             "projects[0].installations[0].installation_id",
         ),
         (
-            entry("    installations:\n      - installation_id: 1\n        account: ''\n"),
+            entry(
+                "    installations:\n      - installation_id: 1\n        account: ''\n        role: keeper\n",
+            ),
             "projects[0].installations[0].account",
         ),
         (
@@ -1089,18 +1094,14 @@ fn the_url_and_password_are_never_shown() {
 }
 
 #[test]
-fn an_installation_without_a_role_has_none() {
-    let config = load(&entry(
-        "    installations:\n      - installation_id: 1\n        account: o\n      - installation_id: 2\n        account: o\n",
-    ))
-    .expect("loads");
-    let installations = config.projects[0].installations();
-    assert_eq!(installations.len(), 2);
-    assert!(
-        installations
-            .iter()
-            .all(|installation| installation.role.is_none())
+fn an_installation_without_a_role_is_refused_at_its_path() {
+    let error = schema_error_at(
+        load(&entry(
+            "    installations:\n      - installation_id: 1\n        account: o\n        role: bee\n      - installation_id: 2\n        account: o\n",
+        )),
+        "projects[0].installations[1].role",
     );
+    assert_eq!(error.message(), "is missing");
 }
 
 #[test]
@@ -1109,10 +1110,7 @@ fn an_installation_takes_its_role() {
         "    installations:\n      - installation_id: 1\n        account: o\n        role: keeper\n",
     ))
     .expect("loads");
-    assert_eq!(
-        config.projects[0].installations()[0].role,
-        Some(AppRole::Keeper)
-    );
+    assert_eq!(config.projects[0].installations()[0].role, AppRole::Keeper);
     let error = schema_error_at(
         load(&entry(
             "    installations:\n      - installation_id: 1\n        account: o\n        role: admin\n",

@@ -438,7 +438,7 @@ async fn the_installation_hook_runs_the_availability_hook_and_signals_the_projec
         host: mintswarm_domain::hosting::Host::Github,
         id: InstallationId(7),
         account: mintswarm_domain::tracker::Login("acme".to_owned()),
-        role: Some(AppRole::Keeper),
+        role: AppRole::Keeper,
     }];
     let widgets = ProjectRecord::new(parts).expect("a valid record");
     let reruns = ProbeReruns::new(std::slice::from_ref(&widgets));

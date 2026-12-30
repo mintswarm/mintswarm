@@ -157,8 +157,8 @@ fn project_of(repositories: &[&str], installations: Vec<Installation>) -> Projec
     ProjectRecord::new(parts).expect("a valid project record")
 }
 
-/// The GitHub installation `id` on `account`, playing `role`, if any.
-fn installation(id: i64, account: &str, role: Option<AppRole>) -> Installation {
+/// The GitHub installation `id` on `account`, playing `role`.
+fn installation(id: i64, account: &str, role: AppRole) -> Installation {
     Installation {
         host: Host::Github,
         id: InstallationId(id),
@@ -646,8 +646,11 @@ fn merge_apps(actions: &ProjectActions, repository: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn an_installation_without_a_role_resolves_no_keeper() {
-    let project = project_of(&[WIDGETS, GADGETS], vec![installation(1, "acme", None)]);
+async fn an_account_with_only_a_bee_installation_resolves_no_keeper() {
+    let project = project_of(
+        &[WIDGETS, GADGETS],
+        vec![installation(1, "acme", AppRole::Bee)],
+    );
     let actions = actions_read(&project, &pairs(), |_| {}).await;
     assert!(merge_apps(&actions, WIDGETS).is_empty());
 }
@@ -656,7 +659,7 @@ async fn an_installation_without_a_role_resolves_no_keeper() {
 async fn a_keeper_installation_on_the_account_trusts_the_keepers_merge() {
     let project = project_of(
         &[WIDGETS, GADGETS],
-        vec![installation(1, "acme", Some(AppRole::Keeper))],
+        vec![installation(1, "acme", AppRole::Keeper)],
     );
     let actions = actions_read(&project, &pairs(), |_| {}).await;
     assert_eq!(merge_apps(&actions, WIDGETS), [KEEPER_SLUG]);
@@ -685,8 +688,8 @@ async fn each_repository_resolves_the_keeper_through_its_own_account() {
     let project = project_of(
         &[WIDGETS, OTHER_GADGETS],
         vec![
-            installation(1, "acme", Some(AppRole::Keeper)),
-            installation(2, "other", None),
+            installation(1, "acme", AppRole::Keeper),
+            installation(2, "other", AppRole::Bee),
         ],
     );
     let actions = actions_read(&project, &pairs(), |host| {
@@ -702,8 +705,8 @@ async fn repository_rows_come_from_each_repositorys_document_and_project_rows_ar
     let project = project_of(
         &[WIDGETS, OTHER_GADGETS],
         vec![
-            installation(1, "acme", Some(AppRole::Keeper)),
-            installation(2, "other", Some(AppRole::Keeper)),
+            installation(1, "acme", AppRole::Keeper),
+            installation(2, "other", AppRole::Keeper),
         ],
     );
     let actions = actions_read(&project, &pairs(), |host| {
@@ -752,10 +755,7 @@ tracker:
 
 #[tokio::test]
 async fn a_config_yaml_alone_loads_its_slugs_through_the_pairs() {
-    let project = project_of(
-        &[WIDGETS],
-        vec![installation(1, "acme", Some(AppRole::Keeper))],
-    );
+    let project = project_of(&[WIDGETS], vec![installation(1, "acme", AppRole::Keeper)]);
     let host = FakeHost::new();
     host.put_file(
         SETTINGS_REPO,

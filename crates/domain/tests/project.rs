@@ -50,7 +50,7 @@ fn source(key: &str, locator: &str, target: Option<&str>) -> Tracker {
     }
 }
 
-fn installation(id: i64, account: &str, role: Option<AppRole>) -> Installation {
+fn installation(id: i64, account: &str, role: AppRole) -> Installation {
     Installation {
         host: Host::Github,
         id: InstallationId(id),
@@ -254,7 +254,9 @@ fn an_unknown_installation_id_is_refused() {
 #[test]
 fn a_known_installation_id_is_accepted() {
     let mut parts = stand_in();
-    parts.installations.push(installation(7, "mintswarm", None));
+    parts
+        .installations
+        .push(installation(7, "mintswarm", AppRole::Bee));
     parts.repositories[0].installation_id = Some(InstallationId(7));
     parts.memories.installation_id = Some(InstallationId(7));
     assert!(ProjectRecord::new(parts).is_ok());
@@ -263,7 +265,7 @@ fn a_known_installation_id_is_accepted() {
 #[test]
 fn an_installation_listed_twice_is_refused() {
     let mut parts = stand_in();
-    let listed = installation(7, "mintswarm", None);
+    let listed = installation(7, "mintswarm", AppRole::Bee);
     parts.installations = vec![listed.clone(), listed];
     assert!(matches!(
         ProjectRecord::new(parts),
@@ -441,8 +443,8 @@ fn two_installations_holding_one_role_on_an_account_are_refused() {
     for account in ["mintswarm", "MintSwarm"] {
         let mut parts = stand_in();
         parts.installations = vec![
-            installation(7, "mintswarm", Some(AppRole::Keeper)),
-            installation(8, account, Some(AppRole::Keeper)),
+            installation(7, "mintswarm", AppRole::Keeper),
+            installation(8, account, AppRole::Keeper),
         ];
         let error = ProjectRecord::new(parts).expect_err("a role held twice");
         assert_eq!(
@@ -462,20 +464,27 @@ fn two_installations_holding_one_role_on_an_account_are_refused() {
 }
 
 #[test]
-fn installations_without_a_role_or_with_different_roles_share_an_account() {
+fn installations_with_different_roles_share_an_account() {
     let mut parts = stand_in();
     parts.installations = vec![
-        installation(7, "mintswarm", None),
-        installation(8, "mintswarm", None),
-    ];
-    assert!(ProjectRecord::new(parts).is_ok());
-    let mut parts = stand_in();
-    parts.installations = vec![
-        installation(7, "mintswarm", Some(AppRole::Bee)),
-        installation(8, "mintswarm", Some(AppRole::Keeper)),
+        installation(7, "mintswarm", AppRole::Bee),
+        installation(8, "mintswarm", AppRole::Keeper),
     ];
     let record = ProjectRecord::new(parts).expect("a record");
-    assert_eq!(record.installations()[0].role, Some(AppRole::Bee));
+    assert_eq!(record.installations()[0].role, AppRole::Bee);
+    let mut parts = stand_in();
+    parts.installations = vec![
+        installation(7, "mintswarm", AppRole::Bee),
+        installation(8, "mintswarm", AppRole::SignIn),
+    ];
+    let record = ProjectRecord::new(parts).expect("a record");
+    assert_eq!(record.installations()[1].role, AppRole::SignIn);
+}
+
+#[test]
+fn an_installation_always_names_its_role() {
+    let role: AppRole = installation(7, "mintswarm", AppRole::Bee).role;
+    assert_eq!(role, AppRole::Bee);
 }
 
 #[test]
