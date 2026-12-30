@@ -8,7 +8,9 @@
 //! - `GET /auth/github/callback` completes GitHub's redirect: `302` to the public origin followed
 //!   by the stored `return_to`, never a value from the callback, clearing the pre-session cookie
 //!   and setting the session cookie. A `purpose=link` flow's callback links the signed-in
-//!   identity and sets no session cookie: it only clears the pre-session cookie.
+//!   identity and sets no session cookie: it only clears the pre-session cookie. So does a
+//!   `purpose=fresh_sign_in` flow's, which opens the signed-in session's admin window and keeps
+//!   its session cookie.
 //! - `GET /auth/oidc/start?return_to=&provider=` starts an oidc provider's browser sign-in: `302`
 //!   to the issuer's authorise URL, setting the pre-session cookie. It takes only the `login`
 //!   purpose.
@@ -252,7 +254,7 @@ async fn callback(
             signed_in(&mut response, &edge.names, &signed);
             response
         }
-        Ok(CallbackOutcome::Linked { location }) => {
+        Ok(CallbackOutcome::Linked { location } | CallbackOutcome::WindowOpened { location }) => {
             let mut response = match redirect(&location) {
                 Ok(response) => response,
                 Err(refused) => return refusal(&refused),

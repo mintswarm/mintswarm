@@ -4,8 +4,11 @@
 //! `<iss>#<sub>` from both flows, an ID token with a wrong nonce, issuer or audience refused with
 //! nothing written, the claim rule refusing and admitting on the loopback, device and web flows,
 //! the loopback `BeginLogin` and the oidc start route sweeping expired pre-sessions, the start
-//! route taking only the login purpose, and an oidc session having no GitHub link until Link
-//! GitHub. No real issuer, credential or network is used.
+//! route taking only the login purpose, an oidc session having no GitHub link until Link
+//! GitHub, and the fresh sign-in of an oidc session: `UNIMPLEMENTED` through its own provider,
+//! `INVALID_ARGUMENT` through github without a link, the window opened through the github
+//! provider of an active link, and `FAILED_PRECONDITION` for a link deleted, broken or revoked
+//! meanwhile, creating and repairing no link. No real issuer, credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres.
 
@@ -42,21 +45,24 @@ use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
 use mintswarm_github::{RetryPolicy, SecretBytes, UserTokenClient};
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
+use mintswarm_proto::auth::v1::begin_fresh_sign_in_response::Start as FreshStart;
 use mintswarm_proto::auth::v1::begin_link_response::Start as LinkStart;
 use mintswarm_proto::auth::v1::begin_login_response::Start;
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::poll_device_link_response::Result as LinkPoll;
 use mintswarm_proto::auth::v1::poll_device_login_response::Result as LoginPoll;
+use mintswarm_proto::auth::v1::poll_fresh_sign_in_response::Result as FreshPoll;
 use mintswarm_proto::auth::v1::{
-    BeginLinkRequest, BeginLoginRequest, ClientKind, CompleteLoginRequest, GetLinkRequest,
-    LinkState, ListProvidersRequest, LoopbackRedirect, PollDeviceLinkRequest,
-    PollDeviceLoginRequest, ProviderKind as WireKind, SessionGrant,
+    BeginFreshSignInRequest, BeginFreshSignInResponse, BeginLinkRequest, BeginLoginRequest,
+    ClientKind, CompleteFreshSignInRequest, CompleteLoginRequest, GetLinkRequest, LinkState,
+    ListProvidersRequest, LoopbackRedirect, PollDeviceLinkRequest, PollDeviceLoginRequest,
+    PollFreshSignInRequest, ProviderKind as WireKind, Session as FreshSession, SessionGrant,
 };
 use mintswarm_proto::common::v1::Secret;
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
 use tonic::metadata::MetadataValue;
-use tonic::{Code, Request, Status};
+use tonic::{Code, Request, Response, Status};
 
 /// The oidc provider's id.
 const SSO: &str = "sso";
@@ -1035,4 +1041,341 @@ async fn an_oidc_session_has_no_link_until_link_github() {
         .expect("the link is there now");
     assert_eq!(link.state, LinkState::Active as i32);
     assert_eq!(link.github_user_id, OCTOCAT_ID);
+}
+
+/// An oidc session of `u-1` at the `sso` provider, in a world serving github and links: its
+/// token and identity.
+async fn oidc_session(world: &World) -> (String, String) {
+    let grant = world
+        .loopback_login(SSO, &world.issuer, engineer("u-1"))
+        .await
+        .expect("the oidc login opens a session");
+    let token = session_token(&grant);
+    let identity: String = world
+        .admin
+        .query_one(
+            "SELECT identity FROM mintswarm.sessions WHERE token_hash = $1",
+            &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+        )
+        .await
+        .expect("the session is stored")
+        .get(0);
+    (token, identity)
+}
+
+impl World {
+    /// Scripts GitHub's grant to `octocat` at the next device poll: the token reply and
+    /// `GET /user`.
+    fn grant_octocat(&self, token_reply: &str) {
+        self.clock.advance(INTERVAL);
+        self.github.reply(200, token_reply);
+        self.github.reply(
+            200,
+            format!(r#"{{"login": "octocat", "id": {OCTOCAT_ID}, "type": "User"}}"#),
+        );
+    }
+
+    /// Links the identity of the oidc session `token` to `octocat` by the device flow.
+    async fn link_octocat(&self, token: &str) {
+        self.github.reply(200, user_token::DEVICE_CODE);
+        let handle = match self
+            .service
+            .begin_link(with_bearer(
+                BeginLinkRequest {
+                    client_kind: ClientKind::Cli as i32,
+                    host: "laptop".to_owned(),
+                },
+                token,
+            ))
+            .await
+            .expect("the link starts")
+            .into_inner()
+            .start
+        {
+            Some(LinkStart::Device(challenge)) => challenge.handle.expect("a handle").value,
+            other => panic!("expected a device challenge, got {other:?}"),
+        };
+        self.grant_octocat(user_token::ACCESS_TOKEN);
+        let linked = self
+            .service
+            .poll_device_link(with_bearer(
+                PollDeviceLinkRequest {
+                    handle: Some(Secret { value: handle }),
+                },
+                token,
+            ))
+            .await
+            .expect("the link is granted")
+            .into_inner()
+            .result;
+        assert!(matches!(linked, Some(LinkPoll::Link(_))), "{linked:?}");
+    }
+
+    /// `BeginFreshSignIn` of the session `token` through `provider`.
+    async fn begin_fresh(
+        &self,
+        token: &str,
+        provider: &str,
+    ) -> Result<BeginFreshSignInResponse, Status> {
+        self.service
+            .begin_fresh_sign_in(with_bearer(
+                BeginFreshSignInRequest {
+                    provider: provider.to_owned(),
+                },
+                token,
+            ))
+            .await
+            .map(Response::into_inner)
+    }
+
+    /// Begins a device fresh sign-in of the session `token` through the github provider: its
+    /// handle.
+    async fn begin_github_fresh(&self, token: &str) -> String {
+        self.github.reply(200, user_token::DEVICE_CODE);
+        match self.begin_fresh(token, GITHUB).await {
+            Ok(BeginFreshSignInResponse {
+                start: Some(FreshStart::Device(challenge)),
+            }) => challenge.handle.expect("a handle").value,
+            other => panic!("expected a device challenge, got {other:?}"),
+        }
+    }
+
+    /// Polls the fresh sign-in of `handle` with the session `token`, after the grant.
+    async fn poll_fresh(&self, token: &str, handle: &str) -> Result<FreshSession, Status> {
+        let polled = self
+            .service
+            .poll_fresh_sign_in(with_bearer(
+                PollFreshSignInRequest {
+                    handle: Some(Secret {
+                        value: handle.to_owned(),
+                    }),
+                },
+                token,
+            ))
+            .await?
+            .into_inner()
+            .result;
+        match polled {
+            Some(FreshPoll::Session(session)) => Ok(session),
+            other => panic!("the poll after the grant gives the session, not {other:?}"),
+        }
+    }
+
+    /// The admin window columns of the session `token`: time, opener and purpose.
+    async fn window(&self, token: &str) -> (Option<SystemTime>, Option<String>, Option<String>) {
+        let row = self
+            .admin
+            .query_one(
+                "SELECT admin_window_at, admin_window_opener, admin_purpose \
+                 FROM mintswarm.sessions WHERE token_hash = $1",
+                &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+            )
+            .await
+            .expect("the session is stored");
+        (row.get(0), row.get(1), row.get(2))
+    }
+
+    /// `identity`'s link row: GitHub user id, state and authorisation time, if it has one.
+    async fn link_row(&self, identity: &str) -> Option<(i64, String, SystemTime)> {
+        self.admin
+            .query_opt(
+                "SELECT github_user, state, authorised_at FROM mintswarm.github_links \
+                 WHERE identity = $1",
+                &[&identity],
+            )
+            .await
+            .expect("the link reads")
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+    }
+
+    /// How many versions the link entries have, and how many `availability.link_changed`
+    /// events are stored.
+    async fn link_writes(&self) -> (i64, i64) {
+        let count = |query: &'static str| {
+            let admin = &self.admin;
+            async move {
+                admin
+                    .query_one(query, &[])
+                    .await
+                    .expect("counts")
+                    .get::<_, i64>(0)
+            }
+        };
+        (
+            count("SELECT count(*) FROM mintswarm.secret_versions WHERE name LIKE 'github-link/%'")
+                .await,
+            count(
+                "SELECT count(*) FROM mintswarm.watch_log \
+                 WHERE kind = 'availability.link_changed'",
+            )
+            .await,
+        )
+    }
+
+    /// Whether a device login or a pre-session of `handle` is left.
+    async fn flow_left(&self, handle: &str) -> bool {
+        let hash = TokenHash::of(handle.as_bytes());
+        let device: i64 = self
+            .admin
+            .query_one(
+                "SELECT count(*) FROM mintswarm.device_logins WHERE handle_hash = $1",
+                &[&hash.0.as_slice()],
+            )
+            .await
+            .expect("counts")
+            .get(0);
+        device > 0 || self.pre_session_exists(&hash).await
+    }
+}
+
+/// A closed window: every column NULL.
+const CLOSED: (Option<SystemTime>, Option<String>, Option<String>) = (None, None, None);
+
+#[tokio::test]
+async fn an_oidc_sessions_own_provider_fresh_sign_in_is_unimplemented() {
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    let pre_sessions = world.count("pre_sessions").await;
+    assert_code(world.begin_fresh(&token, SSO).await, Code::Unimplemented);
+    assert_code(
+        world
+            .service
+            .complete_fresh_sign_in(with_bearer(
+                CompleteFreshSignInRequest {
+                    provider: SSO.to_owned(),
+                    redirect: None,
+                },
+                &token,
+            ))
+            .await,
+        Code::Unimplemented,
+    );
+    assert_eq!(world.count("pre_sessions").await, pre_sessions);
+    assert_eq!(world.window(&token).await, CLOSED);
+}
+
+#[tokio::test]
+async fn an_unlinked_oidc_session_naming_github_is_invalid_argument() {
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    let pre_sessions = world.count("pre_sessions").await;
+    assert_code(
+        world.begin_fresh(&token, GITHUB).await,
+        Code::InvalidArgument,
+    );
+    assert_eq!(world.count("pre_sessions").await, pre_sessions);
+    assert!(world.github.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_linked_oidc_sessions_github_fresh_sign_in_opens_its_window() {
+    let world = setup(false, true).await;
+    let (token, identity) = oidc_session(&world).await;
+    world.link_octocat(&token).await;
+    let sessions = world.count("sessions").await;
+    let (versions, events) = world.link_writes().await;
+    let handle = world.begin_github_fresh(&token).await;
+    world.grant_octocat(user_token::REFRESHED_TOKEN);
+    let now = world.clock.now();
+    let session = world
+        .poll_fresh(&token, &handle)
+        .await
+        .expect("the linked account opens the window");
+    let window = session.admin_window.expect("the window is shown");
+    assert!(window.open, "{window:?}");
+    assert_eq!(
+        world.window(&token).await,
+        (Some(now), Some("github_fresh_sign_in".to_owned()), None)
+    );
+    assert_eq!(
+        world.link_row(&identity).await,
+        Some((OCTOCAT_ID, "LINK_STATE_ACTIVE".to_owned(), now))
+    );
+    assert_eq!(world.link_writes().await, (versions + 1, events + 1));
+    assert_eq!(world.count("sessions").await, sessions);
+}
+
+#[tokio::test]
+async fn a_linked_oidc_sessions_link_deleted_before_the_grant_is_refused_and_no_link_is_created() {
+    let world = setup(false, true).await;
+    let (token, identity) = oidc_session(&world).await;
+    world.link_octocat(&token).await;
+    let handle = world.begin_github_fresh(&token).await;
+    world
+        .admin
+        .execute(
+            "DELETE FROM mintswarm.github_links WHERE identity = $1",
+            &[&identity],
+        )
+        .await
+        .expect("the link is deleted");
+    let (versions, events) = world.link_writes().await;
+    world.grant_octocat(user_token::REFRESHED_TOKEN);
+    assert_code(
+        world.poll_fresh(&token, &handle).await,
+        Code::FailedPrecondition,
+    );
+    assert_eq!(world.link_row(&identity).await, None, "no link is created");
+    assert_eq!(world.count("github_links").await, 0);
+    assert_eq!(world.link_writes().await, (versions, events));
+    assert_eq!(world.window(&token).await, CLOSED);
+    assert!(!world.flow_left(&handle).await, "the flow is forgotten");
+}
+
+#[tokio::test]
+async fn a_linked_oidc_sessions_refresh_failed_link_is_refused_and_kept() {
+    let world = setup(false, true).await;
+    let (token, identity) = oidc_session(&world).await;
+    world.link_octocat(&token).await;
+    let handle = world.begin_github_fresh(&token).await;
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.github_links SET state = 'LINK_STATE_REFRESH_FAILED' \
+             WHERE identity = $1",
+            &[&identity],
+        )
+        .await
+        .expect("the link breaks");
+    let link = world.link_row(&identity).await;
+    let writes = world.link_writes().await;
+    world.grant_octocat(user_token::REFRESHED_TOKEN);
+    assert_code(
+        world.poll_fresh(&token, &handle).await,
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        world.link_row(&identity).await,
+        link,
+        "the link keeps its state"
+    );
+    assert_eq!(world.link_writes().await, writes, "and its pair");
+    assert_eq!(world.window(&token).await, CLOSED);
+}
+
+#[tokio::test]
+async fn begin_fresh_sign_in_on_a_revoked_link_is_failed_precondition() {
+    let world = setup(false, true).await;
+    let (token, identity) = oidc_session(&world).await;
+    world.link_octocat(&token).await;
+    world
+        .admin
+        .execute(
+            "UPDATE mintswarm.github_links SET state = 'LINK_STATE_REVOKED' WHERE identity = $1",
+            &[&identity],
+        )
+        .await
+        .expect("the link is revoked");
+    let pre_sessions = world.count("pre_sessions").await;
+    let sent = world.github.requests().len();
+    assert_code(
+        world.begin_fresh(&token, GITHUB).await,
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        world.count("pre_sessions").await,
+        pre_sessions,
+        "no pre-session is stored"
+    );
+    assert_eq!(world.github.requests().len(), sent);
 }

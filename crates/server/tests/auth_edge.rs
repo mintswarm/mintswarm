@@ -3,10 +3,12 @@
 //! `listen`, and the API listener `serve::host` serves with the session cookie. It covers the
 //! start route's `return_to` refusals and its authorise redirect on a non-default public origin,
 //! every refused callback changing no session, a successful callback with its cookies, its
-//! redirect to the stored `return_to` and the GitHub link it writes, the CSRF header on a
+//! redirect to the stored `return_to` and the GitHub link it writes, a fresh sign-in returning
+//! to its stored path with the session cookie kept and the window open, the CSRF header on a
 //! cookie-carrying write, the `AuthService` RPCs reachable over HTTP, `GetLink` and `Unlink`
-//! over HTTP, `ListProviders` naming the provider's kind in HTTP JSON, a scan of every response
-//! for the session token and the user tokens, the web device fallback with its credentialed
+//! over HTTP, `BeginHostConfirm` over HTTP binding its code to the calling session,
+//! `ListProviders` naming the provider's kind in HTTP JSON, a scan of every response for the
+//! session token and the user tokens, the web device fallback with its credentialed
 //! CORS, a refused foreign origin, the insecure-origin refusal and the `503` before the API
 //! services resolve, and the oidc routes: their callback refusing each pre-session case as the
 //! github callback does, and a sign-in through a fake issuer. No real credential or network is
@@ -34,6 +36,7 @@ use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::oidc_issuer::{CLIENT_ID, ClientAuth, FakeIssuer, TokenSpec};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{MemoryWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders};
+use mintswarm_domain::auth::TokenHash;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
@@ -625,6 +628,66 @@ async fn a_successful_callback_sets_the_session_cookie_and_returns_to_the_stored
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_sign_in_returns_to_the_stored_path_keeping_the_session_cookie() {
+    let world = world(ORIGIN, true).await;
+    let (_, token) = world.sign_in().await;
+    let sessions = world.count("sessions").await;
+    let start = world
+        .edge_get(
+            &format!(
+                "/auth/github/start?return_to={}&purpose=fresh_sign_in",
+                encode("/settings/admin")
+            ),
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(start.status, 302, "{start:?}");
+    let cookie = start
+        .cookie(world.names.pre_session)
+        .expect("the pre-session cookie is set");
+    let state = query(start.location(), "state").expect("the redirect carries a state");
+    world.github.reply(200, user_token::REFRESHED_TOKEN);
+    world.github.reply(200, user_token::USER);
+    let reply = world
+        .edge_get(
+            &format!(
+                "/auth/github/callback?code=the-code&state={}",
+                encode(&state)
+            ),
+            &[world.pre_cookie(&cookie)],
+        )
+        .await;
+    assert_eq!(reply.status, 302, "{reply:?}");
+    assert_eq!(
+        reply.location(),
+        "https://plane.example.test:8443/settings/admin"
+    );
+    let cleared = reply
+        .set_cookie(world.names.pre_session)
+        .expect("the pre-session cookie is cleared");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(
+        reply.set_cookie(world.names.session).is_none(),
+        "no session cookie is set: {reply:?}"
+    );
+    let current = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/session",
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(current.status, 200, "{current:?}");
+    assert_eq!(
+        current.json()["session"]["adminWindow"]["open"],
+        true,
+        "{current:?}"
+    );
+    assert_eq!(world.count("sessions").await, sessions, "no session opens");
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_link_is_read_and_deleted_over_http() {
     let world = world(ORIGIN, true).await;
     let (_, token) = world.sign_in().await;
@@ -834,7 +897,6 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
     // The administration routes are served, and answer `UNIMPLEMENTED` as 501 until built.
     for (method, path) in [
         (Method::GET, "/v1/auth/accepted-state?repository=o%2Fr"),
-        (Method::POST, "/v1/auth/host-confirmations"),
         (Method::POST, "/v1/auth/accepted-state/accept"),
     ] {
         let reply = world
@@ -842,6 +904,51 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
             .await;
         assert_eq!(reply.status, 501, "{path}: {reply:?}");
     }
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn begin_host_confirm_over_http_binds_the_calling_session() {
+    let world = world(ORIGIN, true).await;
+    let (_, token) = world.sign_in().await;
+    let headers = [world.session_cookie(&token), (CSRF, "1".to_owned())];
+    let url = format!("http://{}/v1/auth/host-confirmations", world.api);
+    let issued = send(
+        Method::POST,
+        url.clone(),
+        &headers,
+        Some(r#"{"purpose":"ACTION_KIND_PLANE_SETTINGS"}"#),
+    )
+    .await;
+    assert_eq!(issued.status, 200, "{issued:?}");
+    let answer = issued.json();
+    let code = answer["code"].as_str().expect("the answer holds the code");
+    assert!(answer["expiresAt"].is_string(), "{issued:?}");
+    assert_eq!(world.count("host_confirmations").await, 1);
+    let row = world
+        .admin
+        .query_one(
+            "SELECT c.code_hash, c.session, s.id FROM mintswarm.host_confirmations c, \
+             mintswarm.sessions s WHERE s.token_hash = $1::bytea",
+            &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+        )
+        .await
+        .expect("the code and the signed-in session are read");
+    assert_eq!(
+        row.get::<_, Vec<u8>>(0),
+        TokenHash::of(code.as_bytes()).0.to_vec()
+    );
+    assert_eq!(row.get::<_, String>(1), row.get::<_, String>(2));
+
+    let refused = send(
+        Method::POST,
+        url,
+        &headers,
+        Some(r#"{"purpose":"ACTION_KIND_BRANCH_PROTECTION"}"#),
+    )
+    .await;
+    assert_eq!(refused.status, 400, "{refused:?}");
+    assert_eq!(world.count("host_confirmations").await, 1);
     world.stop().await;
 }
 
