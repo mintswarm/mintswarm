@@ -4865,3 +4865,11 @@ terms:
     see: ["action availability", "admin window"]
     refs: ["crates/core/src/availability.rs"]
     symbols: ["ConfirmHook"]
+
+  - term: "day file"
+    definition: >-
+      One file of the fact journal, named <YYYY-MM-DD>.jsonl by the UTC day of the write,
+      holding that day's journal lines in write order.
+    kind: "project"
+    see: ["fact journal"]
+    refs: ["docs/architecture/metrics.md#the-journal", "crates/proto/src/otlp/journal.rs"]
