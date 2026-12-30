@@ -736,6 +736,29 @@ Times are the plane's: a signature's recorded time and a commit's first-seen tim
 - `2`: refused before the database is reached: a bad argument, a `--from` file that cannot be read or does not parse as its shape, settings that do not load, or a runtime that cannot start. Nothing is on stdout, and one `mintswarm-server cla rows: `, `mintswarm-server cla record: ` or `mintswarm-server cla mark-evidence: ` line on stderr says why.
 - `1`: anything else: a database that cannot be reached or fails, a repository no project holds, or rows that could not be written to stdout. Nothing is on stdout, and one line on stderr says why.
 
+## Importing the fact journal with `facts import`
+
+```sh
+mintswarm-server facts import --journal DIR [--config PATH]
+```
+
+The subcommand loads the fact journal's day files into the plane's [facts table](../../docs/architecture/metrics.md#the-planes-facts-table). It sends nothing to GitHub.
+
+- `--journal DIR`: the journal's directory, holding its `<YYYY-MM-DD>.jsonl` day files, such as `~/mintswarm-data/journal/`. Other files in it are left alone. A missing path, or one that is not a directory, is an error.
+- `--config PATH`: the plane's settings, `mintswarm.yaml` in the current directory by default. The whole file must load, as for [`migrate`](#applying-the-migrations), though only `database` is used.
+
+It reads every day file, through `proto::otlp::journal::read`, before it reaches the database, so a journal that cannot be read stores nothing. It then takes one connection, so a database that cannot be reached fails the import whatever the journal holds, an empty journal included. It then appends the days in journal write order: the oldest day first, each day's lines in file order, one `PgFacts::append` per day file. The table stores each exact copy once, so importing the same journal again stores nothing and reports every record as already there.
+
+A line that does not decode and a trailing partial line are skipped, never repaired, and do not stop the import. On success stdout holds one line per skipped line, in write order, `<day file>: undecodable line N` or `<day file>: a trailing partial line`, then `stored S, already there A, skipped K`. Nothing is on stderr.
+
+A database failure after some days were stored leaves those days stored; running the import again completes it, since the days already stored are reported as already there.
+
+Exit codes:
+
+- `0`: imported, skipped lines included; the report is on stdout.
+- `2`: settings that do not load, or a runtime that cannot start. Nothing is on stdout, and one `mintswarm-server facts import: ` line on stderr says why.
+- `1`: a journal that is missing or cannot be read, or a database that cannot be reached or fails. Nothing is on stdout, and one line on stderr says why.
+
 ## Managing static login tokens
 
 ```sh

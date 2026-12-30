@@ -26,6 +26,7 @@ use mintswarm_server::check;
 use mintswarm_server::check_run;
 use mintswarm_server::cla;
 use mintswarm_server::comment;
+use mintswarm_server::facts_import;
 use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::login_tokens;
@@ -142,6 +143,8 @@ enum Command {
     /// Move the plane's CLA records between its database and the files `tool cla check` reads
     /// and prints
     Cla(ClaArgs),
+    /// Work on the plane's facts table
+    Facts(FactsArgs),
     /// Create, revoke, remove or list the static login tokens of the plane's token login
     /// providers
     LoginTokens(LoginTokensArgs),
@@ -565,6 +568,35 @@ struct LoginTokensNameArgs {
 #[derive(Debug, Args)]
 struct LoginTokensListArgs {
     /// The plane's settings file, whose database is used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+}
+
+/// The `facts` options.
+#[derive(Debug, Args)]
+struct FactsArgs {
+    #[command(subcommand)]
+    action: FactsAction,
+}
+
+/// The `facts` subcommands.
+#[derive(Debug, Subcommand)]
+enum FactsAction {
+    /// Load the fact journal's day files into the facts table, oldest day first and each day in
+    /// line order, storing each exact copy once; print one line per skipped line and then the
+    /// count of records stored, already there and skipped: exit 0 when imported, skipped lines
+    /// included, 2 for settings that do not load, 1 for a journal that cannot be read or a
+    /// database failure
+    Import(FactsImportArgs),
+}
+
+/// The `facts import` options.
+#[derive(Debug, Args)]
+struct FactsImportArgs {
+    /// The fact journal's directory, holding its `<YYYY-MM-DD>.jsonl` day files
+    #[arg(long, value_name = "DIR")]
+    journal: PathBuf,
+    /// The plane's settings file, of which the database is used
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
 }
@@ -1482,6 +1514,9 @@ fn main() -> ExitCode {
         }) => run_project_setup_landing(args),
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
         Command::Cla(ClaArgs { action }) => run_cla(action),
+        Command::Facts(FactsArgs {
+            action: FactsAction::Import(args),
+        }) => run_facts_import(args),
         Command::LoginTokens(LoginTokensArgs { action }) => run_login_tokens(action),
         Command::Tool(ToolArgs {
             action: ToolAction::FileTickets(args),
@@ -1641,6 +1676,32 @@ fn run_cla(action: ClaAction) -> ExitCode {
     };
     let code = runtime.block_on(cla::run(
         &request,
+        &database,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
+    ExitCode::from(code)
+}
+
+/// Runs `facts import` on the database of the settings at `--config`: exit 0 when imported,
+/// with its report on stdout, or one line on stderr and exit 2 for settings that do not load or a
+/// runtime that cannot start, 1 for anything else.
+fn run_facts_import(args: FactsImportArgs) -> ExitCode {
+    let database = match load_config(&args.config)
+        .and_then(|config| Ok(plane::database_config(&config.database)?))
+    {
+        Ok(database) => database,
+        Err(error) => {
+            eprintln!("mintswarm-server facts import: {error}");
+            return ExitCode::from(facts_import::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server facts import: cannot start the runtime");
+        return ExitCode::from(facts_import::REFUSED);
+    };
+    let code = runtime.block_on(facts_import::run(
+        &args.journal,
         &database,
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),
