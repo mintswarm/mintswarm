@@ -2910,6 +2910,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
     assert!(!before.is_empty(), "the applier created the schema");
     run_migration(
         &admin,
+        RUNNER_TELEMETRY_DOWN,
+        "the runner telemetry's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
         ADMIN_WINDOW_OPENER_DOWN,
         "the admin window opener's down migration",
     )
@@ -3326,6 +3332,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         ADMIN_WINDOW_OPENER_UP,
         "the admin window opener's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        RUNNER_TELEMETRY_UP,
+        "the runner telemetry's up migration",
     )
     .await;
     assert_eq!(catalog(&admin).await, before);
