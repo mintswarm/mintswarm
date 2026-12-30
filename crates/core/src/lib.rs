@@ -51,7 +51,9 @@
 //! with its fallback URLs, CODEOWNERS ownership at accepted states, the envoy's grants cache and
 //! the per-request loader. [`admin_window`] holds the admin window's rules for actions: the
 //! endpoint admin rows, an action's purpose, the confirm hook and the window step an admin
-//! action performs under the session's row lock.
+//! action performs under the session's row lock. [`admin_check`] is the admin check: whether a
+//! session may perform a plane administration action on a repository, as an installation or
+//! repository administrator or a bootstrap operator, after recomputing the accepted states.
 //! [`user_writes`] makes the GitHub writes a person starts with their user token, keeping a user
 //! action record of each, and [`echo_links`] links each webhook echo of those writes to its
 //! record before ingest appends it.
@@ -73,6 +75,7 @@
 
 pub mod accepted_states;
 pub mod action_endpoints;
+pub mod admin_check;
 pub mod admin_window;
 mod api_write;
 pub mod app_keys;
