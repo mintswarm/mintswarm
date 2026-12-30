@@ -714,6 +714,126 @@ fn a_cause_arriving_during_the_attempt_survives_the_carry() {
     );
 }
 
+/// A triggered entry with no blocker change, given by the deliveries `ids`.
+fn delivered_by(ids: &[&str]) -> Entry {
+    let mut entry = Entry::triggered(Vec::new());
+    entry.deliveries = ids.iter().map(|id| (*id).to_owned()).collect();
+    entry
+}
+
+/// The delivery ids `payload` decodes to, sorted.
+fn ids_of(payload: &Value) -> Vec<String> {
+    let mut ids = Entry::from_payload(payload, now()).entry.deliveries;
+    ids.sort();
+    ids
+}
+
+#[test]
+fn the_delivery_ids_round_trip_one_key_each() {
+    let one = delivered_by(&["d-1"]).to_payload("h");
+    assert_eq!(one["delivery:d-1"], json!({ "id": "h" }));
+    assert_eq!(
+        Entry::from_payload(&one, now()).entry,
+        delivered_by(&["d-1"])
+    );
+    let two = delivered_by(&["d-1", "d-2"]).to_payload("h");
+    assert!(two.get("delivery:d-1").is_some() && two.get("delivery:d-2").is_some());
+    assert_eq!(ids_of(&two), ["d-1", "d-2"]);
+    assert!(
+        Entry::none()
+            .to_payload("h")
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_merge_unions_the_delivery_ids_and_keeps_a_repeated_one_once() {
+    let mut merged = delivered_by(&["d-1"]);
+    merged.merge(delivered_by(&["d-2"]));
+    assert_eq!(merged.deliveries, ["d-1", "d-2"]);
+    merged.merge(delivered_by(&["d-1"]));
+    assert_eq!(merged.deliveries, ["d-1", "d-2"]);
+    let mut swept = Entry::swept();
+    swept.merge(Entry::none());
+    assert!(swept.deliveries.is_empty());
+}
+
+#[test]
+fn the_shallow_merge_of_two_deliveries_payloads_decodes_as_two_ids() {
+    let merged = shallow(
+        &delivered_by(&["d-1"]).to_payload("a"),
+        &delivered_by(&["d-2"]).to_payload("b"),
+    );
+    assert_eq!(ids_of(&merged), ["d-1", "d-2"]);
+    // A redelivery of the same id adds no second key.
+    let again = shallow(
+        &delivered_by(&["d-1"]).to_payload("a"),
+        &delivered_by(&["d-1"]).to_payload("b"),
+    );
+    assert_eq!(ids_of(&again), ["d-1"]);
+}
+
+#[test]
+fn the_carry_drops_the_delivery_ids_the_attempt_took() {
+    let taken = delivered_by(&["d-1"]).to_payload("a");
+    let current = shallow(&taken, &delivered_by(&["d-2"]).to_payload("b"));
+    let carried = Carry {
+        taken,
+        base: Value::Object(Map::new()),
+    }
+    .payload(&current);
+    assert_eq!(ids_of(&carried), ["d-2"]);
+}
+
+/// `delivery` with its X-GitHub-Delivery id set to `id`.
+fn with_id(mut delivery: Normalised, id: &str) -> Normalised {
+    if let Some(watch_event::Body::GithubWebhook(webhook)) = delivery.event.body.as_mut() {
+        webhook.delivery = id.to_owned();
+    }
+    delivery
+}
+
+#[test]
+fn the_hand_off_puts_the_delivery_id_on_state_sync_entries_only() {
+    let on = hand_off(&labels_source()).with_approvals();
+    let closed = with_id(
+        Normalised {
+            event: issues_event("closed", 7),
+            payload: b"{}".to_vec(),
+        },
+        "d-1",
+    );
+    let entries = entries_of(on.reduce(&closed));
+    assert!(!entries.is_empty());
+    for (_, entry) in &entries {
+        assert_eq!(entry.deliveries, ["d-1"], "{entry:?}");
+    }
+    // A comment gives an approvals entry only, which carries no id.
+    let comment = with_id(
+        Normalised {
+            event: comment_event(7),
+            payload: b"{}".to_vec(),
+        },
+        "d-2",
+    );
+    let entries = entries_of(on.reduce(&comment));
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].1.cause.is_none());
+    assert!(entries[0].1.deliveries.is_empty());
+    // A delivery without an id gives no id.
+    let unnamed = Normalised {
+        event: issues_event("closed", 7),
+        payload: b"{}".to_vec(),
+    };
+    assert!(
+        entries_of(on.reduce(&unnamed))
+            .iter()
+            .all(|(_, entry)| entry.deliveries.is_empty())
+    );
+}
+
 #[test]
 fn the_evaluate_key_names_the_project_and_number() {
     assert_eq!(

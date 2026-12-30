@@ -34,7 +34,8 @@
 //! An [`Entry`] travels as the job's payload ([`Entry::to_payload`]), with one top-level key per
 //! cause, each holding the id of the hand-off that set it, so the queue's shallow merge of
 //! payloads gives [`Entry::merge`]'s result, and the carry rule of a completion keeps exactly the
-//! causes that arrived during the attempt.
+//! causes that arrived during the attempt. The ids of the deliveries that gave the state-sync
+//! cause travel the same way, one `delivery:<id>` key each.
 //!
 //! [`EvaluateHandler`] runs each job: it decodes the payload ([`Entry::from_payload`]) and runs
 //! the project's [`Evaluator`]. The evaluator first takes its write handle from the project's
@@ -83,6 +84,7 @@ use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, Job, JobScope, NewJob, NewJobScope, ServiceScope, Successors,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
+use mintswarm_proto::watch::v1::watch_event::Body;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -148,6 +150,8 @@ const CHILDREN: &str = "children";
 const SETTLE_CHILDREN: &str = "settle_children";
 /// The prefix of a blocker change's payload key.
 const BLOCKER: &str = "blocker:";
+/// The prefix of a delivery id's payload key.
+const DELIVERY: &str = "delivery:";
 
 /// The coalesce key of number `issue`'s `evaluate` job in `project`:
 /// `evaluate:<project>:<number>`.
@@ -180,6 +184,10 @@ pub struct Entry {
     pub children: bool,
     /// Whether this is the settle repeat of a triggered evaluation, which is never repeated.
     pub repeat: bool,
+    /// The ids of the webhook deliveries (their X-GitHub-Delivery GUIDs) that gave the entry its
+    /// state-sync cause, in arrival order with no repeats; empty when none is known, as for a
+    /// sweep, a fan-out, a children entry or a settle repeat.
+    pub deliveries: Vec<String>,
 }
 
 impl Entry {
@@ -251,6 +259,7 @@ impl Entry {
             fan_out: false,
             children: false,
             repeat: false,
+            deliveries: Vec::new(),
         }
     }
 
@@ -271,7 +280,8 @@ impl Entry {
     /// neither is a triggered non-repeat, so a repeat absorbed by a sweep stays a repeat. The
     /// approvals cause is the stronger of the two, and the PR cause is kept when either side has
     /// it. The label's sender is `other`'s when it has one, else this entry's, so the later label
-    /// wins whatever the causes.
+    /// wins whatever the causes. The delivery ids are the union of both sides', this entry's
+    /// first.
     pub fn merge(&mut self, other: Entry) {
         let fresh =
             |entry: &Entry| matches!(entry.cause, Some(Cause::Triggered { .. })) && !entry.repeat;
@@ -286,14 +296,20 @@ impl Entry {
         self.fan_out = self.fan_out || other.fan_out;
         self.children = self.children || other.children;
         self.repeat = repeat;
+        for delivery in other.deliveries {
+            if !self.deliveries.contains(&delivery) {
+                self.deliveries.push(delivery);
+            }
+        }
     }
 
     /// The entry as an `evaluate` job's payload, each of its causes under its own top-level key
     /// with the value `{"id": hand_off}`: `sweep` or `triggered` for the state-sync cause, plus
     /// one `blocker:<repository>#<number>:<change>` key per blocker change, the repository in
     /// ASCII lower case, whose value also holds the repository as given; `approvals_triggered`
-    /// or `approvals_opened`; `label`, whose value also holds the sender; `pull`; `fan_out`; and
-    /// `children`.
+    /// or `approvals_opened`; `label`, whose value also holds the sender; `pull`; `fan_out`;
+    /// `children`; and one `delivery:<id>` key per delivery id, so the shallow merge of two
+    /// hand-offs keeps the ids of both, and a redelivery of the same id adds no second key.
     ///
     /// `hand_off` is the id of the hand-off that plans the entry, fresh for each one, so the
     /// carry rule tells a cause set again from one already handled. The payload is a hand-off's,
@@ -346,6 +362,9 @@ impl Entry {
         if self.children {
             payload.insert(CHILDREN.to_owned(), id());
         }
+        for delivery in &self.deliveries {
+            payload.insert(format!("{DELIVERY}{delivery}"), id());
+        }
         Value::Object(payload)
     }
 
@@ -361,6 +380,7 @@ impl Entry {
     ///   [`Decoded::aside`], so the run evaluates only the other causes.
     /// - The approvals cause is the strongest present; a key the payload lacks or cannot read
     ///   gives nothing.
+    /// - Each `delivery:<id>` key gives a delivery id, in the payload's key order.
     pub fn from_payload(payload: &Value, now: SystemTime) -> Decoded {
         let empty = Map::new();
         let map = payload.as_object().unwrap_or(&empty);
@@ -383,7 +403,11 @@ impl Entry {
             None => false,
         };
         let mut blocker_changes = Vec::new();
+        let mut deliveries = Vec::new();
         for (key, value) in map {
+            if let Some(delivery) = key.strip_prefix(DELIVERY).filter(|id| !id.is_empty()) {
+                deliveries.push(delivery.to_owned());
+            }
             if let Some(change) = key.strip_prefix(BLOCKER).and_then(|rest| {
                 parse_blocker(rest, value.get("repository").and_then(Value::as_str))
             }) {
@@ -421,6 +445,7 @@ impl Entry {
                 fan_out: map.contains_key(FAN_OUT) || (settle_fan_out && (due || fresh)),
                 children: map.contains_key(CHILDREN) || (settle_children && (due || fresh)),
                 repeat,
+                deliveries,
             },
             aside,
         }
@@ -827,8 +852,29 @@ impl StateSync {
     /// targets in the repository, which are added when absent. Without an evaluator no target
     /// has an entry. A delivery whose subject is an item of a source tracker
     /// ([`StateSync::with_source_repositories`]) gives no pick-up and no approvals entry; its
-    /// other targets stay.
+    /// other targets stay. Every entry with a state-sync cause carries the delivery's id, when
+    /// it has one; an entry with an approvals cause only carries none.
     pub fn reduce(&self, delivery: &Normalised) -> Vec<Target> {
+        let mut targets = self.reduce_causes(delivery);
+        let id = match &delivery.event.body {
+            Some(Body::GithubWebhook(webhook)) if !webhook.delivery.is_empty() => {
+                webhook.delivery.as_str()
+            }
+            _ => return targets,
+        };
+        for entry in targets
+            .iter_mut()
+            .filter_map(|target| target.entry.as_mut())
+        {
+            if entry.cause.is_some() && !entry.deliveries.iter().any(|known| known == id) {
+                entry.deliveries.push(id.to_owned());
+            }
+        }
+        targets
+    }
+
+    /// The targets of [`StateSync::reduce`], without the delivery's id.
+    fn reduce_causes(&self, delivery: &Normalised) -> Vec<Target> {
         let Some(evaluating) = &self.evaluating else {
             let mut targets = trigger::reduce(delivery, &self.repository, None);
             for target in &mut targets {
