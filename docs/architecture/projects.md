@@ -52,7 +52,7 @@ The child tables reference `projects` with `ON DELETE CASCADE`.
 
 The up migration creates the tables, with the legacy `repo`, `host` and `installation_id` columns of `projects` nullable and empty. The down migration drops every table.
 
-`project_trackers.target_tracker_key` is nullable: a tracking tracker has no target. `installations.role` is never null, by the check `installations_role_required` of `20261230104833_installation_role_required.up.sql`; that migration fails, naming every installation without a role as `host/installation_id`, while one is stored, and its transaction leaves the schema unchanged. It is a check rather than `SET NOT NULL`, which the interim narrowing rule ([`crates/core/src/migrations/narrowing.rs`](../../crates/core/src/migrations/narrowing.rs)) refuses on a table an earlier run created.
+`project_trackers.target_tracker_key` is nullable: a tracking tracker has no target. `installations.role` is never null, by the check `installations_role_required` of `20261230104833_installation_role_required.up.sql`; that migration fails, naming every installation without a role as `host/installation_id`, while one is stored, and its transaction leaves the schema unchanged. The column itself is not declared `NOT NULL`, so `information_schema.columns` reports it nullable; the check keeps every null out.
 
 ## Reconcile
 
