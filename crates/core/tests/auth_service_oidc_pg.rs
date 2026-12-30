@@ -33,7 +33,9 @@ use mintswarm_core::testing::oidc_issuer::{
     CLIENT_ID, CLIENT_SECRET, ClientAuth, FakeIssuer, TokenSpec, USER_CODE,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::auth::{PreSession, PreSessionPurpose, SecretRef, SessionLimits, TokenHash};
+use mintswarm_domain::auth::{
+    DEFAULT_ADMIN_WINDOW, PreSession, PreSessionPurpose, SecretRef, SessionLimits, TokenHash,
+};
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
@@ -466,6 +468,8 @@ impl World {
                 public_origin: ORIGIN.to_owned(),
                 webhook_urls: BTreeMap::new(),
                 config_repository: None,
+                ownership: None,
+                admin_window: DEFAULT_ADMIN_WINDOW,
             },
             None,
         )
@@ -879,6 +883,8 @@ async fn start_oidc_refuses_link_and_fresh_sign_in() {
             public_origin: "http://plane.example.test".to_owned(),
             webhook_urls: BTreeMap::new(),
             config_repository: None,
+            ownership: None,
+            admin_window: DEFAULT_ADMIN_WINDOW,
         },
         None,
     );

@@ -1,8 +1,9 @@
 //! The installation settings, login providers and bootstrap operators of `mintswarm.yaml`: the
 //! public origin and its local default, each App role's webhook URL, given or derived, and the
 //! start-up warning, the config repository, the providers' admission rules and session limits,
-//! the oidc provider's issuer, client and claim rule, the bootstrap operator forms, and that
-//! every section refuses an unknown key.
+//! the oidc provider's issuer, client and claim rule, the bootstrap operator forms, the
+//! ownership policy and the admin window, that every section refuses an unknown key, and
+//! `installation.yaml`, read only at the config repository's settings location.
 
 #![cfg(test)]
 
@@ -10,16 +11,20 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use mintswarm_config::{
-    BootstrapOperator, ClaimRule, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission, LISTEN_ENV,
-    OidcSettings, PlaneConfig, ProviderKind, WEBHOOK_PATH, WEBHOOK_ROLES, load_plane_config,
-    webhook_path,
+    BootstrapOperator, ClaimRule, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission,
+    INSTALLATION_FILE, LISTEN_ENV, OidcSettings, OwnershipSettings, PlaneConfig, ProviderKind,
+    StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, installation_path, load_plane_config,
+    read_installation, webhook_path,
 };
 use mintswarm_domain::auth::{
-    DEFAULT_ABSOLUTE_LIMIT, DEFAULT_IDLE_LIMIT, SecretRef, SessionLimits,
+    AcceptancePolicy, DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT,
+    OwnershipChanges, SecretRef, SessionLimits,
 };
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
-use mintswarm_domain::project::AppRole;
+use mintswarm_domain::project::{AppRole, Location};
 use mintswarm_domain::tracker::RepoRole;
+use mintswarm_domain::vcs::BranchName;
 
 /// A document listening on `listen`, with `extra` appended.
 fn document(listen: &str, extra: &str) -> String {
@@ -722,6 +727,14 @@ fn unknown_keys_are_refused_in_every_section() {
             "providers:\n  ci:\n    kind: token\n    session_limits: { idle: 1, sliding: 2 }\n",
             "providers.ci.session_limits.sliding",
         ),
+        (
+            "installation:\n  ownership:\n    bogus: 1\n",
+            "installation.ownership.bogus",
+        ),
+        (
+            "installation:\n  ownership:\n    stated:\n      bogus: {}\n",
+            "installation.ownership.stated.bogus",
+        ),
     ] {
         let error = schema_error_at(local(extra), path);
         assert!(error.message().starts_with("unknown key"), "{error}");
@@ -761,4 +774,283 @@ fn only_a_plain_http_origin_off_loopback_drops_secure_cookies() {
     // The local default, http://<listen>, keeps the cookies.
     let config = local("").expect("loads");
     assert!(!config.installation.drops_secure_cookies());
+}
+
+/// [`local`] with `ownership`, the lines under `installation.ownership`, indented by four.
+fn with_ownership(ownership: &str) -> Result<PlaneConfig, Error> {
+    let block: String = ownership
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect();
+    local(&format!("installation:\n  ownership:\n{block}"))
+}
+
+#[test]
+fn a_config_without_ownership_records_no_policy() {
+    let config = local("").expect("loads");
+    assert_eq!(config.installation.ownership, None);
+    let config = local("installation:\n  ownership: null\n").expect("loads");
+    assert_eq!(config.installation.ownership, None);
+}
+
+#[test]
+fn an_empty_ownership_block_records_the_github_policy() {
+    let config = local("installation:\n  ownership: {}\n").expect("loads");
+    assert_eq!(
+        config.installation.ownership,
+        Some(OwnershipSettings {
+            policy: AcceptancePolicy {
+                changes: OwnershipChanges::Github,
+                bypass_by_owner: false,
+            },
+            default_branch: None,
+            settings_branch: None,
+        })
+    );
+}
+
+#[test]
+fn reviewed_with_bypass_by_owner_loads_both_values() {
+    let config = with_ownership("changes: reviewed\nbypass_by_owner: true").expect("loads");
+    let ownership = config.installation.ownership.expect("a policy");
+    assert_eq!(
+        ownership.policy,
+        AcceptancePolicy {
+            changes: OwnershipChanges::Reviewed,
+            bypass_by_owner: true,
+        }
+    );
+    let config = with_ownership("changes: reviewed").expect("loads");
+    let ownership = config.installation.ownership.expect("a policy");
+    assert!(!ownership.policy.bypass_by_owner);
+}
+
+#[test]
+fn stated_branch_rules_load_per_branch() {
+    let config = with_ownership(
+        "changes: github\nstated:\n  default_branch: { code_owner_review: true, dismiss_stale_approvals: false }",
+    )
+    .expect("loads");
+    let ownership = config.installation.ownership.expect("a policy");
+    assert_eq!(
+        ownership.default_branch,
+        Some(StatedRules {
+            code_owner_review: true,
+            dismiss_stale_approvals: false,
+        })
+    );
+    assert_eq!(ownership.settings_branch, None);
+}
+
+#[test]
+fn an_unknown_changes_value_is_refused_at_its_key() {
+    for value in ["sometimes", "1", "[github]", "Reviewed"] {
+        let error = schema_error_at(
+            with_ownership(&format!("changes: {value}")),
+            "installation.ownership.changes",
+        );
+        assert!(error.message().contains("github or reviewed"), "{error}");
+    }
+}
+
+#[test]
+fn bypass_by_owner_outside_reviewed_is_refused_at_its_key() {
+    for ownership in [
+        "changes: github\nbypass_by_owner: true",
+        "changes: github\nbypass_by_owner: false",
+        "bypass_by_owner: true",
+    ] {
+        let error = schema_error_at(
+            with_ownership(ownership),
+            "installation.ownership.bypass_by_owner",
+        );
+        assert!(error.message().contains("changes: reviewed"), "{error}");
+    }
+    schema_error_at(
+        with_ownership("changes: reviewed\nbypass_by_owner: yes please"),
+        "installation.ownership.bypass_by_owner",
+    );
+}
+
+#[test]
+fn a_stated_rule_is_required_and_boolean() {
+    schema_error_at(
+        with_ownership("stated:\n  settings_branch: { code_owner_review: true }"),
+        "installation.ownership.stated.settings_branch.dismiss_stale_approvals",
+    );
+    schema_error_at(
+        with_ownership(
+            "stated:\n  default_branch: { code_owner_review: 1, dismiss_stale_approvals: true }",
+        ),
+        "installation.ownership.stated.default_branch.code_owner_review",
+    );
+    schema_error_at(
+        with_ownership("stated:\n  default_branch: true"),
+        "installation.ownership.stated.default_branch",
+    );
+}
+
+#[test]
+fn the_admin_window_defaults_to_two_hours() {
+    let config = local("").expect("loads");
+    assert_eq!(config.installation.admin_window, DEFAULT_ADMIN_WINDOW);
+    assert_eq!(config.installation.admin_window, Duration::from_secs(7200));
+    let config = local("installation:\n  admin_window: null\n").expect("loads");
+    assert_eq!(config.installation.admin_window, DEFAULT_ADMIN_WINDOW);
+}
+
+#[test]
+fn a_configured_admin_window_is_kept() {
+    let config = local("installation:\n  admin_window: 600\n").expect("loads");
+    assert_eq!(config.installation.admin_window, Duration::from_secs(600));
+}
+
+#[test]
+fn an_admin_window_that_is_not_whole_seconds_above_zero_is_refused() {
+    for value in ["0", "-1", "2h", "1.5"] {
+        let error = schema_error_at(
+            local(&format!("installation:\n  admin_window: {value}\n")),
+            "installation.admin_window",
+        );
+        assert!(error.message().contains("whole seconds"), "{error}");
+    }
+}
+
+/// A location on GitHub at `repository`, `git_ref` and `path`.
+fn location(repository: &str, git_ref: &str, path: &str) -> Location {
+    Location {
+        host: Host::Github,
+        repository: repository.to_owned(),
+        git_ref: BranchName(git_ref.to_owned()),
+        path: path.to_owned(),
+        installation_id: None,
+    }
+}
+
+/// An `installation.yaml` with a github, an oidc and a token provider.
+const INSTALLATION: &str = "providers:
+  sso:
+    kind: oidc
+    issuer: https://id.example.test
+    client_id: mintswarm
+    admission:
+      claims: { groups: [engineers] }
+  gh:
+    kind: github
+    admission:
+      organisations: [acme]
+      logins: [octocat]
+      role: maintain
+  ci:
+    kind: token
+    session_limits: { idle: 60, absolute: 600 }
+";
+
+/// The plane config of one project serving `o/x`, its settings at `o/s`, `mintswarm-settings`,
+/// the root.
+fn one_project_plane() -> PlaneConfig {
+    local(&format!("projects:\n{}", project("p", &["o/x"]))).expect("loads")
+}
+
+#[test]
+fn installation_yaml_at_the_config_repositorys_settings_location_parses_its_providers() {
+    let config = one_project_plane();
+    let home = config
+        .config_settings_location()
+        .expect("a config repository");
+    assert_eq!(home, &location("o/s", "mintswarm-settings", ""));
+    let content =
+        read_installation(INSTALLATION, home, Some(home)).expect("installation.yaml is read");
+    let github = &content.providers[&ProviderId("gh".to_owned())];
+    assert_eq!(
+        github.kind,
+        ProviderKind::GitHub(GitHubAdmission {
+            organisations: vec!["acme".to_owned()],
+            logins: vec!["octocat".to_owned()],
+            role: Some(RepoRole::Maintain),
+        })
+    );
+    assert_eq!(github.session_limits, SessionLimits::default());
+    let sso = &content.providers[&ProviderId("sso".to_owned())];
+    assert_eq!(
+        sso.kind,
+        ProviderKind::Oidc(OidcSettings {
+            issuer: "https://id.example.test".to_owned(),
+            client_id: "mintswarm".to_owned(),
+            client_secret: None,
+            scopes: Vec::new(),
+            admission: ClaimRule {
+                claims: [("groups".to_owned(), vec!["engineers".to_owned()])]
+                    .into_iter()
+                    .collect(),
+            },
+        })
+    );
+    let token = &content.providers[&ProviderId("ci".to_owned())];
+    assert_eq!(token.kind, ProviderKind::Token);
+    assert_eq!(
+        token.session_limits,
+        SessionLimits {
+            idle: Duration::from_secs(60),
+            absolute: Duration::from_secs(600),
+        }
+    );
+    // The repository is compared ignoring case, and a null document holds no providers.
+    let found = location("O/S", "mintswarm-settings", "");
+    let content = read_installation("~\n", &found, Some(home)).expect("an empty document");
+    assert!(content.providers.is_empty());
+}
+
+#[test]
+fn installation_yaml_elsewhere_is_refused_naming_its_home() {
+    let config = one_project_plane();
+    let home = config
+        .config_settings_location()
+        .expect("a config repository");
+    let elsewhere = [
+        location("o/t", "main", ".mintswarm"),
+        location("o/s", "main", ""),
+        location("o/s", "mintswarm-settings", ".mintswarm"),
+        location("o/other", "mintswarm-settings", ""),
+    ];
+    let cases = elsewhere
+        .iter()
+        .map(|found| (found, Some(home)))
+        .chain([(home, None)]);
+    for (found, home) in cases {
+        let error = read_installation(INSTALLATION, found, home).expect_err("refused");
+        assert!(matches!(error, Error::Schema { .. }), "{error:?}");
+        assert_eq!(error.path(), "", "{error}");
+        let text = error.to_string();
+        assert!(text.contains(INSTALLATION_FILE), "{text}");
+        assert!(
+            text.contains("the config repository's settings location"),
+            "{text}"
+        );
+        assert!(text.contains(&found.repository), "{text}");
+    }
+}
+
+#[test]
+fn installation_yaml_refuses_keys_homed_elsewhere() {
+    let home = location("o/s", "mintswarm-settings", "");
+    let error = read_installation("pipeline:\n  clear: nit\n", &home, Some(&home))
+        .expect_err("pipeline.clear is refused");
+    assert_eq!(error.path(), "pipeline.clear", "{error}");
+    assert!(error.to_string().contains("settings.yaml"), "{error}");
+    let error = read_installation("bogus: 1\n", &home, Some(&home)).expect_err("refused");
+    assert_eq!(error.path(), "bogus", "{error}");
+    assert!(error.message().starts_with("unknown key"), "{error}");
+}
+
+#[test]
+fn the_installation_path_is_under_the_settings_location() {
+    assert_eq!(
+        installation_path(&location("o/s", "main", ".mintswarm")),
+        ".mintswarm/installation.yaml"
+    );
+    assert_eq!(
+        installation_path(&location("o/s", "mintswarm-settings", "")),
+        "installation.yaml"
+    );
 }

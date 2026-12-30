@@ -34,7 +34,7 @@ use mintswarm_domain::priority::{
     DEFAULT_KNEE, MAX_SCORE, MIN_SCORE, Priority, ShareError, ShareState,
 };
 use mintswarm_domain::project::{
-    AppRole, CodeRepository, Installation, MemoryBackend, MemoryStore, Owner, OwnerKind,
+    AppRole, CodeRepository, Installation, Location, MemoryBackend, MemoryStore, Owner, OwnerKind,
     ProjectMode, ProjectParts, ProjectRecord, Tracker,
 };
 pub use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
@@ -158,8 +158,9 @@ pub struct PlaneConfig {
     /// `secret_store`: the settings the SecretStore is opened with, which `serve` opens it from at
     /// start. Checked at load.
     pub secret_store: SecretStoreSettings,
-    /// `installation`: the public origin, each App role's webhook URL and the config repository,
-    /// with the defaults and derived values filled in.
+    /// `installation`: the public origin, each App role's webhook URL, the config repository, the
+    /// ownership policy and the admin window length, with the defaults and derived values filled
+    /// in.
     pub installation: InstallationSettings,
     /// `providers`: the login providers by id, empty when absent. Checked at load; `serve`
     /// serves the token and github entries through `AuthService`, whose session check and login
@@ -173,6 +174,25 @@ pub struct PlaneConfig {
     /// (design #634 §9 input 7). False when absent or null, and then every GitHub action a person
     /// is offered becomes Open on GitHub.
     pub act_as_user: bool,
+}
+
+impl PlaneConfig {
+    /// The config repository's settings location, where `installation.yaml` is read: the
+    /// settings location of the first project, in the file's order, whose repositories include
+    /// [`InstallationSettings::config_repository`], compared ignoring ASCII case. `None` when the
+    /// plane has no config repository.
+    pub fn config_settings_location(&self) -> Option<&Location> {
+        let config = self.installation.config_repository.as_deref()?;
+        self.projects
+            .iter()
+            .find(|project| {
+                project
+                    .repositories()
+                    .iter()
+                    .any(|repository| repository.repository.eq_ignore_ascii_case(config))
+            })
+            .map(ProjectRecord::settings)
+    }
 }
 
 /// One entry of `apps`: an App's identifiers and the SecretStore references to its secrets.
@@ -358,7 +378,7 @@ struct Override {
 /// `approvals`, a mapping of `since` (a UTC time `YYYY-MM-DDTHH:MM:SSZ`, absent by default),
 /// `apps`, a mapping keyed by the roles of [`APP_ROLE_SUFFIXES`], each role optional, and
 /// `secret_store`, a mapping of `key`, `installation`, a mapping of `public_origin`,
-/// `webhook_url` and `config_repository`, `providers`, a mapping of login providers by id, and
+/// `webhook_url`, `config_repository`, `ownership` and `admin_window`, `providers`, a mapping of login providers by id, and
 /// `bootstrap_operators`, a sequence of strings. Any other key is rejected. An empty text holds
 /// no keys.
 ///
@@ -385,6 +405,13 @@ struct Override {
 /// of a repository some project serves, compared ignoring ASCII case and kept as written; it
 /// defaults to the one served repository, and is required when there are several.
 ///
+/// `installation.ownership` is a mapping of `changes`, `github` (the default) or `reviewed`,
+/// `bypass_by_owner`, a boolean allowed only under `changes: reviewed` and false there when
+/// absent, and `stated`, a mapping of `default_branch` and `settings_branch`, each a mapping of
+/// the required booleans `code_owner_review` and `dismiss_stale_approvals`. Absent or null, it
+/// records no policy. `installation.admin_window` is whole seconds above 0,
+/// [`DEFAULT_ADMIN_WINDOW`] (2 hours) when absent. Both are checked at load and not read yet.
+///
 /// A `providers` entry is a mapping of `kind`, `github`, `oidc` or `token`, and
 /// `session_limits`, a mapping of `idle` and `absolute`, each whole seconds above 0, the
 /// [`SessionLimits`] default for each one absent. A `github` entry also requires `admission`, a
@@ -401,6 +428,7 @@ struct Override {
 /// [`WEBHOOK_ROLES`]: crate::WEBHOOK_ROLES
 /// [`webhook_path`]: crate::webhook_path
 /// [`SessionLimits`]: mintswarm_domain::auth::SessionLimits
+/// [`DEFAULT_ADMIN_WINDOW`]: mintswarm_domain::auth::DEFAULT_ADMIN_WINDOW
 /// [`DEFAULT_GITHUB_API`]: crate::DEFAULT_GITHUB_API
 /// [`DEFAULT_GITHUB_WEB`]: crate::DEFAULT_GITHUB_WEB
 /// [`DEFAULT_GIT_HOST`]: crate::DEFAULT_GIT_HOST
