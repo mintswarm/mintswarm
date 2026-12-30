@@ -75,6 +75,8 @@
 //! [`JobQueue`]: mintswarm_proto::job::queue::JobQueue
 
 mod assignees;
+#[cfg(all(test, feature = "pg-tests"))]
+mod facts_test;
 mod interactions;
 #[cfg(all(test, feature = "pg-tests"))]
 mod limited_test;
