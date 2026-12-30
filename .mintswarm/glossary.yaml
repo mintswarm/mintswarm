@@ -5080,3 +5080,13 @@ terms:
     see: ["fact", "operational fact", "facts table", "locked transaction"]
     refs: ["docs/architecture/metrics.md", "docs/architecture/job-log.md#sequencing"]
     symbols: ["plane_fact", "plane_item", "plane_provenance"]
+
+  - term: "plane executor"
+    definition: >-
+      The part of each control-plane instance that takes the plane's jobs from the job queue,
+      runs each under its kind's handler outside the queue's lock, renews their leases, and
+      completes or fails them under the kind's retry settings.
+    kind: "project"
+    see: ["executor", "job queue", "lease"]
+    refs: ["crates/core/src/executor.rs"]
+    symbols: ["PlaneExecutor"]
