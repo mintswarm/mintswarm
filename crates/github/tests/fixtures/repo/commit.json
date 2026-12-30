@@ -1,0 +1,91 @@
+{
+  "sha": "5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b",
+  "node_id": "C_kwDOExample",
+  "commit": {
+    "author": {
+      "name": "Alice",
+      "email": "alice@example.com",
+      "date": "2026-12-20T10:00:00Z"
+    },
+    "committer": {
+      "name": "GitHub",
+      "email": "noreply@github.com",
+      "date": "2026-12-20T10:00:00Z"
+    },
+    "message": "feat: widgets and a moved doc",
+    "tree": {
+      "sha": "0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6",
+      "url": "https://api.github.com/repos/acme/widgets/git/trees/0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6"
+    },
+    "url": "https://api.github.com/repos/acme/widgets/git/commits/5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b",
+    "comment_count": 0,
+    "verification": {
+      "verified": false,
+      "reason": "unsigned",
+      "signature": null,
+      "payload": null,
+      "verified_at": null
+    }
+  },
+  "url": "https://api.github.com/repos/acme/widgets/commits/5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b",
+  "html_url": "https://github.com/acme/widgets/commit/5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b",
+  "comments_url": "https://api.github.com/repos/acme/widgets/commits/5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b/comments",
+  "author": {
+    "login": "alice",
+    "id": 2001,
+    "node_id": "U_kgDOExample",
+    "avatar_url": "https://avatars.githubusercontent.com/u/2001?v=4",
+    "url": "https://api.github.com/users/alice",
+    "html_url": "https://github.com/alice",
+    "type": "User",
+    "site_admin": false
+  },
+  "committer": {
+    "login": "web-flow",
+    "id": 19864447,
+    "node_id": "U_kgDOExample",
+    "avatar_url": "https://avatars.githubusercontent.com/u/19864447?v=4",
+    "url": "https://api.github.com/users/web-flow",
+    "html_url": "https://github.com/web-flow",
+    "type": "User",
+    "site_admin": false
+  },
+  "parents": [
+    {
+      "sha": "6b5c4d3e2f106b5c4d3e2f106b5c4d3e2f106b5c",
+      "url": "https://api.github.com/repos/acme/widgets/commits/6b5c4d3e2f106b5c4d3e2f106b5c4d3e2f106b5c",
+      "html_url": "https://github.com/acme/widgets/commit/6b5c4d3e2f106b5c4d3e2f106b5c4d3e2f106b5c"
+    }
+  ],
+  "stats": {
+    "total": 4,
+    "additions": 3,
+    "deletions": 1
+  },
+  "files": [
+    {
+      "sha": "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11",
+      "filename": "src/widgets.rs",
+      "status": "modified",
+      "additions": 3,
+      "deletions": 1,
+      "changes": 4,
+      "blob_url": "https://github.com/acme/widgets/blob/5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b/src/widgets.rs",
+      "raw_url": "https://github.com/acme/widgets/raw/5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b/src/widgets.rs",
+      "contents_url": "https://api.github.com/repos/acme/widgets/contents/src/widgets.rs?ref=5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b",
+      "patch": "@@ -1 +1 @@\n-old\n+new"
+    },
+    {
+      "sha": "bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22",
+      "filename": "docs/guide.md",
+      "status": "renamed",
+      "additions": 0,
+      "deletions": 0,
+      "changes": 0,
+      "blob_url": "https://github.com/acme/widgets/blob/5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b/docs/guide.md",
+      "raw_url": "https://github.com/acme/widgets/raw/5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b/docs/guide.md",
+      "contents_url": "https://api.github.com/repos/acme/widgets/contents/docs/guide.md?ref=5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b",
+      "previous_filename": "docs/old-guide.md"
+    }
+  ]
+}

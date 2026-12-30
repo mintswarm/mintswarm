@@ -1,5 +1,8 @@
 //! Repository reads against a scripted local server answering with recorded responses in the
-//! shape of GitHub's REST API, and the same cases against an in-memory fake host.
+//! shape of GitHub's REST API, and the same cases against an in-memory fake host. The history
+//! reads' fixtures, `commit.json`, `commit-merge.json`, `commit-root.json`, `compare.json` and
+//! `compare-diverged.json`, are hand-built in the shape GitHub's REST reference documents, not
+//! recorded.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -14,7 +17,10 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{IssueType, Login};
 use mintswarm_domain::vcs::{BranchName, Entry, EntryKind, Listing, RepoPath};
-use mintswarm_github::{GitHubReads, GitHubRepoReads, Kinds, Permissions, RetryPolicy, Token};
+use mintswarm_github::{
+    CommitChange, CommitRange, CompareStatus, EMPTY_TREE, GitHubReads, GitHubRepoReads, Kinds,
+    Permissions, RangeCommit, RetryPolicy, Token,
+};
 use serde_json::{Value, json};
 use support::Responder;
 
@@ -1346,4 +1352,479 @@ async fn a_missing_tree_is_inaccessible_and_a_malformed_one_unexpected() {
             "{body}: {error:?}"
         );
     }
+}
+
+// The history reads.
+
+const COMMIT_JSON: &str = include_str!("fixtures/repo/commit.json");
+const COMMIT_MERGE: &str = include_str!("fixtures/repo/commit-merge.json");
+const COMMIT_ROOT: &str = include_str!("fixtures/repo/commit-root.json");
+const COMPARE: &str = include_str!("fixtures/repo/compare.json");
+const COMPARE_DIVERGED: &str = include_str!("fixtures/repo/compare-diverged.json");
+/// The commit `commit.json` describes, and its parent.
+const CHANGED: &str = "5a4b3c2d1e0f5a4b3c2d1e0f5a4b3c2d1e0f5a4b";
+const CHANGED_PARENT: &str = "6b5c4d3e2f106b5c4d3e2f106b5c4d3e2f106b5c";
+/// The second parent of the merge commit `commit-merge.json` describes.
+const MERGED_SIDE: &str = "7c6d5e4f30217c6d5e4f30217c6d5e4f30217c6d";
+const MERGE: &str = "8d7e6f5041328d7e6f5041328d7e6f5041328d7e";
+const ROOT: &str = "9e8f706152439e8f706152439e8f706152439e8f";
+const CHANGED_TREE: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6";
+/// The base, head, middle commit and other parent of the comparisons.
+const RANGE_BASE: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d";
+const RANGE_HEAD: &str = "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e";
+const RANGE_MID: &str = "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f";
+const RANGE_OTHER: &str = "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70";
+
+fn rev(sha: &str) -> RevId {
+    RevId(sha.to_owned())
+}
+
+fn compare_path(query: &str) -> String {
+    format!("{REPO_PATH}/compare/{RANGE_BASE}...{RANGE_HEAD}?{query}")
+}
+
+#[tokio::test]
+async fn a_branch_head_is_found_and_a_404_is_a_missing_branch() {
+    let responder = Responder::start().await;
+    responder.reply(200, BRANCH);
+    responder.reply(404, NOT_FOUND);
+    let reads = client(&responder);
+    let token = token();
+    let host = reads.repo_reads(&token);
+    assert_eq!(host.find_branch_head(&work()).await, Ok(Some(rev(HEAD))));
+    assert_eq!(host.find_branch_head(&work()).await, Ok(None));
+    let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+    let branch = format!("{REPO_PATH}/branches/{WORK}");
+    assert_eq!(paths, [branch.clone(), branch]);
+}
+
+#[tokio::test]
+async fn a_refused_branch_read_is_inaccessible_not_missing() {
+    let responder = Responder::start().await;
+    responder.reply(
+        403,
+        r#"{"message":"Resource not accessible by integration"}"#,
+    );
+    let reads = client(&responder);
+    let token = token();
+    let found = reads.repo_reads(&token).find_branch_head(&work()).await;
+    assert_eq!(found, Err(RepoReadError::Inaccessible));
+}
+
+#[tokio::test]
+async fn a_commit_gives_its_parents_tree_and_paged_paths_with_a_rename() {
+    let responder = Responder::start().await;
+    let next = format!(
+        "<{}{REPO_PATH}/commits/{CHANGED}?per_page=100&page=2>; rel=\"next\"",
+        responder.base
+    );
+    responder.reply_with(200, &[("link", next.as_str())], COMMIT_JSON);
+    let mut second: Value = serde_json::from_str(COMMIT_JSON).unwrap();
+    second["files"] = json!([{ "filename": "CODEOWNERS", "status": "added" }]);
+    let prev = format!(
+        "<{}{REPO_PATH}/commits/{CHANGED}?per_page=100&page=1>; rel=\"prev\"",
+        responder.base
+    );
+    responder.reply_with(200, &[("link", prev.as_str())], second.to_string());
+    let reads = client(&responder);
+    let token = token();
+    let host = reads.repo_reads(&token);
+    let change = host.commit_change(&rev(CHANGED)).await.unwrap();
+    assert_eq!(
+        change,
+        CommitChange {
+            commit: rev(CHANGED),
+            parents: vec![rev(CHANGED_PARENT)],
+            tree: rev(CHANGED_TREE),
+            paths: vec![
+                "src/widgets.rs".to_owned(),
+                "docs/guide.md".to_owned(),
+                "docs/old-guide.md".to_owned(),
+                "CODEOWNERS".to_owned(),
+            ],
+            complete: true,
+        }
+    );
+    let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            format!("{REPO_PATH}/commits/{CHANGED}?per_page=100&page=1"),
+            format!("{REPO_PATH}/commits/{CHANGED}?per_page=100&page=2"),
+        ]
+    );
+    // The listed paths hold CODEOWNERS, so the commit changes it, with no further read.
+    assert_eq!(host.codeowners_changed(&change).await, Ok(true));
+    assert_eq!(responder.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_root_commit_on_the_empty_tree_has_no_parent() {
+    let responder = Responder::start().await;
+    responder.reply(200, COMMIT_ROOT);
+    let reads = client(&responder);
+    let token = token();
+    let host = reads.repo_reads(&token);
+    let change = host.commit_change(&rev(ROOT)).await.unwrap();
+    assert_eq!(change.parents, Vec::<RevId>::new());
+    assert_eq!(change.tree, rev(EMPTY_TREE));
+    assert!(change.paths.is_empty() && change.complete);
+    assert_eq!(host.codeowners_changed(&change).await, Ok(false));
+}
+
+#[tokio::test]
+async fn a_plain_commit_without_codeowners_paths_does_not_change_it() {
+    let responder = Responder::start().await;
+    responder.reply(200, COMMIT_JSON);
+    let reads = client(&responder);
+    let token = token();
+    let host = reads.repo_reads(&token);
+    let change = host.commit_change(&rev(CHANGED)).await.unwrap();
+    assert_eq!(host.codeowners_changed(&change).await, Ok(false));
+}
+
+/// The files of a commit listing, `count` of them from `from` on.
+fn commit_page(from: usize, count: usize) -> String {
+    let mut body: Value = serde_json::from_str(COMMIT_JSON).unwrap();
+    body["files"] = (from..from + count)
+        .map(|n| json!({ "filename": format!("src/f{n}.rs"), "status": "added" }))
+        .collect::<Vec<_>>()
+        .into();
+    body.to_string()
+}
+
+#[tokio::test]
+async fn a_listing_of_three_thousand_files_is_not_complete_and_counts_as_a_codeowners_change() {
+    let responder = Responder::start().await;
+    for page in 1..=30 {
+        let link = if page < 30 {
+            format!("<{}/x?page={}>; rel=\"next\"", responder.base, page + 1)
+        } else {
+            format!("<{}/x?page=1>; rel=\"first\"", responder.base)
+        };
+        responder.reply_with(
+            200,
+            &[("link", link.as_str())],
+            commit_page(page * 100, 100),
+        );
+    }
+    let reads = client(&responder);
+    let token = token();
+    let host = reads.repo_reads(&token);
+    let change = host.commit_change(&rev(CHANGED)).await.unwrap();
+    assert_eq!(change.paths.len(), 3000);
+    assert!(!change.complete);
+    assert_eq!(host.codeowners_changed(&change).await, Ok(true));
+}
+
+#[tokio::test]
+async fn a_listing_that_runs_past_the_pages_is_not_complete() {
+    let responder = Responder::start().await;
+    // Full pages without a `Link` header never end, so the read stops at its page bound and reads
+    // the commit's first page alone.
+    for page in 1..=30 {
+        responder.reply(200, commit_page(page * 100, 100));
+    }
+    responder.reply(200, commit_page(0, 100));
+    let reads = client(&responder);
+    let token = token();
+    let change = reads
+        .repo_reads(&token)
+        .commit_change(&rev(CHANGED))
+        .await
+        .unwrap();
+    assert_eq!(change.parents, vec![rev(CHANGED_PARENT)]);
+    assert!(!change.complete);
+    let requests = responder.requests();
+    assert_eq!(requests.len(), 31);
+    assert_eq!(
+        requests[30].path,
+        format!("{REPO_PATH}/commits/{CHANGED}?per_page=100")
+    );
+}
+
+#[tokio::test]
+async fn a_merge_commit_changes_codeowners_only_when_its_text_differs_from_its_first_parent() {
+    for (at_parent, changed) in [("* @alice\n", true), ("* @bob\n", false)] {
+        let responder = Responder::start().await;
+        responder.reply(200, COMMIT_MERGE);
+        // `.github/CODEOWNERS` at the merge, then at its first parent.
+        responder.reply(200, contents_json(".github/CODEOWNERS", b"* @bob\n"));
+        responder.reply(
+            200,
+            contents_json(".github/CODEOWNERS", at_parent.as_bytes()),
+        );
+        for _ in 1..CODEOWNERS_PATHS.len() {
+            responder.reply(404, NOT_FOUND);
+            responder.reply(404, NOT_FOUND);
+        }
+        let reads = client(&responder);
+        let token = token();
+        let host = reads.repo_reads(&token);
+        let change = host.commit_change(&rev(MERGE)).await.unwrap();
+        assert_eq!(change.parents, vec![rev(CHANGED_PARENT), rev(MERGED_SIDE)]);
+        assert_eq!(
+            host.codeowners_changed(&change).await,
+            Ok(changed),
+            "{at_parent:?}"
+        );
+        let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(
+            paths[1..3],
+            [
+                format!("{REPO_PATH}/contents/.github/CODEOWNERS?ref={MERGE}"),
+                format!("{REPO_PATH}/contents/.github/CODEOWNERS?ref={CHANGED_PARENT}"),
+            ]
+        );
+        let expected = if changed {
+            3
+        } else {
+            1 + 2 * CODEOWNERS_PATHS.len()
+        };
+        assert_eq!(paths.len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_ahead_range_gives_its_total_and_merge_base_and_lists_its_commits_with_parents() {
+    let responder = Responder::start().await;
+    responder.reply(200, COMPARE);
+    responder.reply(200, COMPARE);
+    let reads = client(&responder);
+    let token = token();
+    let host = reads.repo_reads(&token);
+    let range = host
+        .compare_range(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+        .await
+        .unwrap();
+    assert_eq!(
+        range,
+        Some(CommitRange {
+            status: CompareStatus::Ahead,
+            total_commits: 2,
+            merge_base: rev(RANGE_BASE),
+        })
+    );
+    let commits = host
+        .range_commits(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+        .await
+        .unwrap();
+    assert_eq!(
+        commits,
+        [
+            RangeCommit {
+                commit: rev(RANGE_MID),
+                parents: vec![rev(RANGE_BASE)],
+            },
+            RangeCommit {
+                commit: rev(RANGE_HEAD),
+                parents: vec![rev(RANGE_MID), rev(RANGE_OTHER)],
+            },
+        ]
+    );
+    let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            compare_path("per_page=1"),
+            compare_path("per_page=100&page=1")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_diverged_range_names_its_merge_base() {
+    let responder = Responder::start().await;
+    responder.reply(200, COMPARE_DIVERGED);
+    let reads = client(&responder);
+    let token = token();
+    let range = reads
+        .repo_reads(&token)
+        .compare_range(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+        .await
+        .unwrap();
+    assert_eq!(
+        range,
+        Some(CommitRange {
+            status: CompareStatus::Diverged,
+            total_commits: 1,
+            merge_base: rev(RANGE_OTHER),
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_404_range_is_none() {
+    let responder = Responder::start().await;
+    responder.reply(404, NOT_FOUND);
+    let reads = client(&responder);
+    let token = token();
+    let range = reads
+        .repo_reads(&token)
+        .compare_range(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+        .await;
+    assert_eq!(range, Ok(None));
+}
+
+#[tokio::test]
+async fn a_422_range_is_none_for_an_unknown_base_and_unexpected_for_a_known_one() {
+    for (check, expected) in [
+        (
+            (422, r#"{"message":"No commit found for SHA"}"#.to_owned()),
+            Ok(None),
+        ),
+        (
+            (200, format!(r#"{{"sha":"{RANGE_BASE}"}}"#)),
+            Err(RepoReadError::Unexpected),
+        ),
+    ] {
+        let responder = Responder::start().await;
+        responder.reply(422, r#"{"message":"Unprocessable Entity"}"#);
+        responder.reply(check.0, check.1.clone());
+        let reads = client(&responder);
+        let token = token();
+        let range = reads
+            .repo_reads(&token)
+            .compare_range(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+            .await;
+        assert_eq!(range, expected, "{check:?}");
+        let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(
+            paths,
+            [
+                compare_path("per_page=1"),
+                format!("{REPO_PATH}/commits/{RANGE_BASE}")
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_range_is_inaccessible() {
+    let responder = Responder::start().await;
+    responder.reply(
+        403,
+        r#"{"message":"Resource not accessible by integration"}"#,
+    );
+    let reads = client(&responder);
+    let token = token();
+    let range = reads
+        .repo_reads(&token)
+        .compare_range(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+        .await;
+    assert_eq!(range, Err(RepoReadError::Inaccessible));
+}
+
+#[tokio::test]
+async fn a_range_of_an_undocumented_status_is_unexpected() {
+    let responder = Responder::start().await;
+    let mut body: Value = serde_json::from_str(COMPARE).unwrap();
+    body["status"] = json!("sideways");
+    responder.reply(200, body.to_string());
+    let reads = client(&responder);
+    let token = token();
+    let range = reads
+        .repo_reads(&token)
+        .compare_range(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+        .await;
+    assert_eq!(range, Err(RepoReadError::Unexpected));
+}
+
+/// A compare page listing commits `from..to`, each a child of the one before, of a range of
+/// `total` commits.
+fn range_page(from: usize, to: usize, total: usize) -> String {
+    let sha = |n: usize| format!("{n:040x}");
+    let mut body: Value = serde_json::from_str(COMPARE).unwrap();
+    body["total_commits"] = json!(total);
+    body["commits"] = (from..to)
+        .map(|n| json!({ "sha": sha(n + 1), "parents": [{ "sha": sha(n) }] }))
+        .collect::<Vec<_>>()
+        .into();
+    body.to_string()
+}
+
+#[tokio::test]
+async fn a_paged_ahead_range_lists_every_commit() {
+    let responder = Responder::start().await;
+    let next = format!(
+        "<{}{}>; rel=\"next\"",
+        responder.base,
+        compare_path("per_page=100&page=2")
+    );
+    responder.reply_with(200, &[("link", next.as_str())], range_page(0, 100, 120));
+    responder.reply(200, range_page(100, 120, 120));
+    let reads = client(&responder);
+    let token = token();
+    let commits = reads
+        .repo_reads(&token)
+        .range_commits(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 120);
+    for (n, listed) in commits.iter().enumerate() {
+        assert_eq!(listed.commit, RevId(format!("{:040x}", n + 1)));
+        assert_eq!(listed.parents, vec![RevId(format!("{n:040x}"))]);
+    }
+    let paths: Vec<_> = responder.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            compare_path("per_page=100&page=1"),
+            compare_path("per_page=100&page=2")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_listed_count_other_than_the_total_is_unexpected() {
+    let responder = Responder::start().await;
+    responder.reply(200, range_page(0, 2, 3));
+    let reads = client(&responder);
+    let token = token();
+    let commits = reads
+        .repo_reads(&token)
+        .range_commits(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+        .await;
+    assert_eq!(commits, Err(RepoReadError::Unexpected));
+}
+
+#[tokio::test]
+async fn a_range_listing_that_answers_404_or_422_is_unexpected() {
+    for status in [404, 422] {
+        let responder = Responder::start().await;
+        responder.reply(status, NOT_FOUND);
+        let reads = client(&responder);
+        let token = token();
+        let commits = reads
+            .repo_reads(&token)
+            .range_commits(&rev(RANGE_BASE), &rev(RANGE_HEAD))
+            .await;
+        assert_eq!(commits, Err(RepoReadError::Unexpected), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn the_history_reads_refuse_an_invalid_commit_or_branch_before_a_request() {
+    let responder = Responder::start().await;
+    let reads = client(&responder);
+    let token = token();
+    let host = reads.repo_reads(&token);
+    let moving = rev("master");
+    assert_eq!(
+        host.commit_change(&moving).await,
+        Err(RepoReadError::InvalidRev)
+    );
+    assert_eq!(
+        host.compare_range(&moving, &rev(RANGE_HEAD)).await,
+        Err(RepoReadError::InvalidRev)
+    );
+    assert_eq!(
+        host.range_commits(&rev(RANGE_BASE), &moving).await,
+        Err(RepoReadError::InvalidRev)
+    );
+    assert_eq!(
+        host.find_branch_head(&BranchName("a..b".to_owned())).await,
+        Err(RepoReadError::InvalidBranch)
+    );
+    assert!(responder.requests().is_empty());
 }
