@@ -2937,6 +2937,9 @@ pub struct StateSyncSetup {
     /// The reads the sweep lists the code repositories' pull requests with, the same as
     /// [`ReconcileSetup::reads`]; `None` without the keeper App.
     pub reads: Option<Arc<GitHubReconcileReads<TokenClient>>>,
+    /// The plane process as the writer of the facts state-sync's evaluators build: the
+    /// instance's running totals' `service.instance.id` and the machine's host name.
+    pub origin: Origin,
 }
 
 /// What the plane executor's handlers need beside the job queue and its settings: the status
@@ -3275,6 +3278,7 @@ fn start_state_sync(
             tables: setup.tables,
             relay: setup.relay,
             sink,
+            origin: setup.origin,
             priority,
         };
         let report = Arc::clone(report);
@@ -3769,6 +3773,7 @@ async fn serve_plane(
         self_logins,
         api_base: config.github.api.clone(),
         reads: reads.clone(),
+        origin: plane_writer(&totals),
     };
     let pins = PinSetup {
         host: keeper.map(|keeper| {
@@ -5009,6 +5014,7 @@ projects:
             self_logins: Vec::new(),
             api_base: "https://api.invalid".to_owned(),
             reads: None,
+            origin: mintswarm_core::facts::plane::plane_origin("i", "h"),
         };
         let mut handlers = super::Handlers::new();
         let report = Arc::new(|_: &Report| {});

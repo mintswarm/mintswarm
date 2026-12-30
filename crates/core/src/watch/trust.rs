@@ -160,12 +160,7 @@ impl AdmissionSettings {
     /// The declared components `labels` name, in label order and each once, when the components
     /// are read from labels; none in field mode and when the block does not resolve.
     pub fn components_of(&self, labels: &[String]) -> Vec<String> {
-        match &self.components {
-            Some(components) if components.reads_labels() => {
-                components.names_of(labels, &self.component_names)
-            }
-            _ => Vec::new(),
-        }
+        label_components(self.components.as_ref(), &self.component_names, labels)
     }
 
     /// The trust rule of these settings, reading setters' permissions through `roles`, if any.
@@ -187,6 +182,20 @@ impl AdmissionSettings {
                 })
                 .map(|tracker| &tracker.kinds),
         }
+    }
+}
+
+/// The components among `names` that `labels` name under `components`, in label order and each
+/// once, when the components are read from labels; none in field mode and with no `components`.
+/// Admission ([`AdmissionSettings::components_of`]) and the plane's facts share this rule.
+pub fn label_components(
+    components: Option<&ComponentLabels>,
+    names: &BTreeSet<String>,
+    labels: &[String],
+) -> Vec<String> {
+    match components {
+        Some(components) if components.reads_labels() => components.names_of(labels, names),
+        _ => Vec::new(),
     }
 }
 
