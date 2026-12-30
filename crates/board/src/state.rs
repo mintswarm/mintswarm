@@ -20,7 +20,7 @@ use mintswarm_github::{PullState, PullSummary};
 use crate::events::{Ids, Ring, derive};
 use crate::reconcile::{Listings, ReadPlan, Scope, Snapshot};
 use crate::view::{
-    BoardView, Checks, Children, ItemView, PrView, VERSION, component_names, pr_state, short_title,
+    BoardView, Checks, Children, ItemComponents, ItemView, PrView, VERSION, pr_state, short_title,
 };
 
 /// The states whose entry hands an item to a person, each one leg.
@@ -62,6 +62,8 @@ pub struct Projection {
     ring: Ring,
     ids: Ids,
     generated_at: Option<String>,
+    /// How items' components are named, from the repository config last loaded.
+    components: ItemComponents,
 }
 
 impl Projection {
@@ -82,13 +84,21 @@ impl Projection {
             ring: Ring::default(),
             ids: Ids::new(start),
             generated_at: None,
+            components: ItemComponents::default(),
         }
     }
 
     /// A fresh, empty projection of the same repository, for a full re-read built on the side
     /// while this one keeps serving.
     pub fn shadow(&self, now: u64) -> Self {
-        Self::new(&self.repository, self.poll_secs, now)
+        let mut shadow = Self::new(&self.repository, self.poll_secs, now);
+        shadow.components = self.components.clone();
+        shadow
+    }
+
+    /// Names the components of the items rendered from now on by `components`.
+    pub fn set_components(&mut self, components: ItemComponents) {
+        self.components = components;
     }
 
     /// Takes `shadow`'s items, graph and reviews, the result of a full re-read, in one step at
@@ -344,7 +354,7 @@ impl Projection {
                 number,
                 short_title: short_title(raw_title.as_deref(), &issue.cut_title),
                 state: state.clone(),
-                components: component_names(&issue.labels),
+                components: self.components.of(&issue.labels),
                 waiting_on_human: issue.person_assigned,
                 parent: self
                     .graph

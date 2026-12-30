@@ -1,5 +1,5 @@
 //! `mintswarm-board`: a read-only departures board of one repository's work items, served from
-//! tracker state and the repository config's merge row, and held in memory.
+//! tracker state and the repository config's merge row and component labels, and held in memory.
 //!
 //! One refresh task owns all of the board's state, a [`Projection`](state::Projection) holding
 //! the one item graph, and after each refresh publishes the `/api/board` body, which the HTTP
@@ -12,8 +12,9 @@
 //! Every refresh runs the [`reconcile`] listings and the per-item reads its scope needs, using
 //! only GETs and the installation-token mint. Before its reads, each refresh loads the
 //! [`KeeperChecks`](reconcile::KeeperChecks) from the repository config's merge row, which the
-//! checks count skips keeper runs by. A config that is absent empties them; one that does not
-//! load keeps the last ones loaded. Either logs one warning with its class, and neither fails
+//! checks count skips keeper runs by, and the [`ItemComponents`](view::ItemComponents) from its
+//! component labels and component names, which name items' components. A config that is absent
+//! empties both; one that does not load keeps the last ones loaded. Either logs one warning with its class, and neither fails
 //! the refresh. [`Handle::settled`] waits until every refresh asked
 //! for before the call has finished.
 //!
@@ -319,13 +320,15 @@ fn batches(listings: &Listings, plan: ReadPlan) -> Vec<ReadPlan> {
 }
 
 impl Board {
-    /// Loads the keeper checks from the repository config with `token`. An absent config
-    /// empties them, and a config that cannot be read, is not text or is not valid keeps the
-    /// last ones; each logs one warning with its class, and the refresh goes on.
+    /// Loads the keeper checks and the item components from the repository config with
+    /// `token`. An absent config empties them, and a config that cannot be read, is not text or
+    /// is not valid keeps the last ones; each logs one warning with its class, and the refresh
+    /// goes on.
     async fn load_keeper(&mut self, token: &Token) {
-        let error = match self.reader.keeper_checks(token).await {
-            Ok(keeper) => {
-                self.keeper = keeper;
+        let error = match self.reader.repo_settings(token).await {
+            Ok(settings) => {
+                self.keeper = settings.keeper;
+                self.projection.set_components(settings.components);
                 return;
             }
             Err(error) => error,
@@ -333,6 +336,7 @@ impl Board {
         let class = match error {
             LoadTrustError::Missing => {
                 self.keeper = KeeperChecks::default();
+                self.projection.set_components(Default::default());
                 "config_missing"
             }
             LoadTrustError::Read(_) => "config_read",
