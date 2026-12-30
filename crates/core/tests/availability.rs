@@ -1,7 +1,7 @@
 //! The pure availability evaluator, its fallback URLs and CODEOWNERS ownership at accepted
 //! states: each reason from its own input, the switch, non-interactive sessions, merge never
-//! `act`, every `open_on_github` with its URL, and no CODEOWNERS read without an accepted state
-//! or at a commit other than the source's.
+//! `act`, every `open_on_github` with its URL, no CODEOWNERS read without an accepted state or at
+//! a commit other than the source's, and the logins a CODEOWNERS rule names for a path.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -10,7 +10,7 @@ use mintswarm_config::{Action, ActionTable, ActionTrust, People};
 use mintswarm_core::action_endpoints::{Endpoint, endpoint};
 use mintswarm_core::admin_window::{self, ENDPOINT_ADMIN_ROWS};
 use mintswarm_core::availability::ownership::{
-    AcceptedStateSource, CodeOwnersAt, NoAcceptedState, Read, config_owner,
+    AcceptedStateSource, CodeOwnersAt, NoAcceptedState, Read, config_owner, named_owners,
 };
 use mintswarm_core::availability::urls::fallback_url;
 use mintswarm_core::availability::{Facts, ITEM_ACTIONS, PULL_ACTIONS, Target, decide, decide_all};
@@ -691,6 +691,11 @@ impl AcceptedStateSource for Accepted {
         let commit = self.0.clone();
         Box::pin(async move { Ok(Some(commit)) })
     }
+
+    fn settings_location<'a>(&'a self, _project: &'a ProjectId) -> Read<'a, Option<RevId>> {
+        let commit = self.0.clone();
+        Box::pin(async move { Ok(Some(commit)) })
+    }
 }
 
 fn project() -> ProjectId {
@@ -749,4 +754,19 @@ async fn codeowners_is_read_only_at_the_sources_commit() {
     .expect("the ownership reads");
     assert!(!reader_only, "an owner without write access is not counted");
     assert_eq!(reader.reads(), vec![commit.clone(), commit.clone(), commit]);
+}
+
+#[test]
+fn the_named_owners_are_the_individual_logins_of_the_last_matching_rule() {
+    let text =
+        "* @bob @acme/everyone\n/factory/installation.yaml @alice owner@example.com @Carol\n";
+    assert_eq!(
+        named_owners(text, "factory/installation.yaml"),
+        vec![Login("alice".to_owned()), Login("Carol".to_owned())]
+    );
+    assert_eq!(
+        named_owners(text, ".mintswarm/config.yaml"),
+        vec![Login("bob".to_owned())]
+    );
+    assert!(named_owners("/docs/ @dora\n", ".mintswarm/config.yaml").is_empty());
 }
