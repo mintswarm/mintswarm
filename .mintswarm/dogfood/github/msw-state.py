@@ -173,9 +173,17 @@ given; every display calls get or name rather than reimplementing it:
   kept, words are dropped from the end while the name is longer than WIDTH, a
   single word longer than WIDTH is cut, and no word at all gives `Untitled`.
 
+Every message is the tool's own: a failed git, yq or gh call is named with its
+exit status only (gh-errors.py, loaded by path without writing bytecode), a
+reply that is not JSON with the line and column, and an operating-system error
+with a fixed phrase; gh's stderr is read only for the HTTP status of a refused
+request, never printed. An unexpected exception prints one line naming its
+class.
+
 Exits 0 on success or a no-op; 1 when git, yq or a request fails, an id cannot
-be resolved or GitHub does not do what was asked; 2 on bad arguments or
-configuration. Standard library only.
+be resolved, GitHub does not do what was asked or an unexpected exception
+occurs; 2 on bad arguments or configuration, or when gh-errors.py cannot be
+loaded. Standard library only.
 """
 
 import argparse
@@ -183,7 +191,6 @@ import importlib.util
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -255,28 +262,52 @@ SET_STATUS = (
 )
 
 
+def load_gh_errors():
+    """gh-errors.py from beside this script, loaded by path without writing bytecode.
+
+    Run as a script, a failure prints a fixed line and exits 2; imported by another tool, it raises
+    ImportError."""
+    written = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to gh-errors.py or errors.py
+    try:
+        spec = importlib.util.spec_from_file_location("msw_github_errors", HERE / "gh-errors.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        if __name__ == "__main__":
+            print("msw-state.py: cannot load gh-errors.py", file=sys.stderr)
+            sys.exit(2)
+        raise ImportError("cannot load gh-errors.py") from exc
+    finally:
+        sys.dont_write_bytecode = written
+    return module
+
+
+G = load_gh_errors()
+DomainError = G.DomainError
+run = G.run
+
+
 class UsageError(Exception):
     pass
 
 
-def run(argv: list, data: str = None) -> str:
-    try:
-        proc = subprocess.run(argv, input=data, capture_output=True, text=True)
-    except OSError as exc:
-        raise RuntimeError(f"cannot run {argv[0]}: {exc}") from exc
-    if proc.returncode != 0:
-        raise RuntimeError(f"{' '.join(argv[:2])} failed: {proc.stderr.strip()}")
-    return proc.stdout
+class Failure(DomainError):
+    """A failure in the tool's own words; http_status is the refused request's HTTP status, when one is known."""
+
+    def __init__(self, message: str, http_status: int = None):
+        super().__init__(message)
+        self.http_status = http_status
 
 
 def config_at(ref: str):
     """The config at REF, as JSON."""
     try:
         commit = run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"]).strip()
-    except RuntimeError as exc:
-        raise RuntimeError(f"base ref {ref!r} does not resolve to a commit") from exc
+    except G.CommandFailed as exc:
+        raise Failure(f"base ref {ref!r} does not resolve to a commit") from exc
     text = run(["git", "show", f"{commit}:{CONFIG}"])
-    return json.loads(run(["yq", "-o=json", ".", "/dev/stdin"], text) or "null")
+    return G.reply(run(["yq", "-o=json", ".", "/dev/stdin"], text), "yq's output")
 
 
 def settings(ref: str, key: str = "state", config=None) -> dict:
@@ -355,14 +386,14 @@ def gh(args: list, body: dict = None):
     argv = [str(BOT_GH), "api"] + args
     if body is not None:
         argv += ["--input", "-"]
-    return json.loads(run(argv, json.dumps(body) if body is not None else None) or "null")
+    return G.reply(run(argv, json.dumps(body) if body is not None else None), "GitHub's reply")
 
 
 def pages(path: str, number: int) -> list:
     """Every item of a paginated list, through --paginate --slurp."""
     got = gh(["--paginate", "--slurp", path]) or []
     if not isinstance(got, list) or not all(isinstance(page, list) for page in got):
-        raise RuntimeError(f"GitHub returned no list for {path.replace('{owner}/{repo}', '…')} (#{number})")
+        raise Failure(f"GitHub returned no list for {path.replace('{owner}/{repo}', '…')} (#{number})")
     return [item for page in got for item in page]
 
 
@@ -385,7 +416,7 @@ class Fields:
             owner = repo.get("owner") if isinstance(repo, dict) else None
             login = owner.get("login") if isinstance(owner, dict) else None
             if not isinstance(login, str) or not login:
-                raise RuntimeError("GitHub returned no owner for the repository")
+                raise Failure("GitHub returned no owner for the repository")
             self._account = login
             full_name = repo.get("full_name")
             if isinstance(full_name, str) and "/" in full_name:
@@ -397,6 +428,8 @@ class Fields:
             text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
+        except (OSError, UnicodeDecodeError) as exc:
+            raise G.OsFailure.cannot_read(f"the field id cache {self.path}", exc) from None
         try:
             cache = json.loads(text)
         except json.JSONDecodeError:
@@ -405,19 +438,24 @@ class Fields:
             isinstance(ids, dict) and all(is_id(i) for i in ids.values()) for ids in cache.values()
         )
         if not valid:
-            raise RuntimeError(f"the field id cache {self.path} is malformed; fix or remove it")
+            raise Failure(f"the field id cache {self.path} is malformed; fix or remove it")
         return cache
 
     def save(self, cache: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".issue-fields.", suffix=".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".issue-fields.", suffix=".tmp")
+        except OSError as exc:
+            raise G.OsFailure.cannot_write(f"the field id cache {self.path}", exc) from None
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(cache, f, indent=2, sort_keys=True)
                 f.write("\n")
             os.replace(tmp, self.path)
-        except BaseException:
+        except BaseException as exc:
             Path(tmp).unlink(missing_ok=True)
+            if isinstance(exc, OSError):
+                raise G.OsFailure.cannot_write(f"the field id cache {self.path}", exc) from None
             raise
 
     def cached(self, name: str):
@@ -460,7 +498,7 @@ class Fields:
             body = {"query": REPOSITORY_FIELDS_QUERY, "variables": {"owner": owner, "repo": self._name, "after": after}}
             try:
                 got = gh(["graphql"], body)
-            except RuntimeError:
+            except (G.CommandFailed, G.OsFailure):
                 return found
             data = got.get("data") if isinstance(got, dict) and not got.get("errors") else None
             repo = data.get("repository") if isinstance(data, dict) else None
@@ -484,7 +522,7 @@ class Fields:
         org = {}
         try:
             got = gh(["--paginate", "--slurp", "orgs/{owner}/issue-fields"])
-        except RuntimeError:
+        except (G.CommandFailed, G.OsFailure):
             return org
         for page in got if isinstance(got, list) else []:
             for item in page if isinstance(page, list) else []:
@@ -520,7 +558,7 @@ def unresolved(config: dict, number: int) -> str:
 def field_entry(entries, name: str, number: int) -> tuple:
     """The value of the field named NAME among ENTRIES (none when unset) and its id (None when unset)."""
     if not isinstance(entries, list):
-        raise RuntimeError(f"GitHub returned no issue field values for #{number}")
+        raise Failure(f"GitHub returned no issue field values for #{number}")
     for entry in entries:
         if isinstance(entry, dict) and entry.get("issue_field_name") == name:
             option = entry.get("single_select_option")
@@ -539,9 +577,10 @@ def field_value(entries, config: dict, number: int) -> str:
 def field_request(args: list, number: int, config: dict, body: dict = None):
     try:
         return gh(args, body)
-    except RuntimeError as exc:
-        raise RuntimeError(
-            f"{exc}; where issue fields are unavailable, set {config['path']}.source: labels (#{number})"
+    except DomainError as exc:
+        raise Failure(
+            f"{exc}; where issue fields are unavailable, set {config['path']}.source: labels (#{number})",
+            getattr(exc, "http_status", None),
         ) from exc
 
 
@@ -566,12 +605,12 @@ def resolve(name: str, entry_id, number: int, fields: Fields, config: dict) -> t
     if found is not None:
         fields.remember(name, found[0], f"from the {found[1]}")
         return found
-    raise RuntimeError(unresolved(config, number))
+    raise Failure(unresolved(config, number))
 
 
-def refuses_id(exc: RuntimeError) -> bool:
+def refuses_id(exc: DomainError) -> bool:
     """Whether GitHub refused a field POST over its field id (HTTP 422 or 404), not for another reason."""
-    return re.search(r"\bHTTP (?:404|422)\b", str(exc)) is not None
+    return getattr(exc, "http_status", None) in (404, 422)
 
 
 def post_field(number: int, value: str, config: dict, field_id: int) -> object:
@@ -587,28 +626,28 @@ def write_field(number: int, value: str, config: dict, entry_id) -> None:
     field_id, how = resolve(name, entry_id, number, fields, config)
     try:
         got = post_field(number, value, config, field_id)
-    except RuntimeError as exc:
+    except Failure as exc:
         if how != "cache" or not refuses_id(exc):
             raise
         fields.forget(name)
         again, where = fields.listed().get(name, (None, None))
         if again is None or again == field_id:
-            raise RuntimeError(f"{exc}; the cached id {field_id} was dropped; {unresolved(config, number)}") from exc
+            raise Failure(f"{exc}; the cached id {field_id} was dropped; {unresolved(config, number)}") from exc
         fields.remember(name, again, f"from the {where}")
         field_id = again
         got = post_field(number, value, config, field_id)
     if not isinstance(got, list):
-        raise RuntimeError(f"GitHub returned no issue field values for #{number}")
+        raise Failure(f"GitHub returned no issue field values for #{number}")
     posted = [e for e in got if isinstance(e, dict) and e.get("issue_field_id") == field_id]
     if posted and posted[0].get("issue_field_name") != name:
         fields.forget(name)
-        raise RuntimeError(
+        raise Failure(
             f"GitHub names the field with id {field_id} {posted[0].get('issue_field_name')!r}, not {name}: the"
             f" field was renamed; rename it back or change {config['path']}.field"
         )
     got = field_value(posted, config, number)
     if got != value:
-        raise RuntimeError(f"GitHub did not set #{number}'s {name} to {value} (it reports {got})")
+        raise Failure(f"GitHub did not set #{number}'s {name} to {value} (it reports {got})")
 
 
 def set_field(number: int, value: str, config: dict, dry_run: bool) -> None:
@@ -647,7 +686,7 @@ def label_value(name, config: dict):
 
 def label_names(labels, number: int) -> list:
     if not isinstance(labels, list):
-        raise RuntimeError(f"GitHub returned no label list for #{number}")
+        raise Failure(f"GitHub returned no label list for #{number}")
     return [label.get("name") for label in labels if isinstance(label, dict) and isinstance(label.get("name"), str)]
 
 
@@ -688,7 +727,7 @@ def set_labels(number: int, value: str, config: dict, dry_run: bool) -> None:
         )
         left = matching(label_names(got, number), config)
         if not only_target(left, target, config):
-            raise RuntimeError(
+            raise Failure(
                 f"GitHub did not leave #{number} with exactly the label {target} (it reports"
                 f" {', '.join(left) or 'none'})"
             )
@@ -703,7 +742,7 @@ def issue_status(number: int) -> tuple:
     issue = gh([f"repos/{{owner}}/{{repo}}/issues/{number}"])
     node = issue.get("node_id") if isinstance(issue, dict) else None
     if not isinstance(node, str) or not node:
-        raise RuntimeError(f"GitHub returned no node id for #{number}")
+        raise Failure(f"GitHub returned no node id for #{number}")
     status = issue.get("status")
     name = status.get("name") if isinstance(status, dict) else None
     return node, name if isinstance(name, str) and name else "unset"
@@ -712,8 +751,7 @@ def issue_status(number: int) -> tuple:
 def graphql(query: str, variables: dict, number: int) -> dict:
     got = gh(["graphql", "--method", "POST"], {"query": query, "variables": variables})
     if not isinstance(got, dict) or got.get("errors") or not isinstance(got.get("data"), dict):
-        errors = got.get("errors") if isinstance(got, dict) else None
-        raise RuntimeError(f"GitHub's GraphQL API refused a request for #{number}: {json.dumps(errors)}")
+        raise Failure(f"GitHub's GraphQL API refused a request for #{number}")
     return got["data"]
 
 
@@ -723,12 +761,12 @@ def status_id(node: str, name: str, number: int) -> str:
     statuses = (repository or {}).get("planningStatuses") if isinstance(repository, dict) else None
     nodes = statuses.get("nodes") if isinstance(statuses, dict) else None
     if not isinstance(nodes, list):
-        raise RuntimeError(f"GitHub returned no issue statuses for #{number}'s repository")
+        raise Failure(f"GitHub returned no issue statuses for #{number}'s repository")
     for status in nodes:
         if isinstance(status, dict) and status.get("name") == name and isinstance(status.get("id"), str):
             return status["id"]
     known = ", ".join(s.get("name") for s in nodes if isinstance(s, dict) and isinstance(s.get("name"), str))
-    raise RuntimeError(
+    raise Failure(
         f"#{number}'s repository has no issue status {name} (it has {known or 'none'});"
         " set tracker.state.status: off to stop setting statuses"
     )
@@ -744,7 +782,7 @@ def set_status(number: int, name: str, dry_run: bool) -> None:
         graphql(SET_STATUS, {"issue": node, "status": target}, number)
         _, got = issue_status(number)
         if got != name:
-            raise RuntimeError(f"GitHub did not set #{number}'s status to {name} (it reports {got})")
+            raise Failure(f"GitHub did not set #{number}'s status to {name} (it reports {got})")
     print(f"set #{number} status to {name} (was {old})")
 
 
@@ -876,7 +914,7 @@ def read_short_title(path: str) -> str:
     try:
         Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise UsageError(f"cannot read the analysis: {exc}") from exc
+        raise UsageError(f"cannot read the analysis: {G.read_phrase(exc)}") from None
     reclassify = load_reclassify()
     try:
         frontmatter = reclassify.shown_frontmatter(path)
@@ -896,7 +934,7 @@ def raw_field(number: int, config: dict) -> tuple:
     """The field's text (None when absent or blank) and its id on the issue (None when unset)."""
     entries = read_entries(number, config)
     if not isinstance(entries, list):
-        raise RuntimeError(f"GitHub returned no issue field values for #{number}")
+        raise Failure(f"GitHub returned no issue field values for #{number}")
     for entry in entries:
         if isinstance(entry, dict) and entry.get("issue_field_name") == config["field"]:
             option = entry.get("single_select_option")
@@ -952,25 +990,25 @@ def short_title_get(number: int, base: str) -> int:
     issue = gh([f"repos/{{owner}}/{{repo}}/issues/{number}"])
     title = issue.get("title") if isinstance(issue, dict) else None
     if not isinstance(title, str):
-        raise RuntimeError(f"GitHub returned no title for #{number}")
+        raise Failure(f"GitHub returned no title for #{number}")
     value = raw_field(number, config)[0] if config["source"] == "field" else raw_label(number, config)
     print(f"{config['name']}: {display_name(value, title)}")
     return 0
 
 
 def default_base() -> str:
-    """origin/ and the work branch, read by ../project-setup.py loaded by path; RuntimeError when it cannot be."""
+    """origin/ and the work branch, read by ../project-setup.py loaded by path; Failure when it cannot be."""
     sys.dont_write_bytecode = True  # leave no __pycache__ next to project-setup.py
     try:
         spec = importlib.util.spec_from_file_location("msw_project_setup", HERE.parent / "project-setup.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     except Exception:
-        raise RuntimeError("cannot load project-setup.py") from None
+        raise Failure("cannot load project-setup.py") from None
     try:
         return "origin/" + module.work_branch()
     except module.SetupError as err:
-        raise RuntimeError(f"cannot read the work branch: {err}") from None
+        raise Failure(f"cannot read the work branch: {err}") from None
 
 
 def main(argv: list) -> int:
@@ -1053,8 +1091,11 @@ def main(argv: list) -> int:
     except UsageError as err:
         print(f"msw-state.py: {err}", file=sys.stderr)
         return 2
-    except (RuntimeError, json.JSONDecodeError, OSError) as err:
+    except DomainError as err:
         print(f"msw-state.py: {err}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(G.crash_line("msw-state.py", exc), file=sys.stderr)
         return 1
 
 
