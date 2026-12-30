@@ -33,6 +33,9 @@ const ISSUE_PATH: &str = "/repos/acme/widgets/issues/7";
 const LABELS_PATH: &str = "/repos/acme/widgets/issues/7/labels";
 const ORG_PATH: &str = "/orgs/acme/issue-fields?per_page=100&page=1";
 const GRAPHQL_PATH: &str = "/graphql";
+/// The repository's issue fields refused, as GitHub's GraphQL API answers a token that may not
+/// read them.
+const REPO_REFUSED: &str = r#"{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","path":["repository"],"message":"Resource not accessible by integration"}]}"#;
 
 /// The components and pipeline blocks every config needs.
 const PIPELINE: &str = "components:
@@ -470,10 +473,11 @@ async fn state_is_written_to_the_field_in_field_mode() {
     );
     assert_eq!(body(&requests[1])["issue_field_values"][0]["field_id"], 12);
 
-    // The id from the organisation, with no cache.
+    // The id from the organisation, with no cache and the repository's issue fields refused.
     let fixture = Fixture::new(FIELDS);
     let responder = Responder::start().await;
     responder.reply(200, "[]");
+    responder.reply(200, REPO_REFUSED);
     responder.reply(
         200,
         json!([{ "id": 5, "name": "Effort" }, { "id": 13, "name": "msw-state" }]).to_string(),
@@ -498,11 +502,12 @@ async fn state_is_written_to_the_field_in_field_mode() {
         methods_and_paths(&requests),
         written(&[
             ("GET", VALUES_PATH),
+            ("POST", GRAPHQL_PATH),
             ("GET", ORG_PATH),
             ("POST", VALUES_PATH)
         ])
     );
-    assert_eq!(body(&requests[2])["issue_field_values"][0]["field_id"], 13);
+    assert_eq!(body(&requests[3])["issue_field_values"][0]["field_id"], 13);
 }
 
 #[tokio::test]
@@ -627,6 +632,7 @@ async fn a_rejected_write_resolves_again_once() {
     responder.reply(200, "[]");
     responder.reply(422, r#"{"message": "Validation Failed"}"#);
     responder.reply(200, "[]");
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, json!([{ "id": 14, "name": "msw-state" }]).to_string());
     responder.reply(
         200,
@@ -650,12 +656,13 @@ async fn a_rejected_write_resolves_again_once() {
             ("GET", VALUES_PATH),
             ("POST", VALUES_PATH),
             ("GET", VALUES_PATH),
+            ("POST", GRAPHQL_PATH),
             ("GET", ORG_PATH),
             ("POST", VALUES_PATH),
         ])
     );
     assert_eq!(body(&requests[1])["issue_field_values"][0]["field_id"], 11);
-    assert_eq!(body(&requests[4])["issue_field_values"][0]["field_id"], 14);
+    assert_eq!(body(&requests[5])["issue_field_values"][0]["field_id"], 14);
 }
 
 #[tokio::test]
@@ -663,6 +670,7 @@ async fn no_id_exits_1_naming_fields_resolve() {
     let fixture = Fixture::new(FIELDS);
     let responder = Responder::start().await;
     responder.reply(200, "[]");
+    responder.reply(200, REPO_REFUSED);
     responder.reply(
         403,
         r#"{"message": "Resource not accessible by integration"}"#,
@@ -678,11 +686,65 @@ async fn no_id_exits_1_naming_fields_resolve() {
         ran.stderr
     );
     assert!(ran.stderr.contains("fields resolve"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("repository"), "{}", ran.stderr);
+    assert!(ran.stderr.contains("organisation"), "{}", ran.stderr);
     assert_eq!(ran.stderr.lines().count(), 1);
     assert_eq!(
         methods_and_paths(&responder.requests()),
-        expect(&[("GET", VALUES_PATH), ("GET", ORG_PATH)])
+        expect(&[
+            ("GET", VALUES_PATH),
+            ("POST", GRAPHQL_PATH),
+            ("GET", ORG_PATH)
+        ])
     );
+}
+
+#[tokio::test]
+async fn the_repository_gives_the_id_when_the_organisation_is_refused() {
+    // A personal account: no entry on the issue and no cache, and the repository's issue fields,
+    // in the shape of GitHub's GraphQL schema (the field's `fullDatabaseId` a BigInt string),
+    // give the id, so the organisation is never read.
+    let fixture = Fixture::new(FIELDS);
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    responder.reply(
+        200,
+        json!({ "data": { "repository": { "issueFields": {
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [{
+                "__typename": "IssueFieldSingleSelect",
+                "fullDatabaseId": "15",
+                "name": "msw-state",
+                "options": [{ "databaseId": 1501, "name": "implementing" }],
+            }],
+        } } } })
+        .to_string(),
+    );
+    responder.reply(
+        200,
+        json!([select(15, "msw-state", "implementing")]).to_string(),
+    );
+    script_status(&responder, None, "In progress");
+    responder.reply(200, recorded_issue());
+    let ran = fixture
+        .run(&responder.base, &["state", "set", "implementing"], true)
+        .await;
+    assert_eq!(
+        (ran.code, ran.stdout.as_str()),
+        (0, "state: implementing\n"),
+        "{}",
+        ran.stderr
+    );
+    let requests = responder.requests();
+    assert_eq!(
+        methods_and_paths(&requests),
+        written(&[
+            ("GET", VALUES_PATH),
+            ("POST", GRAPHQL_PATH),
+            ("POST", VALUES_PATH)
+        ])
+    );
+    assert_eq!(body(&requests[2])["issue_field_values"][0]["field_id"], 15);
 }
 
 #[tokio::test]
@@ -693,6 +755,7 @@ async fn a_rejected_write_with_no_other_id_exits_1_naming_both_causes() {
     responder.reply(200, "[]");
     responder.reply(422, r#"{"message": "Validation Failed"}"#);
     responder.reply(200, "[]");
+    responder.reply(200, REPO_REFUSED);
     responder.reply(200, json!([{ "id": 11, "name": "msw-state" }]).to_string());
     let ran = fixture
         .run(&responder.base, &["state", "set", "implementing"], true)
@@ -713,6 +776,7 @@ async fn a_rejected_write_with_no_other_id_exits_1_naming_both_causes() {
             ("GET", VALUES_PATH),
             ("POST", VALUES_PATH),
             ("GET", VALUES_PATH),
+            ("POST", GRAPHQL_PATH),
             ("GET", ORG_PATH),
         ])
     );
