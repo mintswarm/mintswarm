@@ -42,6 +42,7 @@ use mintswarm_server::setup;
 use mintswarm_server::setup_apps;
 use mintswarm_server::setup_landing;
 use mintswarm_server::setup_memories;
+use mintswarm_server::setup_ownership;
 use mintswarm_server::state_sync;
 use mintswarm_server::token;
 use mintswarm_server::tool::{close_issue, file_tickets, settle_threads};
@@ -181,7 +182,7 @@ enum Command {
     Approvals(ApprovalsArgs),
     /// Work on the SecretStore's entries
     Secret(SecretArgs),
-    /// Set up the installation's own GitHub Apps
+    /// Set up the installation's own GitHub Apps and its ownership policy
     Setup(HostSetupArgs),
 }
 
@@ -204,6 +205,23 @@ enum HostSetupAction {
     /// a device-code request succeeds. With apps.sign-in already set it only runs that check.
     /// Exit 0 when done, 2 for a refusal before anything is created, 1 after
     Apps(SetupAppsArgs),
+    /// Choose the installation's ownership policy: show the rules of the config repository's
+    /// default branch, and of a separate settings branch, read from their rulesets as the keeper
+    /// (classic branch protection is not read), or ask for them where they cannot be read; ask
+    /// changes, and bypass_by_owner under reviewed; show the config owners at the accepted state,
+    /// or at the default branch's head when there is none; and only on yes record that head as
+    /// the first accepted state, origin onboarding, and write installation.ownership into the
+    /// settings file, every other line kept. Restart serve to use the policy. Exit 0 when
+    /// written, 2 for a refusal before the first prompt, 1 for a decline or a failure after it
+    Ownership(SetupOwnershipArgs),
+}
+
+/// The `setup ownership` options.
+#[derive(Debug, Args)]
+struct SetupOwnershipArgs {
+    /// The plane's settings file, which gains installation.ownership
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
 }
 
 /// The `setup apps` options.
@@ -1494,6 +1512,9 @@ fn main() -> ExitCode {
         Command::Setup(HostSetupArgs {
             action: HostSetupAction::Apps(args),
         }) => run_setup_apps(args),
+        Command::Setup(HostSetupArgs {
+            action: HostSetupAction::Ownership(args),
+        }) => run_setup_ownership(args),
         Command::Migrate(args) => run_migrate(args),
         Command::Webhooks(args) => exit_code("webhooks", run_webhooks(&args)),
         Command::Check(args) => run_check(args),
@@ -1802,6 +1823,28 @@ fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
     });
     // The stdin thread may still wait on a line; it ends with the process.
     runtime.shutdown_timeout(RUNTIME_STOP);
+    ExitCode::from(code)
+}
+
+/// Runs `setup ownership` on the settings at `--config`, with stdin, stdout and stderr, waiting
+/// at most 30 seconds for the keeper key's read: exit 0 when written, 2 for a refusal before the
+/// first prompt, 1 for a decline or a failure after it.
+fn run_setup_ownership(args: SetupOwnershipArgs) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server setup ownership: cannot start the runtime");
+        return ExitCode::from(setup_ownership::REFUSED);
+    };
+    let request = setup_ownership::Request {
+        config: args.config,
+        store_wait: Duration::from_secs(30),
+    };
+    let code = runtime.block_on(setup_ownership::run(
+        &request,
+        |name: &str| std::env::var_os(name),
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
     ExitCode::from(code)
 }
 
