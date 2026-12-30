@@ -658,6 +658,6 @@ Findings from GitHub's documentation, checked against its pages on 2026-12-30:
   - So nothing documented promises that a web re-authorisation shows any GitHub page. A web fresh sign-in may prove only that the browser holds the linked account's GitHub session.
   - `prompt=select_account` "forces the account picker to appear". The picker also appears with a non-HTTP redirect URI or when several accounts are signed in. The plane does not send it.
   - The device flow always has the person enter the user code at GitHub's device page.
-  - The OAuth apps page advises checking the user's identity after every sign-in, since a person may switch accounts at authorisation. The same-account check of [the fresh sign-in](#the-github-link) does this.
+  - The OAuth apps page advises checking the user's identity after every sign-in, since a person may switch accounts. The same-account check of [the fresh sign-in](#the-github-link) does this.
   - The docs say nothing of GitHub asking again for a password or two-factor authentication on either flow (R8).
   - Live behaviour against github.com is unchecked.
