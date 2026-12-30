@@ -25,8 +25,9 @@
 //! - **Reading.** [`PgFacts::page`] reads the rows after a feed id, in feed order, as bytes, and
 //!   [`PgFacts::every`] reads every row in feed order, page by page, until a short page.
 //! - **Serving.** [`FactsServiceImpl`] serves `mintswarm.facts.v1.FactsService` over the store:
-//!   `ListFacts` pages the rows after a feed-id cursor, and `GetReport` folds every row through
-//!   `rules::metrics` into the report `tool metrics report` prints.
+//!   `ListFacts` pages the rows after a feed-id cursor, `GetReport` folds every row through
+//!   `rules::metrics` into the report `tool metrics report` prints; `GetTotals` answers
+//!   `UNIMPLEMENTED` after the session check until the plane serves the totals snapshot.
 //! - **No update or delete.** The store has no statement that updates or deletes a `facts` row,
 //!   and no retention.
 

@@ -2024,7 +2024,7 @@ impl SignInSecret {
 /// others need one, and its nine annotated RPCs, `ListProviders`, `GetSession`, `ListSessions`,
 /// `RevokeSession`, `Unlink`, `GetLink`, `BeginHostConfirm`, `GetAcceptedState` and
 /// `AcceptOwners`, also answer over HTTP JSON. While at least one login provider is served,
-/// every watch RPC and both `FactsService` RPCs need a session too, and an open `Subscribe`
+/// every watch RPC and every `FactsService` RPC need a session too, and an open `Subscribe`
 /// stream checks its session again at most every [`SESSION_RECHECK_INTERVAL`]. With
 /// [`ApiListener::with_session_cookie`], an HTTP JSON request that carries the session cookie and
 /// no `authorization` gets the cookie's token as its `authorization`, and a state-changing one

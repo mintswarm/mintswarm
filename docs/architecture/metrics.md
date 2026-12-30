@@ -169,6 +169,8 @@ The plane serves the same report as `FactsService.GetReport` ([facts](control-ap
 
 The plane's running totals and the runners' routine metrics, kept so that any plane instance can answer for them.
 
+The plane's running totals are served as `FactsService.GetTotals` ([facts](control-api.md#facts)), the totals snapshot: one OTLP `ExportMetricsServiceRequest` holding one `ResourceMetrics` per live plane instance, keyed by its `service.instance.id` with `service.name` set, and one per runner, with the runner's own resource. Cumulative counters and histograms carry their instance's start as `start_time_unix_nano`. The snapshot is the same whichever plane instance serves it. Planned: serving it ([#2605](https://github.com/mintswarm/mintswarm/issues/2605)); until then the plane answers `GetTotals` with `UNIMPLEMENTED`, after the session check.
+
 ### Runner telemetry
 
 The telemetry sink keeps the `Telemetry` exports runners send ([the session](runner-protocol.md#session)), each runner's latest and its recent window, so that every instance sharing the database reads every runner's samples, whichever instance holds the runner's stream.

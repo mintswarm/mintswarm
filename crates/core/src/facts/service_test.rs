@@ -1,20 +1,23 @@
 //! The fact feed's pure helpers: the cursor, the limit, the next cursor, the store failures'
-//! statuses, and the report's window, grouping, format and time.
+//! statuses, and the report's window, grouping, format and time; and `GetTotals`, which every
+//! instance answers `UNIMPLEMENTED` alike (`get_totals_is_unimplemented_on_every_instance`).
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use deadpool_postgres::PoolError;
+use deadpool_postgres::{Manager, Pool, PoolError, Runtime};
 use mintswarm_domain::facts::Signal;
-use mintswarm_proto::facts::v1::{FactsReportFormat, FactsReportGrouping};
+use mintswarm_proto::facts::v1::facts_service_server::FactsService as _;
+use mintswarm_proto::facts::v1::{FactsReportFormat, FactsReportGrouping, GetTotalsRequest};
 use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_rules::metrics::By;
 use mintswarm_rules::metrics::render::Format;
-use tonic::{Code, Status};
+use tokio_postgres::NoTls;
+use tonic::{Code, Request, Status};
 use tonic_types::StatusExt as _;
 use uuid::Uuid;
 
 use super::service::{after, at_seconds, format, grouping, limit, next, store_status, window};
-use super::{PgFactsError, StoredFact};
+use super::{FactsServiceImpl, PgFacts, PgFactsError, StoredFact};
 
 const ID: &str = "0194f3a2-7b1c-7def-8abc-0123456789ab";
 
@@ -202,4 +205,32 @@ fn a_clock_before_the_epoch_is_an_internal_failure() {
     let status = at_seconds(None, now).expect_err("a clock before the epoch");
     assert_eq!(status.code(), Code::Internal);
     assert_eq!(reason(&status), "CLOCK_INVALID");
+}
+
+/// A pool that never connects: building one does not connect.
+fn unconnected_pool() -> Pool {
+    Pool::builder(Manager::new(tokio_postgres::Config::new(), NoTls))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .expect("the pool settings are valid")
+}
+
+#[tokio::test]
+async fn get_totals_is_unimplemented_on_every_instance() {
+    let first = FactsServiceImpl::new(PgFacts::new(unconnected_pool()));
+    let second = FactsServiceImpl::new(PgFacts::new(unconnected_pool()));
+    let answers = [
+        first
+            .get_totals(Request::new(GetTotalsRequest::default()))
+            .await
+            .expect_err("GetTotals is not served"),
+        second
+            .get_totals(Request::new(GetTotalsRequest::default()))
+            .await
+            .expect_err("GetTotals is not served"),
+    ];
+    for answer in &answers {
+        assert_eq!(answer.code(), Code::Unimplemented);
+    }
+    assert_eq!(answers[0].message(), answers[1].message());
 }
