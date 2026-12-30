@@ -306,6 +306,7 @@ impl World {
             codeowners: BTreeMap::new(),
             confirm: never_confirm(),
             git: GitHost::default(),
+            admin_window: auth.admin_window(),
         });
         let admission = ProjectAdmission::default();
         admission.set(&ProjectId(PROJECT.to_owned()), settings());
