@@ -3,7 +3,8 @@
 //! `listen`, and the API listener `serve::host` serves with the session cookie. It covers the
 //! start route's `return_to` refusals and its authorise redirect on a non-default public origin,
 //! every refused callback changing no session, a successful callback with its cookies, its
-//! redirect to the stored `return_to` and the GitHub link it writes, the CSRF header on a
+//! redirect to the stored `return_to` and the GitHub link it writes, a fresh sign-in returning
+//! to its stored path with the session cookie kept and the window open, the CSRF header on a
 //! cookie-carrying write, the `AuthService` RPCs reachable over HTTP, `GetLink` and `Unlink`
 //! over HTTP, `ListProviders` naming the provider's kind in HTTP JSON, a scan of every response
 //! for the session token and the user tokens, the web device fallback with its credentialed
@@ -621,6 +622,66 @@ async fn a_successful_callback_sets_the_session_cookie_and_returns_to_the_stored
         1,
         "the login writes the link"
     );
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_sign_in_returns_to_the_stored_path_keeping_the_session_cookie() {
+    let world = world(ORIGIN, true).await;
+    let (_, token) = world.sign_in().await;
+    let sessions = world.count("sessions").await;
+    let start = world
+        .edge_get(
+            &format!(
+                "/auth/github/start?return_to={}&purpose=fresh_sign_in",
+                encode("/settings/admin")
+            ),
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(start.status, 302, "{start:?}");
+    let cookie = start
+        .cookie(world.names.pre_session)
+        .expect("the pre-session cookie is set");
+    let state = query(start.location(), "state").expect("the redirect carries a state");
+    world.github.reply(200, user_token::REFRESHED_TOKEN);
+    world.github.reply(200, user_token::USER);
+    let reply = world
+        .edge_get(
+            &format!(
+                "/auth/github/callback?code=the-code&state={}",
+                encode(&state)
+            ),
+            &[world.pre_cookie(&cookie)],
+        )
+        .await;
+    assert_eq!(reply.status, 302, "{reply:?}");
+    assert_eq!(
+        reply.location(),
+        "https://plane.example.test:8443/settings/admin"
+    );
+    let cleared = reply
+        .set_cookie(world.names.pre_session)
+        .expect("the pre-session cookie is cleared");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(
+        reply.set_cookie(world.names.session).is_none(),
+        "no session cookie is set: {reply:?}"
+    );
+    let current = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/session",
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(current.status, 200, "{current:?}");
+    assert_eq!(
+        current.json()["session"]["adminWindow"]["open"],
+        true,
+        "{current:?}"
+    );
+    assert_eq!(world.count("sessions").await, sessions, "no session opens");
     world.stop().await;
 }
 
