@@ -18,11 +18,14 @@ use mintswarm_domain::field::FieldError;
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::retry::{Exhausted, Failure};
 use mintswarm_domain::tracker::{Issue, Issues, LabelHistory, TrackerBase};
 use mintswarm_github::{
     CheckRunContent, CheckRunState, IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary,
 };
+use mintswarm_proto::job::queue::AttemptFailure;
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
 use crate::trust_permissions::TrustRule;
 
@@ -97,6 +100,24 @@ pub trait ReadFailure {
     /// error that names no refusal. A refusal and an item the tracker does not have are lasting,
     /// of a write as of a read.
     fn may_clear(&self) -> bool;
+}
+
+/// A tracker error as the attempt's failure: `ATTEMPT_OUTCOME_KIND_THROTTLED` with the host's
+/// wait for a rate limit, and `ATTEMPT_OUTCOME_KIND_FAILED` otherwise.
+///
+/// It is the plane's one producer of a throttled failure: the executor records a throttled
+/// failure of an issue's job that carries a wait as a `rate_limited` fact, whose `reset` is the
+/// failure's plane time plus that wait, and one with no wait as an `error` of class
+/// `rate_limited` alone (`crate::executor::facts`).
+pub fn attempt_failure(error: &impl ReadFailure) -> AttemptFailure {
+    match error.read_failure() {
+        ReadFailureKind::RateLimited { retry_after } => AttemptFailure {
+            outcome: AttemptOutcomeKind::Throttled,
+            retry_after,
+            class: RetryClass::Retryable,
+        },
+        ReadFailureKind::NotFound | ReadFailureKind::Other => AttemptFailure::failed(),
+    }
 }
 
 impl ReadFailure for FieldError {

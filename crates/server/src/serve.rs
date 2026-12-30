@@ -166,6 +166,7 @@ use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::echo_links::EchoLinks;
+use mintswarm_core::executor::facts::{DagItems, FailureFacts};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
@@ -1195,14 +1196,6 @@ impl Drop for DevelopmentTask {
         self.stop.send_replace(true);
         self.task.abort();
     }
-}
-
-/// The machine's host name, its `uname` node name: the `host.name` of the facts the plane writes.
-fn host_name() -> String {
-    rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// How long [`run`] gives the running totals' task to make its stop flush once its stop signal
@@ -2993,14 +2986,23 @@ pub struct HandlerSetup<R, H> {
 /// retry settings; the assigner appends `plane.directive_pending` through `handlers.plane_events`
 /// once it opens, with issue addresses on `git`. With `handlers.plane_events` it also runs the
 /// instance's [`JobLogFollower`] every [`JOB_LOG_TICK`] and on each job-log notification, which
-/// appends `plane.job_changed` to the same log. Dropping the returned set aborts the task and,
-/// with it, the executor, the assigner and the follower.
+/// appends `plane.job_changed` to the same log. The executor writes its failure facts, the
+/// `error`, `retry` and `rate_limited` of an issue's failed attempt, as `origin`, naming each
+/// issue's item from the queue's work-item DAG with `handlers.reconcile`'s admission settings and
+/// project repositories ([`DagItems`]). Dropping the returned set aborts the task and, with it,
+/// the executor, the assigner and the follower.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the queue, its database, the settings, the git host, the facts' writer and the \
+              handlers are each given"
+)]
 pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
     github_status: GithubStatusSettings,
     queue_settings: QueueSettings,
     git: GitHost,
+    origin: Origin,
     handlers: HandlerSetup<R, H>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> JoinSet<()> {
@@ -3062,6 +3064,14 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 move |event: &JobLogReport<'_>| report(&Report::job_log_follower(event))
             })
         });
+        let failure_facts = FailureFacts {
+            origin,
+            items: Arc::new(DagItems::new(
+                queue.item_dag(),
+                reconcile.admission.clone(),
+                reconcile.projects.clone(),
+            )),
+        };
         let mut handlers = Handlers::new();
         handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
         let priority = pins
@@ -3142,7 +3152,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 github_status.interval,
             )),
         );
-        let _executor = PlaneExecutor::start(
+        let _executor = PlaneExecutor::start_with_facts(
             queue,
             database,
             handlers,
@@ -3155,10 +3165,24 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
             RetrySettings::default(),
             Timings::default(),
             move |event: &ExecutorReport<'_>| report(&Report::executor(event)),
+            failure_facts,
         );
         std::future::pending::<()>().await;
     });
     task
+}
+
+/// The plane instance as the writer of its facts: [`plane_origin`] with the `service.instance.id`
+/// its running `totals` draw, so facts and totals name one instance, and the machine's `uname`
+/// node name.
+fn plane_writer(totals: &Totals) -> Origin {
+    plane_origin(
+        totals.id().to_string(),
+        rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// The keeper's tracker, whose field client the priority reads share with state-sync.
@@ -3749,7 +3773,7 @@ async fn serve_plane(
         self_logins,
         api_base: config.github.api.clone(),
         reads: reads.clone(),
-        origin: plane_origin(totals.id().to_string(), host_name()),
+        origin: plane_writer(&totals),
     };
     let pins = PinSetup {
         host: keeper.map(|keeper| {
@@ -3781,6 +3805,7 @@ async fn serve_plane(
         config.github_status.clone(),
         config.queue.clone(),
         config.github.git.clone(),
+        plane_writer(&totals),
         HandlerSetup {
             status_page,
             reconcile,

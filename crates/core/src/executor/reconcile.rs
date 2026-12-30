@@ -72,7 +72,6 @@ use mintswarm_domain::item_dag::{
     ObservedIssue, ReplanCause, RowWrite, Surface, TrackedItem, TrackerFields, diff,
 };
 use mintswarm_domain::queue::RetryClass;
-use mintswarm_domain::retry::Failure;
 use mintswarm_domain::source_ref::RepoLocator;
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
@@ -97,7 +96,7 @@ use crate::item_dag::{
 };
 use crate::queue::{LockedTx, PgJobQueue, PgJobQueueError, TxError, TxFailure};
 use crate::state_sync::queue::PENDING_RETRY;
-use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
 use crate::watch::item_events::Changes;
 use crate::watch::{
     AdmissionLookup, AdmissionSettings, ItemKinds, ProjectAdmission, ProjectSenders, SenderClasses,
@@ -394,7 +393,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
                 return Ok(Read::Gone);
             }
-            Err(error) => return Err(failure(&error)),
+            Err(error) => return Err(attempt_failure(&error)),
         };
         let rule = settings.rule(self.senders.roles(own));
         let carried = rule.carried(&issue.labels);
@@ -404,7 +403,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             self.reads
                 .read_label_setters(own, settings, key.issue().clone(), &carried)
                 .await
-                .map_err(|error| failure(&error))?
+                .map_err(|error| attempt_failure(&error))?
         };
         let judgement = rule.judge_now(&issue.labels, &setters).await;
         let trusted = judgement.eligibility == Eligibility::Trusted;
@@ -413,12 +412,12 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             .reads
             .read_blockers(own, settings, key.issue().clone())
             .await
-            .map_err(|error| failure(&error))?;
+            .map_err(|error| attempt_failure(&error))?;
         let parent = self
             .reads
             .read_parent(own, settings, key.issue().clone())
             .await
-            .map_err(|error| failure(&error))?;
+            .map_err(|error| attempt_failure(&error))?;
         let parent_row = match &parent {
             Some(parent) => {
                 let parent_key = ItemKey::new(key.project().clone(), own, parent.number.clone());
@@ -438,7 +437,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
                     Err(error) if error.read_failure() == ReadFailureKind::NotFound => {
                         ItemState::Gone
                     }
-                    Err(error) => return Err(failure(&error)),
+                    Err(error) => return Err(attempt_failure(&error)),
                 },
             );
         }
@@ -513,7 +512,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
             .reads
             .read_blockers(own, settings, blocked.issue().clone())
             .await
-            .map_err(|error| failure(&error))?;
+            .map_err(|error| attempt_failure(&error))?;
         Ok(Read::Foreign(
             blockers
                 .iter()
@@ -1109,21 +1108,15 @@ pub(crate) fn utc_time(text: &str) -> Option<SystemTime> {
 }
 
 /// What a failed read of the field-mode roles gives: a field-class finding keeps the row's
-/// stored values ([`FieldValues::Kept`]), and the read counts as made; a rate limit whose
-/// retries ran out fails the attempt as `ATTEMPT_OUTCOME_KIND_THROTTLED` with its wait;
-/// anything else fails it.
+/// stored values ([`FieldValues::Kept`]), and the read counts as made; anything else fails the
+/// attempt through [`attempt_failure`], so a rate limit whose retries ran out fails it as
+/// `ATTEMPT_OUTCOME_KIND_THROTTLED` with its wait.
 fn field_outcome(error: &FieldError) -> Result<FieldValues, AttemptFailure> {
     match error {
         FieldError::Field(finding) => Ok(FieldValues::Kept(*finding)),
-        FieldError::Exhausted(exhausted) => match exhausted.last {
-            Failure::RateLimited { wait } => Err(AttemptFailure {
-                outcome: AttemptOutcomeKind::Throttled,
-                retry_after: wait,
-                class: RetryClass::Retryable,
-            }),
-            _ => Err(AttemptFailure::failed()),
-        },
-        FieldError::Transport(_) | FieldError::Refused(_) => Err(AttemptFailure::failed()),
+        FieldError::Exhausted(_) | FieldError::Transport(_) | FieldError::Refused(_) => {
+            Err(attempt_failure(error))
+        }
     }
 }
 
@@ -1216,19 +1209,6 @@ pub(crate) fn issue_state(issue: &Issue) -> ItemState {
     ItemState::from_open(issue.state.eq_ignore_ascii_case("open"))
 }
 
-/// A tracker error as the attempt's failure: `ATTEMPT_OUTCOME_KIND_THROTTLED` with the host's
-/// wait for a rate limit, and `ATTEMPT_OUTCOME_KIND_FAILED` otherwise.
-fn failure(error: &impl ReadFailure) -> AttemptFailure {
-    match error.read_failure() {
-        ReadFailureKind::RateLimited { retry_after } => AttemptFailure {
-            outcome: AttemptOutcomeKind::Throttled,
-            retry_after,
-            class: RetryClass::Retryable,
-        },
-        ReadFailureKind::NotFound | ReadFailureKind::Other => AttemptFailure::failed(),
-    }
-}
-
 /// A lock-free DAG read's error as the attempt's failure.
 fn dag_failure(_error: TrackedItemsError) -> AttemptFailure {
     AttemptFailure::failed()
@@ -1237,7 +1217,7 @@ fn dag_failure(_error: TrackedItemsError) -> AttemptFailure {
 #[cfg(test)]
 mod tests {
     use mintswarm_domain::item_dag::{ItemRow, ItemState};
-    use mintswarm_domain::retry::Exhausted;
+    use mintswarm_domain::retry::{Exhausted, Failure};
     use mintswarm_domain::tracker::Assignee;
 
     use super::*;
@@ -1290,7 +1270,7 @@ mod tests {
                 true
             }
         }
-        let failed = failure(&Limited);
+        let failed = attempt_failure(&Limited);
         assert_eq!(failed.outcome, AttemptOutcomeKind::Throttled);
         assert_eq!(failed.retry_after, Some(Duration::from_secs(120)));
     }

@@ -5,6 +5,7 @@
 //! - **Item.** [`plane_item`] keys the item `<host>/<owner>/<repo>#<number>` on the tracker the
 //!   caller gives and the issue number the caller gives, with the kind and components the caller
 //!   read from the ingested issue; it needs no job, so a one-shot plane tool uses it too.
+//!   [`plane_item_at`] does the same from a tracker kind and a repository locator.
 //!   [`plane_item_for_job`] takes the number from the caller when one is given, and otherwise
 //!   the job's own number ([`job_issue`]).
 //! - **Fact.** [`plane_fact`] has the caller make the fact from the item and
@@ -76,24 +77,35 @@ pub fn job_issue(job: &Job) -> Option<IssueNumber> {
     }
 }
 
-/// The item `number` on `tracker`, of `kind`, with `components` in the issue's order. The key's
-/// host is the tracker kind's git host, and its owner and repository are the tracker locator's
-/// two halves.
+/// The item `number` on `tracker`, of `kind`, with `components` in the issue's order:
+/// [`plane_item_at`] with the tracker's kind and locator.
 pub fn plane_item(
     tracker: &Tracker,
     number: IssueNumber,
     kind: IssueType,
     components: Vec<String>,
 ) -> Result<Item, PlaneFactError> {
-    let host = match tracker.kind {
+    plane_item_at(tracker.kind, &tracker.locator, number, kind, components)
+}
+
+/// The item `number` in `repository`, an `owner/name` locator on a tracker of kind `host`, of
+/// `kind`, with `components` in the issue's order. The key's host is the tracker kind's git
+/// host, and its owner and repository are the locator's two halves.
+pub fn plane_item_at(
+    host: Host,
+    repository: &str,
+    number: IssueNumber,
+    kind: IssueType,
+    components: Vec<String>,
+) -> Result<Item, PlaneFactError> {
+    let git_host = match host {
         Host::Github => DEFAULT_GIT_HOST,
     };
-    let locator = &tracker.locator;
-    let (owner, repository) = match locator.split_once('/') {
-        Some((owner, repository)) if !repository.contains('/') => (owner, repository),
-        _ => return Err(PlaneFactError::Locator(locator.clone())),
+    let (owner, name) = match repository.split_once('/') {
+        Some((owner, name)) if !name.contains('/') => (owner, name),
+        _ => return Err(PlaneFactError::Locator(repository.to_owned())),
     };
-    let key = ItemKey::new(host, owner, repository, number.0).map_err(PlaneFactError::Key)?;
+    let key = ItemKey::new(git_host, owner, name, number.0).map_err(PlaneFactError::Key)?;
     Ok(Item::new(key, kind, components))
 }
 

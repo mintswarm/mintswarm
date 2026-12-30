@@ -5070,3 +5070,23 @@ terms:
     see: ["fact", "sweep", "catalogue version"]
     refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2501"]
     symbols: ["StateCause"]
+
+  - term: "plane fact"
+    definition: >-
+      A fact the control plane writes about its own act on a work item, with live provenance and
+      source plane, appended in the completion or failure of the plane job that took the act, or
+      by a one-shot plane tool after its tracker writes.
+    kind: "project"
+    see: ["fact", "operational fact", "facts table", "locked transaction"]
+    refs: ["docs/architecture/metrics.md", "docs/architecture/job-log.md#sequencing"]
+    symbols: ["plane_fact", "plane_item", "plane_provenance"]
+
+  - term: "plane executor"
+    definition: >-
+      The part of each control-plane instance that takes the plane's jobs from the job queue,
+      runs each under its kind's handler outside the queue's lock, renews their leases, and
+      completes or fails them under the kind's retry settings.
+    kind: "project"
+    see: ["executor", "job queue", "lease"]
+    refs: ["crates/core/src/executor.rs"]
+    symbols: ["PlaneExecutor"]
