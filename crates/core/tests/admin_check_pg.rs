@@ -4,9 +4,10 @@
 //! and refused for another identity, another kind with the same subject and a GitHub link alone;
 //! the bootstrap fallback in force with no accepted state, under a team-only rule and under a
 //! login that cannot write, and over once a config owner resolves; a repository administrator's
-//! actions; `confirm` outside the admin window; the recompute before each answer; no read before
-//! a refusal of the request; and unavailable reads answering unavailable with every row as it
-//! was. The ownership reads are a scripted `FakeOwnership`; no real credential or network is
+//! actions; config owners with a `revoked` or `refresh_failed` link holding no role; `confirm`
+//! outside the admin window; the recompute before each answer; no read before a refusal of the
+//! request; installation-wide actions resting on the config repository's project alone; and
+//! unavailable reads answering unavailable with every row as it was. The ownership reads are a scripted `FakeOwnership`; no real credential or network is
 //! used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -372,6 +373,19 @@ impl World {
             .iter()
             .map(|row| row.get(0))
             .collect()
+    }
+
+    /// Sets the state of `person`'s link to `state`, a `LINK_STATE_` value name.
+    async fn set_link_state(&self, person: &Person<'_>, state: &str) {
+        let updated = self
+            .admin
+            .execute(
+                "UPDATE mintswarm.github_links SET state = $2 WHERE identity = $1",
+                &[&person.id, &state],
+            )
+            .await
+            .expect("the link updates");
+        assert_eq!(updated, 1, "{} has a link", person.id);
     }
 
     /// The default row of `project`.
@@ -794,5 +808,80 @@ async fn unavailable_reads_answer_unavailable_and_change_nothing() {
             ),
             "{failing:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_config_owner_with_a_revoked_or_refresh_failed_link_holds_no_role() {
+    for state in ["LINK_STATE_REVOKED", "LINK_STATE_REFRESH_FAILED"] {
+        let world = setup().await;
+        world.accept(widgets(), &c(1)).await;
+        world.accept(gadgets(), &c(1)).await;
+        let check = world.check();
+        let bob = world.sign_in(&BOB).await;
+        let carol = world.sign_in(&CAROL).await;
+        assert_eq!(
+            answer(&check, &bob, ActionKind::PlaneSettings, WIDGETS).await,
+            AdminAnswer::Allowed
+        );
+        assert_eq!(
+            answer(&check, &carol, ActionKind::PlaneSettings, GADGETS).await,
+            AdminAnswer::Allowed
+        );
+        world.set_link_state(&BOB, state).await;
+        world.set_link_state(&CAROL, state).await;
+        for repository in [WIDGETS, GADGETS] {
+            for action in PLANE {
+                for session in [&bob, &carol] {
+                    assert_eq!(
+                        answer(&check, session, action, repository).await,
+                        NOT_ADMINISTRATOR,
+                        "{state} {:?} {action:?} on {repository}",
+                        session.identity
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn installation_wide_actions_rest_on_the_config_repository_alone() {
+    // A failed branch head, role or CODEOWNERS read on the other project, and no reads for it.
+    for failing in [Some("branch_head"), Some("role"), Some("codeowners"), None] {
+        let world = setup().await;
+        world.accept(widgets(), &c(1)).await;
+        world.accept(gadgets(), &c(1)).await;
+        let check = match failing {
+            Some(read) => {
+                world.gadgets.fail(Some(read));
+                world.check()
+            }
+            None => world.check_with(BTreeMap::from([(widgets(), reads(&world.widgets))])),
+        };
+        let read = failing.unwrap_or("none");
+        let bob = world.sign_in(&BOB).await;
+        let carol = world.sign_in(&CAROL).await;
+        let before = world.table().await;
+        for action in [ActionKind::LoginToken, ActionKind::RevokeAnySession] {
+            for repository in [WIDGETS, GADGETS] {
+                assert_eq!(
+                    answer(&check, &bob, action, repository).await,
+                    AdminAnswer::Allowed,
+                    "{read} {action:?} on {repository}"
+                );
+                assert_eq!(
+                    answer(&check, &carol, action, repository).await,
+                    NOT_ADMINISTRATOR,
+                    "{read} {action:?} on {repository}"
+                );
+            }
+        }
+        // An action on the repository itself still rests on its project's reads.
+        assert!(matches!(
+            answer(&check, &bob, ActionKind::PlaneSettings, GADGETS).await,
+            AdminAnswer::Unavailable(_)
+        ));
+        assert_eq!(world.table().await, before, "{read}");
     }
 }

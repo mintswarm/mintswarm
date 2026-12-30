@@ -16,10 +16,14 @@
 //!   ([`bootstrap_fallback`]), and nothing under [`Via::GitHub`].
 //! - **Installation-wide actions.** `login_token` and `revoke_any_session` are about no one
 //!   repository, and callers pass the config repository for them; their answer does not depend on
-//!   the served repository passed. A plane with no config repository serves no repository, so it
+//!   the served repository passed, since the check recomputes and reads only the config
+//!   repository's project for them, and needs the passed repository only to be served. A plane with no config repository serves no repository, so it
 //!   refuses every action as [`AdminRefusal::NotServed`].
 //! - **Matching the session.** A config owner is matched by the identity's GitHub link login,
-//!   ignoring ASCII case; no link gives no administrator role. A bootstrap operator is matched by
+//!   ignoring ASCII case, and only through an `active` link: no link, or a `refresh_failed` or
+//!   `revoked` one, gives no administrator role under either [`Via`]. Under [`Via::GitHub`] such
+//!   a link is refused as [`AdminRefusal::LinkBroken`]; under [`Via::PlaneRecord`] the caller is
+//!   refused as [`AdminRefusal::NotAdministrator`] unless it matches a bootstrap operator. A bootstrap operator is matched by
 //!   the session's own provider: it must be of the entry's kind, and its login binding of the
 //!   entry's subject (the decimal user id for `github:`, the token name for `token:`,
 //!   `<iss>#<sub>` for `oidc:`) must be bound to the session's identity. A GitHub link alone never
@@ -29,17 +33,19 @@
 //!   administration action or no project serves the repository, it calls [`decide`] with empty
 //!   owners and no link, which refuses, and reads nothing. Otherwise it recomputes the accepted
 //!   states of both projects, reads the caller's link and bootstrap bindings in one read-only
-//!   transaction, reads the config owners of both projects, and calls [`decide`]. [`decide`]
+//!   transaction, reads the config owners of both projects, and calls [`decide`]; for an
+//!   installation-wide action it recomputes and reads only the config repository's project. [`decide`]
 //!   tests, in this order: the action class ([`AdminRefusal::NotPlaneAdministration`]), the
 //!   action repository ([`AdminRefusal::NotServed`]), under [`Via::GitHub`] the session's
-//!   interactivity and then its link's state ([`AdminRefusal::NotInteractive`],
-//!   [`AdminRefusal::NoLink`], [`AdminRefusal::LinkBroken`]), the roles
+//!   interactivity, then the plane's `act_as_user` setting and then its link's state
+//!   ([`AdminRefusal::NotInteractive`], [`AdminRefusal::ActingDisabled`],
+//!   [`AdminRefusal::NoLink`], [`AdminRefusal::LinkBroken`]), as availability orders them, the roles
 //!   ([`AdminRefusal::NotAdministrator`]), and last the admin window, which gives
 //!   [`AdminAnswer::Confirm`] when [`Session::admin_window_open`] is false for the action's
 //!   [`purpose`] and [`scope`].
 //! - **Availability.** [`AdminAnswer::availability`] gives `act` for allowed, `confirm` for
-//!   confirm, and `hidden` for a refusal, with `non_interactive_session`, `no_link`,
-//!   `link_broken`, or `insufficient_role` for every other refusal. An unavailable answer has no
+//!   confirm, and `hidden` for a refusal, with `non_interactive_session`, `acting_disabled`,
+//!   `no_link`, `link_broken`, or `insufficient_role` for every other refusal. An unavailable answer has no
 //!   availability, so the caller serves none rather than a guess.
 //! - **Unavailable.** An unavailable read in the recompute or in the config owners, and a
 //!   recompute that kept being contended, answer [`AdminAnswer::Unavailable`]; a failed read is
@@ -99,6 +105,9 @@ pub enum AdminRefusal {
     NotAdministrator,
     /// Under [`Via::GitHub`], the session is not interactive.
     NotInteractive,
+    /// Under [`Via::GitHub`], the plane's `act_as_user` setting is off, so it makes no write on
+    /// GitHub as a person.
+    ActingDisabled,
     /// Under [`Via::GitHub`], the identity has no GitHub link.
     NoLink,
     /// Under [`Via::GitHub`], the identity's link is `refresh_failed` or `revoked`.
@@ -111,6 +120,7 @@ impl AdminRefusal {
     pub fn reason(self) -> AvailabilityReason {
         match self {
             Self::NotInteractive => AvailabilityReason::NonInteractiveSession,
+            Self::ActingDisabled => AvailabilityReason::ActingDisabled,
             Self::NoLink => AvailabilityReason::NoLink,
             Self::LinkBroken => AvailabilityReason::LinkBroken,
             Self::NotAdministrator | Self::NotServed | Self::NotPlaneAdministration => {
@@ -171,6 +181,8 @@ pub struct AdminFacts<'a> {
     pub window_length: Duration,
     /// The time the check answers at.
     pub now: SystemTime,
+    /// The plane's `act_as_user` setting: whether it writes on GitHub as a linked person.
+    pub act_as_user: bool,
     /// The project that serves the action's repository; `None` when none does.
     pub action_project: Option<ProjectId>,
     /// The config repository's project; `None` when there is no config repository.
@@ -193,12 +205,14 @@ impl AdminFacts<'_> {
         self.config_project.is_none() || self.config_owners.is_empty()
     }
 
-    /// Whether the caller's link login is one of `owners`, ignoring ASCII case.
+    /// Whether the caller's link is `active` and its login is one of `owners`, ignoring ASCII
+    /// case: a `refresh_failed` or `revoked` link matches no owner.
     fn owner_of(&self, owners: &[Login]) -> bool {
         self.link.as_ref().is_some_and(|link| {
-            owners
-                .iter()
-                .any(|owner| owner.0.eq_ignore_ascii_case(&link.login.0))
+            link.state == LinkState::Active
+                && owners
+                    .iter()
+                    .any(|owner| owner.0.eq_ignore_ascii_case(&link.login.0))
         })
     }
 }
@@ -243,6 +257,9 @@ pub fn decide(facts: &AdminFacts<'_>, action: ActionKind, via: Via) -> AdminAnsw
     if via == Via::GitHub {
         if !facts.session.interactive {
             return AdminAnswer::Refused(AdminRefusal::NotInteractive);
+        }
+        if !facts.act_as_user {
+            return AdminAnswer::Refused(AdminRefusal::ActingDisabled);
         }
         match &facts.link {
             None => return AdminAnswer::Refused(AdminRefusal::NoLink),
@@ -394,6 +411,7 @@ pub struct AdminCheck {
     provider_kinds: BTreeMap<ProviderId, OperatorKind>,
     operators: Vec<(OperatorKind, String)>,
     window_length: Duration,
+    act_as_user: bool,
     names: DefaultNames,
     reads: BTreeMap<ProjectId, PlacementReads>,
     source: StoredAcceptedStates,
@@ -482,6 +500,7 @@ impl AdminCheck {
                 .map(OperatorKind::of_entry)
                 .collect(),
             window_length: config.installation.admin_window,
+            act_as_user: config.act_as_user,
             names,
             reads: filled,
             source,
@@ -507,6 +526,7 @@ impl AdminCheck {
             session,
             window_length: self.window_length,
             now,
+            act_as_user: self.act_as_user,
             action_project,
             config_project: self.config_project.clone(),
             config_owners: Vec::new(),
@@ -520,9 +540,12 @@ impl AdminCheck {
         if !is_plane_administration(action) {
             return Ok(decide(&facts, action, via));
         }
+        // An installation-wide action rests on the config repository's project alone, so its
+        // answer does not depend on the served repository passed.
+        let wide = installation_wide(action);
         let mut concerned = Vec::new();
         concerned.extend(self.config_project.clone());
-        if !concerned.contains(&action_project) {
+        if !wide && !concerned.contains(&action_project) {
             concerned.push(action_project.clone());
         }
         for project in &concerned {
@@ -539,7 +562,9 @@ impl AdminCheck {
                 Err(unavailable) => return Ok(AdminAnswer::Unavailable(unavailable)),
             }
         }
-        facts.project_owners = if Some(&action_project) == self.config_project.as_ref() {
+        facts.project_owners = if wide {
+            Vec::new()
+        } else if Some(&action_project) == self.config_project.as_ref() {
             facts.config_owners.clone()
         } else {
             match self.owners(&action_project).await {
@@ -566,7 +591,7 @@ impl AdminCheck {
         let (Some(placement), Some(reads)) =
             (self.placements.get(project), self.reads.get(project))
         else {
-            return Ok(FallbackState::InForce);
+            return Ok(FallbackState::Unavailable(no_placement(project)));
         };
         Ok(
             match bootstrap_fallback(&self.source, &*reads.default, Some(placement)).await {
@@ -586,7 +611,7 @@ impl AdminCheck {
         let (Some(placement), Some(reads)) =
             (self.placements.get(project), self.reads.get(project))
         else {
-            return Ok(Ok(()));
+            return Ok(Err(no_placement(project)));
         };
         match recompute(&self.pool, reads, placement, self.policy, &self.names).await {
             Ok(_) => Ok(Ok(())),
@@ -604,7 +629,7 @@ impl AdminCheck {
         let (Some(placement), Some(reads)) =
             (self.placements.get(project), self.reads.get(project))
         else {
-            return Ok(Vec::new());
+            return Err(no_placement(project));
         };
         config_owners(
             &self.source,
@@ -642,6 +667,15 @@ impl AdminCheck {
         }
         tx.commit().await.map_err(AuthStoreError::Tx)?;
         Ok((link, operator))
+    }
+}
+
+/// The unavailable answer for `project` with no placement or no reads, which fails closed: it
+/// never reads as an empty owner list, so it never puts the bootstrap fallback in force.
+fn no_placement(project: &ProjectId) -> Unavailable {
+    Unavailable {
+        read: "placement",
+        error: format!("project {} has no placement or ownership reads", project.0),
     }
 }
 

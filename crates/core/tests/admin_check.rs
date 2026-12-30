@@ -3,7 +3,8 @@
 //! another repository, bootstrap operator with the fallback in force and over, and a caller with
 //! no role), the refusal of other actions and unserved repositories, installation-wide actions
 //! answering alike on either served repository, the admin window through
-//! `Session::admin_window_open`, the `Via::GitHub` interactive and link tests, and each answer's
+//! `Session::admin_window_open`, the `Via::GitHub` interactive, `act_as_user` and link tests,
+//! config owners matched only through an active link under both vias, and each answer's
 //! `ActionAvailability`. No store, network or credential is used.
 
 use std::time::{Duration, SystemTime};
@@ -119,6 +120,7 @@ fn facts<'a>(session: &'a Session, role: Role, project: Option<ProjectId>) -> Ad
         session,
         window_length: LENGTH,
         now: now(),
+        act_as_user: true,
         action_project: project,
         config_project: Some(widgets()),
         config_owners,
@@ -417,6 +419,10 @@ fn each_answer_gives_its_availability() {
             AdminRefusal::NotInteractive,
             AvailabilityReason::NonInteractiveSession,
         ),
+        (
+            AdminRefusal::ActingDisabled,
+            AvailabilityReason::ActingDisabled,
+        ),
         (AdminRefusal::NoLink, AvailabilityReason::NoLink),
         (AdminRefusal::LinkBroken, AvailabilityReason::LinkBroken),
         (
@@ -459,5 +465,92 @@ fn both_broken_link_states_give_link_broken_availability() {
             decide(&facts, action, Via::GitHub).availability(action),
             hidden(action, AvailabilityReason::LinkBroken)
         );
+    }
+}
+
+#[test]
+fn a_github_write_is_refused_with_acting_disabled_between_the_interactive_and_link_tests() {
+    let interactive = session();
+    let batch = Session {
+        interactive: false,
+        ..session()
+    };
+    let action = ActionKind::PlaneSettings;
+
+    let mut admin = facts(&interactive, Role::Installation, Some(widgets()));
+    admin.act_as_user = false;
+    let answer = decide(&admin, action, Via::GitHub);
+    assert_eq!(answer, AdminAnswer::Refused(AdminRefusal::ActingDisabled));
+    assert_eq!(
+        answer.availability(action),
+        hidden(action, AvailabilityReason::ActingDisabled)
+    );
+
+    // The interactive test comes first.
+    let mut batch_admin = facts(&batch, Role::Installation, Some(widgets()));
+    batch_admin.act_as_user = false;
+    assert_eq!(
+        decide(&batch_admin, action, Via::GitHub),
+        AdminAnswer::Refused(AdminRefusal::NotInteractive)
+    );
+
+    // The link tests come after it.
+    let mut unlinked = facts(&interactive, Role::Installation, Some(widgets()));
+    unlinked.act_as_user = false;
+    unlinked.link = None;
+    assert_eq!(
+        decide(&unlinked, action, Via::GitHub),
+        AdminAnswer::Refused(AdminRefusal::ActingDisabled)
+    );
+    let mut broken = facts(&interactive, Role::Installation, Some(widgets()));
+    broken.act_as_user = false;
+    broken.link = link("bob", LinkState::Revoked);
+    assert_eq!(
+        decide(&broken, action, Via::GitHub),
+        AdminAnswer::Refused(AdminRefusal::ActingDisabled)
+    );
+
+    // A plane record needs no acting.
+    assert_eq!(
+        decide(&admin, action, Via::PlaneRecord),
+        AdminAnswer::Allowed
+    );
+}
+
+#[test]
+fn a_config_owner_with_a_broken_link_holds_no_role_on_plane_records() {
+    let session = session();
+    for state in [LinkState::RefreshFailed, LinkState::Revoked] {
+        for (role, login, project) in [
+            (Role::Installation, "bob", widgets()),
+            (Role::Installation, "bob", gadgets()),
+            (Role::Repository, "carol", gadgets()),
+        ] {
+            for action in PLANE {
+                let mut facts = facts(&session, role, Some(project.clone()));
+                facts.link = link(login, state);
+                assert_eq!(
+                    decide(&facts, action, Via::PlaneRecord),
+                    AdminAnswer::Refused(AdminRefusal::NotAdministrator),
+                    "{state:?} {role:?} {action:?} on {project:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bootstrap_operator_with_a_broken_link_keeps_its_fallback_actions() {
+    let session = session();
+    for state in [LinkState::RefreshFailed, LinkState::Revoked] {
+        for action in PLANE {
+            let mut facts = facts(&session, Role::BootstrapInForce, Some(widgets()));
+            facts.link = link("ops", state);
+            assert_eq!(
+                decide(&facts, action, Via::PlaneRecord),
+                AdminAnswer::Allowed,
+                "{state:?} {action:?}"
+            );
+        }
     }
 }
