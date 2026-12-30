@@ -5009,3 +5009,21 @@ terms:
     kind: "project"
     see: ["plane administration action", "admin window", "accepted state", "bootstrap fallback"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "running totals"
+    definition: >-
+      The plane's cumulative OTel counters and histograms of its routine work and of its
+      operational events with no item, kept per plane instance under its service.instance.id and
+      start time.
+    kind: "project"
+    see: ["operational fact", "totals snapshot"]
+    refs: ["https://github.com/mintswarm/mintswarm/issues/2502"]
+
+  - term: "totals snapshot"
+    definition: >-
+      FactsService.GetTotals' answer: one OTLP ExportMetricsServiceRequest holding one
+      ResourceMetrics per live plane instance and one per runner, the same whichever plane
+      instance serves it.
+    kind: "project"
+    see: ["running totals", "fact feed"]
+    refs: ["docs/architecture/control-api.md#facts", "docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2502"]
