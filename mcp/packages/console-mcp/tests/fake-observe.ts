@@ -20,6 +20,7 @@ export type Method =
   | "listProviders"
   | "beginLogin"
   | "pollDeviceLogin"
+  | "completeLogin"
   | "beginLink"
   | "pollDeviceLink";
 
@@ -65,7 +66,7 @@ export function actionRefused(
 /**
  * A scripted plane, `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the
  * login and link RPCs of `AuthService` (`ListProviders`, `BeginLogin`, `PollDeviceLogin`,
- * `BeginLink` and `PollDeviceLink`) on one loopback port, served with `connectNodeAdapter` (gRPC)
+ * `CompleteLogin`, `BeginLink` and `PollDeviceLink`) on one loopback port, served with `connectNodeAdapter` (gRPC)
  * over `node:http2`. It answers each method with the next answer queued for it, else its standing
  * answer, else an empty response, and records every call with its request, client header and
  * authorization header.
@@ -238,6 +239,8 @@ export class FakeObserve {
         this.answer("beginLogin", request, context.requestHeader, auth.beginLogin.output),
       pollDeviceLogin: (request, context) =>
         this.answer("pollDeviceLogin", request, context.requestHeader, auth.pollDeviceLogin.output),
+      completeLogin: (request, context) =>
+        this.answer("completeLogin", request, context.requestHeader, auth.completeLogin.output),
       beginLink: (request, context) =>
         this.answer("beginLink", request, context.requestHeader, auth.beginLink.output),
       pollDeviceLink: (request, context) =>

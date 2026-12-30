@@ -2707,6 +2707,11 @@ const PRE_SESSION_PROVIDER_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113121_pre_session_provider.up.sql");
 const PRE_SESSION_PROVIDER_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113121_pre_session_provider.down.sql");
+/// The migration that adds a loopback redirect's redirect URI to the pre-sessions.
+const OIDC_LOGIN_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229210114_oidc_login.up.sql");
+const OIDC_LOGIN_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261229210114_oidc_login.down.sql");
 /// The migration that adds the item rules of permission requests.
 const ITEM_RULES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
@@ -2894,6 +2899,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, OIDC_LOGIN_DOWN, "the oidc login's down migration").await;
     run_migration(
         &admin,
         USER_ACTION_ECHOES_DOWN,
@@ -3300,6 +3306,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the user action echoes' up migration",
     )
     .await;
+    run_migration(&admin, OIDC_LOGIN_UP, "the oidc login's up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -4054,6 +4061,24 @@ async fn schema_ready_needs_the_pre_session_provider() {
         .schema_ready()
         .await
         .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_oidc_login() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    for _ in 0..2 {
+        run_migration(&admin, OIDC_LOGIN_DOWN, "the oidc login's down migration").await;
+        assert!(matches!(
+            queue.schema_ready().await,
+            Err(PgJobQueueError::NotMigrated)
+        ));
+        run_migration(&admin, OIDC_LOGIN_UP, "the oidc login's up migration").await;
+        queue
+            .schema_ready()
+            .await
+            .expect("the schema is ready again");
+    }
 }
 
 #[tokio::test]

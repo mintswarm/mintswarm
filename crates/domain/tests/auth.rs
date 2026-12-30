@@ -75,6 +75,7 @@ fn pre_session() -> PreSession {
         session: None,
         created_at: t0(),
         used_at: None,
+        redirect_uri: None,
     }
 }
 
@@ -112,6 +113,12 @@ fn records_have_design_fields() {
         return_to: None,
         session: Some(session_id()),
         used_at: Some(t0()),
+        ..pre_session()
+    });
+    round_trip(&PreSession {
+        provider: ProviderId("sso".to_owned()),
+        return_to: None,
+        redirect_uri: Some("http://127.0.0.1:49152/callback".to_owned()),
         ..pre_session()
     });
     round_trip(&host_confirmation());

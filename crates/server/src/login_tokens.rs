@@ -197,7 +197,9 @@ fn check_create(
         None => Err(LoginTokensError::UnknownProvider(provider.to_owned())),
         Some(settings) => match settings.kind {
             ProviderKind::Token => Ok(()),
-            ProviderKind::GitHub(_) => Err(LoginTokensError::NotToken(provider.to_owned())),
+            ProviderKind::GitHub(_) | ProviderKind::Oidc(_) => {
+                Err(LoginTokensError::NotToken(provider.to_owned()))
+            }
         },
     }
 }

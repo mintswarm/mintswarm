@@ -1,7 +1,8 @@
 //! The installation settings, login providers and bootstrap operators of `mintswarm.yaml`: the
 //! public origin and its local default, each App role's webhook URL, given or derived, and the
 //! start-up warning, the config repository, the providers' admission rules and session limits,
-//! the bootstrap operator forms, and that every section refuses an unknown key.
+//! the oidc provider's issuer, client and claim rule, the bootstrap operator forms, and that
+//! every section refuses an unknown key.
 
 #![cfg(test)]
 
@@ -9,10 +10,13 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use mintswarm_config::{
-    BootstrapOperator, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission, LISTEN_ENV, PlaneConfig,
-    ProviderKind, WEBHOOK_PATH, WEBHOOK_ROLES, load_plane_config, webhook_path,
+    BootstrapOperator, ClaimRule, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission, LISTEN_ENV,
+    OidcSettings, PlaneConfig, ProviderKind, WEBHOOK_PATH, WEBHOOK_ROLES, load_plane_config,
+    webhook_path,
 };
-use mintswarm_domain::auth::{DEFAULT_ABSOLUTE_LIMIT, DEFAULT_IDLE_LIMIT, SessionLimits};
+use mintswarm_domain::auth::{
+    DEFAULT_ABSOLUTE_LIMIT, DEFAULT_IDLE_LIMIT, SecretRef, SessionLimits,
+};
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::project::AppRole;
 use mintswarm_domain::tracker::RepoRole;
@@ -452,7 +456,7 @@ fn a_github_admission_takes_organisations_and_logins_and_needs_one_rule() {
         "providers.gh.admission",
     );
     schema_error_at(
-        local("providers:\n  gh:\n    kind: oidc\n"),
+        local("providers:\n  gh:\n    kind: proxy\n"),
         "providers.gh.kind",
     );
     schema_error_at(local("providers:\n  gh: {}\n"), "providers.gh.kind");
@@ -460,6 +464,186 @@ fn a_github_admission_takes_organisations_and_logins_and_needs_one_rule() {
         local("providers:\n  ci:\n    kind: token\n    admission: { role: write }\n"),
         "providers.ci.admission",
     );
+}
+
+/// A local plane with one oidc provider `sso` whose entry is `body`, each line indented under it.
+fn oidc_provider(body: &str) -> Result<PlaneConfig, Error> {
+    let mut entry = String::from("providers:\n  sso:\n    kind: oidc\n");
+    for line in body.lines() {
+        entry.push_str("    ");
+        entry.push_str(line);
+        entry.push('\n');
+    }
+    local(&entry)
+}
+
+/// The keys every oidc entry here needs but the one a case changes.
+const OIDC_ISSUER: &str = "issuer: https://id.example.test/realms/acme";
+const OIDC_CLIENT: &str = "client_id: mintswarm";
+const OIDC_CLAIMS: &str = "admission: { claims: { groups: [engineers] } }";
+
+fn oidc_entry(issuer: &str, client: &str, admission: &str) -> Result<PlaneConfig, Error> {
+    oidc_provider(&format!("{issuer}\n{client}\n{admission}\n"))
+}
+
+#[test]
+fn an_oidc_provider_takes_its_issuer_client_scopes_and_claim_rule() {
+    let config = oidc_provider(
+        "issuer: https://id.example.test/realms/acme\nclient_id: mintswarm\nclient_secret: oidc-client\nscopes: [profile, groups]\nadmission:\n  claims:\n    groups: [engineers, ops]\n    email: [alice@example.test]\nsession_limits: { idle: 600 }\n",
+    )
+    .expect("loads");
+    let entry = &config.providers[&ProviderId("sso".to_owned())];
+    assert_eq!(
+        entry.kind,
+        ProviderKind::Oidc(OidcSettings {
+            issuer: "https://id.example.test/realms/acme".to_owned(),
+            client_id: "mintswarm".to_owned(),
+            client_secret: Some(SecretRef("oidc-client".to_owned())),
+            scopes: vec!["profile".to_owned(), "groups".to_owned()],
+            admission: ClaimRule {
+                claims: [
+                    ("email".to_owned(), vec!["alice@example.test".to_owned()]),
+                    (
+                        "groups".to_owned(),
+                        vec!["engineers".to_owned(), "ops".to_owned()]
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        })
+    );
+    assert_eq!(entry.session_limits.idle, Duration::from_secs(600));
+}
+
+#[test]
+fn an_oidc_provider_defaults_to_a_public_client_asking_only_openid() {
+    let config = oidc_entry(OIDC_ISSUER, OIDC_CLIENT, OIDC_CLAIMS).expect("loads");
+    let entry = &config.providers[&ProviderId("sso".to_owned())];
+    let ProviderKind::Oidc(settings) = &entry.kind else {
+        panic!("an oidc provider: {entry:?}");
+    };
+    assert_eq!(settings.client_secret, None);
+    assert!(settings.scopes.is_empty());
+    assert_eq!(entry.session_limits, SessionLimits::default());
+    let loopback = oidc_entry("issuer: http://127.0.0.1:9000", OIDC_CLIENT, OIDC_CLAIMS)
+        .expect("an http issuer on a loopback host loads");
+    let ProviderKind::Oidc(settings) = &loopback.providers[&ProviderId("sso".to_owned())].kind
+    else {
+        panic!("an oidc provider");
+    };
+    assert_eq!(settings.issuer, "http://127.0.0.1:9000");
+}
+
+#[test]
+fn an_oidc_provider_refuses_a_bad_issuer_client_or_claim_rule() {
+    for (issuer, path) in [
+        ("", "providers.sso.issuer"),
+        ("issuer: http://id.example.test", "providers.sso.issuer"),
+        (
+            "issuer: 'https://id.example.test?tenant=a'",
+            "providers.sso.issuer",
+        ),
+        (
+            "issuer: 'https://id.example.test/#a'",
+            "providers.sso.issuer",
+        ),
+        (
+            "issuer: 'https://u@id.example.test'",
+            "providers.sso.issuer",
+        ),
+        ("issuer: [https://id.example.test]", "providers.sso.issuer"),
+    ] {
+        let error = schema_error_at(oidc_entry(issuer, OIDC_CLIENT, OIDC_CLAIMS), path);
+        assert!(!error.message().contains("example"), "{error}");
+    }
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, "client_id: ''", OIDC_CLAIMS),
+        "providers.sso.client_id",
+    );
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, "", OIDC_CLAIMS),
+        "providers.sso.client_id",
+    );
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, OIDC_CLIENT, ""),
+        "providers.sso.admission",
+    );
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, OIDC_CLIENT, "admission: {}"),
+        "providers.sso.admission.claims",
+    );
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, OIDC_CLIENT, "admission: { claims: {} }"),
+        "providers.sso.admission.claims",
+    );
+    schema_error_at(
+        oidc_entry(
+            OIDC_ISSUER,
+            OIDC_CLIENT,
+            "admission: { claims: { groups: [] } }",
+        ),
+        "providers.sso.admission.claims.groups",
+    );
+    schema_error_at(
+        oidc_entry(
+            OIDC_ISSUER,
+            OIDC_CLIENT,
+            "admission: { claims: { groups: [''] } }",
+        ),
+        "providers.sso.admission.claims.groups[0]",
+    );
+    schema_error_at(
+        oidc_provider(&format!(
+            "{OIDC_ISSUER}\n{OIDC_CLIENT}\n{OIDC_CLAIMS}\nscopes: []\n"
+        )),
+        "providers.sso.scopes",
+    );
+    schema_error_at(
+        oidc_provider(&format!(
+            "{OIDC_ISSUER}\n{OIDC_CLIENT}\n{OIDC_CLAIMS}\nclient_secret: ''\n"
+        )),
+        "providers.sso.client_secret",
+    );
+    for (extra, path) in [
+        ("audience: x", "providers.sso.audience"),
+        (
+            "admission: { claims: { groups: [a] }, role: write }",
+            "providers.sso.admission.role",
+        ),
+    ] {
+        let body = if extra.starts_with("admission") {
+            format!("{OIDC_ISSUER}\n{OIDC_CLIENT}\n{extra}\n")
+        } else {
+            format!("{OIDC_ISSUER}\n{OIDC_CLIENT}\n{OIDC_CLAIMS}\n{extra}\n")
+        };
+        let error = schema_error_at(oidc_provider(&body), path);
+        assert!(error.message().starts_with("unknown key"), "{error}");
+    }
+}
+
+#[test]
+fn a_claim_rule_admits_by_a_string_or_an_array_element() {
+    let rule = ClaimRule {
+        claims: [
+            ("groups".to_owned(), vec!["engineers".to_owned()]),
+            ("hd".to_owned(), vec!["acme.test".to_owned()]),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let claims = |value: serde_json::Value| value.as_object().cloned().expect("an object");
+    assert!(rule.admits(&claims(
+        serde_json::json!({ "groups": ["ops", "engineers"] })
+    )));
+    assert!(rule.admits(&claims(serde_json::json!({ "groups": "engineers" }))));
+    assert!(rule.admits(&claims(
+        serde_json::json!({ "groups": ["ops"], "hd": "acme.test" })
+    )));
+    assert!(!rule.admits(&claims(serde_json::json!({ "groups": ["ops", 7] }))));
+    assert!(!rule.admits(&claims(serde_json::json!({ "groups": "Engineers" }))));
+    assert!(!rule.admits(&claims(serde_json::json!({ "group": "engineers" }))));
+    assert!(!rule.admits(&claims(serde_json::json!({}))));
 }
 
 #[test]
