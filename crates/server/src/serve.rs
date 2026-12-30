@@ -171,6 +171,7 @@ use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::ext::SecretEntry;
 use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _, SecretStoreError};
+use mintswarm_core::facts::{FactsServiceImpl, PgFacts};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
@@ -219,6 +220,7 @@ use mintswarm_proto::control::v1::attention_service_server::AttentionServiceServ
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
+use mintswarm_proto::facts::v1::facts_service_server::FactsServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AffinityGraces, AssignSettings, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
@@ -1353,8 +1355,8 @@ pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitH
     .with_liveness(Timings::default().lease)
 }
 
-/// The Control API's services and the `mintswarm.auth.v1.AuthService` the API listener serves
-/// beside the watch.
+/// The Control API's services, the `mintswarm.auth.v1.AuthService` and the fact feed's
+/// `mintswarm.facts.v1.FactsService` the API listener serves beside the watch.
 #[derive(Debug, Clone)]
 pub struct ApiServices {
     /// The reads.
@@ -1369,6 +1371,8 @@ pub struct ApiServices {
     pub auth: AuthServiceImpl,
     /// The attention reads over the open interaction jobs.
     pub attention: AttentionService,
+    /// The fact feed over the facts table.
+    pub facts: FactsServiceImpl,
 }
 
 /// Why `serve` cannot serve its github login providers.
@@ -1606,7 +1610,8 @@ pub async fn oidc_login(
 /// the settings of `admission`, searching the tickets of the work-item DAG, with URLs on `git`,
 /// and filing submitted tickets through `filers`; and the `mintswarm.auth.v1.AuthService` over
 /// the same queue's pool, serving the token login providers of `providers`, and its github ones
-/// when `github` is given.
+/// when `github` is given; and the fact feed's `FactsService` over the facts table on the same
+/// pool.
 pub fn api_services(
     queue: PgJobQueue,
     admission: ProjectAdmission,
@@ -1617,6 +1622,7 @@ pub fn api_services(
 ) -> ApiServices {
     ApiServices {
         auth: AuthServiceImpl::serving(queue.pool().clone(), providers, github, system_clock()),
+        facts: FactsServiceImpl::new(PgFacts::new(queue.pool().clone())),
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
         attention: AttentionService::new(queue.clone(), admission.clone()),
         intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
@@ -1865,15 +1871,16 @@ impl SignInSecret {
 
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
 /// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
-/// `ObserveService`, `ControlService` and `IntakeService` over gRPC and over HTTP JSON at their
-/// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client` and
-/// `authorization` headers as metadata and answers only web pages of the listener's own origin
-/// and of the allowed ones. With them it also answers `AuthService` over gRPC: `ListProviders`
-/// and the login RPCs answer without a session and the others need one, and its nine annotated
-/// RPCs, `ListProviders`, `GetSession`, `ListSessions`, `RevokeSession`, `Unlink`, `GetLink`,
-/// `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners`, also answer over HTTP JSON. While
-/// at least one login provider is served, every watch RPC needs a session too, and an open
-/// `Subscribe` stream checks its session again at most every [`SESSION_RECHECK_INTERVAL`]. With
+/// `ObserveService`, `ControlService` and `IntakeService` and the fact feed's `FactsService`
+/// over gRPC and over HTTP JSON at their annotated routes, through `mintswarm_transcode`, which
+/// forwards the `x-mintswarm-client` and `authorization` headers as metadata and answers only web
+/// pages of the listener's own origin and of the allowed ones. With them it also answers
+/// `AuthService` over gRPC: `ListProviders` and the login RPCs answer without a session and the
+/// others need one, and its nine annotated RPCs, `ListProviders`, `GetSession`, `ListSessions`,
+/// `RevokeSession`, `Unlink`, `GetLink`, `BeginHostConfirm`, `GetAcceptedState` and
+/// `AcceptOwners`, also answer over HTTP JSON. While at least one login provider is served,
+/// every watch RPC and both `FactsService` RPCs need a session too, and an open `Subscribe`
+/// stream checks its session again at most every [`SESSION_RECHECK_INTERVAL`]. With
 /// [`ApiListener::with_session_cookie`], an HTTP JSON request that carries the session cookie and
 /// no `authorization` gets the cookie's token as its `authorization`, and a state-changing one
 /// needs the CSRF header. The watch alone, and a plane serving no provider, answer the watch
@@ -1940,8 +1947,8 @@ impl ApiListener {
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
-/// any, while racing `stop`, gives the watch the auth service's session check when at least one
-/// login provider is served, then builds the routes once and serves them through the
+/// any, while racing `stop`, gives the watch and the fact feed the auth service's session check
+/// when at least one login provider is served, then builds the routes once and serves them through the
 /// transcoder, with the Control API's descriptors and identity, forwarding the
 /// `x-mintswarm-client` and `authorization` headers, allowing the listener's origins and
 /// reading its session cookie, if any. Fails with [`ServeError::Watch`] when the transcoder cannot be
@@ -1962,12 +1969,16 @@ async fn serve_api<S: WatchLog + 'static>(
             () = &mut stop => return Ok(()),
         };
         let check = services.auth.session_check();
-        let watch = if check.serves_providers() {
-            watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL)
+        let (watch, facts) = if check.serves_providers() {
+            (
+                watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL),
+                services.facts.with_sessions(check.clone()),
+            )
         } else {
-            watch
+            (watch, services.facts)
         };
         Routes::new(WatchServiceServer::new(watch))
+            .add_service(FactsServiceServer::new(facts))
             .add_service(ObserveServiceServer::new(services.observe))
             .add_service(ControlServiceServer::new(services.control))
             .add_service(IntakeServiceServer::new(services.intake))
