@@ -12,6 +12,7 @@ A project's work lives on its trackers. Each tracker has a role, tracking or sou
 - [`crates/config/src/mapping.rs`](../../crates/config/src/mapping.rs): `TrackerMapping`, the typed mapping sections: the state in either form as one `StateSettings`, the short title, the verdicts and the fields with each field's mode.
 - [`crates/core/src/probe.rs`](../../crates/core/src/probe.rs): `probe_project`, the project probe, its report in `probe/report.rs` with each tracker's `ServesReport`, and its hold in `probe/hold.rs`: `ProbeVerdicts`, `ProbeReruns` and `probe_loop`. [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `spawn_probes`, `probe_reports` and the probe report lines.
 - [`crates/server/src/setup.rs`](../../crates/server/src/setup.rs): `mintswarm-server project setup settings`, the setup step that proposes the settings location and writes the default repository settings documents.
+- [`crates/server/src/project_fields.rs`](../../crates/server/src/project_fields.rs): `mintswarm-server project fields setup|check|status`, the operator's commands on a tracker's fields, with the settings-location checks of [the operator check](#the-operator-check) in `project_fields/settings.rs`.
 - `RepoView`, in `project_config.rs`: each code repository's view of the loaded config.
 - [`crates/runner/src/exec/git/location.rs`](../../crates/runner/src/exec/git/location.rs): `GitLocationReader`, the runner's location reader over its git store, and [`crates/runner/src/tool/field.rs`](../../crates/runner/src/tool/field.rs): `tool field`, which reads its tracker's mapping through it, and [`crates/runner/src/tool/pr_labels.rs`](../../crates/runner/src/tool/pr_labels.rs): `tool pr-labels`, which reads its tracker's mapping through the repository view.
 - [`crates/config/src/state.rs`](../../crates/config/src/state.rs): the state section of a mapping, `StateSection`.
@@ -24,7 +25,7 @@ Every tracker in the project record has one of two roles:
 - **`tracking`**: mintswarm tracks the project's work on it. It writes lifecycle states and verdicts, files children and decisions, posts packages and records, and reads the hand-over label. A tracking tracker needs a mapping that covers kinds and state.
 - **`source`**: a tracker mintswarm reads but never writes, links included. Its items become work only through a tracking item that refers to them, and its content is data, never a decision or a steer.
 
-A source tracker names a **target**, the tracker key of the tracking tracker its work goes to; a tracking tracker names none. Every project has at least one tracking tracker, and its decision tracker is one of them. The project record checks these rules (see [Invariants](projects.md#invariants)). Probing each tracker against its mapping and its App's permissions in setup and `check` is planned.
+A source tracker names a **target**, the tracker key of the tracking tracker its work goes to; a tracking tracker names none. Every project has at least one tracking tracker, and its decision tracker is one of them. The project record checks these rules (see [Invariants](projects.md#invariants)). The [operator check](#the-operator-check) prints each tracker's serves report and fails on a tracker that cannot serve its record role; probing in setup is planned.
 
 ## The serve probe
 
@@ -38,6 +39,17 @@ Each tracker gets a serves report: the roles it can serve and each capability it
 - **`source`**: issues its credential can list; a public source with no installation is read with its target's credential.
 
 Each run gives `serve` report lines, one JSON line each on stderr, naming the project. When the run's failures, warnings or serves reports differ from the previous run's, there is one line per failure and per warning, with its check and its subject, and one line per tracker with the roles it serves and what it misses; every run gives one verdict line, `passed` or `held`, with the counts and the wait before a timed rerun. Without the keeper App a project gets one `off` line and no probe, and stays held. No report is stored or served by the API.
+
+## The operator check
+
+`mintswarm-server project fields check` is the operator's check of one tracker, run with the operator's own token ([the server's README](../../crates/server/README.md#a-trackers-issue-fields-and-field-roles-project-fields)). It lists the options of each of the tracker's field roles and records the result in the [field map state](field-maps.md#clearing), then checks the settings location, writing nothing for it:
+
+- **CODEOWNERS.** A CODEOWNERS file at the settings location's head has a rule with owners covering the location's `settings.yaml`. A missing file or an uncovered path is an error.
+- **Code-owner review.** A ruleset rule on the settings ref requires code-owner review. Only rulesets count, as mintswarm's own setup protects branches with rulesets; classic branch protection is not read, and the error says no ruleset requires code-owner review.
+- **Roles.** Each tracker's serves report from the [project probe](#the-serve-probe), run with the keeper's key, and the bee's when the settings name it, read once from the SecretStore for the probe alone. A tracker that misses a capability of its record role is an error. Without a keeper in the settings, a warning says the roles were not checked.
+- **Fork.** When the settings are on the work branch of a code repository that is a fork, a warning naming the parent, never an error: every pull request from the work branch carries the settings upstream to the parent.
+
+The advice for the CODEOWNERS and review errors gives its reason: settings steer the factory, so a change to them needs a code owner's review. Any error exits 1; warnings leave the exit at 0.
 
 ## The mapping document
 
@@ -134,7 +146,7 @@ An App role named in a row resolves for a code repository to the project's insta
 
 ## The settings location
 
-The settings documents, the mappings among them, are read at the project's settings location (see [The record](projects.md#the-record)). By default it is the settings branch. A project may instead choose its main branch for its factory definitions and keep its settings there, also when that branch is its work branch. Settings on a work branch are discouraged, never refused: a fork's work branch would carry them upstream with every pull request. Advising against it in setup and `check` is planned. This project keeps its definitions and settings on its work branch, `master`. The ceiling is read from `ceiling.yaml` at the definitions location, and the permission grants have their home at `permissions/<agent>/<capability>/<name>.yaml` at the settings location, both under `.mintswarm` on `master` for this project ([Permissions](permissions.md#homes)). Only the policy build reads the grants ([Permissions](permissions.md#the-pinned-policy)).
+The settings documents, the mappings among them, are read at the project's settings location (see [The record](projects.md#the-record)). By default it is the settings branch. A project may instead choose its main branch for its factory definitions and keep its settings there, also when that branch is its work branch. Settings on a work branch are discouraged, never refused: a fork's work branch would carry them upstream with every pull request. The [operator check](#the-operator-check) warns about it; advising against it in setup, and onboarding a fork ([#1184](https://github.com/mintswarm/mintswarm/issues/1184)), are planned. This project keeps its definitions and settings on its work branch, `master`. The ceiling is read from `ceiling.yaml` at the definitions location, and the permission grants have their home at `permissions/<agent>/<capability>/<name>.yaml` at the settings location, both under `.mintswarm` on `master` for this project ([Permissions](permissions.md#homes)). Only the policy build reads the grants ([Permissions](permissions.md#the-pinned-policy)).
 
 Setup proposes the settings location in a project setup file that names none, with `mintswarm-server project setup settings`: the settings branch, `mintswarm-settings`, at the root of the definitions repository, or the definitions location when the project chose its main branch for its definitions. It never refuses a work branch. It writes a default `repository-settings/<repo-key>.yaml` for each code repository that has none, with `approve_pr` trusted to the code owners and `merge` to the keeper, and never overwrites one. It sends no request and commits nothing. The probe requires a repository settings document for each code repository, and fails a project that lacks one, naming its repo key (see [The serve probe](#the-serve-probe)).
 
