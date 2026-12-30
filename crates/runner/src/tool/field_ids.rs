@@ -1,5 +1,5 @@
-//! Field ids by name for the tools that write issue field values, [`super::field`] and
-//! [`super::issue`]: [`RunnerFieldIds`] resolves a field's id, in this order, from the issue's own
+//! Field ids by name for the tools that write issue field values, [`super::field`],
+//! [`super::issue`] and [`super::decision`]: [`RunnerFieldIds`] resolves a field's id, in this order, from the issue's own
 //! entry for the field, the per-account cache `msw-state.py fields resolve` writes (read only
 //! here: [`CACHE_VAR`], else `$HOME/.config/mintswarm/issue-fields.json`, keyed by the repository
 //! owner in any case and then by field name), then the repository's issue fields and then the

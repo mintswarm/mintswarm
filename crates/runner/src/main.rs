@@ -30,6 +30,7 @@ use mintswarm_runner::popular_names;
 use mintswarm_runner::probe;
 use mintswarm_runner::runner_dir::{self, ServiceKind};
 use mintswarm_runner::tool::ancestor_decisions;
+use mintswarm_runner::tool::decision;
 use mintswarm_runner::tool::dependencies::{new_packages, prefetch, screen};
 use mintswarm_runner::tool::field;
 use mintswarm_runner::tool::issue;
@@ -442,6 +443,19 @@ enum Tool {
         override_usage = "mintswarm-runner tool issue --worktree DIR file --title TEXT --body-file FILE --key KEY --base COMMIT --repo OWNER/NAME [--kind design|plan|implementation|goal|idea] [--labels A,B] [--components X,Y] [--milestone N] [--fields FILE] [--closed completed|not_planned|duplicate] [--duplicate-of N] [--since YYYY-MM-DDTHH:MM:SSZ]"
     )]
     Issue {
+        /// The tool's arguments, checked by the tool itself
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        operands: Vec<OsString>,
+    },
+    /// File, cite, reword, revoke and list Decision issues on the project's decision tracker as
+    /// the bee: file prints `N URL` and exits 0 when it filed and 3 when the decision's key was
+    /// found; cite and reword exit 3 when there is nothing to write
+    #[command(
+        name = "decision",
+        disable_help_flag = true,
+        override_usage = "mintswarm-runner tool decision --worktree DIR <file|cite|reword|revoke|list> … --base COMMIT"
+    )]
+    Decision {
         /// The tool's arguments, checked by the tool itself
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         operands: Vec<OsString>,
@@ -1232,6 +1246,20 @@ fn main() -> ExitCode {
             // 0 filed, 3 found, 1 a failure once requests started, 2 unusable input
             let (argv, worktree) = or_exit!(worker("issue"));
             let code = issue::run(
+                &argv,
+                &worktree,
+                &|name| std::env::var_os(name),
+                GITHUB_API,
+                &mut io::stdout().lock(),
+                &mut io::stderr(),
+            );
+            return ExitCode::from(code);
+        }
+        Command::Tool(Tool::Decision { .. }) => {
+            // 0 done, 3 found or nothing to write, 1 a failure once requests started, 2 unusable
+            // input
+            let (argv, worktree) = or_exit!(worker("decision"));
+            let code = decision::run(
                 &argv,
                 &worktree,
                 &|name| std::env::var_os(name),

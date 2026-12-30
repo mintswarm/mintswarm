@@ -146,6 +146,14 @@ pub struct ClosedIssue {
     pub state_reason: Option<String>,
 }
 
+/// An issue's title and body as GitHub answers a text update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditedIssue {
+    pub title: String,
+    /// Its body, empty when it has none.
+    pub body: String,
+}
+
 /// An issue the recent listing found: its number, id, URL, text, state and creation time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecentIssue {
@@ -613,6 +621,45 @@ impl IssueWrites {
         // Idempotent: the PATCH sets the status whatever it was.
         let reply = self.patch_json(token, &path, &status_body(close)).await?;
         closed_issue(&reply)
+    }
+
+    /// Replaces `issue`'s body with `body`, and its title with `title` when one is given, with
+    /// one PATCH to the issue of `{"body": body}`, `"title"` beside it only when given, and
+    /// returns the title and the body GitHub then holds. Nothing else of the issue is sent: its
+    /// state, labels, type and fields stay as they are. The caller compares the answer with what
+    /// it sent.
+    ///
+    /// The PATCH is idempotent and retried, each attempt behind a grant. A 404 is
+    /// [`WriteError::NotFound`], a 403 that is not a rate limit [`WriteError::Refused`], and an
+    /// answer without a string title [`WriteError::Unexpected`].
+    pub async fn update_issue_text(
+        &self,
+        token: &Token,
+        issue: IssueNumber,
+        title: Option<&str>,
+        body: &str,
+    ) -> Result<EditedIssue, WriteError> {
+        let path = self.issue_path(issue.0);
+        let mut sent = serde_json::json!({ "body": body });
+        if let Some(title) = title {
+            sent["title"] = Value::from(title);
+        }
+        // Idempotent: the PATCH sets the text whatever it was, so a retried attempt sets it again.
+        let reply = self.patch_json(token, &path, &sent).await?;
+        let value = json(&reply)?;
+        let title = value
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unexpected(&reply))?;
+        let body = match value.get("body") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(body)) => body.clone(),
+            Some(_) => return Err(unexpected(&reply)),
+        };
+        Ok(EditedIssue {
+            title: title.to_owned(),
+            body,
+        })
     }
 
     /// The issues `creator` opened at or after `since`, to the second, newest first, pull requests

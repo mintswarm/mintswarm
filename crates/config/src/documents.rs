@@ -358,6 +358,9 @@ pub struct MappingDocument {
     /// Where an item's short title is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_title: Option<Value>,
+    /// Where a Decision issue's state is kept, and the decision states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<Value>,
     /// The field mappings per role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Value>,

@@ -17,6 +17,7 @@ pub mod corpus;
 pub mod cost;
 pub mod ctrf;
 pub mod data_kinds;
+pub mod decision;
 pub mod decomposition;
 pub mod design;
 pub mod digest;
