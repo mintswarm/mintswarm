@@ -14,6 +14,9 @@
 //! row per exact copy of a record, in commit order, kept apart from the job log.
 //! Its [`FactsServiceImpl`](facts::FactsServiceImpl) serves the fact feed,
 //! `mintswarm.facts.v1.FactsService`, over it.
+//! [`totals`] is the plane's running totals: each instance's counters and fixed-bucket
+//! histograms in memory, flushed to a shared table under its `service.instance.id` and start
+//! time, and every live instance's series read back, with expiry.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
 //! through the job log and the blob store. [`runner_service`] holds the plane's
@@ -123,6 +126,7 @@ pub mod runs;
 pub mod state_sync;
 pub mod store;
 pub mod testing;
+pub mod totals;
 pub mod tracker;
 pub mod trust_permissions;
 pub mod user_writes;

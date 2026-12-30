@@ -2716,6 +2716,11 @@ const ADMIN_WINDOW_OPENER_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261230041118_admin_window_opener.up.sql");
 const ADMIN_WINDOW_OPENER_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261230041118_admin_window_opener.down.sql");
+/// The migration that adds the plane's running totals.
+const TOTALS_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261230183125_totals.up.sql");
+const TOTALS_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261230183125_totals.down.sql");
 /// The migration that adds the item rules of permission requests.
 const ITEM_RULES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
@@ -2903,6 +2908,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
     queue.schema_ready().await.expect("the schema is ready");
     let before = catalog(&admin).await;
     assert!(!before.is_empty(), "the applier created the schema");
+    run_migration(&admin, TOTALS_DOWN, "the totals' down migration").await;
     run_migration(
         &admin,
         ADMIN_WINDOW_OPENER_DOWN,
@@ -3323,6 +3329,7 @@ async fn the_plane_migration_reverts_and_applies_again() {
         "the admin window opener's up migration",
     )
     .await;
+    run_migration(&admin, TOTALS_UP, "the totals' up migration").await;
     assert_eq!(catalog(&admin).await, before);
     queue.schema_ready().await.expect("the schema is ready");
 }
@@ -4203,6 +4210,22 @@ async fn schema_ready_needs_the_facts_tables() {
         Err(PgJobQueueError::NotMigrated)
     ));
     run_migration(&admin, FACTS_UP, "the facts' up migration").await;
+    queue
+        .schema_ready()
+        .await
+        .expect("the schema is ready again");
+}
+
+#[tokio::test]
+async fn schema_ready_needs_the_totals_table() {
+    let (_db, queue, admin) = setup().await;
+    queue.schema_ready().await.expect("the schema is ready");
+    run_migration(&admin, TOTALS_DOWN, "the totals' down migration").await;
+    assert!(matches!(
+        queue.schema_ready().await,
+        Err(PgJobQueueError::NotMigrated)
+    ));
+    run_migration(&admin, TOTALS_UP, "the totals' up migration").await;
     queue
         .schema_ready()
         .await
