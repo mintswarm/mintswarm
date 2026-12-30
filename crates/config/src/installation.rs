@@ -17,12 +17,13 @@ use mintswarm_domain::auth::{
     AcceptancePolicy, DEFAULT_ADMIN_WINDOW, OwnershipChanges, SessionLimits,
 };
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
-use mintswarm_domain::project::{AppRole, ProjectRecord};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::tracker::RepoRole;
 use serde_json::{Map, Value};
 
+use crate::homes::{DocumentKind, INSTALLATION_FILE, check_homes};
 use crate::record::{mapping, only_keys, owner_and_name, sequence};
-use crate::{Error, Path};
+use crate::{Error, HomeError, Path, parse_yaml};
 
 /// The path the webhook receiver serves under; each App role's own path is this followed by `/`
 /// and the role's segment in [`WEBHOOK_ROLES`].
@@ -158,6 +159,91 @@ impl InstallationSettings {
             missing.join(", ")
         ))
     }
+}
+
+/// What `installation.yaml` holds, read by [`read_installation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationContent {
+    /// `providers`: further login providers by id, in the grammar of `providers` in
+    /// `mintswarm.yaml`; empty when absent.
+    pub providers: BTreeMap<ProviderId, ProviderSettings>,
+}
+
+/// Reads `text`, an `installation.yaml` found at `found`, against `home`, the config
+/// repository's settings location ([`PlaneConfig::config_settings_location`]), `None` when the
+/// plane has no config repository.
+///
+/// The document is refused at its root unless `home` is the location it was found at: the same
+/// host, the same repository ignoring ASCII case, the same ref and the same path. The message
+/// names `found` and its home. Then the text is parsed, a null document reading as an empty
+/// mapping, checked against the home table, a misplaced or unknown key being refused at the key,
+/// and its `providers` parsed as `mintswarm.yaml`'s are.
+///
+/// [`PlaneConfig::config_settings_location`]: crate::PlaneConfig::config_settings_location
+pub fn read_installation(
+    text: &str,
+    found: &Location,
+    home: Option<&Location>,
+) -> Result<InstallationContent, Error> {
+    let root = Path::root();
+    if !home.is_some_and(|home| same_location(home, found)) {
+        let home_text = home.map_or_else(
+            || "the plane has no config repository".to_owned(),
+            |home| format!("that is {}", location_text(home)),
+        );
+        return Err(Error::schema(
+            &root,
+            format!(
+                "{INSTALLATION_FILE} found at {}: its home is {INSTALLATION_FILE} at the config repository's settings location, and {home_text}",
+                location_text(found),
+            ),
+        ));
+    }
+    let value = match parse_yaml(text)? {
+        Value::Null => Value::Object(Map::new()),
+        value => value,
+    };
+    check_homes(&value, DocumentKind::Installation).map_err(|error| match error {
+        HomeError::Schema(error) => error,
+        HomeError::Misplaced { ref key, .. } | HomeError::Record { ref key, .. } => {
+            Error::schema(&key_path(key), error.to_string())
+        }
+        HomeError::UnmappedApp { .. } => Error::schema(&root, error.to_string()),
+    })?;
+    let providers = match value.get("providers") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(value) => providers(value, &root.key("providers"))?,
+    };
+    Ok(InstallationContent { providers })
+}
+
+/// Whether `a` and `b` are the same location: the same host, the same repository ignoring ASCII
+/// case, the same ref and the same path.
+fn same_location(a: &Location, b: &Location) -> bool {
+    a.host == b.host
+        && a.repository.eq_ignore_ascii_case(&b.repository)
+        && a.git_ref == b.git_ref
+        && a.path == b.path
+}
+
+/// `location` as messages name it: host, repository, ref and path.
+fn location_text(location: &Location) -> String {
+    let path = if location.path.is_empty() {
+        "the root"
+    } else {
+        location.path.as_str()
+    };
+    format!(
+        "{} {} at ref {}, path {path}",
+        location.host.name(),
+        location.repository,
+        location.git_ref,
+    )
+}
+
+/// The `.`-separated key path `key` as an error path.
+fn key_path(key: &str) -> Path {
+    key.split('.').fold(Path::root(), |path, key| path.key(key))
 }
 
 /// One `providers` entry: a login provider.

@@ -78,10 +78,10 @@ pub use cla::{Cla, ClaVersion, document_holds_line};
 pub use disk::{DiskError, list_disk};
 pub use documents::{
     AgentBlock, ArtefactReviewSettings, DefinitionsDocument, DesignSettings, GatesSettings,
-    LandingSettings, MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument,
-    RepositoryGates, RepositoryPipeline, RepositorySettingsDocument, ReviewSettings,
-    SettingsComponent, SettingsContributions, SettingsDocument, SettingsMetrics, SettingsPipeline,
-    TrustDocument,
+    InstallationDocument, LandingSettings, MappingDocument, PlanSettings, RepositoryComponent,
+    RepositoryDocument, RepositoryGates, RepositoryPipeline, RepositorySettingsDocument,
+    ReviewSettings, SettingsComponent, SettingsContributions, SettingsDocument, SettingsMetrics,
+    SettingsPipeline, TrustDocument,
 };
 pub use github::{DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_WEB, GithubSettings};
 pub use homes::{
@@ -92,9 +92,9 @@ pub use homes::{
     normalise, split,
 };
 pub use installation::{
-    BootstrapOperator, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationSettings,
-    OwnershipSettings, ProviderKind, ProviderSettings, StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES,
-    webhook_path,
+    BootstrapOperator, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationContent,
+    InstallationSettings, OwnershipSettings, ProviderKind, ProviderSettings, StatedRules,
+    WEBHOOK_PATH, WEBHOOK_ROLES, read_installation, webhook_path,
 };
 pub use mapping::TrackerMapping;
 pub use permission_sources::{
