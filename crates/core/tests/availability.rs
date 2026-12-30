@@ -26,7 +26,8 @@ use mintswarm_rules::approver::IssueOwner;
 const REPOSITORY: &str = "acme/widgets";
 const PERSON: &str = "octocat";
 
-/// Every `ActionKind` value but `Unspecified`.
+/// The `ActionKind` values with an endpoint row: the 18 values of §12, every value but
+/// `Unspecified` and the plane administration values of §10.1.
 fn kinds() -> Vec<ActionKind> {
     (1..=18)
         .map(|value| ActionKind::try_from(value).expect("an ActionKind value"))
