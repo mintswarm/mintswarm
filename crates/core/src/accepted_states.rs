@@ -25,6 +25,10 @@
 //!   point with the default branch's accepted commit in the same repository, or for a branch
 //!   with no shared history, an orphan or a location in another repository, its root commit
 //!   when that root holds the empty tree; every commit after the base needs an owner's sign-off.
+//!   A separate settings location's commit is judged, in its first walk and after, by the
+//!   owners that its CODEOWNERS rule for the `installation.yaml` path names under the state
+//!   before it, read again after each counted CODEOWNERS change, and, while that rule names no
+//!   owner with write access, by the default branch's config owners at its accepted commit.
 //!   A first commit that does not count gives no row, and a branch with no commit after its base
 //!   is accepted at the base. A missing branch has no row.
 //! - **Unavailable.** Any ownership read that fails, a default branch without a head, a refused

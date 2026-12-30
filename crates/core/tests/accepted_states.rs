@@ -682,6 +682,61 @@ async fn a_settings_row_moves_with_its_own_owners_at_the_installation_path() {
 }
 
 #[tokio::test]
+async fn a_settings_row_at_the_empty_root_moves_as_the_one_pass_walk_does() {
+    // The loop recomputes on the push of the root, so the row is at `c(50)` before `c(51)`.
+    let repo = orphan(&[c(51), c(52)], &[OWNER]);
+    let one_pass = run(
+        &defaults(default_row(&c(1), REVIEWED)),
+        &reads(&repo),
+        &separate(),
+        None,
+    )
+    .await
+    .unwrap();
+    let stored = Rows {
+        default: Some(default_row(&c(1), REVIEWED)),
+        settings: Some(settings_row(&c(50), REVIEWED)),
+    };
+    let next = run(&stored, &reads(&repo), &separate(), None)
+        .await
+        .unwrap();
+    assert_eq!(next.settings, Some(settings_row(&c(52), REVIEWED)));
+    assert_eq!(next, one_pass);
+}
+
+#[tokio::test]
+async fn once_the_settings_rule_names_owners_they_alone_count() {
+    // `c(51)`, signed off by the default branch's owner, names carol for the settings file.
+    for (approver, accepted, drift) in [(OWNER, c(51), Some(c(52))), ("carol", c(52), None)] {
+        let repo = orphan(&[c(51), c(52)], &[OWNER]);
+        repo.codeowners(&c(51), "/factory/installation.yaml @carol\n")
+            .role("carol", RepoRole::Write)
+            .merged(&c(52), change(AUTHOR, &[approver]));
+        let expected = Some(AcceptedState {
+            drift: drift.clone(),
+            ..settings_row(&accepted, REVIEWED)
+        });
+        let first = run(
+            &defaults(default_row(&c(1), REVIEWED)),
+            &reads(&repo),
+            &separate(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.settings, expected, "first walk, {approver}");
+        let stored = Rows {
+            default: Some(default_row(&c(1), REVIEWED)),
+            settings: Some(settings_row(&c(50), REVIEWED)),
+        };
+        let next = run(&stored, &reads(&repo), &separate(), None)
+            .await
+            .unwrap();
+        assert_eq!(next.settings, expected, "from the root, {approver}");
+    }
+}
+
+#[tokio::test]
 async fn a_missing_settings_branch_gives_no_row() {
     let repo = base_repo();
     repo.head(MAIN, &c(1));

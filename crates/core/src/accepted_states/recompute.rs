@@ -164,7 +164,7 @@ pub async fn compute(
             read: "branch_head",
             error: "the default branch has no head".to_owned(),
         })?;
-    let owners = Owners::new(&*reads.default, CONFIG_PATH, &default_row.commit);
+    let owners = Owners::default_branch(&*reads.default, &default_row.commit);
     let default = follow(
         default_row,
         &head,
@@ -184,16 +184,16 @@ pub async fn compute(
     })
 }
 
-/// The config owners the rule judges a commit with: those that the CODEOWNERS file at a commit
-/// names for a path, read through a repository's reads only when a commit needs them.
-struct Owners<'a> {
+/// The owners that the CODEOWNERS file at a commit names for a path, read through a
+/// repository's reads only when they are needed.
+struct Named<'a> {
     reads: &'a dyn OwnershipReads,
     path: String,
     at: RevId,
     read: Option<Vec<Login>>,
 }
 
-impl<'a> Owners<'a> {
+impl<'a> Named<'a> {
     fn new(reads: &'a dyn OwnershipReads, path: &str, at: &RevId) -> Self {
         Self {
             reads,
@@ -211,6 +211,56 @@ impl<'a> Owners<'a> {
         let owners = owners_at(self.reads, &self.at, &self.path).await?;
         self.read = Some(owners.clone());
         Ok(owners)
+    }
+}
+
+/// The config owners the rule judges a commit with: those that the branch's own CODEOWNERS rule
+/// names for its path under the state before the commit, and, for a separate settings location
+/// whose rule names no owner with write access, the default branch's config owners at its
+/// accepted commit.
+struct Owners<'a> {
+    own: Named<'a>,
+    fallback: Option<Named<'a>>,
+}
+
+impl<'a> Owners<'a> {
+    /// The default branch's config owners, from the state `at`.
+    fn default_branch(reads: &'a dyn OwnershipReads, at: &RevId) -> Self {
+        Self {
+            own: Named::new(reads, CONFIG_PATH, at),
+            fallback: None,
+        }
+    }
+
+    /// A separate settings location's config owners, from the state `at`, read through `own`
+    /// for `path`, falling back to those of `default`, the default branch's accepted state, read
+    /// through `default_reads`.
+    fn settings(
+        own: &'a dyn OwnershipReads,
+        path: &str,
+        at: &RevId,
+        default_reads: &'a dyn OwnershipReads,
+        default: &RevId,
+    ) -> Self {
+        Self {
+            own: Named::new(own, path, at),
+            fallback: Some(Named::new(default_reads, CONFIG_PATH, default)),
+        }
+    }
+
+    /// The owners, read the first time they are needed.
+    async fn get(&mut self) -> Result<Vec<Login>, Unavailable> {
+        let owners = self.own.get().await?;
+        match &mut self.fallback {
+            Some(fallback) if owners.is_empty() => fallback.get().await,
+            _ => Ok(owners),
+        }
+    }
+
+    /// The owners after a counted CODEOWNERS change: the own rule read again at `state`.
+    fn moved_to(&mut self, state: &RevId) {
+        self.own.at = state.clone();
+        self.own.read = None;
     }
 }
 
@@ -251,20 +301,7 @@ async fn follow(
                 .into_iter()
                 .map(|commit| (commit, None))
                 .collect();
-            let switch = Switch {
-                reads,
-                path: owners.path.clone(),
-            };
-            let moved = walk(
-                &row.commit,
-                chain,
-                row.branch,
-                policy,
-                reads,
-                owners,
-                &switch,
-            )
-            .await?;
+            let moved = walk(&row.commit, chain, row.branch, policy, reads, owners).await?;
             Ok(moved_to(row, moved, policy))
         }
     }
@@ -302,8 +339,9 @@ async fn settings(
         return Ok(None);
     };
     let path = placement.settings_path();
+    let owners = |at: &RevId| Owners::settings(own, &path, at, &*reads.default, &default.commit);
     if let Some(row) = stored {
-        let owners = Owners::new(own, &path, &row.commit);
+        let owners = owners(&row.commit);
         let policy = policy.unwrap_or(row.policy);
         return follow(row, &head, own, policy, owners).await.map(Some);
     }
@@ -323,16 +361,13 @@ async fn settings(
         return Ok(None);
     };
     let empty = chain.is_empty();
-    let owners = Owners::new(&*reads.default, CONFIG_PATH, &default.commit);
-    let switch = Switch { reads: own, path };
     let moved = walk(
         &base,
         chain,
         AcceptedBranch::Settings,
         policy,
         own,
-        owners,
-        &switch,
+        owners(&base),
     )
     .await?;
     if !empty && moved.drift.is_some() && moved.commit == base {
@@ -444,17 +479,10 @@ fn first_parent_chain(head: &RevId, listed: &[RangeCommit]) -> Vec<RevId> {
     chain
 }
 
-/// Where the config owners are read after a counted CODEOWNERS change: the branch's own
-/// repository and path.
-struct Switch<'a> {
-    reads: &'a dyn OwnershipReads,
-    path: String,
-}
-
 /// Folds `chain`, the commits after `start`, oldest first, into `branch`'s state with
 /// [`advance`] one commit at a time, under `policy`, reading each commit and its merged change
 /// through `reads`. `owners` are the config owners before the first commit; after a counted
-/// CODEOWNERS change they are read again at that commit, through `switch`. It stops at the first
+/// CODEOWNERS change the branch's own rule is read again at that commit. It stops at the first
 /// commit that does not count.
 async fn walk(
     start: &RevId,
@@ -463,7 +491,6 @@ async fn walk(
     policy: AcceptancePolicy,
     reads: &dyn OwnershipReads,
     mut owners: Owners<'_>,
-    switch: &Switch<'_>,
 ) -> Result<Advance, Unavailable> {
     let mut state = start.clone();
     for (commit, facts) in chain {
@@ -493,7 +520,7 @@ async fn walk(
         }
         state = step.commit;
         if facts.codeowners_change {
-            owners = Owners::new(switch.reads, &switch.path, &state);
+            owners.moved_to(&state);
         }
     }
     Ok(Advance {
