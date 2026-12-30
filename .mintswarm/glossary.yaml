@@ -5027,3 +5027,24 @@ terms:
     kind: "project"
     see: ["running totals", "fact feed"]
     refs: ["docs/architecture/control-api.md#facts", "docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2502"]
+
+  - term: "branch rules"
+    definition: >-
+      The rules GitHub applies to one branch, gathered from every active ruleset whose
+      conditions cover it, the organisation's rulesets included, as GitHub's rules-for-a-branch
+      endpoint lists them; classic branch protection is not among them.
+    kind: "domain"
+    see: ["ruleset"]
+    refs: ["https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch"]
+    symbols: ["BranchRule"]
+
+  - term: "stated branch rules"
+    definition: >-
+      Whether a branch requires Code Owners review and whether it dismisses stale approvals, as
+      the host operator stated them at mintswarm-server setup ownership because the plane could
+      not read them from the branch's rules; kept under installation.ownership.stated and shown
+      as stated, not read.
+    kind: "project"
+    see: ["branch rules", "ownership policy"]
+    refs: ["crates/config/src/installation.rs"]
+    symbols: ["StatedRules"]
