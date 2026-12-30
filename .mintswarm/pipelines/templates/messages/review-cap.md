@@ -5,7 +5,7 @@
     session's own Markdown, which code checks, and the texts of `counts` and `findings`, which code
     has made plain but for their code spans. A block needs a blank line after its summary. -#}
 {%- set what = "pull request" if message.kind == "code" else message.kind -%}
-**Please choose: may the {{ what }} have one more round of fixes and review, or do you accept it as it is?** Answer `continue` or `accept`.
+**Please choose: may the {{ what }} have one more round of fixes and review, or do you accept it as it is?** {% if message.kind == "code" %}Answer `continue` or `accept`.{% else %}Answer `continue`, `accept`, or `steer` with your words on the lines after it.{% endif %}
 
 {% if message.recommendation %}
 Recommended: **{{ message.recommendation.choice }}**. {{ message.recommendation.reason | raw }}

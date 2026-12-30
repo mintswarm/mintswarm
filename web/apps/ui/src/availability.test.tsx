@@ -28,12 +28,14 @@ const OTHER_PATH = "/v1/projects/p/items/3";
 
 /**
  * A `fetch` whose watch route answers an NDJSON body the test writes to, one per subscription,
- * and whose item and pull routes answer `availability`. `watchReply` replaces the watch answer.
+ * and whose item and pull routes answer `availability`. `watchReply` replaces every watch answer,
+ * and `nextWatchReply` the next one only: a status and body, or `"network"` for a failed fetch.
  */
 function stubFetch(availability: readonly ActionAvailabilityJson[] = OPEN) {
   const requests: Request[] = [];
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
   let watchReply: readonly [number, unknown] | undefined;
+  let nextWatchReply: readonly [number, unknown] | "network" | undefined;
   const fetch: typeof globalThis.fetch = (input, init) => {
     const request = new Request(
       new URL(input instanceof Request ? input.url : input, "http://ui.test"),
@@ -42,6 +44,14 @@ function stubFetch(availability: readonly ActionAvailabilityJson[] = OPEN) {
     requests.push(request);
     const path = new URL(request.url).pathname;
     if (path === WATCH) {
+      const next = nextWatchReply;
+      nextWatchReply = undefined;
+      if (next === "network") {
+        return Promise.reject(new TypeError("network down"));
+      }
+      if (next !== undefined) {
+        return Promise.resolve(new Response(JSON.stringify(next[1]), { status: next[0] }));
+      }
       if (watchReply !== undefined) {
         return Promise.resolve(
           new Response(JSON.stringify(watchReply[1]), { status: watchReply[0] }),
@@ -74,6 +84,9 @@ function stubFetch(availability: readonly ActionAvailabilityJson[] = OPEN) {
     subscriptions,
     refuseWatch: (reply: readonly [number, unknown]) => {
       watchReply = reply;
+    },
+    refuseNextWatch: (reply: readonly [number, unknown] | "network") => {
+      nextWatchReply = reply;
     },
   };
 }
@@ -119,7 +132,7 @@ async function opened(stub: ReturnType<typeof stubFetch>, count = 1) {
 
 afterEach(cleanup);
 
-test("the subscription asks for exactly the three invalidation kinds, at the live end", async () => {
+test("the subscription asks for the three invalidation kinds and github.webhook, at the live end", async () => {
   const stub = stubFetch();
   renderItems(stub);
   await opened(stub);
@@ -130,6 +143,7 @@ test("the subscription asks for exactly the three invalidation kinds, at the liv
     "availability.link_changed",
     "availability.role_changed",
     "availability.item_changed",
+    "github.webhook",
   ]);
   expect(query.has("after")).toBe(false);
   expect(query.has("start_at")).toBe(false);
@@ -202,19 +216,65 @@ test("a gap mark fetches every item", async () => {
   });
 });
 
-test("a reconnect subscribes again and fetches every item", async () => {
+/** The `after` of the `index`th subscription, or `null` when it has none. */
+function afterOf(stub: ReturnType<typeof stubFetch>, index: number) {
+  return new URL(stub.subscriptions()[index]?.url ?? "").searchParams.get("after");
+}
+
+/** Sends an event with cursor `c-1` and a mark with cursor `c-2`, then closes the stream. */
+function handleAndClose(stub: ReturnType<typeof stubFetch>) {
+  act(() => {
+    stub.send({ event: { cursor: "c-1", kind: "github.webhook", subject: {} } });
+    stub.send({ mark: { kind: "MARK_KIND_CAUGHT_UP", cursor: "c-2" } });
+  });
+  act(() => {
+    stub.streams.at(-1)?.close();
+  });
+}
+
+test("a reconnect subscribes again after the last cursor and fetches every item", async () => {
   const stub = stubFetch();
   renderItems(stub);
   await opened(stub);
 
-  act(() => {
-    stub.streams[0]?.close();
-  });
+  handleAndClose(stub);
 
   await opened(stub, 2);
   await waitFor(() => {
     expect(stub.fetched()).toEqual([ISSUE_PATH, OTHER_PATH, PULL_PATH].sort());
   });
+  expect(afterOf(stub, 1)).toBe("c-2");
+});
+
+test("a resume refused as a malformed cursor drops it, and the next try starts at the live end", async () => {
+  const stub = stubFetch();
+  renderItems(stub);
+  await opened(stub);
+
+  stub.refuseNextWatch([400, { code: 3, message: "bad cursor" }]);
+  handleAndClose(stub);
+
+  await opened(stub, 2);
+  expect(stub.subscriptions()).toHaveLength(3);
+  expect(afterOf(stub, 1)).toBe("c-2");
+  expect(afterOf(stub, 2)).toBeNull();
+});
+
+test.each<[string, readonly [number, unknown] | "network"]>([
+  ["a 429", [429, { code: 8, message: "busy" }]],
+  ["a failed fetch", "network"],
+])("a resume that meets %s keeps the cursor for the next try", async (_, reply) => {
+  const stub = stubFetch();
+  renderItems(stub);
+  await opened(stub);
+
+  stub.refuseNextWatch(reply);
+  handleAndClose(stub);
+
+  await opened(stub, 2);
+  expect(stub.subscriptions()).toHaveLength(3);
+  expect(afterOf(stub, 1)).toBe("c-2");
+  expect(afterOf(stub, 2)).toBe("c-2");
 });
 
 test("an UNAUTHENTICATED subscribe answer reaches report and ends the stream", async () => {

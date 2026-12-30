@@ -1560,6 +1560,14 @@ fn app_entry_missing_key_is_refused_at_its_path() {
 
     let mut keys = app_keys(AppRole::SignIn);
     keys.push(("private_key", "envoy-key"));
+    let with_key = load(&with_apps(&app_entry(AppRole::SignIn, &keys)))
+        .expect("a sign-in entry with private_key loads");
+    assert_eq!(
+        with_key.apps[&AppRole::SignIn].private_key,
+        Some(SecretRef("envoy-key".to_owned()))
+    );
+    let mut keys = app_keys(AppRole::SignIn);
+    keys.push(("private_key", "''"));
     schema_error_at(
         load(&with_apps(&app_entry(AppRole::SignIn, &keys))),
         "apps.sign-in.private_key",

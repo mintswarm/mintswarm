@@ -91,6 +91,10 @@ const WRITTEN_909: &str = r#"[
    "single_select_option":{"id":9004,"name":"L","color":"yellow"}}
 ]"#;
 const FORBIDDEN: &str = r#"{"message":"Resource not accessible by integration"}"#;
+const GRAPHQL_PATH: &str = "/graphql";
+/// The repository's issue fields refused, as GitHub's GraphQL API answers a token that may not
+/// read them.
+const REPO_REFUSED: &str = r#"{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","path":["repository"],"message":"Resource not accessible by integration"}]}"#;
 const ISSUE_JSON: &str = r#"{
   "id": 3000007, "node_id": "I_kwDOAcmeWidgets7", "number": 7,
   "title": "feat(core): ingest tracker events", "body": "Ingest the events.", "state": "open",
@@ -776,6 +780,7 @@ async fn a_refused_catalogue_read_defers_and_writes_nothing() {
     let responder = Responder::start().await;
     for _ in 0..3 {
         responder.reply(200, "[]");
+        responder.reply(200, REPO_REFUSED);
         responder.reply(403, FORBIDDEN);
     }
     let tracker = tracker(&responder);
@@ -796,19 +801,26 @@ async fn a_refused_catalogue_read_defers_and_writes_nothing() {
     let requests = responder.requests();
     let deferred = [
         format!("GET {VALUES_PATH}"),
+        format!("POST {GRAPHQL_PATH}"),
         format!("GET {ORG_FIELDS_PATH}"),
     ];
     assert_eq!(
         summary(&requests),
-        deferred.iter().cycle().take(6).cloned().collect::<Vec<_>>()
+        deferred.iter().cycle().take(9).cloned().collect::<Vec<_>>()
     );
-    assert!(writes(&requests).is_empty(), "{:?}", writes(&requests));
+    // The repository read is a GraphQL query, a POST that writes nothing.
+    let written: Vec<String> = writes(&requests)
+        .into_iter()
+        .filter(|write| *write != format!("POST {GRAPHQL_PATH}"))
+        .collect();
+    assert!(written.is_empty(), "{written:?}");
 }
 
 #[tokio::test]
 async fn a_catalogue_id_is_used_and_kept_when_the_issue_shows_none() {
     let responder = Responder::start().await;
     responder.reply(200, "[]");
+    responder.reply(200, REPO_REFUSED);
     responder.reply(
         200,
         r#"[{"id":202,"name":"Priority"},{"id":101,"name":"Effort"}]"#,
@@ -829,15 +841,16 @@ async fn a_catalogue_id_is_used_and_kept_when_the_issue_shows_none() {
         summary(&requests),
         [
             format!("GET {VALUES_PATH}"),
+            format!("POST {GRAPHQL_PATH}"),
             format!("GET {ORG_FIELDS_PATH}"),
             format!("POST {VALUES_PATH}"),
             format!("POST {VALUES_PATH}"),
         ]
     );
     assert!(
-        requests[2].body.contains(r#""field_id":101"#),
+        requests[3].body.contains(r#""field_id":101"#),
         "{}",
-        requests[2].body
+        requests[3].body
     );
 }
 
@@ -845,6 +858,7 @@ async fn a_catalogue_id_is_used_and_kept_when_the_issue_shows_none() {
 async fn a_limited_field_lookup_pauses_the_next_field_read() {
     let github = SharedResponder::start().await;
     github.reply(200, "[]");
+    github.reply(200, REPO_REFUSED);
     script_limit(&github, "600");
     github.reply(200, VALUES);
     let tracker = shared_tracker(&github);
@@ -861,6 +875,7 @@ async fn a_limited_field_lookup_pauses_the_next_field_read() {
         sent(&github),
         [
             format!("GET {VALUES_PATH}"),
+            format!("POST {GRAPHQL_PATH}"),
             format!("GET {ORG_FIELDS_PATH}")
         ]
     );

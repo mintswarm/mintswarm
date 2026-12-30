@@ -19,12 +19,19 @@
 //! levels deep; a directory that goes deeper, or a truncated answer in this walk, is refused as
 //! [`RepoReadError::TooLarge`], so a listing is never cut short.
 //!
+//! The history reads of [`history`] list what the accepted-state recompute walks: a branch head
+//! that tells a missing branch apart, one commit's parents, tree and changed paths, whether a
+//! commit changes the CODEOWNERS file, and a comparison's status, merge base and commits.
+//!
 //! The same reads are a changes bundle's
 //! [`ObjectSource`](mintswarm_domain::bundle::ObjectSource): a commit's tree id from
 //! `git/commits`, and a tree's raw bytes rebuilt from the entries of `git/trees`, refused unless
 //! they hash to the tree's id.
 
+mod history;
 mod objects;
+
+pub use history::{CommitChange, CommitRange, RangeCommit};
 
 use std::future::Future;
 
@@ -239,26 +246,25 @@ impl GitHubRepoReads<'_> {
     }
 
     async fn head(&self, branch: &BranchName) -> Result<RevId, RepoReadError> {
+        let body = self
+            .reads
+            .get(self.token, &self.branch_path(branch)?)
+            .await
+            .map_err(head_error)?;
+        head_sha(&body)
+    }
+
+    /// The path of `branch`'s branch read, or [`RepoReadError::InvalidBranch`] for a name that
+    /// is not valid.
+    fn branch_path(&self, branch: &BranchName) -> Result<String, RepoReadError> {
         if !BranchName::is_valid(&branch.0) {
             return Err(RepoReadError::InvalidBranch);
         }
-        let branch_path = format!(
+        Ok(format!(
             "{}/branches/{}",
             self.reads.repo_path(),
             encode_segments(&branch.0)
-        );
-        let body = self
-            .reads
-            .get(self.token, &branch_path)
-            .await
-            .map_err(head_error)?;
-        let sha = body
-            .get("commit")
-            .and_then(|commit| commit.get("sha"))
-            .and_then(Value::as_str)
-            .filter(|sha| is_commit_id(sha))
-            .ok_or(RepoReadError::Unexpected)?;
-        Ok(RevId(sha.to_owned()))
+        ))
     }
 
     async fn default_name(&self) -> Result<BranchName, RepoReadError> {
@@ -313,6 +319,16 @@ impl RepoReads for GitHubRepoReads<'_> {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, RepoReadError>> + Send {
         self.file(rev, path)
     }
+}
+
+/// The head commit a branch read's answer `body` names.
+fn head_sha(body: &Value) -> Result<RevId, RepoReadError> {
+    body.get("commit")
+        .and_then(|commit| commit.get("sha"))
+        .and_then(Value::as_str)
+        .filter(|sha| is_commit_id(sha))
+        .map(|sha| RevId(sha.to_owned()))
+        .ok_or(RepoReadError::Unexpected)
 }
 
 /// How many levels of a directory are walked when its recursive listing is truncated.

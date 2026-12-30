@@ -3,12 +3,16 @@
 //! `listen`, and the API listener `serve::host` serves with the session cookie. It covers the
 //! start route's `return_to` refusals and its authorise redirect on a non-default public origin,
 //! every refused callback changing no session, a successful callback with its cookies, its
-//! redirect to the stored `return_to` and the GitHub link it writes, the CSRF header on a
+//! redirect to the stored `return_to` and the GitHub link it writes, a fresh sign-in returning
+//! to its stored path with the session cookie kept and the window open, the CSRF header on a
 //! cookie-carrying write, the `AuthService` RPCs reachable over HTTP, `GetLink` and `Unlink`
-//! over HTTP, `ListProviders` naming the provider's kind in HTTP JSON, a scan of every response
-//! for the session token and the user tokens, the web device fallback with its credentialed
+//! over HTTP, `BeginHostConfirm` over HTTP binding its code to the calling session,
+//! `ListProviders` naming the provider's kind in HTTP JSON, a scan of every response for the
+//! session token and the user tokens, the web device fallback with its credentialed
 //! CORS, a refused foreign origin, the insecure-origin refusal and the `503` before the API
-//! services resolve. No real credential or network is used.
+//! services resolve, and the oidc routes: their callback refusing each pre-session case as the
+//! github callback does, and a sign-in through a fake issuer. No real credential or network is
+//! used.
 
 #![cfg(feature = "pg-tests")]
 
@@ -19,16 +23,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_config::{PlaneConfig, Trust, load_plane_config};
-use mintswarm_core::auth_service::GitHubLinks;
 use mintswarm_core::auth_service::web::CookieNames;
+use mintswarm_core::auth_service::{
+    AuthServiceImpl, GitHubLinks, IssuerHttp, OidcLogin, system_clock,
+};
 use mintswarm_core::ext::PgSecretStore;
 use mintswarm_core::intake::KeeperFilers;
 use mintswarm_core::migrations;
 use mintswarm_core::plane;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::testing::oidc_issuer::{CLIENT_ID, ClientAuth, FakeIssuer, TokenSpec};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::watch::{MemoryWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders};
+use mintswarm_domain::auth::TokenHash;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
@@ -73,6 +81,8 @@ struct World {
     _db: TestDatabase,
     admin: Client,
     github: Responder,
+    /// The oidc provider `sso`'s issuer, when the world serves one.
+    issuer: Option<FakeIssuer>,
     /// The edge's listener, standing in for `listen`.
     edge: SocketAddr,
     /// The API listener.
@@ -83,11 +93,17 @@ struct World {
 }
 
 /// The settings of a plane on `origin`, serving one github provider admitting `octocat`, with
-/// GitHub on `github`.
-fn config(origin: &str, github: &str) -> PlaneConfig {
+/// GitHub on `github`, and with an oidc provider `sso` of `issuer` admitting the group `staff`
+/// as a public client when `issuer` holds.
+fn config(origin: &str, github: &str, issuer: Option<&str>) -> PlaneConfig {
+    let oidc = issuer.map_or_else(String::new, |issuer| {
+        format!(
+            "  sso:\n    kind: oidc\n    issuer: {issuer}\n    client_id: {CLIENT_ID}\n    admission:\n      claims:\n        groups: [staff]\n"
+        )
+    });
     load_plane_config(
         &format!(
-            "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\ninstallation:\n  public_origin: {origin}\nproviders:\n  github:\n    kind: github\n    admission:\n      logins: [octocat]\napps:\n  sign-in:\n    slug: acme\n    id: 103\n    client_id: Iv23liAcme\ngithub:\n  api: {github}\n  web: {github}\n"
+            "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\ninstallation:\n  public_origin: {origin}\nproviders:\n  github:\n    kind: github\n    admission:\n      logins: [octocat]\n{oidc}apps:\n  sign-in:\n    slug: acme\n    id: 103\n    client_id: Iv23liAcme\ngithub:\n  api: {github}\n  web: {github}\n"
         ),
         |_| None,
     )
@@ -102,6 +118,23 @@ async fn queue_on(db: &TestDatabase) -> PgJobQueue {
 
 /// Serves a plane on `origin`, with the sign-in App's client secret when `secret` holds.
 async fn world(origin: &str, secret: bool) -> World {
+    world_on(origin, secret, None).await
+}
+
+/// Serves a plane on `origin` with the sign-in App's client secret, and an oidc provider `sso`
+/// of a fake issuer, which the world holds.
+async fn oidc_world(origin: &str) -> World {
+    world_on(
+        origin,
+        true,
+        Some(FakeIssuer::start(false, ClientAuth::Public)),
+    )
+    .await
+}
+
+/// Serves a plane on `origin`, with the sign-in App's client secret when `secret` holds and an
+/// oidc provider of `issuer` when it holds.
+async fn world_on(origin: &str, secret: bool, issuer: Option<FakeIssuer>) -> World {
     let (db, _) = pg::migrated_database(migrations::embedded())
         .await
         .expect("the test database is migrated");
@@ -112,12 +145,17 @@ async fn world(origin: &str, secret: bool) -> World {
         .expect("the test database accepts connections");
     tokio::spawn(connection);
     let github = Responder::start().await;
-    let config = config(origin, &github.base);
+    let config = config(
+        origin,
+        &github.base,
+        issuer.as_ref().map(FakeIssuer::issuer),
+    );
     let queue = queue_on(&db).await;
     let login = github_login(&config, None)
         .expect("the github login builds")
         .expect("a github provider is served")
         .on(&queue);
+    let pool = queue.pool().clone();
     let mut services = api_services(
         queue,
         ProjectAdmission::default(),
@@ -128,8 +166,17 @@ async fn world(origin: &str, secret: bool) -> World {
             BTreeMap::new(),
         ),
         &config.providers,
-        Some(login),
+        Some(login.clone()),
     );
+    if issuer.is_some() {
+        services.auth = AuthServiceImpl::serving_oidc(
+            pool,
+            &config.providers,
+            Some(login),
+            OidcLogin::new(IssuerHttp::new().expect("the client builds")),
+            system_clock(),
+        );
+    }
     // `serve` reads the client secret from the SecretStore; here the client is built with it.
     let code_client = secret.then(|| {
         Arc::new(
@@ -189,6 +236,7 @@ async fn world(origin: &str, secret: bool) -> World {
         _db: db,
         admin,
         github,
+        issuer,
         edge: edge_addr,
         api,
         names,
@@ -580,6 +628,66 @@ async fn a_successful_callback_sets_the_session_cookie_and_returns_to_the_stored
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_sign_in_returns_to_the_stored_path_keeping_the_session_cookie() {
+    let world = world(ORIGIN, true).await;
+    let (_, token) = world.sign_in().await;
+    let sessions = world.count("sessions").await;
+    let start = world
+        .edge_get(
+            &format!(
+                "/auth/github/start?return_to={}&purpose=fresh_sign_in",
+                encode("/settings/admin")
+            ),
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(start.status, 302, "{start:?}");
+    let cookie = start
+        .cookie(world.names.pre_session)
+        .expect("the pre-session cookie is set");
+    let state = query(start.location(), "state").expect("the redirect carries a state");
+    world.github.reply(200, user_token::REFRESHED_TOKEN);
+    world.github.reply(200, user_token::USER);
+    let reply = world
+        .edge_get(
+            &format!(
+                "/auth/github/callback?code=the-code&state={}",
+                encode(&state)
+            ),
+            &[world.pre_cookie(&cookie)],
+        )
+        .await;
+    assert_eq!(reply.status, 302, "{reply:?}");
+    assert_eq!(
+        reply.location(),
+        "https://plane.example.test:8443/settings/admin"
+    );
+    let cleared = reply
+        .set_cookie(world.names.pre_session)
+        .expect("the pre-session cookie is cleared");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(
+        reply.set_cookie(world.names.session).is_none(),
+        "no session cookie is set: {reply:?}"
+    );
+    let current = world
+        .api_call(
+            Method::GET,
+            "/v1/auth/session",
+            &[world.session_cookie(&token)],
+        )
+        .await;
+    assert_eq!(current.status, 200, "{current:?}");
+    assert_eq!(
+        current.json()["session"]["adminWindow"]["open"],
+        true,
+        "{current:?}"
+    );
+    assert_eq!(world.count("sessions").await, sessions, "no session opens");
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_link_is_read_and_deleted_over_http() {
     let world = world(ORIGIN, true).await;
     let (_, token) = world.sign_in().await;
@@ -755,10 +863,13 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
         operations,
         [
             "DELETE /v1/auth/link",
+            "GET /v1/auth/accepted-state",
             "GET /v1/auth/link",
             "GET /v1/auth/providers",
             "GET /v1/auth/session",
             "GET /v1/auth/sessions",
+            "POST /v1/auth/accepted-state/accept",
+            "POST /v1/auth/host-confirmations",
             "POST /v1/auth/sessions/{session_id}/revoke",
         ]
     );
@@ -770,6 +881,9 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
         "BeginLink",
         "PollDeviceLink",
         "CompleteLink",
+        "BeginFreshSignIn",
+        "PollFreshSignIn",
+        "CompleteFreshSignIn",
     ] {
         let reply = world
             .api_call(
@@ -780,6 +894,61 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
             .await;
         assert_eq!(reply.status, 404, "{rpc}: {reply:?}");
     }
+    // The administration routes are served, and answer `UNIMPLEMENTED` as 501 until built.
+    for (method, path) in [
+        (Method::GET, "/v1/auth/accepted-state?repository=o%2Fr"),
+        (Method::POST, "/v1/auth/accepted-state/accept"),
+    ] {
+        let reply = world
+            .api_call(method, path, &[(CSRF, "1".to_owned())])
+            .await;
+        assert_eq!(reply.status, 501, "{path}: {reply:?}");
+    }
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn begin_host_confirm_over_http_binds_the_calling_session() {
+    let world = world(ORIGIN, true).await;
+    let (_, token) = world.sign_in().await;
+    let headers = [world.session_cookie(&token), (CSRF, "1".to_owned())];
+    let url = format!("http://{}/v1/auth/host-confirmations", world.api);
+    let issued = send(
+        Method::POST,
+        url.clone(),
+        &headers,
+        Some(r#"{"purpose":"ACTION_KIND_PLANE_SETTINGS"}"#),
+    )
+    .await;
+    assert_eq!(issued.status, 200, "{issued:?}");
+    let answer = issued.json();
+    let code = answer["code"].as_str().expect("the answer holds the code");
+    assert!(answer["expiresAt"].is_string(), "{issued:?}");
+    assert_eq!(world.count("host_confirmations").await, 1);
+    let row = world
+        .admin
+        .query_one(
+            "SELECT c.code_hash, c.session, s.id FROM mintswarm.host_confirmations c, \
+             mintswarm.sessions s WHERE s.token_hash = $1::bytea",
+            &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+        )
+        .await
+        .expect("the code and the signed-in session are read");
+    assert_eq!(
+        row.get::<_, Vec<u8>>(0),
+        TokenHash::of(code.as_bytes()).0.to_vec()
+    );
+    assert_eq!(row.get::<_, String>(1), row.get::<_, String>(2));
+
+    let refused = send(
+        Method::POST,
+        url,
+        &headers,
+        Some(r#"{"purpose":"ACTION_KIND_BRANCH_PROTECTION"}"#),
+    )
+    .await;
+    assert_eq!(refused.status, 400, "{refused:?}");
+    assert_eq!(world.count("host_confirmations").await, 1);
     world.stop().await;
 }
 
@@ -1049,4 +1218,284 @@ async fn the_edge_answers_503_until_the_api_services_resolve() {
     )
     .await;
     assert_eq!(reply.status, 503, "{reply:?}");
+}
+
+/// One callback case: the query and headers sent to the github callback, then to the oidc one.
+type RouteCase = (
+    String,
+    Vec<(&'static str, String)>,
+    String,
+    Vec<(&'static str, String)>,
+);
+
+/// A pre-session row the callback tests write as they need it.
+struct PreRow<'a> {
+    cookie: &'a str,
+    purpose: &'a str,
+    provider: &'a str,
+    state: &'a str,
+    /// How long before now it was created.
+    age_secs: i64,
+    used: bool,
+    redirect_uri: Option<&'a str>,
+}
+
+impl PreRow<'_> {
+    /// A live, unused browser `login` pre-session of `provider` with `state`.
+    fn live<'a>(cookie: &'a str, provider: &'a str, state: &'a str) -> PreRow<'a> {
+        PreRow {
+            cookie,
+            purpose: "login",
+            provider,
+            state,
+            age_secs: 0,
+            used: false,
+            redirect_uri: None,
+        }
+    }
+}
+
+impl World {
+    async fn insert_pre(&self, row: &PreRow<'_>) {
+        use sha2::Digest as _;
+        let hash = sha2::Sha256::digest(row.cookie.as_bytes()).to_vec();
+        self.admin
+            .execute(
+                "INSERT INTO mintswarm.pre_sessions (cookie_hash, purpose, state, pkce_verifier, \
+                 nonce, return_to, created_at, used_at, provider, redirect_uri) \
+                 VALUES ($1, $2, $3, 'a-verifier', 'a-nonce', '/items/1', \
+                 now() - make_interval(secs => $4::bigint), \
+                 CASE WHEN $5 THEN now() END, $6, $7)",
+                &[
+                    &hash,
+                    &row.purpose,
+                    &row.state,
+                    &row.age_secs,
+                    &row.used,
+                    &row.provider,
+                    &row.redirect_uri,
+                ],
+            )
+            .await
+            .expect("the pre-session is written");
+    }
+
+    async fn unused_pre_sessions(&self) -> i64 {
+        self.admin
+            .query_one(
+                "SELECT count(*) FROM mintswarm.pre_sessions WHERE used_at IS NULL",
+                &[],
+            )
+            .await
+            .expect("counts")
+            .get(0)
+    }
+
+    fn issuer(&self) -> &FakeIssuer {
+        self.issuer
+            .as_ref()
+            .expect("the world serves an oidc provider")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_oidc_callback_refuses_what_the_github_callback_refuses() {
+    let world = oidc_world(ORIGIN).await;
+    for row in [
+        PreRow::live("live-github", "github", "github-state"),
+        PreRow::live("live-oidc", "sso", "oidc-state"),
+        PreRow {
+            used: true,
+            ..PreRow::live("used", "github", "used-state")
+        },
+        PreRow {
+            age_secs: 700,
+            ..PreRow::live("expired", "github", "expired-state")
+        },
+        PreRow {
+            purpose: "device_fallback",
+            ..PreRow::live("fallback", "github", "fallback-state")
+        },
+        PreRow {
+            redirect_uri: Some("http://127.0.0.1:49152/callback"),
+            ..PreRow::live("loopback", "sso", "loopback-state")
+        },
+    ] {
+        world.insert_pre(&row).await;
+    }
+    let unused = world.unused_pre_sessions().await;
+    let doubled = (
+        "cookie",
+        format!(
+            "{name}=live-github; {name}=live-github",
+            name = world.names.pre_session
+        ),
+    );
+    // Each case: its query and headers for each route; the github route's first.
+    let same = |query: &str, headers: Vec<(&'static str, String)>| {
+        (query.to_owned(), headers.clone(), query.to_owned(), headers)
+    };
+    let cases: Vec<(&str, RouteCase)> = vec![
+        ("no cookie", same("code=c&state=github-state", vec![])),
+        (
+            "a cookie sent twice",
+            same("code=c&state=github-state", vec![doubled]),
+        ),
+        (
+            "an unknown cookie",
+            same(
+                "code=c&state=github-state",
+                vec![world.pre_cookie("a-foreign-cookie")],
+            ),
+        ),
+        (
+            "a used pre-session",
+            same("code=c&state=used-state", vec![world.pre_cookie("used")]),
+        ),
+        (
+            "an expired pre-session",
+            same(
+                "code=c&state=expired-state",
+                vec![world.pre_cookie("expired")],
+            ),
+        ),
+        (
+            "a device-fallback pre-session",
+            same(
+                "code=c&state=fallback-state",
+                vec![world.pre_cookie("fallback")],
+            ),
+        ),
+        (
+            "a missing state",
+            (
+                "code=c".to_owned(),
+                vec![world.pre_cookie("live-github")],
+                "code=c".to_owned(),
+                vec![world.pre_cookie("live-oidc")],
+            ),
+        ),
+        (
+            "a different state",
+            (
+                "code=c&state=other".to_owned(),
+                vec![world.pre_cookie("live-github")],
+                "code=c&state=other".to_owned(),
+                vec![world.pre_cookie("live-oidc")],
+            ),
+        ),
+        (
+            "a loopback pre-session",
+            same(
+                "code=c&state=loopback-state",
+                vec![world.pre_cookie("loopback")],
+            ),
+        ),
+        (
+            "a pre-session of the other route's kind",
+            (
+                "code=c&state=oidc-state".to_owned(),
+                vec![world.pre_cookie("live-oidc")],
+                "code=c&state=github-state".to_owned(),
+                vec![world.pre_cookie("live-github")],
+            ),
+        ),
+    ];
+    for (case, (github_query, github_headers, oidc_query, oidc_headers)) in cases {
+        let github = world
+            .edge_get(
+                &format!("/auth/github/callback?{github_query}"),
+                &github_headers,
+            )
+            .await;
+        let oidc = world
+            .edge_get(&format!("/auth/oidc/callback?{oidc_query}"), &oidc_headers)
+            .await;
+        assert!(github.status >= 400, "{case}: {github:?}");
+        assert_eq!(github.status, oidc.status, "{case}: {github:?} {oidc:?}");
+        assert!(!github.reason().is_empty(), "{case}: {github:?}");
+        assert_eq!(
+            github.reason(),
+            oidc.reason(),
+            "{case}: {github:?} {oidc:?}"
+        );
+        for reply in [&github, &oidc] {
+            assert!(
+                reply.set_cookie(world.names.session).is_none(),
+                "{case}: {reply:?}"
+            );
+        }
+        assert_eq!(world.count("sessions").await, 0, "{case}");
+        assert_eq!(world.unused_pre_sessions().await, unused, "{case}");
+    }
+    assert_eq!(world.token_requests(), 0);
+    assert_eq!(world.issuer().token_requests(), 0);
+    world.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oidc_callback_signs_in() {
+    let world = oidc_world(ORIGIN).await;
+    world.issuer().set_token(TokenSpec::of(
+        "alice",
+        serde_json::json!({"groups": ["staff"], "name": "Alice"}),
+    ));
+    let started = world
+        .edge_get(
+            &format!(
+                "/auth/oidc/start?provider=sso&return_to={}",
+                encode("/items/1")
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(started.status, 302, "{started:?}");
+    assert!(
+        started.location().starts_with(world.issuer().issuer()),
+        "{started:?}"
+    );
+    assert_eq!(
+        query(started.location(), "redirect_uri").as_deref(),
+        Some("https://plane.example.test:8443/auth/oidc/callback")
+    );
+    let cookie = started
+        .cookie(world.names.pre_session)
+        .expect("the pre-session cookie is set");
+    // The browser at the issuer: its authorise endpoint redirects back with the code.
+    let authorised = send(Method::GET, started.location().to_owned(), &[], None).await;
+    assert_eq!(authorised.status, 302, "{authorised:?}");
+    let code = query(authorised.location(), "code").expect("a code");
+    let state = query(authorised.location(), "state").expect("a state");
+    let reply = world
+        .edge_get(
+            &format!(
+                "/auth/oidc/callback?code={}&state={}&return_to={}",
+                encode(&code),
+                encode(&state),
+                encode("//evil.example")
+            ),
+            &[world.pre_cookie(&cookie)],
+        )
+        .await;
+    assert_eq!(reply.status, 302, "{reply:?}");
+    assert_eq!(reply.location(), "https://plane.example.test:8443/items/1");
+    let cleared = reply
+        .set_cookie(world.names.pre_session)
+        .expect("the pre-session cookie is cleared");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    let session = reply
+        .set_cookie("__Host-mintswarm_session")
+        .expect("the host-prefixed session cookie on an https origin");
+    for attribute in ["Path=/;", "HttpOnly", "Secure", "SameSite=Lax"] {
+        assert!(session.contains(attribute), "{session}");
+    }
+    assert!(reply.cookie(world.names.session).is_some(), "{reply:?}");
+    assert_eq!(world.count("sessions").await, 1);
+    assert_eq!(
+        world.count("github_links").await,
+        0,
+        "an oidc login links nothing"
+    );
+    assert_eq!(world.unused_pre_sessions().await, 0);
+    world.stop().await;
 }

@@ -8,7 +8,16 @@
 //! - `GET /auth/github/callback` completes GitHub's redirect: `302` to the public origin followed
 //!   by the stored `return_to`, never a value from the callback, clearing the pre-session cookie
 //!   and setting the session cookie. A `purpose=link` flow's callback links the signed-in
-//!   identity and sets no session cookie: it only clears the pre-session cookie.
+//!   identity and sets no session cookie: it only clears the pre-session cookie. So does a
+//!   `purpose=fresh_sign_in` flow's, which opens the signed-in session's admin window and keeps
+//!   its session cookie.
+//! - `GET /auth/oidc/start?return_to=&provider=` starts an oidc provider's browser sign-in: `302`
+//!   to the issuer's authorise URL, setting the pre-session cookie. It takes only the `login`
+//!   purpose.
+//! - `GET /auth/oidc/callback` completes the issuer's redirect as `/auth/github/callback` completes
+//!   GitHub's: the same pre-session cookie check, which both callbacks share, then the session
+//!   cookie and a `302` to the stored `return_to`. A pre-session sent to the callback of another
+//!   kind's route, or one a loopback login holds, is refused and stays unused.
 //! - `POST /auth/github/device/poll` polls the web device fallback: `{"state":"pending",…}` with
 //!   the user code, or `{"state":"signed_in"}`, setting the session cookie.
 //! - `POST /auth/logout` revokes the session cookie's session and clears the cookie.
@@ -49,6 +58,10 @@ use tonic::Code;
 pub const START_PATH: &str = "/auth/github/start";
 /// The callback route.
 pub const CALLBACK_PATH: &str = mintswarm_core::auth_service::web::CALLBACK_PATH;
+/// The oidc start route.
+pub const OIDC_START_PATH: &str = "/auth/oidc/start";
+/// The oidc callback route.
+pub const OIDC_CALLBACK_PATH: &str = mintswarm_core::auth_service::web::OIDC_CALLBACK_PATH;
 /// The web device fallback's poll route.
 pub const DEVICE_POLL_PATH: &str = "/auth/github/device/poll";
 /// The logout route.
@@ -130,6 +143,8 @@ pub fn router(edge: Edge) -> Router {
     Router::new()
         .route(START_PATH, get(start))
         .route(CALLBACK_PATH, get(callback))
+        .route(OIDC_START_PATH, get(start_oidc))
+        .route(OIDC_CALLBACK_PATH, get(oidc_callback))
         .route(DEVICE_POLL_PATH, post(device_poll).options(preflight))
         .route(LOGOUT_PATH, post(logout).options(preflight))
         .with_state(edge)
@@ -156,6 +171,24 @@ async fn start(
     query: Result<Query<StartQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
+    started(&edge, query, &headers, false).await
+}
+
+async fn start_oidc(
+    State(edge): State<Edge>,
+    query: Result<Query<StartQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    started(&edge, query, &headers, true).await
+}
+
+/// Starts a browser flow, through an oidc provider when `oidc` holds and a github one otherwise.
+async fn started(
+    edge: &Edge,
+    query: Result<Query<StartQuery>, QueryRejection>,
+    headers: &HeaderMap,
+    oidc: bool,
+) -> Response {
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejected) => return refusal(&query_refused(&rejected)),
@@ -164,14 +197,17 @@ async fn start(
         Ok(web) => web,
         Err(refused) => return refusal(&refused),
     };
-    let started = web
-        .start(StartRequest {
-            return_to: query.return_to.as_deref(),
-            provider: query.provider.as_deref(),
-            purpose: query.purpose.as_deref(),
-            session: only_cookie(&headers, edge.names.session),
-        })
-        .await;
+    let request = StartRequest {
+        return_to: query.return_to.as_deref(),
+        provider: query.provider.as_deref(),
+        purpose: query.purpose.as_deref(),
+        session: only_cookie(headers, edge.names.session),
+    };
+    let started = if oidc {
+        web.start_oidc(request).await
+    } else {
+        web.start(request).await
+    };
     match started {
         Ok(started) => {
             let mut response = match redirect(&started.location) {
@@ -218,12 +254,46 @@ async fn callback(
             signed_in(&mut response, &edge.names, &signed);
             response
         }
-        Ok(CallbackOutcome::Linked { location }) => {
+        Ok(CallbackOutcome::Linked { location } | CallbackOutcome::WindowOpened { location }) => {
             let mut response = match redirect(&location) {
                 Ok(response) => response,
                 Err(refused) => return refusal(&refused),
             };
             set_cookie(&mut response, &cleared(edge.names.pre_session));
+            response
+        }
+        Err(refused) => refusal(&refused),
+    }
+}
+
+async fn oidc_callback(
+    State(edge): State<Edge>,
+    query: Result<Query<CallbackQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejected) => return refusal(&query_refused(&rejected)),
+    };
+    let web = match edge.web() {
+        Ok(web) => web,
+        Err(refused) => return refusal(&refused),
+    };
+    let signed = web
+        .oidc_callback(CallbackRequest {
+            pre_session: only_cookie(&headers, edge.names.pre_session),
+            state: query.state.as_deref(),
+            code: query.code.as_deref(),
+            error: query.error.as_deref(),
+        })
+        .await;
+    match signed {
+        Ok(signed) => {
+            let mut response = match redirect(&signed.location) {
+                Ok(response) => response,
+                Err(refused) => return refusal(&refused),
+            };
+            signed_in(&mut response, &edge.names, &signed);
             response
         }
         Err(refused) => refusal(&refused),

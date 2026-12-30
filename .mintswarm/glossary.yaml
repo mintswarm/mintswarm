@@ -1800,10 +1800,10 @@ terms:
   - term: "API listener"
     definition: >-
       The one address of mintswarm-server serve, set by --api-listen and 127.0.0.1:8788 by
-      default, that answers the Control API and mintswarm.watch.v1 over gRPC, and the Control
-      API and the watch's Subscribe over HTTP JSON.
+      default, that answers the Control API, mintswarm.watch.v1 and the fact feed's FactsService
+      over gRPC, and the Control API, the watch's Subscribe and FactsService over HTTP JSON.
     kind: "project"
-    see: ["Control API", "transcoding"]
+    see: ["Control API", "transcoding", "fact feed"]
     refs: ["https://github.com/mintswarm/mintswarm/issues/578", "docs/architecture/control-api.md#transport"]
     replaces: ["watch listener"]
 
@@ -3075,7 +3075,7 @@ terms:
       A watch event that reflects a write the plane made, and names that write's action id in
       its action reference.
     kind: "project"
-    see: ["action record", "Control API"]
+    see: ["user action record", "Control API"]
     refs: ["docs/architecture/control-api.md#the-watch-stream"]
     symbols: ["ActionRef"]
 
@@ -3548,18 +3548,20 @@ terms:
   - term: "login provider"
     aliases: ["provider definition"]
     definition: >-
-      A way of signing in to the control plane that mintswarm.yaml defines under providers, such
-      as github or token, with its admission rule and session limits.
+      A way of signing in to the control plane, such as github, oidc or token, with its
+      admission rule and session limits, defined under providers in mintswarm.yaml or in the
+      installation document.
     kind: "project"
-    see: ["login admission", "session limits", "bootstrap operator"]
+    see: ["login admission", "session limits", "bootstrap operator", "installation document"]
     refs: ["docs/architecture/authentication.md"]
 
   - term: "login admission"
     definition: >-
-      A github login provider's rule for who may sign in through it: membership of listed
-      organisations, a login list, or a role of write or higher on a served repository.
+      A login provider's rule for who may sign in through it: for github, membership of listed
+      organisations, a login list, or a role of write or higher on a served repository; for
+      oidc, its claim rule.
     kind: "project"
-    see: ["login provider"]
+    see: ["login provider", "claim rule"]
     not: ["admission"]
     refs: ["docs/architecture/authentication.md"]
 
@@ -3572,6 +3574,7 @@ terms:
     refs: ["docs/architecture/authentication.md"]
 
   - term: "config repository"
+    aliases: ["home repository"]
     definition: >-
       The served repository whose mintswarm config owners administer the plane,
       installation.config_repository in mintswarm.yaml; it defaults to the one served repository
@@ -3716,10 +3719,11 @@ terms:
 
   - term: "pre-session"
     definition: >-
-      The server-side state of one browser sign-in, link or fresh sign-in flow, keyed by the
-      hash of its cookie, single-use and short-lived.
+      The server-side state of one sign-in, link or fresh sign-in flow, keyed by the hash of a
+      random secret (its cookie, a device link's handle or a loopback redirect's state),
+      single-use and short-lived.
     kind: "project"
-    see: ["mintswarm session"]
+    see: ["mintswarm session", "loopback redirect"]
     refs: ["crates/domain/src/auth.rs"]
     symbols: ["PreSession"]
 
@@ -3734,9 +3738,10 @@ terms:
 
   - term: "accepted state"
     definition: >-
-      The accepted ownership state of a repository's default or settings branch, made of the
-      accepted commit, how it was first accepted, the ownership policy it moved under, and the
-      first commit that did not count.
+      The accepted ownership state of a project's default branch or of its separate settings
+      location, one accepted_states row each, made of the accepted commit, how it was first
+      accepted, the ownership policy it moved under, and the first commit that did not count; a
+      settings location on the default branch uses the default branch's state.
     kind: "project"
     see: ["config repository"]
     refs: ["crates/domain/src/auth.rs"]
@@ -3745,8 +3750,8 @@ terms:
   - term: "user action record"
     definition: >-
       The plane's audit and correlation row for one GitHub write it makes as a person through
-      their GitHub link, with the identity, session, GitHub user, action kind, target, outcome
-      and the matched webhook echo.
+      their GitHub link, with the identity, session, project, GitHub user, action kind, target,
+      value, outcome and the matched webhook echo.
     kind: "project"
     see: ["GitHub link"]
     not: ["action record"]
@@ -4450,8 +4455,8 @@ terms:
     definition: >-
       What a project's admission is judged by: its intake trust, the issue kinds of each
       tracking tracker's mapping, its de-admission grace, state and short-title locations and
-      component label pattern, read at its settings commit, and its component names, read at its
-      definitions commit.
+      component label template and per-name labels, read at its settings commit, and its
+      component names, read at its definitions commit.
     kind: "project"
     see: ["admission", "intake trust", "settings-only read", "definitions-only read"]
     refs: ["crates/core/src/watch/trust.rs"]
@@ -4693,3 +4698,314 @@ terms:
     kind: "project"
     see: ["decision", "standing", "superseded", "revoked"]
     refs: ["crates/domain/src/corpus/document.rs"]
+
+  - term: "manifest flow"
+    aliases: ["App manifest flow"]
+    definition: >-
+      GitHub's way of creating a GitHub App from a JSON manifest of its name, URLs, permissions
+      and events. A browser posts the manifest to GitHub, a person confirms the App, and GitHub
+      redirects with a one-use code that converts within an hour into the App's id, private key,
+      client secret and webhook secret.
+    kind: "domain"
+    see: ["envoy", "SecretStore"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "webhook secret"
+    definition: >-
+      The secret that signs a GitHub App's webhook deliveries, as the HMAC-SHA256 in the
+      X-Hub-Signature-256 header, which the control plane's receiver checks each delivery
+      against.
+    kind: "domain"
+    see: ["control plane"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "action id"
+    definition: >-
+      The id of the user action record of one write a person makes on GitHub through the plane:
+      the write's response carries it as action_id, and the write's echo names it in its action
+      reference.
+    kind: "project"
+    see: ["user action record", "echo"]
+    refs: ["docs/architecture/control-api.md#rules"]
+
+  - term: "action reference"
+    definition: >-
+      The part of a watch event that names the plane action the event echoes, by its action id;
+      it is unset when the event echoes none.
+    kind: "project"
+    see: ["echo", "action id"]
+    refs: ["api/proto/mintswarm/watch/v1/watch.proto"]
+
+  - term: "sent state"
+    definition: >-
+      How the web UI shows an action a person wrote through the plane, from the write's accepted
+      response until a watch event whose action reference names the response's action id
+      arrives.
+    kind: "project"
+    see: ["action id", "echo"]
+    refs: ["docs/architecture/authentication.md#availability", "docs/architecture/control-api.md#rules"]
+
+  - term: "claim rule"
+    definition: >-
+      An oidc login provider's login admission: a mapping of ID token claims to accepted values,
+      any one of which admits, checked at each login.
+    kind: "project"
+    see: ["login admission", "ID token"]
+    not: ["claim"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "ID token"
+    definition: >-
+      The signed JSON Web Token an OpenID Connect issuer returns beside the access token, which
+      states the person's subject, the issuer, the audience, the nonce of the request and other
+      claims.
+    kind: "domain"
+    see: ["claim rule"]
+    refs: ["https://openid.net/specs/openid-connect-core-1_0.html#IDToken"]
+
+  - term: "loopback redirect"
+    definition: >-
+      A redirect sign-in of a native client in which the browser returns the authorisation code
+      to a listener the client opened on 127.0.0.1; the CLI and the console MCP pass the code to
+      the plane with CompleteLogin.
+    kind: "domain"
+    see: ["device flow", "login provider", "pre-session"]
+    refs: ["https://www.rfc-editor.org/rfc/rfc8252#section-7.3", "docs/architecture/authentication.md#messages"]
+
+  - term: "echo linking"
+    definition: >-
+      Matching a verified webhook delivery to the user action record of the write it reflects,
+      within the delivery's project: by the GitHub object id for created comments, approvals and
+      reviews, or by their still-started record within a time window; by comment, GitHub user
+      and time window for comment edits; and by item, action kind, value, GitHub user and time
+      window for labels and fields. Each record is claimed by one delivery, whose claim sets the
+      record's echo delivery id; every link sets the watch event's action reference.
+    kind: "project"
+    see: ["echo", "user action record"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "admin window"
+    definition: >-
+      The time after a fresh sign-in or a host confirmation during which a session may perform
+      admin-level actions, for one purpose or for every purpose, installation.admin_window in
+      mintswarm.yaml, 2 hours by default, reset by each admin action performed in it; only a
+      window a GitHub fresh sign-in opened holds the admin-level GitHub actions.
+    kind: "project"
+    see: ["bootstrap operator", "fresh sign-in", "host confirmation", "admin window opener"]
+    refs: ["crates/domain/src/auth/rules.rs", "docs/architecture/authentication.md#sessions-and-the-session-check"]
+    symbols: ["DEFAULT_ADMIN_WINDOW", "AdminPurpose"]
+
+  - term: "fresh sign-in"
+    definition: >-
+      A new authorisation by the same account, with the session's provider or its GitHub link,
+      that opens the calling session's admin window without creating a session.
+    kind: "project"
+    see: ["admin window", "GitHub link", "login provider"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "plane administration action"
+    definition: >-
+      An action on the plane's own records that only its administrators may perform: accepting
+      owners, runner registration tokens, static login tokens, revoking another person's
+      session, and the other settings that are plane records.
+    kind: "project"
+    see: ["bootstrap operator", "config repository", "admin window"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "ownership policy"
+    definition: >-
+      The installation's rule for which changes move an accepted state forward,
+      installation.ownership in mintswarm.yaml: changes, github or reviewed, and under reviewed
+      bypass_by_owner, with any branch rules the operator stated; the host operator sets it with
+      mintswarm-server setup ownership.
+    kind: "project"
+    see: ["accepted state", "config repository"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["AcceptancePolicy", "OwnershipChanges", "OwnershipSettings"]
+
+  - term: "config owner"
+    definition: >-
+      An individual login with write access that the CODEOWNERS rule for the mintswarm config's
+      path names at an accepted state: .mintswarm/config.yaml on the default branch and
+      installation.yaml at the settings location.
+    kind: "project"
+    see: ["accepted state", "config repository"]
+    refs: ["crates/core/src/availability/ownership.rs"]
+
+  - term: "installation document"
+    definition: >-
+      installation.yaml, the project-scoped factory settings document read only at the config
+      repository's settings location, which holds installation-wide settings such as further
+      login providers with their admission rules.
+    kind: "project"
+    see: ["config repository", "login provider", "location"]
+    refs: ["docs/architecture/permissions.md#homes"]
+    symbols: ["InstallationDocument", "InstallationContent", "INSTALLATION_FILE"]
+
+  - term: "home"
+    definition: >-
+      The one document, single file or file tree where a configuration key may be set; a key
+      found anywhere else is refused with an error that names its home.
+    kind: "project"
+    see: ["location"]
+    refs: ["crates/config/src/homes.rs"]
+    symbols: ["HOMES", "DocumentKind"]
+
+  - term: "admin window opener"
+    definition: >-
+      What opened a session's admin window: a GitHub fresh sign-in, an OIDC fresh sign-in or a
+      host confirmation.
+    kind: "project"
+    see: ["admin window", "fresh sign-in", "host confirmation"]
+    refs: ["crates/domain/src/auth.rs"]
+
+  - term: "confirm hook"
+    definition: >-
+      The last step of action availability, which gives confirm in place of act for an
+      admin-level GitHub action whose session's admin window does not hold it.
+    kind: "project"
+    see: ["action availability", "admin window"]
+    refs: ["crates/core/src/availability.rs"]
+    symbols: ["ConfirmHook"]
+
+  - term: "day file"
+    definition: >-
+      One file of the fact journal, named <YYYY-MM-DD>.jsonl by the UTC day of the write,
+      holding that day's journal lines in write order.
+    kind: "project"
+    see: ["fact journal"]
+    refs: ["docs/architecture/metrics.md#the-journal", "crates/proto/src/otlp/journal.rs"]
+
+  - term: "metrics report"
+    definition: >-
+      The figures of a window of facts, grouped by item, stage or week and printed as Markdown,
+      JSON Lines or CSV, built by rules::metrics from the ledger of every fact: printed by tool
+      metrics report from the fact journal and served by FactsService.GetReport from the facts
+      table, byte for byte alike for the same facts.
+    kind: "project"
+    see: ["figure", "metrics ledger", "facts table", "fact journal"]
+    refs: ["docs/architecture/metrics.md#reports", "crates/rules/src/metrics.rs"]
+    symbols: ["Report"]
+
+  - term: "metrics ledger"
+    aliases: ["ledger"]
+    definition: >-
+      The facts of a journal or of the facts table, read in write order and folded by id into
+      one copy of each, from which every figure of a metrics report is derived.
+    kind: "project"
+    see: ["fact", "metrics report"]
+    refs: ["crates/rules/src/metrics/fold.rs"]
+    symbols: ["Ledger"]
+
+  - term: "component label"
+    definition: >-
+      The tracker label that marks an issue or a pull request as touching a component: the exact
+      label tracker.components.labels names for it, else its name in the mapping's label
+      template, with whatever prefix and characters the project's own labels use.
+    kind: "project"
+    see: ["component"]
+    refs: ["docs/architecture/project-trackers.md"]
+    symbols: ["ComponentLabels"]
+
+  - term: "operator check"
+    definition: >-
+      A check of one tracker that an operator runs by hand with their own token through project
+      fields check, comparing each field role's listed options with the tracker mapping and
+      checking the settings location's code-owner protection, the roles each tracker can serve
+      and settings on a fork's work branch.
+    kind: "project"
+    see: ["field role", "tracker mapping"]
+    refs: ["docs/architecture/field-maps.md#clearing", "docs/architecture/project-trackers.md"]
+    symbols: ["check_passed", "pass_check"]
+
+  - term: "field drift"
+    definition: >-
+      A difference between a field role's mapping and the tracker field it names, found by a
+      passive check or an operator check and recorded in the role's field_maps row, which runs
+      the affected scope on the role's default.
+    kind: "project"
+    see: ["field role", "operator check"]
+    not: ["drift check"]
+    refs: ["docs/architecture/field-maps.md#findings-and-fallback"]
+    symbols: ["field_map_drift"]
+
+  - term: "same-account check"
+    definition: >-
+      The check that an authorisation for an identity already linked to GitHub comes from the
+      GitHub user id its link holds, refusing any other account and storing nothing of its token
+      pair.
+    kind: "project"
+    see: ["GitHub link", "fresh sign-in"]
+    refs: ["docs/architecture/authentication.md#the-github-link"]
+
+  - term: "CODEOWNERS change"
+    definition: >-
+      A commit that adds, changes or removes a file at any of the CODEOWNERS paths
+      (.github/CODEOWNERS, CODEOWNERS or docs/CODEOWNERS), including a file that is not the one
+      in force.
+    kind: "project"
+    see: ["accepted state", "ownership policy"]
+    refs: ["crates/domain/src/hosting.rs"]
+
+  - term: "ownership drift"
+    definition: >-
+      The mark an accepted state carries under the reviewed ownership policy once a change on
+      its branch does not count, naming the first such commit; the state stays before that
+      commit.
+    kind: "project"
+    see: ["accepted state", "ownership policy"]
+    not: ["drift check"]
+    refs: ["crates/domain/src/auth.rs"]
+
+  - term: "owner approval"
+    aliases: ["qualifying approval"]
+    definition: >-
+      A review of a merged pull request by a config owner under the accepted state before the
+      change, other than the change's author, submitted before the merge and whose state was
+      APPROVED and not dismissed when the pull request merged, as GitHub reports it.
+    kind: "project"
+    see: ["config owner", "ownership policy"]
+
+  - term: "ownership read"
+    definition: >-
+      A GitHub read the accepted-state recompute depends on: a branch's head and history, the
+      CODEOWNERS file at a commit, or the R20 reads of a commit's pull request, merger and
+      review states at merge.
+    kind: "project"
+    see: ["accepted state", "config owner"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "installation administrator"
+    definition: >-
+      A config owner of the config repository, who may perform every plane administration action
+      on any served repository.
+    kind: "project"
+    see: ["config owner", "config repository", "plane administration action"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "repository administrator"
+    definition: >-
+      A config owner of a served repository other than the config repository, who may perform
+      that repository's plane administration actions but not the installation-wide ones such as
+      revoking any session or static login tokens.
+    kind: "project"
+    see: ["config owner", "installation administrator", "plane administration action"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "bootstrap fallback"
+    definition: >-
+      The state in which no config owner with write access resolves for .mintswarm/config.yaml
+      in the config repository, during which bootstrap operators hold the installation
+      administrators' plane-record actions and the config repository's accept owners.
+    kind: "project"
+    see: ["bootstrap operator", "config owner", "installation administrator"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "admin check"
+    definition: >-
+      The plane's decision on whether a session may perform a plane administration action on a
+      repository, answered as allowed, confirm, refused or unavailable after recomputing the
+      accepted states.
+    kind: "project"
+    see: ["plane administration action", "admin window", "accepted state", "bootstrap fallback"]
+    refs: ["docs/architecture/authentication.md"]

@@ -13,19 +13,26 @@ workspace = true
 # explicitly: no self dev-dependency turns it on, so workspace-wide test and lint runs need no
 # Postgres.
 pg-tests = ["dep:tempfile", "dep:rustix"]
-# Test constructors, such as `ResolvedSources::fixture`, that production code never builds with.
-test-fixtures = []
+# Test constructors, such as `ResolvedSources::fixture`, that production code never builds with,
+# and the fake OpenID Connect issuer in `mintswarm_core::testing::oidc_issuer`, which `axum`
+# serves.
+test-fixtures = ["dep:axum"]
 
 [dependencies]
+axum = { workspace = true, features = ["form", "query"], optional = true }
 base64 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 deadpool-postgres = { workspace = true }
+# The oidc login provider's ID token checks, over the issuer's JWKS.
+jsonwebtoken = { workspace = true }
 mintswarm-config = { path = "../config" }
 mintswarm-domain = { path = "../domain" }
 mintswarm-github = { path = "../github" }
 mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
 prost = { workspace = true }
+# The oidc login provider's client of its issuer: discovery, the JWKS and the token endpoint.
+reqwest = { workspace = true }
 ring = { workspace = true }
 rustix = { workspace = true, features = ["process"], optional = true }
 serde_json = { workspace = true }

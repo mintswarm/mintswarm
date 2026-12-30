@@ -25,9 +25,19 @@
 //! Right after it loads the webhook secret, still before anything connects or binds, `serve`
 //! opens the SecretStore from the settings' `secret_store` with [`PgSecretStore::open`]. A key
 //! that cannot be read, or is not the base64 of 32 bytes, stops it ([`ServeError::SecretStore`]).
+//! The shared webhook secret's variable may be unset only when every role with an `apps` entry
+//! has a `webhook_secret` ([`shared_secret_needed`]). Right after the App keys, `serve` reads the
+//! entry each set `apps.<role>.webhook_secret` names ([`webhook_secrets`]), waiting while the
+//! database cannot be reached; an entry with no version, an empty one or one that cannot be read
+//! stops it ([`ServeError::WebhookSecret`]). Each role path is verified against its App's own
+//! secret, or else the shared one ([`Secrets`]). It never reads `apps.sign-in.private_key`.
 //!
-//! When a github provider is served, it logs [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
-//! at start, beside the webhook warning. Once the API services resolve, it reads
+//! When a github or an oidc provider is configured, it logs
+//! [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
+//! at start, beside the webhook warning ([`web_sign_in_warning`]). Once the API services resolve,
+//! [`oidc_login`] reads each oidc provider's `client_secret` from the store of secrets; a
+//! provider whose entry is missing, empty or unreadable is not served, with one warning line,
+//! and one with no `client_secret` is served as a public client. Once the API services resolve, it reads
 //! `apps.sign-in.client_secret` from the SecretStore for the edge's redirect flow; without one,
 //! or when the read fails, with one warning line, the edge uses the web device fallback. With a
 //! github provider served, the `AuthService` also serves the GitHub link
@@ -43,7 +53,12 @@
 //! `organization` or `team` delivery to the envoy's path: a removal ends the sessions its
 //! organisation admitted, and every change drops the RepoRole entries it names and appends
 //! `availability.role_changed`. The drain ingests each delivery as one of the App its path
-//! names, so neither hook runs for the bee's or the keeper's path.
+//! names, so neither hook runs for the bee's or the keeper's path. With `apps.sign-in` set, its
+//! ingest also awaits the echo linking hook
+//! ([`EchoLinks::hook`](mintswarm_core::echo_links::EchoLinks::hook)), on a pool of its own,
+//! with `apps.sign-in.id`, for each routed delivery on every App path before its append: it
+//! links the delivery to the user action record of the write it echoes, or flags a created
+//! comment via the sign-in App that no record matched.
 //!
 //! Before anything binds, `serve` then reads the App keys with [`read_app_keys`]: the entry
 //! `apps.keeper.private_key` names when there are projects and [`needs_keeper`] holds or
@@ -74,7 +89,9 @@
 //! its location refs ([`location_pushes`]), on an installation event for one of its installations
 //! ([`installation_reruns`]), and after a run whose failures are all transient. Each run's
 //! failures, warnings and per-tracker serves reports become report lines when they change
-//! ([`probe_reports`]), and a verdict line every run. [`spawn_executor`] waits for
+//! ([`probe_reports`]), and a verdict line every run. With the keeper, [`AvailabilitySetup::on`]
+//! starts one accepted-state loop per project, woken by a push to its default branch or its
+//! settings ref ([`AvailabilitySetup::accepted_pushes`]). [`spawn_executor`] waits for
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
 //! which prunes the attempt log, folds the job log's old attempts into summaries, polls GitHub's
 //! status page, runs `reconcile` jobs and completes `replan` jobs, and the instance's assigner
@@ -127,6 +144,11 @@ use mintswarm_config::AppSettings;
 use mintswarm_config::{
     GithubStatusSettings, PlaneConfig, ProviderKind, ProviderSettings, QueueSettings, Trust,
 };
+use mintswarm_core::accepted_states::{
+    AcceptedMarks, AcceptedReport, DefaultNames, KeeperOwnershipReads, OwnershipReads, Placement,
+    PlacementReads, StoredAcceptedStates, accepted_loop, pushes as accepted_pushes,
+};
+use mintswarm_core::admin_window;
 use mintswarm_core::app_keys::{AppKeyError, app_token_client, bot_login, read_app_keys};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
 use mintswarm_core::attention::AttentionService;
@@ -135,14 +157,15 @@ use mintswarm_core::auth_service::repo_roles::{
 };
 use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{
-    AuthServiceImpl, GitHubLinks, GitHubLogin, MembershipChanges, system_clock,
+    AuthServiceImpl, ClientSecret, GitHubLinks, GitHubLogin, IssuerHttp, MembershipChanges,
+    OidcLogin, system_clock,
 };
 use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
 use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
-use mintswarm_core::availability::never_confirm;
-use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners, NoAcceptedState};
+use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
+use mintswarm_core::echo_links::EchoLinks;
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
@@ -153,7 +176,8 @@ use mintswarm_core::executor::reconcile::{Reconcile, ReconcileReads};
 use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::ext::SecretEntry;
-use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _};
+use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _, SecretStoreError};
+use mintswarm_core::facts::{FactsServiceImpl, PgFacts};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
 use mintswarm_core::intake::{IntakeService, KeeperFilers};
@@ -179,12 +203,13 @@ use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
-    AuthorisationRevoked, HandOff, Ingest, IngestError, InstallationChanges, JOB_LOG_TICK,
-    JobLogFollower, JobLogReport, LocationTrustSource, MembershipChanged, Normalised, PgWatchLog,
-    ProjectAdmission, ProjectSenders, Retention, SESSION_RECHECK_INTERVAL, Senders, SettingsMarks,
-    TrustReport, TrustSource, WatchLog, WatchService, appender, follow_head, prune_periodically,
-    settings_push, trust_loop,
+    AuthorisationRevoked, EchoLinks as EchoLinksHook, HandOff, Ingest, IngestError,
+    InstallationChanges, JOB_LOG_TICK, JobLogFollower, JobLogReport, LocationTrustSource,
+    MembershipChanged, Normalised, PgWatchLog, ProjectAdmission, ProjectSenders, Retention,
+    SESSION_RECHECK_INTERVAL, Senders, SettingsMarks, TrustReport, TrustSource, WatchLog,
+    WatchService, appender, follow_head, prune_periodically, settings_push, trust_loop,
 };
+use mintswarm_domain::auth::{AcceptancePolicy, SecretRef};
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
 use mintswarm_domain::project::{AppRole, ProjectRecord};
@@ -201,6 +226,7 @@ use mintswarm_proto::control::v1::attention_service_server::AttentionServiceServ
 use mintswarm_proto::control::v1::control_service_server::ControlServiceServer;
 use mintswarm_proto::control::v1::intake_service_server::IntakeServiceServer;
 use mintswarm_proto::control::v1::observe_service_server::ObserveServiceServer;
+use mintswarm_proto::facts::v1::facts_service_server::FactsServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AffinityGraces, AssignSettings, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
@@ -220,7 +246,8 @@ use crate::state_sync::{
     ResolvedProjectSources, Tables, Tracked, load_projects_after,
 };
 use crate::webhooks::{
-    self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, SecretSource, Writer,
+    self, App, Deliveries, Delivery, DeliveryLog, Limits, Receiver, Secret, SecretSource, Secrets,
+    Writer,
 };
 
 /// How often the host reads the store's head, to see what other instances ingested.
@@ -270,6 +297,10 @@ pub enum ServeError {
     /// The webhook secret could not be loaded.
     #[error(transparent)]
     Secret(webhooks::SecretError),
+    /// An App's own webhook secret, the entry `apps.<role>.webhook_secret` names, could not be
+    /// read.
+    #[error(transparent)]
+    WebhookSecret(WebhookSecretError),
     /// The SecretStore could not be opened: its key cannot be read, or is not the base64 of 32
     /// bytes.
     #[error("the SecretStore cannot be opened from secret_store.key: {}", chain(.0))]
@@ -506,6 +537,17 @@ pub enum Report {
         /// Why, for every event but `loaded`.
         error: Option<String>,
     },
+    /// A project's accepted-state recompute changed nothing, for this reason, and runs again on
+    /// the next push.
+    AcceptedFailing {
+        /// The project's id.
+        project: String,
+        /// The ownership read that is unavailable, such as `branch_head`, or `store` when the
+        /// store failed or kept changing.
+        read: &'static str,
+        /// The error.
+        error: String,
+    },
 }
 
 impl Report {
@@ -705,6 +747,16 @@ struct LockWaitLine {
     at: String,
     job_queue: &'static str,
     wait_ms: u64,
+}
+
+/// An accepted-states line: `accepted_states` is `unavailable` or `failed`.
+#[derive(Serialize)]
+struct AcceptedLine<'a> {
+    at: String,
+    project: &'a str,
+    accepted_states: &'static str,
+    read: &'a str,
+    error: &'a str,
 }
 
 /// A state-sync line.
@@ -944,6 +996,21 @@ impl Report {
                 state_sync: event,
                 error: error.as_deref(),
             }),
+            Self::AcceptedFailing {
+                project,
+                read,
+                error,
+            } => serde_json::to_string(&AcceptedLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                project,
+                accepted_states: if *read == "store" {
+                    "failed"
+                } else {
+                    "unavailable"
+                },
+                read,
+                error,
+            }),
         };
         line.expect("a struct of strings always serialises")
     }
@@ -1114,7 +1181,9 @@ impl Drop for DevelopmentTask {
 /// each stored membership or collaborator delivery to the envoy's path, where `serve` ends the
 /// sessions of a removal and drops RepoRole entries, and the settings-push hook, given each stored
 /// `push` delivery of a project, where `serve` marks the project's trust loop for a re-read when
-/// the push moved its settings location ([`settings_pushes`]).
+/// the push moved its settings location ([`settings_pushes`]), and the echo linking hook,
+/// awaited for each routed delivery before its append, where `serve` links the delivery to the
+/// user action record of the write it echoes ([`EchoLinks::hook`]).
 #[derive(Default)]
 pub struct IngestHooks {
     /// The delivery relay.
@@ -1127,6 +1196,8 @@ pub struct IngestHooks {
     pub membership_changes: Option<MembershipChanged>,
     /// The settings-push hook.
     pub settings_pushes: Option<HandOff>,
+    /// The echo linking hook.
+    pub echo_links: Option<EchoLinksHook>,
 }
 
 /// The host task over a store still opening: it races `open` against the queue's close. When
@@ -1206,12 +1277,13 @@ pub async fn host<S: WatchLog + 'static>(
         authorisation_revoked: None,
         membership_changes: None,
         settings_pushes: None,
+        echo_links: None,
     };
     host_hooked(store, senders, deliveries, api, retention, hooks, report).await
 }
 
-/// [`host`] with `hooks`: the relay, the installation, revocation and membership hooks its
-/// ingest awaits, and the settings-push hook.
+/// [`host`] with `hooks`: the relay, the installation, revocation, membership and echo linking
+/// hooks its ingest awaits, and the settings-push hook.
 async fn host_hooked<S: WatchLog + 'static>(
     store: Arc<S>,
     senders: ProjectSenders,
@@ -1227,6 +1299,7 @@ async fn host_hooked<S: WatchLog + 'static>(
         authorisation_revoked,
         membership_changes,
         settings_pushes,
+        echo_links,
     } = hooks;
     let hand_off = relay.as_ref().map(DeliveryRelay::hand_off);
     let report = Arc::new(marking(report, relay));
@@ -1270,6 +1343,9 @@ async fn host_hooked<S: WatchLog + 'static>(
     }
     if let Some(hook) = settings_pushes {
         ingest = ingest.with_settings_pushes(hook);
+    }
+    if let Some(hook) = echo_links {
+        ingest = ingest.with_echo_links(hook);
     }
     let result = drain(
         &ingest,
@@ -1321,8 +1397,8 @@ pub fn observe_service(queue: PgJobQueue, admission: ProjectAdmission, git: GitH
     .with_liveness(Timings::default().lease)
 }
 
-/// The Control API's services and the `mintswarm.auth.v1.AuthService` the API listener serves
-/// beside the watch.
+/// The Control API's services, the `mintswarm.auth.v1.AuthService` and the fact feed's
+/// `mintswarm.facts.v1.FactsService` the API listener serves beside the watch.
 #[derive(Debug, Clone)]
 pub struct ApiServices {
     /// The reads.
@@ -1337,6 +1413,8 @@ pub struct ApiServices {
     pub auth: AuthServiceImpl,
     /// The attention reads over the open interaction jobs.
     pub attention: AttentionService,
+    /// The fact feed over the facts table.
+    pub facts: FactsServiceImpl,
 }
 
 /// Why `serve` cannot serve its github login providers.
@@ -1474,6 +1552,99 @@ pub fn github_login(
     }))
 }
 
+/// The start-up warning web sign-in gives on `config`'s public origin:
+/// [`InstallationSettings::insecure_origin_warning`](mintswarm_config::InstallationSettings::insecure_origin_warning)
+/// when `providers` holds a github or an oidc entry, through which browsers sign in, and `None`
+/// otherwise.
+#[must_use]
+pub fn web_sign_in_warning(config: &PlaneConfig) -> Option<String> {
+    let signs_in = config.providers.values().any(|provider| {
+        matches!(
+            provider.kind,
+            ProviderKind::GitHub(_) | ProviderKind::Oidc(_)
+        )
+    });
+    if signs_in {
+        config.installation.insecure_origin_warning()
+    } else {
+        None
+    }
+}
+
+/// What the oidc login providers of `config` reach their issuers with, or `None` when no
+/// provider is of kind oidc: one issuer client, and the client secret of each provider whose
+/// `client_secret` names an entry that `store` holds, read on `queue`'s pool. A provider whose
+/// entry is missing, empty, not UTF-8 or unreadable is left without one, so it is not served,
+/// with one warning line naming `providers.<id>.client_secret`; a provider with no
+/// `client_secret` is a public client. When the issuer client cannot be built, one warning line
+/// says so and no oidc provider is served. It sends no request to an issuer.
+pub async fn oidc_login(
+    config: &PlaneConfig,
+    store: &PgSecretStore,
+    queue: &PgJobQueue,
+) -> Option<OidcLogin> {
+    let oidc: Vec<_> = config
+        .providers
+        .iter()
+        .filter_map(|(id, provider)| match &provider.kind {
+            ProviderKind::Oidc(settings) => Some((id, settings)),
+            _ => None,
+        })
+        .collect();
+    if oidc.is_empty() {
+        return None;
+    }
+    let http = match IssuerHttp::new() {
+        Ok(http) => http,
+        Err(error) => {
+            tracing::warn!(
+                "the oidc issuer client cannot be built, so no oidc provider is served: {}",
+                chain(&error)
+            );
+            return None;
+        }
+    };
+    let mut login = OidcLogin::new(http);
+    for (id, settings) in oidc {
+        let Some(secret) = &settings.client_secret else {
+            continue;
+        };
+        let read = match PgTx::begin(queue.pool()).await {
+            Ok(tx) => {
+                let read = store.read(&tx, secret).await.map_err(|error| chain(&error));
+                // Read only: a failed rollback closes the connection, and nothing is lost.
+                let _ = tx.rollback().await;
+                read
+            }
+            Err(error) => Err(chain(&error)),
+        };
+        let value = match read {
+            Ok(Some(entry)) if !entry.value.expose().is_empty() => {
+                String::from_utf8(entry.value.expose().to_vec()).map_err(|_| "it is not UTF-8")
+            }
+            Ok(Some(_)) => Err("its entry is empty"),
+            Ok(None) => Err("its entry is missing"),
+            Err(error) => {
+                tracing::warn!(
+                    "providers.{id}.client_secret cannot be read, so provider {id} is not served: {error}",
+                    id = id.0
+                );
+                continue;
+            }
+        };
+        match value {
+            Ok(value) => login = login.with_secret(id.clone(), ClientSecret::new(value)),
+            Err(why) => {
+                tracing::warn!(
+                    "providers.{id}.client_secret cannot be used, so provider {id} is not served: {why}",
+                    id = id.0
+                );
+            }
+        }
+    }
+    Some(login)
+}
+
 /// The Control API's services over `queue`'s pool: [`observe_service`]; the `ControlService`
 /// over the same queue, failing released jobs under the executor's default retry settings,
 /// granting and renewing a console session's leases for [`control::session_lease`], and naming
@@ -1481,7 +1652,8 @@ pub fn github_login(
 /// the settings of `admission`, searching the tickets of the work-item DAG, with URLs on `git`,
 /// and filing submitted tickets through `filers`; and the `mintswarm.auth.v1.AuthService` over
 /// the same queue's pool, serving the token login providers of `providers`, and its github ones
-/// when `github` is given.
+/// when `github` is given; and the fact feed's `FactsService` over the facts table on the same
+/// pool.
 pub fn api_services(
     queue: PgJobQueue,
     admission: ProjectAdmission,
@@ -1492,6 +1664,7 @@ pub fn api_services(
 ) -> ApiServices {
     ApiServices {
         auth: AuthServiceImpl::serving(queue.pool().clone(), providers, github, system_clock()),
+        facts: FactsServiceImpl::new(PgFacts::new(queue.pool().clone())),
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
         attention: AttentionService::new(queue.clone(), admission.clone()),
         intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
@@ -1506,15 +1679,24 @@ pub fn api_services(
 
 /// What the availability of the Control API's item and pull reads is loaded from, built before
 /// anything connects: the `act_as_user` switch, the envoy's App id `apps.sign-in.id`, the
-/// user-token installation reads on `config.github.api`, and each project's CODEOWNERS reads
-/// through the keeper, at its first code repository. [`AvailabilitySetup::on`] puts it on the
-/// API listener's pool and `AuthService`.
+/// user-token installation reads on `config.github.api`, each project's CODEOWNERS reads
+/// through the keeper, at its first code repository, and the accepted states: each project's
+/// placement, the wake of its accepted-state loop, and, with the keeper, the ownership reads of
+/// its default repository and its settings location's repository, under
+/// `installation.ownership`'s policy. [`AvailabilitySetup::on`] puts it on the API listener's
+/// pool and `AuthService`, and starts the accepted-state loops.
 pub struct AvailabilitySetup {
     act_as_user: bool,
     envoy: Option<u64>,
     reads: Arc<UserInstallationReads>,
     codeowners: BTreeMap<ProjectId, Arc<dyn CodeOwnersAt>>,
     git: GitHost,
+    placements: Arc<BTreeMap<ProjectId, Placement>>,
+    names: DefaultNames,
+    marks: AcceptedMarks,
+    wakes: BTreeMap<ProjectId, Arc<Notify>>,
+    ownership: BTreeMap<ProjectId, PlacementReads>,
+    policy: Option<AcceptancePolicy>,
 }
 
 impl std::fmt::Debug for AvailabilitySetup {
@@ -1523,13 +1705,16 @@ impl std::fmt::Debug for AvailabilitySetup {
             .field("act_as_user", &self.act_as_user)
             .field("envoy", &self.envoy)
             .field("codeowners", &self.codeowners.keys().collect::<Vec<_>>())
+            .field("ownership", &self.ownership.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
 
 impl AvailabilitySetup {
-    /// The setup of `config`, its CODEOWNERS reads minting with `keeper_tokens`, none without
-    /// the keeper. It sends no request.
+    /// The setup of `config`, its CODEOWNERS and ownership reads minting with `keeper_tokens`,
+    /// none without the keeper. The ownership reads reach only each project's own repositories:
+    /// its first code repository and its settings location's repository, one reader per
+    /// distinct repository. It sends no request.
     ///
     /// # Errors
     ///
@@ -1541,16 +1726,47 @@ impl AvailabilitySetup {
         let reads =
             UserInstallationReads::new(&config.github.api).map_err(ServeError::Availability)?;
         let mut codeowners: BTreeMap<ProjectId, Arc<dyn CodeOwnersAt>> = BTreeMap::new();
-        if let Some(tokens) = keeper_tokens {
-            for project in &config.projects {
-                let Some(repository) = code_repositories(project).into_iter().next() else {
-                    continue;
-                };
+        let mut placements = BTreeMap::new();
+        let marks = AcceptedMarks::default();
+        let mut wakes = BTreeMap::new();
+        let mut ownership = BTreeMap::new();
+        let mut readers: BTreeMap<String, Arc<dyn OwnershipReads>> = BTreeMap::new();
+        for project in &config.projects {
+            let Some(repository) = code_repositories(project).into_iter().next() else {
+                continue;
+            };
+            let Some(placement) = Placement::of(project) else {
+                continue;
+            };
+            wakes.insert(project.id().clone(), marks.register(project.id()));
+            if let Some(tokens) = keeper_tokens {
                 let reader =
                     KeeperCodeOwners::new(&config.github.api, Arc::clone(tokens), &repository)
                         .map_err(ServeError::Availability)?;
                 codeowners.insert(project.id().clone(), Arc::new(reader));
+                let mut reader_of = |repository: &str| -> Result<_, ServeError> {
+                    let key = repository.to_ascii_lowercase();
+                    if let Some(reader) = readers.get(&key) {
+                        return Ok(Arc::clone(reader));
+                    }
+                    let reader: Arc<dyn OwnershipReads> = Arc::new(
+                        KeeperOwnershipReads::new(
+                            &config.github.api,
+                            Arc::clone(tokens),
+                            repository,
+                        )
+                        .map_err(ServeError::Availability)?,
+                    );
+                    readers.insert(key, Arc::clone(&reader));
+                    Ok(reader)
+                };
+                let reads = PlacementReads {
+                    default: reader_of(&placement.repository)?,
+                    settings: reader_of(&placement.settings.repository)?,
+                };
+                ownership.insert(project.id().clone(), reads);
             }
+            placements.insert(project.id().clone(), placement);
         }
         Ok(Self {
             act_as_user: config.act_as_user,
@@ -1558,7 +1774,26 @@ impl AvailabilitySetup {
             reads: Arc::new(reads),
             codeowners,
             git: config.github.git.clone(),
+            placements: Arc::new(placements),
+            names: DefaultNames::default(),
+            marks,
+            wakes,
+            ownership,
+            policy: config
+                .installation
+                .ownership
+                .map(|ownership| ownership.policy),
         })
+    }
+
+    /// The ingest hook that wakes a project's accepted-state loop on a push to its default branch
+    /// or its settings ref.
+    pub fn accepted_pushes(&self) -> HandOff {
+        accepted_pushes(
+            &self.marks,
+            Arc::clone(&self.placements),
+            self.names.clone(),
+        )
     }
 
     /// The ingest hook that drops an installation's cached grants, on a pool of its own over
@@ -1587,10 +1822,50 @@ impl AvailabilitySetup {
         Ok(Some(hook))
     }
 
-    /// The loader on `queue`'s pool and `auth`: the envoy's grants cache when `apps.sign-in` is
-    /// set, no accepted state yet, and the hook that never confirms.
+    /// The loader on `queue`'s pool and `auth`, with `auth`'s admin window length: the envoy's
+    /// grants cache when `apps.sign-in` is set, the store-backed accepted states, and the admin
+    /// window's confirm hook. It starts one accepted-state loop per project with ownership
+    /// reads, on the same pool, which writes one [`Report::AcceptedFailing`] line per run that
+    /// changed nothing for an unavailable read or a failed store, and runs until the process
+    /// ends.
     pub fn on(self, queue: &PgJobQueue, auth: &AuthServiceImpl) -> Availability {
         let pool = queue.pool().clone();
+        for (project, reads) in &self.ownership {
+            let (Some(placement), Some(wake)) =
+                (self.placements.get(project), self.wakes.get(project))
+            else {
+                continue;
+            };
+            let id = project.0.clone();
+            tokio::spawn(accepted_loop(
+                pool.clone(),
+                reads.clone(),
+                placement.clone(),
+                self.policy,
+                self.names.clone(),
+                Arc::clone(wake),
+                move |report| {
+                    let (read, error) = match report {
+                        AcceptedReport::Moved | AcceptedReport::Unchanged => return,
+                        AcceptedReport::Unavailable(unavailable) => {
+                            (unavailable.read, unavailable.error)
+                        }
+                        AcceptedReport::Failed(error) => ("store", error),
+                    };
+                    write_report(&Report::AcceptedFailing {
+                        project: id.clone(),
+                        read,
+                        error,
+                    });
+                },
+            ));
+        }
+        let accepted = StoredAcceptedStates::new(
+            pool.clone(),
+            Arc::clone(&self.placements),
+            self.names.clone(),
+            self.ownership.clone(),
+        );
         let grants = self.envoy.map(|app_id| {
             let reads: Arc<dyn InstallationReads> = self.reads;
             AppGrants::new(pool.clone(), reads, app_id, system_clock())
@@ -1601,9 +1876,9 @@ impl AvailabilitySetup {
             AvailabilityRest {
                 grants,
                 act_as_user: self.act_as_user,
-                accepted: Arc::new(NoAcceptedState),
+                accepted: Arc::new(accepted),
                 codeowners: self.codeowners,
-                confirm: never_confirm(),
+                confirm: admin_window::confirm_hook(),
                 git: self.git,
             },
         ))
@@ -1649,6 +1924,25 @@ fn membership_changes(
     let pool = plane::open_pool(database)?;
     let served = config.projects.iter().flat_map(code_repositories);
     Ok(Some(MembershipChanges::new(served).hook(pool)))
+}
+
+/// The ingest hook that links each routed delivery to the user action record of the write it
+/// echoes, with `apps.sign-in.id`, on a pool of its own over `database` that connects when the
+/// hook first runs; `None` without `apps.sign-in`, through which the plane makes no writes as a
+/// person.
+///
+/// # Errors
+///
+/// [`ServeError::Start`] when the pool settings are not valid.
+fn echo_links(
+    config: &PlaneConfig,
+    database: &plane::Config,
+) -> Result<Option<EchoLinksHook>, ServeError> {
+    let Some(app) = config.apps.get(&AppRole::SignIn) else {
+        return Ok(None);
+    };
+    let pool = plane::open_pool(database)?;
+    Ok(Some(EchoLinks::new(pool, app.id).hook()))
 }
 
 /// Where the sign-in App's client secret is kept, and the client it completes: what the edge's
@@ -1721,17 +2015,20 @@ impl SignInSecret {
 
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
 /// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
-/// `ObserveService`, `ControlService` and `IntakeService` over gRPC and over HTTP JSON at their
-/// annotated routes, through `mintswarm_transcode`, which forwards the `x-mintswarm-client` and
-/// `authorization` headers as metadata and answers only web pages of the listener's own origin
-/// and of the allowed ones. With them it also answers `AuthService` over gRPC: `ListProviders`
-/// and the login RPCs answer without a session and the others need one, and its six annotated
-/// RPCs also answer over HTTP JSON. While at least one login provider is served, every watch RPC
-/// needs a session too, and an open `Subscribe` stream checks its session again at most every
-/// [`SESSION_RECHECK_INTERVAL`]. With [`ApiListener::with_session_cookie`], an HTTP JSON request
-/// that carries the session cookie and no `authorization` gets the cookie's token as its
-/// `authorization`, and a state-changing one needs the CSRF header. The watch alone, and a
-/// plane serving no provider, answer the watch without a session.
+/// `ObserveService`, `ControlService` and `IntakeService` and the fact feed's `FactsService`
+/// over gRPC and over HTTP JSON at their annotated routes, through `mintswarm_transcode`, which
+/// forwards the `x-mintswarm-client` and `authorization` headers as metadata and answers only web
+/// pages of the listener's own origin and of the allowed ones. With them it also answers
+/// `AuthService` over gRPC: `ListProviders` and the login RPCs answer without a session and the
+/// others need one, and its nine annotated RPCs, `ListProviders`, `GetSession`, `ListSessions`,
+/// `RevokeSession`, `Unlink`, `GetLink`, `BeginHostConfirm`, `GetAcceptedState` and
+/// `AcceptOwners`, also answer over HTTP JSON. While at least one login provider is served,
+/// every watch RPC and both `FactsService` RPCs need a session too, and an open `Subscribe`
+/// stream checks its session again at most every [`SESSION_RECHECK_INTERVAL`]. With
+/// [`ApiListener::with_session_cookie`], an HTTP JSON request that carries the session cookie and
+/// no `authorization` gets the cookie's token as its `authorization`, and a state-changing one
+/// needs the CSRF header. The watch alone, and a plane serving no provider, answer the watch
+/// without a session.
 pub struct ApiListener {
     listener: TcpListener,
     origins: Vec<AllowedOrigin>,
@@ -1794,8 +2091,8 @@ impl ApiListener {
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
-/// any, while racing `stop`, gives the watch the auth service's session check when at least one
-/// login provider is served, then builds the routes once and serves them through the
+/// any, while racing `stop`, gives the watch and the fact feed the auth service's session check
+/// when at least one login provider is served, then builds the routes once and serves them through the
 /// transcoder, with the Control API's descriptors and identity, forwarding the
 /// `x-mintswarm-client` and `authorization` headers, allowing the listener's origins and
 /// reading its session cookie, if any. Fails with [`ServeError::Watch`] when the transcoder cannot be
@@ -1816,12 +2113,16 @@ async fn serve_api<S: WatchLog + 'static>(
             () = &mut stop => return Ok(()),
         };
         let check = services.auth.session_check();
-        let watch = if check.serves_providers() {
-            watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL)
+        let (watch, facts) = if check.serves_providers() {
+            (
+                watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL),
+                services.facts.with_sessions(check.clone()),
+            )
         } else {
-            watch
+            (watch, services.facts)
         };
         Routes::new(WatchServiceServer::new(watch))
+            .add_service(FactsServiceServer::new(facts))
             .add_service(ObserveServiceServer::new(services.observe))
             .add_service(ControlServiceServer::new(services.control))
             .add_service(IntakeServiceServer::new(services.intake))
@@ -2009,6 +2310,14 @@ pub fn settings_pushes(marks: &SettingsMarks) -> HandOff {
         if let Some((repository, branch)) = settings_push(normalised) {
             marks.pushed(project, &repository, &branch);
         }
+    })
+}
+
+/// Both hooks, `first` and then `second`, as one.
+fn both(first: HandOff, second: HandOff) -> HandOff {
+    Arc::new(move |project: &ProjectId, normalised: &Normalised| {
+        first(project, normalised);
+        second(project, normalised);
     })
 }
 
@@ -2246,6 +2555,127 @@ pub fn app_key_roles(config: &PlaneConfig) -> Vec<AppRole> {
     .into_iter()
     .filter_map(|(wanted, role)| wanted.then_some(role))
     .collect()
+}
+
+/// Whether `serve` needs the shared webhook secret, from `--secret-env` or `--key-store`, for
+/// `config`: whether some role with an `apps` entry has no `webhook_secret`. When it is not
+/// needed its variable may be unset, and a role path with no secret of either kind answers `401`
+/// to every delivery.
+pub fn shared_secret_needed(config: &PlaneConfig) -> bool {
+    config.apps.values().any(|app| app.webhook_secret.is_none())
+}
+
+/// Why an App's own webhook secret could not be read. It names the role's `apps` key and the
+/// entry, and never carries the secret.
+#[derive(Debug, thiserror::Error)]
+pub enum WebhookSecretError {
+    /// The entry has no version.
+    #[error("the secret entry `{}` that apps.{role}.webhook_secret names has no version", .entry.0)]
+    NoVersion {
+        /// The App's role.
+        role: AppRole,
+        /// The entry.
+        entry: SecretRef,
+    },
+    /// The entry's newest version is empty, or only a newline.
+    #[error("the secret entry `{}` that apps.{role}.webhook_secret names is empty", .entry.0)]
+    Empty {
+        /// The App's role.
+        role: AppRole,
+        /// The entry.
+        entry: SecretRef,
+    },
+    /// The entry could not be read.
+    #[error("the secret entry `{}` that apps.{role}.webhook_secret names cannot be read", .entry.0)]
+    Read {
+        /// The App's role.
+        role: AppRole,
+        /// The entry.
+        entry: SecretRef,
+        /// Why.
+        source: SecretStoreError,
+    },
+}
+
+/// The secrets the receiver verifies deliveries against for `config`: `shared`, when given, and
+/// each App's own, the entry every set `apps.<role>.webhook_secret` names, read with `store` in
+/// `tx`. It never reads `apps.sign-in.private_key`.
+///
+/// # Errors
+///
+/// [`WebhookSecretError`] naming the first entry that has no version, is empty or cannot be read.
+pub async fn webhook_secrets(
+    config: &PlaneConfig,
+    store: &PgSecretStore,
+    tx: &PgTx,
+    shared: Option<Secret>,
+) -> Result<Secrets, WebhookSecretError> {
+    let mut secrets = Secrets::new(shared);
+    for app in App::ALL {
+        let role = app.role();
+        let Some(entry) = config
+            .apps
+            .get(&role)
+            .and_then(|settings| settings.webhook_secret.as_ref())
+        else {
+            continue;
+        };
+        let read = store
+            .read(tx, entry)
+            .await
+            .map_err(|source| WebhookSecretError::Read {
+                role,
+                entry: entry.clone(),
+                source,
+            })?;
+        let Some(read) = read else {
+            return Err(WebhookSecretError::NoVersion {
+                role,
+                entry: entry.clone(),
+            });
+        };
+        let secret =
+            Secret::new(read.value.expose().to_vec()).ok_or_else(|| WebhookSecretError::Empty {
+                role,
+                entry: entry.clone(),
+            })?;
+        secrets = secrets.with_app(app, secret);
+    }
+    Ok(secrets)
+}
+
+/// [`webhook_secrets`] in a transaction of its own on `pool`, rolled back. While the transaction
+/// cannot begin it calls `report` once, waits `interval` and tries again; it never gives up on
+/// its own, so its caller races it against its stop. Without an App's own webhook secret it
+/// neither connects nor waits.
+async fn read_webhook_secrets(
+    config: &PlaneConfig,
+    database: &plane::Config,
+    store: &PgSecretStore,
+    shared: Option<Secret>,
+    interval: Duration,
+) -> Result<Secrets, ServeError> {
+    if !config.apps.values().any(|app| app.webhook_secret.is_some()) {
+        return Ok(Secrets::new(shared));
+    }
+    let pool = plane::open_pool(database)?;
+    let mut reported = false;
+    let tx = loop {
+        match PgTx::begin(&pool).await {
+            Ok(tx) => break tx,
+            Err(error) => {
+                if !reported {
+                    reported = true;
+                    write_report(&Report::StoreWaiting(chain(&error)));
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+    };
+    let secrets = webhook_secrets(config, store, &tx, shared).await;
+    // Nothing was written: a failed rollback closes the connection, and the server rolls back.
+    let _ = tx.rollback().await;
+    secrets.map_err(ServeError::WebhookSecret)
 }
 
 /// The keeper `serve` holds for `config`, from `read`, the keeper's entry as [`read_app_keys`]
@@ -2835,9 +3265,12 @@ async fn serve_plane(
     let status_page = StatusPageClient::new(config.github_status.endpoint.clone())
         .map_err(ServeError::StatusPage)?;
     let database = plane::database_config(&config.database)?;
-    let secret = webhooks::load_secret(&settings.secret, |var| std::env::var_os(var))
-        .await
-        .map_err(ServeError::Secret)?;
+    // The shared secret may be unset only when every role with an `apps` entry has its own.
+    let shared = match webhooks::load_secret(&settings.secret, |var| std::env::var_os(var)).await {
+        Ok(secret) => Some(secret),
+        Err(webhooks::SecretError::Unset { .. }) if !shared_secret_needed(&config) => None,
+        Err(error) => return Err(ServeError::Secret(error)),
+    };
     // The App keys' read below and, once the API services resolve, the edge's read of the
     // sign-in App's client secret use it.
     let secret_store = PgSecretStore::open(
@@ -2867,6 +3300,13 @@ async fn serve_plane(
             // Nothing is bound yet, so there is nothing to stop.
             () = &mut stop => return Ok(()),
         }
+    };
+    let secrets = tokio::select! {
+        secrets = read_webhook_secrets(&config, &database, &secret_store, shared, OPEN_INTERVAL) => {
+            secrets?
+        }
+        // Nothing is bound yet, so there is nothing to stop.
+        () = &mut stop => return Ok(()),
     };
     let keeper = build_keeper(&config, keys.remove(&AppRole::Keeper))?;
     let bee_read = keys.remove(&AppRole::Bee);
@@ -2904,6 +3344,8 @@ async fn serve_plane(
     let github = github_login(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
     let availability =
         AvailabilitySetup::of(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
+    // Wakes each project's accepted-state loop, which `availability.on` starts.
+    let accepted_hook = availability.accepted_pushes();
     // Each project's probe rerun signal, given by its location pushes and installation events.
     let reruns = ProbeReruns::new(&config.projects);
     let installation_changes = Some(installation_reruns(
@@ -2912,6 +3354,7 @@ async fn serve_plane(
     ));
     let authorisation_revoked = authorisation_revoked(&config, &secret_store, &database)?;
     let membership_changes = membership_changes(&config, &database)?;
+    let echo_links = echo_links(&config, &database)?;
     let log = open_log().map_err(ServeError::DeliveryLog)?;
     let open = plane::open_watch_log(&database, OPEN_INTERVAL, |error| {
         write_report(&Report::StoreWaiting(chain(error)));
@@ -2963,9 +3406,7 @@ async fn serve_plane(
     if let Some(warning) = config.installation.webhook_warning() {
         tracing::warn!("{warning}");
     }
-    if github.is_some()
-        && let Some(warning) = config.installation.insecure_origin_warning()
-    {
+    if let Some(warning) = web_sign_in_warning(&config) {
         tracing::warn!("{warning}");
     }
     if let Some(log) = &log {
@@ -2996,11 +3437,11 @@ async fn serve_plane(
 
     let (receiver, deliveries, mut writer) = match log {
         Some(log) => {
-            let (receiver, deliveries, writer) = Receiver::logged(secret, settings.limits, log);
+            let (receiver, deliveries, writer) = Receiver::logged(secrets, settings.limits, log);
             (receiver, deliveries, Some(writer))
         }
         None => {
-            let (receiver, deliveries) = Receiver::channel(secret, settings.limits);
+            let (receiver, deliveries) = Receiver::channel(secrets, settings.limits);
             (receiver, deliveries, None)
         }
     };
@@ -3234,6 +3675,7 @@ async fn serve_plane(
         let providers = config.providers.clone();
         let installation = config.installation.clone();
         let sign_in = SignInSecret::of(&config);
+        let oidc_config = config.clone();
         async move {
             let queue = open_reads.await;
             let code_client = match &github {
@@ -3248,12 +3690,24 @@ async fn serve_plane(
                 )),
                 _ => None,
             };
+            let oidc = oidc_login(&oidc_config, &secret_store, &queue).await;
             let github = github.map(|github| github.on(&queue));
             let reads_queue = queue.clone();
-            let mut services = api_services(queue, admission, git, filers, &providers, github);
+            let mut services =
+                api_services(queue, admission, git, filers, &providers, github.clone());
+            if let Some(oidc) = oidc {
+                services.auth = AuthServiceImpl::serving_oidc(
+                    reads_queue.pool().clone(),
+                    &providers,
+                    github,
+                    oidc,
+                    system_clock(),
+                );
+            }
             if let Some(links) = links {
                 services.auth = services.auth.with_links(links);
             }
+            services.auth = services.auth.with_admin_window(installation.admin_window);
             let availability = Arc::new(availability.on(&reads_queue, &services.auth));
             services.observe = services
                 .observe
@@ -3279,7 +3733,8 @@ async fn serve_plane(
             installation_changes,
             authorisation_revoked,
             membership_changes,
-            settings_pushes: Some(location_pushes(&marks, &reruns)),
+            settings_pushes: Some(both(location_pushes(&marks, &reruns), accepted_hook)),
+            echo_links,
         },
         write_report,
     ));
@@ -3585,6 +4040,27 @@ mod tests {
             |_| None,
         )
         .expect("the config loads")
+    }
+
+    #[test]
+    fn the_shared_secret_is_needed_only_for_a_role_without_its_own() {
+        use super::shared_secret_needed;
+        assert!(!shared_secret_needed(&plane_config("")), "no apps");
+        let sign_in = "  sign-in: { slug: acme, id: 3, client_id: Iv1, webhook_secret: acme-webhook-secret }\n";
+        assert!(
+            !shared_secret_needed(&plane_config(&format!("apps:\n{sign_in}"))),
+            "sign-in alone with an entry"
+        );
+        let bare = "  bee: { slug: acme-bee, id: 1, private_key: bee-key }\n  keeper: { slug: acme-keeper, id: 2, private_key: keeper-key }\n";
+        assert!(
+            shared_secret_needed(&plane_config(&format!("apps:\n{bare}{sign_in}"))),
+            "bee and keeper without entries"
+        );
+        let all = "  bee: { slug: acme-bee, id: 1, private_key: bee-key, webhook_secret: bee-hook }\n  keeper: { slug: acme-keeper, id: 2, private_key: keeper-key, webhook_secret: keeper-hook }\n";
+        assert!(
+            !shared_secret_needed(&plane_config(&format!("apps:\n{all}{sign_in}"))),
+            "all roles with entries"
+        );
     }
 
     #[test]
@@ -4105,6 +4581,46 @@ projects:
                     "project": "widgets",
                     "state_sync": "sweep_failed",
                     "error": "the queue failed",
+                }),
+            ),
+        ];
+        for (report, expected) in cases {
+            let line = report.line();
+            assert!(!line.contains('\n'), "{line}");
+            let mut value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            let at = value
+                .as_object_mut()
+                .and_then(|object| object.remove("at"))
+                .expect("an at key");
+            assert!(at.is_string(), "{line}");
+            assert_eq!(value, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn each_accepted_states_report_is_one_json_line_with_its_keys() {
+        let report = |read, error: &str| Report::AcceptedFailing {
+            project: "widgets".to_owned(),
+            read,
+            error: error.to_owned(),
+        };
+        let cases = [
+            (
+                report("branch_head", "the default branch has no head"),
+                serde_json::json!({
+                    "project": "widgets",
+                    "accepted_states": "unavailable",
+                    "read": "branch_head",
+                    "error": "the default branch has no head",
+                }),
+            ),
+            (
+                report("store", "the accepted states could not be read or written"),
+                serde_json::json!({
+                    "project": "widgets",
+                    "accepted_states": "failed",
+                    "read": "store",
+                    "error": "the accepted states could not be read or written",
                 }),
             ),
         ];

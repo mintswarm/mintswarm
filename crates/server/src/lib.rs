@@ -26,12 +26,18 @@
 //! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
 //! subcommand does, and [`setup_landing`] requires `mintswarm/landing` and the always-run CI
 //! checks on a repository's work branch through a ruleset made as that user, which the `project
-//! setup landing` subcommand does. [`cla`] moves the plane's CLA records between its database and the files
+//! setup landing` subcommand does. [`setup_apps`] creates the installation's sign-in App through
+//! GitHub's manifest flow, stores its secrets in the SecretStore and writes their references into
+//! the plane's settings, which the `setup apps` subcommand does. [`cla`] moves the plane's CLA records between its database and the files
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
 //! subcommands do. [`login_tokens`] creates, revokes, removes and lists the static login tokens
 //! of the plane's token login providers, which the `login-tokens create|revoke|remove|list`
-//! subcommands do. [`secret`] loads a file's bytes, such as an App's private key, into the
-//! SecretStore as a new version of one entry, which the `secret set` subcommand does. [`tool`]
+//! subcommands do, and [`confirm`] uses a host confirmation's one-time code to open its session's
+//! admin window for its purpose, once the host operator types `yes`, which the `confirm`
+//! subcommand does. [`secret`] loads a file's bytes, such as an App's private key, into the
+//! SecretStore as a new version of one entry, which the `secret set` subcommand does.
+//! [`facts_import`] loads the fact journal's day files into the plane's facts table, which the
+//! `facts import` subcommand does. [`tool`]
 //! runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, `tool
 //! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
@@ -46,7 +52,9 @@ pub mod check;
 pub mod check_run;
 pub mod cla;
 pub mod comment;
+pub mod confirm;
 pub mod control_api;
+pub mod facts_import;
 pub mod label;
 pub mod land;
 pub mod login_tokens;
@@ -58,6 +66,7 @@ pub mod review;
 pub mod secret;
 pub mod serve;
 pub mod setup;
+pub mod setup_apps;
 mod setup_envoy;
 pub mod setup_landing;
 pub mod setup_memories;

@@ -4,8 +4,10 @@
 //! matching `state`, a successful callback writing the GitHub link, two concurrent callbacks with
 //! one cookie, a `link` callback linking the signed-in identity and its refusals of an account
 //! linked elsewhere and of a different GitHub user, the web device fallback's poll,
-//! `PollDeviceLogin` refusing a web device login, and the start refused on an insecure public
-//! origin. No real credential or network is used.
+//! `PollDeviceLogin` refusing a web device login, the start refused on an insecure public
+//! origin, and a `fresh_sign_in` callback opening the signed-in session's window with no new
+//! session, refusing another account, and its start refusing a non-interactive session. No real
+//! credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -30,7 +32,8 @@ use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
-    DEFAULT_ABSOLUTE_LIMIT, LoginToken, PreSession, SecretRef, SessionLimits, TokenHash,
+    DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, LoginToken, PreSession, SecretRef, SessionLimits,
+    TokenHash,
 };
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::tracker::Login;
@@ -78,6 +81,10 @@ impl TestClock {
 
     fn advance(&self, by: Duration) {
         *self.0.lock().expect("the clock is not poisoned") += by;
+    }
+
+    fn now(&self) -> SystemTime {
+        *self.0.lock().expect("the clock is not poisoned")
     }
 
     fn clock(&self) -> Clock {
@@ -178,6 +185,8 @@ fn installation(origin: &str) -> InstallationSettings {
         public_origin: origin.to_owned(),
         webhook_urls: BTreeMap::new(),
         config_repository: None,
+        ownership: None,
+        admin_window: DEFAULT_ADMIN_WINDOW,
     }
 }
 
@@ -1065,4 +1074,147 @@ async fn the_start_sweeps_used_and_expired_pre_sessions() {
         .expect("reads");
     let _ = tx.rollback().await;
     assert!(found.is_none());
+}
+
+impl World {
+    /// Starts a fresh sign-in of the session `token` and completes its callback, GitHub
+    /// granting `refreshed-token.json` to the person `user_reply` names.
+    async fn fresh_callback(
+        &self,
+        web: &WebSignIn,
+        token: &str,
+        user_reply: String,
+    ) -> Result<CallbackOutcome, mintswarm_core::auth_service::web::WebRefusal> {
+        let start = web
+            .start(StartRequest {
+                return_to: Some("/settings/admin"),
+                purpose: Some("fresh_sign_in"),
+                session: Some(token),
+                ..StartRequest::default()
+            })
+            .await
+            .expect("a signed-in session starts a fresh sign-in");
+        let state = state_of(&start.location);
+        self.github.reply(200, user_token::REFRESHED_TOKEN);
+        self.github.reply(200, user_reply);
+        web.callback(callback(Some(start.pre_session.expose()), Some(&state)))
+            .await
+    }
+
+    /// The admin window columns of the session `token`: time, opener and purpose.
+    async fn window(&self, token: &str) -> (Option<SystemTime>, Option<String>, Option<String>) {
+        let row = self
+            .admin
+            .query_one(
+                "SELECT admin_window_at, admin_window_opener, admin_purpose \
+                 FROM mintswarm.sessions WHERE token_hash = $1",
+                &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+            )
+            .await
+            .expect("the session is stored");
+        (row.get(0), row.get(1), row.get(2))
+    }
+}
+
+#[tokio::test]
+async fn a_fresh_sign_in_callback_opens_the_window_and_opens_no_session() {
+    let world = setup().await;
+    let web = world.redirecting(ORIGIN);
+    let signed = sign_in(&world, &web).await;
+    let token = signed.session.expose().to_owned();
+    let identity = world.identity_of(&token).await;
+    let sessions = world.count("sessions").await;
+    let outcome = world
+        .fresh_callback(&web, &token, user("octocat", OCTOCAT_ID))
+        .await
+        .expect("the fresh sign-in opens the window");
+    let CallbackOutcome::WindowOpened { location } = outcome else {
+        panic!("expected the window opened, got {outcome:?}");
+    };
+    assert_eq!(location, format!("{ORIGIN}/settings/admin"));
+    assert_eq!(
+        world.window(&token).await,
+        (
+            Some(world.clock.now()),
+            Some("github_fresh_sign_in".to_owned()),
+            None
+        )
+    );
+    assert_eq!(world.count("sessions").await, sessions, "no session opens");
+    let [access, refresh] = tokens_of(user_token::REFRESHED_TOKEN);
+    assert_eq!(
+        world.entry_tokens(&format!("github-link/{identity}")).await,
+        [Some(access), Some(refresh)]
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_sign_in_callback_by_another_account_is_different_github_account() {
+    let world = setup().await;
+    let web = world.redirecting(ORIGIN);
+    let signed = sign_in(&world, &web).await;
+    let token = signed.session.expose().to_owned();
+    let refusal = world
+        .fresh_callback(&web, &token, user("hubot", HUBOT_ID))
+        .await
+        .expect_err("another account is refused");
+    assert_eq!(refusal.code, Code::PermissionDenied);
+    assert_eq!(refusal.reason, "DIFFERENT_GITHUB_ACCOUNT");
+    assert_eq!(world.window(&token).await, (None, None, None));
+    for new in tokens_of(user_token::REFRESHED_TOKEN) {
+        assert!(!world.any_row_holds(&new).await, "a row holds the new pair");
+    }
+}
+
+#[tokio::test]
+async fn the_start_refuses_a_fresh_sign_in_of_a_non_interactive_session() {
+    let world = setup().await;
+    let web = world.redirecting(ORIGIN);
+    let tx = PgTx::begin(&world.pool)
+        .await
+        .expect("a transaction begins");
+    login_tokens::insert(
+        &tx,
+        &LoginToken {
+            name: "ci".to_owned(),
+            provider: ProviderId(TOKEN_PROVIDER.to_owned()),
+            token_hash: TokenHash::of(CI_TOKEN.as_bytes()),
+            created_at: at(1_800_000_000),
+            expires_at: at(1_800_000_000 + 86_400),
+            revoked_at: None,
+        },
+    )
+    .await
+    .expect("the token is stored");
+    tx.commit().await.expect("the transaction commits");
+    let token = world
+        .service
+        .complete_login(Request::new(CompleteLoginRequest {
+            provider: TOKEN_PROVIDER.to_owned(),
+            client_kind: ClientKind::Cli as i32,
+            host: "ci".to_owned(),
+            credentials: Some(Credentials::Token(Secret {
+                value: CI_TOKEN.to_owned(),
+            })),
+        }))
+        .await
+        .expect("the token logs in")
+        .into_inner()
+        .session
+        .expect("a session")
+        .token
+        .expect("a token")
+        .value;
+    let refusal = web
+        .start(StartRequest {
+            purpose: Some("fresh_sign_in"),
+            session: Some(&token),
+            ..StartRequest::default()
+        })
+        .await
+        .expect_err("a token session cannot run a fresh sign-in");
+    assert_eq!(refusal.code, Code::PermissionDenied);
+    assert_eq!(refusal.reason, "NON_INTERACTIVE_SESSION");
+    assert_eq!(world.count("pre_sessions").await, 0);
+    assert!(world.github.requests().is_empty());
 }

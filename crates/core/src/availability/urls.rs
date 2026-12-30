@@ -8,7 +8,9 @@
 //! - merge: the pull request;
 //! - branch protection, rulesets and repository settings: the repository's settings pages;
 //! - issue types and issue fields: the organisation's settings page;
-//! - a settings-branch write: the repository's branches, where its settings branch is.
+//! - a settings-branch write: the repository's branches, where its settings branch is;
+//! - the plane administration actions of §10.1: the repository's page. `decide` never reaches
+//!   this arm, because it stops at an action without an endpoint row.
 
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_proto::auth::v1::ActionKind;
@@ -33,6 +35,11 @@ pub fn fallback_url(git: &GitHost, action: ActionKind, target: &Target) -> Strin
             format!("https://{git}/organizations/{organisation}/settings")
         }
         ActionKind::SettingsWrite => format!("{base}/branches"),
+        ActionKind::AcceptOwners
+        | ActionKind::RunnerRegistrationToken
+        | ActionKind::LoginToken
+        | ActionKind::RevokeAnySession
+        | ActionKind::PlaneSettings => base,
         ActionKind::Unspecified
         | ActionKind::Comment
         | ActionKind::EditComment

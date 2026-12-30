@@ -2,12 +2,13 @@
 //! md|jsonl|csv [--journal DIR]`: prints the metrics report of a window of the fact journal.
 //!
 //! It reads the journal, `--journal DIR` resolved against the working directory or else the
-//! journal directory of [`crate::journal::directory`], through [`crate::journal::read`], which
-//! decodes each line with the OTLP codec of `mintswarm-proto`. It reverses the reader's newest
-//! first order into write order, folds the facts with [`mintswarm_rules::metrics::fold`], builds
-//! the report with [`mintswarm_rules::metrics::report`] and prints it with
-//! [`mintswarm_rules::metrics::render`], at the time the clock gives. Every figure's definition
-//! is the rustdoc of [`mintswarm_rules::metrics`].
+//! journal directory of [`crate::journal::directory`], through
+//! [`mintswarm_proto::otlp::journal::read`], which decodes each line with the OTLP codec of
+//! `mintswarm-proto`. It reverses the reader's newest first order into write order, folds the
+//! facts with [`mintswarm_rules::metrics::fold`], builds the report with
+//! [`mintswarm_rules::metrics::report`] and prints it with [`mintswarm_rules::metrics::render`],
+//! at the time the clock gives. Every figure's definition is the rustdoc of
+//! [`mintswarm_rules::metrics`].
 //!
 //! It writes nothing: no journal line, no lock, no file. A line the reader skips is one
 //! `metrics report: ` line on stderr, and the report is still printed, exit 0. A missing or
@@ -20,11 +21,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mintswarm_proto::otlp;
+use mintswarm_proto::otlp::journal::Skipped;
 use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use mintswarm_rules::metrics::render::{Format, render};
 use mintswarm_rules::metrics::{By, Window, fold, report};
 
-use crate::journal::{self, JournalError, Skipped};
+use crate::journal::JournalError;
 
 /// The usage line.
 pub const USAGE: &str = "usage: mintswarm-runner tool metrics report --window FROM..TO \
@@ -82,14 +85,14 @@ fn report_text(
         Some(dir) => cwd.join(dir),
         None => journal.map_err(|e| Unusable::new(e.to_string()))?,
     };
-    let days = journal::read(&dir).map_err(|e| Unusable::new(e.to_string()))?;
+    let days = otlp::journal::read(&dir).map_err(|e| Unusable::new(e.to_string()))?;
     let mut read = Vec::new();
     for day in days {
         read.push(day.map_err(|e| Unusable::new(e.to_string()))?);
     }
     read.reverse();
     let skipped = read.iter().flat_map(|day| day.skipped.clone()).collect();
-    let ledger = fold(read.into_iter().flat_map(|day| day.facts));
+    let ledger = fold(read.into_iter().flat_map(|day| day.into_facts()));
     let at = clock()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Unusable::new("the clock reads before the Unix epoch"))?

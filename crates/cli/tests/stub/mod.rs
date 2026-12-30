@@ -14,11 +14,13 @@
 //!
 //! `ListProviders` answers the providers [`Stub::set_providers`] set, `github` alone by default.
 //! `BeginLogin` answers a device challenge for `github`, `slow`, `flaky` and `refused`, one
-//! without a handle for `nohandle`, and `credentials` for `token`. A challenge has
+//! without a handle for `nohandle`, `credentials` for `token`, and for `oidc` a `redirect` to an
+//! authorise URL carrying [`OIDC_STATE`] and the request's loopback URI. A challenge has
 //! [`USER_CODE`], [`VERIFY_URL`] and [`DESCRIPTION`], an interval of 1 s and expires in 60 s, or
 //! in 1 s for `slow`. `PollDeviceLogin` answers `pending` once and then a grant for `github`,
 //! `UNAVAILABLE` once and then a grant for `flaky`, `INVALID_ARGUMENT` for `refused`, and
-//! `pending` always for `slow`. `CompleteLogin` grants a session for [`LOGIN_TOKEN`] and
+//! `pending` always for `slow`. `CompleteLogin` grants a session for [`LOGIN_TOKEN`], and for a
+//! loopback redirect with [`OIDC_CODE`] and [`OIDC_STATE`], and
 //! answers `UNAUTHENTICATED` otherwise. Every grant carries [`SESSION_TOKEN`]. `GetSession`
 //! answers a session for the bearer [`SESSION_TOKEN`], and `UNAUTHENTICATED` otherwise.
 //! `Logout` answers `OK` for [`SESSION_TOKEN`], `UNAVAILABLE` for [`FAILING_TOKEN`] and
@@ -49,16 +51,20 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_proto::auth::v1::auth_service_server::{AuthService, AuthServiceServer};
 use mintswarm_proto::auth::v1::{
-    ActionAvailability, ActionKind, ActionRefusal, AvailabilityReason, BeginLinkRequest,
-    BeginLinkResponse, BeginLoginRequest, BeginLoginResponse, CompleteLinkRequest,
-    CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse, CredentialsExpected,
-    DeviceChallenge, DevicePending, GetLinkRequest, GetLinkResponse, GetSessionRequest,
+    AcceptOwnersRequest, AcceptOwnersResponse, ActionAvailability, ActionKind, ActionRefusal,
+    AvailabilityReason, BeginFreshSignInRequest, BeginFreshSignInResponse, BeginHostConfirmRequest,
+    BeginHostConfirmResponse, BeginLinkRequest, BeginLinkResponse, BeginLoginRequest,
+    BeginLoginResponse, CompleteFreshSignInRequest, CompleteFreshSignInResponse,
+    CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
+    CredentialsExpected, DeviceChallenge, DevicePending, GetAcceptedStateRequest,
+    GetAcceptedStateResponse, GetLinkRequest, GetLinkResponse, GetSessionRequest,
     GetSessionResponse, Link, LinkState, ListProvidersRequest, ListProvidersResponse,
     ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse,
     PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse,
-    Provider, ProviderKind as WireKind, RevokeSessionRequest, RevokeSessionResponse, Session,
-    SessionGrant, UnlinkRequest, UnlinkResponse, begin_link_response, begin_login_response,
-    complete_login_request, poll_device_link_response, poll_device_login_response,
+    PollFreshSignInRequest, PollFreshSignInResponse, Provider, ProviderKind as WireKind, Redirect,
+    RevokeSessionRequest, RevokeSessionResponse, Session, SessionGrant, UnlinkRequest,
+    UnlinkResponse, begin_link_response, begin_login_response, complete_login_request,
+    poll_device_link_response, poll_device_login_response,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::control::v1::intake_service_server::{IntakeService, IntakeServiceServer};
@@ -121,6 +127,14 @@ pub const FAILING_TOKEN: &str = "ZmFpbGluZy10b2tlbg";
 
 /// The login token `CompleteLogin` grants a session for.
 pub const LOGIN_TOKEN: &str = "bG9naW4tdG9rZW4";
+
+/// The `state` of the `oidc` provider's authorise URL.
+#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+pub const OIDC_STATE: &str = "c3RhdGUtb2YtdGhlLWZsb3c";
+
+/// The authorisation code the `oidc` provider's `CompleteLogin` grants a session for.
+#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+pub const OIDC_CODE: &str = "b2lkYy1jb2Rl";
 
 /// The device challenge's user code.
 pub const USER_CODE: &str = "WDJB-MJHT";
@@ -718,6 +732,12 @@ impl AuthService for Service {
             "slow" => challenge(true, 1),
             "nohandle" => challenge(false, 60),
             "token" => begin_login_response::Start::Credentials(CredentialsExpected {}),
+            "oidc" => begin_login_response::Start::Redirect(Redirect {
+                url: format!(
+                    "https://id.example.test/authorize?client_id=mintswarm&state={OIDC_STATE}&redirect_uri={}",
+                    request.loopback_redirect_uri
+                ),
+            }),
             _ => return Err(Status::invalid_argument("no such provider")),
         };
         Ok(Response::new(BeginLoginResponse { start: Some(start) }))
@@ -755,6 +775,17 @@ impl AuthService for Service {
         match request.credentials {
             Some(complete_login_request::Credentials::Token(token))
                 if token.value == LOGIN_TOKEN =>
+            {
+                Ok(Response::new(CompleteLoginResponse {
+                    session: Some(grant()),
+                }))
+            }
+            Some(complete_login_request::Credentials::Redirect(redirect))
+                if redirect
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| code.value == OIDC_CODE)
+                    && redirect.state == OIDC_STATE =>
             {
                 Ok(Response::new(CompleteLoginResponse {
                     session: Some(grant()),
@@ -896,6 +927,48 @@ impl AuthService for Service {
         _request: Request<GetLinkRequest>,
     ) -> Result<Response<GetLinkResponse>, Status> {
         Err(Status::unimplemented("the CLI does not link"))
+    }
+
+    async fn begin_fresh_sign_in(
+        &self,
+        _request: Request<BeginFreshSignInRequest>,
+    ) -> Result<Response<BeginFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn poll_fresh_sign_in(
+        &self,
+        _request: Request<PollFreshSignInRequest>,
+    ) -> Result<Response<PollFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn complete_fresh_sign_in(
+        &self,
+        _request: Request<CompleteFreshSignInRequest>,
+    ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn begin_host_confirm(
+        &self,
+        _request: Request<BeginHostConfirmRequest>,
+    ) -> Result<Response<BeginHostConfirmResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn get_accepted_state(
+        &self,
+        _request: Request<GetAcceptedStateRequest>,
+    ) -> Result<Response<GetAcceptedStateResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn accept_owners(
+        &self,
+        _request: Request<AcceptOwnersRequest>,
+    ) -> Result<Response<AcceptOwnersResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
     }
 }
 
