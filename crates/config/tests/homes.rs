@@ -158,8 +158,8 @@ fn ceiling_document_matches_its_homes() {
 #[test]
 fn ceiling_kind_is_the_seventh_at_the_definitions_location() {
     let ceiling = DocumentKind::Ceiling;
-    assert_eq!(DocumentKind::ALL.len(), 7);
-    assert_eq!(DocumentKind::ALL.last(), Some(&ceiling));
+    assert_eq!(DocumentKind::ALL.len(), 8);
+    assert_eq!(DocumentKind::ALL[6], ceiling);
     assert_eq!(ceiling.template(), "ceiling.yaml");
     assert_eq!(ceiling.location_kind(), LocationKind::Definitions);
     assert_eq!(ceiling.scope(), Scope::Project);
