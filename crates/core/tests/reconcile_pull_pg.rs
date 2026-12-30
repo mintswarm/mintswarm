@@ -599,6 +599,15 @@ async fn a_rate_limited_read_fails_throttled_with_retry_after() {
 }
 
 #[tokio::test]
+async fn a_reconcile_pull_names_no_issue_for_its_failure_facts() {
+    let fx = Fixture::new().await;
+    fx.plan(&pull_key(REPO, 47)).await;
+    let taken = fx.take().await;
+    assert!(mintswarm_core::facts::plane::job_issue(&taken.job).is_some());
+    assert_eq!(fx.handler_with(Limited).fact_issue(&taken.job), None);
+}
+
+#[tokio::test]
 async fn an_exhausted_reconcile_pull_reopens_after_pending_retry() {
     let fx = Fixture::new().await;
     let handler = fx.handler();
