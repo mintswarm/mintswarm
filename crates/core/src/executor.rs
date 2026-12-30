@@ -487,7 +487,10 @@ impl PlaneExecutor {
 
     /// [`PlaneExecutor::start`], writing the executor's own failure facts with `facts` on each
     /// failed attempt of a job whose handler names an issue ([`facts`](self::facts)).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "start's arguments and the failure facts' writer, each given"
+    )]
     pub fn start_with_facts(
         queue: PgJobQueue,
         listen: Config,
@@ -511,7 +514,10 @@ impl PlaneExecutor {
     }
 
     /// Starts the executor of [`PlaneExecutor::start`], with failure facts when `facts` is set.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "start's arguments and the optional failure facts' writer, each given"
+    )]
     fn launch(
         queue: PgJobQueue,
         listen: Config,
