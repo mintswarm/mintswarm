@@ -64,8 +64,13 @@
 //!     revokes the grant at best effort; a plane that serves no links is `FAILED_PRECONDITION`.
 //! - **Administration.** `BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn`,
 //!   `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners` are not built yet: each answers
-//!   `UNIMPLEMENTED` at once, with no session check. `GetSession` and `ListSessions` report every
-//!   session's admin window closed.
+//!   `UNIMPLEMENTED` at once, with no session check. `GetSession` and `ListSessions` report each
+//!   session's admin window from the domain's window state, with the service's window length
+//!   ([`AuthServiceImpl::with_admin_window`]): open at the time of the read, with its purpose
+//!   (unspecified for every purpose) and its closing time, `admin_window_at` plus the length;
+//!   closed, with no purpose and no closing time, otherwise. A window whose stored purpose names
+//!   no `ActionKind`, or names `ACTION_KIND_UNSPECIFIED`, holds no action under the window test,
+//!   so it is reported closed.
 //! - **Refresh and the broken-link transition.** [`AuthServiceImpl::user_token`] gives an
 //!   interactive caller's user token, refreshing it on demand under the link's row lock when it
 //!   is within [`REFRESH_MARGIN`] of its expiry, once across replicas, and re-checking the
@@ -98,15 +103,15 @@ pub mod web;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Pool;
 use mintswarm_config::ProviderSettings;
 use mintswarm_domain::auth::{
-    ClientKindName, GitHubSessionFacts, Identity, LoginBinding, PreSessionPurpose, Session,
-    TokenHash, absolute_expiry,
+    ClientKindName, DEFAULT_ADMIN_WINDOW, GitHubSessionFacts, Identity, LoginBinding,
+    PreSessionPurpose, Session, TokenHash, absolute_expiry,
 };
 use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId, SessionId};
 use mintswarm_github::UserTokens;
@@ -164,6 +169,7 @@ pub struct AuthServiceImpl {
     random: SystemRandom,
     links: Option<Arc<GitHubLinks>>,
     roles: Option<RepoRoleCache>,
+    admin_window: Duration,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -239,6 +245,7 @@ impl AuthServiceImpl {
             random: SystemRandom::new(),
             links: None,
             roles: github.map(|github| github.roles),
+            admin_window: DEFAULT_ADMIN_WINDOW,
         }
     }
 
@@ -248,6 +255,20 @@ impl AuthServiceImpl {
     pub fn with_links(mut self, links: GitHubLinks) -> Self {
         self.links = Some(Arc::new(links));
         self
+    }
+
+    /// The service with an admin window of `length`, `installation.admin_window`, in place of
+    /// [`DEFAULT_ADMIN_WINDOW`]; `GetSession`, `ListSessions` and the availability loader read
+    /// it.
+    #[must_use]
+    pub fn with_admin_window(mut self, length: Duration) -> Self {
+        self.admin_window = length;
+        self
+    }
+
+    /// How long an admin window stays open.
+    pub fn admin_window(&self) -> Duration {
+        self.admin_window
     }
 
     /// The session check the service's guarded RPCs call, for other services to share.
@@ -598,8 +619,14 @@ fn poll_refused(error: &AuthError) -> Status {
     }
 }
 
-/// `session` as its owner sees it, `current` when it is the caller's own.
-fn proto_session(session: &Session, current: bool) -> mintswarm_proto::auth::v1::Session {
+/// `session` as its owner sees it at `now`, `current` when it is the caller's own, with its
+/// admin window of `length` as the module docs say.
+fn proto_session(
+    session: &Session,
+    current: bool,
+    length: Duration,
+    now: SystemTime,
+) -> mintswarm_proto::auth::v1::Session {
     mintswarm_proto::auth::v1::Session {
         id: session.id.0.clone(),
         provider: session.provider.0.clone(),
@@ -612,11 +639,32 @@ fn proto_session(session: &Session, current: bool) -> mintswarm_proto::auth::v1:
         idle_limit: Some(proto_duration(session.idle_limit)),
         interactive: session.interactive,
         current,
-        admin_window: Some(AdminWindow {
+        admin_window: Some(proto_admin_window(session, length, now)),
+    }
+}
+
+/// `session`'s admin window of `length` at `now`: open with its purpose and closing time while
+/// the window is open and its purpose is every purpose or an `ActionKind` other than
+/// unspecified, and closed otherwise.
+fn proto_admin_window(session: &Session, length: Duration, now: SystemTime) -> AdminWindow {
+    let state = session.admin_window();
+    let purpose = match &state.purpose {
+        None => Some(ActionKind::Unspecified),
+        Some(purpose) => {
+            ActionKind::from_str_name(&purpose.0).filter(|kind| *kind != ActionKind::Unspecified)
+        }
+    };
+    match (purpose, state.closes_at(length)) {
+        (Some(purpose), Some(closes_at)) if state.is_open(now, length) => AdminWindow {
+            open: true,
+            purpose: purpose as i32,
+            closes_at: Some(prost_types::Timestamp::from(closes_at)),
+        },
+        _ => AdminWindow {
             open: false,
             purpose: ActionKind::Unspecified as i32,
             closes_at: None,
-        }),
+        },
     }
 }
 
@@ -798,8 +846,9 @@ impl AuthService for AuthServiceImpl {
         request: Request<GetSessionRequest>,
     ) -> Result<Response<GetSessionResponse>, Status> {
         let caller = self.check.authenticate(request.metadata()).await?;
+        let now = (self.clock)();
         Ok(Response::new(GetSessionResponse {
-            session: Some(proto_session(&caller.session, true)),
+            session: Some(proto_session(&caller.session, true, self.admin_window, now)),
         }))
     }
 
@@ -818,7 +867,14 @@ impl AuthService for AuthServiceImpl {
         let sessions = listed
             .iter()
             .filter(|session| session.validity(now).is_ok())
-            .map(|session| proto_session(session, session.id == caller.session.id))
+            .map(|session| {
+                proto_session(
+                    session,
+                    session.id == caller.session.id,
+                    self.admin_window,
+                    now,
+                )
+            })
             .collect();
         Ok(Response::new(ListSessionsResponse { sessions }))
     }
