@@ -386,6 +386,21 @@ It creates the installation's sign-in App, named `--base-name` (the sign-in App 
 
 It exits 0 once Device Flow is confirmed, 2 for a refusal before anything is created and 1 after. End of input during the walk-through exits 1 with the App stored; running `setup apps` again with `apps.sign-in` and its `client_id` set creates nothing and runs only the Device Flow check. Under [compose](#running-it-with-compose), the `setup` service runs it with `--page-listen 0.0.0.0:8765` published on the host's `127.0.0.1:8765`, the settings directory mounted read-write, and the database and SecretStore key of `serve`.
 
+## Choosing the ownership policy with `setup ownership`
+
+```sh
+mintswarm-server setup ownership --config mintswarm.yaml
+```
+
+It chooses `installation.ownership` for the project whose first code repository is `installation.config_repository`, on the host, as the keeper, with the keeper's key read from the SecretStore within 30 seconds and the operator's name from `USER`, else `LOGNAME`. The whole file must load, with the same overrides as `serve`.
+
+1. **The branch rules.** It prints the rules of the default branch, and of a separate settings branch, read from their rulesets with a metadata-read token, and says that classic branch protection is not read, so the facts may be partial. Where they cannot be read, or no ruleset `pull_request` rule applies, it asks `yes` or `no` for Code Owners review and for dismissing stale approvals.
+2. **The policy.** It asks `changes`, `github` by default or `reviewed`, and `bypass_by_owner` only under `reviewed`.
+3. **The owners.** It prints the config owners of `.mintswarm/config.yaml` at the default branch's accepted state, or at its head when there is none, with a warning when there are none.
+4. **The writes.** Only `yes` goes on. With no accepted state it records the shown head as the default branch's first accepted state, origin `onboarding`, under the project's lock, and writes nothing if one was recorded meanwhile. It then edits `installation.ownership` into the file at its real path, every other line kept, with `stated` only for the branches it could not read. A file changed since it was read, a failed write, or a flow-style or repeated `installation` prints the block to add by hand.
+
+It exits 0 once written, 2 for a refusal before the first prompt, and 1 for a decline or a failure after it. Restart `serve` to use the policy. [Setting up ownership](../../docs/architecture/authentication.md#setting-up-ownership-setup-ownership) gives the order and R21's finding on reading a branch's rules.
+
 ## Applying the `msw-state` rule once
 
 ```sh
