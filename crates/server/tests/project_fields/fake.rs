@@ -47,6 +47,8 @@ pub struct Repo {
     pub labels: Vec<String>,
     /// Whether it has issues enabled.
     pub has_issues: bool,
+    /// Whether the Apps' installation covers it; its installation read is a 404 otherwise.
+    pub installed: bool,
 }
 
 impl Default for Repo {
@@ -58,6 +60,7 @@ impl Default for Repo {
             rules: Vec::new(),
             labels: Vec::new(),
             has_issues: true,
+            installed: true,
         }
     }
 }
@@ -199,11 +202,11 @@ impl Fake {
         self.with(|world| world.seen.clone())
     }
 
-    /// Every request so far that is not a `GET`.
+    /// Every request so far that is neither a `GET` nor a GraphQL query.
     pub fn writes(&self) -> Vec<Seen> {
         self.seen()
             .into_iter()
-            .filter(|seen| seen.method != Method::GET)
+            .filter(|seen| seen.method != Method::GET && seen.path != "/graphql")
             .collect()
     }
 
@@ -328,6 +331,7 @@ fn route(world: &mut World, method: &Method, path: &str, query: &str, body: &Val
             field.options = fresh;
             Some((StatusCode::OK, field_json(field)))
         }
+        ("POST", ["graphql"]) => graphql(world, body),
         ("GET", ["orgs", _, "issue-types"]) => {
             let listed = if page(query) == 1 {
                 json!([{"name": "Design"}, {"name": "Plan"}, {"name": "Task"}])
@@ -343,6 +347,49 @@ fn route(world: &mut World, method: &Method, path: &str, query: &str, body: &Val
         }
         _ => None,
     }
+}
+
+/// A GraphQL query: `repository.issueFields`, the fields of the repository's organisation, in
+/// one page, a served repository's owner taken as its organisation.
+fn graphql(world: &World, body: &Value) -> Answer {
+    let query = body.get("query")?.as_str()?;
+    if !query.contains("issueFields") {
+        return None;
+    }
+    let variables = body.get("variables")?;
+    let owner = variables.get("owner")?.as_str()?;
+    let repo = variables.get("repo")?.as_str()?;
+    if !world.repos.contains_key(&format!("{owner}/{repo}")) {
+        return Some((StatusCode::OK, json!({"data": {"repository": null}})));
+    }
+    let nodes: Vec<Value> = world
+        .fields
+        .get(owner)
+        .into_iter()
+        .flatten()
+        .map(|field| {
+            let typename = if field.data_type == "text" {
+                "IssueFieldText"
+            } else {
+                "IssueFieldSingleSelect"
+            };
+            json!({
+                "__typename": typename,
+                "fullDatabaseId": field.id.to_string(),
+                "name": field.name,
+                "options": field.options.iter()
+                    .map(|(id, name)| json!({"databaseId": id, "name": name}))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Some((
+        StatusCode::OK,
+        json!({"data": {"repository": {"issueFields": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": nodes,
+        }}}}),
+    ))
 }
 
 fn create(world: &mut World, org: &str, body: &Value) -> Answer {
@@ -408,6 +455,7 @@ fn repo_route(
             }
             Some((StatusCode::OK, body))
         }
+        ["installation"] if !repo.installed => None,
         ["installation"] => Some((
             StatusCode::OK,
             json!({"id": 4242, "account": {"login": owner}, "app_id": 2, "permissions": {

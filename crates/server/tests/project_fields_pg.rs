@@ -334,7 +334,28 @@ async fn a_missing_or_uncovering_codeowners_is_an_error() {
     let (code, stdout, stderr) = world.check();
     assert_eq!(code, Some(1), "{stdout}{stderr}");
     assert!(
-        stdout.contains("error codeowners: no CODEOWNERS rule gives settings.yaml an owner"),
+        stdout.contains(
+            "error codeowners: no CODEOWNERS rule gives settings.yaml, mappings/default.yaml, \
+             trust.yaml, repository-settings/acme--widgets.yaml, \
+             permissions/agent/capability/name.yaml an owner"
+        ),
+        "{stdout}"
+    );
+
+    world.fake.change_repo(REPO, |repo| {
+        repo.files.insert(
+            "CODEOWNERS".to_owned(),
+            "/settings.yaml @acme/owners\n/trust.yaml @acme/owners\n".to_owned(),
+        );
+    });
+    let (code, stdout, stderr) = world.check();
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "error codeowners: no CODEOWNERS rule gives mappings/default.yaml, \
+             repository-settings/acme--widgets.yaml, permissions/agent/capability/name.yaml \
+             an owner"
+        ),
         "{stdout}"
     );
 }
@@ -415,6 +436,23 @@ async fn a_tracker_that_cannot_serve_its_role_is_an_error() {
         stdout.contains("  missing tracking issues_disabled"),
         "{stdout}"
     );
+    let needles = windows(&pem_body(private_key()));
+    assert_no_leak("stdout", &stdout, &needles);
+    assert_no_leak("stderr", &stderr, &needles);
+}
+
+#[tokio::test]
+async fn a_tracker_the_keepers_installation_does_not_cover_is_an_error() {
+    let world = World::new("mintswarm-settings", &apps_yaml(false)).await;
+    world.load_keeper_key().await;
+    world.fake.change_repo(REPO, |repo| repo.installed = false);
+    let (code, stdout, stderr) = world.check();
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("error roles: tracker acme--widgets cannot serve its record role tracking"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("ok roles"), "{stdout}");
     let needles = windows(&pem_body(private_key()));
     assert_no_leak("stdout", &stdout, &needles);
     assert_no_leak("stderr", &stderr, &needles);

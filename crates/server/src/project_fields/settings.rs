@@ -2,13 +2,16 @@
 //! the field roles and writing nothing to `field_maps`:
 //!
 //! - **CODEOWNERS:** the CODEOWNERS file at the settings location's head, read with the
-//!   operator's token, has a rule with owners covering the location's `settings.yaml`. A
-//!   missing file or an uncovered path is an error.
+//!   operator's token, has a rule with owners covering each of the location's documents:
+//!   `settings.yaml`, each tracker's mapping, `trust.yaml`, each repository settings document
+//!   and a path under `permissions/`, or `config.yaml` alone in the legacy shape. A missing
+//!   file is an error, and so is an uncovered path, every one named.
 //! - **Code-owner review:** a ruleset rule on the settings ref requires code-owner review. Only
 //!   rulesets count: classic branch protection is not read, and the error says so.
 //! - **Roles:** each tracker's serves report, from [`probe_project`] with the keeper's key, and
-//!   the bee's when the settings name it. A tracker that cannot serve its record role is an
-//!   error. Without a keeper in the settings, a warning that the roles were not checked.
+//!   the bee's when the settings name it. A tracker whose serves report lacks its record role,
+//!   or that has no report, is an error, whatever the probe failure behind it, an uncovered
+//!   tracker or a mapping that is missing or does not load among them. Without a keeper in the settings, a warning that the roles were not checked.
 //! - **Fork:** when the settings are on the work branch of a code repository that is a fork, a
 //!   warning naming the parent, since every pull request from the work branch carries the
 //!   settings upstream.
@@ -88,13 +91,37 @@ fn warning(out: &mut impl Write, check: &str, what: &str) {
     line(out, &format!("warning {check}: {what}"));
 }
 
-/// The path of the location's `settings.yaml` from the repository's root.
-fn settings_path(path: &str) -> String {
+/// `name` under the location's `path`, from the repository's root.
+fn at_location(path: &str, name: &str) -> String {
+    let path = path.trim_end_matches('/');
     if path.is_empty() {
-        "settings.yaml".to_owned()
+        name.to_owned()
     } else {
-        format!("{}/settings.yaml", path.trim_end_matches('/'))
+        format!("{path}/{name}")
     }
+}
+
+/// The paths of the location's documents CODEOWNERS must cover, from the repository's root:
+/// `settings.yaml`, each tracker's mapping, `trust.yaml`, each code repository's repository
+/// settings document and a path under `permissions/`; `config.yaml` alone in the legacy shape,
+/// which holds them all.
+fn document_paths(record: &ProjectRecord, path: &str, legacy: bool) -> Vec<String> {
+    if legacy {
+        return vec![at_location(path, "config.yaml")];
+    }
+    let mut names = vec!["settings.yaml".to_owned()];
+    for tracker in record.trackers() {
+        let name = format!("mappings/{}.yaml", tracker.mapping);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.push("trust.yaml".to_owned());
+    for repository in record.repositories() {
+        names.push(format!("repository-settings/{}.yaml", repository.repo_key));
+    }
+    names.push("permissions/agent/capability/name.yaml".to_owned());
+    names.iter().map(|name| at_location(path, name)).collect()
 }
 
 /// The CODEOWNERS check; whether it is an error.
@@ -136,19 +163,39 @@ async fn codeowners_check(inputs: &Inputs<'_>, out: &mut impl Write) -> bool {
             ),
         );
     };
-    let path = settings_path(&location.path);
-    let parsed = codeowners::parse(&text);
-    match parsed.rules.matching_rule(&path) {
-        Some(rule) if !rule.owners.is_empty() => {
-            line(out, &format!("ok {CHECK}"));
-            false
+    let settings = RepoPath(at_location(&location.path, "settings.yaml").into_bytes());
+    let legacy = match inputs.host.read_file(&repo, &head, &settings).await {
+        Ok(found) => found.is_none(),
+        Err(cause) => {
+            return error(
+                out,
+                CHECK,
+                &format!("settings.yaml cannot be read: {cause}"),
+            );
         }
-        _ => error(
-            out,
-            CHECK,
-            &format!("no CODEOWNERS rule gives {path} an owner; {REASON}"),
-        ),
+    };
+    let parsed = codeowners::parse(&text);
+    let uncovered: Vec<String> = document_paths(inputs.record, &location.path, legacy)
+        .into_iter()
+        .filter(|path| {
+            !parsed
+                .rules
+                .matching_rule(path)
+                .is_some_and(|rule| !rule.owners.is_empty())
+        })
+        .collect();
+    if uncovered.is_empty() {
+        line(out, &format!("ok {CHECK}"));
+        return false;
     }
+    error(
+        out,
+        CHECK,
+        &format!(
+            "no CODEOWNERS rule gives {} an owner; {REASON}",
+            uncovered.join(", ")
+        ),
+    )
 }
 
 /// The code-owner review check, from rulesets alone; whether it is an error.
@@ -331,9 +378,46 @@ async fn roles_check(inputs: Inputs<'_>, out: &mut impl Write) -> bool {
         }
     }
     let mut failed = false;
+    for tracker in inputs.record.trackers() {
+        let serves = report
+            .serves
+            .iter()
+            .find(|serves| serves.tracker == tracker.tracker_key);
+        if serves.is_some_and(|serves| serves.serves.contains(&tracker.role)) {
+            continue;
+        }
+        let missing: Vec<String> = serves
+            .into_iter()
+            .flat_map(|serves| &serves.missing)
+            .filter(|missing| missing.role == tracker.role)
+            .map(|missing| missing.capability.name())
+            .collect();
+        let why = if missing.is_empty() {
+            "the probe gave no serves report for it".to_owned()
+        } else {
+            missing.join(", ")
+        };
+        failed |= error(
+            out,
+            CHECK,
+            &format!(
+                "tracker {} cannot serve its record role {}: {why}",
+                tracker.tracker_key, tracker.role
+            ),
+        );
+    }
     for failure in &report.failures {
-        if matches!(failure, ProbeFailure::TrackerRefused { .. }) {
-            failed |= error(out, CHECK, &failure.subject());
+        let names_a_tracker = matches!(
+            failure,
+            ProbeFailure::NotCovered { .. }
+                | ProbeFailure::MissingMapping { .. }
+                | ProbeFailure::DocumentNotLoaded { .. }
+        );
+        if names_a_tracker {
+            line(
+                out,
+                &format!("  probe {}: {}", failure.check(), failure.subject()),
+            );
         }
     }
     if !failed {
