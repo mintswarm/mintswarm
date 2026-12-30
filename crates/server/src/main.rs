@@ -26,6 +26,7 @@ use mintswarm_server::check;
 use mintswarm_server::check_run;
 use mintswarm_server::cla;
 use mintswarm_server::comment;
+use mintswarm_server::confirm;
 use mintswarm_server::facts_import;
 use mintswarm_server::label;
 use mintswarm_server::land;
@@ -148,6 +149,15 @@ enum Command {
     /// Create, revoke, remove or list the static login tokens of the plane's token login
     /// providers
     LoginTokens(LoginTokensArgs),
+    /// Confirm an administration action on the plane's host with the one-time code CODE that
+    /// `BeginHostConfirm` gave: print the code's session's identity, provider, client kind, host,
+    /// creation time and purpose, ask for `yes`, and only then use the code and open the
+    /// session's admin window for that purpose alone, opened by `host_confirmation`, in one
+    /// transaction. Exit 0 when confirmed, 2 for a bad argument, settings that do not load or a
+    /// runtime that cannot start, 1 for an unknown, used or expired code, a purpose that is not a
+    /// plane administration action, a session or identity that is gone, a declined prompt or a
+    /// database failure
+    Confirm(ConfirmArgs),
     /// Run one of the plane's jobs or built-ins for one subject, as the plane runs it
     Tool(ToolArgs),
     /// Apply the msw-state rule once to each issue given: plan each issue's pair on the plane's
@@ -567,6 +577,17 @@ struct LoginTokensNameArgs {
 /// The `login-tokens list` options.
 #[derive(Debug, Args)]
 struct LoginTokensListArgs {
+    /// The plane's settings file, whose database is used
+    #[arg(long, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+}
+
+/// The `confirm` options.
+#[derive(Debug, Args)]
+struct ConfirmArgs {
+    /// The one-time code `BeginHostConfirm` gave
+    #[arg(value_name = "CODE", value_parser = NonEmptyStringValueParser::new())]
+    code: String,
     /// The plane's settings file, whose database is used
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
@@ -1518,6 +1539,7 @@ fn main() -> ExitCode {
             action: FactsAction::Import(args),
         }) => run_facts_import(args),
         Command::LoginTokens(LoginTokensArgs { action }) => run_login_tokens(action),
+        Command::Confirm(args) => run_confirm(&args),
         Command::Tool(ToolArgs {
             action: ToolAction::FileTickets(args),
         }) => run_file_tickets(args),
@@ -1780,6 +1802,33 @@ fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
     });
     // The stdin thread may still wait on a line; it ends with the process.
     runtime.shutdown_timeout(RUNTIME_STOP);
+    ExitCode::from(code)
+}
+
+/// Runs `confirm` on the database of the settings at `--config`: exit 0 when confirmed, or one
+/// line on stderr and exit 2 for a refusal before the database is reached, 1 for anything else.
+fn run_confirm(args: &ConfirmArgs) -> ExitCode {
+    let loaded =
+        load_config(&args.config).and_then(|config| Ok(plane::database_config(&config.database)?));
+    let database = match loaded {
+        Ok(database) => database,
+        Err(error) => {
+            eprintln!("mintswarm-server confirm: {error}");
+            return ExitCode::from(confirm::REFUSED);
+        }
+    };
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server confirm: cannot start the runtime");
+        return ExitCode::from(confirm::REFUSED);
+    };
+    let code = runtime.block_on(confirm::run(
+        &args.code,
+        &database,
+        &SystemTime::now,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    ));
     ExitCode::from(code)
 }
 

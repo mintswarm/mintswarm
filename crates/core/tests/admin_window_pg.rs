@@ -2,8 +2,10 @@
 //! and purpose, the paired CHECK refusing an opener without a window time and an unknown opener,
 //! the window step resetting an open window and leaving a closed one as it was, only a GitHub
 //! fresh sign-in's window holding the endpoint admin rows, `GetSession` and `ListSessions`
-//! reporting the window open inside its length and closed outside it, and the session's row
-//! lock timing out. No real credential or network is used.
+//! reporting the window open inside its length and closed outside it, the session's row lock
+//! timing out, the classing of every action kind as plane administration or not, and a host
+//! confirmation opening the window for its purpose alone, refused when used, expired, unknown or
+//! not a plane purpose. No real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -15,14 +17,15 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ProviderKind, ProviderSettings};
-use mintswarm_core::admin_window::{self, WindowStep};
+use mintswarm_core::admin_window::{self, HostConfirmed, WindowStep};
 use mintswarm_core::auth_service::{AuthServiceImpl, Clock};
-use mintswarm_core::auth_store::{AuthStoreError, login_tokens, sessions};
+use mintswarm_core::auth_store::{AuthStoreError, host_confirmations, login_tokens, sessions};
 use mintswarm_core::ext::PgTx;
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
-    AdminPurpose, AdminWindowOpener, LoginToken, SessionLimits, TokenHash,
+    AdminPurpose, AdminScope, AdminWindowOpener, HostConfirmation, LoginToken, OneTimeRefusal,
+    SessionLimits, TokenHash,
 };
 use mintswarm_domain::ids::{ProviderId, SessionId};
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
@@ -627,4 +630,219 @@ async fn the_session_row_lock_waits_and_times_out() {
         .expect("the lock is granted once the holder ends");
     assert!(locked.is_some());
     after.commit().await.expect("the transaction commits");
+}
+
+/// A host confirmation of `code` for `session`, of stored purpose `purpose`, issued at
+/// `created_at`.
+fn host_code(
+    code: &[u8],
+    session: &Signed,
+    purpose: &str,
+    created_at: SystemTime,
+) -> HostConfirmation {
+    HostConfirmation {
+        code_hash: TokenHash::of(code),
+        session: session.id.clone(),
+        purpose: AdminPurpose(purpose.to_owned()),
+        created_at,
+        expires_at: HostConfirmation::expiry_for(created_at),
+        used_at: None,
+    }
+}
+
+impl World {
+    /// Stores `confirmation`, committed.
+    async fn store_code(&self, confirmation: &HostConfirmation) {
+        let tx = self.begin().await;
+        host_confirmations::insert(&tx, confirmation)
+            .await
+            .expect("the code is stored");
+        tx.commit().await.expect("the transaction commits");
+    }
+
+    /// `hash`'s host confirmation row as JSON, read through the admin client.
+    async fn code_row(&self, hash: &TokenHash) -> String {
+        self.admin
+            .query_one(
+                "SELECT to_jsonb(c)::text FROM mintswarm.host_confirmations c \
+                 WHERE code_hash = $1::bytea",
+                &[&hash.0.as_slice()],
+            )
+            .await
+            .expect("the code's row is read")
+            .get(0)
+    }
+
+    /// Uses the code of `hash` at `now`, committing only when the window opened.
+    async fn confirm(&self, hash: &TokenHash, now: SystemTime) -> HostConfirmed {
+        let tx = self.begin().await;
+        let answer = admin_window::open_by_host_confirmation(&tx, hash, now)
+            .await
+            .expect("the confirmation runs");
+        if matches!(answer, HostConfirmed::Opened(_)) {
+            tx.commit().await.expect("the transaction commits");
+        } else {
+            tx.rollback().await.expect("the transaction rolls back");
+        }
+        answer
+    }
+}
+
+#[test]
+fn plane_administration_classes_every_action_kind() {
+    let plane = [
+        ActionKind::AcceptOwners,
+        ActionKind::RunnerRegistrationToken,
+        ActionKind::LoginToken,
+        ActionKind::RevokeAnySession,
+        ActionKind::PlaneSettings,
+    ];
+    let mut walked = 0;
+    for value in 0..64 {
+        let Ok(kind) = ActionKind::try_from(value) else {
+            continue;
+        };
+        walked += 1;
+        assert_eq!(
+            admin_window::is_plane_administration(kind),
+            plane.contains(&kind),
+            "{kind:?}"
+        );
+        assert_eq!(
+            admin_window::is_plane_purpose(&admin_window::purpose(kind)),
+            admin_window::is_plane_administration(kind),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(walked, 24);
+    assert!(!admin_window::is_plane_purpose(&AdminPurpose(
+        "ACTION_KIND_NOT_A_VALUE".to_owned()
+    )));
+    assert!(!admin_window::is_plane_purpose(
+        &AdminPurpose(String::new())
+    ));
+}
+
+#[tokio::test]
+async fn a_host_confirmation_opens_the_window_for_its_purpose_alone() {
+    let world = setup().await;
+    let signed = world.sign_in("laptop").await;
+    let code = host_code(
+        b"login-token code",
+        &signed,
+        "ACTION_KIND_LOGIN_TOKEN",
+        t0(),
+    );
+    world.store_code(&code).await;
+
+    let now = t0() + MINUTE;
+    let answer = world.confirm(&code.code_hash, now).await;
+    assert_eq!(
+        answer,
+        HostConfirmed::Opened(HostConfirmation {
+            used_at: Some(now),
+            ..code.clone()
+        })
+    );
+    let tx = world.begin().await;
+    let stored = host_confirmations::find(&tx, &code.code_hash)
+        .await
+        .unwrap()
+        .expect("the code is stored");
+    assert_eq!(stored.used_at, Some(now));
+    let session = sessions::find(&tx, &signed.id).await.unwrap().unwrap();
+    tx.rollback().await.expect("the transaction rolls back");
+    assert_eq!(session.admin_window_at, Some(now));
+    assert_eq!(
+        session.admin_window_opener,
+        Some(AdminWindowOpener::HostConfirmation)
+    );
+    assert_eq!(
+        session.admin_purpose,
+        Some(AdminPurpose("ACTION_KIND_LOGIN_TOKEN".to_owned()))
+    );
+    let window = session.admin_window();
+    assert!(window.holds(
+        now,
+        LENGTH,
+        &admin_window::purpose(ActionKind::LoginToken),
+        AdminScope::Plane
+    ));
+    assert!(!window.holds(
+        now,
+        LENGTH,
+        &admin_window::purpose(ActionKind::PlaneSettings),
+        AdminScope::Plane
+    ));
+    assert!(!window.holds(
+        now,
+        LENGTH,
+        &admin_window::purpose(ActionKind::BranchProtection),
+        AdminScope::GitHub
+    ));
+}
+
+#[tokio::test]
+async fn a_used_expired_or_unknown_host_confirmation_is_refused_with_nothing_written() {
+    let world = setup().await;
+    let signed = world.sign_in("laptop").await;
+    let now = t0() + 20 * MINUTE;
+    let used = HostConfirmation {
+        used_at: Some(t0()),
+        ..host_code(b"used code", &signed, "ACTION_KIND_LOGIN_TOKEN", t0())
+    };
+    let expired = host_code(
+        b"expired code",
+        &signed,
+        "ACTION_KIND_LOGIN_TOKEN",
+        now - 11 * MINUTE,
+    );
+    world.store_code(&used).await;
+    world.store_code(&expired).await;
+    let before = world.row(&signed).await;
+    let used_row = world.code_row(&used.code_hash).await;
+    let expired_row = world.code_row(&expired.code_hash).await;
+
+    assert_eq!(
+        world.confirm(&used.code_hash, now).await,
+        HostConfirmed::Refused(OneTimeRefusal::Used)
+    );
+    assert_eq!(
+        world.confirm(&expired.code_hash, now).await,
+        HostConfirmed::Refused(OneTimeRefusal::Expired)
+    );
+    assert_eq!(
+        world.confirm(&TokenHash::of(b"never stored"), now).await,
+        HostConfirmed::Missing
+    );
+    assert_eq!(world.row(&signed).await, before);
+    assert_eq!(world.code_row(&used.code_hash).await, used_row);
+    assert_eq!(world.code_row(&expired.code_hash).await, expired_row);
+}
+
+#[tokio::test]
+async fn a_host_confirmation_of_a_github_purpose_is_refused_and_rolled_back() {
+    let world = setup().await;
+    let signed = world.sign_in("laptop").await;
+    let code = host_code(
+        b"github code",
+        &signed,
+        "ACTION_KIND_BRANCH_PROTECTION",
+        t0(),
+    );
+    world.store_code(&code).await;
+    let before = world.row(&signed).await;
+
+    assert_eq!(
+        world.confirm(&code.code_hash, t0() + MINUTE).await,
+        HostConfirmed::NotPlanePurpose
+    );
+    let tx = world.begin().await;
+    let stored = host_confirmations::find(&tx, &code.code_hash)
+        .await
+        .unwrap()
+        .expect("the code is stored");
+    tx.rollback().await.expect("the transaction rolls back");
+    assert_eq!(stored.used_at, None);
+    assert_eq!(world.row(&signed).await, before);
 }

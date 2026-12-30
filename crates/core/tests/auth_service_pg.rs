@@ -2,8 +2,9 @@
 //! and an injected clock: the login RPCs without a session and every other RPC refused without
 //! one; the session check's refusals and its right check; a token-provider login's grant, its
 //! stored session and its expiry cap; a revoked, expired or removed static login token ending its
-//! sessions at the next request; the caller's own sessions listed and revoked; and the
-//! `last_seen` debounce. No real credential or network is used.
+//! sessions at the next request; the caller's own sessions listed and revoked; the
+//! `last_seen` debounce; and `BeginHostConfirm` storing a code bound to the calling session and
+//! refusing a purpose outside plane administration. No real credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -15,6 +16,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{ProviderKind, ProviderSettings};
+use mintswarm_core::admin_window::ENDPOINT_ADMIN_ROWS;
 use mintswarm_core::auth_service::{AuthServiceImpl, Caller, Clock, LAST_SEEN_DEBOUNCE, Right};
 use mintswarm_core::auth_store::{login_tokens, sessions};
 use mintswarm_core::ext::PgTx;
@@ -411,12 +413,6 @@ async fn every_administration_rpc(service: &AuthServiceImpl, token: Option<&str>
     };
     push(
         service
-            .begin_host_confirm(request(BeginHostConfirmRequest::default(), token))
-            .await
-            .map(drop),
-    );
-    push(
-        service
             .get_accepted_state(request(GetAcceptedStateRequest::default(), token))
             .await
             .map(drop),
@@ -439,11 +435,109 @@ async fn the_administration_rpcs_answer_unimplemented() {
     let token = session_token(&world.login(TOKEN, CI_TOKEN, "laptop").await.unwrap());
     for session in [None, Some(token.as_str())] {
         let results = every_administration_rpc(&world.service, session).await;
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 2);
         for status in results {
             assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
         }
     }
+}
+
+/// The number of `host_confirmations` rows.
+async fn host_confirmation_rows(admin: &Client) -> i64 {
+    admin
+        .query_one("SELECT count(*) FROM mintswarm.host_confirmations", &[])
+        .await
+        .expect("the table counts its rows")
+        .get(0)
+}
+
+#[tokio::test]
+async fn begin_host_confirm_stores_a_code_bound_to_the_calling_session() {
+    let world = setup().await;
+    world
+        .store_token("ci", TOKEN, CI_TOKEN, t0() + 90 * DAY)
+        .await;
+    let grant = world.login(TOKEN, CI_TOKEN, "laptop").await.unwrap();
+    let token = session_token(&grant);
+    let answer = world
+        .service
+        .begin_host_confirm(with_bearer(
+            BeginHostConfirmRequest {
+                purpose: ActionKind::LoginToken as i32,
+            },
+            &token,
+        ))
+        .await
+        .expect("the code is issued")
+        .into_inner();
+    assert_eq!(answer.code.len(), 43);
+    assert!(
+        answer
+            .code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+        "the code is base64url"
+    );
+    assert_eq!(host_confirmation_rows(&world.admin).await, 1);
+    let row = world
+        .admin
+        .query_one(
+            "SELECT code_hash, session, purpose, used_at IS NULL, created_at, expires_at \
+             FROM mintswarm.host_confirmations",
+            &[],
+        )
+        .await
+        .expect("the code's row is read");
+    assert_eq!(
+        row.get::<_, Vec<u8>>(0),
+        TokenHash::of(answer.code.as_bytes()).0.to_vec()
+    );
+    assert_eq!(row.get::<_, String>(1), grant.session_id);
+    assert_eq!(row.get::<_, String>(2), "ACTION_KIND_LOGIN_TOKEN");
+    assert!(row.get::<_, bool>(3));
+    let created_at: SystemTime = row.get(4);
+    let expires_at: SystemTime = row.get(5);
+    assert_eq!(expires_at, created_at + 10 * MINUTE);
+    assert_eq!(
+        answer.expires_at,
+        Some(prost_types::Timestamp::from(expires_at))
+    );
+}
+
+#[tokio::test]
+async fn begin_host_confirm_refuses_a_purpose_outside_plane_administration() {
+    let world = setup().await;
+    let token = world.ci_session().await;
+    let purposes = [
+        ActionKind::Unspecified as i32,
+        ActionKind::Comment as i32,
+        9999,
+    ]
+    .into_iter()
+    .chain(ENDPOINT_ADMIN_ROWS.iter().map(|kind| *kind as i32));
+    for purpose in purposes {
+        let refused = world
+            .service
+            .begin_host_confirm(with_bearer(BeginHostConfirmRequest { purpose }, &token))
+            .await
+            .expect_err("the purpose is refused");
+        assert_eq!(refused.code(), Code::InvalidArgument, "{purpose}");
+    }
+    assert_eq!(host_confirmation_rows(&world.admin).await, 0);
+}
+
+#[tokio::test]
+async fn begin_host_confirm_needs_a_session() {
+    let world = setup().await;
+    let refused = world
+        .service
+        .begin_host_confirm(Request::new(BeginHostConfirmRequest {
+            purpose: ActionKind::LoginToken as i32,
+        }))
+        .await
+        .expect_err("a request without a session is refused");
+    assert_eq!(refused.code(), Code::Unauthenticated);
+    assert_eq!(host_confirmation_rows(&world.admin).await, 0);
 }
 
 #[tokio::test]

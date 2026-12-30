@@ -4453,8 +4453,8 @@ terms:
     definition: >-
       What a project's admission is judged by: its intake trust, the issue kinds of each
       tracking tracker's mapping, its de-admission grace, state and short-title locations and
-      component label pattern, read at its settings commit, and its component names, read at its
-      definitions commit.
+      component label template and per-name labels, read at its settings commit, and its
+      component names, read at its definitions commit.
     kind: "project"
     see: ["admission", "intake trust", "settings-only read", "definitions-only read"]
     refs: ["crates/core/src/watch/trust.rs"]
@@ -4873,3 +4873,93 @@ terms:
     kind: "project"
     see: ["fact journal"]
     refs: ["docs/architecture/metrics.md#the-journal", "crates/proto/src/otlp/journal.rs"]
+
+  - term: "metrics report"
+    definition: >-
+      The figures of a window of facts, grouped by item, stage or week and printed as Markdown,
+      JSON Lines or CSV, built by rules::metrics from the ledger of every fact: printed by tool
+      metrics report from the fact journal and served by FactsService.GetReport from the facts
+      table, byte for byte alike for the same facts.
+    kind: "project"
+    see: ["figure", "metrics ledger", "facts table", "fact journal"]
+    refs: ["docs/architecture/metrics.md#reports", "crates/rules/src/metrics.rs"]
+    symbols: ["Report"]
+
+  - term: "metrics ledger"
+    aliases: ["ledger"]
+    definition: >-
+      The facts of a journal or of the facts table, read in write order and folded by id into
+      one copy of each, from which every figure of a metrics report is derived.
+    kind: "project"
+    see: ["fact", "metrics report"]
+    refs: ["crates/rules/src/metrics/fold.rs"]
+    symbols: ["Ledger"]
+
+  - term: "component label"
+    definition: >-
+      The tracker label that marks an issue or a pull request as touching a component: the exact
+      label tracker.components.labels names for it, else its name in the mapping's label
+      template, with whatever prefix and characters the project's own labels use.
+    kind: "project"
+    see: ["component"]
+    refs: ["docs/architecture/project-trackers.md"]
+    symbols: ["ComponentLabels"]
+
+  - term: "operator check"
+    definition: >-
+      A check of one tracker that an operator runs by hand with their own token through project
+      fields check, comparing each field role's listed options with the tracker mapping and
+      checking the settings location's code-owner protection, the roles each tracker can serve
+      and settings on a fork's work branch.
+    kind: "project"
+    see: ["field role", "tracker mapping"]
+    refs: ["docs/architecture/field-maps.md#clearing", "docs/architecture/project-trackers.md"]
+    symbols: ["check_passed", "pass_check"]
+
+  - term: "field drift"
+    definition: >-
+      A difference between a field role's mapping and the tracker field it names, found by a
+      passive check or an operator check and recorded in the role's field_maps row, which runs
+      the affected scope on the role's default.
+    kind: "project"
+    see: ["field role", "operator check"]
+    not: ["drift check"]
+    refs: ["docs/architecture/field-maps.md#findings-and-fallback"]
+    symbols: ["field_map_drift"]
+
+  - term: "same-account check"
+    definition: >-
+      The check that an authorisation for an identity already linked to GitHub comes from the
+      GitHub user id its link holds, refusing any other account and storing nothing of its token
+      pair.
+    kind: "project"
+    see: ["GitHub link", "fresh sign-in"]
+    refs: ["docs/architecture/authentication.md#the-github-link"]
+
+  - term: "CODEOWNERS change"
+    definition: >-
+      A commit that adds, changes or removes a file at any of the CODEOWNERS paths
+      (.github/CODEOWNERS, CODEOWNERS or docs/CODEOWNERS), including a file that is not the one
+      in force.
+    kind: "project"
+    see: ["accepted state", "ownership policy"]
+    refs: ["crates/domain/src/hosting.rs"]
+
+  - term: "ownership drift"
+    definition: >-
+      The mark an accepted state carries under the reviewed ownership policy once a change on
+      its branch does not count, naming the first such commit; the state stays before that
+      commit.
+    kind: "project"
+    see: ["accepted state", "ownership policy"]
+    not: ["drift check"]
+    refs: ["crates/domain/src/auth.rs"]
+
+  - term: "owner approval"
+    aliases: ["qualifying approval"]
+    definition: >-
+      A review of a merged pull request by a config owner under the accepted state before the
+      change, other than the change's author, submitted before the merge and whose state was
+      APPROVED and not dismissed when the pull request merged, as GitHub reports it.
+    kind: "project"
+    see: ["config owner", "ownership policy"]

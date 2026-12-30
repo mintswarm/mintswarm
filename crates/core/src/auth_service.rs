@@ -63,8 +63,9 @@
 //!     none, and never a token.
 //!   - `Unlink` deletes the caller's link and its SecretStore entry in one transaction, then
 //!     revokes the grant at best effort; a plane that serves no links is `FAILED_PRECONDITION`.
-//! - **Administration.** `BeginFreshSignIn`, `PollFreshSignIn` and `CompleteFreshSignIn` call
-//!   the session check first; the fresh sign-in's rules are in `auth_service/fresh_sign_in.rs`.
+//! - **Administration.** `BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn` and
+//!   `BeginHostConfirm` call the session check first; the fresh sign-in's rules are in
+//!   `auth_service/fresh_sign_in.rs`.
 //!   - `BeginFreshSignIn` refuses a non-interactive session with `PERMISSION_DENIED`, a
 //!     provider neither the session's own nor the github provider of its GitHub link with
 //!     `INVALID_ARGUMENT`, a linked session of another kind on a plane that serves no links or
@@ -86,11 +87,17 @@
 //!     fails.
 //!   - `CompleteFreshSignIn` is `FAILED_PRECONDITION` for a github provider: a GitHub fresh
 //!     sign-in completes by device flow or through the HTTP edge. The session's own oidc
-//!     provider is `UNIMPLEMENTED` on all three.
+//!     provider is `UNIMPLEMENTED` on all three fresh sign-in RPCs.
+//!   - `BeginHostConfirm` refuses with `INVALID_ARGUMENT` a purpose that is not a plane
+//!     administration action ([`admin_window::is_plane_administration`]): unspecified, unknown,
+//!     or a GitHub action, which needs a fresh GitHub sign-in. It mints a code of 256 random
+//!     bits, stores only its SHA-256 as a host confirmation bound to the caller's session and
+//!     the purpose's value name, expiring 10 minutes after issue, and returns the code with its
+//!     expiry. A host operator uses it with `mintswarm-server confirm`.
 //!
-//!   `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners` are not built yet: each answers
-//!   `UNIMPLEMENTED` at once, with no session check. `GetSession` and `ListSessions` report each
-//!   session's admin window from the domain's window state, with the service's window length
+//!   `GetAcceptedState` and `AcceptOwners` are not built yet: each answers `UNIMPLEMENTED` at
+//!   once, with no session check. `GetSession` and `ListSessions` report each session's admin
+//!   window from the domain's window state, with the service's window length
 //!   ([`AuthServiceImpl::with_admin_window`]): open at the time of the read, with its purpose
 //!   (unspecified for every purpose) and its closing time, `admin_window_at` plus the length;
 //!   closed, with no purpose and no closing time, otherwise. A window whose stored purpose names
@@ -137,8 +144,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Pool;
 use mintswarm_config::ProviderSettings;
 use mintswarm_domain::auth::{
-    ClientKindName, DEFAULT_ADMIN_WINDOW, GitHubSessionFacts, Identity, LoginBinding,
-    PreSessionPurpose, Session, TokenHash, absolute_expiry,
+    ClientKindName, DEFAULT_ADMIN_WINDOW, GitHubSessionFacts, HostConfirmation, Identity,
+    LoginBinding, PreSessionPurpose, Session, TokenHash, absolute_expiry,
 };
 use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId, SessionId};
 use mintswarm_github::UserTokens;
@@ -180,9 +187,10 @@ pub use oidc::{
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 use repo_roles::RepoRoleCache;
 
+use crate::admin_window;
 use crate::auth_store::{
-    AuthStoreError, Consumed, Uniqueness, bindings, device_logins, identities, pre_sessions,
-    sessions,
+    AuthStoreError, Consumed, Uniqueness, bindings, device_logins, host_confirmations, identities,
+    pre_sessions, sessions,
 };
 use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
 use check::{database_unavailable, store_status};
@@ -1317,9 +1325,41 @@ impl AuthService for AuthServiceImpl {
 
     async fn begin_host_confirm(
         &self,
-        _request: Request<BeginHostConfirmRequest>,
+        request: Request<BeginHostConfirmRequest>,
     ) -> Result<Response<BeginHostConfirmResponse>, Status> {
-        Err(not_built("BeginHostConfirm"))
+        let caller = self.check.authenticate(request.metadata()).await?;
+        let kind = ActionKind::try_from(request.into_inner().purpose)
+            .ok()
+            .filter(|kind| admin_window::is_plane_administration(*kind))
+            .ok_or_else(|| {
+                Status::invalid_argument(
+                    "the purpose must be a plane administration action; GitHub admin actions \
+                     need a fresh GitHub sign-in",
+                )
+            })?;
+        let code = mint_token(&self.random)
+            .map_err(|_| Status::internal("no random code could be made"))?;
+        let created_at = (self.clock)();
+        let confirmation = HostConfirmation {
+            code_hash: TokenHash::of(code.as_bytes()),
+            session: caller.session.id.clone(),
+            purpose: admin_window::purpose(kind),
+            created_at,
+            expires_at: HostConfirmation::expiry_for(created_at),
+            used_at: None,
+        };
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|_| database_unavailable())?;
+        if let Err(error) = host_confirmations::insert(&tx, &confirmation).await {
+            let _ = tx.rollback().await;
+            return Err(store_status(&error));
+        }
+        tx.commit().await.map_err(|_| database_unavailable())?;
+        Ok(Response::new(BeginHostConfirmResponse {
+            code,
+            expires_at: Some(prost_types::Timestamp::from(confirmation.expires_at)),
+        }))
     }
 
     async fn get_accepted_state(

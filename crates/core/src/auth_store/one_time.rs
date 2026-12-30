@@ -202,6 +202,10 @@ pub mod host_confirmations {
     const LOCK: &str = "SELECT code_hash, session, purpose, created_at, expires_at, used_at \
          FROM mintswarm.host_confirmations WHERE code_hash = $1::bytea FOR UPDATE";
 
+    /// The host confirmation of code hash `$1`, every column in order, unlocked.
+    const FIND: &str = "SELECT code_hash, session, purpose, created_at, expires_at, used_at \
+         FROM mintswarm.host_confirmations WHERE code_hash = $1::bytea";
+
     /// Marks the host confirmation of code hash `$1` used at `$2`.
     const USE: &str = "UPDATE mintswarm.host_confirmations SET used_at = $2::timestamptz \
          WHERE code_hash = $1::bytea";
@@ -222,6 +226,16 @@ pub mod host_confirmations {
             )
             .await?;
         Ok(())
+    }
+
+    /// The host confirmation whose code hashes to `hash` as stored, used or not: it takes no
+    /// lock and writes nothing.
+    pub async fn find(
+        tx: &PgTx,
+        hash: &TokenHash,
+    ) -> Result<Option<HostConfirmation>, AuthStoreError> {
+        let row = tx.limited().query_opt(FIND, &[&hash.0.as_slice()]).await?;
+        row.map(|row| confirmation(&row)).transpose()
     }
 
     /// Uses the host confirmation whose code hashes to `hash` at `now`, if the domain allows it.

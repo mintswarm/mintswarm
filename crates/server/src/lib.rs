@@ -32,7 +32,9 @@
 //! `tool cla check` reads and prints, which the `cla rows`, `cla record` and `cla mark-evidence`
 //! subcommands do. [`login_tokens`] creates, revokes, removes and lists the static login tokens
 //! of the plane's token login providers, which the `login-tokens create|revoke|remove|list`
-//! subcommands do. [`secret`] loads a file's bytes, such as an App's private key, into the
+//! subcommands do, and [`confirm`] uses a host confirmation's one-time code to open its session's
+//! admin window for its purpose, once the host operator types `yes`, which the `confirm`
+//! subcommand does. [`secret`] loads a file's bytes, such as an App's private key, into the
 //! SecretStore as a new version of one entry, which the `secret set` subcommand does.
 //! [`facts_import`] loads the fact journal's day files into the plane's facts table, which the
 //! `facts import` subcommand does. [`tool`]
@@ -50,6 +52,7 @@ pub mod check;
 pub mod check_run;
 pub mod cla;
 pub mod comment;
+pub mod confirm;
 pub mod control_api;
 pub mod facts_import;
 pub mod label;

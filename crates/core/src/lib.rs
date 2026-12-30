@@ -12,6 +12,8 @@
 //! runner's outbox position, notified on `msw_job_log` and folded into summaries after 90 days.
 //! [`facts`] is the plane's facts table: the append-only store of the facts it is given, one
 //! row per exact copy of a record, in commit order, kept apart from the job log.
+//! Its [`FactsServiceImpl`](facts::FactsServiceImpl) serves the fact feed,
+//! `mintswarm.facts.v1.FactsService`, over it.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
 //! through the job log and the blob store. [`runner_service`] holds the plane's
