@@ -798,7 +798,7 @@ Exit codes:
 
 - `0`: confirmed; the window is open for the code's purpose.
 - `2`: refused before the database is reached: a bad argument, settings that do not load, or a runtime that cannot start. One `mintswarm-server confirm: ` line on stderr says why.
-- `1`: anything else: an unknown, used or expired code, a purpose that is not a plane administration action, a session that is gone, a declined prompt, a database that cannot be reached or fails, or output that could not be written. Nothing is written, and one `mintswarm-server confirm: ` line on stderr says why.
+- `1`: anything else: an unknown, used or expired code, a purpose that is not a plane administration action, a session or identity that is gone, a declined prompt, a database that cannot be reached or fails, or output that could not be written. Nothing is written, and one `mintswarm-server confirm: ` line on stderr says why.
 
 ## Re-classifying a split issue as the keeper
 

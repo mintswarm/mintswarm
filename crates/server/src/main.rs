@@ -155,8 +155,8 @@ enum Command {
     /// session's admin window for that purpose alone, opened by `host_confirmation`, in one
     /// transaction. Exit 0 when confirmed, 2 for a bad argument, settings that do not load or a
     /// runtime that cannot start, 1 for an unknown, used or expired code, a purpose that is not a
-    /// plane administration action, a session that is gone, a declined prompt or a database
-    /// failure
+    /// plane administration action, a session or identity that is gone, a declined prompt or a
+    /// database failure
     Confirm(ConfirmArgs),
     /// Run one of the plane's jobs or built-ins for one subject, as the plane runs it
     Tool(ToolArgs),
@@ -1805,10 +1805,8 @@ fn run_setup_apps(args: SetupAppsArgs) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Runs a `login-tokens` subcommand on the database and the providers of the settings at
-/// `--config`: exit 0 when done, with the token on stdout for `create` and the tokens for
-/// `list`, or one line on stderr and exit 2 for a refusal before the database is reached, 1 for
-/// anything else.
+/// Runs `confirm` on the database of the settings at `--config`: exit 0 when confirmed, or one
+/// line on stderr and exit 2 for a refusal before the database is reached, 1 for anything else.
 fn run_confirm(args: &ConfirmArgs) -> ExitCode {
     let loaded =
         load_config(&args.config).and_then(|config| Ok(plane::database_config(&config.database)?));
@@ -1834,6 +1832,10 @@ fn run_confirm(args: &ConfirmArgs) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Runs a `login-tokens` subcommand on the database and the providers of the settings at
+/// `--config`: exit 0 when done, with the token on stdout for `create` and the tokens for
+/// `list`, or one line on stderr and exit 2 for a refusal before the database is reached, 1 for
+/// anything else.
 fn run_login_tokens(action: LoginTokensAction) -> ExitCode {
     let (config, request) = match action {
         LoginTokensAction::Create(args) => (
