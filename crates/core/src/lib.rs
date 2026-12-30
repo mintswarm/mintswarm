@@ -13,7 +13,9 @@
 //! [`facts`] is the plane's facts table: the append-only store of the facts it is given, one
 //! row per exact copy of a record, in commit order, kept apart from the job log.
 //! Its [`FactsServiceImpl`](facts::FactsServiceImpl) serves the fact feed,
-//! `mintswarm.facts.v1.FactsService`, over it.
+//! `mintswarm.facts.v1.FactsService`, over it. [`telemetry_sink`] is the plane's store of the
+//! runners' `Telemetry` samples, each runner's kept for a 15-minute window, its latest always,
+//! until the runner has sent nothing for the expiry.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
 //! through the job log and the blob store. [`runner_service`] holds the plane's
@@ -125,6 +127,7 @@ pub mod runner_service;
 pub mod runs;
 pub mod state_sync;
 pub mod store;
+pub mod telemetry_sink;
 pub mod testing;
 pub mod tracker;
 pub mod trust_permissions;

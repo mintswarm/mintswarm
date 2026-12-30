@@ -586,7 +586,8 @@ impl PgJobQueue {
     /// the echo linker read, the `pre_sessions.redirect_uri` column of
     /// `20261229210114_oidc_login`, which the oidc login provider's loopback redirect reads,
     /// the `sessions.admin_window_opener` column of `20261230041118_admin_window_opener`, which
-    /// the admin window reads,
+    /// the admin window reads, the `runner_telemetry` table of `20261230174646_runner_telemetry`,
+    /// which the telemetry sink writes and reads,
     /// the jobs' statuses stored by their
     /// generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and

@@ -1,5 +1,5 @@
 //! The relaxed development `RunnerService`: one project, no registry, and no writes but the
-//! pushed heads runners report. Its `RegisterResponse` and `HelloAccepted` both carry the
+//! pushed heads runners report and the `Telemetry` samples they send. Its `RegisterResponse` and `HelloAccepted` both carry the
 //! project's repositories, memory store, and definitions and settings locations; see the parent
 //! module's "The development service".
 
@@ -12,6 +12,7 @@ use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::ProjectRecord;
 use mintswarm_github::Workflows;
 use mintswarm_proto::check::Receive as _;
+use mintswarm_proto::otlp;
 use mintswarm_proto::runner::v1::runner_service_server::RunnerService;
 use mintswarm_proto::runner::v1::{
     AuthenticateRequest, AuthenticateResponse, ClaimResult, ConnectRequest, ConnectResponse,
@@ -21,7 +22,7 @@ use mintswarm_proto::runner::v1::{
     SessionLimits, SessionTimings, StatBlobsRequest, StatBlobsResponse, claim_result,
     connect_request, connect_response, hello_ack,
 };
-use mintswarm_proto::runner::v1::{CredentialFence, PushBinding};
+use mintswarm_proto::runner::v1::{CredentialFence, PushBinding, Telemetry};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::watch;
 use tonic::codegen::tokio_stream::wrappers::UnboundedReceiverStream;
@@ -36,11 +37,13 @@ use crate::keeper::shape::{HeadShape, HeadShapes};
 use crate::runner_link::{
     DEFAULT_MAX_IN_FLIGHT_BYTES, DEFAULT_MAX_IN_FLIGHT_EVENTS, DEFAULT_MAX_MESSAGE_BYTES,
 };
+use crate::telemetry_sink::{RunnerSample, TelemetrySink};
 
 /// The audience a development `Register` answers with.
 pub const DEVELOPMENT_AUDIENCE: &str = "mintswarm-development";
 
-/// The prefix of the unrecorded runner ids a development `Register` answers with.
+/// The prefix of the unrecorded runner ids a development `Register` answers with, and that a
+/// development stream's `Telemetry` samples are stored under.
 pub const DEVELOPMENT_RUNNER_PREFIX: &str = "dev-";
 
 /// How often the runner heartbeats, in seconds, until the plane has a source for it.
@@ -126,7 +129,8 @@ impl PushCheck for Unchecked {
 
 /// The relaxed development `RunnerService` of one project; see the parent module's "The
 /// development service". It writes no runner row; the only writes are the reported pushed
-/// heads, to its [`HeadShapes`] store.
+/// heads, to its [`HeadShapes`] store, and the `Telemetry` samples, to its [`TelemetrySink`],
+/// under a `dev-` id minted for each stream when its `Hello` is accepted.
 ///
 /// Its stop signal is a `watch` of `bool`: once it holds `true`, or its sender is dropped, every
 /// open `Connect` stream ends with `UNAVAILABLE` and every credential mint still running is
@@ -145,18 +149,21 @@ struct Inner {
     definitions: ProjectLocation,
     settings: ProjectLocation,
     head_shapes: Arc<dyn HeadShapes>,
+    telemetry: Arc<dyn TelemetrySink>,
     stop: watch::Receiver<bool>,
 }
 
 impl DevelopmentRunnerService {
     /// The service of the project `record`, whose remotes are on the git host `git`, minting
-    /// credentials with `tokens` and recording reported pushed heads in `head_shapes`, which
-    /// stops its streams when `stop` holds `true` or its sender is dropped.
+    /// credentials with `tokens`, recording reported pushed heads in `head_shapes` and storing
+    /// `Telemetry` samples in `telemetry`, which stops its streams when `stop` holds `true` or its
+    /// sender is dropped.
     pub fn new(
         record: ProjectRecord,
         git: &GitHost,
         tokens: BeeTokens,
         head_shapes: Arc<dyn HeadShapes>,
+        telemetry: Arc<dyn TelemetrySink>,
         stop: watch::Receiver<bool>,
     ) -> Self {
         let repositories = project_repositories(&record, git);
@@ -172,6 +179,7 @@ impl DevelopmentRunnerService {
             definitions,
             settings,
             head_shapes,
+            telemetry,
             stop,
         }))
     }
@@ -221,7 +229,7 @@ impl RunnerService for DevelopmentRunnerService {
         let session = Session {
             inner: Arc::clone(&self.0),
             out,
-            accepted: false,
+            runner_id: None,
         };
         tokio::spawn(session.run(request.into_inner()));
         Ok(Response::new(UnboundedReceiverStream::new(responses)))
@@ -259,7 +267,8 @@ fn blobs_unimplemented() -> Status {
 struct Session {
     inner: Arc<Inner>,
     out: UnboundedSender<Result<ConnectResponse, Status>>,
-    accepted: bool,
+    /// The `dev-` id minted when the stream's `Hello` was accepted; `None` before.
+    runner_id: Option<String>,
 }
 
 impl Session {
@@ -313,16 +322,16 @@ impl Session {
         let Some(body) = message.body else {
             return true;
         };
-        if !self.accepted {
+        let Some(runner_id) = self.runner_id.clone() else {
             return match body {
                 Body::Hello(_) => {
-                    self.accepted = true;
+                    self.runner_id = Some(format!("{DEVELOPMENT_RUNNER_PREFIX}{}", Uuid::now_v7()));
                     self.send(connect_response::Body::HelloAck(self.hello_accepted()));
                     true
                 }
                 _ => self.refuse("the first message on the stream is not Hello"),
             };
-        }
+        };
         match body {
             Body::Hello(_) => self.refuse("a second Hello on the stream"),
             Body::Heartbeat(_) => {
@@ -350,9 +359,9 @@ impl Session {
             Body::Goodbye(_) => false,
             Body::CredentialRequest(request) => self.on_credential(request),
             Body::HeadPushed(pushed) => self.on_head_pushed(pushed),
+            Body::Telemetry(telemetry) => self.on_telemetry(runner_id, &telemetry),
             Body::Events(_)
             | Body::Capabilities(_)
-            | Body::Telemetry(_)
             | Body::CancelClaim(_)
             | Body::PermissionRequest(_)
             | Body::QuestionSetRequest(_) => true,
@@ -402,6 +411,33 @@ impl Session {
             });
             // A stream that ended has nothing left to answer.
             let _ = out.send(Ok(ConnectResponse { body: Some(body) }));
+        });
+        true
+    }
+
+    /// Stores `telemetry` as one sample of `runner_id` from its own task, and answers nothing. A
+    /// failed write is logged and the stream goes on; a stop drops the write.
+    fn on_telemetry(&self, runner_id: String, telemetry: &Telemetry) -> bool {
+        // The receive check refuses a `Telemetry` without its metrics.
+        let Some(metrics) = telemetry.metrics.as_ref() else {
+            return true;
+        };
+        let sample = otlp::metrics_sample(metrics);
+        let inner = Arc::clone(&self.inner);
+        let stop = stopped(inner.stop.clone());
+        tokio::spawn(async move {
+            let written = inner.telemetry.write(RunnerSample {
+                runner_id: runner_id.clone(),
+                bytes: sample.bytes,
+                latest_point: sample.latest_point,
+            });
+            let written = tokio::select! {
+                written = written => written,
+                () = stop => return,
+            };
+            if let Err(error) = written {
+                tracing::warn!(runner_id, %error, "a Telemetry sample was not stored");
+            }
         });
         true
     }
