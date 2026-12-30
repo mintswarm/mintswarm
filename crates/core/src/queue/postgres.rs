@@ -197,9 +197,9 @@ impl From<TxError> for PgJobQueueError {
     }
 }
 
-/// A facts append's error as the queue's: a refused statement as [`pg`] maps it, so a lock wait
-/// that ran out is [`PgJobQueueError::Lock`], a missing answer and a pool error as the queue's
-/// own, and every other as [`PgJobQueueError::Facts`].
+/// A facts append's error as the queue's: a refused statement as the module's `pg` maps it, so a
+/// lock wait that ran out is [`PgJobQueueError::Lock`], a missing answer and a pool error as the
+/// queue's own, and every other as [`PgJobQueueError::Facts`].
 impl From<PgFactsError> for PgJobQueueError {
     fn from(error: PgFactsError) -> Self {
         match error {
