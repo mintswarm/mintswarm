@@ -1,13 +1,19 @@
-//! The fact feed's pure helpers: the cursor, the limit, the next cursor and the store failures'
-//! statuses.
+//! The fact feed's pure helpers: the cursor, the limit, the next cursor, the store failures'
+//! statuses, and the report's window, grouping, format and time.
+
+use std::time::{Duration, UNIX_EPOCH};
 
 use deadpool_postgres::PoolError;
 use mintswarm_domain::facts::Signal;
+use mintswarm_proto::facts::v1::{FactsReportFormat, FactsReportGrouping};
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_rules::metrics::By;
+use mintswarm_rules::metrics::render::Format;
 use tonic::{Code, Status};
 use tonic_types::StatusExt as _;
 use uuid::Uuid;
 
-use super::service::{after, limit, next, store_status};
+use super::service::{after, at_seconds, format, grouping, limit, next, store_status, window};
 use super::{PgFactsError, StoredFact};
 
 const ID: &str = "0194f3a2-7b1c-7def-8abc-0123456789ab";
@@ -107,4 +113,93 @@ fn a_closed_pool_is_an_unavailable_database() {
     let status = store_status(PgFactsError::Pool(PoolError::Closed));
     assert_eq!(status.code(), Code::Unavailable);
     assert_eq!(reason(&status), "DATABASE_UNAVAILABLE");
+}
+
+#[test]
+fn a_window_as_the_tool_reads_it_parses() {
+    let parsed = window("2025-11-26..2025-11-27").expect("a valid window");
+    assert_eq!(parsed.to_string(), "2025-11-26..2025-11-27");
+}
+
+#[test]
+fn a_malformed_or_empty_window_is_invalid() {
+    for text in [
+        "",
+        "2025-11-26",
+        "2025-11-27..2025-11-26",
+        "2025-11-26..2025-11-26",
+    ] {
+        let status = window(text).expect_err("a bad window");
+        assert_eq!(status.code(), Code::InvalidArgument, "{text}");
+        assert_eq!(reason(&status), "WINDOW_INVALID", "{text}");
+    }
+}
+
+#[test]
+fn every_grouping_maps_and_an_unspecified_one_is_invalid() {
+    let kept = [
+        (FactsReportGrouping::Item, By::Item),
+        (FactsReportGrouping::Stage, By::Stage),
+        (FactsReportGrouping::Week, By::Week),
+    ];
+    for (value, by) in kept {
+        assert_eq!(grouping(value.into()).unwrap(), by);
+    }
+    for value in [FactsReportGrouping::Unspecified.into(), 99, -1] {
+        let status = grouping(value).expect_err("a bad grouping");
+        assert_eq!(status.code(), Code::InvalidArgument, "{value}");
+        assert_eq!(reason(&status), "GROUPING_INVALID", "{value}");
+    }
+}
+
+#[test]
+fn every_format_maps_and_an_unspecified_one_is_invalid() {
+    let kept = [
+        (FactsReportFormat::Markdown, Format::Markdown),
+        (FactsReportFormat::JsonLines, Format::Jsonl),
+        (FactsReportFormat::Csv, Format::Csv),
+    ];
+    for (value, kind) in kept {
+        assert_eq!(format(value.into()).unwrap(), kind);
+    }
+    for value in [FactsReportFormat::Unspecified.into(), 99, -1] {
+        let status = format(value).expect_err("a bad format");
+        assert_eq!(status.code(), Code::InvalidArgument, "{value}");
+        assert_eq!(reason(&status), "FORMAT_INVALID", "{value}");
+    }
+}
+
+#[test]
+fn a_set_at_gives_its_whole_seconds() {
+    let at = Timestamp {
+        seconds: 1_764_288_000,
+        nanos: 999_999_999,
+    };
+    let now = UNIX_EPOCH + Duration::from_secs(5);
+    assert_eq!(at_seconds(Some(&at), now).unwrap(), 1_764_288_000);
+}
+
+#[test]
+fn an_at_before_the_epoch_is_invalid() {
+    let at = Timestamp {
+        seconds: -1,
+        nanos: 0,
+    };
+    let status = at_seconds(Some(&at), UNIX_EPOCH).expect_err("a negative at");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(reason(&status), "AT_INVALID");
+}
+
+#[test]
+fn an_unset_at_takes_the_clock() {
+    let now = UNIX_EPOCH + Duration::from_millis(1_764_288_000_750);
+    assert_eq!(at_seconds(None, now).unwrap(), 1_764_288_000);
+}
+
+#[test]
+fn a_clock_before_the_epoch_is_an_internal_failure() {
+    let now = UNIX_EPOCH - Duration::from_secs(1);
+    let status = at_seconds(None, now).expect_err("a clock before the epoch");
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(reason(&status), "CLOCK_INVALID");
 }

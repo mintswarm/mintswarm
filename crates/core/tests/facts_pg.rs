@@ -1,8 +1,9 @@
 //! The plane's facts table, `PgFacts`, against a real database: the tables after migrations and
 //! untouched by the job log's retention, an exact copy stored once, copies that differ stored
 //! apart, a record that does not decode refused while the rest of its request is stored, a
-//! reader paging by feed id that sees every row of concurrent appenders once, in order, and the
-//! stored bytes decoding to the facts appended.
+//! reader paging by feed id that sees every row of concurrent appenders once, in order, the full
+//! read `PgFacts::every` giving every row past its first page, and the stored bytes decoding to
+//! the facts appended.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -224,6 +225,21 @@ async fn copies_that_differ_are_stored_apart() {
         .map(|row| otlp::decode_bytes(row.signal, &row.bytes).unwrap())
         .collect();
     assert_eq!(stored, vec![live, other]);
+}
+
+#[tokio::test]
+async fn every_reads_all_rows_across_pages() {
+    let (_db, facts, _admin) = setup().await;
+    assert!(facts.every(3).await.unwrap().is_empty());
+    let copies: Vec<Export> = (0..11).map(|_| record()).collect();
+    let appended = facts.append(&copies).await.unwrap();
+    assert_eq!(appended.stored, 11);
+    let all = every_row(&facts).await;
+    assert_eq!(all.len(), 11);
+    let exact = u32::try_from(all.len()).unwrap();
+    for page_rows in [0, 1, 3, exact, 10_000] {
+        assert_eq!(facts.every(page_rows).await.unwrap(), all, "{page_rows}");
+    }
 }
 
 #[tokio::test]

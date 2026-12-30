@@ -1,6 +1,6 @@
 # The Control API
 
-The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](console-mcp.md), the `mintswarm` CLI and the UI read the factory through. `mintswarm-server serve` answers it, with the watch, `mintswarm.watch.v1`, on one address: the API listener. Beside them, the listener serves `mintswarm.facts.v1`'s [fact feed](#facts), `ListFacts`; its `GetReport` answers `UNIMPLEMENTED` until [#2500](https://github.com/mintswarm/mintswarm/issues/2500) serves it. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578).
+The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](console-mcp.md), the `mintswarm` CLI and the UI read the factory through. `mintswarm-server serve` answers it, with the watch, `mintswarm.watch.v1`, on one address: the API listener. Beside them, the listener serves `mintswarm.facts.v1`'s [fact feed](#facts), `ListFacts`, and its `GetReport`, the report `mintswarm-runner tool metrics report` prints, over the facts table. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578).
 
 ## Where it lives
 
@@ -425,7 +425,7 @@ While a login provider is served, the watch needs a session. The browser present
 
 ## Facts
 
-`FactsService`, `mintswarm.facts.v1`, is the plane's pull feed of facts and its reports over them; the plane pushes facts to no one. It is declared outside the `mintswarm.control.v1` services of [The services](#the-services), and is served on the API listener under the watch's session rule: `ListFacts` reads the facts table, and `GetReport` answers `UNIMPLEMENTED` until [#2500](https://github.com/mintswarm/mintswarm/issues/2500) serves it.
+`FactsService`, `mintswarm.facts.v1`, is the plane's pull feed of facts and its reports over them; the plane pushes facts to no one. It is declared outside the `mintswarm.control.v1` services of [The services](#the-services), and is served on the API listener under the watch's session rule: `ListFacts` reads the facts table, and `GetReport` serves the report over every row of it ([plane reports](metrics.md#reports)).
 
 - **The RPCs.** `ListFacts`, `GET /v1/facts`, returns a page of `FactRecord`s after the opaque `after` cursor, oldest first in feed order, with `next`, the cursor of the next page, which equals `after` on an empty page. `limit` is the most records a page holds: zero is the server's default, a larger value is capped, and a negative one is `INVALID_ARGUMENT`. `GetReport`, `GET /v1/facts/report`, returns the text `mintswarm-runner tool metrics report` prints for `window` (`FROM..TO`), `by`, `format` and `at`, which is the plane's clock when unset. The request fields travel in the query. The control.v1 paging of [Rules](#rules) does not apply: the feed pages by `after`, `limit` and `next`.
 - **Paging and resuming.**
@@ -433,10 +433,10 @@ While a login provider is served, the watch needs a session. The browser present
   - The limit defaults to 50 and is capped at 200.
   - A page holds the committed rows after the cursor in feed order, which is commit order, and on an empty page `next` equals `after` as it was sent.
   - A consumer resumes from its last `next` and gets every row once, rows appended meanwhile included.
-  - The errors carry an `ErrorInfo` of [Rules](#rules): `INVALID_ARGUMENT` `CURSOR_INVALID` for a malformed cursor and `LIMIT_INVALID` for a negative limit, `UNAVAILABLE` `DATABASE_UNAVAILABLE` when the database is unreachable, and `INTERNAL` `DATABASE_FAILED` for any other failure, a stored row that does not decode included.
+  - The errors carry an `ErrorInfo` of [Rules](#rules): `INVALID_ARGUMENT` `CURSOR_INVALID` for a malformed cursor and `LIMIT_INVALID` for a negative limit, `UNAVAILABLE` `DATABASE_UNAVAILABLE` when the database is unreachable, and `INTERNAL` `DATABASE_FAILED` for any other failure, a stored row that does not decode included. `GetReport` refuses, before any read, with `INVALID_ARGUMENT` `WINDOW_INVALID` a window the tool would refuse, `GROUPING_INVALID` and `FORMAT_INVALID` an unspecified or unknown `by` and `format`, and `AT_INVALID` an `at` before the Unix epoch; a plane clock before the epoch, for a request without `at`, is `INTERNAL` `CLOCK_INVALID`.
 - **OTLP over gRPC.** Each record is one standard OTLP message of the vendored protos, an `opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest` holding one span or an `opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest` holding one log record. Over gRPC any OTLP library decodes it.
 - **HTTP JSON.** The HTTP JSON form is ProtoJSON as the transcoder writes it ([JSON](#rules)), not the journal's OTLP/JSON: `traceId` and `spanId` are base64, as ProtoJSON writes `bytes`, not the lowercase hex of the journal's lines; enums are names, such as `SPAN_KIND_INTERNAL`, not integers; and default values are written.
-- **OpenAPI.** The committed [`api/openapi/mintswarm.control.v1.openapi.json`](../../api/openapi/mintswarm.control.v1.openapi.json) covers `mintswarm.control.v1` only, so it does not list `FactsService`. The served `/openapi.json` is built over every annotated RPC, so it lists `GET /v1/facts` and `GET /v1/facts/report`, and the transcoder routes them. Until [#2500](https://github.com/mintswarm/mintswarm/issues/2500) serves it, `GetReport` answers `UNIMPLEMENTED` over gRPC, and `501` over HTTP JSON with that status in the error body, without the `ErrorInfo` detail of [Rules](#rules).
+- **OpenAPI.** The committed [`api/openapi/mintswarm.control.v1.openapi.json`](../../api/openapi/mintswarm.control.v1.openapi.json) covers `mintswarm.control.v1` only, so it does not list `FactsService`. The served `/openapi.json` is built over every annotated RPC, so it lists `GET /v1/facts` and `GET /v1/facts/report`, and the transcoder routes them.
 
 ## Rules
 

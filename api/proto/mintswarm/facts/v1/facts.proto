@@ -32,8 +32,9 @@ service FactsService {
   // same facts, window, grouping and format.
   //
   // Errors: `INVALID_ARGUMENT` for a `window` that is not `FROM..TO` as the
-  // tool reads it, or for an unspecified `by` or `format`;
-  // `UNAUTHENTICATED`, `PERMISSION_DENIED` and `UNAVAILABLE` as for every RPC.
+  // tool reads it, for an unspecified `by` or `format`, or for an `at` before
+  // the Unix epoch; `UNAUTHENTICATED`, `PERMISSION_DENIED` and `UNAVAILABLE`
+  // as for every RPC.
   rpc GetReport(GetReportRequest) returns (GetReportResponse) {
     option (google.api.http) = {get: "/v1/facts/report"};
   }

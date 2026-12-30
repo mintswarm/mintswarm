@@ -1,6 +1,5 @@
 //! [`FactsServiceImpl`], the RPCs of `mintswarm.facts.v1.FactsService` over the facts table: the
-//! fact feed's `ListFacts`, and `GetReport`, which answers `UNIMPLEMENTED` until the plane serves
-//! its reports (#2500).
+//! fact feed's `ListFacts`, and `GetReport`, the report `tool metrics report` prints.
 //!
 //! - **Cursor.** A page's `next` is its last row's feed id as hyphenated UUID text, and `after`
 //!   on an empty page. An `after` that does not parse as a UUID is `INVALID_ARGUMENT`
@@ -12,14 +11,32 @@
 //!   `INTERNAL` `DATABASE_FAILED`. Each failure is logged.
 //! - **Sessions.** With [`FactsServiceImpl::with_sessions`], both RPCs call the session check
 //!   first.
+//! - **Report.** `GetReport` reads every row in feed order through [`PgFacts::every`], decodes
+//!   each with [`otlp::decode_bytes`], and folds, reports and renders them with
+//!   `rules::metrics`'s `fold`, `report` and `render`, so it computes no figure itself. Before any
+//!   read it refuses, with `INVALID_ARGUMENT`, a window that does not parse as the tool reads it
+//!   (`WINDOW_INVALID`), an unspecified or unknown grouping (`GROUPING_INVALID`) or format
+//!   (`FORMAT_INVALID`), and an `at` before the Unix epoch (`AT_INVALID`).
+//! - **Clock.** The report's ages count at the request's `at`, in whole seconds, or, when it is
+//!   unset, at the service's clock: `SystemTime::now` unless [`FactsServiceImpl::with_clock`]
+//!   sets another. A clock before the Unix epoch is logged and answered `INTERNAL`
+//!   `CLOCK_INVALID`.
 //!
-//! The rows' bytes go to [`otlp::list_facts_page`], so this module names no OTLP type.
+//! The rows' bytes go to [`otlp::list_facts_page`] and [`otlp::decode_bytes`], so this module
+//! names no OTLP type.
+
+use std::str::FromStr as _;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_proto::facts::v1::facts_service_server::FactsService;
 use mintswarm_proto::facts::v1::{
-    GetReportRequest, GetReportResponse, ListFactsRequest, ListFactsResponse,
+    FactsReportFormat, FactsReportGrouping, GetReportRequest, GetReportResponse, ListFactsRequest,
+    ListFactsResponse,
 };
 use mintswarm_proto::otlp;
+use mintswarm_proto::prost_types::Timestamp;
+use mintswarm_rules::metrics::render::{Format, render};
+use mintswarm_rules::metrics::{By, Window, fold, report};
 use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
 
@@ -32,6 +49,8 @@ use crate::observe::{PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, error};
 pub struct FactsServiceImpl {
     store: PgFacts,
     sessions: Option<SessionCheck>,
+    /// The time a report without `at` is rendered at.
+    clock: fn() -> SystemTime,
 }
 
 impl FactsServiceImpl {
@@ -40,7 +59,15 @@ impl FactsServiceImpl {
         Self {
             store,
             sessions: None,
+            clock: SystemTime::now,
         }
+    }
+
+    /// The service whose reports without `at` are rendered at the time `clock` gives.
+    #[must_use]
+    pub fn with_clock(mut self, clock: fn() -> SystemTime) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The service requiring a session on both RPCs through `check`: a refused session is
@@ -92,6 +119,79 @@ pub(crate) fn limit(limit: i32) -> Result<u32, Status> {
         }
     };
     Ok(u32::try_from(rows).unwrap_or(u32::MAX))
+}
+
+/// The report window `text` names, as `tool metrics report` reads its `--window`, and
+/// `INVALID_ARGUMENT` `WINDOW_INVALID` for text it refuses.
+pub(crate) fn window(text: &str) -> Result<Window, Status> {
+    Window::from_str(text).map_err(|_| {
+        error(
+            Code::InvalidArgument,
+            "WINDOW_INVALID",
+            "the window is not FROM..TO of two dates YYYY-MM-DD, FROM before TO",
+            &[],
+        )
+    })
+}
+
+/// The grouping `value` names, and `INVALID_ARGUMENT` `GROUPING_INVALID` for an unspecified or
+/// unknown one.
+pub(crate) fn grouping(value: i32) -> Result<By, Status> {
+    match FactsReportGrouping::try_from(value) {
+        Ok(FactsReportGrouping::Item) => Ok(By::Item),
+        Ok(FactsReportGrouping::Stage) => Ok(By::Stage),
+        Ok(FactsReportGrouping::Week) => Ok(By::Week),
+        Ok(FactsReportGrouping::Unspecified) | Err(_) => Err(error(
+            Code::InvalidArgument,
+            "GROUPING_INVALID",
+            "the grouping is unspecified or unknown",
+            &[],
+        )),
+    }
+}
+
+/// The format `value` names, and `INVALID_ARGUMENT` `FORMAT_INVALID` for an unspecified or
+/// unknown one.
+pub(crate) fn format(value: i32) -> Result<Format, Status> {
+    match FactsReportFormat::try_from(value) {
+        Ok(FactsReportFormat::Markdown) => Ok(Format::Markdown),
+        Ok(FactsReportFormat::JsonLines) => Ok(Format::Jsonl),
+        Ok(FactsReportFormat::Csv) => Ok(Format::Csv),
+        Ok(FactsReportFormat::Unspecified) | Err(_) => Err(error(
+            Code::InvalidArgument,
+            "FORMAT_INVALID",
+            "the format is unspecified or unknown",
+            &[],
+        )),
+    }
+}
+
+/// The seconds since the Unix epoch a report is rendered at: `at`'s whole seconds, its nanos
+/// dropped, or `now`'s when `at` is unset. An `at` before the epoch is `INVALID_ARGUMENT`
+/// `AT_INVALID`; a `now` before it is logged and `INTERNAL` `CLOCK_INVALID`.
+pub(crate) fn at_seconds(at: Option<&Timestamp>, now: SystemTime) -> Result<u64, Status> {
+    match at {
+        Some(at) => u64::try_from(at.seconds).map_err(|_| {
+            error(
+                Code::InvalidArgument,
+                "AT_INVALID",
+                "the time is before the Unix epoch",
+                &[],
+            )
+        }),
+        None => now
+            .duration_since(UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .map_err(|_| {
+                tracing::warn!("the plane's clock reads before the Unix epoch");
+                error(
+                    Code::Internal,
+                    "CLOCK_INVALID",
+                    "the plane's clock reads before the Unix epoch",
+                    &[],
+                )
+            }),
+    }
 }
 
 /// The page's `next`: the last row's feed id as hyphenated text, or `after` as it was sent when
@@ -158,8 +258,23 @@ impl FactsService for FactsServiceImpl {
         request: Request<GetReportRequest>,
     ) -> Result<Response<GetReportResponse>, Status> {
         self.authenticate(&request).await?;
-        Err(Status::unimplemented(
-            "the plane does not serve fact reports yet (#2500)",
-        ))
+        let request = request.into_inner();
+        let window = window(&request.window)?;
+        let by = grouping(request.by)?;
+        let format = format(request.format)?;
+        let at = at_seconds(request.at.as_ref(), (self.clock)())?;
+        let page_rows = u32::try_from(PAGE_SIZE_MAX).unwrap_or(u32::MAX);
+        let rows = self.store.every(page_rows).await.map_err(store_status)?;
+        let facts = rows
+            .iter()
+            .map(|row| otlp::decode_bytes(row.signal, &row.bytes))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|failure| {
+                tracing::warn!(error = %failure, "a stored fact does not decode");
+                failed()
+            })?;
+        let ledger = fold(facts);
+        let text = render(&report(&ledger, &window, by), format, at);
+        Ok(Response::new(GetReportResponse { text }))
     }
 }
