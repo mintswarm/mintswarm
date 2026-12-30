@@ -431,6 +431,28 @@ async fn components_become_labels_through_the_config() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_bare_template_and_per_name_labels_build_the_components_labels() {
+    let config = types_config().replace(
+        "    label: \"component:{name}\"\n",
+        "    label: \"{name}\"\n    labels:\n      runner: \"svc:runner\"\n",
+    );
+    let fixture = Fixture::new(&config);
+    let responder = Responder::start().await;
+    responder.reply(200, "[]");
+    responder.reply(201, created(&["svc:runner", "docs"], None));
+    let ran = fixture
+        .run(
+            &responder.base,
+            fixture.args(&["--components", "runner,docs"]),
+            fixture.env(),
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let sent = body(&responder.requests()[1]);
+    assert_eq!(sent["labels"], json!(["svc:runner", "docs"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_same_key_on_a_bee_issue_prints_it_and_exits_3() {
     let fixture = Fixture::new(&types_config());
     let responder = Responder::start().await;

@@ -8,8 +8,10 @@
 //!   [`Trust::eligible`] asks, and every later edit of its title and body is a trusted actor's.
 //!   Who wrote the issue does not count.
 //! - `--issue-text FILE` receives the judged issue as JSON, `{"number", "title", "body",
-//!   "labels"}`, the labels as names. It is required, so an issue is never accepted without its
-//!   judged text.
+//!   "labels", "components"}`, the labels as names and the components the declared component
+//!   names its labels map to through `tracker.components` of the config at the base, in label
+//!   order, empty unless the components are read from labels. It is required, so an issue is
+//!   never accepted without its judged text.
 //! - `--parent-text FILE` also judges the issue's parent, and receives its text in the same form,
 //!   or `null` when the issue has no parent. Without a trusted label a trusted actor set, a
 //!   parent's text counts from its creation by a trusted actor.
@@ -17,8 +19,11 @@
 //! Both files are removed before anything is read, and written only once everything asked for is
 //! accepted, so a run that does not accept leaves neither.
 //!
-//! The trusted labels and people come from the project config's intake trust at the base commit
-//! ([`super::fact::item::base_intake_trust`]), never from the worktree's files. Its permission
+//! The trusted labels and people come from the project config's intake trust at the base commit,
+//! and the components from the checkout repository's view of it, both from one read
+//! ([`super::fact::item::base_intake`]), never from the worktree's files. A labels-mode
+//! `tracker.components` block that does not resolve, such as one whose template lacks `{name}`,
+//! stops the run. Its permission
 //! rule is not applied, as the plane does not apply it. The keeper's and the bee's logins, trusted
 //! without being listed, come from their App configs, `MSW_KEEPER_CONFIG` and `MSW_APP_CONFIG`, or
 //! their files under `HOME`. Both are read before any request, so a config that cannot be read
@@ -48,7 +53,7 @@ use mintswarm_rules::exit::{Outcome, Unusable, Verdict};
 use serde_json::{Value, json};
 
 use super::atomic_write;
-use super::fact::item::base_intake_trust;
+use super::fact::item::base_intake;
 use super::plan_args::{self, Args, Spec};
 use super::run_gates::Env;
 use super::tracker::{app_login, read_token, reads, runtime, split_repo};
@@ -243,9 +248,24 @@ async fn judge(
         .required("--issue")
         .parse::<u64>()
         .map_err(|_| Unusable::new(format!("--issue is out of range; {USAGE}")))?;
-    let ingest = base_intake_trust(worktree, args.required("--base"))
+    let (ingest, config) = base_intake(worktree, args.required("--base"))
         .await
         .map_err(Unusable::new)?;
+    let labels_mode = config
+        .value()
+        .pointer("/tracker/components/source")
+        .and_then(Value::as_str)
+        == Some("labels");
+    let components = match config.component_labels() {
+        Ok(components) => Some(components).filter(|c| c.reads_labels()),
+        Err(error) if labels_mode => return Err(Unusable::new(error.to_string())),
+        Err(_) => None,
+    };
+    let named = |text: &IssueText| -> Vec<String> {
+        components.as_ref().map_or_else(Vec::new, |components| {
+            components.names_of(&text.labels, config.components().keys())
+        })
+    };
     let trust = Trust {
         labels: ingest.labels,
         authors: ingest.authors,
@@ -265,7 +285,7 @@ async fn judge(
             Some(parent) => match judge_parent(&trust, &parent, number)? {
                 Answer::Accepted(reason) => {
                     reasons.push(reason);
-                    Some(handed_over(&parent))
+                    Some(handed_over(&parent, &named(&parent)))
                 }
                 Answer::Refused(refusal) => return Ok(Judged::Refused(refusal)),
             },
@@ -275,7 +295,7 @@ async fn judge(
     };
     Ok(Judged::Accepted {
         reasons,
-        issue: handed_over(&text),
+        issue: handed_over(&text, &named(&text)),
         parent,
     })
 }
@@ -308,13 +328,14 @@ async fn read_parent(
     read_text(reads, token, parent).await.map(Some)
 }
 
-/// The part of `text` a job is given.
-fn handed_over(text: &IssueText) -> Value {
+/// The part of `text` a job is given, with the `components` its labels name.
+fn handed_over(text: &IssueText, components: &[String]) -> Value {
     json!({
         "number": text.number.0,
         "title": text.title,
         "body": text.body,
         "labels": text.labels,
+        "components": components,
     })
 }
 
