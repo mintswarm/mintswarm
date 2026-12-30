@@ -159,6 +159,7 @@ async fn seed(db: &TestDatabase, payload: &serde_json::Value) {
             login_fresh_at: None,
             admin_window_at: None,
             admin_purpose: None,
+            admin_window_opener: None,
             admitted_at: None,
             interactive: true,
             github: None,

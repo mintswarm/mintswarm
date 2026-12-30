@@ -142,6 +142,7 @@ use mintswarm_config::AppSettings;
 use mintswarm_config::{
     GithubStatusSettings, PlaneConfig, ProviderKind, ProviderSettings, QueueSettings, Trust,
 };
+use mintswarm_core::admin_window;
 use mintswarm_core::app_keys::{AppKeyError, app_token_client, bot_login, read_app_keys};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
 use mintswarm_core::attention::AttentionService;
@@ -155,7 +156,6 @@ use mintswarm_core::auth_service::{
 };
 use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
 use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
-use mintswarm_core::availability::never_confirm;
 use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners, NoAcceptedState};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
@@ -1712,8 +1712,9 @@ impl AvailabilitySetup {
         Ok(Some(hook))
     }
 
-    /// The loader on `queue`'s pool and `auth`: the envoy's grants cache when `apps.sign-in` is
-    /// set, no accepted state yet, and the hook that never confirms.
+    /// The loader on `queue`'s pool and `auth`, with `auth`'s admin window length: the envoy's
+    /// grants cache when `apps.sign-in` is set, no accepted state yet, and the admin window's
+    /// confirm hook.
     pub fn on(self, queue: &PgJobQueue, auth: &AuthServiceImpl) -> Availability {
         let pool = queue.pool().clone();
         let grants = self.envoy.map(|app_id| {
@@ -1728,7 +1729,7 @@ impl AvailabilitySetup {
                 act_as_user: self.act_as_user,
                 accepted: Arc::new(NoAcceptedState),
                 codeowners: self.codeowners,
-                confirm: never_confirm(),
+                confirm: admin_window::confirm_hook(),
                 git: self.git,
             },
         ))
@@ -3542,6 +3543,7 @@ async fn serve_plane(
             if let Some(links) = links {
                 services.auth = services.auth.with_links(links);
             }
+            services.auth = services.auth.with_admin_window(installation.admin_window);
             let availability = Arc::new(availability.on(&reads_queue, &services.auth));
             services.observe = services
                 .observe

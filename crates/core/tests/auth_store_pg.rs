@@ -31,9 +31,9 @@ use mintswarm_core::queue::LOCK_WAIT_DEFAULT;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
-    ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, GitHubLink,
-    GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken,
-    OneTimeRefusal, PreSession, PreSessionPurpose, SecretRef, Session, TokenHash,
+    ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, AdminWindowOpener, ClientKindName,
+    GitHubLink, GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding,
+    LoginToken, OneTimeRefusal, PreSession, PreSessionPurpose, SecretRef, Session, TokenHash,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
@@ -135,6 +135,7 @@ fn session(id: &str, identity: &str, token: &[u8], client_kind: &str) -> Session
         login_fresh_at: Some(now()),
         admin_window_at: Some(at(1_800_000_030)),
         admin_purpose: Some(AdminPurpose("settings".to_owned())),
+        admin_window_opener: Some(AdminWindowOpener::HostConfirmation),
         admitted_at: Some(now()),
         interactive: true,
         github: None,
@@ -700,6 +701,26 @@ async fn every_enum_value_round_trips_through_the_store() {
         action_kinds += 1;
     }
     assert_eq!(action_kinds, 23);
+    tx.commit().await.expect("the transaction commits");
+}
+
+#[tokio::test]
+async fn every_admin_window_opener_round_trips_through_the_store() {
+    let (_db, pool, _admin) = setup().await;
+    seed_identities(&pool, &["identity-0"]).await;
+    let tx = begin(&pool).await;
+    for opener in [
+        AdminWindowOpener::GithubFreshSignIn,
+        AdminWindowOpener::OidcFreshSignIn,
+        AdminWindowOpener::HostConfirmation,
+    ] {
+        let id = format!("session-{opener:?}");
+        let mut stored = session(&id, "identity-0", id.as_bytes(), "CLIENT_KIND_WEB");
+        stored.admin_window_opener = Some(opener);
+        sessions::insert(&tx, &stored).await.unwrap();
+        let found = sessions::find(&tx, &stored.id).await.unwrap();
+        assert_eq!(found, Some(stored), "{opener:?}");
+    }
     tx.commit().await.expect("the transaction commits");
 }
 

@@ -6,11 +6,12 @@ use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, ActionKindName,
-    ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, ClientKindName, DEFAULT_ADMIN_WINDOW,
-    GitHubLink, GitHubSessionFacts, HostConfirmation, Identity, LinkStateName, LoginBinding,
-    LoginToken, LoginTokenRefusal, ONE_TIME_LIFETIME, OneTimeRefusal, OwnershipChanges, PreSession,
-    PreSessionPurpose, RETURN_TO_MAX_LEN, ReturnTo, ReturnToRefusal, SecretRef, Session,
-    SessionInvalid, SessionLimits, TokenHash, absolute_expiry,
+    ActionOutcome, ActionRecord, ActionTarget, AdminPurpose, AdminScope, AdminWindowOpener,
+    AdminWindowState, ClientKindName, DEFAULT_ADMIN_WINDOW, GitHubLink, GitHubSessionFacts,
+    HostConfirmation, Identity, LinkStateName, LoginBinding, LoginToken, LoginTokenRefusal,
+    ONE_TIME_LIFETIME, OneTimeRefusal, OwnershipChanges, PreSession, PreSessionPurpose,
+    RETURN_TO_MAX_LEN, ReturnTo, ReturnToRefusal, SecretRef, Session, SessionInvalid,
+    SessionLimits, TokenHash, absolute_expiry,
 };
 use mintswarm_domain::ids::{
     ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId,
@@ -57,6 +58,7 @@ fn session() -> Session {
         login_fresh_at: Some(t0()),
         admin_window_at: None,
         admin_purpose: None,
+        admin_window_opener: None,
         admitted_at: Some(t0()),
         interactive: true,
         github: None,
@@ -370,14 +372,20 @@ fn admin_window_default_length() {
     assert_eq!(DEFAULT_ADMIN_WINDOW, 2 * HOUR);
     let mut session = session();
     let any = purpose("accept_owners");
-    assert!(!session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &any));
+    assert!(!session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &any, AdminScope::Plane));
     session.admin_window_at = Some(t0());
-    assert!(session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &any));
-    assert!(session.admin_window_open(t0() + 2 * HOUR, DEFAULT_ADMIN_WINDOW, &any));
+    assert!(session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &any, AdminScope::Plane));
+    assert!(session.admin_window_open(
+        t0() + 2 * HOUR,
+        DEFAULT_ADMIN_WINDOW,
+        &any,
+        AdminScope::Plane
+    ));
     assert!(!session.admin_window_open(
         t0() + 2 * HOUR + Duration::from_secs(1),
         DEFAULT_ADMIN_WINDOW,
-        &any
+        &any,
+        AdminScope::Plane
     ));
 }
 
@@ -385,21 +393,109 @@ fn admin_window_default_length() {
 fn admin_window_configured_length() {
     let mut session = session();
     session.admin_window_at = Some(t0());
+    session.admin_window_opener = Some(AdminWindowOpener::OidcFreshSignIn);
     let length = 30 * MINUTE;
     let any = purpose("accept_owners");
-    assert!(session.admin_window_open(t0() + length, length, &any));
-    assert!(!session.admin_window_open(t0() + length + Duration::from_secs(1), length, &any));
+    assert!(session.admin_window_open(t0() + length, length, &any, AdminScope::Plane));
+    assert!(!session.admin_window_open(
+        t0() + length + Duration::from_secs(1),
+        length,
+        &any,
+        AdminScope::Plane
+    ));
 }
 
 #[test]
 fn admin_window_purpose() {
     let mut session = session();
     session.admin_window_at = Some(t0());
-    assert!(session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &purpose("a")));
-    assert!(session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &purpose("b")));
+    assert!(session.admin_window_open(
+        t0(),
+        DEFAULT_ADMIN_WINDOW,
+        &purpose("a"),
+        AdminScope::Plane
+    ));
+    assert!(session.admin_window_open(
+        t0(),
+        DEFAULT_ADMIN_WINDOW,
+        &purpose("b"),
+        AdminScope::Plane
+    ));
     session.admin_purpose = Some(purpose("a"));
-    assert!(session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &purpose("a")));
-    assert!(!session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &purpose("b")));
+    assert!(session.admin_window_open(
+        t0(),
+        DEFAULT_ADMIN_WINDOW,
+        &purpose("a"),
+        AdminScope::Plane
+    ));
+    assert!(!session.admin_window_open(
+        t0(),
+        DEFAULT_ADMIN_WINDOW,
+        &purpose("b"),
+        AdminScope::Plane
+    ));
+}
+
+#[test]
+fn admin_window_endpoint_rows_need_a_github_fresh_sign_in() {
+    let row = purpose("ACTION_KIND_BRANCH_PROTECTION");
+    for (opener, github) in [
+        (AdminWindowOpener::GithubFreshSignIn, true),
+        (AdminWindowOpener::OidcFreshSignIn, false),
+        (AdminWindowOpener::HostConfirmation, false),
+    ] {
+        let mut session = session();
+        session.admin_window_at = Some(t0());
+        session.admin_window_opener = Some(opener);
+        assert_eq!(
+            session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &row, AdminScope::GitHub),
+            github,
+            "{opener:?}"
+        );
+        assert!(
+            session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &row, AdminScope::Plane),
+            "{opener:?}"
+        );
+    }
+    let mut session = session();
+    session.admin_window_at = Some(t0());
+    assert!(!session.admin_window_open(t0(), DEFAULT_ADMIN_WINDOW, &row, AdminScope::GitHub));
+}
+
+#[test]
+fn admin_window_opener_has_its_snake_case_names() {
+    for (opener, name) in [
+        (
+            AdminWindowOpener::GithubFreshSignIn,
+            "\"github_fresh_sign_in\"",
+        ),
+        (AdminWindowOpener::OidcFreshSignIn, "\"oidc_fresh_sign_in\""),
+        (AdminWindowOpener::HostConfirmation, "\"host_confirmation\""),
+    ] {
+        assert_eq!(serde_json::to_string(&opener).unwrap(), name);
+        round_trip(&opener);
+    }
+}
+
+#[test]
+fn admin_window_is_open_inside_its_length_only() {
+    let length = 30 * MINUTE;
+    let unset = AdminWindowState::default();
+    assert!(!unset.is_open(t0(), length));
+    assert_eq!(unset.closes_at(length), None);
+    let state = AdminWindowState {
+        at: Some(t0()),
+        purpose: None,
+        opener: Some(AdminWindowOpener::GithubFreshSignIn),
+    };
+    assert!(state.is_open(t0(), length));
+    assert!(state.is_open(t0() + length, length));
+    assert!(!state.is_open(t0() + length + Duration::from_secs(1), length));
+    assert_eq!(state.closes_at(length), Some(t0() + length));
+    let mut session = session();
+    session.admin_window_at = state.at;
+    session.admin_window_opener = state.opener;
+    assert_eq!(session.admin_window(), state);
 }
 
 fn login_token() -> LoginToken {

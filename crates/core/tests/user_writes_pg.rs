@@ -306,6 +306,7 @@ impl World {
             codeowners: BTreeMap::new(),
             confirm: never_confirm(),
             git: GitHost::default(),
+            admin_window: auth.admin_window(),
         });
         let admission = ProjectAdmission::default();
         admission.set(&ProjectId(PROJECT.to_owned()), settings());
@@ -500,6 +501,7 @@ async fn linked_caller(pool: &Pool, now: SystemTime) -> Caller {
         login_fresh_at: Some(now),
         admin_window_at: None,
         admin_purpose: None,
+        admin_window_opener: None,
         admitted_at: Some(now),
         interactive: true,
         github: Some(GitHubSessionFacts {

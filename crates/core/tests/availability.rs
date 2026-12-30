@@ -4,15 +4,19 @@
 //! or at a commit other than the source's.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use mintswarm_config::{Action, ActionTable, ActionTrust, People};
 use mintswarm_core::action_endpoints::{Endpoint, endpoint};
+use mintswarm_core::admin_window::{self, ENDPOINT_ADMIN_ROWS};
 use mintswarm_core::availability::ownership::{
     AcceptedStateSource, CodeOwnersAt, NoAcceptedState, Read, config_owner,
 };
 use mintswarm_core::availability::urls::fallback_url;
 use mintswarm_core::availability::{Facts, ITEM_ACTIONS, PULL_ACTIONS, Target, decide, decide_all};
-use mintswarm_domain::auth::ClientKindName;
+use mintswarm_domain::auth::{
+    AdminPurpose, AdminScope, AdminWindowOpener, AdminWindowState, ClientKindName,
+};
 use mintswarm_domain::hosting::{CodeOwnersFile, GitHost};
 use mintswarm_domain::ids::{ProjectId, RevId};
 use mintswarm_domain::tracker::{Login, RepoRole};
@@ -326,6 +330,148 @@ fn the_confirm_hook_turns_act_into_confirm() {
         decided(&facts, ActionKind::AddLabel, &item()).state,
         AvailabilityState::Act as i32
     );
+}
+
+/// The time the window tests read the facts at.
+fn read_at() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+}
+
+/// The admin window length of the window tests: 30 minutes.
+const LENGTH: Duration = Duration::from_secs(30 * 60);
+
+/// The baseline under the served confirm hook, read at [`read_at`] with a [`LENGTH`] window
+/// opened at `at` by `opener` for `purpose`.
+fn windowed(
+    at: Option<SystemTime>,
+    opener: AdminWindowOpener,
+    purpose: Option<ActionKind>,
+) -> Facts {
+    let mut facts = baseline();
+    facts.confirm = admin_window::confirm_hook();
+    facts.now = read_at();
+    facts.admin_window_length = LENGTH;
+    facts.admin_window = AdminWindowState {
+        at,
+        purpose: purpose.map(admin_window::purpose),
+        opener: at.map(|_| opener),
+    };
+    facts
+}
+
+fn state_of(facts: &Facts, kind: ActionKind) -> AvailabilityState {
+    AvailabilityState::try_from(decided(facts, kind, &target_of(kind)).state)
+        .expect("an AvailabilityState value")
+}
+
+#[test]
+fn an_endpoint_admin_row_confirms_outside_the_window_and_acts_inside_it() {
+    let github = AdminWindowOpener::GithubFreshSignIn;
+    let unset = windowed(None, github, None);
+    let stale = windowed(
+        Some(read_at() - LENGTH - Duration::from_secs(1)),
+        github,
+        None,
+    );
+    let fresh = windowed(Some(read_at()), github, None);
+    let edge = windowed(Some(read_at() - LENGTH), github, None);
+    for kind in ENDPOINT_ADMIN_ROWS {
+        assert_eq!(
+            state_of(&unset, kind),
+            AvailabilityState::Confirm,
+            "{kind:?}"
+        );
+        assert_eq!(
+            state_of(&stale, kind),
+            AvailabilityState::Confirm,
+            "{kind:?}"
+        );
+        assert_eq!(state_of(&fresh, kind), AvailabilityState::Act, "{kind:?}");
+        assert_eq!(state_of(&edge, kind), AvailabilityState::Act, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_window_for_one_purpose_confirms_the_other_endpoint_admin_rows() {
+    let github = AdminWindowOpener::GithubFreshSignIn;
+    let rulesets = windowed(Some(read_at()), github, Some(ActionKind::Rulesets));
+    assert_eq!(
+        state_of(&rulesets, ActionKind::BranchProtection),
+        AvailabilityState::Confirm
+    );
+    assert_eq!(
+        state_of(&rulesets, ActionKind::Rulesets),
+        AvailabilityState::Act
+    );
+    let every = windowed(Some(read_at()), github, None);
+    for kind in ENDPOINT_ADMIN_ROWS {
+        assert_eq!(state_of(&every, kind), AvailabilityState::Act, "{kind:?}");
+    }
+}
+
+#[test]
+fn the_admin_window_hook_never_confirms_an_action_that_is_not_an_endpoint_admin_row() {
+    let hook = admin_window::confirm_hook();
+    let mut windows = vec![windowed(None, AdminWindowOpener::GithubFreshSignIn, None)];
+    for opener in [
+        AdminWindowOpener::GithubFreshSignIn,
+        AdminWindowOpener::OidcFreshSignIn,
+        AdminWindowOpener::HostConfirmation,
+    ] {
+        windows.push(windowed(Some(read_at()), opener, None));
+    }
+    for facts in &windows {
+        // Every window here is open for every purpose but the first, which is unset, so only
+        // the opener and the row decide.
+        let github_window = facts.admin_window.at.is_some()
+            && facts.admin_window.opener == Some(AdminWindowOpener::GithubFreshSignIn);
+        for kind in (0..).map_while(|value| ActionKind::try_from(value).ok()) {
+            assert_eq!(
+                hook(facts, kind),
+                ENDPOINT_ADMIN_ROWS.contains(&kind) && !github_window,
+                "{kind:?} under {:?}",
+                facts.admin_window
+            );
+        }
+        for kind in kinds() {
+            if !ENDPOINT_ADMIN_ROWS.contains(&kind) {
+                assert_ne!(
+                    state_of(facts, kind),
+                    AvailabilityState::Confirm,
+                    "{kind:?} under {:?}",
+                    facts.admin_window
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_github_fresh_sign_in_window_holds_the_endpoint_admin_rows() {
+    let oidc = windowed(Some(read_at()), AdminWindowOpener::OidcFreshSignIn, None);
+    let host = windowed(
+        Some(read_at()),
+        AdminWindowOpener::HostConfirmation,
+        Some(ActionKind::BranchProtection),
+    );
+    let github = windowed(Some(read_at()), AdminWindowOpener::GithubFreshSignIn, None);
+    let kind = ActionKind::BranchProtection;
+    assert_eq!(state_of(&oidc, kind), AvailabilityState::Confirm);
+    assert_eq!(state_of(&host, kind), AvailabilityState::Confirm);
+    assert_eq!(state_of(&github, kind), AvailabilityState::Act);
+
+    let accept = ActionKind::AcceptOwners;
+    assert_eq!(admin_window::scope(accept), AdminScope::Plane);
+    assert_eq!(
+        admin_window::purpose(accept),
+        AdminPurpose("ACTION_KIND_ACCEPT_OWNERS".to_owned())
+    );
+    assert!(oidc.admin_window.holds(
+        read_at(),
+        LENGTH,
+        &admin_window::purpose(accept),
+        admin_window::scope(accept),
+    ));
 }
 
 /// Every combination of the inputs the merge and URL properties range over.
