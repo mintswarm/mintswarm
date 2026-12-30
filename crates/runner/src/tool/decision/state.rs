@@ -3,9 +3,9 @@
 //! mode the write replaces the other state labels.
 //!
 //! A field-mode id comes from [`RunnerFieldIds::find`]: the issue's own value, then the cache,
-//! then the organisation. An error that calls for resolving again
-//! ([`FieldError::should_resolve_again`]) resolves once more in a fresh pass, skipping the id that
-//! failed, and retries once, as `tool field` does. No id at all names `msw-state.py fields
+//! then the repository's issue fields and then the organisation's. An error that calls for
+//! resolving again ([`FieldError::should_resolve_again`]) resolves once more in a fresh pass,
+//! skipping the id that failed, and retries once, as `tool field` does. No id at all names `msw-state.py fields
 //! resolve`, as `tool field` words it.
 
 use mintswarm_config::DecisionSettings;
