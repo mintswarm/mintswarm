@@ -1,10 +1,12 @@
 //! The fact feed on the API listener of `serve`, with `--features pg-tests`: `FactsService`'s
-//! `ListFacts` over the facts table, end to end over gRPC and HTTP JSON.
+//! `ListFacts` and `GetReport` over the facts table, end to end over gRPC and HTTP JSON.
 //!
-//! Each test sets up its own world: a migrated test database, facts appended with
-//! [`PgFacts::append`] from the journal fixture under `tests/fixtures/journal/`, each fixture
-//! fact encoded once per distinct writer so that every request is a new row, and the API
-//! listener hosted with `serve::host` over the services `api_services` builds. Records are
+//! Each test sets up its own world on a migrated test database. The feed tests append facts
+//! with [`PgFacts::append`] from the journal fixture under `tests/fixtures/journal/`, each
+//! fixture fact encoded once per distinct writer so that every request is a new row, and host
+//! the API listener with `serve::host` over the services `api_services` builds. The report tests
+//! import the fixture with `facts_import::run` and host the same listener. The clock test
+//! imports the fixture and calls the service it builds directly, with no listener. Records are
 //! compared as their protobuf bytes, through `otlp::export_of` and `otlp::to_bytes`, so the
 //! tests name no OTLP type.
 //!
@@ -15,18 +17,24 @@
 //! - A malformed cursor and a negative limit are `INVALID_ARGUMENT`, and a cursor after the last
 //!   row gives an empty page carrying that cursor.
 //! - `GET /v1/facts` answers what gRPC answers, and `/openapi.json` lists the route.
-//! - `GetReport` is `UNIMPLEMENTED`, `501` over HTTP JSON.
+//! - Over the imported fixture, `GetReport` answers byte for byte the report of the tool's
+//!   pipeline (`otlp::journal::read` in write order, then `rules::metrics`'s `fold`, `report`
+//!   and `render`) for every grouping and format, over a window inside the fixture's span and
+//!   one that holds none of its facts; `GET /v1/facts/report` answers the same text, and a
+//!   malformed window is `INVALID_ARGUMENT`.
+//! - A report without `at` is rendered at the service's clock.
 //! - With a login provider served, both RPCs need a session.
 
 #[cfg(feature = "pg-tests")]
 mod pg {
     use std::collections::{BTreeMap, HashSet};
     use std::net::SocketAddr;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use mintswarm_config::{ProviderKind, ProviderSettings, Trust};
+    use mintswarm_core::facts::FactsServiceImpl;
     use mintswarm_core::facts::{PgFacts, StoredFact};
     use mintswarm_core::intake::KeeperFilers;
     use mintswarm_core::migrations;
@@ -43,11 +51,16 @@ mod pg {
     use mintswarm_domain::ids::ProviderId;
     use mintswarm_github::RetryPolicy;
     use mintswarm_proto::facts::v1::facts_service_client::FactsServiceClient;
+    use mintswarm_proto::facts::v1::facts_service_server::FactsService as _;
     use mintswarm_proto::facts::v1::{
-        FactsReportFormat, FactsReportGrouping, GetReportRequest, ListFactsRequest,
-        ListFactsResponse,
+        FactsReportFormat, FactsReportGrouping, GetReportRequest, GetReportResponse,
+        ListFactsRequest, ListFactsResponse,
     };
     use mintswarm_proto::otlp::{self, Origin};
+    use mintswarm_proto::prost_types::Timestamp;
+    use mintswarm_rules::metrics::render::{Format, render};
+    use mintswarm_rules::metrics::{By, Report, Window, fold, report};
+    use mintswarm_server::facts_import;
     use mintswarm_server::serve::{ApiListener, api_services, host};
     use mintswarm_server::webhooks::{Limits, Receiver, Secret, bind};
     use prost_reflect::DynamicMessage;
@@ -79,9 +92,37 @@ mod pg {
         PgFacts::new(plane::open_pool(db.config()).expect("a pool"))
     }
 
+    /// A window inside the fixture's span.
+    const INSIDE: &str = "2025-11-26..2025-11-27";
+
+    /// A window that holds none of the fixture's facts.
+    const EMPTY: &str = "2026-11-21..2026-11-23";
+
+    /// The time the reports are rendered at, 2025-11-28T00:00:00Z.
+    const AT: u64 = 1_764_288_000;
+
+    /// Every grouping, as the tool takes it and as the contract names it.
+    const GROUPINGS: [(By, FactsReportGrouping); 3] = [
+        (By::Item, FactsReportGrouping::Item),
+        (By::Stage, FactsReportGrouping::Stage),
+        (By::Week, FactsReportGrouping::Week),
+    ];
+
+    /// Every format, as the tool takes it and as the contract names it.
+    const FORMATS: [(Format, FactsReportFormat); 3] = [
+        (Format::Markdown, FactsReportFormat::Markdown),
+        (Format::Jsonl, FactsReportFormat::JsonLines),
+        (Format::Csv, FactsReportFormat::Csv),
+    ];
+
+    /// The journal fixture's directory.
+    fn fixture_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/journal")
+    }
+
     /// The facts of the journal fixture's distinct lines that decode, in file order.
     fn fixture_facts() -> Vec<Fact> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/journal");
+        let dir = fixture_dir();
         let mut facts = Vec::new();
         let mut seen = HashSet::new();
         for name in ["2026-11-21.jsonl", "2026-11-22.jsonl"] {
@@ -388,26 +429,157 @@ mod pg {
         hosted.stop().await;
     }
 
+    /// Imports the journal fixture into `db`'s facts table with `facts import`.
+    async fn import_fixture(db: &TestDatabase) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = facts_import::run(&fixture_dir(), db.config(), &mut stdout, &mut stderr).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+    }
+
+    /// The report the tool's pipeline gives over the fixture: the day files read with
+    /// `otlp::journal::read` and put in write order, then folded, reported and rendered.
+    fn expected(window: &str, by: By, format: Format, at: u64) -> (Report, String) {
+        let mut days: Vec<_> = otlp::journal::read(&fixture_dir())
+            .expect("the fixture is a journal")
+            .map(|day| day.expect("a day file reads"))
+            .collect();
+        days.reverse();
+        let ledger = fold(days.into_iter().flat_map(|day| day.into_facts()));
+        let window: Window = window.parse().expect("a valid window");
+        let report = report(&ledger, &window, by);
+        let text = render(&report, format, at);
+        (report, text)
+    }
+
+    /// A `GetReport` request over `window`, at `AT`.
+    fn report_request(
+        window: &str,
+        by: FactsReportGrouping,
+        format: FactsReportFormat,
+    ) -> GetReportRequest {
+        GetReportRequest {
+            window: window.to_owned(),
+            by: by.into(),
+            format: format.into(),
+            at: Some(Timestamp {
+                seconds: i64::try_from(AT).expect("AT fits"),
+                nanos: 0,
+            }),
+        }
+    }
+
+    /// `GetReport` over gRPC.
+    async fn get_report(
+        client: &mut FactsServiceClient<Channel>,
+        request: GetReportRequest,
+    ) -> GetReportResponse {
+        tokio::time::timeout(DEADLINE, client.get_report(request))
+            .await
+            .expect("an answer in time")
+            .expect("GetReport answers")
+            .into_inner()
+    }
+
+    /// Asserts that `GetReport` over `window` answers the tool's pipeline for every grouping and
+    /// format, and that the expected report has rows exactly when `rows` is true.
+    async fn assert_reports_equal(
+        client: &mut FactsServiceClient<Channel>,
+        window: &str,
+        rows: bool,
+    ) {
+        for (by, grouping) in GROUPINGS {
+            for (format, kind) in FORMATS {
+                let (report, text) = expected(window, by, format, AT);
+                assert_eq!(!report.rows.is_empty(), rows, "{window} {by:?} {format:?}");
+                let served = get_report(client, report_request(window, grouping, kind)).await;
+                assert_eq!(served.text, text, "{window} {by:?} {format:?}");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn get_report_is_unimplemented() {
+    async fn get_report_equals_the_tool_pipeline_inside_the_fixture() {
         let db = database().await;
+        import_fixture(&db).await;
         let hosted = Hosted::start(&db, BTreeMap::new()).await;
         let mut client = hosted.client().await;
 
+        assert_reports_equal(&mut client, INSIDE, true).await;
+
+        let grpc = get_report(
+            &mut client,
+            report_request(
+                INSIDE,
+                FactsReportGrouping::Item,
+                FactsReportFormat::Markdown,
+            ),
+        )
+        .await;
+        let (status, body) = hosted
+            .get(
+                "/v1/facts/report?window=2025-11-26..2025-11-27&by=FACTS_REPORT_GROUPING_ITEM\
+                 &format=FACTS_REPORT_FORMAT_MARKDOWN&at=2025-11-28T00:00:00Z",
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let document: serde_json::Value = serde_json::from_str(&body).expect("a JSON document");
+        assert_eq!(
+            document["text"].as_str(),
+            Some(grpc.text.as_str()),
+            "{body}"
+        );
+
         let refused = client
-            .get_report(GetReportRequest {
-                window: "2026-11-01..2026-12-01".to_owned(),
-                by: FactsReportGrouping::Item.into(),
-                format: FactsReportFormat::Markdown.into(),
-                at: None,
-            })
+            .get_report(report_request(
+                "2025-11-27",
+                FactsReportGrouping::Item,
+                FactsReportFormat::Markdown,
+            ))
             .await
-            .expect_err("GetReport is not served yet");
-        assert_eq!(refused.code(), Code::Unimplemented);
-        let (status, body) = hosted.get("/v1/facts/report").await;
-        assert_eq!(status, 501, "{body}");
+            .expect_err("a malformed window");
+        assert_eq!(refused.code(), Code::InvalidArgument);
 
         hosted.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_report_over_an_empty_window_equals_the_tool_pipeline() {
+        let db = database().await;
+        import_fixture(&db).await;
+        let hosted = Hosted::start(&db, BTreeMap::new()).await;
+        let mut client = hosted.client().await;
+
+        assert_reports_equal(&mut client, EMPTY, false).await;
+
+        hosted.stop().await;
+    }
+
+    /// The fixed clock of the clock test: `AT`.
+    fn fixed() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(AT)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unset_at_renders_at_the_service_clock() {
+        let db = database().await;
+        import_fixture(&db).await;
+        let service = FactsServiceImpl::new(store(&db)).with_clock(fixed);
+
+        let mut request = report_request(
+            INSIDE,
+            FactsReportGrouping::Item,
+            FactsReportFormat::Markdown,
+        );
+        request.at = None;
+        let served = service
+            .get_report(tonic::Request::new(request))
+            .await
+            .expect("GetReport answers")
+            .into_inner();
+        let (report, text) = expected(INSIDE, By::Item, Format::Markdown, AT);
+        assert!(!report.rows.is_empty());
+        assert_eq!(served.text, text);
     }
 
     #[tokio::test(flavor = "multi_thread")]
