@@ -14,15 +14,33 @@
 //!
 //! `ListProviders` answers the providers [`Stub::set_providers`] set, `github` alone by default.
 //! `BeginLogin` answers a device challenge for `github`, `slow`, `flaky` and `refused`, one
-//! without a handle for `nohandle`, and `credentials` for `token`. A challenge has
+//! without a handle for `nohandle`, `credentials` for `token`, and for `oidc` a `redirect` to an
+//! authorise URL carrying [`OIDC_STATE`] and the request's loopback URI. A challenge has
 //! [`USER_CODE`], [`VERIFY_URL`] and [`DESCRIPTION`], an interval of 1 s and expires in 60 s, or
 //! in 1 s for `slow`. `PollDeviceLogin` answers `pending` once and then a grant for `github`,
 //! `UNAVAILABLE` once and then a grant for `flaky`, `INVALID_ARGUMENT` for `refused`, and
-//! `pending` always for `slow`. `CompleteLogin` grants a session for [`LOGIN_TOKEN`] and
+//! `pending` always for `slow`. `CompleteLogin` grants a session for [`LOGIN_TOKEN`], and for a
+//! loopback redirect with [`OIDC_CODE`] and [`OIDC_STATE`], and
 //! answers `UNAUTHENTICATED` otherwise. Every grant carries [`SESSION_TOKEN`]. `GetSession`
 //! answers a session for the bearer [`SESSION_TOKEN`], and `UNAUTHENTICATED` otherwise.
 //! `Logout` answers `OK` for [`SESSION_TOKEN`], `UNAVAILABLE` for [`FAILING_TOKEN`] and
 //! `UNAUTHENTICATED` otherwise, [`EXPIRED_TOKEN`] included.
+//!
+//! `BeginLink` and `Unlink` answer `UNAUTHENTICATED` for any bearer but [`SESSION_TOKEN`].
+//! `BeginLink` answers a device challenge with the handle [`LINK_HANDLE`], [`USER_CODE`] and
+//! [`VERIFY_URL`], no description, an interval of 1 s, and an expiry of 60 s, or 1 s in
+//! [`LinkMode::Slow`]. `PollDeviceLink` answers as [`Stub::set_link_mode`] set, and `NOT_FOUND`
+//! for any other handle: [`LinkMode::Granted`], the default, answers `pending` and then the
+//! link of `octocat`; [`LinkMode::Taken`] `pending` and then `ALREADY_EXISTS`;
+//! [`LinkMode::Spent`] `UNAVAILABLE` and then `NOT_FOUND`, as when a grant spends the handle
+//! before the poll is tried again; and [`LinkMode::Slow`] `pending` always. `Unlink` answers
+//! `{}`.
+//!
+//! The items and pull requests `GetItem`, `ListItems`, `GetPull` and `ListPulls` answer carry
+//! the availability [`Stub::set_availability`] set, none by default. `SubmitTicket` refuses a
+//! name ending in [`REFUSED_DRAFT`] as the plane refuses a person's write, with
+//! `PERMISSION_DENIED`, `ACTION_REFUSED` and an `ActionRefusal` of `comment`, `link_broken` and
+//! [`REFUSED_URL`].
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -33,15 +51,20 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_proto::auth::v1::auth_service_server::{AuthService, AuthServiceServer};
 use mintswarm_proto::auth::v1::{
-    BeginLinkRequest, BeginLinkResponse, BeginLoginRequest, BeginLoginResponse,
+    AcceptOwnersRequest, AcceptOwnersResponse, ActionAvailability, ActionKind, ActionRefusal,
+    AvailabilityReason, BeginFreshSignInRequest, BeginFreshSignInResponse, BeginHostConfirmRequest,
+    BeginHostConfirmResponse, BeginLinkRequest, BeginLinkResponse, BeginLoginRequest,
+    BeginLoginResponse, CompleteFreshSignInRequest, CompleteFreshSignInResponse,
     CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
-    CredentialsExpected, DeviceChallenge, DevicePending, GetLinkRequest, GetLinkResponse,
-    GetSessionRequest, GetSessionResponse, ListProvidersRequest, ListProvidersResponse,
+    CredentialsExpected, DeviceChallenge, DevicePending, GetAcceptedStateRequest,
+    GetAcceptedStateResponse, GetLinkRequest, GetLinkResponse, GetSessionRequest,
+    GetSessionResponse, Link, LinkState, ListProvidersRequest, ListProvidersResponse,
     ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse,
     PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse,
-    Provider, ProviderKind as WireKind, RevokeSessionRequest, RevokeSessionResponse, Session,
-    SessionGrant, UnlinkRequest, UnlinkResponse, begin_login_response, complete_login_request,
-    poll_device_login_response,
+    PollFreshSignInRequest, PollFreshSignInResponse, Provider, ProviderKind as WireKind, Redirect,
+    RevokeSessionRequest, RevokeSessionResponse, Session, SessionGrant, UnlinkRequest,
+    UnlinkResponse, begin_link_response, begin_login_response, complete_login_request,
+    poll_device_link_response, poll_device_login_response,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::control::v1::intake_service_server::{IntakeService, IntakeServiceServer};
@@ -58,7 +81,7 @@ use mintswarm_proto::control::v1::{
 };
 use mintswarm_proto::prost_types;
 use mintswarm_proto::watch::v1::UntrustedText;
-use prost::Message;
+use prost::{Message, Name as _};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -79,6 +102,16 @@ pub const STALE_DRAFT: &str = "/stale";
 /// The name suffix `ValidateTicket` refuses with `NOT_FOUND` and `DRAFT_NOT_FOUND`.
 pub const MISSING_DRAFT: &str = "/missing";
 
+/// The name suffix `SubmitTicket` refuses with `PERMISSION_DENIED` and `ACTION_REFUSED`.
+#[allow(dead_code, reason = "tests/availability.rs alone uses it")]
+pub const REFUSED_DRAFT: &str = "/refused";
+
+/// The fallback URL of the refused `SubmitTicket`.
+pub const REFUSED_URL: &str = "https://github.com/acme/widgets/issues/42#new_comment_field";
+
+/// The handle of the link's device challenge.
+pub const LINK_HANDLE: &str = "link-handle";
+
 /// The first issue number `SubmitTicket` answers.
 const FIRST_ISSUE: u64 = 100;
 
@@ -94,6 +127,14 @@ pub const FAILING_TOKEN: &str = "ZmFpbGluZy10b2tlbg";
 
 /// The login token `CompleteLogin` grants a session for.
 pub const LOGIN_TOKEN: &str = "bG9naW4tdG9rZW4";
+
+/// The `state` of the `oidc` provider's authorise URL.
+#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+pub const OIDC_STATE: &str = "c3RhdGUtb2YtdGhlLWZsb3c";
+
+/// The authorisation code the `oidc` provider's `CompleteLogin` grants a session for.
+#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+pub const OIDC_CODE: &str = "b2lkYy1jb2Rl";
 
 /// The device challenge's user code.
 pub const USER_CODE: &str = "WDJB-MJHT";
@@ -125,6 +166,24 @@ pub enum Logged {
     CompleteLogin(CompleteLoginRequest),
     GetSession(GetSessionRequest),
     Logout(LogoutRequest),
+    BeginLink(BeginLinkRequest),
+    PollDeviceLink(PollDeviceLinkRequest),
+    Unlink(UnlinkRequest),
+}
+
+/// How the stub's link flow answers.
+#[allow(dead_code, reason = "tests/link.rs alone uses it")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkMode {
+    /// `pending`, then the link of `octocat`.
+    #[default]
+    Granted,
+    /// `pending`, then `ALREADY_EXISTS`: the account is linked to another identity.
+    Taken,
+    /// `UNAVAILABLE`, then `NOT_FOUND`: a grant spent the handle.
+    Spent,
+    /// A challenge that expires in 1 s, `pending` always.
+    Slow,
 }
 
 impl Logged {
@@ -149,6 +208,9 @@ impl Logged {
             Self::CompleteLogin(request) => ("CompleteLogin", request.encode_to_vec()),
             Self::GetSession(request) => ("GetSession", request.encode_to_vec()),
             Self::Logout(request) => ("Logout", request.encode_to_vec()),
+            Self::BeginLink(request) => ("BeginLink", request.encode_to_vec()),
+            Self::PollDeviceLink(request) => ("PollDeviceLink", request.encode_to_vec()),
+            Self::Unlink(request) => ("Unlink", request.encode_to_vec()),
         }
     }
 }
@@ -238,7 +300,7 @@ pub fn runs() -> ListStageRunsResponse {
 struct Entry {
     logged: Logged,
     client: Option<String>,
-    #[allow(dead_code, reason = "tests/login.rs alone reads it")]
+    #[allow(dead_code, reason = "tests/login.rs and tests/link.rs alone read it")]
     authorization: Option<String>,
 }
 
@@ -339,6 +401,41 @@ fn refusal(code: Code, message: &str, reason: &str) -> Status {
     )
 }
 
+/// The refusal of a person's write, as the plane's `user_writes::refusal` builds it: an
+/// `ActionRefusal` of `comment`, `link_broken` and [`REFUSED_URL`].
+fn refused_write() -> Status {
+    let message = "the write is refused; perform it on GitHub";
+    let info = tonic_types::pb::ErrorInfo {
+        reason: "ACTION_REFUSED".to_owned(),
+        domain: "mintswarm.dev".to_owned(),
+        metadata: HashMap::new(),
+    };
+    let detail = ActionRefusal {
+        action: ActionKind::Comment as i32,
+        reason: AvailabilityReason::LinkBroken as i32,
+        url: REFUSED_URL.to_owned(),
+    };
+    let status = tonic_types::pb::Status {
+        code: Code::PermissionDenied.into(),
+        message: message.to_owned(),
+        details: vec![
+            prost_types::Any {
+                type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+                value: info.encode_to_vec(),
+            },
+            prost_types::Any {
+                type_url: format!("type.googleapis.com/{}", ActionRefusal::full_name()),
+                value: detail.encode_to_vec(),
+            },
+        ],
+    };
+    Status::with_details(
+        Code::PermissionDenied,
+        message,
+        status.encode_to_vec().into(),
+    )
+}
+
 /// The service: logs the request with its `x-mintswarm-client` and `authorization` values,
 /// then answers.
 #[derive(Clone)]
@@ -347,9 +444,27 @@ struct Service {
     issues: Arc<Mutex<HashMap<(String, String), u64>>>,
     providers: Arc<Mutex<Vec<String>>>,
     polls: Arc<Mutex<HashMap<String, u32>>>,
+    link_mode: Arc<Mutex<LinkMode>>,
+    availability: Arc<Mutex<Vec<ActionAvailability>>>,
 }
 
 impl Service {
+    /// The availability every item and pull request carries.
+    fn availability(&self) -> Vec<ActionAvailability> {
+        self.availability
+            .lock()
+            .expect("the availability is not poisoned")
+            .clone()
+    }
+
+    /// The number of polls of `handle` so far, this one included.
+    fn count_poll(&self, handle: &str) -> u32 {
+        let mut polls = self.polls.lock().expect("the polls are not poisoned");
+        let count = polls.entry(handle.to_owned()).or_insert(0);
+        *count += 1;
+        *count
+    }
+
     /// Logs `request` as `wrap` makes it, with its client and authorization values, and
     /// returns its message and authorization value.
     fn logged<M: Clone>(
@@ -398,7 +513,11 @@ impl ObserveService for Service {
         request: Request<ListItemsRequest>,
     ) -> Result<Response<ListItemsResponse>, Status> {
         self.record(request, Logged::ListItems);
-        Ok(Response::new(items()))
+        let mut answer = items();
+        for item in &mut answer.items {
+            item.availability = self.availability();
+        }
+        Ok(Response::new(answer))
     }
 
     async fn get_item(&self, request: Request<GetItemRequest>) -> Result<Response<Item>, Status> {
@@ -406,7 +525,10 @@ impl ObserveService for Service {
         if request.number == MISSING_ITEM {
             return Err(refusal(Code::NotFound, "no such item", "ITEM_NOT_FOUND"));
         }
-        Ok(Response::new(item()))
+        Ok(Response::new(Item {
+            availability: self.availability(),
+            ..item()
+        }))
     }
 
     async fn list_pulls(
@@ -414,12 +536,19 @@ impl ObserveService for Service {
         request: Request<ListPullsRequest>,
     ) -> Result<Response<ListPullsResponse>, Status> {
         self.record(request, Logged::ListPulls);
-        Ok(Response::new(pulls()))
+        let mut answer = pulls();
+        for pull in &mut answer.pulls {
+            pull.availability = self.availability();
+        }
+        Ok(Response::new(answer))
     }
 
     async fn get_pull(&self, request: Request<GetPullRequest>) -> Result<Response<Pull>, Status> {
         self.record(request, Logged::GetPull);
-        Ok(Response::new(pull()))
+        Ok(Response::new(Pull {
+            availability: self.availability(),
+            ..pull()
+        }))
     }
 
     async fn list_jobs(
@@ -512,6 +641,9 @@ impl IntakeService for Service {
         request: Request<SubmitTicketRequest>,
     ) -> Result<Response<TicketDraft>, Status> {
         let request = self.record(request, Logged::SubmitTicket);
+        if request.name.ends_with(REFUSED_DRAFT) {
+            return Err(refused_write());
+        }
         let issue = {
             let mut issues = self.issues.lock().expect("the issues are not poisoned");
             let next = FIRST_ISSUE + u64::try_from(issues.len()).expect("a few issues");
@@ -600,6 +732,12 @@ impl AuthService for Service {
             "slow" => challenge(true, 1),
             "nohandle" => challenge(false, 60),
             "token" => begin_login_response::Start::Credentials(CredentialsExpected {}),
+            "oidc" => begin_login_response::Start::Redirect(Redirect {
+                url: format!(
+                    "https://id.example.test/authorize?client_id=mintswarm&state={OIDC_STATE}&redirect_uri={}",
+                    request.loopback_redirect_uri
+                ),
+            }),
             _ => return Err(Status::invalid_argument("no such provider")),
         };
         Ok(Response::new(BeginLoginResponse { start: Some(start) }))
@@ -614,12 +752,7 @@ impl AuthService for Service {
             .handle
             .map(|handle| handle.value)
             .unwrap_or_default();
-        let count = {
-            let mut polls = self.polls.lock().expect("the polls are not poisoned");
-            let count = polls.entry(handle.clone()).or_insert(0);
-            *count += 1;
-            *count
-        };
+        let count = self.count_poll(&handle);
         let pending = || poll_device_login_response::Result::Pending(DevicePending {});
         let granted = || poll_device_login_response::Result::Session(grant());
         let result = match (handle.as_str(), count) {
@@ -642,6 +775,17 @@ impl AuthService for Service {
         match request.credentials {
             Some(complete_login_request::Credentials::Token(token))
                 if token.value == LOGIN_TOKEN =>
+            {
+                Ok(Response::new(CompleteLoginResponse {
+                    session: Some(grant()),
+                }))
+            }
+            Some(complete_login_request::Credentials::Redirect(redirect))
+                if redirect
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| code.value == OIDC_CODE)
+                    && redirect.state == OIDC_STATE =>
             {
                 Ok(Response::new(CompleteLoginResponse {
                     session: Some(grant()),
@@ -699,16 +843,65 @@ impl AuthService for Service {
 
     async fn begin_link(
         &self,
-        _request: Request<BeginLinkRequest>,
+        request: Request<BeginLinkRequest>,
     ) -> Result<Response<BeginLinkResponse>, Status> {
-        Err(Status::unimplemented("the CLI does not link"))
+        let (_, authorization) = self.logged(request, Logged::BeginLink);
+        if authorization != Some(bearer(SESSION_TOKEN)) {
+            return Err(Status::unauthenticated("no session"));
+        }
+        let mode = *self.link_mode.lock().expect("the mode is not poisoned");
+        let expires = if mode == LinkMode::Slow { 1 } else { 60 };
+        let challenge = DeviceChallenge {
+            user_code: USER_CODE.to_owned(),
+            verification_url: VERIFY_URL.to_owned(),
+            interval: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            expires_at: Some(in_seconds(expires)),
+            handle: Some(Secret {
+                value: LINK_HANDLE.to_owned(),
+            }),
+            description: String::new(),
+        };
+        Ok(Response::new(BeginLinkResponse {
+            start: Some(begin_link_response::Start::Device(challenge)),
+        }))
     }
 
     async fn poll_device_link(
         &self,
-        _request: Request<PollDeviceLinkRequest>,
+        request: Request<PollDeviceLinkRequest>,
     ) -> Result<Response<PollDeviceLinkResponse>, Status> {
-        Err(Status::unimplemented("the CLI does not link"))
+        let request = self.record(request, Logged::PollDeviceLink);
+        let handle = request
+            .handle
+            .map(|handle| handle.value)
+            .unwrap_or_default();
+        if handle != LINK_HANDLE {
+            return Err(Status::not_found("no such link"));
+        }
+        let count = self.count_poll(&handle);
+        let mode = *self.link_mode.lock().expect("the mode is not poisoned");
+        let pending = poll_device_link_response::Result::Pending(DevicePending {});
+        let result = match (mode, count) {
+            (LinkMode::Granted | LinkMode::Taken, 1) | (LinkMode::Slow, _) => pending,
+            (LinkMode::Granted, _) => poll_device_link_response::Result::Link(Link {
+                state: LinkState::Active as i32,
+                login: "octocat".to_owned(),
+                github_user_id: 1,
+            }),
+            (LinkMode::Taken, _) => {
+                return Err(Status::already_exists(
+                    "the GitHub account is linked to another identity",
+                ));
+            }
+            (LinkMode::Spent, 1) => return Err(Status::unavailable("try again")),
+            (LinkMode::Spent, _) => return Err(Status::not_found("no such link")),
+        };
+        Ok(Response::new(PollDeviceLinkResponse {
+            result: Some(result),
+        }))
     }
 
     async fn complete_link(
@@ -720,9 +913,13 @@ impl AuthService for Service {
 
     async fn unlink(
         &self,
-        _request: Request<UnlinkRequest>,
+        request: Request<UnlinkRequest>,
     ) -> Result<Response<UnlinkResponse>, Status> {
-        Err(Status::unimplemented("the CLI does not unlink"))
+        let (_, authorization) = self.logged(request, Logged::Unlink);
+        if authorization != Some(bearer(SESSION_TOKEN)) {
+            return Err(Status::unauthenticated("no session"));
+        }
+        Ok(Response::new(UnlinkResponse {}))
     }
 
     async fn get_link(
@@ -730,6 +927,48 @@ impl AuthService for Service {
         _request: Request<GetLinkRequest>,
     ) -> Result<Response<GetLinkResponse>, Status> {
         Err(Status::unimplemented("the CLI does not link"))
+    }
+
+    async fn begin_fresh_sign_in(
+        &self,
+        _request: Request<BeginFreshSignInRequest>,
+    ) -> Result<Response<BeginFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn poll_fresh_sign_in(
+        &self,
+        _request: Request<PollFreshSignInRequest>,
+    ) -> Result<Response<PollFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn complete_fresh_sign_in(
+        &self,
+        _request: Request<CompleteFreshSignInRequest>,
+    ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn begin_host_confirm(
+        &self,
+        _request: Request<BeginHostConfirmRequest>,
+    ) -> Result<Response<BeginHostConfirmResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn get_accepted_state(
+        &self,
+        _request: Request<GetAcceptedStateRequest>,
+    ) -> Result<Response<GetAcceptedStateResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn accept_owners(
+        &self,
+        _request: Request<AcceptOwnersRequest>,
+    ) -> Result<Response<AcceptOwnersResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
     }
 }
 
@@ -739,6 +978,10 @@ pub struct Stub {
     log: Log,
     #[allow(dead_code, reason = "tests/login.rs alone sets it")]
     providers: Arc<Mutex<Vec<String>>>,
+    #[allow(dead_code, reason = "tests/link.rs alone sets it")]
+    link_mode: Arc<Mutex<LinkMode>>,
+    #[allow(dead_code, reason = "tests/availability.rs alone sets it")]
+    availability: Arc<Mutex<Vec<ActionAvailability>>>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -751,11 +994,15 @@ impl Stub {
         let addr = listener.local_addr().expect("the listener has an address");
         let log = Arc::new(Mutex::new(Vec::new()));
         let providers = Arc::new(Mutex::new(vec!["github".to_owned()]));
+        let link_mode = Arc::new(Mutex::new(LinkMode::default()));
+        let availability = Arc::new(Mutex::new(Vec::new()));
         let service = Service {
             log: Arc::clone(&log),
             issues: Arc::new(Mutex::new(HashMap::new())),
             providers: Arc::clone(&providers),
             polls: Arc::new(Mutex::new(HashMap::new())),
+            link_mode: Arc::clone(&link_mode),
+            availability: Arc::clone(&availability),
         };
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(
@@ -771,6 +1018,8 @@ impl Stub {
             addr,
             log,
             providers,
+            link_mode,
+            availability,
             _stop: stop,
         }
     }
@@ -814,9 +1063,22 @@ impl Stub {
 
 #[allow(
     dead_code,
-    reason = "tests/login.rs alone uses them, and every test crate compiles the whole stub"
+    reason = "some test files alone use them, and every test crate compiles the whole stub"
 )]
 impl Stub {
+    /// Sets how the link flow answers.
+    pub fn set_link_mode(&self, mode: LinkMode) {
+        *self.link_mode.lock().expect("the mode is not poisoned") = mode;
+    }
+
+    /// Sets the availability every item and pull request carries.
+    pub fn set_availability(&self, entries: Vec<ActionAvailability>) {
+        *self
+            .availability
+            .lock()
+            .expect("the availability is not poisoned") = entries;
+    }
+
     /// Sets the providers `ListProviders` answers.
     pub fn set_providers(&self, ids: &[&str]) {
         *self

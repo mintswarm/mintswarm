@@ -1,6 +1,7 @@
 //! The typed documents of design #892 §5.1 and design #900 §7–§8, one per YAML document:
 //! [`DefinitionsDocument`], [`RepositoryDocument`], [`SettingsDocument`], [`MappingDocument`],
-//! [`TrustDocument`] and [`RepositorySettingsDocument`].
+//! [`TrustDocument`] and [`RepositorySettingsDocument`], and [`InstallationDocument`], which is
+//! read only at the config repository's settings location.
 //!
 //! Each refuses unknown keys at every level down to the home leaves of [`HOMES`](crate::HOMES),
 //! and derives its JSON Schema. A home leaf is a string, a string list, the tenet settings or a
@@ -363,6 +364,17 @@ pub struct MappingDocument {
     /// The field mappings per role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Value>,
+}
+
+/// `installation.yaml`: the installation-wide settings, read only at the config repository's
+/// settings location.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationDocument {
+    /// Further login providers by id, each with its kind, admission rule and session limits, in
+    /// the grammar of `providers` in `mintswarm.yaml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<BTreeMap<String, Value>>,
 }
 
 /// `trust.yaml`: the project's intake trust, a factory setting that only the maintainers own.

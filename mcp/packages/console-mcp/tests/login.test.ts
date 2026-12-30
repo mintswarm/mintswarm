@@ -4,9 +4,11 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import {
   BeginLoginResponseSchema,
   ClientKind,
+  CompleteLoginResponseSchema,
   ListProvidersResponseSchema,
   PollDeviceLoginResponseSchema,
   type BeginLoginRequest,
+  type CompleteLoginRequest,
   type PollDeviceLoginRequest,
 } from "@gen/mintswarm/auth/v1/auth_pb";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -37,6 +39,11 @@ function secret(kind: string): string {
   const value = `${kind}_${crypto.randomUUID().replaceAll("-", "")}`;
   SECRETS.add(value);
   return value;
+}
+
+/** A fresh flow `state`, which the authorise URL the tool answers carries. */
+function flowState(): string {
+  return `state_${crypto.randomUUID().replaceAll("-", "")}`;
 }
 
 /** The plane's providers. */
@@ -86,6 +93,47 @@ function grant(token: string): Answer {
       },
     }),
   };
+}
+
+/** A redirect start to an authorise URL carrying `state` and the listener's `uri`. */
+function redirect(state: string, uri: string): Answer {
+  const url = new URL("https://id.example.test/authorize");
+  url.searchParams.set("client_id", "mintswarm");
+  url.searchParams.set("state", state);
+  url.searchParams.set("redirect_uri", uri);
+  return {
+    value: create(BeginLoginResponseSchema, {
+      start: { case: "redirect", value: { url: url.toString() } },
+    }),
+  };
+}
+
+/** A granted `CompleteLogin` with `token`. */
+function completed(token: string): Answer {
+  return {
+    value: create(CompleteLoginResponseSchema, {
+      session: {
+        sessionId: "s-2",
+        token: { value: token },
+        expiresAt: timestampFromMs(Date.parse("2026-12-16T10:00:00Z")),
+      },
+    }),
+  };
+}
+
+/** The status `uri` with `query` answers a browser with, or "refused" when nothing listens. */
+async function browse(uri: string, query: Record<string, string>): Promise<number | "refused"> {
+  const url = new URL(uri);
+  for (const [key, value] of Object.entries(query)) {
+    url.searchParams.set(key, value);
+  }
+  try {
+    const response = await fetch(url, { redirect: "manual" });
+    await response.text();
+    return response.status;
+  } catch {
+    return "refused";
+  }
 }
 
 /** The refusal of an expired session. */
@@ -232,7 +280,7 @@ describe("the login tool", { timeout: 30_000 }, () => {
     const credentials = await on.call("login", { provider: "token" });
     expect(credentials).toEqual({
       isError: true,
-      text: "the console MCP signs in only with the device flow",
+      text: "the console MCP signs in only with the device flow or a browser redirect",
     });
     expect(fake.callsOf("listProviders")).toHaveLength(1);
   });
@@ -537,6 +585,186 @@ describe("the login tool", { timeout: 30_000 }, () => {
     expect(on.signIn.token()).toBe(granted);
     expect(fakes.entry(fake.url.origin)).toBe(granted);
     expect(await store.read(fake.url.origin)).toBe(granted);
+  });
+
+  /** The loopback URI the latest `beginLogin` carried. */
+  function lastUri(): string {
+    const begin = fake.callsOf("beginLogin").at(-1)?.request as BeginLoginRequest | undefined;
+    return begin?.loopbackRedirectUri ?? "";
+  }
+
+  /** Begins a redirect login with `provider` and `state`: its listener's URI and the answer. */
+  async function beginRedirect(
+    on: Session,
+    state: string,
+    provider = "sso",
+  ): Promise<{ uri: string; started: { isError: boolean; text: string } }> {
+    let uri = "";
+    fake.queue(
+      "beginLogin",
+      (async () => {
+        await vi.waitFor(() => {
+          expect(lastUri()).not.toBe("");
+        });
+        uri = lastUri();
+        return redirect(state, uri);
+      })(),
+    );
+    const started = await on.call("login", { provider });
+    return { uri, started };
+  }
+
+  it("sends a 127.0.0.1 listener with BeginLogin", async () => {
+    const on = await session();
+    fake.queue("listProviders", providers("github"));
+    fake.queue("beginLogin", challenge(secret("handle"), on.scheduler.time));
+    await on.call("login");
+    const uri = new URL(lastUri());
+    expect(uri.protocol).toBe("http:");
+    expect(uri.hostname).toBe("127.0.0.1");
+    expect(Number(uri.port)).toBeGreaterThan(0);
+    expect(uri.pathname).toBe("/callback");
+  });
+
+  it("a device answer closes the listener and polls as before", async () => {
+    const on = await session();
+    const handle = secret("handle");
+    const token = secret("token");
+    fake.queue("listProviders", providers("github"));
+    fake.queue("beginLogin", challenge(handle, on.scheduler.time));
+    expect(JSON.parse((await on.call("login")).text)).toMatchObject({ state: "started" });
+    expect(await browse(lastUri(), {})).toBe("refused");
+    fake.queue("pollDeviceLogin", PENDING);
+    expect(JSON.parse((await on.call("login")).text)).toMatchObject({ state: "pending" });
+    fake.queue("pollDeviceLogin", grant(token));
+    expect(JSON.parse((await on.call("login")).text)).toMatchObject({ state: "signed_in" });
+    expect(on.signIn.token()).toBe(token);
+  });
+
+  it("a credentials answer or a refused BeginLogin closes the listener", async () => {
+    const on = await session();
+    fake.queue("beginLogin", {
+      value: create(BeginLoginResponseSchema, { start: { case: "credentials", value: {} } }),
+    });
+    expect((await on.call("login", { provider: "token" })).isError).toBe(true);
+    expect(await browse(lastUri(), {})).toBe("refused");
+
+    fake.queue("beginLogin", {
+      error: planeError(Code.InvalidArgument, "PROVIDER_UNKNOWN", "no such provider"),
+    });
+    const refused = await on.call("login", { provider: "missing" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text.startsWith("INVALID_ARGUMENT")).toBe(true);
+    expect(fake.callsOf("beginLogin")).toHaveLength(2);
+    expect(await browse(lastUri(), {})).toBe("refused");
+  });
+
+  it("a redirect answer completes through the listener", async () => {
+    const on = await session();
+    const state = flowState();
+    const code = secret("code");
+    const token = secret("token");
+    const { uri, started } = await beginRedirect(on, state);
+    const answered = JSON.parse(started.text) as Record<string, unknown>;
+    expect(answered).toEqual({
+      state: "started",
+      authorise_url: expect.stringContaining("https://id.example.test/authorize?") as string,
+      expires_at: new Date(on.scheduler.time + 600_000).toISOString(),
+    });
+    expect(await browse(uri.replace("/callback", "/other"), { code, state })).toBe(404);
+    expect(await browse(uri, { code, state: "another" })).toBe(400);
+    expect(JSON.parse((await on.call("login")).text)).toMatchObject({ state: "pending" });
+    expect(fake.callsOf("completeLogin")).toHaveLength(0);
+
+    fake.queue("completeLogin", completed(token));
+    expect(await browse(uri, { code, state })).toBe(200);
+    await vi.waitFor(() => {
+      expect(fake.callsOf("completeLogin")).toHaveLength(1);
+    });
+    const complete = fake.callsOf("completeLogin")[0]?.request as CompleteLoginRequest;
+    expect(complete.provider).toBe("sso");
+    expect(complete.clientKind).toBe(ClientKind.CONSOLE_MCP);
+    expect(complete.credentials.case).toBe("redirect");
+    if (complete.credentials.case === "redirect") {
+      expect(complete.credentials.value.code?.value).toBe(code);
+      expect(complete.credentials.value.state).toBe(state);
+    }
+    await vi.waitFor(async () => {
+      expect(JSON.parse((await on.call("login")).text)).toEqual({
+        state: "signed_in",
+        session_id: "s-2",
+        expires_at: "2026-12-16T10:00:00.000Z",
+        kept: true,
+      });
+    });
+    expect(on.signIn.token()).toBe(token);
+    expect(await browse(uri, { code, state })).toBe("refused");
+  });
+
+  it("a callback error ends the held flow", async () => {
+    const on = await session();
+    const state = flowState();
+    const { uri } = await beginRedirect(on, state);
+    expect(await browse(uri, { error: "access_denied", state: "another" })).toBe(400);
+    expect(JSON.parse((await on.call("login")).text)).toMatchObject({ state: "pending" });
+    expect(await browse(uri, { error: "access_denied", state })).toBe(200);
+    const ended = await on.call("login");
+    expect(ended.isError).toBe(true);
+    expect(ended.text).toContain("did not authorise the sign-in");
+    expect(fake.callsOf("completeLogin")).toHaveLength(0);
+    expect(await browse(uri, { error: "access_denied", state })).toBe("refused");
+    fake.queue("beginLogin", challenge(secret("handle"), on.scheduler.time));
+    expect(JSON.parse((await on.call("login", { provider: "sso" })).text)).toMatchObject({
+      state: "started",
+    });
+    expect(fake.callsOf("beginLogin")).toHaveLength(2);
+  });
+
+  it("the listener closes after its lifetime", async () => {
+    const on = await session();
+    const state = flowState();
+    const { uri } = await beginRedirect(on, state);
+    on.scheduler.time += 600_000;
+    fake.queue("beginLogin", challenge(secret("handle"), on.scheduler.time));
+    expect(JSON.parse((await on.call("login", { provider: "sso" })).text)).toMatchObject({
+      state: "started",
+      user_code: "WDJB-MJHT",
+    });
+    expect(await browse(uri, { code: "c", state })).toBe("refused");
+
+    const next = flowState();
+    const { uri: timed } = await beginRedirect(on, next, "other");
+    expect(on.scheduler.delay("login-redirect")).toBe(600_000);
+    await on.scheduler.fire("login-redirect");
+    expect(await browse(timed, { code: "c", state: next })).toBe("refused");
+    fake.queue("beginLogin", challenge(secret("handle"), on.scheduler.time));
+    expect(JSON.parse((await on.call("login", { provider: "sso" })).text)).toMatchObject({
+      state: "started",
+      user_code: "WDJB-MJHT",
+    });
+  });
+
+  it("a replaced flow's listener closes", async () => {
+    const on = await session();
+    const state = flowState();
+    const code = secret("code");
+    const token = secret("token");
+    const late = held();
+    fake.queue("completeLogin", late.answer);
+    const { uri } = await beginRedirect(on, state);
+    expect(await browse(uri, { code, state })).toBe(200);
+    await vi.waitFor(() => {
+      expect(fake.callsOf("completeLogin")).toHaveLength(1);
+    });
+    const { uri: other } = await beginRedirect(on, flowState(), "other");
+    expect(await browse(uri, { code, state })).toBe("refused");
+    late.give(completed(token));
+    expect(JSON.parse((await on.call("login")).text)).toMatchObject({ state: "pending" });
+    expect(on.signIn.token()).toBeUndefined();
+    fake.queue("beginLogin", challenge(secret("handle"), on.scheduler.time));
+    await on.call("login", { provider: "github" });
+    expect(await browse(other, { code, state })).toBe("refused");
+    expect(on.signIn.token()).toBeUndefined();
   });
 
   it("no tool result or stderr line holds a token or a handle", () => {

@@ -6,7 +6,9 @@
 //! dropped after signing; or [`TokenClient::with_app_key`] holds it in memory as
 //! [`SecretBytes`], with the App id as the JWT's issuer. [`BotIdentity`] resolves the bee's bot
 //! login and noreply e-mail from its role config, without its key or a token. [`EnvoyConfig`] is
-//! the envoy's key-less role config, which the device flow's client id comes from. [`FieldClient`]
+//! the envoy's key-less role config, which the device flow's client id comes from.
+//! [`convert_manifest`] converts a manifest flow's code into the created App's identifiers and
+//! secrets, once and with no credential. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //!
@@ -159,6 +161,7 @@
 //! memory chain's REST calls, the device flow and git.
 
 mod admin;
+mod app_manifest;
 mod assignees;
 mod catalogue;
 mod check_runs;
@@ -211,6 +214,9 @@ mod workflow_runs;
 mod writes;
 
 pub use admin::{OrgAdmin, RepoAdmin, SettingsWrites};
+pub use app_manifest::{
+    AppOwner, CONVERSION_ENDPOINT, ConversionError, ConvertedApp, ManifestCode, convert_manifest,
+};
 pub use assignees::{AssignedEvent, releasable};
 pub use catalogue::GitHubFieldCatalogue;
 pub use check_runs::{

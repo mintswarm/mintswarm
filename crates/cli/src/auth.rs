@@ -1,26 +1,41 @@
-//! `login` and `logout`, over `AuthService`.
+//! `login`, `logout`, `link` and `unlink`, over `AuthService`.
 //!
-//! `login` picks the provider, the one the plane offers or `--provider`, and makes one
-//! `BeginLogin` with `CLIENT_KIND_CLI` and the host's name. A device challenge is shown on
-//! stderr, the plane's request description first, and polled until it grants a session or
-//! expires; a poll is tried again only after a failure that may clear. A credentials answer
-//! reads the login token from stdin, with echo off at a terminal, and sends it in
-//! `CompleteLogin`. The granted session is stored for the plane's origin (see
-//! [`crate::store`]), and stdout gets the grant without its token.
+//! `login` picks the provider, the one the plane offers or `--provider`, opens a listener on
+//! `127.0.0.1` (see [`crate::loopback`]) and makes one `BeginLogin` with `CLIENT_KIND_CLI`, the
+//! host's name and the listener's URI. A device or credentials answer, or a refused
+//! `BeginLogin`, closes the listener. A device challenge is shown on stderr, the plane's request
+//! description first, and polled until it grants a session or expires; a poll is tried again
+//! only after a failure that may clear. A credentials answer reads the login token from stdin,
+//! with echo off at a terminal, and sends it in `CompleteLogin`. A redirect answer, an oidc
+//! provider's when its issuer offers no device grant, is shown on stderr as the URL to open in a
+//! browser; the listener then waits up to 600 seconds for the issuer's redirect with the flow's
+//! `state`, and its `code` goes to the plane in `CompleteLogin` as a loopback redirect, while
+//! its `error` ends the login. The CLI opens no browser itself. The granted session is stored
+//! for the plane's origin (see [`crate::store`]), and stdout gets the grant without its token.
 //!
 //! `logout` makes one `Logout` with the stored session and removes it once the plane has ended
 //! it, or had already.
+//!
+//! `link` and `unlink` need a stored session, which they send unchecked, as `logout` does;
+//! with none stored they end with a usage error before any call. `link` makes one `BeginLink`
+//! with `CLIENT_KIND_CLI` and the host's name, shows the device challenge and polls it with
+//! `PollDeviceLink` as `login` does, and prints the `Link`; a poll answered `NOT_FOUND`, the
+//! handle unknown, expired or spent, says to run `mintswarm link` again. `unlink` makes one
+//! `Unlink` and prints its empty answer.
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_proto::auth::v1::auth_service_client::AuthServiceClient;
+use mintswarm_proto::auth::v1::begin_link_response::Start as LinkStart;
 use mintswarm_proto::auth::v1::begin_login_response::Start;
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
+use mintswarm_proto::auth::v1::poll_device_link_response::Result as LinkPoll;
 use mintswarm_proto::auth::v1::poll_device_login_response::Result as Poll;
 use mintswarm_proto::auth::v1::{
-    BeginLoginRequest, ClientKind, CompleteLoginRequest, DeviceChallenge, ListProvidersRequest,
-    LogoutRequest, LogoutResponse, PollDeviceLoginRequest, SessionGrant,
+    BeginLinkRequest, BeginLoginRequest, ClientKind, CompleteLoginRequest, DeviceChallenge, Link,
+    ListProvidersRequest, LogoutRequest, LogoutResponse, LoopbackRedirect, PollDeviceLinkRequest,
+    PollDeviceLoginRequest, Redirect, SessionGrant, UnlinkRequest,
 };
 use mintswarm_proto::common::v1::Secret;
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
@@ -29,7 +44,12 @@ use tonic::{Code, Status};
 
 use crate::commands::{Connection, call, print, send};
 use crate::error::Error;
+use crate::loopback::{Callback, Loopback, Wait, state_of};
 use crate::store::SessionToken;
+
+/// How long a browser sign-in may take to come back to the listener: a loopback pre-session's
+/// lifetime.
+const REDIRECT_WAIT: Duration = Duration::from_secs(600);
 
 /// The poll interval when the challenge gives none.
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
@@ -50,24 +70,27 @@ const ENDING: [fn() -> SignalKind; 3] = [
 ///
 /// # Errors
 ///
-/// [`Error::Usage`] when no provider is given and the plane offers none or several, when the
-/// provider signs in through a browser, or when the login token read is empty;
-/// [`Error::Internal`] when the plane's answer is unusable, such as a device challenge
-/// without a handle; [`Error::Config`] when the session cannot be stored; and otherwise the
-/// errors of [`call`], the expired device code as [`Error::Rpc`] with `DEADLINE_EXCEEDED`.
+/// [`Error::Usage`] when no provider is given and the plane offers none or several, or when
+/// the login token read is empty; [`Error::Internal`] when the plane's answer is unusable, such
+/// as a device challenge without a handle or an authorise URL without a `state`, or when the
+/// listener fails; [`Error::Config`] when the session cannot be stored; and otherwise the
+/// errors of [`call`], the expired device code and a browser sign-in that does not come back
+/// within 600 seconds as [`Error::Rpc`] with `DEADLINE_EXCEEDED`, and an issuer's `error` as
+/// [`Error::Rpc`] with `PERMISSION_DENIED`.
 pub async fn login(connection: Connection, provider: Option<String>) -> Result<(), Error> {
     let provider = match provider {
         Some(provider) => provider,
         None => only_provider(&connection).await?,
     };
-    let host = rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned();
+    let host = host();
+    let loopback = Loopback::open()
+        .await
+        .map_err(|error| Error::Internal(format!("cannot listen on 127.0.0.1: {error}")))?;
     let begin = BeginLoginRequest {
         provider: provider.clone(),
         client_kind: ClientKind::Cli as i32,
         host: host.clone(),
+        loopback_redirect_uri: loopback.uri().to_owned(),
     };
     let started = call(
         &connection,
@@ -75,8 +98,35 @@ pub async fn login(connection: Connection, provider: Option<String>) -> Result<(
         |mut client| async move { client.begin_login(begin).await },
     )
     .await?;
-    let grant = match started.start {
-        Some(Start::Device(challenge)) => device(&connection, challenge).await?,
+    let redirect = match started.start {
+        Some(Start::Redirect(redirect)) => redirect,
+        start => {
+            drop(loopback);
+            return finish(&connection, provider, host, start).await;
+        }
+    };
+    let grant = browser(&connection, provider, host, &loopback, &redirect).await?;
+    drop(loopback);
+    keep(&connection, grant).await
+}
+
+/// Goes on with a device or credentials answer, or refuses an answer that starts nothing.
+async fn finish(
+    connection: &Connection,
+    provider: String,
+    host: String,
+    start: Option<Start>,
+) -> Result<(), Error> {
+    let grant = match start {
+        Some(Start::Device(challenge)) => {
+            device(
+                challenge,
+                "login",
+                "Waiting for the sign-in to be approved...",
+                |handle| poll_login(connection, handle),
+            )
+            .await?
+        }
         Some(Start::Credentials(_)) => {
             let token = read_token().await?;
             let complete = CompleteLoginRequest {
@@ -85,27 +135,74 @@ pub async fn login(connection: Connection, provider: Option<String>) -> Result<(
                 host,
                 credentials: Some(Credentials::Token(Secret { value: token })),
             };
-            call(
-                &connection,
-                AuthServiceClient::new,
-                |mut client| async move { client.complete_login(complete).await },
-            )
-            .await?
-            .session
-            .ok_or_else(|| Error::Internal("the plane granted no session".to_owned()))?
+            complete_login(connection, complete).await?
         }
-        Some(Start::Redirect(_)) => {
-            return Err(Error::Usage(format!(
-                "the provider {provider} signs in through a browser, which the CLI does not offer"
-            )));
-        }
-        None => {
+        Some(Start::Redirect(_)) | None => {
             return Err(Error::Internal(
                 "the plane's BeginLogin answer starts no login".to_owned(),
             ));
         }
     };
-    keep(&connection, grant).await
+    keep(connection, grant).await
+}
+
+/// Shows the authorise URL on stderr, waits on `loopback` for the issuer's redirect with its
+/// `state`, and completes the login with its code.
+async fn browser(
+    connection: &Connection,
+    provider: String,
+    host: String,
+    loopback: &Loopback,
+    redirect: &Redirect,
+) -> Result<SessionGrant, Error> {
+    let state = state_of(&redirect.url)
+        .ok_or_else(|| Error::Internal("the plane's authorise URL carries no state".to_owned()))?;
+    eprintln!("Open {} in a browser to sign in", redirect.url);
+    let code = match loopback.wait(&state, REDIRECT_WAIT).await {
+        Ok(Callback::Code(code)) => code,
+        Ok(Callback::Error(error)) => {
+            return Err(Error::Rpc(Status::permission_denied(format!(
+                "the issuer did not authorise the sign-in ({}): run mintswarm login again",
+                error.escape_debug()
+            ))));
+        }
+        Err(Wait::TimedOut) => {
+            return Err(Error::Rpc(Status::deadline_exceeded(
+                "the browser sign-in did not come back within 600 seconds: run mintswarm login \
+                 again",
+            )));
+        }
+        Err(Wait::Failed(error)) => {
+            return Err(Error::Internal(format!(
+                "the listener on 127.0.0.1 failed: {error}"
+            )));
+        }
+    };
+    let complete = CompleteLoginRequest {
+        provider,
+        client_kind: ClientKind::Cli as i32,
+        host,
+        credentials: Some(Credentials::Redirect(LoopbackRedirect {
+            code: Some(Secret { value: code }),
+            state,
+        })),
+    };
+    complete_login(connection, complete).await
+}
+
+/// Sends `complete` and gives the session it grants.
+async fn complete_login(
+    connection: &Connection,
+    complete: CompleteLoginRequest,
+) -> Result<SessionGrant, Error> {
+    call(
+        connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.complete_login(complete).await },
+    )
+    .await?
+    .session
+    .ok_or_else(|| Error::Internal("the plane granted no session".to_owned()))
 }
 
 /// Ends the stored session with one `Logout` and removes it; with none stored, says so and
@@ -137,6 +234,115 @@ pub async fn logout(connection: Connection) -> Result<(), Error> {
     print(&answer)
 }
 
+/// Links the signed-in identity to a GitHub account by device flow and prints the `Link`.
+///
+/// # Errors
+///
+/// [`Error::Usage`] when no session is stored; [`Error::Internal`] when the plane's answer is
+/// unusable, such as a `redirect` start or a device challenge without a handle; the poll's
+/// `NOT_FOUND` and the expired device code as [`Error::Rpc`], each saying to run
+/// `mintswarm link` again; and otherwise the errors of [`call`], an account linked to another
+/// identity as [`Error::Rpc`] with `ALREADY_EXISTS`.
+pub async fn link(connection: Connection) -> Result<(), Error> {
+    let connection = signed_in(connection).await?;
+    let begin = BeginLinkRequest {
+        client_kind: ClientKind::Cli as i32,
+        host: host(),
+    };
+    let started = call(
+        &connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.begin_link(begin).await },
+    )
+    .await?;
+    let link = match started.start {
+        Some(LinkStart::Device(challenge)) => {
+            device(
+                challenge,
+                "link",
+                "Waiting for the link to be approved...",
+                |handle| poll_link(&connection, handle),
+            )
+            .await?
+        }
+        Some(LinkStart::Redirect(_)) => {
+            return Err(Error::Internal(
+                "the plane's BeginLink answer is a redirect, which the CLI does not follow"
+                    .to_owned(),
+            ));
+        }
+        None => {
+            return Err(Error::Internal(
+                "the plane's BeginLink answer starts no link".to_owned(),
+            ));
+        }
+    };
+    print(&link)
+}
+
+/// Drops the GitHub link with one `Unlink` and prints its empty answer.
+///
+/// # Errors
+///
+/// [`Error::Usage`] when no session is stored, and otherwise the errors of [`call`].
+pub async fn unlink(connection: Connection) -> Result<(), Error> {
+    let connection = signed_in(connection).await?;
+    let answer = call(
+        &connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.unlink(UnlinkRequest {}).await },
+    )
+    .await?;
+    print(&answer)
+}
+
+/// The connection with the stored session, sent unchecked; [`Error::Usage`] when none is
+/// stored.
+async fn signed_in(connection: Connection) -> Result<Connection, Error> {
+    let origin = connection.config.origin();
+    let Some(token) = connection.store.read(&origin).await else {
+        return Err(Error::Usage(format!(
+            "no session is stored for {origin}, so run mintswarm login first"
+        )));
+    };
+    Ok(connection.with_session(Some(token)))
+}
+
+/// One `PollDeviceLink` with `handle`: `None` while pending, else the new link. `NOT_FOUND`
+/// says to run `mintswarm link` again.
+async fn poll_link(connection: &Connection, handle: Secret) -> Result<Option<Link>, Error> {
+    let poll = PollDeviceLinkRequest {
+        handle: Some(handle),
+    };
+    let answer = call(
+        connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.poll_device_link(poll).await },
+    )
+    .await
+    .map_err(|error| match error {
+        Error::Rpc(status) if status.code() == Code::NotFound => Error::Rpc(Status::not_found(
+            "the link request is unknown, expired or spent: run mintswarm link again",
+        )),
+        error => error,
+    })?;
+    match answer.result {
+        Some(LinkPoll::Pending(_)) => Ok(None),
+        Some(LinkPoll::Link(link)) => Ok(Some(link)),
+        None => Err(Error::Internal(
+            "the plane's PollDeviceLink answer is empty".to_owned(),
+        )),
+    }
+}
+
+/// The host's name, sent with a login or link.
+fn host() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// The one provider the plane offers.
 async fn only_provider(connection: &Connection) -> Result<String, Error> {
     let providers = call(
@@ -162,11 +368,19 @@ async fn only_provider(connection: &Connection) -> Result<String, Error> {
     }
 }
 
-/// Shows the device challenge on stderr and polls it until it grants a session.
-async fn device(
-    connection: &Connection,
+/// Shows the device challenge on stderr, the plane's request description first, then
+/// `waiting`, and polls it with `poll` until `poll` answers a result: `Ok(None)` is pending,
+/// and an error ends the flow unless it may clear. `command` is the command a person runs again
+/// once the challenge has expired.
+async fn device<T, Fut>(
     challenge: DeviceChallenge,
-) -> Result<SessionGrant, Error> {
+    command: &str,
+    waiting: &str,
+    mut poll: impl FnMut(Secret) -> Fut,
+) -> Result<T, Error>
+where
+    Fut: Future<Output = Result<Option<T>, Error>>,
+{
     let handle = challenge
         .handle
         .filter(|handle| !handle.value.is_empty())
@@ -180,7 +394,7 @@ async fn device(
         "Open {} and enter the code {}",
         challenge.verification_url, challenge.user_code
     );
-    let _ = writeln!(stderr, "Waiting for the sign-in to be approved...");
+    let _ = writeln!(stderr, "{waiting}");
     drop(stderr);
     let interval = challenge
         .interval
@@ -194,30 +408,13 @@ async fn device(
     loop {
         tokio::time::sleep(interval).await;
         if expires_at.is_some_and(|expires_at| SystemTime::now() >= expires_at) {
-            return Err(Error::Rpc(Status::deadline_exceeded(
-                "the device code expired before the sign-in was approved: run mintswarm login \
-                 again",
-            )));
+            return Err(Error::Rpc(Status::deadline_exceeded(format!(
+                "the device code expired before it was approved: run mintswarm {command} again"
+            ))));
         }
-        let poll = PollDeviceLoginRequest {
-            handle: Some(handle.clone()),
-        };
-        match call(
-            connection,
-            AuthServiceClient::new,
-            |mut client| async move { client.poll_device_login(poll).await },
-        )
-        .await
-        {
-            Ok(answer) => match answer.result {
-                Some(Poll::Pending(_)) => {}
-                Some(Poll::Session(grant)) => return Ok(grant),
-                None => {
-                    return Err(Error::Internal(
-                        "the plane's PollDeviceLogin answer is empty".to_owned(),
-                    ));
-                }
-            },
+        match poll(handle.clone()).await {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
             Err(error) if transient(&error) => {
                 eprintln!(
                     "mintswarm: warning: the poll failed with {}, so it is tried again",
@@ -226,6 +423,29 @@ async fn device(
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// One `PollDeviceLogin` with `handle`: `None` while pending, else the session granted.
+async fn poll_login(
+    connection: &Connection,
+    handle: Secret,
+) -> Result<Option<SessionGrant>, Error> {
+    let poll = PollDeviceLoginRequest {
+        handle: Some(handle),
+    };
+    let answer = call(
+        connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.poll_device_login(poll).await },
+    )
+    .await?;
+    match answer.result {
+        Some(Poll::Pending(_)) => Ok(None),
+        Some(Poll::Session(grant)) => Ok(Some(grant)),
+        None => Err(Error::Internal(
+            "the plane's PollDeviceLogin answer is empty".to_owned(),
+        )),
     }
 }
 

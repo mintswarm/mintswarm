@@ -13,8 +13,9 @@
 //!   [`FieldIdResolver`], outside any transaction, all of a lookup's misses in one call. The
 //!   plane's resolver is [`InstallationFieldIdResolver`], which mints one token from the tracker's
 //!   installation and reads the id from the field values of an issue of the tracker, the one the
-//!   caller names or else the tracker's highest admitted item, then from the field account's
-//!   organisation listing, falling through when GitHub refuses that listing to the token.
+//!   caller names or else the tracker's highest admitted item, then from the repository's issue
+//!   fields, then from the field account's organisation listing, falling through when GitHub
+//!   refuses either to the token.
 //! - **Unresolved.** A name neither gives is reported in [`FieldIds::unresolved`], logged, and
 //!   never stored.
 //! - **Invalidation.** A lookup at another settings commit resolves every name again, and
@@ -214,9 +215,10 @@ impl InstallationFieldIdResolver {
 impl FieldIdResolver for InstallationFieldIdResolver {
     /// Refuses a tracker without an installation before any request, then mints one token for
     /// the tracker's repository. Each name is read from `issue`'s field values, then from the
-    /// organisation listing of `account`, read through a client for `account` when it is not the
-    /// locator's owner. A listing that does not show the field, which is also what a listing
-    /// refused to the token gives, falls through to `None`, or to the issue read's error.
+    /// repository's issue fields and then the organisation listing of `account`, both read
+    /// through a client for `account` when it is not the locator's owner. Sources that do not
+    /// show the field, which is also what a source refused to the token gives, fall through to
+    /// `None`, or to the issue read's error.
     fn resolve<'a>(
         &'a self,
         tracker: &'a Tracker,
@@ -260,7 +262,7 @@ impl FieldIdResolver for InstallationFieldIdResolver {
                 };
                 let result = match from_issue {
                     Ok(Some(id)) => Ok(Some(id)),
-                    from_issue => match listing_pass.organisation_field_id(field).await {
+                    from_issue => match listing_pass.field_id(field).await {
                         Ok(id) => Ok(Some(id)),
                         Err(FieldError::Field(FieldFinding::FieldMissing)) => from_issue,
                         Err(error) => Err(error),

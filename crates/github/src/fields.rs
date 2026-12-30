@@ -1,9 +1,10 @@
-//! Reads and writes of a role's field on GitHub issues, design §4.3 and §4.6: organisation
-//! issue fields by id, or one label per option.
+//! Reads and writes of a role's field on GitHub issues, design §4.3 and §4.6: issue fields by
+//! id, or one label per option.
 //!
 //! A field is configured by name only; the caller resolves its id (for example with
-//! [`FieldPass::organisation_field_id`], which shares the client's pause after a rate limit) and
-//! passes it to each read and write, and resolves it again when an error calls for it. A caller may
+//! [`FieldPass::field_id`], which reads the repository's issue fields, then the organisation's,
+//! and shares the client's pause after a rate limit) and passes it to each read and write, and
+//! resolves it again when an error calls for it. A caller may
 //! also learn the id from an issue that shows the field, with [`FieldPass::issue_field_id`], which
 //! reads the same response the pass's reads use.
 //!
@@ -33,7 +34,7 @@ use mintswarm_domain::field::{
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::retry::RetryPolicy;
 
-use crate::catalogue::organisation_field_id;
+use crate::catalogue::field_id_by_name;
 use crate::etag::{ETAG_CACHE_LIMIT, EtagCache};
 use crate::rest::{ClientError, Reply, Rest, check_names, error_text, path_segment};
 use crate::secret::Token;
@@ -233,16 +234,18 @@ impl FieldPass<'_> {
             .and_then(|entry| entry.get("issue_field_id").and_then(Value::as_u64)))
     }
 
-    /// The id of the field named `name` among the issue fields of the organisation that owns the
-    /// client's repository, or `field_missing` when it has no field of that name.
+    /// The id of the field named `name`: from the issue fields of the client's repository, or
+    /// else from those of the organisation that owns it, or `field_missing` when neither has a
+    /// field of that name.
     ///
     /// It is read afresh on each call, through the client the pass's other requests go through, so
     /// one pause after a rate limit holds for all of them.
-    pub async fn organisation_field_id(&self, name: &str) -> Result<u64, FieldError> {
-        organisation_field_id(
+    pub async fn field_id(&self, name: &str) -> Result<u64, FieldError> {
+        field_id_by_name(
             &self.client.rest,
             &self.token,
             &self.client.owner,
+            &self.client.repo,
             name,
             self.client.refusals,
         )

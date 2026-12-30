@@ -9,10 +9,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use mintswarm_proto::auth::v1::{
-    BeginLinkResponse, BeginLoginResponse, CompleteLinkRequest, CompleteLoginRequest,
-    CompleteLoginResponse, DeviceChallenge, GetSessionRequest, LoopbackRedirect,
-    PollDeviceLinkRequest, PollDeviceLoginRequest, PollDeviceLoginResponse, SessionGrant,
-    auth_service_client, auth_service_server, begin_link_response, begin_login_response,
+    BeginFreshSignInResponse, BeginLinkResponse, BeginLoginResponse, CompleteFreshSignInRequest,
+    CompleteLinkRequest, CompleteLoginRequest, CompleteLoginResponse, DeviceChallenge,
+    GetSessionRequest, LoopbackRedirect, PollDeviceLinkRequest, PollDeviceLoginRequest,
+    PollDeviceLoginResponse, PollFreshSignInRequest, SessionGrant, auth_service_client,
+    auth_service_server, begin_fresh_sign_in_response, begin_link_response, begin_login_response,
     complete_login_request, poll_device_login_response,
 };
 use mintswarm_proto::common::v1::Secret;
@@ -32,7 +33,7 @@ const SECRET: &str = ".mintswarm.common.v1.Secret";
 /// Every `mintswarm.auth.v1` message that holds a `Secret`, directly or
 /// nested. A change that adds a `Secret` to another message must add that
 /// message here and to `secrets_are_redacted`.
-const SECRET_HOLDERS: [&str; 11] = [
+const SECRET_HOLDERS: [&str; 14] = [
     "DeviceChallenge",
     "BeginLoginResponse",
     "BeginLinkResponse",
@@ -44,10 +45,13 @@ const SECRET_HOLDERS: [&str; 11] = [
     "CompleteLoginRequest",
     "CompleteLoginResponse",
     "CompleteLinkRequest",
+    "BeginFreshSignInResponse",
+    "PollFreshSignInRequest",
+    "CompleteFreshSignInRequest",
 ];
 
-/// The 13 RPCs of `AuthService`.
-const RPCS: [&str; 13] = [
+/// The 19 RPCs of `AuthService`.
+const RPCS: [&str; 19] = [
     "ListProviders",
     "BeginLogin",
     "PollDeviceLogin",
@@ -61,16 +65,25 @@ const RPCS: [&str; 13] = [
     "CompleteLink",
     "Unlink",
     "GetLink",
+    "BeginFreshSignIn",
+    "PollFreshSignIn",
+    "CompleteFreshSignIn",
+    "BeginHostConfirm",
+    "GetAcceptedState",
+    "AcceptOwners",
 ];
 
 /// The RPCs that carry a `google.api.http` annotation (design #634, §13).
-const ANNOTATED: [&str; 6] = [
+const ANNOTATED: [&str; 9] = [
     "ListProviders",
     "GetSession",
     "ListSessions",
     "RevokeSession",
     "GetLink",
     "Unlink",
+    "BeginHostConfirm",
+    "GetAcceptedState",
+    "AcceptOwners",
 ];
 
 /// The embedded descriptor set.
@@ -279,6 +292,23 @@ fn secrets_are_redacted() {
                 redirect: Some(redirect()),
             },
         ),
+        case(
+            "BeginFreshSignInResponse",
+            &BeginFreshSignInResponse {
+                start: Some(begin_fresh_sign_in_response::Start::Device(challenge())),
+            },
+        ),
+        case(
+            "PollFreshSignInRequest",
+            &PollFreshSignInRequest { handle: secret() },
+        ),
+        case(
+            "CompleteFreshSignInRequest",
+            &CompleteFreshSignInRequest {
+                provider: "github".to_owned(),
+                redirect: Some(redirect()),
+            },
+        ),
     ];
 
     let covered: BTreeSet<&str> = cases.iter().map(|case| case.name).collect();
@@ -474,7 +504,113 @@ fn action_kind_values() {
             "issue_types",
             "issue_fields",
             "merge",
+            "accept_owners",
+            "runner_registration_token",
+            "login_token",
+            "revoke_any_session",
+            "plane_settings",
         ],
+    );
+}
+
+#[test]
+fn accepted_branch_values() {
+    assert_values(
+        "AcceptedBranch",
+        "ACCEPTED_BRANCH",
+        &["default", "settings"],
+    );
+}
+
+#[test]
+fn ownership_changes_values() {
+    assert_values(
+        "OwnershipChanges",
+        "OWNERSHIP_CHANGES",
+        &["github", "reviewed"],
+    );
+}
+
+#[test]
+fn branch_rule_kind_values() {
+    assert_values(
+        "BranchRuleKind",
+        "BRANCH_RULE_KIND",
+        &["code_owner_review", "dismiss_stale_approvals"],
+    );
+}
+
+/// A branch rule is either read from GitHub or stated by the operator.
+#[test]
+fn rule_source_values() {
+    assert_values("RuleSource", "RULE_SOURCE", &["github", "operator"]);
+}
+
+/// `Session.admin_window` says whether the window is open, and when it
+/// closes (design #634, §13).
+#[test]
+fn session_has_an_admin_window() {
+    use mintswarm_proto::prost_types::field_descriptor_proto::Type;
+
+    assert_eq!(
+        field("Session", "admin_window").type_name(),
+        ".mintswarm.auth.v1.AdminWindow"
+    );
+    assert_eq!(field("AdminWindow", "open").r#type(), Type::Bool);
+    assert_eq!(
+        field("AdminWindow", "purpose").type_name(),
+        ".mintswarm.auth.v1.ActionKind"
+    );
+    assert_eq!(
+        field("AdminWindow", "closes_at").type_name(),
+        ".google.protobuf.Timestamp"
+    );
+}
+
+/// A host confirmation names its purpose as an `ActionKind`, and its
+/// one-time code is a plain string, not a `Secret`, so the HTTP JSON route
+/// returns it.
+#[test]
+fn host_confirmation_takes_a_purpose_and_returns_a_code() {
+    use mintswarm_proto::prost_types::field_descriptor_proto::Type;
+
+    assert_eq!(
+        field("BeginHostConfirmRequest", "purpose").type_name(),
+        ".mintswarm.auth.v1.ActionKind"
+    );
+    let code = field("BeginHostConfirmResponse", "code");
+    assert_eq!(code.r#type(), Type::String);
+    assert_ne!(code.type_name(), SECRET);
+    assert_eq!(
+        field("BeginHostConfirmResponse", "expires_at").type_name(),
+        ".google.protobuf.Timestamp"
+    );
+}
+
+/// Each branch of `GetAcceptedState` marks its rules as read from GitHub or
+/// stated by the operator, and carries the caller's `accept_owners`
+/// availability.
+#[test]
+fn accepted_state_marks_rules_and_carries_availability() {
+    assert_eq!(
+        field("GetAcceptedStateResponse", "branches").type_name(),
+        ".mintswarm.auth.v1.AcceptedBranchState"
+    );
+    assert_eq!(
+        field("AcceptedBranchState", "rules").type_name(),
+        ".mintswarm.auth.v1.BranchRule"
+    );
+    assert_eq!(
+        field("BranchRule", "source").type_name(),
+        ".mintswarm.auth.v1.RuleSource"
+    );
+    assert_eq!(
+        field("AcceptedBranchState", "accept_owners").type_name(),
+        ".mintswarm.auth.v1.ActionAvailability"
+    );
+    assert_eq!(
+        field("PendingChange", "diff").type_name(),
+        ".mintswarm.watch.v1.UntrustedText"
     );
 }
 
@@ -492,8 +628,8 @@ fn link_state_values() {
     );
 }
 
-/// The service has exactly the 13 RPCs, and `google.api.http` is set on
-/// exactly the six of design #634, §13, read from the extension options the
+/// The service has exactly the 19 RPCs, and `google.api.http` is set on
+/// exactly the nine of design #634, §13, read from the extension options the
 /// embedded descriptor set keeps.
 #[test]
 fn http_annotations() {
@@ -692,6 +828,49 @@ impl auth_service_server::AuthService for Never {
         &self,
         _: tonic::Request<mintswarm_proto::auth::v1::GetLinkRequest>,
     ) -> Result<tonic::Response<mintswarm_proto::auth::v1::GetLinkResponse>, tonic::Status> {
+        match *self {}
+    }
+    async fn begin_fresh_sign_in(
+        &self,
+        _: tonic::Request<mintswarm_proto::auth::v1::BeginFreshSignInRequest>,
+    ) -> Result<tonic::Response<BeginFreshSignInResponse>, tonic::Status> {
+        match *self {}
+    }
+    async fn poll_fresh_sign_in(
+        &self,
+        _: tonic::Request<PollFreshSignInRequest>,
+    ) -> Result<tonic::Response<mintswarm_proto::auth::v1::PollFreshSignInResponse>, tonic::Status>
+    {
+        match *self {}
+    }
+    async fn complete_fresh_sign_in(
+        &self,
+        _: tonic::Request<CompleteFreshSignInRequest>,
+    ) -> Result<
+        tonic::Response<mintswarm_proto::auth::v1::CompleteFreshSignInResponse>,
+        tonic::Status,
+    > {
+        match *self {}
+    }
+    async fn begin_host_confirm(
+        &self,
+        _: tonic::Request<mintswarm_proto::auth::v1::BeginHostConfirmRequest>,
+    ) -> Result<tonic::Response<mintswarm_proto::auth::v1::BeginHostConfirmResponse>, tonic::Status>
+    {
+        match *self {}
+    }
+    async fn get_accepted_state(
+        &self,
+        _: tonic::Request<mintswarm_proto::auth::v1::GetAcceptedStateRequest>,
+    ) -> Result<tonic::Response<mintswarm_proto::auth::v1::GetAcceptedStateResponse>, tonic::Status>
+    {
+        match *self {}
+    }
+    async fn accept_owners(
+        &self,
+        _: tonic::Request<mintswarm_proto::auth::v1::AcceptOwnersRequest>,
+    ) -> Result<tonic::Response<mintswarm_proto::auth::v1::AcceptOwnersResponse>, tonic::Status>
+    {
         match *self {}
     }
 }

@@ -198,14 +198,14 @@ fn quoted(value: &str) -> String {
 }
 
 /// One line of the text, without its ending, and its ending.
-struct Line<'a> {
-    content: &'a str,
-    ending: &'a str,
+pub(crate) struct Line<'a> {
+    pub(crate) content: &'a str,
+    pub(crate) ending: &'a str,
 }
 
 /// The lines of `text`, each with its ending: `\r\n`, `\n`, or empty for a last line without
 /// one.
-fn lines(text: &str) -> Vec<Line<'_>> {
+pub(crate) fn lines(text: &str) -> Vec<Line<'_>> {
     text.split_inclusive('\n')
         .map(|line| {
             let ending = if line.ends_with("\r\n") {
@@ -224,7 +224,7 @@ fn lines(text: &str) -> Vec<Line<'_>> {
 }
 
 /// Whether `content` holds something other than blanks and a comment.
-fn is_content(content: &str) -> bool {
+pub(crate) fn is_content(content: &str) -> bool {
     let trimmed = content.trim_start_matches([' ', '\t']);
     !trimmed.is_empty() && !trimmed.starts_with('#')
 }
@@ -481,7 +481,7 @@ fn write_new(path: &Path) -> Result<bool, SetupError> {
 
 /// Replaces the file at `real` with `text` through a temporary file beside it, with the
 /// original's permissions, renamed over it; the temporary file is removed on failure.
-fn replace(real: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn replace(real: &Path, text: &str) -> io::Result<()> {
     let name = real
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

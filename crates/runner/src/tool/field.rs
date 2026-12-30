@@ -48,7 +48,8 @@
 //! A field-mode id is resolved by name through [`RunnerFieldIds`], in this order: the issue's own
 //! entry for the field, the per-account cache `msw-state.py fields resolve` writes
 //! (`MSW_FIELD_CACHE`, else `$HOME/.config/mintswarm/issue-fields.json`, keyed by the `--repo`
-//! owner in any case and then by field name), then the organisation's fields. When an error calls for it
+//! owner in any case and then by field name), then the repository's issue fields, then the
+//! organisation's. When an error calls for it
 //! ([`FieldError::should_resolve_again`]), the id is resolved once more in a fresh pass, skipping
 //! the one that failed, the check before the write is repeated, and the write is retried once.
 //! Any failure once requests have started exits 1 with one `field: ` line on stderr: no id
@@ -450,8 +451,9 @@ impl Writer<'_> {
             .map_err(Stop::Failed)?
         else {
             return Err(Stop::Failed(format!(
-                "no field id found for {name:?} on #{}: set the field on one issue in GitHub, \
-                 then run `msw-state.py fields resolve ISSUE`",
+                "no field id found for {name:?} on #{}: neither the issue, the cache, the \
+                 repository's issue fields nor the organisation's give it; set the field on one \
+                 issue in GitHub, then run `msw-state.py fields resolve ISSUE`",
                 self.issue
             )));
         };

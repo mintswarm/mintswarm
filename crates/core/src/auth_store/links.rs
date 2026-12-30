@@ -18,12 +18,11 @@ use mintswarm_domain::auth::{GitHubLink, LinkStateName, SecretRef};
 use mintswarm_domain::ids::{GitHubUserId, IdentityId};
 use mintswarm_proto::auth::v1::LinkState;
 use tokio_postgres::Row;
-use tokio_postgres::error::SqlState;
 
 use super::names;
-use super::{AuthStoreError, LINK_LOCK_WAIT};
+use super::{AuthStoreError, LINK_LOCK_WAIT, lock_error};
 use crate::ext::{PgTx, TenantId};
-use crate::limited::{StatementError, millis, sql};
+use crate::limited::{millis, sql};
 use crate::queue::LockBounds;
 
 /// The column of a link's App id.
@@ -208,19 +207,6 @@ fn writable_state(state: &str) -> Result<(), AuthStoreError> {
             column: names::LINK_STATE,
             name: state.to_owned(),
         }),
-    }
-}
-
-/// A lock wait that ran out is [`AuthStoreError::LockTimeout`]; anything else as
-/// [`From<StatementError>`] maps it.
-fn lock_error(error: StatementError) -> AuthStoreError {
-    match &error {
-        StatementError::Postgres(postgres)
-            if postgres.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) =>
-        {
-            AuthStoreError::LockTimeout
-        }
-        _ => error.into(),
     }
 }
 

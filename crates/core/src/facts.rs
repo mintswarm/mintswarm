@@ -22,12 +22,21 @@
 //!   takes the job log's head, with no other lock between them
 //!   (`docs/architecture/job-log.md`, "Sequencing").
 //!   Only the isolation level is checked in code.
-//! - **Reading.** [`PgFacts::page`] reads the rows after a feed id, in feed order, as bytes.
+//! - **Reading.** [`PgFacts::page`] reads the rows after a feed id, in feed order, as bytes, and
+//!   [`PgFacts::every`] reads every row in feed order, page by page, until a short page.
+//! - **Serving.** [`FactsServiceImpl`] serves `mintswarm.facts.v1.FactsService` over the store:
+//!   `ListFacts` pages the rows after a feed-id cursor, and `GetReport` folds every row through
+//!   `rules::metrics` into the report `tool metrics report` prints.
 //! - **No update or delete.** The store has no statement that updates or deletes a `facts` row,
 //!   and no retention.
 
 #[cfg(all(test, feature = "pg-tests"))]
 mod in_tx_test;
+mod service;
+#[cfg(test)]
+mod service_test;
+
+pub use service::FactsServiceImpl;
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -343,6 +352,24 @@ impl PgFacts {
                 })
             })
             .collect()
+    }
+
+    /// Every committed row, in feed order: [`PgFacts::page`] from the oldest, each page after the
+    /// last row of the one before, at most `page_rows` rows a page (0 reads as 1), until a page
+    /// shorter than `page_rows`, an empty one included.
+    pub async fn every(&self, page_rows: u32) -> Result<Vec<StoredFact>, PgFactsError> {
+        let page_rows = page_rows.max(1);
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.page(after, page_rows).await?;
+            let short = page.len() < usize::try_from(page_rows).unwrap_or(usize::MAX);
+            after = page.last().map(|row| row.feed_id).or(after);
+            rows.extend(page);
+            if short {
+                return Ok(rows);
+            }
+        }
     }
 }
 

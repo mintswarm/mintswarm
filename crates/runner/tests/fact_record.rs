@@ -19,7 +19,6 @@ use mintswarm_domain::facts::ids::SpanKind;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_proto::otlp::Origin;
 use mintswarm_rules::exit;
-use mintswarm_runner::journal;
 use mintswarm_runner::tool::fact;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -207,9 +206,9 @@ impl Setup {
 
     /// The facts in the journal, in line order.
     fn facts(&self) -> Vec<Fact> {
-        journal::read(&self.journal)
+        mintswarm_proto::otlp::journal::read(&self.journal)
             .unwrap()
-            .flat_map(|day| day.unwrap().facts)
+            .flat_map(|day| day.unwrap().into_facts())
             .collect()
     }
 }

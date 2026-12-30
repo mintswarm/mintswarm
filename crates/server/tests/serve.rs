@@ -41,7 +41,7 @@ use mintswarm_server::serve::{
     ApiListener, GitHubLoginError, IngestHooks, Keeper, Lost, Report, ServeError, ServeSettings,
     app_key_roles, build_keeper, check_development_runner, check_github_login, development_listen,
     github_login, host, host_when_open, load_keeper, needs_keeper, router, routes, run,
-    spawn_trust,
+    spawn_trust, web_sign_in_warning,
 };
 use mintswarm_server::state_sync::LoadedOnce;
 use mintswarm_server::webhooks::{Limits, Receiver, Secret, SecretSource, bind};
@@ -234,6 +234,29 @@ fn a_github_provider_with_the_sign_in_client_id_builds() {
         .expect("it builds")
         .expect("a github provider is served");
     assert_eq!(with_keeper.served(), ["acme/widgets".to_owned()]);
+}
+
+#[test]
+fn the_insecure_origin_warning_covers_github_and_oidc_providers() {
+    let insecure = "installation:\n  public_origin: http://plane.example.test\n";
+    let oidc = "providers:\n  sso:\n    kind: oidc\n    issuer: https://id.example.test\n    client_id: mintswarm\n    admission:\n      claims:\n        groups: [staff]\n";
+    let token = "providers:\n  cli:\n    kind: token\n";
+    for (case, extra, warns) in [
+        ("a github provider", GITHUB_PROVIDER, true),
+        ("an oidc provider", oidc, true),
+        ("a token provider", token, false),
+    ] {
+        let config = widgets_config(&format!("{insecure}{extra}"));
+        let warning = web_sign_in_warning(&config);
+        assert_eq!(warning.is_some(), warns, "{case}: {warning:?}");
+        assert_eq!(
+            warning,
+            warns
+                .then(|| config.installation.insecure_origin_warning())
+                .flatten(),
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -2547,5 +2570,93 @@ github:
         let needles = windows(&pem_body(private_key()));
         assert_no_leak("the tables", &rows, &needles);
         assert_no_leak("stderr", &stderr, &needles);
+    }
+
+    /// The settings of [`super::widgets_config`] with the oidc providers `providers`, each of
+    /// issuer `http://127.0.0.1:9`, which no test reaches.
+    fn oidc_config(providers: &[(&str, Option<&str>)]) -> mintswarm_config::PlaneConfig {
+        let entries: String = providers
+            .iter()
+            .map(|(id, secret)| {
+                let secret = secret.map_or_else(String::new, |secret| {
+                    format!("    client_secret: {secret}\n")
+                });
+                format!(
+                    "  {id}:\n    kind: oidc\n    issuer: http://127.0.0.1:9\n    client_id: mintswarm\n{secret}    admission:\n      claims:\n        groups: [staff]\n"
+                )
+            })
+            .collect();
+        super::widgets_config(&format!("providers:\n{entries}"))
+    }
+
+    /// The providers `AuthService` lists when `serve`'s [`oidc_login`] builds its oidc
+    /// providers from `config`, over a test database holding the store entries `entries`.
+    async fn listed_providers(
+        config: &mintswarm_config::PlaneConfig,
+        entries: &[Entry],
+    ) -> Vec<(String, i32)> {
+        use mintswarm_config::{KeySource, Secret, SecretStoreSettings};
+        use mintswarm_core::auth_service::{AuthServiceImpl, system_clock};
+        use mintswarm_core::ext::PgSecretStore;
+        use mintswarm_proto::auth::v1::ListProvidersRequest;
+        use mintswarm_proto::auth::v1::auth_service_server::AuthService as _;
+        use mintswarm_server::serve::oidc_login;
+
+        let db = pg::database().await.expect("a test database");
+        load_keys(&db, entries).await;
+        let store = PgSecretStore::open(
+            &SecretStoreSettings {
+                key: KeySource::Given(Secret::new(SECRET_STORE_KEY)),
+            },
+            &mintswarm_github::Tools::default(),
+            Err(mintswarm_github::KeyStoreError::NoHome),
+        )
+        .await
+        .expect("a given key opens the store");
+        let queue =
+            mintswarm_core::plane::open_job_queue(db.config(), Duration::from_millis(50), |_| {})
+                .expect("the pool settings are valid")
+                .await;
+        let login = oidc_login(config, &store, &queue)
+            .await
+            .expect("the settings hold an oidc provider");
+        AuthServiceImpl::serving_oidc(
+            queue.pool().clone(),
+            &config.providers,
+            None,
+            login,
+            system_clock(),
+        )
+        .list_providers(tonic::Request::new(ListProvidersRequest {}))
+        .await
+        .expect("the providers list")
+        .into_inner()
+        .providers
+        .into_iter()
+        .map(|provider| (provider.id, provider.kind))
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn an_oidc_provider_without_its_client_secret_entry_is_not_served() {
+        use mintswarm_proto::auth::v1::ProviderKind;
+
+        let config = oidc_config(&[
+            ("kept", Some("oidc-kept")),
+            ("missing", Some("oidc-missing")),
+            ("empty", Some("oidc-empty")),
+        ]);
+        let listed =
+            listed_providers(&config, &[("oidc-kept", b"a-secret"), ("oidc-empty", b"")]).await;
+        assert_eq!(listed, [("kept".to_owned(), ProviderKind::Oidc as i32)]);
+    }
+
+    #[tokio::test]
+    async fn a_public_oidc_client_is_served() {
+        use mintswarm_proto::auth::v1::ProviderKind;
+
+        let config = oidc_config(&[("sso", None)]);
+        let listed = listed_providers(&config, &[]).await;
+        assert_eq!(listed, [("sso".to_owned(), ProviderKind::Oidc as i32)]);
     }
 }

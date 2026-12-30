@@ -2,8 +2,9 @@
 //! [`super::issue`] and [`super::decision`]: [`RunnerFieldIds`] resolves a field's id, in this order, from the issue's own
 //! entry for the field, the per-account cache `msw-state.py fields resolve` writes (read only
 //! here: [`CACHE_VAR`], else `$HOME/.config/mintswarm/issue-fields.json`, keyed by the repository
-//! owner in any case and then by field name), then the organisation's fields, whose refusal falls
-//! through, as the bot usually cannot read them. It is the runner's [`FieldIds`].
+//! owner in any case and then by field name), then the repository's issue fields and then the
+//! organisation's, whose refusals fall through, as the bot usually cannot read the organisation's.
+//! It is the runner's [`FieldIds`].
 
 use std::path::{Path, PathBuf};
 
@@ -31,8 +32,9 @@ pub(crate) struct RunnerFieldIds {
 }
 
 impl RunnerFieldIds {
-    /// The id of the field `name` on `issue`, from the issue's entry, the cache or the
-    /// organisation, in that order, skipping `skip`; `None` when no source yields one.
+    /// The id of the field `name` on `issue`, from the issue's entry, the cache, the repository's
+    /// issue fields or the organisation's, in that order, skipping `skip`; `None` when no source
+    /// yields one.
     pub(crate) async fn find(
         &self,
         pass: &FieldPass<'_>,
@@ -54,7 +56,8 @@ impl RunnerFieldIds {
         {
             return Ok(Some(id));
         }
-        // The bot usually cannot read the organisation's fields; a refusal falls through.
+        // The repository's issue fields, then the organisation's, which the bot usually cannot
+        // read; a refusal of either falls through.
         let catalogue =
             GitHubFieldCatalogue::new(&self.api_base, &self.owner, &self.repo, self.token.clone())
                 .map_err(|e| e.to_string())?;

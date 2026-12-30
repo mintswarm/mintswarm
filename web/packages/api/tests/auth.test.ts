@@ -102,6 +102,25 @@ describe("createAuthClient", () => {
       "/auth/github/start?provider=a%20b&return_to=%2F",
     );
   });
+
+  it("encodes the oidc start route's query as the github one's", () => {
+    const auth = createAuthClient({ baseUrl });
+
+    expect(auth.oidcStartUrl("sso", "/items?state=open#top")).toBe(
+      `${baseUrl}/auth/oidc/start?provider=sso&return_to=%2Fitems%3Fstate%3Dopen%23top`,
+    );
+    expect(createAuthClient({ baseUrl: "" }).oidcStartUrl("a b", "/")).toBe(
+      "/auth/oidc/start?provider=a%20b&return_to=%2F",
+    );
+  });
+
+  it("appends the purpose when it is given", () => {
+    const auth = createAuthClient({ baseUrl });
+
+    expect(auth.startUrl("github", "/items?x=1", "link")).toBe(
+      `${baseUrl}/auth/github/start?provider=github&return_to=%2Fitems%3Fx%3D1&purpose=link`,
+    );
+  });
 });
 
 describe("isUnauthenticated", () => {

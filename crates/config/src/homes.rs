@@ -11,6 +11,13 @@
 //! in each. A tree home ([`TREE_HOMES`]) is a directory of files at a location, a home outside
 //! every document too: its key is refused in each.
 //!
+//! The eighth document, `installation.yaml` ([`DocumentKind::Installation`]), holds the
+//! installation-wide settings, `providers` among them. It is read only at the config
+//! repository's settings location, by [`read_installation`](crate::read_installation), and is not
+//! a loader document: [`split`] refuses its keys in `config.yaml`, and the home check names it as
+//! their home in the documents without a prefix. [`installation_path`] gives its path from the
+//! repository's root, the path the settings location's config-owner test uses.
+//!
 //! The keys `ceiling` and `permissions` at the root of a document are refused whatever they
 //! hold, a null or empty block included, with an error naming their home: the file
 //! `ceiling.yaml`, which holds its keys at its own root, and the permission tree.
@@ -37,7 +44,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use mintswarm_domain::project::AppRole;
+use mintswarm_domain::project::{AppRole, Location};
 
 use crate::schema::{check_actions, kind};
 use crate::{Action, Error, Path, Stage};
@@ -104,11 +111,14 @@ pub enum DocumentKind {
     RepositorySettings,
     /// `ceiling.yaml`: the project's ceiling, the hard limit on its agents, a factory definition.
     Ceiling,
+    /// `installation.yaml`: the installation-wide settings, such as further login providers, a
+    /// factory setting read only at the config repository's settings location.
+    Installation,
 }
 
 impl DocumentKind {
     /// Every document kind.
-    pub const ALL: [DocumentKind; 7] = [
+    pub const ALL: [DocumentKind; 8] = [
         DocumentKind::Definitions,
         DocumentKind::Repository,
         DocumentKind::Settings,
@@ -116,6 +126,7 @@ impl DocumentKind {
         DocumentKind::Trust,
         DocumentKind::RepositorySettings,
         DocumentKind::Ceiling,
+        DocumentKind::Installation,
     ];
 
     /// The kind of location the document is kept at.
@@ -127,7 +138,8 @@ impl DocumentKind {
             DocumentKind::Settings
             | DocumentKind::Mapping
             | DocumentKind::Trust
-            | DocumentKind::RepositorySettings => LocationKind::Settings,
+            | DocumentKind::RepositorySettings
+            | DocumentKind::Installation => LocationKind::Settings,
         }
     }
 
@@ -137,7 +149,8 @@ impl DocumentKind {
             DocumentKind::Definitions
             | DocumentKind::Settings
             | DocumentKind::Trust
-            | DocumentKind::Ceiling => Scope::Project,
+            | DocumentKind::Ceiling
+            | DocumentKind::Installation => Scope::Project,
             DocumentKind::Repository | DocumentKind::RepositorySettings => Scope::Repository,
             DocumentKind::Mapping => Scope::Mapping,
         }
@@ -154,6 +167,7 @@ impl DocumentKind {
             DocumentKind::Trust => "trust.yaml",
             DocumentKind::RepositorySettings => "repository-settings/<repo-key>.yaml",
             DocumentKind::Ceiling => "ceiling.yaml",
+            DocumentKind::Installation => INSTALLATION_FILE,
         }
     }
 
@@ -168,7 +182,10 @@ impl DocumentKind {
                 &["tracker"]
             }
             DocumentKind::Ceiling => &["ceiling"],
-            DocumentKind::Definitions | DocumentKind::Repository | DocumentKind::Settings => &[],
+            DocumentKind::Definitions
+            | DocumentKind::Repository
+            | DocumentKind::Settings
+            | DocumentKind::Installation => &[],
         }
     }
 }
@@ -176,6 +193,21 @@ impl DocumentKind {
 impl fmt::Display for DocumentKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.template())
+    }
+}
+
+/// The installation document, `installation.yaml`, under the config repository's settings
+/// location: the template of [`DocumentKind::Installation`].
+pub const INSTALLATION_FILE: &str = "installation.yaml";
+
+/// The path of [`INSTALLATION_FILE`] at `location`, from the repository's root: under
+/// `location.path`, or the bare name when the path is empty. It is the path the settings
+/// location's config-owner test uses, as `.mintswarm/config.yaml` is the default branch's.
+pub fn installation_path(location: &Location) -> String {
+    if location.path.is_empty() {
+        INSTALLATION_FILE.to_owned()
+    } else {
+        format!("{}/{INSTALLATION_FILE}", location.path)
     }
 }
 
@@ -240,8 +272,8 @@ const fn row(pattern: &'static str, document: DocumentKind) -> Home {
 }
 
 use DocumentKind::{
-    Ceiling as C, Definitions as D, Mapping as M, Repository as R, RepositorySettings as RS,
-    Settings as S, Trust as T,
+    Ceiling as C, Definitions as D, Installation as I, Mapping as M, Repository as R,
+    RepositorySettings as RS, Settings as S, Trust as T,
 };
 
 /// The home table: every key path the documents may hold, with its document.
@@ -301,6 +333,7 @@ pub const HOMES: &[Home] = &[
     row("ceiling.deny", C),
     row("ceiling.credentials", C),
     row("ceiling.network", C),
+    row("providers", I),
 ];
 
 /// One tree home: a directory of files at a location, outside every document.
@@ -857,7 +890,8 @@ impl SplitDocuments {
     /// The document of kind `kind`: `settings.yaml` with the project actions in it when they
     /// are mapped, and the repository settings document only when they are; `None` for that
     /// document otherwise. `None` for `ceiling.yaml`: the split refuses a `ceiling` block, so no
-    /// ceiling comes from one.
+    /// ceiling comes from one. `None` for `installation.yaml` too: it is read only at the config
+    /// repository's settings location, so the split refuses its keys.
     pub fn document(&self, kind: DocumentKind) -> Option<Value> {
         match kind {
             DocumentKind::Definitions => Some(self.definitions.clone()),
@@ -883,7 +917,7 @@ impl SplitDocuments {
                 .as_ref()
                 .ok()
                 .map(|actions| actions.repository_settings.clone()),
-            DocumentKind::Ceiling => None,
+            DocumentKind::Ceiling | DocumentKind::Installation => None,
         }
     }
 }
@@ -894,7 +928,9 @@ impl SplitDocuments {
 /// Keys homed in the project record ([`RECORD_HOMES`]) go to no document, nor do null and empty
 /// blocks at the fixed-name levels. A key with no home of its own is refused as `unknown key` at
 /// its path, even one that has a home under `tracker`, and so is a root `actions`, whose home
-/// is `settings.yaml`, not `config.yaml`. A root `ceiling` or `permissions` is refused before
+/// is `settings.yaml`, not `config.yaml`. A key homed in `installation.yaml`, such as
+/// `providers`, is refused as [`HomeError::Schema`] at the key, naming that home, so it is never
+/// dropped. A root `ceiling` or `permissions` is refused before
 /// anything is split, whatever it holds, as [`HomeError::Schema`] naming its home.
 ///
 /// A present `tracker.actions` is checked as `config.yaml` checks it, with or without `pairs`,
@@ -909,7 +945,7 @@ pub fn split(
 ) -> Result<SplitDocuments, HomeError> {
     #[derive(Default)]
     struct Split {
-        documents: [Map<String, Value>; 7],
+        documents: [Map<String, Value>; 8],
     }
     impl Split {
         fn of(&mut self, document: DocumentKind) -> &mut Map<String, Value> {
@@ -929,6 +965,15 @@ pub fn split(
         ) -> Result<(), HomeError> {
             if keys == ["actions"] {
                 return Err(unknown_key(keys));
+            }
+            if document == DocumentKind::Installation {
+                return Err(HomeError::Schema(Error::schema(
+                    &path_of(keys),
+                    format!(
+                        "a {noun} whose home is {INSTALLATION_FILE} at the config repository's settings location",
+                        noun = document.location_kind().noun(),
+                    ),
+                )));
             }
             let keys = keys.strip_prefix(document.prefix()).unwrap_or(keys);
             insert_at(self.of(document), keys, value.clone());
@@ -980,6 +1025,7 @@ pub fn split(
         trust,
         mut repository_settings,
         _, // `ceiling.yaml`, whose keys were refused above.
+        _, // `installation.yaml`, whose keys were refused in the walk.
     ] = split.documents;
     let actions = match repository_settings.remove("actions") {
         None => Ok(SplitActions {

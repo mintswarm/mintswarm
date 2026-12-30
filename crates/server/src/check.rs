@@ -64,8 +64,8 @@ const OPENAPI_SUFFIX: &str = ".json";
 /// The service whose every method the authentication doc names.
 pub const AUTH_SERVICE: &str = "mintswarm.auth.v1.AuthService";
 
-/// Each `ActionKind` value with its row label in design #634, §12, in the doc's order.
-pub const SECTION_12: [(&str, &str); 18] = [
+/// Each `ActionKind` value with its row label in design #634, §12 or §10.1, in the doc's order.
+pub const ACTION_ROWS: [(&str, &str); 23] = [
     ("comment", "Comment on an issue or PR"),
     ("edit_comment", "Edit own comment, react"),
     ("react", "Edit own comment, react"),
@@ -87,6 +87,14 @@ pub const SECTION_12: [(&str, &str); 18] = [
     ("issue_types", "Issue types, issue fields (organisation)"),
     ("issue_fields", "Issue types, issue fields (organisation)"),
     ("merge", "Merge"),
+    ("accept_owners", "Accept owners (§10.1)"),
+    (
+        "runner_registration_token",
+        "Runner registration tokens (§10.1)",
+    ),
+    ("login_token", "Static login tokens (§10.1)"),
+    ("revoke_any_session", "Revoking any session (§10.1)"),
+    ("plane_settings", "Other plane-record settings (§10.1)"),
 ];
 
 /// The header that starts the authentication doc's `ActionKind` table.
@@ -616,14 +624,14 @@ fn action_kind_table(doc: &str) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-/// The doc maps every `ActionKind` value to its §12 row, names every method of the service and
+/// The doc maps every `ActionKind` value to its §12 or §10.1 row, names every method of the service and
 /// every [`CONTRACT_NAMES`] entry in backticks, and names no [`FORBIDDEN_TERMS`] entry.
 fn check_authentication(doc: &str) -> Result<Vec<Finding>, Error> {
     let mut findings = Vec::new();
     match action_kind_table(doc) {
         Err(message) => findings.push(finding(AUTHENTICATION, message)),
         Ok(table) => {
-            let expected: Vec<(String, String)> = SECTION_12
+            let expected: Vec<(String, String)> = ACTION_ROWS
                 .iter()
                 .map(|(value, label)| (format!("`{value}`"), (*label).to_owned()))
                 .collect();
@@ -634,7 +642,7 @@ fn check_authentication(doc: &str) -> Result<Vec<Finding>, Error> {
                 findings.push(finding(
                     AUTHENTICATION,
                     format!(
-                        "the ActionKind table is not design #634 §12's: missing {missing:?}, \
+                        "the ActionKind table is not design #634 §12 and §10.1's: missing {missing:?}, \
                          unexpected {unexpected:?}"
                     ),
                 ));
@@ -867,11 +875,11 @@ mod tests {
 
     use mintswarm_proto::auth::v1::ActionKind;
 
-    use super::SECTION_12;
+    use super::ACTION_ROWS;
 
     /// The fixed table holds exactly the generated `ActionKind` values, so neither drifts alone.
     #[test]
-    fn section_12_holds_the_generated_values() {
+    fn action_rows_hold_the_generated_values() {
         let generated: BTreeSet<String> = (1..=i32::from(u8::MAX))
             .filter_map(|number| ActionKind::try_from(number).ok())
             .map(|kind| {
@@ -881,7 +889,7 @@ mod tests {
                     .to_ascii_lowercase()
             })
             .collect();
-        let fixed: BTreeSet<String> = SECTION_12
+        let fixed: BTreeSet<String> = ACTION_ROWS
             .iter()
             .map(|(value, _)| (*value).to_owned())
             .collect();

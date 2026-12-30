@@ -7,12 +7,15 @@
 //! [`ProjectProbeHost`](crate::probe::ProjectProbeHost) in [`host`], a scripted
 //! [`PermissionSource`](crate::trust_permissions::PermissionSource) in [`permissions`], and,
 //! behind the `pg-tests`
-//! feature, pinned permission policies and short-lived Postgres instances.
+//! feature, pinned permission policies and short-lived Postgres instances, and, behind the
+//! `test-fixtures` feature, a fake OpenID Connect issuer in `oidc_issuer`.
 
 pub mod blob;
 pub mod handles;
 pub mod host;
 pub mod item_dag;
+#[cfg(feature = "test-fixtures")]
+pub mod oidc_issuer;
 pub mod permissions;
 #[cfg(feature = "pg-tests")]
 pub mod pg;
