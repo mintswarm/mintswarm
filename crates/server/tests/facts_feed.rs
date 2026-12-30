@@ -1,6 +1,6 @@
 //! The fact feed on the API listener of `serve`, with `--features pg-tests`: `FactsService`'s
-//! `ListFacts`, `GetReport` and `GetTotals` over the facts table, end to end over gRPC and HTTP
-//! JSON.
+//! `ListFacts` and `GetReport` over the facts table, end to end over gRPC and HTTP JSON, and
+//! `GetTotals` checked only for its session.
 //!
 //! Each test sets up its own world on a migrated test database. The feed tests append facts
 //! with [`PgFacts::append`] from the journal fixture under `tests/fixtures/journal/`, each
