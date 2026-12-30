@@ -18,8 +18,8 @@ use mintswarm_core::testing::ownership::FakeOwnership;
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{
-    BranchRule, Clock, Permissions, PullRequestRule, RetryPolicy, Rule, RulesetClient, SecretBytes, TokenClient,
-    plane_installation_permissions,
+    BranchRule, Clock, Permissions, PullRequestRule, RetryPolicy, Rule, RulesetClient, SecretBytes,
+    TokenClient, plane_installation_permissions,
 };
 
 const MAIN: &str = "main";
@@ -84,7 +84,12 @@ async fn a_repository_pull_request_rule_with_code_owners_review_is_read() {
     let repo = FakeOwnership::new(MAIN);
     repo.rules(
         MAIN,
-        vec![rule(pull_request(true, false), "Repository", "acme/widgets", 42)],
+        vec![rule(
+            pull_request(true, false),
+            "Repository",
+            "acme/widgets",
+            42,
+        )],
     );
     let read = branch_rules(&repo, &main_branch(), None).await;
     assert_eq!(read, BranchRules::Read(facts(true, false)));
@@ -144,7 +149,12 @@ async fn a_failed_read_is_unreadable_naming_branch_rules_or_stated() {
     let repo = FakeOwnership::new(MAIN);
     repo.rules(
         MAIN,
-        vec![rule(pull_request(true, true), "Repository", "acme/widgets", 42)],
+        vec![rule(
+            pull_request(true, true),
+            "Repository",
+            "acme/widgets",
+            42,
+        )],
     );
     repo.fail(Some("branch_rules"));
     let BranchRules::Unreadable(unavailable) = branch_rules(&repo, &main_branch(), None).await
@@ -260,7 +270,10 @@ async fn the_keepers_read_folds_the_branch_rules_with_a_metadata_read_token() {
         RulesetClient::read_permissions(),
         Permissions::read(["metadata"])
     );
-    assert_eq!(minted["permissions"], serde_json::json!({"metadata": "read"}));
+    assert_eq!(
+        minted["permissions"],
+        serde_json::json!({"metadata": "read"})
+    );
     let authorisation = requests[2].header("authorization").unwrap_or_default();
     assert!(
         authorisation.contains(KEEPER_SECRET),
@@ -279,11 +292,9 @@ async fn a_refused_rules_read_is_unavailable_without_githubs_text() {
         );
         let reads = keeper_reads(&github);
 
-        let read = mintswarm_core::accepted_states::BranchRulesReads::branch_rules(
-            &reads,
-            &main_branch(),
-        )
-        .await;
+        let read =
+            mintswarm_core::accepted_states::BranchRulesReads::branch_rules(&reads, &main_branch())
+                .await;
         let Err(Unavailable { read, error }) = read else {
             panic!("a {status} is unavailable");
         };

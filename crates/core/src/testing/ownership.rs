@@ -335,7 +335,13 @@ impl BranchRulesReads for FakeOwnership {
     fn branch_rules<'a>(&'a self, branch: &'a BranchName) -> OwnershipRead<'a, Vec<BranchRule>> {
         let result = self
             .read("branch_rules", format!("branch_rules {}", branch.0))
-            .map(|()| self.state().rules.get(&branch.0).cloned().unwrap_or_default());
+            .map(|()| {
+                self.state()
+                    .rules
+                    .get(&branch.0)
+                    .cloned()
+                    .unwrap_or_default()
+            });
         Box::pin(async move { result })
     }
 }
