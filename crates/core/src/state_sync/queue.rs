@@ -62,18 +62,23 @@
 //! reported in the keeper's line and fails nothing. An entry's `label` carries the sender of a `plan approved` label to the approvals
 //! evaluation.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_config::PLAN_APPROVED;
+use mintswarm_domain::component_label::ComponentLabels;
+use mintswarm_domain::facts::catalogue::StateCause;
+use mintswarm_domain::facts::{Fact, LogFact, kinds};
 use mintswarm_domain::field::{FieldSource, LabelPattern};
 use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, TrackerKey};
 use mintswarm_domain::item_dag::ItemKey;
 use mintswarm_domain::item_dag::pull::PullKey;
 use mintswarm_domain::item_graph::ItemRef;
+use mintswarm_domain::project::Tracker;
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, Direction,
     FieldHistory, Fields, Issues, LabelHistory, Links, Login, Reactions, Statuses,
@@ -84,18 +89,20 @@ use mintswarm_proto::job::queue::{
     AttemptFailure, Carry, Coalesced, Job, JobScope, NewJob, NewJobScope, ServiceScope, Successors,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
+use mintswarm_proto::otlp::{Export, Origin};
 use mintswarm_proto::watch::v1::watch_event::Body;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::Served;
-use super::evaluate::{Outcome, Settings, evaluate};
+use super::evaluate::{Outcome, Settings, Transition, evaluate};
 use super::rule::{BlockerChange, BlockerChangeKind, Cause};
 use crate::approvals::evaluate as approvals_evaluate;
 use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender};
 use crate::blob::BlobStore;
 use crate::executor::reconcile::pull::reconcile_pull_job;
-use crate::executor::{Done, HandlerFuture, PlaneJobHandler, tracking_failure};
+use crate::executor::{Done, HandlerFailure, HandlerFuture, PlaneJobHandler, tracking_failure};
+use crate::facts::plane::{plane_fact, plane_item};
 use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
 use crate::keeper::evaluate as keeper_evaluate;
 use crate::keeper::land::MergeTokens;
@@ -105,7 +112,7 @@ use crate::keeper::shape::HeadShapes;
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::tracker::handles::{TrackerHandles, TrackingError};
 use crate::tracker::{CheckRunPosts, ReadFailure};
-use crate::watch::{AppendOutcome, Normalised, PlaneEvents, merge_refused};
+use crate::watch::{AppendOutcome, Normalised, PlaneEvents, label_components, merge_refused};
 
 /// How long after a fresh triggered evaluation the issue is evaluated once more.
 pub const SETTLE: Duration = Duration::from_secs(60);
@@ -999,7 +1006,7 @@ impl StateSync {
 }
 
 /// What one evaluation of an entry gave.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Evaluated {
     /// Whether the evaluation is tried again: state-sync ended `failed` or `deferred`, or the
     /// approvals line's `retry` is `true`, a read or write having failed in a way that may clear,
@@ -1009,6 +1016,34 @@ pub struct Evaluated {
     pub fan_out: Vec<(IssueNumber, Entry)>,
     /// The settle repeat the evaluation needs; `None` when it needs none.
     pub settle: Option<SettleNeed>,
+    /// The facts of the writes the evaluation made, whatever else it asks: the `state_changed`
+    /// of the value state-sync wrote, when it has a [`FactWriter`].
+    pub facts: Vec<Export>,
+}
+
+/// What the evaluators write each `state_changed` with, set by [`Evaluator::with_facts`].
+#[derive(Clone, Debug)]
+pub struct FactWriter {
+    /// The plane process that writes the facts.
+    pub origin: Origin,
+    /// The tracker the evaluated issues are on, which keys each fact's item.
+    pub tracker: Tracker,
+    /// How the issue's components are read from its labels; `None` reads none.
+    pub components: Option<ComponentLabels>,
+    /// The project's component names, which the labels are matched against.
+    pub component_names: BTreeSet<String>,
+}
+
+/// What became of the `state_changed` of one state-sync evaluation.
+enum StateFact {
+    /// The evaluation wrote no new value.
+    None,
+    /// The evaluators have no [`FactWriter`].
+    Off,
+    /// The fact was built.
+    Built(Export),
+    /// The fact could not be built, for the reason given.
+    Unrecorded(String),
 }
 
 /// A fresh triggered evaluation's need of a settle repeat.
@@ -1052,6 +1087,8 @@ pub struct Evaluator<T, B> {
     head_shapes: Option<Arc<dyn HeadShapes>>,
     /// What the keeper's posted merge refusals are appended through.
     plane_events: Option<PlaneEvents>,
+    /// What state-sync's transitions are written as facts with.
+    facts: Option<FactWriter>,
 }
 
 impl<T, B> std::fmt::Debug for Evaluator<T, B> {
@@ -1111,6 +1148,7 @@ where
             keeper: None,
             head_shapes: None,
             plane_events: None,
+            facts: None,
         }
     }
 
@@ -1148,6 +1186,15 @@ where
         self
     }
 
+    /// The evaluators turning each `msw-state` value state-sync writes into a `state_changed`
+    /// fact written by `writer`, which [`Evaluated::facts`] carries. Without it no fact is
+    /// built, and the line's `fact` is `off`.
+    #[must_use]
+    pub fn with_facts(mut self, writer: FactWriter) -> Self {
+        self.facts = Some(writer);
+        self
+    }
+
     /// The evaluators writing each evaluation's line to `sink` instead.
     #[must_use]
     pub fn with_sink(mut self, sink: Sink) -> Self {
@@ -1168,7 +1215,8 @@ where
     /// as a plane event, and the keeper's line gets `plane_event`: `appended` or `duplicate`,
     /// `failed` with `plane_event_error` when the append failed, `off` with no appender, and
     /// `null` when the keeper posted no refusal. The evaluation is tried again when state-sync,
-    /// approvals or the keeper asks for it; a failed append is not tried again.
+    /// approvals or the keeper asks for it; a failed append is not tried again. The facts of the
+    /// writes state-sync made are in [`Evaluated::facts`] either way.
     ///
     /// A tracker key the registry refuses, a source tracker's, or does not know gives its
     /// [`TrackingError`] before any read or write.
@@ -1179,6 +1227,7 @@ where
             retry: false,
             fan_out: Vec::new(),
             settle: None,
+            facts: Vec::new(),
         };
         if let Some(cause) = &entry.cause {
             self.sync(tracker, issue.clone(), entry, cause, &mut evaluated)
@@ -1247,6 +1296,11 @@ where
     /// or made a closed parent `done` under the children mark, it fans out again after the
     /// write, so the issues it blocks and its parent read the new state; the line's
     /// `fan_out_after` says how that went.
+    ///
+    /// The value it wrote, if any, becomes a `state_changed` fact in `out.facts`, and the line's
+    /// `fact` says what became of it: `null` with no value written, `built`, `off` without a
+    /// [`FactWriter`], or `unrecorded`, with `fact_error`, when the fact could not be built. The
+    /// write is never undone for a fact not recorded.
     async fn sync(
         &self,
         tracker: &T,
@@ -1285,6 +1339,22 @@ where
             }
         }
         evaluation.line["repeat"] = entry.repeat.into();
+        let fact = match &evaluation.transition {
+            None => StateFact::None,
+            Some(transition) => self.state_changed(&issue, entry, cause, transition),
+        };
+        evaluation.line["fact"] = match fact {
+            StateFact::None => Value::Null,
+            StateFact::Off => "off".into(),
+            StateFact::Built(export) => {
+                out.facts.push(export);
+                "built".into()
+            }
+            StateFact::Unrecorded(error) => {
+                evaluation.line["fact_error"] = error.into();
+                "unrecorded".into()
+            }
+        };
         (self.sink)(&evaluation.line.to_string());
 
         let fan_out_failed = matches!(fan_out, Some(Err(_))) || matches!(after, Some(Err(_)));
@@ -1302,6 +1372,64 @@ where
                 fan_out_failed,
                 children: entry.children,
             });
+        }
+    }
+
+    /// The `state_changed` of `transition`, state-sync's write to `issue` for `entry`'s `cause`:
+    /// cause `sweep` with no delivery for [`Cause::Sweep`], and cause `delivery` for
+    /// [`Cause::Triggered`], with the delivery's id when the entry carries exactly one.
+    fn state_changed(
+        &self,
+        issue: &IssueNumber,
+        entry: &Entry,
+        cause: &Cause,
+        transition: &Transition,
+    ) -> StateFact {
+        let Some(writer) = &self.facts else {
+            return StateFact::Off;
+        };
+        let Some(kind) = transition.kind else {
+            return StateFact::Unrecorded("the issue has no mapped kind".to_owned());
+        };
+        let Some(time) = transition
+            .at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_nanos()).ok())
+        else {
+            return StateFact::Unrecorded("the clock reads before the epoch".to_owned());
+        };
+        let (cause, delivery) = match cause {
+            Cause::Sweep => (StateCause::Sweep, None),
+            Cause::Triggered { .. } => match entry.deliveries.as_slice() {
+                [one] => (StateCause::Delivery, Some(one.clone())),
+                _ => (StateCause::Delivery, None),
+            },
+        };
+        let components = label_components(
+            writer.components.as_ref(),
+            &writer.component_names,
+            &transition.labels,
+        );
+        let built = plane_item(&writer.tracker, issue.clone(), kind, components).and_then(|item| {
+            plane_fact(&writer.origin, item, |item, provenance| {
+                Fact::StateChanged(LogFact {
+                    item,
+                    time,
+                    concerns: None,
+                    attributes: kinds::StateChanged {
+                        provenance,
+                        from: transition.from.clone(),
+                        to: transition.to.clone(),
+                        cause: Some(cause),
+                        delivery,
+                    },
+                })
+            })
+        });
+        match built {
+            Ok(export) => StateFact::Built(export),
+            Err(error) => StateFact::Unrecorded(error.to_string()),
         }
     }
 
@@ -1487,7 +1615,9 @@ where
     /// planning, when the project's tracker key is a source's ([`tracking_failure`]). It fails
     /// for a job of a project the handler does not serve, on a queue
     /// error, when state-sync ended `failed` or `deferred`, and when the approvals line asks for
-    /// a `retry`. Otherwise the job completes with
+    /// a `retry`. A failure after the evaluation carries the facts of the writes it made
+    /// ([`Evaluated::facts`]), which the queue appends in its failing's locked transaction, and
+    /// a completion carries them in [`Done::facts`]. Otherwise the job completes with
     /// the carry rule over the base its settle state calls for: after a fresh triggered
     /// evaluation a new settle marker, re-opening after the settle delay; when a marker not yet
     /// due was set aside, that marker, re-opening when it is due; and otherwise nothing.
@@ -1513,26 +1643,29 @@ where
                 .await
                 .map_err(|_| AttemptFailure::failed())?;
             let decoded = Entry::from_payload(&job.payload, now);
-            let evaluated = evaluator
+            let Evaluated {
+                retry,
+                fan_out,
+                settle: need,
+                facts,
+            } = evaluator
                 .run(issue.clone(), &decoded.entry)
                 .await
                 .map_err(|error| tracking_failure(&error))?;
-            if decoded.entry.approvals.is_some() {
+            // Every failure from here on carries the facts of the writes already made, since
+            // the next attempt finds them written and records nothing.
+            let failed = |facts| HandlerFailure::with_facts(AttemptFailure::failed(), facts);
+            if decoded.entry.approvals.is_some()
                 // After the release, so an interaction stored before this read is seen, and one
                 // stored later plans the job itself.
-                queue
-                    .plan_assignments(&project, &issue)
-                    .await
-                    .map_err(|_| AttemptFailure::failed())?;
+                && queue.plan_assignments(&project, &issue).await.is_err()
+            {
+                return Err(failed(facts));
             }
-            plan_all(&queue, &project, evaluated.fan_out)
-                .await
-                .map_err(|_| AttemptFailure::failed())?;
-            if evaluated.retry {
-                return Err(AttemptFailure::failed().into());
+            if plan_all(&queue, &project, fan_out).await.is_err() || retry {
+                return Err(failed(facts));
             }
-            let (base, repeat_after) =
-                completion(evaluated.settle, decoded.aside.as_ref(), now, settle);
+            let (base, repeat_after) = completion(need, decoded.aside.as_ref(), now, settle);
             Ok(Done {
                 usage: Value::Null,
                 successors: Successors {
@@ -1543,7 +1676,7 @@ where
                     }),
                     ..Successors::default()
                 },
-                facts: Vec::new(),
+                facts,
             })
         })
     }
