@@ -39,10 +39,14 @@
 //! - **Config owners.** [`config_owners`] lists the individual logins with write access that the
 //!   CODEOWNERS rule names, at the accepted state, for `.mintswarm/config.yaml` on the default
 //!   branch and for the `installation.yaml` path at the settings location.
+//! - **Branch rules.** [`branch_rules`] reads whether a branch requires Code Owners review and
+//!   dismisses stale approvals from its ruleset rules through [`BranchRulesReads`], or takes the
+//!   rules the operator stated where they cannot be read, as `setup ownership` shows them.
 
 mod keeper;
 mod pushes;
 mod recompute;
+mod rules;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -64,6 +68,9 @@ pub use keeper::KeeperOwnershipReads;
 pub use pushes::{AcceptedMarks, AcceptedReport, accepted_loop, pushes};
 pub use recompute::{
     MAX_RANGE_COMMITS, RECOMPUTE_ATTEMPTS, RecomputeError, Recomputed, Rows, compute, recompute,
+};
+pub use rules::{
+    BranchRules, BranchRulesReads, PlacementRules, RuleFacts, branch_rules, fold_rules,
 };
 
 use crate::auth_store::accepted;
@@ -367,7 +374,11 @@ pub async fn config_owners(
 
 /// The individual logins with write access, read through `reads`, that the CODEOWNERS file at
 /// `commit` names for `path`, each once, ignoring ASCII case, in the rule's order.
-pub(crate) async fn owners_at(
+///
+/// # Errors
+///
+/// [`Unavailable`] when a read fails.
+pub async fn owners_at(
     reads: &dyn OwnershipReads,
     commit: &RevId,
     path: &str,
