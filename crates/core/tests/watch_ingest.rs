@@ -18,11 +18,13 @@ use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::watch::{
     APPEND_ALLOWANCE, APPEND_RETRY_FOR, APPEND_RETRY_INTERVAL, AVAILABILITY_ITEM_CHANGED_KIND,
-    AppendOutcome, Cursor, Filter, Ingest, IngestError, InstallationChanges, MembershipChange,
-    MembershipChanged, MemoryWatchLog, Normalised, Page, PlaneEvent, ProjectSenders, Pruned,
-    Retention, Senders, StoreFailure, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked,
-    follow_head, installation_change,
+    AppendOutcome, Cursor, ECHO_ATTRIBUTE, EchoDelivery, EchoLink, EchoLinks, Filter, Ingest,
+    IngestError, InstallationChanges, MembershipChange, MembershipChanged, MemoryWatchLog,
+    Normalised, Page, PlaneEvent, ProjectSenders, Pruned, Retention, Senders, StoreFailure,
+    UNMATCHED, WEBHOOK_KIND, WatchLog, appender, authorisation_revoked, follow_head,
+    installation_change,
 };
+use mintswarm_domain::ids::ActionId;
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_proto::watch::v1::{ActorClass, ItemKind, WatchEvent, WatchFilter, watch_event};
@@ -1521,4 +1523,219 @@ async fn a_duplicate_item_change_appends_again_and_a_comment_appends_none() {
         .await
         .expect("the store reads");
     assert_eq!(page.events.len(), 2, "{:?}", page.events);
+}
+
+/// What an echo linking stub was given: each call's project, delivery id, event and receipt
+/// time.
+type Echoed = Arc<Mutex<Vec<(String, String, String, SystemTime)>>>;
+
+/// `ingest` with an echo linking stub that records each call and answers `answer`.
+fn echo_linking<S: WatchLog>(
+    ingest: Ingest<S>,
+    answer: Result<Option<EchoLink>, String>,
+) -> (Ingest<S>, Echoed) {
+    let echoed: Echoed = Arc::default();
+    let record = Arc::clone(&echoed);
+    let hook: EchoLinks = Arc::new(move |delivery: EchoDelivery| {
+        record.lock().unwrap_or_else(PoisonError::into_inner).push((
+            delivery.project.0.clone(),
+            delivery.delivery.clone(),
+            delivery.event.clone(),
+            delivery.received_at,
+        ));
+        assert!(
+            delivery.payload.get("sender").is_some(),
+            "the parsed payload"
+        );
+        let answer = answer.clone();
+        Box::pin(async move { answer })
+    });
+    (ingest.with_echo_links(hook), echoed)
+}
+
+/// The webhook events stored.
+async fn stored<S: WatchLog>(store: &S) -> Vec<WatchEvent> {
+    store
+        .read_after(None, &webhooks(), 10, false)
+        .await
+        .expect("the store reads")
+        .events
+}
+
+#[tokio::test]
+async fn a_matched_echo_carries_the_action_reference_to_the_store_and_the_hand_off() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, echoed) = echo_linking(
+        widgets_ingest(&store),
+        Ok(Some(EchoLink::Matched(ActionId("action-1".to_owned())))),
+    );
+    let linked: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen = Arc::clone(&linked);
+    let ingest = ingest.with_hand_off(Arc::new(move |_, delivery: &Normalised| {
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(delivery.event.action.as_ref().map(|a| a.action_id.clone()));
+    }));
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    ingest
+        .ingest(
+            "d-1",
+            "issue_comment",
+            body_on("acme/widgets", "alice"),
+            at,
+            None,
+        )
+        .await
+        .expect("stored");
+    let events = stored(&*store).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].action.as_ref().map(|a| a.action_id.as_str()),
+        Some("action-1")
+    );
+    assert!(!events[0].attributes.contains_key(ECHO_ATTRIBUTE));
+    assert_eq!(
+        events[0].actor.as_ref().expect("an actor").class,
+        i32::from(ActorClass::Maintainer),
+        "classed by the sender's login as before"
+    );
+    assert_eq!(
+        *linked.lock().unwrap_or_else(PoisonError::into_inner),
+        [Some("action-1".to_owned())]
+    );
+    assert_eq!(
+        *echoed.lock().unwrap_or_else(PoisonError::into_inner),
+        [(
+            widgets().id().0.clone(),
+            "d-1".to_owned(),
+            "issue_comment".to_owned(),
+            at
+        )]
+    );
+}
+
+#[tokio::test]
+async fn an_unmatched_echo_is_flagged_and_no_answer_leaves_the_event() {
+    for (answer, flagged) in [(Some(EchoLink::Unmatched), true), (None, false)] {
+        let store = Arc::new(MemoryWatchLog::new());
+        let (ingest, _) = echo_linking(widgets_ingest(&store), Ok(answer));
+        ingest
+            .ingest(
+                "d-1",
+                "issue_comment",
+                body_on("acme/widgets", "bob"),
+                SystemTime::now(),
+                None,
+            )
+            .await
+            .expect("stored");
+        let events = stored(&*store).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, None);
+        assert_eq!(
+            events[0].attributes.get(ECHO_ATTRIBUTE).map(String::as_str),
+            flagged.then_some(UNMATCHED)
+        );
+        assert_eq!(
+            events[0].actor.as_ref().expect("an actor").class,
+            i32::from(ActorClass::Person),
+            "still the sender's"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_echo_hook_is_retried_and_the_event_appended_with_neither() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, echoed) = echo_linking(widgets_ingest(&store), Err("down".to_owned()));
+    let started = Instant::now();
+    ingest
+        .ingest(
+            "d-1",
+            "issue_comment",
+            body_on("acme/widgets", "alice"),
+            SystemTime::now(),
+            None,
+        )
+        .await
+        .expect("stored");
+    assert!(started.elapsed() >= APPEND_RETRY_FOR - APPEND_RETRY_INTERVAL);
+    assert!(echoed.lock().unwrap_or_else(PoisonError::into_inner).len() > 1);
+    let events = stored(&*store).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action, None);
+    assert!(!events[0].attributes.contains_key(ECHO_ATTRIBUTE));
+}
+
+#[tokio::test]
+async fn the_echo_hook_runs_only_for_routed_deliveries_of_echo_events() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, echoed) = echo_linking(widgets_ingest(&store), Ok(Some(EchoLink::Unmatched)));
+    let unrouted = ingest
+        .ingest(
+            "d-1",
+            "issue_comment",
+            body_on("acme/unknown", "alice"),
+            SystemTime::now(),
+            None,
+        )
+        .await;
+    assert!(matches!(unrouted, Err(IngestError::Unrouted { .. })));
+    let ping = serde_json::to_vec(&json!({ "zen": "Keep it simple." })).expect("serialises");
+    ingest
+        .ingest("d-2", "ping", ping, SystemTime::now(), None)
+        .await
+        .expect("stored");
+    let push = serde_json::to_vec(&json!({
+        "ref": "refs/heads/main",
+        "sender": { "login": "alice", "type": "User" },
+        "repository": { "full_name": "acme/widgets" },
+    }))
+    .expect("serialises");
+    ingest
+        .ingest("d-3", "push", push, SystemTime::now(), None)
+        .await
+        .expect("stored");
+    assert!(
+        echoed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_delivery_runs_the_echo_hook_again_and_keeps_the_first_event() {
+    let store = Arc::new(MemoryWatchLog::new());
+    let (ingest, echoed) = echo_linking(
+        widgets_ingest(&store),
+        Ok(Some(EchoLink::Matched(ActionId("action-1".to_owned())))),
+    );
+    let body = body_on("acme/widgets", "alice");
+    let first = ingest
+        .ingest(
+            "d-1",
+            "issue_comment",
+            body.clone(),
+            SystemTime::now(),
+            None,
+        )
+        .await
+        .expect("stored");
+    assert!(matches!(first, AppendOutcome::Appended(_)));
+    let second = ingest
+        .ingest("d-1", "issue_comment", body, SystemTime::now(), None)
+        .await
+        .expect("a duplicate");
+    assert!(matches!(second, AppendOutcome::Duplicate), "{second:?}");
+    assert_eq!(
+        echoed.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        2
+    );
+    let events = stored(&*store).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].action.as_ref().map(|a| a.action_id.as_str()),
+        Some("action-1")
+    );
 }

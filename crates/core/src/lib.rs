@@ -46,7 +46,8 @@
 //! action's availability for a caller on an item or pull request, with its fallback URLs,
 //! CODEOWNERS ownership at accepted states, the envoy's grants cache and the per-request loader.
 //! [`user_writes`] makes the GitHub writes a person starts with their user token, keeping a user
-//! action record of each.
+//! action record of each, and [`echo_links`] links each webhook echo of those writes to its
+//! record before ingest appends it.
 //! [`ext`] holds the extension traits, `Tenancy`, `AuthProvider` and `SecretStore`, with their
 //! self-hosted implementations: one tenant, and the encrypted, versioned SecretStore in
 //! Postgres, written in the caller's transaction. [`auth_store`] keeps
@@ -75,6 +76,7 @@ pub mod availability;
 pub mod blob;
 pub mod cla;
 pub mod control;
+pub mod echo_links;
 #[cfg_attr(
     not(all(test, feature = "pg-tests")),
     expect(dead_code, reason = "only tests call the writer until #1253 lands")

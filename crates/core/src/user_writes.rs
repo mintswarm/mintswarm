@@ -13,13 +13,16 @@
 //!    with an `ErrorInfo` of reason `ACTION_REFUSED` and an `ActionRefusal` naming the reason and
 //!    the fallback URL. Neither writes a record or sends a request;
 //! 2. it records the write `started`, in a transaction of its own, with a UUIDv7 id, the
-//!    caller's identity and session, the link's GitHub user, the action's value name and the
-//!    target as `owner/name#N`, or `owner/name#N/comments/ID` for a comment;
+//!    caller's identity and session, the link's GitHub user, the action's value name, the
+//!    target as `owner/name#N`, or `owner/name#N/comments/ID` for a comment, the request's
+//!    project, and the value its echo names ([`UserWrite::value`]), which echo linking matches
+//!    on;
 //! 3. it takes the caller's user token, refreshed on demand; a refusal records the write
 //!    `failed` and is answered as it is;
 //! 4. it makes the write through [`UserWrites`], with the person's linked login as the author
 //!    its probes match;
-//! 5. it records the outcome in a second transaction: `done` with the GitHub object id, answering
+//! 5. it records the outcome in a second transaction, never writing the echo columns, which are
+//!    the echo linker's: `done` with the GitHub object id, answering
 //!    the action id; `refused` for GitHub's 403 or 404, dropping the person's cached role on the
 //!    repository in that transaction and then the envoy's cached grants on it, answering the
 //!    refusal with reason `github_refused`; `failed` for a 401, with the broken-link transition
@@ -194,6 +197,9 @@ impl UserWritePath {
             outcome: ActionOutcome::Started,
             github_object_id: None,
             echo_delivery_id: None,
+            project: Some(project),
+            value: write.value(),
+            echo_object_id: None,
         };
         if let Err(error) = self.started(&record).await {
             tracing::warn!(error = %error, "a user write's started record failed");
