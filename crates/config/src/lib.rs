@@ -11,8 +11,8 @@
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
 //! #892 §5.1 and design #900 §7–§8 ([`DefinitionsDocument`], [`RepositoryDocument`],
-//! [`SettingsDocument`], [`MappingDocument`], [`TrustDocument`], [`RepositorySettingsDocument`])
-//! with one home per key ([`HOMES`]), are read from the project's two locations by
+//! [`SettingsDocument`], [`MappingDocument`], [`TrustDocument`], [`RepositorySettingsDocument`],
+//! [`InstallationDocument`]) with one home per key ([`HOMES`]), are read from the project's two locations by
 //! [`load_project_config`], over a [`LocationReader`], and one tracker's mapping alone by
 //! [`load_tracker_mapping`]. [`read_project_settings`] is the settings-only read of the settings
 //! documents of one settings commit, as a [`ProjectSettings`], and [`read_component_names`] the
@@ -24,6 +24,9 @@
 //! installation of that role on the repository's account, [`unresolved_roles`] returns each App
 //! role a loaded config's actions name that resolves to nothing as an [`UnresolvedRole`], and
 //! [`missing_repository_settings`] the code repositories with no repository settings document.
+//! [`read_installation`] reads `installation.yaml` only at the config repository's settings
+//! location, which [`PlaneConfig::config_settings_location`] gives, with [`installation_path`] as
+//! its path.
 //!
 //! [`read_definitions`] and [`read_packs`] read a definitions directory and a directory of
 //! pipeline packs into the pipeline loader's input. [`LoadContextFromConfig`] and
