@@ -415,3 +415,15 @@ fn unparseable_times_leave_the_review_out() {
     );
     assert_eq!(reviews_at_merge(&events, "yesterday"), []);
 }
+
+#[test]
+fn a_dismissal_whose_time_does_not_parse_counts_as_before_the_merge() {
+    let events = [
+        timed_review(1, "ada", "dismissed", "2026-12-20T10:00:00Z"),
+        dismissal(1, "approved", "2026-12-20 13:00:00"),
+    ];
+    assert_eq!(
+        reviews_at_merge(&events, MERGED_AT),
+        [at_merge(1, "ada", MergeReviewState::Dismissed)]
+    );
+}
