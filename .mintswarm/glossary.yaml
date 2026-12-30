@@ -4926,3 +4926,12 @@ terms:
     not: ["drift check"]
     refs: ["docs/architecture/field-maps.md#findings-and-fallback"]
     symbols: ["field_map_drift"]
+
+  - term: "same-account check"
+    definition: >-
+      The check that an authorisation for an identity already linked to GitHub comes from the
+      GitHub user id its link holds, refusing any other account and storing nothing of its token
+      pair.
+    kind: "project"
+    see: ["GitHub link", "fresh sign-in"]
+    refs: ["docs/architecture/authentication.md#the-github-link"]
