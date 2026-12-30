@@ -77,7 +77,7 @@ pub struct InstallationSettings {
     /// when there are none.
     pub config_repository: Option<String>,
     /// `installation.ownership`: the ownership policy the operator recorded, `None` when the
-    /// block is absent or null. Checked at load and not read yet.
+    /// block is absent or null. Checked at load; the accepted-state recompute reads its policy.
     pub ownership: Option<OwnershipSettings>,
     /// `installation.admin_window`: how long an admin window stays open, whole seconds above 0,
     /// [`DEFAULT_ADMIN_WINDOW`] (2 hours) when absent; read by the `AuthService` and the

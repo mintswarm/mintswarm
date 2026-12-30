@@ -411,8 +411,8 @@ struct Override {
 /// the required booleans `code_owner_review` and `dismiss_stale_approvals`. Absent or null, it
 /// records no policy. `installation.admin_window` is whole seconds above 0,
 /// [`DEFAULT_ADMIN_WINDOW`] (2 hours) when absent. Both are checked at load; the
-/// `AuthService` and the availability loader read `installation.admin_window`, and
-/// `installation.ownership` is not read yet.
+/// `AuthService` and the availability loader read `installation.admin_window`, and the
+/// accepted-state recompute reads `installation.ownership`'s policy.
 ///
 /// A `providers` entry is a mapping of `kind`, `github`, `oidc` or `token`, and
 /// `session_limits`, a mapping of `idle` and `absolute`, each whole seconds above 0, the

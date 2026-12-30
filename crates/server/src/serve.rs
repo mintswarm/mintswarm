@@ -89,7 +89,9 @@
 //! its location refs ([`location_pushes`]), on an installation event for one of its installations
 //! ([`installation_reruns`]), and after a run whose failures are all transient. Each run's
 //! failures, warnings and per-tracker serves reports become report lines when they change
-//! ([`probe_reports`]), and a verdict line every run. [`spawn_executor`] waits for
+//! ([`probe_reports`]), and a verdict line every run. With the keeper, [`AvailabilitySetup::on`]
+//! starts one accepted-state loop per project, woken by a push to its default branch or its
+//! settings ref ([`AvailabilitySetup::accepted_pushes`]). [`spawn_executor`] waits for
 //! the job queue and then runs the instance's plane executor, on standbys and the leader alike,
 //! which prunes the attempt log, folds the job log's old attempts into summaries, polls GitHub's
 //! status page, runs `reconcile` jobs and completes `replan` jobs, and the instance's assigner
@@ -142,6 +144,10 @@ use mintswarm_config::AppSettings;
 use mintswarm_config::{
     GithubStatusSettings, PlaneConfig, ProviderKind, ProviderSettings, QueueSettings, Trust,
 };
+use mintswarm_core::accepted_states::{
+    AcceptedMarks, AcceptedReport, DefaultNames, KeeperOwnershipReads, OwnershipReads, Placement,
+    PlacementReads, StoredAcceptedStates, accepted_loop, pushes as accepted_pushes,
+};
 use mintswarm_core::admin_window;
 use mintswarm_core::app_keys::{AppKeyError, app_token_client, bot_login, read_app_keys};
 use mintswarm_core::assigner::{ASSIGN_TICK, Assigner, AssignerReport, DirectiveEvents};
@@ -156,7 +162,7 @@ use mintswarm_core::auth_service::{
 };
 use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
 use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
-use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners, NoAcceptedState};
+use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::echo_links::EchoLinks;
@@ -203,7 +209,7 @@ use mintswarm_core::watch::{
     SESSION_RECHECK_INTERVAL, Senders, SettingsMarks, TrustReport, TrustSource, WatchLog,
     WatchService, appender, follow_head, prune_periodically, settings_push, trust_loop,
 };
-use mintswarm_domain::auth::SecretRef;
+use mintswarm_domain::auth::{AcceptancePolicy, SecretRef};
 use mintswarm_domain::hosting::{GitHost, Host};
 use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId};
 use mintswarm_domain::project::{AppRole, ProjectRecord};
@@ -531,6 +537,17 @@ pub enum Report {
         /// Why, for every event but `loaded`.
         error: Option<String>,
     },
+    /// A project's accepted-state recompute changed nothing, for this reason, and runs again on
+    /// the next push.
+    AcceptedFailing {
+        /// The project's id.
+        project: String,
+        /// The ownership read that is unavailable, such as `branch_head`, or `store` when the
+        /// store failed or kept changing.
+        read: &'static str,
+        /// The error.
+        error: String,
+    },
 }
 
 impl Report {
@@ -730,6 +747,16 @@ struct LockWaitLine {
     at: String,
     job_queue: &'static str,
     wait_ms: u64,
+}
+
+/// An accepted-states line: `accepted_states` is `unavailable` or `failed`.
+#[derive(Serialize)]
+struct AcceptedLine<'a> {
+    at: String,
+    project: &'a str,
+    accepted_states: &'static str,
+    read: &'a str,
+    error: &'a str,
 }
 
 /// A state-sync line.
@@ -968,6 +995,21 @@ impl Report {
                 project,
                 state_sync: event,
                 error: error.as_deref(),
+            }),
+            Self::AcceptedFailing {
+                project,
+                read,
+                error,
+            } => serde_json::to_string(&AcceptedLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                project,
+                accepted_states: if *read == "store" {
+                    "failed"
+                } else {
+                    "unavailable"
+                },
+                read,
+                error,
             }),
         };
         line.expect("a struct of strings always serialises")
@@ -1637,15 +1679,24 @@ pub fn api_services(
 
 /// What the availability of the Control API's item and pull reads is loaded from, built before
 /// anything connects: the `act_as_user` switch, the envoy's App id `apps.sign-in.id`, the
-/// user-token installation reads on `config.github.api`, and each project's CODEOWNERS reads
-/// through the keeper, at its first code repository. [`AvailabilitySetup::on`] puts it on the
-/// API listener's pool and `AuthService`.
+/// user-token installation reads on `config.github.api`, each project's CODEOWNERS reads
+/// through the keeper, at its first code repository, and the accepted states: each project's
+/// placement, the wake of its accepted-state loop, and, with the keeper, the ownership reads of
+/// its default repository and its settings location's repository, under
+/// `installation.ownership`'s policy. [`AvailabilitySetup::on`] puts it on the API listener's
+/// pool and `AuthService`, and starts the accepted-state loops.
 pub struct AvailabilitySetup {
     act_as_user: bool,
     envoy: Option<u64>,
     reads: Arc<UserInstallationReads>,
     codeowners: BTreeMap<ProjectId, Arc<dyn CodeOwnersAt>>,
     git: GitHost,
+    placements: Arc<BTreeMap<ProjectId, Placement>>,
+    names: DefaultNames,
+    marks: AcceptedMarks,
+    wakes: BTreeMap<ProjectId, Arc<Notify>>,
+    ownership: BTreeMap<ProjectId, PlacementReads>,
+    policy: Option<AcceptancePolicy>,
 }
 
 impl std::fmt::Debug for AvailabilitySetup {
@@ -1654,13 +1705,16 @@ impl std::fmt::Debug for AvailabilitySetup {
             .field("act_as_user", &self.act_as_user)
             .field("envoy", &self.envoy)
             .field("codeowners", &self.codeowners.keys().collect::<Vec<_>>())
+            .field("ownership", &self.ownership.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
 
 impl AvailabilitySetup {
-    /// The setup of `config`, its CODEOWNERS reads minting with `keeper_tokens`, none without
-    /// the keeper. It sends no request.
+    /// The setup of `config`, its CODEOWNERS and ownership reads minting with `keeper_tokens`,
+    /// none without the keeper. The ownership reads reach only each project's own repositories:
+    /// its first code repository and its settings location's repository, one reader per
+    /// distinct repository. It sends no request.
     ///
     /// # Errors
     ///
@@ -1672,16 +1726,47 @@ impl AvailabilitySetup {
         let reads =
             UserInstallationReads::new(&config.github.api).map_err(ServeError::Availability)?;
         let mut codeowners: BTreeMap<ProjectId, Arc<dyn CodeOwnersAt>> = BTreeMap::new();
-        if let Some(tokens) = keeper_tokens {
-            for project in &config.projects {
-                let Some(repository) = code_repositories(project).into_iter().next() else {
-                    continue;
-                };
+        let mut placements = BTreeMap::new();
+        let marks = AcceptedMarks::default();
+        let mut wakes = BTreeMap::new();
+        let mut ownership = BTreeMap::new();
+        let mut readers: BTreeMap<String, Arc<dyn OwnershipReads>> = BTreeMap::new();
+        for project in &config.projects {
+            let Some(repository) = code_repositories(project).into_iter().next() else {
+                continue;
+            };
+            let Some(placement) = Placement::of(project) else {
+                continue;
+            };
+            wakes.insert(project.id().clone(), marks.register(project.id()));
+            if let Some(tokens) = keeper_tokens {
                 let reader =
                     KeeperCodeOwners::new(&config.github.api, Arc::clone(tokens), &repository)
                         .map_err(ServeError::Availability)?;
                 codeowners.insert(project.id().clone(), Arc::new(reader));
+                let mut reader_of = |repository: &str| -> Result<_, ServeError> {
+                    let key = repository.to_ascii_lowercase();
+                    if let Some(reader) = readers.get(&key) {
+                        return Ok(Arc::clone(reader));
+                    }
+                    let reader: Arc<dyn OwnershipReads> = Arc::new(
+                        KeeperOwnershipReads::new(
+                            &config.github.api,
+                            Arc::clone(tokens),
+                            repository,
+                        )
+                        .map_err(ServeError::Availability)?,
+                    );
+                    readers.insert(key, Arc::clone(&reader));
+                    Ok(reader)
+                };
+                let reads = PlacementReads {
+                    default: reader_of(&placement.repository)?,
+                    settings: reader_of(&placement.settings.repository)?,
+                };
+                ownership.insert(project.id().clone(), reads);
             }
+            placements.insert(project.id().clone(), placement);
         }
         Ok(Self {
             act_as_user: config.act_as_user,
@@ -1689,7 +1774,26 @@ impl AvailabilitySetup {
             reads: Arc::new(reads),
             codeowners,
             git: config.github.git.clone(),
+            placements: Arc::new(placements),
+            names: DefaultNames::default(),
+            marks,
+            wakes,
+            ownership,
+            policy: config
+                .installation
+                .ownership
+                .map(|ownership| ownership.policy),
         })
+    }
+
+    /// The ingest hook that wakes a project's accepted-state loop on a push to its default branch
+    /// or its settings ref.
+    pub fn accepted_pushes(&self) -> HandOff {
+        accepted_pushes(
+            &self.marks,
+            Arc::clone(&self.placements),
+            self.names.clone(),
+        )
     }
 
     /// The ingest hook that drops an installation's cached grants, on a pool of its own over
@@ -1719,10 +1823,49 @@ impl AvailabilitySetup {
     }
 
     /// The loader on `queue`'s pool and `auth`, with `auth`'s admin window length: the envoy's
-    /// grants cache when `apps.sign-in` is set, no accepted state yet, and the admin window's
-    /// confirm hook.
+    /// grants cache when `apps.sign-in` is set, the store-backed accepted states, and the admin
+    /// window's confirm hook. It starts one accepted-state loop per project with ownership
+    /// reads, on the same pool, which writes one [`Report::AcceptedFailing`] line per run that
+    /// changed nothing for an unavailable read or a failed store, and runs until the process
+    /// ends.
     pub fn on(self, queue: &PgJobQueue, auth: &AuthServiceImpl) -> Availability {
         let pool = queue.pool().clone();
+        for (project, reads) in &self.ownership {
+            let (Some(placement), Some(wake)) =
+                (self.placements.get(project), self.wakes.get(project))
+            else {
+                continue;
+            };
+            let id = project.0.clone();
+            tokio::spawn(accepted_loop(
+                pool.clone(),
+                reads.clone(),
+                placement.clone(),
+                self.policy,
+                self.names.clone(),
+                Arc::clone(wake),
+                move |report| {
+                    let (read, error) = match report {
+                        AcceptedReport::Moved | AcceptedReport::Unchanged => return,
+                        AcceptedReport::Unavailable(unavailable) => {
+                            (unavailable.read, unavailable.error)
+                        }
+                        AcceptedReport::Failed(error) => ("store", error),
+                    };
+                    write_report(&Report::AcceptedFailing {
+                        project: id.clone(),
+                        read,
+                        error,
+                    });
+                },
+            ));
+        }
+        let accepted = StoredAcceptedStates::new(
+            pool.clone(),
+            Arc::clone(&self.placements),
+            self.names.clone(),
+            self.ownership.clone(),
+        );
         let grants = self.envoy.map(|app_id| {
             let reads: Arc<dyn InstallationReads> = self.reads;
             AppGrants::new(pool.clone(), reads, app_id, system_clock())
@@ -1733,7 +1876,7 @@ impl AvailabilitySetup {
             AvailabilityRest {
                 grants,
                 act_as_user: self.act_as_user,
-                accepted: Arc::new(NoAcceptedState),
+                accepted: Arc::new(accepted),
                 codeowners: self.codeowners,
                 confirm: admin_window::confirm_hook(),
                 git: self.git,
@@ -2167,6 +2310,14 @@ pub fn settings_pushes(marks: &SettingsMarks) -> HandOff {
         if let Some((repository, branch)) = settings_push(normalised) {
             marks.pushed(project, &repository, &branch);
         }
+    })
+}
+
+/// Both hooks, `first` and then `second`, as one.
+fn both(first: HandOff, second: HandOff) -> HandOff {
+    Arc::new(move |project: &ProjectId, normalised: &Normalised| {
+        first(project, normalised);
+        second(project, normalised);
     })
 }
 
@@ -3193,6 +3344,8 @@ async fn serve_plane(
     let github = github_login(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
     let availability =
         AvailabilitySetup::of(&config, keeper.as_ref().map(|keeper| &keeper.tokens))?;
+    // Wakes each project's accepted-state loop, which `availability.on` starts.
+    let accepted_hook = availability.accepted_pushes();
     // Each project's probe rerun signal, given by its location pushes and installation events.
     let reruns = ProbeReruns::new(&config.projects);
     let installation_changes = Some(installation_reruns(
@@ -3580,7 +3733,7 @@ async fn serve_plane(
             installation_changes,
             authorisation_revoked,
             membership_changes,
-            settings_pushes: Some(location_pushes(&marks, &reruns)),
+            settings_pushes: Some(both(location_pushes(&marks, &reruns), accepted_hook)),
             echo_links,
         },
         write_report,
@@ -4428,6 +4581,46 @@ projects:
                     "project": "widgets",
                     "state_sync": "sweep_failed",
                     "error": "the queue failed",
+                }),
+            ),
+        ];
+        for (report, expected) in cases {
+            let line = report.line();
+            assert!(!line.contains('\n'), "{line}");
+            let mut value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            let at = value
+                .as_object_mut()
+                .and_then(|object| object.remove("at"))
+                .expect("an at key");
+            assert!(at.is_string(), "{line}");
+            assert_eq!(value, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn each_accepted_states_report_is_one_json_line_with_its_keys() {
+        let report = |read, error: &str| Report::AcceptedFailing {
+            project: "widgets".to_owned(),
+            read,
+            error: error.to_owned(),
+        };
+        let cases = [
+            (
+                report("branch_head", "the default branch has no head"),
+                serde_json::json!({
+                    "project": "widgets",
+                    "accepted_states": "unavailable",
+                    "read": "branch_head",
+                    "error": "the default branch has no head",
+                }),
+            ),
+            (
+                report("store", "the accepted states could not be read or written"),
+                serde_json::json!({
+                    "project": "widgets",
+                    "accepted_states": "failed",
+                    "read": "store",
+                    "error": "the accepted states could not be read or written",
                 }),
             ),
         ];

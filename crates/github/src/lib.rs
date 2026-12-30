@@ -39,7 +39,10 @@
 //! [`CorpusComment`] with each author's `author_association`, the milestone and `merged_at`.
 //! [`GitHubRepoReads`] reads a branch's head, the default branch's name, a file's bytes or text
 //! and the CODEOWNERS file in force at a commit through the same GET path, so the plane needs no
-//! clone.
+//! clone, and the history the accepted-state recompute walks: a branch head that tells a missing
+//! branch apart, a commit's parents, tree and changed paths as a [`CommitChange`], and a
+//! comparison's status, total and merge base as a [`CommitRange`] with its listed commits as
+//! [`RangeCommit`]s.
 //!
 //! [`MergeClient`] squash-merges a pull request pinned to a head sha with a token its caller
 //! passes in; its PUT is never sent again after an attempt that may have landed, and GitHub's
@@ -269,7 +272,9 @@ pub use reads::{
     GitHubReads, IssueDetails, IssueList, IssueQuery, IssueState, IssueSummary, MAX_PAGES,
     NOTE_MARKER, PER_PAGE, ReadError, STEER_MARKER, comment_mark,
 };
-pub use repo::{GitHubRepoReads, is_commit_id, is_readable_path};
+pub use repo::{
+    CommitChange, CommitRange, GitHubRepoReads, RangeCommit, is_commit_id, is_readable_path,
+};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
 pub use reviews::{DiffSide, LineComment, ReviewEvent, ReviewWrites};

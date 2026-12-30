@@ -45,6 +45,8 @@
 //! [`action_endpoints`] is the action endpoint table: for each `ActionKind` of §12, the
 //! `permissions()` function its endpoint needs, the least role it is offered to, whether the
 //! endpoint accepts a user token (R11), and whether a person is ever offered it.
+//! [`accepted_states`] keeps each project's accepted ownership states of its default branch and
+//! settings location up to date on pushes, with drift, and gives their config owners.
 //! [`availability`] decides each action's availability for a caller on an item or pull request,
 //! with its fallback URLs, CODEOWNERS ownership at accepted states, the envoy's grants cache and
 //! the per-request loader. [`admin_window`] holds the admin window's rules for actions: the
@@ -69,6 +71,7 @@
 //! [`field_ids`] is the field-id cache: the ids of a tracker mapping's field-mode fields,
 //! resolved from their names per field account and kept per settings commit.
 
+pub mod accepted_states;
 pub mod action_endpoints;
 pub mod admin_window;
 mod api_write;
