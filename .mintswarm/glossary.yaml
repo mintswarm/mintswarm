@@ -5051,3 +5051,13 @@ terms:
     see: ["branch rules", "ownership policy"]
     refs: ["crates/config/src/installation.rs"]
     symbols: ["StatedRules"]
+
+  - term: "telemetry sink"
+    definition: >-
+      The plane's Postgres store of the Telemetry exports runners send. It keeps each runner's
+      samples from the last 15 minutes and always its latest one, until the runner has sent
+      nothing for the expiry, and every plane instance reads every runner's samples.
+    kind: "project"
+    see: ["control plane", "runner"]
+    not: ["facts table"]
+    refs: ["docs/architecture/runner-protocol.md", "docs/architecture/metrics.md"]
