@@ -1413,7 +1413,9 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `20261229080711_facts` the `facts` and `facts_head` tables, and
 /// `20261229195848_user_action_echoes` the `project`, `value` and `echo_object_id` columns of
 /// `user_actions`, which the write path and the echo linker read, and
-/// `20261229210114_oidc_login` the `redirect_uri` column of `pre_sessions`, is in place: the
+/// `20261229210114_oidc_login` the `redirect_uri` column of `pre_sessions`, and
+/// `20261230041118_admin_window_opener` the `admin_window_opener` column of `sessions`, is in
+/// place: the
 /// plane-wide jobs' `jobs_scope` constraint, the GitHub status table, the job log, the
 /// `jobs_service_kind` constraint admitting `JOB_KIND_EVALUATE` and `JOB_KIND_SWEEP_COMMIT` by
 /// their generated `job/v1` names, and `JOB_KIND_RECONCILE_PULL`, `JOB_KIND_PRIORITY_READ`,
@@ -1430,7 +1432,7 @@ pub(super) const LOG_REASSIGNED: &str = concat!(
 /// `app_grants` and `app_grant_epoch` tables, the `item_drafts` and `steer_messages` tables, the
 /// `trust_permissions` table, the `item_sources` table, the `field_ids` table, the `revision`
 /// column of `item_drafts`, the `item_draft_revision` table, the `facts` and `facts_head` tables,
-/// the `project`, `value` and `echo_object_id` columns of `user_actions`, the `redirect_uri` column of `pre_sessions`, the `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
+/// the `project`, `value` and `echo_object_id` columns of `user_actions`, the `redirect_uri` column of `pre_sessions`, the `admin_window_opener` column of `sessions`, the `jobs_status_check` constraint over the generated `job/v1` names, and the migrations ledger's rows of
 /// `20261205103737_attempt_outcome_names` and
 /// `20261205134030_assign_reason_names`, which change data only. False until the leader has
 /// migrated.
@@ -1517,6 +1519,9 @@ pub(super) const SCHEMA_READY: &str = "SELECT EXISTS (SELECT 1 FROM pg_constrain
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.pre_sessions') AND attname = 'redirect_uri' \
          AND NOT attisdropped) \
+     AND EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mintswarm.sessions') \
+         AND attname = 'admin_window_opener' AND NOT attisdropped) \
      AND EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mintswarm.run_revisions') AND attname = 'revision_id' \
          AND NOT attisdropped) \
