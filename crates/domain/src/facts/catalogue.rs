@@ -231,6 +231,17 @@ value_enum!(
 );
 
 value_enum!(
+    /// `mintswarm.state.cause`: what caused a state transition: a webhook delivery, the sweep,
+    /// an approval or the session.
+    StateCause, "snake_case" {
+        Delivery,
+        Sweep,
+        Approval,
+        Session,
+    }
+);
+
+value_enum!(
     /// `gen_ai.operation.name` of a stage run.
     InvokeAgent, "snake_case" {
         InvokeAgent,

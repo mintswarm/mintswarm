@@ -4,7 +4,7 @@
 use super::catalogue::{
     self, ActivitySource, Actor, Band, Chat, Decision, DecisionVerdict, ExecuteTool,
     InterventionKind, InvokeAgent, ItemOutcome, Judge, LinkOp, Linked, Model, Pr, Provenance, Run,
-    RunOutcome, StageResult, SteerKind, SteerVia, Tokens,
+    RunOutcome, StageResult, StateCause, SteerKind, SteerVia, Tokens,
 };
 use super::ids::{FactId, ItemKey};
 
@@ -215,6 +215,10 @@ attributes! {
             required from: String = "mintswarm.state.from",
             /// The state entered, as the tracker's state options spell it.
             required to: String = "mintswarm.state.to",
+            /// What caused the transition; absent means unknown.
+            optional cause: StateCause = "mintswarm.state.cause",
+            /// The id of the webhook delivery that caused the transition.
+            optional delivery: String = "mintswarm.state.delivery",
         }
     }
 }
