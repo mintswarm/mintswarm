@@ -5051,3 +5051,12 @@ terms:
     see: ["branch rules", "ownership policy"]
     refs: ["crates/config/src/installation.rs"]
     symbols: ["StatedRules"]
+
+  - term: "state cause"
+    definition: >-
+      The optional value of a state_changed fact, mintswarm.state.cause, that says what caused
+      the transition: a webhook delivery, the sweep, an approval or the session.
+    kind: "project"
+    see: ["fact", "sweep", "catalogue version"]
+    refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2501"]
+    symbols: ["StateCause"]
