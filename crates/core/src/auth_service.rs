@@ -72,13 +72,13 @@
 //!     SHA-256 as a host confirmation bound to the caller's session and the purpose's value
 //!     name, expiring 10 minutes after issue, and returns the code with its expiry. A host
 //!     operator uses it with `mintswarm-server confirm`.
-//!   - `GetSession` and `ListSessions` report each
-//!   session's admin window from the domain's window state, with the service's window length
-//!   ([`AuthServiceImpl::with_admin_window`]): open at the time of the read, with its purpose
-//!   (unspecified for every purpose) and its closing time, `admin_window_at` plus the length;
-//!   closed, with no purpose and no closing time, otherwise. A window whose stored purpose names
-//!   no `ActionKind`, or names `ACTION_KIND_UNSPECIFIED`, holds no action under the window test,
-//!   so it is reported closed.
+//!   - `GetSession` and `ListSessions` report each session's admin window from the domain's
+//!     window state, with the service's window length
+//!     ([`AuthServiceImpl::with_admin_window`]): open at the time of the read, with its purpose
+//!     (unspecified for every purpose) and its closing time, `admin_window_at` plus the length;
+//!     closed, with no purpose and no closing time, otherwise. A window whose stored purpose
+//!     names no `ActionKind`, or names `ACTION_KIND_UNSPECIFIED`, holds no action under the
+//!     window test, so it is reported closed.
 //! - **Refresh and the broken-link transition.** [`AuthServiceImpl::user_token`] gives an
 //!   interactive caller's user token, refreshing it on demand under the link's row lock when it
 //!   is within [`REFRESH_MARGIN`] of its expiry, once across replicas, and re-checking the
