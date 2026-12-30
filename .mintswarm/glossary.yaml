@@ -5011,13 +5011,16 @@ terms:
     refs: ["docs/architecture/authentication.md"]
 
   - term: "running totals"
+    aliases: ["totals"]
     definition: >-
-      The plane's cumulative OTel counters and histograms of its routine work and of its
-      operational events with no item, kept per plane instance under its service.instance.id and
-      start time.
+      The plane's cumulative counters and fixed-bucket histograms. Each plane instance keeps its
+      own in memory under its service.instance.id and start time and flushes them to a shared
+      Postgres table, from which every live instance's series is read back. A series that goes
+      unflushed for longer than the expiry is dropped.
     kind: "project"
-    see: ["operational fact", "totals snapshot"]
-    refs: ["https://github.com/mintswarm/mintswarm/issues/2502"]
+    see: ["operational fact", "plane time"]
+    not: ["facts table"]
+    refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2502"]
 
   - term: "totals snapshot"
     definition: >-
