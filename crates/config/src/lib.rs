@@ -91,8 +91,8 @@ pub use homes::{
     UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
 };
 pub use installation::{
-    BootstrapOperator, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationSettings,
-    ProviderKind, ProviderSettings, WEBHOOK_PATH, WEBHOOK_ROLES, webhook_path,
+    BootstrapOperator, ClaimRule, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationSettings,
+    OidcSettings, ProviderKind, ProviderSettings, WEBHOOK_PATH, WEBHOOK_ROLES, webhook_path,
 };
 pub use mapping::TrackerMapping;
 pub use permission_sources::{

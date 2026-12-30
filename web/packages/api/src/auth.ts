@@ -11,6 +11,8 @@ const UNAUTHENTICATED = 16;
 
 /** The edge's start route, which sends a browser to GitHub to sign in. */
 const START_PATH = "/auth/github/start";
+/** The oidc providers' start route. */
+const OIDC_START_PATH = "/auth/oidc/start";
 
 /** What a start route sign-in is for: a login, or a GitHub link for the current session. */
 export type StartPurpose = "login" | "link";
@@ -44,6 +46,8 @@ export interface AuthClient {
    * `purpose` when it is given.
    */
   startUrl(providerId: string, returnTo: string, purpose?: StartPurpose): string;
+  /** The oidc start route's URL for `providerId`, returning to `returnTo` after the sign-in. */
+  oidcStartUrl(providerId: string, returnTo: string): string;
 }
 
 /** Reads an edge device poll's answer, or throws when it is neither of its two shapes. */
@@ -101,6 +105,9 @@ export function createAuthClient(options: ClientOptions): AuthClient {
       `${options.baseUrl}${START_PATH}?provider=${encodeURIComponent(providerId)}` +
       `&return_to=${encodeURIComponent(returnTo)}` +
       (purpose === undefined ? "" : `&purpose=${purpose}`),
+    oidcStartUrl: (providerId, returnTo) =>
+      `${options.baseUrl}${OIDC_START_PATH}?provider=${encodeURIComponent(providerId)}` +
+      `&return_to=${encodeURIComponent(returnTo)}`,
   };
 }
 

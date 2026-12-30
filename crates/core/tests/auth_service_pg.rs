@@ -524,6 +524,7 @@ async fn the_login_rpcs_answer_without_a_session() {
             provider: TOKEN.to_owned(),
             client_kind: ClientKind::ConsoleMcp as i32,
             host: "laptop".to_owned(),
+            loopback_redirect_uri: String::new(),
         }))
         .await
         .unwrap()
@@ -560,6 +561,7 @@ async fn a_login_is_refused_for_a_bad_client_kind_provider_or_credentials() {
             provider: TOKEN.to_owned(),
             client_kind: kind as i32,
             host: String::new(),
+            loopback_redirect_uri: String::new(),
         };
         assert_code(
             world.service.begin_login(Request::new(begin)).await,
@@ -582,6 +584,7 @@ async fn a_login_is_refused_for_a_bad_client_kind_provider_or_credentials() {
                     provider: provider.to_owned(),
                     client_kind: ClientKind::Cli as i32,
                     host: String::new(),
+                    loopback_redirect_uri: String::new(),
                 }))
                 .await,
             Code::InvalidArgument,

@@ -6,21 +6,27 @@
 //!   `client_kind` of `web` or unspecified and an unknown provider with `INVALID_ARGUMENT`, and
 //!   otherwise delegates to the provider; a github provider starts its device flow, and answers
 //!   `FAILED_PRECONDITION` when the sign-in App's own settings refuse it, naming the setting, and
-//!   `UNAVAILABLE` when GitHub cannot be reached. `PollDeviceLogin` finds the github device login
-//!   of its handle and polls GitHub at most once: `NOT_FOUND` for an unknown, expired or spent
+//!   `UNAVAILABLE` when GitHub cannot be reached. An oidc provider starts the device grant when
+//!   its issuer's metadata offers it, and otherwise answers a `redirect` to the client's
+//!   `loopback_redirect_uri`, `INVALID_ARGUMENT` when that is missing or not
+//!   `http://127.0.0.1:<port>/<path>`. `PollDeviceLogin` finds the device login of its handle
+//!   and polls its provider's issuer at most once: `NOT_FOUND` for an unknown, expired or spent
 //!   handle, `pending` while the flow is pending, `PERMISSION_DENIED` when the person declines or
-//!   admission refuses, `FAILED_PRECONDITION` for the App's own settings, `UNAVAILABLE` when
-//!   GitHub fails, after a grant with a new login needed, and otherwise the session, opened in
-//!   the transaction that deletes the device login. A device login of the `web` client kind,
+//!   admission or the claim rule refuses, `UNAUTHENTICATED` for an ID token the checks refuse,
+//!   `FAILED_PRECONDITION` for the provider's own settings, `UNAVAILABLE` when the issuer fails,
+//!   after a grant with a new login needed, and otherwise the session, opened in the transaction
+//!   that deletes the device login. A device login of the `web` client kind,
 //!   which the HTTP edge's web device fallback starts, is `NOT_FOUND` here: only the edge's poll
 //!   route completes one. So is a device login paired with a pre-session, a device-flow link's,
 //!   before any GitHub call: a link handle never opens a session. `CompleteLogin` refuses a bad client kind, an unknown
 //!   provider and the wrong credentials case with `INVALID_ARGUMENT`; refused credentials are
-//!   `UNAUTHENTICATED` and a refused login `PERMISSION_DENIED`. It then finds or creates the
+//!   `UNAUTHENTICATED` and a refused login `PERMISSION_DENIED`; an oidc provider takes the
+//!   loopback redirect's `code` and `state`. It then finds or creates the
 //!   login binding and its identity, refuses a disabled identity with `PERMISSION_DENIED`, mints
 //!   a session token of 256 random bits, stores only its SHA-256, and returns it once as a
 //!   `Secret` with the session's limits. The absolute expiry is capped by the credential's own
-//!   expiry, a static login token's.
+//!   expiry, a static login token's. An oidc login's subject is `<iss>#<sub>`, and its session
+//!   carries no GitHub facts and writes no GitHub link.
 //! - **With a session.** `GetSession`, `ListSessions`, `RevokeSession` and `Logout` call
 //!   [`SessionCheck::authenticate`] first. `ListSessions` lists the caller identity's sessions
 //!   that are still valid, newest first, with `current` on the caller's own. `RevokeSession` is
@@ -70,7 +76,9 @@
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
 //! login provider in `auth_service/providers.rs`, the github login provider in
-//! `auth_service/github.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
+//! `auth_service/github.rs`, the oidc login provider and its issuer client in
+//! `auth_service/oidc.rs` and `auth_service/oidc/issuer.rs`, the device-login bookkeeping both
+//! share in `auth_service/device.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
 //! and the broken-link transition in `auth_service/link_refresh.rs`, the RepoRole cache in
 //! `auth_service/repo_roles.rs`, the membership hook, which ends the sessions an organisation
 //! admitted on a removal and drops RepoRole entries, in `auth_service/membership.rs`
@@ -78,10 +86,12 @@
 //! ([`web::WebSignIn`]).
 
 mod check;
+mod device;
 mod github;
 mod link_refresh;
 mod links;
 mod membership;
+mod oidc;
 mod providers;
 pub mod repo_roles;
 pub mod web;
@@ -122,13 +132,18 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
+pub use device::DevicePollError;
 pub use github::{
-    AdmittedLogin, DevicePollError, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin,
-    GitHubProvider, GrantedLogin, GrantedPoll,
+    AdmittedLogin, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin, GitHubProvider,
+    GrantedLogin, GrantedPoll,
 };
 pub use link_refresh::{REFRESH_MARGIN, mark_link_broken};
 pub use links::GitHubLinks;
 pub use membership::{MembershipChanges, MembershipEffects};
+pub use oidc::{
+    ClientSecret, DeviceAnswer, DeviceGrant, Issuer, IssuerHttp, IssuerHttpError, Metadata,
+    OidcLogin, OidcPoll, OidcProvider, loopback_uri,
+};
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 use repo_roles::RepoRoleCache;
 
@@ -184,11 +199,37 @@ impl AuthServiceImpl {
         github: Option<GitHubLogin>,
         clock: Clock,
     ) -> Self {
+        Self::build(pool, settings, github, None, clock)
+    }
+
+    /// The service over `pool`, serving the providers of `settings` as [`Self::serving`] does,
+    /// and the oidc ones too, reaching their issuers through `oidc`. An oidc provider that names
+    /// a `client_secret` is served only when `oidc` holds its secret.
+    pub fn serving_oidc(
+        pool: Pool,
+        settings: &BTreeMap<ProviderId, ProviderSettings>,
+        github: Option<GitHubLogin>,
+        oidc: OidcLogin,
+        clock: Clock,
+    ) -> Self {
+        Self::build(pool, settings, github, Some(&oidc), clock)
+    }
+
+    /// The service over `pool`, serving the providers of `settings` that `github` and `oidc`
+    /// let it serve.
+    fn build(
+        pool: Pool,
+        settings: &BTreeMap<ProviderId, ProviderSettings>,
+        github: Option<GitHubLogin>,
+        oidc: Option<&OidcLogin>,
+        clock: Clock,
+    ) -> Self {
         let providers = Arc::new(LoginProviders::new(
             settings,
             &pool,
             &clock,
             github.as_ref(),
+            oidc,
         ));
         Self {
             check: SessionCheck::new(pool.clone(), providers.clone(), clock.clone()),
@@ -530,7 +571,21 @@ fn login_refused(error: &AuthError) -> Status {
         AuthError::Refused(_) => Status::permission_denied("the login provider refuses the login"),
         AuthError::Unavailable(_) => Status::unavailable("the login provider is unavailable"),
         AuthError::Misconfigured(message) => Status::failed_precondition(message.clone()),
+        AuthError::BadRequest(message) => Status::invalid_argument(message.clone()),
     }
+}
+
+/// Whether `stored` and `given` are the same, in time that does not depend on where they
+/// differ: both are hashed with SHA-256, and the XOR of the two digests is folded.
+fn same(stored: &str, given: &str) -> bool {
+    use sha2::Digest as _;
+    let stored = sha2::Sha256::digest(stored.as_bytes());
+    let given = sha2::Sha256::digest(given.as_bytes());
+    stored
+        .iter()
+        .zip(given.iter())
+        .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 /// The status of a device-flow poll's failure. An `UNAVAILABLE` after GitHub granted says that
@@ -629,28 +684,48 @@ impl AuthService for AuthServiceImpl {
         if stored.client_kind.0 == ClientKind::Web.as_str_name() || paired.is_some() {
             return Err(device_not_found());
         }
-        let Some(provider @ ServedProvider::GitHub(github)) = self.providers.get(&stored.provider)
-        else {
-            return Err(device_not_found());
+        let pending = || {
+            Ok(Response::new(PollDeviceLoginResponse {
+                result: Some(poll_device_login_response::Result::Pending(
+                    DevicePending {},
+                )),
+            }))
         };
-        let (admitted, tokens, handle_hash) = match github.poll(&stored, &handle).await {
-            Ok(DevicePollOutcome::Pending) => {
-                return Ok(Response::new(PollDeviceLoginResponse {
-                    result: Some(poll_device_login_response::Result::Pending(
-                        DevicePending {},
-                    )),
-                }));
-            }
-            Ok(DevicePollOutcome::Granted(granted)) => {
-                let GrantedPoll {
-                    admitted,
-                    tokens,
+        let refused = |error: DevicePollError| match error {
+            DevicePollError::NotFound => device_not_found(),
+            DevicePollError::Login(error) => poll_refused(&error),
+        };
+        let provider = self
+            .providers
+            .get(&stored.provider)
+            .ok_or_else(device_not_found)?;
+        let (subject, facts, tokens, handle_hash) = match provider {
+            ServedProvider::GitHub(github) => match github.poll(&stored, &handle).await {
+                Ok(DevicePollOutcome::Pending) => return pending(),
+                Ok(DevicePollOutcome::Granted(granted)) => {
+                    let GrantedPoll {
+                        admitted,
+                        tokens,
+                        handle_hash,
+                    } = *granted;
+                    (
+                        admitted.subject,
+                        Some(admitted.facts),
+                        Some(tokens),
+                        handle_hash,
+                    )
+                }
+                Err(error) => return Err(refused(error)),
+            },
+            ServedProvider::Oidc(oidc) => match oidc.poll(&stored, &handle).await {
+                Ok(OidcPoll::Pending) => return pending(),
+                Ok(OidcPoll::Granted {
+                    subject,
                     handle_hash,
-                } = *granted;
-                (admitted, tokens, handle_hash)
-            }
-            Err(DevicePollError::NotFound) => return Err(device_not_found()),
-            Err(DevicePollError::Login(error)) => return Err(poll_refused(&error)),
+                }) => (subject, None, None, handle_hash),
+                Err(error) => return Err(refused(error)),
+            },
+            ServedProvider::Token(_) => return Err(device_not_found()),
         };
         let opened = self
             .open_session(
@@ -658,18 +733,22 @@ impl AuthService for AuthServiceImpl {
                 OpenedLogin {
                     client_kind: stored.client_kind.clone(),
                     host: stored.host.as_deref().unwrap_or_default(),
-                    subject: &admitted.subject,
-                    github: Some(admitted.facts.clone()),
+                    subject: &subject,
+                    github: facts,
                     device: Some(&handle_hash),
                     pre_session: None,
-                    tokens: Some(&tokens),
+                    tokens: tokens.as_ref(),
                 },
             )
             .await;
         drop(tokens);
         if opened.is_err() {
-            // GitHub has spent the device code, so the device login goes whatever happened.
-            github.forget_device_login(&handle_hash).await;
+            // The issuer has spent the device code, so the device login goes whatever happened.
+            match provider {
+                ServedProvider::GitHub(github) => github.forget_device_login(&handle_hash).await,
+                ServedProvider::Oidc(oidc) => oidc.forget_device_login(&handle_hash).await,
+                ServedProvider::Token(_) => {}
+            }
         }
         Ok(Response::new(PollDeviceLoginResponse {
             result: Some(poll_device_login_response::Result::Session(opened?)),
@@ -827,6 +906,7 @@ impl AuthService for AuthServiceImpl {
             session: Some(caller.session.id.clone()),
             created_at: now,
             used_at: None,
+            redirect_uri: None,
         };
         let tx = PgTx::begin(&self.pool)
             .await

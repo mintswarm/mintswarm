@@ -1924,10 +1924,12 @@ dependencies = [
 name = "mintswarm-core"
 version = "0.1.0-rc.2"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "chacha20poly1305",
  "deadpool-postgres",
  "hyper-util",
+ "jsonwebtoken",
  "mintswarm-config",
  "mintswarm-core",
  "mintswarm-domain",
@@ -1935,6 +1937,7 @@ dependencies = [
  "mintswarm-proto",
  "mintswarm-rules",
  "prost",
+ "reqwest 0.12.28",
  "ring",
  "rustix",
  "serde_json",

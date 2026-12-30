@@ -581,7 +581,11 @@ impl PgJobQueue {
     /// `20261229010411_pull_escalations` admits without a work item, the `field_ids` table of
     /// `20261229022816_field_ids`, the `item_drafts.revision` column and the
     /// `item_draft_revision` table of `20261229063854_item_draft_revision`, the `facts` and
-    /// `facts_head` tables of `20261229080711_facts`, the jobs' statuses stored by their
+    /// `facts_head` tables of `20261229080711_facts`, the `user_actions.project`, `value` and
+    /// `echo_object_id` columns of `20261229195848_user_action_echoes`, which the write path and
+    /// the echo linker read, the `pre_sessions.redirect_uri` column of
+    /// `20261229210114_oidc_login`, which the oidc login provider's loopback redirect reads,
+    /// the jobs' statuses stored by their
     /// generated `job/v1` names, and the
     /// migrations ledger's rows of `20261205103737_attempt_outcome_names` and
     /// `20261205134030_assign_reason_names`, which change data only. Fails with

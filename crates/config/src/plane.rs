@@ -385,11 +385,16 @@ struct Override {
 /// of a repository some project serves, compared ignoring ASCII case and kept as written; it
 /// defaults to the one served repository, and is required when there are several.
 ///
-/// A `providers` entry is a mapping of `kind`, `github` or `token`, and `session_limits`, a
-/// mapping of `idle` and `absolute`, each whole seconds above 0, the [`SessionLimits`] default
-/// for each one absent. A `github` entry also requires `admission`, a mapping of `organisations`
-/// and `logins` (non-empty lists of non-empty strings) and `role` (`write`, `maintain` or
-/// `admin`), at least one of the three. A `bootstrap_operators` entry is `github:<user id>`, a
+/// A `providers` entry is a mapping of `kind`, `github`, `oidc` or `token`, and
+/// `session_limits`, a mapping of `idle` and `absolute`, each whole seconds above 0, the
+/// [`SessionLimits`] default for each one absent. A `github` entry also requires `admission`, a
+/// mapping of `organisations` and `logins` (non-empty lists of non-empty strings) and `role`
+/// (`write`, `maintain` or `admin`), at least one of the three. An `oidc` entry requires
+/// `issuer` (an `https` URL, or `http` on a loopback host, with no user info, query or
+/// fragment, kept as written), `client_id` (a non-empty string) and `admission.claims` (a
+/// non-empty mapping of claim names to non-empty lists of non-empty strings), and takes
+/// `client_secret` (a reference into the store of secrets) and `scopes` (a non-empty list of
+/// non-empty strings, asked for beside `openid`). A `bootstrap_operators` entry is `github:<user id>`, a
 /// positive decimal, `token:<name>`, a non-empty name, or `oidc:<issuer>#<subject>`, an `http` or
 /// `https` issuer and a non-empty subject split at the first `#`.
 ///

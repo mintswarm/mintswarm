@@ -75,6 +75,7 @@ fn pre_session() -> PreSession {
         session: None,
         created_at: t0(),
         used_at: None,
+        redirect_uri: None,
     }
 }
 
@@ -112,6 +113,12 @@ fn records_have_design_fields() {
         return_to: None,
         session: Some(session_id()),
         used_at: Some(t0()),
+        ..pre_session()
+    });
+    round_trip(&PreSession {
+        provider: ProviderId("sso".to_owned()),
+        return_to: None,
+        redirect_uri: Some("http://127.0.0.1:49152/callback".to_owned()),
         ..pre_session()
     });
     round_trip(&host_confirmation());
@@ -164,6 +171,24 @@ fn records_have_design_fields() {
         outcome: ActionOutcome::Started,
         github_object_id: None,
         echo_delivery_id: None,
+        project: None,
+        value: None,
+        echo_object_id: None,
+    });
+    round_trip(&ActionRecord {
+        id: ActionId("action-2".to_owned()),
+        identity: identity_id(),
+        session: session_id(),
+        github_user: GitHubUserId(583_231),
+        action_kind: ActionKindName("ACTION_KIND_ADD_LABEL".to_owned()),
+        target: ActionTarget("acme/widgets#7".to_owned()),
+        requested_at: t0(),
+        outcome: ActionOutcome::Done,
+        github_object_id: Some("901".to_owned()),
+        echo_delivery_id: Some("delivery-1".to_owned()),
+        project: Some(ProjectId("widgets".to_owned())),
+        value: Some("bug".to_owned()),
+        echo_object_id: Some("901".to_owned()),
     });
 }
 

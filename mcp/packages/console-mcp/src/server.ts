@@ -124,6 +124,7 @@ export function startConsole(options: ConsoleOptions): Console {
     auth: options.clients.auth,
     signIn: options.signIn,
     now: () => options.scheduler.now(),
+    scheduler: options.scheduler,
   });
   const link = new LinkTool({
     auth: options.clients.auth,

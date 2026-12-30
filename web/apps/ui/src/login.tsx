@@ -26,7 +26,8 @@ export interface LoginPageProps {
 
 /**
  * The login page: every provider `ListProviders` returns, by its display name. A github provider
- * signs in at the edge's start route; any other kind signs in from the CLI.
+ * signs in at the edge's start route and an oidc provider at the oidc start route; any other
+ * kind signs in from the CLI.
  */
 export function LoginPage({
   auth,
@@ -75,13 +76,19 @@ export function LoginPage({
         {read.providers.map((provider) => {
           const id = provider.id ?? "";
           const name = provider.displayName ?? id;
+          const start =
+            provider.kind === "PROVIDER_KIND_GITHUB"
+              ? auth.startUrl.bind(auth)
+              : provider.kind === "PROVIDER_KIND_OIDC"
+                ? auth.oidcStartUrl.bind(auth)
+                : undefined;
           return (
             <li key={id}>
-              {provider.kind === "PROVIDER_KIND_GITHUB" ? (
+              {start !== undefined ? (
                 <button
                   type="button"
                   onClick={() => {
-                    navigate(auth.startUrl(id, returnTo));
+                    navigate(start(id, returnTo));
                   }}
                 >
                   {name}

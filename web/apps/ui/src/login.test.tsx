@@ -8,6 +8,7 @@ afterEach(cleanup);
 const providers = {
   providers: [
     { id: "github", displayName: "GitHub", kind: "PROVIDER_KIND_GITHUB" },
+    { id: "sso", displayName: "Acme SSO", kind: "PROVIDER_KIND_OIDC" },
     { id: "ops-token", displayName: "Ops token", kind: "PROVIDER_KIND_TOKEN" },
   ],
 };
@@ -43,13 +44,30 @@ test("a github provider navigates to the start route with the return path", asyn
   );
 });
 
-test("any other provider has no button and names the CLI command", async () => {
+test("an oidc provider navigates to the oidc start route with the return path", async () => {
+  const navigate = vi.fn();
+  render(
+    <LoginPage
+      auth={authAnswering(200, providers)}
+      returnTo="/items?state=open#top"
+      navigate={navigate}
+    />,
+  );
+
+  fireEvent.click(await screen.findByRole("button", { name: "Acme SSO" }));
+
+  expect(navigate).toHaveBeenCalledExactlyOnceWith(
+    "/auth/oidc/start?provider=sso&return_to=%2Fitems%3Fstate%3Dopen%23top",
+  );
+});
+
+test("a token provider has no button and names the CLI command", async () => {
   render(<LoginPage auth={authAnswering(200, providers)} returnTo="/" navigate={vi.fn()} />);
 
   const entry = await screen.findByText(/Ops token/);
   expect(entry.closest("li")?.querySelector("button")).toBeNull();
   expect(entry.closest("li")?.textContent).toContain("mintswarm login --provider ops-token");
-  expect(screen.getAllByRole("button")).toHaveLength(1);
+  expect(screen.getAllByRole("button")).toHaveLength(2);
 });
 
 test("a failed read shows the error's message", async () => {

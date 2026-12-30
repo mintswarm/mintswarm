@@ -41,18 +41,18 @@ pub mod pre_sessions {
 
     /// Adds a pre-session, every column in order.
     const INSERT: &str = "INSERT INTO mintswarm.pre_sessions (cookie_hash, purpose, state, \
-         pkce_verifier, nonce, return_to, session, created_at, used_at, provider) \
+         pkce_verifier, nonce, return_to, session, created_at, used_at, provider, redirect_uri) \
          VALUES ($1::bytea, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text, \
-         $8::timestamptz, $9::timestamptz, $10::text)";
+         $8::timestamptz, $9::timestamptz, $10::text, $11::text)";
 
     /// The pre-session keyed by `$1`, locked, every column in order.
     const LOCK: &str = "SELECT cookie_hash, purpose, state, pkce_verifier, nonce, return_to, \
-         session, created_at, used_at, provider FROM mintswarm.pre_sessions \
+         session, created_at, used_at, provider, redirect_uri FROM mintswarm.pre_sessions \
          WHERE cookie_hash = $1::bytea FOR UPDATE";
 
     /// The pre-session keyed by `$1`, every column in order, unlocked.
     const FIND: &str = "SELECT cookie_hash, purpose, state, pkce_verifier, nonce, return_to, \
-         session, created_at, used_at, provider FROM mintswarm.pre_sessions \
+         session, created_at, used_at, provider, redirect_uri FROM mintswarm.pre_sessions \
          WHERE cookie_hash = $1::bytea";
 
     /// Deletes the pre-sessions used, or [`ONE_TIME_LIFETIME`] old or older, at `$1`, given
@@ -89,6 +89,7 @@ pub mod pre_sessions {
                     &pre_session.created_at,
                     &pre_session.used_at,
                     &pre_session.provider.0,
+                    &pre_session.redirect_uri,
                 ],
             )
             .await?;
@@ -174,6 +175,7 @@ pub mod pre_sessions {
             session: row.get::<_, Option<String>>(6).map(SessionId),
             created_at: row.get(7),
             used_at: row.get(8),
+            redirect_uri: row.get(10),
         })
     }
 }
