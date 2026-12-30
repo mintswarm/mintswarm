@@ -45,6 +45,8 @@ pub struct Repo {
     pub rules: Vec<Value>,
     /// Its labels.
     pub labels: Vec<String>,
+    /// Whether it has issues enabled.
+    pub has_issues: bool,
 }
 
 impl Default for Repo {
@@ -55,6 +57,7 @@ impl Default for Repo {
             files: BTreeMap::new(),
             rules: Vec::new(),
             labels: Vec::new(),
+            has_issues: true,
         }
     }
 }
@@ -271,6 +274,14 @@ fn route(world: &mut World, method: &Method, path: &str, query: &str, body: &Val
             json!({
                 "token": "ghs_fakeinstallationtoken",
                 "expires_at": "2099-01-01T00:00:00Z",
+                "repositories": body
+                    .get("repositories")
+                    .and_then(Value::as_array)
+                    .map(|names| names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|name| json!({"full_name": format!("{ORG}/{name}")}))
+                        .collect::<Vec<_>>()),
                 "permissions": {
                     "contents": "write", "issues": "write", "metadata": "read",
                     "pull_requests": "write", "checks": "write", "administration": "read",
@@ -317,7 +328,14 @@ fn route(world: &mut World, method: &Method, path: &str, query: &str, body: &Val
             field.options = fresh;
             Some((StatusCode::OK, field_json(field)))
         }
-        ("GET", ["orgs", _, "issue-types"]) => Some((StatusCode::OK, json!([]))),
+        ("GET", ["orgs", _, "issue-types"]) => {
+            let listed = if page(query) == 1 {
+                json!([{"name": "Design"}, {"name": "Plan"}, {"name": "Task"}])
+            } else {
+                json!([])
+            };
+            Some((StatusCode::OK, listed))
+        }
         ("GET", ["repos", owner, name, rest @ ..]) => {
             let locator = format!("{owner}/{name}");
             let repo = world.repos.get(&locator)?.clone();
@@ -380,7 +398,7 @@ fn repo_route(
             let mut body = json!({
                 "full_name": locator,
                 "owner": {"login": owner, "type": repo.owner_type},
-                "has_issues": true,
+                "has_issues": repo.has_issues,
                 "default_branch": "main",
                 "private": false,
                 "fork": repo.parent.is_some(),
@@ -556,6 +574,15 @@ pub fn priority_entry(source: &str) -> String {
          \"priority:{{option}}\"\n    default: medium\n    options:\n{options}"
     )
 }
+
+/// The kinds, on the organisation's issue types, and the state, on labels, that a tracking
+/// tracker's mapping needs.
+pub const TRACKING: &str = "kinds:\n  source: issue_types\n  design: { issue_type: Design }\n  \
+     plan: { issue_type: Plan }\n  implementation: { issue_type: Task }\nstate:\n  source: labels\n  \
+     label: \"msw-state:{option}\"\n  status: off\n  options:\n    - { name: none }\n    \
+     - { name: queued }\n    - { name: blocked }\n    - { name: planning }\n    \
+     - { name: awaiting approval }\n    - { name: implementing }\n    - { name: in review }\n    \
+     - { name: awaiting merge }\n    - { name: escalated }\n    - { name: done }\n";
 
 /// A mapping with the `fields` entries `entries`.
 pub fn mapping(entries: &[String]) -> String {
