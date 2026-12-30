@@ -23,11 +23,18 @@
 //!   (`docs/architecture/job-log.md`, "Sequencing").
 //!   Only the isolation level is checked in code.
 //! - **Reading.** [`PgFacts::page`] reads the rows after a feed id, in feed order, as bytes.
+//! - **Serving.** [`FactsServiceImpl`] serves `mintswarm.facts.v1.FactsService` over the store:
+//!   `ListFacts` pages the rows after a feed-id cursor, and `GetReport` answers `UNIMPLEMENTED`.
 //! - **No update or delete.** The store has no statement that updates or deletes a `facts` row,
 //!   and no retention.
 
 #[cfg(all(test, feature = "pg-tests"))]
 mod in_tx_test;
+mod service;
+#[cfg(test)]
+mod service_test;
+
+pub use service::FactsServiceImpl;
 
 use std::collections::HashSet;
 use std::time::Duration;
