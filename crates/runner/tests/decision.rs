@@ -1194,6 +1194,12 @@ async fn a_field_mode_filing_with_no_field_id_exits_1_naming_fields_resolve() {
         created(&["component:runner", "component:docs"], Some("Decision")),
     );
     responder.reply(200, "[]");
+    // The repository's issue fields refused, as GitHub's GraphQL API answers, then the
+    // organisation's.
+    responder.reply(
+        200,
+        r#"{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","path":["repository"],"message":"Resource not accessible by integration"}]}"#,
+    );
     responder.reply(
         403,
         r#"{"message":"Resource not accessible by integration"}"#,
@@ -1205,5 +1211,8 @@ async fn a_field_mode_filing_with_no_field_id_exits_1_naming_fields_resolve() {
         ran.stderr.contains("msw-state.py fields resolve"),
         "{ran:?}"
     );
-    assert_eq!(responder.requests().len(), 4);
+    let requests = responder.requests();
+    assert_eq!(requests[3].path, "/graphql");
+    assert!(requests[4].path.starts_with("/orgs/acme/issue-fields"));
+    assert_eq!(requests.len(), 5);
 }
