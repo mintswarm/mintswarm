@@ -2,6 +2,10 @@
 //! pre-sessions, host confirmations, GitHub links, accepted ownership states, action records and
 //! the token login provider's static login tokens.
 //!
+//! The ownership rule, [`advance`], decides which commits move a branch's accepted state forward
+//! under its [`AcceptancePolicy`], from each commit's CODEOWNERS change flag, its merged change
+//! with the reviews at its merge, and the config owners before it.
+//!
 //! The records are plain data, persisted by `core`. The action kind, the client kind and the
 //! link state are the auth.v1 enums `ActionKind`, `ClientKind` and `LinkState`: `crates/proto`
 //! depends on this crate, so the records hold each value as the enum's proto value name, and
@@ -15,8 +19,13 @@ use sha2::{Digest, Sha256};
 
 use crate::ids::{ActionId, GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId};
 
+mod acceptance;
 mod rules;
 
+pub use acceptance::{
+    Advance, BranchCommit, MergeReviewState, MergedChange, ReviewAtMerge, TimedReviewEvent,
+    advance, reviews_at_merge, touches_codeowners,
+};
 pub use rules::{
     DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT, LoginTokenRefusal,
     ONE_TIME_LIFETIME, OneTimeRefusal, RETURN_TO_MAX_LEN, ReturnTo, ReturnToRefusal,
