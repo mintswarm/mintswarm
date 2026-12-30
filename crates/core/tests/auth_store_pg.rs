@@ -695,7 +695,7 @@ async fn every_enum_value_round_trips_through_the_store() {
         assert_eq!(found, Some(stored), "{name}");
         action_kinds += 1;
     }
-    assert_eq!(action_kinds, 18);
+    assert_eq!(action_kinds, 23);
     tx.commit().await.expect("the transaction commits");
 }
 

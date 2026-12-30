@@ -56,6 +56,10 @@
 //!     none, and never a token.
 //!   - `Unlink` deletes the caller's link and its SecretStore entry in one transaction, then
 //!     revokes the grant at best effort; a plane that serves no links is `FAILED_PRECONDITION`.
+//! - **Administration.** `BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn`,
+//!   `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners` are not built yet: each answers
+//!   `UNIMPLEMENTED` at once, with no session check. `GetSession` and `ListSessions` report every
+//!   session's admin window closed.
 //! - **Refresh and the broken-link transition.** [`AuthServiceImpl::user_token`] gives an
 //!   interactive caller's user token, refreshing it on demand under the link's row lock when it
 //!   is within [`REFRESH_MARGIN`] of its expiry, once across replicas, and re-checking the
@@ -98,12 +102,16 @@ use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId, SessionId};
 use mintswarm_github::UserTokens;
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
 use mintswarm_proto::auth::v1::{
-    BeginLinkRequest, BeginLinkResponse, BeginLoginRequest, BeginLoginResponse, ClientKind,
-    CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
-    DeviceChallenge, DevicePending, GetLinkRequest, GetLinkResponse, GetSessionRequest,
-    GetSessionResponse, ListProvidersRequest, ListProvidersResponse, ListSessionsRequest,
-    ListSessionsResponse, LogoutRequest, LogoutResponse, PollDeviceLinkRequest,
-    PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse, RevokeSessionRequest,
+    AcceptOwnersRequest, AcceptOwnersResponse, ActionKind, AdminWindow, BeginFreshSignInRequest,
+    BeginFreshSignInResponse, BeginHostConfirmRequest, BeginHostConfirmResponse, BeginLinkRequest,
+    BeginLinkResponse, BeginLoginRequest, BeginLoginResponse, ClientKind,
+    CompleteFreshSignInRequest, CompleteFreshSignInResponse, CompleteLinkRequest,
+    CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse, DeviceChallenge,
+    DevicePending, GetAcceptedStateRequest, GetAcceptedStateResponse, GetLinkRequest,
+    GetLinkResponse, GetSessionRequest, GetSessionResponse, ListProvidersRequest,
+    ListProvidersResponse, ListSessionsRequest, ListSessionsResponse, LogoutRequest,
+    LogoutResponse, PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest,
+    PollDeviceLoginResponse, PollFreshSignInRequest, PollFreshSignInResponse, RevokeSessionRequest,
     RevokeSessionResponse, SessionGrant, UnlinkRequest, UnlinkResponse, begin_link_response,
     poll_device_link_response, poll_device_login_response,
 };
@@ -548,7 +556,17 @@ fn proto_session(session: &Session, current: bool) -> mintswarm_proto::auth::v1:
         idle_limit: Some(proto_duration(session.idle_limit)),
         interactive: session.interactive,
         current,
+        admin_window: Some(AdminWindow {
+            open: false,
+            purpose: ActionKind::Unspecified as i32,
+            closes_at: None,
+        }),
     }
+}
+
+/// The `UNIMPLEMENTED` status of an administration RPC that is not built yet.
+fn not_built(rpc: &str) -> Status {
+    Status::unimplemented(format!("{rpc} is not built yet"))
 }
 
 /// The `FAILED_PRECONDITION` status of a link RPC on a plane that serves no links.
@@ -957,6 +975,48 @@ impl AuthService for AuthServiceImpl {
             None => None,
         };
         Ok(Response::new(GetLinkResponse { link }))
+    }
+
+    async fn begin_fresh_sign_in(
+        &self,
+        _request: Request<BeginFreshSignInRequest>,
+    ) -> Result<Response<BeginFreshSignInResponse>, Status> {
+        Err(not_built("BeginFreshSignIn"))
+    }
+
+    async fn poll_fresh_sign_in(
+        &self,
+        _request: Request<PollFreshSignInRequest>,
+    ) -> Result<Response<PollFreshSignInResponse>, Status> {
+        Err(not_built("PollFreshSignIn"))
+    }
+
+    async fn complete_fresh_sign_in(
+        &self,
+        _request: Request<CompleteFreshSignInRequest>,
+    ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
+        Err(not_built("CompleteFreshSignIn"))
+    }
+
+    async fn begin_host_confirm(
+        &self,
+        _request: Request<BeginHostConfirmRequest>,
+    ) -> Result<Response<BeginHostConfirmResponse>, Status> {
+        Err(not_built("BeginHostConfirm"))
+    }
+
+    async fn get_accepted_state(
+        &self,
+        _request: Request<GetAcceptedStateRequest>,
+    ) -> Result<Response<GetAcceptedStateResponse>, Status> {
+        Err(not_built("GetAcceptedState"))
+    }
+
+    async fn accept_owners(
+        &self,
+        _request: Request<AcceptOwnersRequest>,
+    ) -> Result<Response<AcceptOwnersResponse>, Status> {
+        Err(not_built("AcceptOwners"))
     }
 }
 
