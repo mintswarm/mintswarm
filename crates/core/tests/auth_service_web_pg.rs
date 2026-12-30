@@ -30,7 +30,8 @@ use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
-    DEFAULT_ABSOLUTE_LIMIT, LoginToken, PreSession, SecretRef, SessionLimits, TokenHash,
+    DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, LoginToken, PreSession, SecretRef, SessionLimits,
+    TokenHash,
 };
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::tracker::Login;
@@ -178,6 +179,8 @@ fn installation(origin: &str) -> InstallationSettings {
         public_origin: origin.to_owned(),
         webhook_urls: BTreeMap::new(),
         config_repository: None,
+        ownership: None,
+        admin_window: DEFAULT_ADMIN_WINDOW,
     }
 }
 

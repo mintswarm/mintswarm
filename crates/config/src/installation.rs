@@ -1,5 +1,7 @@
 //! The plane's installation, sign-in and administration settings in `mintswarm.yaml`:
-//! `installation` (the public origin, each App role's webhook URL and the config repository),
+//! `installation` (the public origin, each App role's webhook URL, the config repository, the
+//! ownership policy `installation.ownership` and the admin window length
+//! `installation.admin_window`),
 //! `providers` (the login providers with their admission rules and session limits) and
 //! `bootstrap_operators`. [`load_plane_config`](crate::load_plane_config) reads them through
 //! [`installation_sections`] once `listen` and `projects` are known.
@@ -11,7 +13,9 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use mintswarm_domain::auth::SessionLimits;
+use mintswarm_domain::auth::{
+    AcceptancePolicy, DEFAULT_ADMIN_WINDOW, OwnershipChanges, SessionLimits,
+};
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::tracker::RepoRole;
@@ -70,6 +74,35 @@ pub struct InstallationSettings {
     /// administer the plane; the one served repository when there is exactly one, and `None`
     /// when there are none.
     pub config_repository: Option<String>,
+    /// `installation.ownership`: the ownership policy the operator recorded, `None` when the
+    /// block is absent or null. Checked at load and not read yet.
+    pub ownership: Option<OwnershipSettings>,
+    /// `installation.admin_window`: how long an admin window stays open, whole seconds above 0,
+    /// [`DEFAULT_ADMIN_WINDOW`] (2 hours) when absent. Checked at load and not read yet.
+    pub admin_window: Duration,
+}
+
+/// `installation.ownership`: which changes move an accepted state forward, with the branch rules
+/// the operator stated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnershipSettings {
+    /// `changes` (`github`, the default, or `reviewed`) and, only under `reviewed`,
+    /// `bypass_by_owner` (false when absent).
+    pub policy: AcceptancePolicy,
+    /// `stated.default_branch`: the branch rules the operator stated for the default branch.
+    pub default_branch: Option<StatedRules>,
+    /// `stated.settings_branch`: the branch rules the operator stated for a separate settings
+    /// branch.
+    pub settings_branch: Option<StatedRules>,
+}
+
+/// The branch rules an operator stated for one branch under `installation.ownership.stated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatedRules {
+    /// `code_owner_review`: whether the branch requires a code owner's review.
+    pub code_owner_review: bool,
+    /// `dismiss_stale_approvals`: whether a new push dismisses earlier approvals.
+    pub dismiss_stale_approvals: bool,
 }
 
 impl InstallationSettings {
@@ -220,7 +253,13 @@ fn installation(
     only_keys(
         map,
         path,
-        &["public_origin", "webhook_url", "config_repository"],
+        &[
+            "public_origin",
+            "webhook_url",
+            "config_repository",
+            "ownership",
+            "admin_window",
+        ],
     )?;
     let origin_path = path.key("public_origin");
     let public_origin = match map.get("public_origin") {
@@ -250,11 +289,107 @@ fn installation(
         &path.key("config_repository"),
         projects,
     )?;
+    let ownership = match map.get("ownership") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(ownership(value, &path.key("ownership"))?),
+    };
+    let admin_window = match map.get("admin_window") {
+        None | Some(Value::Null) => DEFAULT_ADMIN_WINDOW,
+        Some(value) => whole_seconds(value, &path.key("admin_window"))?,
+    };
     Ok(InstallationSettings {
         public_origin,
         webhook_urls,
         config_repository,
+        ownership,
+        admin_window,
     })
+}
+
+/// `installation.ownership` at `path`: `changes`, `bypass_by_owner` only under `reviewed`, and
+/// `stated` per branch.
+fn ownership(value: &Value, path: &Path) -> Result<OwnershipSettings, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["changes", "bypass_by_owner", "stated"])?;
+    let changes = match map.get("changes") {
+        None | Some(Value::Null) => OwnershipChanges::Github,
+        Some(Value::String(text)) if text == "github" => OwnershipChanges::Github,
+        Some(Value::String(text)) if text == "reviewed" => OwnershipChanges::Reviewed,
+        Some(_) => {
+            return Err(Error::schema(
+                &path.key("changes"),
+                "must be github or reviewed",
+            ));
+        }
+    };
+    let bypass_path = path.key("bypass_by_owner");
+    let bypass_by_owner = match map.get("bypass_by_owner") {
+        None => false,
+        Some(_) if changes != OwnershipChanges::Reviewed => {
+            return Err(Error::schema(
+                &bypass_path,
+                "is allowed only under changes: reviewed",
+            ));
+        }
+        Some(value) => boolean(value, &bypass_path)?,
+    };
+    let (default_branch, settings_branch) = match map.get("stated") {
+        None | Some(Value::Null) => (None, None),
+        Some(value) => {
+            let stated_path = path.key("stated");
+            let stated = mapping(value, &stated_path)?;
+            only_keys(stated, &stated_path, &["default_branch", "settings_branch"])?;
+            let rules = |key: &str| -> Result<Option<StatedRules>, Error> {
+                match stated.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(value) => stated_rules(value, &stated_path.key(key)).map(Some),
+                }
+            };
+            (rules("default_branch")?, rules("settings_branch")?)
+        }
+    };
+    Ok(OwnershipSettings {
+        policy: AcceptancePolicy {
+            changes,
+            bypass_by_owner,
+        },
+        default_branch,
+        settings_branch,
+    })
+}
+
+/// One branch's stated rules at `path`: `code_owner_review` and `dismiss_stale_approvals`, both
+/// required booleans.
+fn stated_rules(value: &Value, path: &Path) -> Result<StatedRules, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["code_owner_review", "dismiss_stale_approvals"])?;
+    let rule = |key: &str| -> Result<bool, Error> {
+        let rule_path = path.key(key);
+        let value = map
+            .get(key)
+            .ok_or_else(|| Error::schema(&rule_path, "is missing"))?;
+        boolean(value, &rule_path)
+    };
+    Ok(StatedRules {
+        code_owner_review: rule("code_owner_review")?,
+        dismiss_stale_approvals: rule("dismiss_stale_approvals")?,
+    })
+}
+
+/// A boolean at `path`.
+fn boolean(value: &Value, path: &Path) -> Result<bool, Error> {
+    value
+        .as_bool()
+        .ok_or_else(|| Error::schema(path, "must be true or false"))
+}
+
+/// Whole seconds above 0 at `path`.
+fn whole_seconds(value: &Value, path: &Path) -> Result<Duration, Error> {
+    value
+        .as_u64()
+        .filter(|&seconds| seconds > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(|| Error::schema(path, "must be whole seconds above 0"))
 }
 
 /// `installation.public_origin` at `path`: an `http` or `https` origin, a lone trailing `/`
@@ -460,13 +595,7 @@ fn session_limits(value: &Value, path: &Path) -> Result<SessionLimits, Error> {
     let mut limits = SessionLimits::default();
     let seconds = |key: &str| -> Result<Option<Duration>, Error> {
         map.get(key)
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|&seconds| seconds > 0)
-                    .map(Duration::from_secs)
-                    .ok_or_else(|| Error::schema(&path.key(key), "must be whole seconds above 0"))
-            })
+            .map(|value| whole_seconds(value, &path.key(key)))
             .transpose()
     };
     if let Some(idle) = seconds("idle")? {
