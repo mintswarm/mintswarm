@@ -3737,9 +3737,10 @@ terms:
 
   - term: "accepted state"
     definition: >-
-      The accepted ownership state of a repository's default or settings branch, made of the
-      accepted commit, how it was first accepted, the ownership policy it moved under, and the
-      first commit that did not count.
+      The accepted ownership state of a project's default branch or of its separate settings
+      location, one accepted_states row each, made of the accepted commit, how it was first
+      accepted, the ownership policy it moved under, and the first commit that did not count; a
+      settings location on the default branch uses the default branch's state.
     kind: "project"
     see: ["config repository"]
     refs: ["crates/domain/src/auth.rs"]
@@ -4963,3 +4964,12 @@ terms:
       APPROVED and not dismissed when the pull request merged, as GitHub reports it.
     kind: "project"
     see: ["config owner", "ownership policy"]
+
+  - term: "ownership read"
+    definition: >-
+      A GitHub read the accepted-state recompute depends on: a branch's head and history, the
+      CODEOWNERS file at a commit, or the R20 reads of a commit's pull request, merger and
+      review states at merge.
+    kind: "project"
+    see: ["accepted state", "config owner"]
+    refs: ["docs/architecture/authentication.md"]
