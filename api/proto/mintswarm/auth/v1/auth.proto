@@ -24,11 +24,11 @@ import "mintswarm/watch/v1/github.proto";
 // A session is presented as `authorization: Bearer <token>`. Every RPC except
 // `ListProviders` and the login RPCs (`BeginLogin`, `PollDeviceLogin` and
 // `CompleteLogin`) returns `UNAUTHENTICATED` for an unknown, expired, revoked
-// or no longer admitted session (§8.1). The six administration RPCs
+// or no longer admitted session (§8.1). The five administration RPCs
 // (`BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn`,
-// `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners`) need a session
-// once they are built; until then the plane answers each with
-// `UNIMPLEMENTED`, before any session check. Every RPC returns `UNAVAILABLE` when
+// `GetAcceptedState` and `AcceptOwners`) need a session once they are built;
+// until then the plane answers each with `UNIMPLEMENTED`, before any session
+// check. `BeginHostConfirm` needs a session. Every RPC returns `UNAVAILABLE` when
 // the server is shutting down or its database is unreachable, or when a login
 // provider's own service, such as GitHub, cannot be reached.
 service AuthService {
@@ -163,9 +163,9 @@ service AuthService {
   // code, which a person with access to the plane's host enters there to
   // open the calling session's admin window for that purpose only.
   //
-  // Errors: `INVALID_ARGUMENT` for an unspecified purpose;
-  // `PERMISSION_DENIED` for a non-interactive session. The plane answers
-  // `UNIMPLEMENTED` until it is built.
+  // Errors: `INVALID_ARGUMENT` for a purpose that is not a plane
+  // administration value: unspecified, unknown, or a GitHub action, which
+  // needs a fresh GitHub sign-in.
   rpc BeginHostConfirm(BeginHostConfirmRequest) returns (BeginHostConfirmResponse) {
     option (google.api.http) = {
       post: "/v1/auth/host-confirmations"

@@ -2,7 +2,8 @@
 //! session token hashes, a session found by its token's hash with the token never stored, the
 //! auth.v1 names refused on write and on read and every value round-tripped, the broken link
 //! state refused by the link insert and update, the link row lock's bounded wait, the single
-//! use of pre-sessions and host confirmations, accepted states, and no pre-session flow value
+//! use of pre-sessions and host confirmations and the host confirmations' unlocked read,
+//! accepted states, and no pre-session flow value
 //! in any error or `Debug` output; the static login tokens, unique by name and hash, revoked
 //! and removed, found through an identity's binding, with the token never
 //! stored; the sessions of one identity, newest first, and a github session's admission facts;
@@ -1532,6 +1533,55 @@ async fn consume_of_an_unknown_hash_is_missing() {
         Consumed::Missing
     );
     tx.rollback().await.expect("the transaction rolls back");
+}
+
+#[tokio::test]
+async fn find_reads_a_host_confirmation_unlocked_and_writes_nothing() {
+    let (_db, pool, admin) = setup().await;
+    seed_session(&pool, "identity-1", "session-1", TOKEN).await;
+    let unused = confirmation(b"unused code", "session-1");
+    let used = HostConfirmation {
+        used_at: Some(at(1_800_000_100)),
+        ..confirmation(b"used code", "session-1")
+    };
+    let expired = HostConfirmation {
+        created_at: at(1_700_000_000),
+        expires_at: HostConfirmation::expiry_for(at(1_700_000_000)),
+        ..confirmation(b"expired code", "session-1")
+    };
+    let tx = begin(&pool).await;
+    for code in [&unused, &used, &expired] {
+        host_confirmations::insert(&tx, code).await.unwrap();
+    }
+    tx.commit().await.expect("the transaction commits");
+
+    let tx = begin(&pool).await;
+    for code in [&unused, &used, &expired] {
+        assert_eq!(
+            host_confirmations::find(&tx, &code.code_hash)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(code)
+        );
+    }
+    assert_eq!(
+        host_confirmations::find(&tx, &TokenHash::of(b"never stored"))
+            .await
+            .unwrap(),
+        None
+    );
+    tx.commit().await.expect("the transaction commits");
+    let still_unused: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM mintswarm.host_confirmations \
+             WHERE code_hash = $1::bytea AND used_at IS NULL",
+            &[&unused.code_hash.0.as_slice()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(still_unused, 1);
 }
 
 #[tokio::test]
