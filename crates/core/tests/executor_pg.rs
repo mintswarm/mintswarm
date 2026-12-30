@@ -3,7 +3,8 @@
 //! attempt-log pruning, the one `prune_attempts` job and its re-opening once exhausted by a
 //! failure or a lost lease, the re-opening of exhausted jobs of a handler kind that asks for it
 //! and never of a refused one, how often an idle executor takes and how soon it takes a job that
-//! becomes due or is added, and the job queue's opening once the leader has migrated.
+//! becomes due or is added, the job queue's opening once the leader has migrated, and the facts a
+//! handler hands to its job's completion or failure.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -18,21 +19,27 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::executor::prune::{ATTEMPT_LOG_RETENTION, PRUNE_INTERVAL, PruneAttempts};
 use mintswarm_core::executor::{
-    Done, ExecutorReport, HandlerFuture, Handlers, PRUNE_ATTEMPTS_KEY, PlaneExecutor,
-    PlaneJobHandler, RepeatingJob, Timings,
+    Done, ExecutorReport, HandlerFailure, HandlerFuture, Handlers, PRUNE_ATTEMPTS_KEY,
+    PlaneExecutor, PlaneJobHandler, RepeatingJob, Timings,
 };
+use mintswarm_core::facts;
 use mintswarm_core::migrations;
 use mintswarm_core::plane;
 use mintswarm_core::queue::{LockReport, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
+use mintswarm_domain::facts::{Fact, LogFact, kinds};
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::{IssueNumber, JobId, MappingName, ProjectId, TrackerKey};
+use mintswarm_domain::project::{Tracker, TrackerRole};
 use mintswarm_domain::queue::{Retries, RetryClass};
+use mintswarm_domain::tracker::IssueType;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Edge, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
     RetrySettings, ServiceScope, TakeFilter,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
+use mintswarm_proto::otlp::Export;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -1401,4 +1408,151 @@ async fn a_refused_job_of_a_reopened_kind_is_never_reopened() {
         attempts_logged(&admin, &refused_id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await,
         0
     );
+}
+
+/// The key of the work item of issue 1 on the tracker `o/r`.
+const ITEM_KEY: &str = "github.com/o/r#1";
+
+/// A plane `state_changed` fact about the work item of issue 1, entering `to`.
+fn plane_fact(to: &str) -> Export {
+    let tracker = Tracker {
+        tracker_key: TrackerKey::new("main").expect("a tracker key"),
+        kind: Host::Github,
+        locator: "o/r".to_owned(),
+        field_account: None,
+        installation_id: None,
+        role: TrackerRole::Tracking,
+        mapping: MappingName::new("default").expect("a mapping name"),
+        target: None,
+    };
+    let item = facts::plane::plane_item(
+        &tracker,
+        IssueNumber(1),
+        IssueType::Implementation,
+        Vec::new(),
+    )
+    .expect("an item");
+    let origin = facts::plane::plane_origin("0190a9b8-0000-7000-8000-000000000001", "plane-host");
+    facts::plane::plane_fact(&origin, item, |item, provenance| {
+        Fact::StateChanged(LogFact {
+            item,
+            time: 1_767_000_000_000_000_000,
+            concerns: None,
+            attributes: kinds::StateChanged {
+                provenance,
+                from: "ready".to_owned(),
+                to: to.to_owned(),
+            },
+        })
+    })
+    .expect("a plane fact")
+}
+
+/// A record whose fact does not decode: a plane fact with an event no kind has.
+fn undecodable() -> Export {
+    let mut export = plane_fact("broken");
+    let Export::Logs(request) = &mut export else {
+        panic!("a state_changed fact is a log");
+    };
+    request.resource_logs[0].scope_logs[0].log_records[0].event_name =
+        "mintswarm.no.such.event".to_owned();
+    export
+}
+
+/// The facts rows stored under [`ITEM_KEY`].
+async fn item_facts(admin: &Client) -> i64 {
+    scalar(
+        admin,
+        "SELECT count(*) FROM mintswarm.facts WHERE item = $1",
+        &[&ITEM_KEY],
+    )
+    .await
+}
+
+/// Completes every run with `facts`.
+struct DoneWith(Vec<Export>);
+
+impl PlaneJobHandler for DoneWith {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        let facts = self.0.clone();
+        Box::pin(async move {
+            Ok(Done {
+                facts,
+                ..Done::default()
+            })
+        })
+    }
+}
+
+/// Fails every run with `facts`.
+struct FailsWith(Vec<Export>);
+
+impl PlaneJobHandler for FailsWith {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        let facts = self.0.clone();
+        Box::pin(async move { Err(HandlerFailure::with_facts(AttemptFailure::failed(), facts)) })
+    }
+}
+
+#[tokio::test]
+async fn a_done_with_two_facts_stores_both_after_the_commit() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    queue.insert(vec![effect(1)], vec![]).await.unwrap();
+    let handler = DoneWith(vec![plane_fact("implementing"), plane_fact("reviewing")]);
+    let _executor = executor(&db, effect_handlers(handler), TIMINGS);
+    until("the completion", async || jobs_left(&admin).await == 0).await;
+    assert_eq!(item_facts(&admin).await, 2);
+}
+
+#[tokio::test]
+async fn a_failure_with_facts_stores_them() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![effect(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let handler = FailsWith(vec![plane_fact("blocked")]);
+    let _executor = executor(&db, effect_handlers(handler), TIMINGS);
+    until("the failed attempt", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_FAILED")).await >= 1
+    })
+    .await;
+    assert_eq!(item_facts(&admin).await, 1);
+}
+
+#[tokio::test]
+async fn a_refused_fact_is_reported_and_the_job_completes() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![effect(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reported);
+    let _executor = PlaneExecutor::start(
+        queue_on(&db),
+        db.config().clone(),
+        effect_handlers(DoneWith(vec![undecodable()])),
+        vec![RepeatingJob::prune_attempts()],
+        RetrySettings::default(),
+        TIMINGS,
+        move |report: &ExecutorReport<'_>| {
+            if let ExecutorReport::FactsRefused { job, refused } = report {
+                seen.lock().unwrap().push(((*job).clone(), refused.len()));
+            }
+        },
+    );
+    until("the completion", async || jobs_left(&admin).await == 0).await;
+    until("the report", async || !reported.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await,
+        1
+    );
+    assert_eq!(*reported.lock().unwrap(), [(id, 1)]);
+    assert_eq!(item_facts(&admin).await, 0);
 }
