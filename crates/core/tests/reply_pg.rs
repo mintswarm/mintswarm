@@ -14,7 +14,7 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::reply::{
     ActionRecord, DraftSaved, LateSet, PgReplies, ReplyTarget, Respond, RespondOutcome,
-    RespondRefusal, Responded, SetOutcome,
+    RespondRefusal, Responded, SetOutcome, StoredDraft,
 };
 use mintswarm_core::runner_link::{ClaimAnswer, LinkSettings, RunnerLink};
 use mintswarm_core::runs::{
@@ -473,8 +473,8 @@ impl Asking {
         rows
     }
 
-    /// The stored draft of `answerer` for issue 1.
-    async fn draft(&self, answerer: &Answerer) -> Option<Reply> {
+    /// The stored draft of `answerer` for issue 1, with its revision.
+    async fn stored_draft(&self, answerer: &Answerer) -> Option<StoredDraft> {
         self.plane
             .replies
             .drafts(&project_id(), &identity(answerer))
@@ -482,18 +482,51 @@ impl Asking {
             .expect("the store answers")
             .into_iter()
             .find(|draft| draft.issue == IssueNumber(1))
-            .map(|draft| draft.reply)
     }
 
-    async fn save_draft(&self, answerer: &Answerer, reply: &Reply) {
-        assert_eq!(
-            self.plane
-                .replies
-                .save_draft(&project_id(), &IssueNumber(1), &identity(answerer), reply)
-                .await
-                .expect("the store answers"),
-            DraftSaved::Saved
-        );
+    /// The stored draft of `answerer` for issue 1.
+    async fn draft(&self, answerer: &Answerer) -> Option<Reply> {
+        self.stored_draft(answerer).await.map(|draft| draft.reply)
+    }
+
+    /// Saves `reply` as the draft of `answerer` for issue 1 with `etag`.
+    async fn save_draft_with(
+        &self,
+        answerer: &Answerer,
+        etag: Option<&str>,
+        reply: &Reply,
+    ) -> DraftSaved {
+        self.plane
+            .replies
+            .save_draft(
+                &project_id(),
+                &IssueNumber(1),
+                &identity(answerer),
+                etag,
+                reply,
+            )
+            .await
+            .expect("the store answers")
+    }
+
+    /// Saves `reply` as the draft of `answerer` for issue 1, in place of the one stored, with
+    /// its etag.
+    async fn save_draft(&self, answerer: &Answerer, reply: &Reply) -> StoredDraft {
+        let etag = self.stored_draft(answerer).await.map(|draft| draft.etag());
+        match self.save_draft_with(answerer, etag.as_deref(), reply).await {
+            DraftSaved::Saved(stored) => stored,
+            refused => panic!("the draft is saved: {refused:?}"),
+        }
+    }
+
+    /// The highest draft revision issued.
+    async fn latest_revision(&self) -> Option<Uuid> {
+        self.plane
+            .admin
+            .query_one("SELECT latest FROM mintswarm.item_draft_revision", &[])
+            .await
+            .expect("the high-water row reads")
+            .get(0)
     }
 
     /// Admits a run of issue 1 under ownership group `group`, running `program`.
@@ -1161,18 +1194,96 @@ async fn an_emptied_item_closes_its_messages_and_drops_its_drafts() {
     );
     assert_eq!(
         asking
-            .plane
-            .replies
-            .save_draft(
-                &project_id(),
-                &IssueNumber(1),
-                &identity(&ann()),
-                &message("After.")
-            )
-            .await
-            .expect("the store answers"),
+            .save_draft_with(&ann(), None, &message("After."))
+            .await,
         DraftSaved::ItemEnded
     );
+}
+
+#[tokio::test]
+async fn a_draft_save_needs_the_revision_the_draft_holds() {
+    let asking = Asking::new().await;
+    asking.opens(vec![rated("q1")]).await;
+    // An etag with no draft creates none.
+    let unknown = Uuid::now_v7().hyphenated().to_string();
+    assert_eq!(
+        asking
+            .save_draft_with(&ann(), Some(&unknown), &message("First."))
+            .await,
+        DraftSaved::EtagStale
+    );
+    assert_eq!(asking.stored_draft(&ann()).await, None);
+    assert_eq!(asking.latest_revision().await, None);
+
+    let DraftSaved::Saved(first) = asking
+        .save_draft_with(&ann(), None, &message("First."))
+        .await
+    else {
+        panic!("a new draft is saved");
+    };
+    assert_eq!(asking.latest_revision().await, Some(first.revision));
+    assert_eq!(asking.stored_draft(&ann()).await, Some(first.clone()));
+
+    // No etag over a draft that exists is refused.
+    assert_eq!(
+        asking
+            .save_draft_with(&ann(), None, &message("Again."))
+            .await,
+        DraftSaved::EtagStale
+    );
+    let DraftSaved::Saved(second) = asking
+        .save_draft_with(&ann(), Some(&first.etag()), &message("Second."))
+        .await
+    else {
+        panic!("the draft is replaced");
+    };
+    assert!(second.revision > first.revision);
+    assert_eq!(asking.latest_revision().await, Some(second.revision));
+
+    // The first etag is stale now, and so is text that is no revision.
+    for stale in [first.etag(), "not-a-revision".to_owned()] {
+        assert_eq!(
+            asking
+                .save_draft_with(&ann(), Some(&stale), &message("Stale."))
+                .await,
+            DraftSaved::EtagStale
+        );
+    }
+    assert_eq!(asking.stored_draft(&ann()).await, Some(second.clone()));
+    assert_eq!(asking.latest_revision().await, Some(second.revision));
+}
+
+#[tokio::test]
+async fn a_reply_that_trims_a_draft_gives_it_a_new_revision() {
+    let asking = Asking::new().await;
+    asking.opens(vec![rated("q1")]).await;
+    asking.opens(vec![rated("q1")]).await;
+    let before = asking
+        .save_draft(
+            &ann(),
+            &entries(vec![
+                answer(1, "q1", &["Option a"], None),
+                answer(2, "q1", &["Option b"], None),
+            ]),
+        )
+        .await;
+    asking
+        .accepted(&ann(), entries(vec![answer(1, "q1", &["Option a"], None)]))
+        .await;
+    let trimmed = asking.stored_draft(&ann()).await.expect("a trimmed draft");
+    assert_eq!(
+        trimmed.reply,
+        entries(vec![answer(2, "q1", &["Option b"], None)])
+    );
+    assert!(trimmed.revision > before.revision);
+    assert_eq!(asking.latest_revision().await, Some(trimmed.revision));
+    assert_eq!(
+        asking
+            .save_draft_with(&ann(), Some(&before.etag()), &message("Old."))
+            .await,
+        DraftSaved::EtagStale
+    );
+    assert_eq!(asking.stored_draft(&ann()).await, Some(trimmed));
 }
 
 #[tokio::test]

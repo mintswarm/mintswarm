@@ -486,8 +486,13 @@ cat > "$stubs/gh" <<'EOF'
 # field table is org-fields.json ([{"id", "name"}], msw-state, msw-plan,
 # msw-decomp and msw-short-title by default); orgs/<owner>/issue-fields lists it only while
 # org-fields-readable exists, and answers HTTP 403 otherwise, as it does for a bot
-# without read:org. repos/<owner>/<repo> answers the owner login in repo-owner
-# (mintswarm by default).
+# without read:org. api graphql answers the repository's issueFields query from the
+# same table only while repo-fields-readable exists, in the shape of GitHub's GraphQL
+# schema as introspected (a connection with pageInfo and nodes, each node's
+# __typename IssueFieldText for msw-short-title and IssueFieldSingleSelect otherwise,
+# its fullDatabaseId the id as a decimal string, and its name); otherwise it prints a
+# FORBIDDEN error and exits 1, as gh does for a GraphQL error.
+# repos/<owner>/<repo> answers the owner login in repo-owner (mintswarm by default).
 import json, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from stublib import STATE, record, record_stdin, opt
@@ -539,6 +544,16 @@ elif argv[:2] == ["api", "graphql"]:
             item["status"] = match[0]["name"]
         json.dump(issues, open(store, "w"))
         print(json.dumps({"data": {"setIssueStatus": {"clientMutationId": None}}}))
+    elif "issueFields" in req["query"]:
+        if not os.path.exists(os.path.join(STATE, "repo-fields-readable")):
+            print(json.dumps({"data": {"repository": None}, "errors": [{"type": "FORBIDDEN"}]}))
+            sys.exit(1)
+        opath = os.path.join(STATE, "org-fields.json")
+        table = json.load(open(opath)) if os.path.exists(opath) else ORG_FIELDS
+        nodes = [{"__typename": "IssueFieldText" if f["name"] in TEXT_FIELDS else "IssueFieldSingleSelect",
+                  "fullDatabaseId": str(f["id"]), "name": f["name"]} for f in table]
+        page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}
+        print(json.dumps({"data": {"repository": {"issueFields": page}}}))
     else:
         sys.exit(1)
 elif argv[:1] == ["api"] and any(re.fullmatch(r"repos/[^/]+/[^/]+/issues/\d+/(issue-field-values|labels)", a) for a in argv):
@@ -3478,6 +3493,29 @@ msw-plan: 50375240 (from the organisation)
 msw-decomp: 50375368 (from the organisation)
 msw-short-title: 50411001 (from the organisation) 50375368'
 rm -f "$MSW_STUB_STATE/org-fields-readable"
+cp "$MSW_FIELD_CACHE" "$sandbox/field-cache.saved"
+touch "$MSW_STUB_STATE/repo-fields-readable"
+check "fields resolve learns from the repository's issue fields when the organisation's are refused" \
+  eq "$(ms fields resolve --base "$real_base" 2>&1)" \
+  'msw-state: 50325307 (from the repository)
+msw-plan: 50375240 (from the repository)
+msw-decomp: 50375368 (from the repository)
+msw-short-title: 50411001 (from the repository)'
+printf '%s\n' '{"mintswarm": {}}' > "$MSW_FIELD_CACHE"
+seed 58 '{}'
+out="$(ms set 58 implementing --base "$off_base" 2>/dev/null)" || out="(failed) $out"
+check "set resolves an uncached id through the repository" \
+  eq "$out $(last_stdin) $(field_of 58) $(jq -c .mintswarm "$MSW_FIELD_CACHE")" \
+  'set #58 msw-state to implementing (was none) {"issue_field_values": [{"field_id": 50325307, "value": "implementing"}]} implementing {"msw-state":50325307}'
+rm -f "$MSW_STUB_STATE/repo-fields-readable"
+printf '%s\n' '{"mintswarm": {}}' > "$MSW_FIELD_CACHE"
+seed 59 '{}'
+posts_before="$(field_posts)"
+check "with neither readable, the error names the repository and the organisation" ms_rc 1 set 59 implementing --base "$off_base"
+check "naming the repository's issue fields and the organisation's, and writing nothing" \
+  eq "$(grep -c "repository's issue fields" "$sandbox/ms.out") $(grep -c 'organisation' "$sandbox/ms.out") $(( $(field_posts) - posts_before )) $(field_of 59)" \
+  '1 1 0 '
+mv "$sandbox/field-cache.saved" "$MSW_FIELD_CACHE"
 printf 'someone-else\n' > "$MSW_STUB_STATE/repo-owner"
 seed 56 '{}'
 check "the cache is keyed by account: another owner's id is not used" ms_rc 1 set 56 implementing --base "$off_base"

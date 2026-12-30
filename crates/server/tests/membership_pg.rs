@@ -180,6 +180,7 @@ async fn seed(db: &TestDatabase, user: i64) {
             login_fresh_at: Some(now),
             admin_window_at: None,
             admin_purpose: None,
+            admin_window_opener: None,
             admitted_at: Some(now),
             interactive: true,
             github: Some(GitHubSessionFacts {

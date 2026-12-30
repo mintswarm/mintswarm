@@ -5,7 +5,8 @@
 //! one record. [`encode_line`] writes it as a journal line and [`decode_line`] reads one back
 //! to the same [`Fact`], so the plane and the report tool need no second decoder. A runner's
 //! `Facts` event carries the same messages, but one of its requests may hold several records:
-//! [`split`] divides it into one-record requests and decodes each on its own.
+//! [`split`] divides it into one-record requests and decodes each on its own. [`journal`] reads
+//! the journal's day files of these lines, giving each decoded line's [`Export`] and [`Fact`].
 //!
 //! # The request
 //!
@@ -52,15 +53,36 @@
 //! [`CATALOGUE_VERSION`](mintswarm_domain::facts::CATALOGUE_VERSION), and any record that is
 //! not exactly the encoding of the fact it decodes to, its ids and fact id included. An older
 //! record is compared with its fact's encoding at the record's own scope version.
+//!
+//! # The bytes
+//!
+//! A one-record request is also kept as its protobuf bytes, as the plane's facts table stores
+//! it. [`to_bytes`] gives the protobuf encoding of the request, without its signal; the reader
+//! knows the signal from where it keeps the bytes, and [`from_bytes`] and [`decode_bytes`] read
+//! them back under it. The SHA-256 of exactly those bytes, [`sha256`], is the record's
+//! identity: an exact copy gives the same digest, and a copy that differs in any field, its
+//! resource or its provenance included, gives another.
+//!
+//! # The feed
+//!
+//! The plane's fact feed, `mintswarm.facts.v1`'s `ListFacts`, answers each stored row as a
+//! `FactRecord` holding its request. [`fact_record`] decodes one row's bytes under its signal into
+//! that record, and [`list_facts_page`] builds a page of rows in the order given, with its `next`
+//! cursor, so the plane passes bytes and never names an OTLP type. [`export_of`] gives back the
+//! request a record holds.
 
 use std::fmt;
 
-use mintswarm_domain::facts::Fact;
+use mintswarm_domain::facts::{Fact, Signal};
+use prost::Message as _;
+use sha2::{Digest as _, Sha256};
 
+use crate::facts::v1::{FactRecord, ListFactsResponse, fact_record};
 use crate::opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest;
 use crate::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
 
 mod fact;
+pub mod journal;
 pub mod json;
 
 /// One OTLP export request: spans or log records.
@@ -99,6 +121,8 @@ pub enum Error {
     Ids(String),
     /// The record differs from the encoding of the fact it decodes to.
     Differs,
+    /// The bytes are not the protobuf encoding of an export request of their signal.
+    Protobuf(String),
 }
 
 impl fmt::Display for Error {
@@ -110,11 +134,85 @@ impl fmt::Display for Error {
             Error::Fact(detail) => write!(f, "the record is not a fact: {detail}"),
             Error::Ids(detail) => write!(f, "an id differs from the fact's: {detail}"),
             Error::Differs => f.write_str("the record is not the encoding of its fact"),
+            Error::Protobuf(detail) => write!(f, "not a protobuf export request: {detail}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Export {
+    /// The signal of the request's records: [`Signal::Span`] for traces, [`Signal::Log`] for
+    /// logs.
+    pub fn signal(&self) -> Signal {
+        match self {
+            Export::Traces(_) => Signal::Span,
+            Export::Logs(_) => Signal::Log,
+        }
+    }
+}
+
+/// The protobuf encoding of `export`'s request, without its signal.
+pub fn to_bytes(export: &Export) -> Vec<u8> {
+    match export {
+        Export::Traces(request) => request.encode_to_vec(),
+        Export::Logs(request) => request.encode_to_vec(),
+    }
+}
+
+/// The export request of `signal` whose protobuf encoding is `bytes`.
+pub fn from_bytes(signal: Signal, bytes: &[u8]) -> Result<Export, Error> {
+    let protobuf = |error: prost::DecodeError| Error::Protobuf(error.to_string());
+    Ok(match signal {
+        Signal::Span => Export::Traces(ExportTraceServiceRequest::decode(bytes).map_err(protobuf)?),
+        Signal::Log => Export::Logs(ExportLogsServiceRequest::decode(bytes).map_err(protobuf)?),
+    })
+}
+
+/// The feed's `FactRecord` of the request of `signal` whose protobuf encoding is `bytes`: its
+/// `spans` case for a span, its `logs` case for a log record.
+pub fn fact_record(signal: Signal, bytes: &[u8]) -> Result<FactRecord, Error> {
+    let record = match from_bytes(signal, bytes)? {
+        Export::Traces(request) => fact_record::Record::Spans(request),
+        Export::Logs(request) => fact_record::Record::Logs(request),
+    };
+    Ok(FactRecord {
+        record: Some(record),
+    })
+}
+
+/// The `ListFacts` page of `rows`, each a signal and the protobuf bytes of its request, as
+/// [`fact_record`]s in the order given, with the cursor `next`. Fails on the first row that does
+/// not decode.
+pub fn list_facts_page<'a>(
+    rows: impl IntoIterator<Item = (Signal, &'a [u8])>,
+    next: String,
+) -> Result<ListFactsResponse, Error> {
+    let records = rows
+        .into_iter()
+        .map(|(signal, bytes)| fact_record(signal, bytes))
+        .collect::<Result<_, _>>()?;
+    Ok(ListFactsResponse { records, next })
+}
+
+/// The export request `record` holds; `None` when no case is set.
+pub fn export_of(record: &FactRecord) -> Option<Export> {
+    match &record.record {
+        Some(fact_record::Record::Spans(request)) => Some(Export::Traces(request.clone())),
+        Some(fact_record::Record::Logs(request)) => Some(Export::Logs(request.clone())),
+        None => None,
+    }
+}
+
+/// The fact the protobuf bytes `bytes` of a request of `signal` hold.
+pub fn decode_bytes(signal: Signal, bytes: &[u8]) -> Result<Fact, Error> {
+    decode(&from_bytes(signal, bytes)?)
+}
+
+/// The SHA-256 of `bytes`, a record's identity when they are its [`to_bytes`].
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
 
 /// The export request of `fact`, written by `origin`.
 pub fn encode(fact: &Fact, origin: &Origin) -> Result<Export, Error> {

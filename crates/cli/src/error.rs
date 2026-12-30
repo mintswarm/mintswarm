@@ -8,14 +8,27 @@
 //! | `USAGE`, `CONFIG` | 2 |
 //! | `UNREACHABLE` | 3 |
 //! | the gRPC code, then the `ErrorInfo` reason when there is one | 1 |
+//! | `UNAUTHENTICATED`, then the reason, for a stored session that has ended | 1 |
 //! | `INTERNAL` | 1 |
+//!
+//! A write the plane refuses for its availability, `PERMISSION_DENIED` with the `ErrorInfo`
+//! reason `ACTION_REFUSED` and an `ActionRefusal` with a fallback URL, ends its message with
+//! `; reason R, fallback URL U`, `R` the refusal's reason such as `link_broken` and left out
+//! when it has none, and for `link_broken` with `; run mintswarm link to link GitHub again`.
 //!
 //! A failed write, `tickets draft` or `tickets submit`, ends its line with the ids it sent,
 //! ` [session S request_id R]`, so that a retry can send them again. It does so on every
 //! failure after the command line and config are read, and never on `USAGE` or `CONFIG`.
 
+use mintswarm_proto::auth::v1::{ActionRefusal, AvailabilityReason};
+use prost::{Message as _, Name as _};
 use tonic::Code;
 use tonic_types::StatusExt as _;
+
+use crate::availability::{LINK_AGAIN, reason_name};
+
+/// The `ErrorInfo` reason of a write refused for its availability.
+const ACTION_REFUSED: &str = "ACTION_REFUSED";
 
 /// Why a command failed.
 #[derive(Debug, thiserror::Error)]
@@ -36,9 +49,21 @@ pub enum Error {
         reason: String,
     },
     /// The plane answered the call with an error.
-    #[error("{}", .0.message())]
+    #[error("{}", rpc_message(.0))]
     Rpc(tonic::Status),
-    /// The CLI could not write the plane's answer.
+    /// The plane refused the session stored for `origin`: it expired, was revoked or is no
+    /// longer admitted.
+    #[error(
+        "the session stored for {origin} has ended (expired, revoked or no longer admitted): \
+         run mintswarm login to sign in again"
+    )]
+    SessionEnded {
+        /// The plane's origin, which keys the stored session.
+        origin: String,
+        /// The plane's `UNAUTHENTICATED` answer.
+        status: tonic::Status,
+    },
+    /// The CLI could not write the plane's answer, or the plane's answer is unusable.
     #[error("{0}")]
     Internal(String),
     /// A write failed with `error`, after sending `session` and `request_id`.
@@ -59,7 +84,7 @@ impl Error {
         match self {
             Self::Usage(_) | Self::Config(_) => 2,
             Self::Unreachable { .. } => 3,
-            Self::Rpc(_) | Self::Internal(_) => 1,
+            Self::Rpc(_) | Self::SessionEnded { .. } | Self::Internal(_) => 1,
             Self::Sent { error, .. } => error.exit_code(),
         }
     }
@@ -73,15 +98,58 @@ impl Error {
             Self::Unreachable { .. } => "UNREACHABLE".to_owned(),
             Self::Internal(_) => "INTERNAL".to_owned(),
             Self::Sent { error, .. } => error.class(),
-            Self::Rpc(status) => {
-                let code = code_name(status.code());
-                match status.get_details_error_info() {
-                    Some(info) if !info.reason.is_empty() => format!("{code} {}", info.reason),
-                    _ => code.to_owned(),
-                }
-            }
+            Self::Rpc(status) | Self::SessionEnded { status, .. } => rpc_class(status),
         }
     }
+}
+
+/// The class of an RPC error: the gRPC code's name, then the `ErrorInfo` reason when the
+/// status carries one.
+fn rpc_class(status: &tonic::Status) -> String {
+    let code = code_name(status.code());
+    match status.get_details_error_info() {
+        Some(info) if !info.reason.is_empty() => format!("{code} {}", info.reason),
+        _ => code.to_owned(),
+    }
+}
+
+/// The message of an RPC error: the plane's, and for a refused write with a fallback URL its
+/// reason, the URL and, for `link_broken`, the prompt to link again.
+fn rpc_message(status: &tonic::Status) -> String {
+    let mut message = status.message().to_owned();
+    if let Some(refusal) = refusal(status) {
+        match reason_name(refusal.reason) {
+            Some(reason) => {
+                message.push_str(&format!("; reason {reason}, fallback URL {}", refusal.url));
+            }
+            None => message.push_str(&format!("; fallback URL {}", refusal.url)),
+        }
+        if refusal.reason == AvailabilityReason::LinkBroken as i32 {
+            message.push_str("; ");
+            message.push_str(LINK_AGAIN);
+        }
+    }
+    message
+}
+
+/// The `ActionRefusal` of a `PERMISSION_DENIED` with the `ErrorInfo` reason `ACTION_REFUSED`,
+/// when it names a fallback URL.
+fn refusal(status: &tonic::Status) -> Option<ActionRefusal> {
+    if status.code() != Code::PermissionDenied
+        || status
+            .get_details_error_info()
+            .is_none_or(|info| info.reason != ACTION_REFUSED)
+    {
+        return None;
+    }
+    let details = tonic_types::pb::Status::decode(status.details()).ok()?;
+    let name = ActionRefusal::full_name();
+    details
+        .details
+        .iter()
+        .filter(|any| any.type_url.ends_with(&name))
+        .find_map(|any| ActionRefusal::decode(any.value.as_slice()).ok())
+        .filter(|refusal| !refusal.url.is_empty())
 }
 
 /// The canonical upper-snake name of a gRPC code.
@@ -111,10 +179,136 @@ fn code_name(code: Code) -> &'static str {
 mod tests {
     use std::collections::HashMap;
 
+    use mintswarm_proto::auth::v1::ActionKind;
     use tonic::Status;
     use tonic_types::ErrorDetails;
 
     use super::*;
+
+    /// The fallback URL of the refusals built here.
+    const URL: &str = "https://github.com/acme/widgets/pull/7/files";
+
+    /// A refused write under `code`, with an `ErrorInfo` of `info` and an `ActionRefusal` of
+    /// `reason` and `url`, as the plane's `user_writes::refusal` builds it.
+    fn refused(code: Code, info: &str, reason: AvailabilityReason, url: &str) -> Status {
+        let message = "the write is refused; perform it on GitHub";
+        let info = tonic_types::pb::ErrorInfo {
+            reason: info.to_owned(),
+            domain: "mintswarm.dev".to_owned(),
+            metadata: HashMap::new(),
+        };
+        let detail = ActionRefusal {
+            action: ActionKind::Review as i32,
+            reason: reason as i32,
+            url: url.to_owned(),
+        };
+        let status = tonic_types::pb::Status {
+            code: code.into(),
+            message: message.to_owned(),
+            details: vec![
+                mintswarm_proto::prost_types::Any {
+                    type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+                    value: info.encode_to_vec(),
+                },
+                mintswarm_proto::prost_types::Any {
+                    type_url: format!("type.googleapis.com/{}", ActionRefusal::full_name()),
+                    value: detail.encode_to_vec(),
+                },
+            ],
+        };
+        Status::with_details(code, message, status.encode_to_vec().into())
+    }
+
+    #[test]
+    fn a_refused_write_names_its_reason_and_fallback_url() {
+        let error = Error::Rpc(refused(
+            Code::PermissionDenied,
+            ACTION_REFUSED,
+            AvailabilityReason::InsufficientRole,
+            URL,
+        ));
+        assert_eq!(
+            (error.class(), error.exit_code()),
+            ("PERMISSION_DENIED ACTION_REFUSED".to_owned(), 1)
+        );
+        let text = error.to_string();
+        assert!(
+            text.ends_with(&format!("; reason insufficient_role, fallback URL {URL}")),
+            "{text}"
+        );
+        assert!(!text.contains(LINK_AGAIN), "{text}");
+    }
+
+    #[test]
+    fn a_link_broken_refusal_prompts_to_link_again() {
+        let error = Error::Sent {
+            session: "s".to_owned(),
+            request_id: "r".to_owned(),
+            error: Box::new(Error::Rpc(refused(
+                Code::PermissionDenied,
+                ACTION_REFUSED,
+                AvailabilityReason::LinkBroken,
+                URL,
+            ))),
+        };
+        assert_eq!(
+            (error.class(), error.exit_code()),
+            ("PERMISSION_DENIED ACTION_REFUSED".to_owned(), 1)
+        );
+        let text = error.to_string();
+        assert!(
+            text.ends_with(&format!(
+                "; reason link_broken, fallback URL {URL}; {LINK_AGAIN} [session s request_id r]"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_without_a_reason_names_its_url() {
+        let error = Error::Rpc(refused(
+            Code::PermissionDenied,
+            ACTION_REFUSED,
+            AvailabilityReason::Unspecified,
+            URL,
+        ));
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("GitHub; fallback URL {URL}"))
+        );
+    }
+
+    #[test]
+    fn other_refusals_keep_their_message() {
+        let plain = |status: Status| {
+            let message = status.message().to_owned();
+            (Error::Rpc(status).to_string(), message)
+        };
+        let (text, message) = plain(refused(
+            Code::PermissionDenied,
+            ACTION_REFUSED,
+            AvailabilityReason::LinkBroken,
+            "",
+        ));
+        assert_eq!(text, message, "a refusal without a URL");
+        let (text, message) = plain(refused(
+            Code::FailedPrecondition,
+            ACTION_REFUSED,
+            AvailabilityReason::LinkBroken,
+            URL,
+        ));
+        assert_eq!(text, message, "ACTION_REFUSED under another code");
+        let (text, message) = plain(refused(
+            Code::PermissionDenied,
+            "NOT_TRUSTED",
+            AvailabilityReason::LinkBroken,
+            URL,
+        ));
+        assert_eq!(text, message, "another ErrorInfo reason");
+        let (text, message) = plain(Status::permission_denied("denied"));
+        assert_eq!(text, message, "a plain PERMISSION_DENIED");
+    }
 
     #[test]
     fn rpc_class_carries_the_reason() {
@@ -164,6 +358,28 @@ mod tests {
                 .to_string()
                 .ends_with(" [session s request_id r]")
         );
+    }
+
+    #[test]
+    fn an_ended_session_says_to_log_in_again() {
+        let ended = Error::SessionEnded {
+            origin: "http://127.0.0.1:8788".to_owned(),
+            status: Status::with_error_details(
+                Code::Unauthenticated,
+                "expired",
+                ErrorDetails::with_error_info("SESSION_EXPIRED", "mintswarm.dev", HashMap::new()),
+            ),
+        };
+        assert_eq!(
+            (ended.class(), ended.exit_code()),
+            ("UNAUTHENTICATED SESSION_EXPIRED".to_owned(), 1)
+        );
+        assert!(ended.to_string().contains("mintswarm login"));
+        let bare = Error::SessionEnded {
+            origin: String::new(),
+            status: Status::unauthenticated("no session"),
+        };
+        assert_eq!(bare.class(), "UNAUTHENTICATED");
     }
 
     #[test]

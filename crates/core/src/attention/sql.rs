@@ -1,6 +1,7 @@
 //! Every SQL text [`AttentionService`](super::AttentionService) sends of its own, and nowhere else.
 //! The open interactions, the answered sets, the live runs and the item's holder are read through
-//! the job queue's and the replies' own statements.
+//! the job queue's and the replies' own statements, and the writes go through the replies' and
+//! the item rules' stores and the queue's action records.
 //!
 //! - Every statement only reads, binds no time and reads no clock, so it reads its snapshot.
 //! - Every statement names its tables in full, since pool connections do not set `search_path`.
@@ -46,9 +47,19 @@ pub(super) const WAITING_FOR_RUNNER: &str = "SELECT DISTINCT r.id, r.created_at,
      AND r.executor = 'EXECUTOR_RUNNER' \
      ORDER BY r.id";
 
+/// Whether project `$1` exists.
+pub(super) const PROJECT_EXISTS: &str =
+    "SELECT EXISTS (SELECT 1 FROM mintswarm.projects p WHERE p.project_id = $1::text)";
+
 /// Every text above, for the tests below and the test that each prepares.
 #[cfg(test)]
-pub(super) const ALL: &[&str] = &[ITEM_OWNERS, PULL_HEADS, ITEM_NODE, WAITING_FOR_RUNNER];
+pub(super) const ALL: &[&str] = &[
+    ITEM_OWNERS,
+    PULL_HEADS,
+    ITEM_NODE,
+    WAITING_FOR_RUNNER,
+    PROJECT_EXISTS,
+];
 
 #[cfg(test)]
 mod tests {

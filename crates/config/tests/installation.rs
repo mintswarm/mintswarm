@@ -1,7 +1,9 @@
 //! The installation settings, login providers and bootstrap operators of `mintswarm.yaml`: the
 //! public origin and its local default, each App role's webhook URL, given or derived, and the
 //! start-up warning, the config repository, the providers' admission rules and session limits,
-//! the bootstrap operator forms, and that every section refuses an unknown key.
+//! the oidc provider's issuer, client and claim rule, the bootstrap operator forms, the
+//! ownership policy and the admin window, that every section refuses an unknown key, and
+//! `installation.yaml`, read only at the config repository's settings location.
 
 #![cfg(test)]
 
@@ -9,13 +11,20 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use mintswarm_config::{
-    BootstrapOperator, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission, LISTEN_ENV, PlaneConfig,
-    ProviderKind, WEBHOOK_PATH, WEBHOOK_ROLES, load_plane_config, webhook_path,
+    BootstrapOperator, ClaimRule, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission,
+    INSTALLATION_FILE, LISTEN_ENV, OidcSettings, OwnershipSettings, PlaneConfig, ProviderKind,
+    StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, installation_path, load_plane_config,
+    read_installation, webhook_path,
 };
-use mintswarm_domain::auth::{DEFAULT_ABSOLUTE_LIMIT, DEFAULT_IDLE_LIMIT, SessionLimits};
+use mintswarm_domain::auth::{
+    AcceptancePolicy, DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT,
+    OwnershipChanges, SecretRef, SessionLimits,
+};
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
-use mintswarm_domain::project::AppRole;
+use mintswarm_domain::project::{AppRole, Location};
 use mintswarm_domain::tracker::RepoRole;
+use mintswarm_domain::vcs::BranchName;
 
 /// A document listening on `listen`, with `extra` appended.
 fn document(listen: &str, extra: &str) -> String {
@@ -452,7 +461,7 @@ fn a_github_admission_takes_organisations_and_logins_and_needs_one_rule() {
         "providers.gh.admission",
     );
     schema_error_at(
-        local("providers:\n  gh:\n    kind: oidc\n"),
+        local("providers:\n  gh:\n    kind: proxy\n"),
         "providers.gh.kind",
     );
     schema_error_at(local("providers:\n  gh: {}\n"), "providers.gh.kind");
@@ -460,6 +469,186 @@ fn a_github_admission_takes_organisations_and_logins_and_needs_one_rule() {
         local("providers:\n  ci:\n    kind: token\n    admission: { role: write }\n"),
         "providers.ci.admission",
     );
+}
+
+/// A local plane with one oidc provider `sso` whose entry is `body`, each line indented under it.
+fn oidc_provider(body: &str) -> Result<PlaneConfig, Error> {
+    let mut entry = String::from("providers:\n  sso:\n    kind: oidc\n");
+    for line in body.lines() {
+        entry.push_str("    ");
+        entry.push_str(line);
+        entry.push('\n');
+    }
+    local(&entry)
+}
+
+/// The keys every oidc entry here needs but the one a case changes.
+const OIDC_ISSUER: &str = "issuer: https://id.example.test/realms/acme";
+const OIDC_CLIENT: &str = "client_id: mintswarm";
+const OIDC_CLAIMS: &str = "admission: { claims: { groups: [engineers] } }";
+
+fn oidc_entry(issuer: &str, client: &str, admission: &str) -> Result<PlaneConfig, Error> {
+    oidc_provider(&format!("{issuer}\n{client}\n{admission}\n"))
+}
+
+#[test]
+fn an_oidc_provider_takes_its_issuer_client_scopes_and_claim_rule() {
+    let config = oidc_provider(
+        "issuer: https://id.example.test/realms/acme\nclient_id: mintswarm\nclient_secret: oidc-client\nscopes: [profile, groups]\nadmission:\n  claims:\n    groups: [engineers, ops]\n    email: [alice@example.test]\nsession_limits: { idle: 600 }\n",
+    )
+    .expect("loads");
+    let entry = &config.providers[&ProviderId("sso".to_owned())];
+    assert_eq!(
+        entry.kind,
+        ProviderKind::Oidc(OidcSettings {
+            issuer: "https://id.example.test/realms/acme".to_owned(),
+            client_id: "mintswarm".to_owned(),
+            client_secret: Some(SecretRef("oidc-client".to_owned())),
+            scopes: vec!["profile".to_owned(), "groups".to_owned()],
+            admission: ClaimRule {
+                claims: [
+                    ("email".to_owned(), vec!["alice@example.test".to_owned()]),
+                    (
+                        "groups".to_owned(),
+                        vec!["engineers".to_owned(), "ops".to_owned()]
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        })
+    );
+    assert_eq!(entry.session_limits.idle, Duration::from_secs(600));
+}
+
+#[test]
+fn an_oidc_provider_defaults_to_a_public_client_asking_only_openid() {
+    let config = oidc_entry(OIDC_ISSUER, OIDC_CLIENT, OIDC_CLAIMS).expect("loads");
+    let entry = &config.providers[&ProviderId("sso".to_owned())];
+    let ProviderKind::Oidc(settings) = &entry.kind else {
+        panic!("an oidc provider: {entry:?}");
+    };
+    assert_eq!(settings.client_secret, None);
+    assert!(settings.scopes.is_empty());
+    assert_eq!(entry.session_limits, SessionLimits::default());
+    let loopback = oidc_entry("issuer: http://127.0.0.1:9000", OIDC_CLIENT, OIDC_CLAIMS)
+        .expect("an http issuer on a loopback host loads");
+    let ProviderKind::Oidc(settings) = &loopback.providers[&ProviderId("sso".to_owned())].kind
+    else {
+        panic!("an oidc provider");
+    };
+    assert_eq!(settings.issuer, "http://127.0.0.1:9000");
+}
+
+#[test]
+fn an_oidc_provider_refuses_a_bad_issuer_client_or_claim_rule() {
+    for (issuer, path) in [
+        ("", "providers.sso.issuer"),
+        ("issuer: http://id.example.test", "providers.sso.issuer"),
+        (
+            "issuer: 'https://id.example.test?tenant=a'",
+            "providers.sso.issuer",
+        ),
+        (
+            "issuer: 'https://id.example.test/#a'",
+            "providers.sso.issuer",
+        ),
+        (
+            "issuer: 'https://u@id.example.test'",
+            "providers.sso.issuer",
+        ),
+        ("issuer: [https://id.example.test]", "providers.sso.issuer"),
+    ] {
+        let error = schema_error_at(oidc_entry(issuer, OIDC_CLIENT, OIDC_CLAIMS), path);
+        assert!(!error.message().contains("example"), "{error}");
+    }
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, "client_id: ''", OIDC_CLAIMS),
+        "providers.sso.client_id",
+    );
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, "", OIDC_CLAIMS),
+        "providers.sso.client_id",
+    );
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, OIDC_CLIENT, ""),
+        "providers.sso.admission",
+    );
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, OIDC_CLIENT, "admission: {}"),
+        "providers.sso.admission.claims",
+    );
+    schema_error_at(
+        oidc_entry(OIDC_ISSUER, OIDC_CLIENT, "admission: { claims: {} }"),
+        "providers.sso.admission.claims",
+    );
+    schema_error_at(
+        oidc_entry(
+            OIDC_ISSUER,
+            OIDC_CLIENT,
+            "admission: { claims: { groups: [] } }",
+        ),
+        "providers.sso.admission.claims.groups",
+    );
+    schema_error_at(
+        oidc_entry(
+            OIDC_ISSUER,
+            OIDC_CLIENT,
+            "admission: { claims: { groups: [''] } }",
+        ),
+        "providers.sso.admission.claims.groups[0]",
+    );
+    schema_error_at(
+        oidc_provider(&format!(
+            "{OIDC_ISSUER}\n{OIDC_CLIENT}\n{OIDC_CLAIMS}\nscopes: []\n"
+        )),
+        "providers.sso.scopes",
+    );
+    schema_error_at(
+        oidc_provider(&format!(
+            "{OIDC_ISSUER}\n{OIDC_CLIENT}\n{OIDC_CLAIMS}\nclient_secret: ''\n"
+        )),
+        "providers.sso.client_secret",
+    );
+    for (extra, path) in [
+        ("audience: x", "providers.sso.audience"),
+        (
+            "admission: { claims: { groups: [a] }, role: write }",
+            "providers.sso.admission.role",
+        ),
+    ] {
+        let body = if extra.starts_with("admission") {
+            format!("{OIDC_ISSUER}\n{OIDC_CLIENT}\n{extra}\n")
+        } else {
+            format!("{OIDC_ISSUER}\n{OIDC_CLIENT}\n{OIDC_CLAIMS}\n{extra}\n")
+        };
+        let error = schema_error_at(oidc_provider(&body), path);
+        assert!(error.message().starts_with("unknown key"), "{error}");
+    }
+}
+
+#[test]
+fn a_claim_rule_admits_by_a_string_or_an_array_element() {
+    let rule = ClaimRule {
+        claims: [
+            ("groups".to_owned(), vec!["engineers".to_owned()]),
+            ("hd".to_owned(), vec!["acme.test".to_owned()]),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let claims = |value: serde_json::Value| value.as_object().cloned().expect("an object");
+    assert!(rule.admits(&claims(
+        serde_json::json!({ "groups": ["ops", "engineers"] })
+    )));
+    assert!(rule.admits(&claims(serde_json::json!({ "groups": "engineers" }))));
+    assert!(rule.admits(&claims(
+        serde_json::json!({ "groups": ["ops"], "hd": "acme.test" })
+    )));
+    assert!(!rule.admits(&claims(serde_json::json!({ "groups": ["ops", 7] }))));
+    assert!(!rule.admits(&claims(serde_json::json!({ "groups": "Engineers" }))));
+    assert!(!rule.admits(&claims(serde_json::json!({ "group": "engineers" }))));
+    assert!(!rule.admits(&claims(serde_json::json!({}))));
 }
 
 #[test]
@@ -538,6 +727,14 @@ fn unknown_keys_are_refused_in_every_section() {
             "providers:\n  ci:\n    kind: token\n    session_limits: { idle: 1, sliding: 2 }\n",
             "providers.ci.session_limits.sliding",
         ),
+        (
+            "installation:\n  ownership:\n    bogus: 1\n",
+            "installation.ownership.bogus",
+        ),
+        (
+            "installation:\n  ownership:\n    stated:\n      bogus: {}\n",
+            "installation.ownership.stated.bogus",
+        ),
     ] {
         let error = schema_error_at(local(extra), path);
         assert!(error.message().starts_with("unknown key"), "{error}");
@@ -577,4 +774,283 @@ fn only_a_plain_http_origin_off_loopback_drops_secure_cookies() {
     // The local default, http://<listen>, keeps the cookies.
     let config = local("").expect("loads");
     assert!(!config.installation.drops_secure_cookies());
+}
+
+/// [`local`] with `ownership`, the lines under `installation.ownership`, indented by four.
+fn with_ownership(ownership: &str) -> Result<PlaneConfig, Error> {
+    let block: String = ownership
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect();
+    local(&format!("installation:\n  ownership:\n{block}"))
+}
+
+#[test]
+fn a_config_without_ownership_records_no_policy() {
+    let config = local("").expect("loads");
+    assert_eq!(config.installation.ownership, None);
+    let config = local("installation:\n  ownership: null\n").expect("loads");
+    assert_eq!(config.installation.ownership, None);
+}
+
+#[test]
+fn an_empty_ownership_block_records_the_github_policy() {
+    let config = local("installation:\n  ownership: {}\n").expect("loads");
+    assert_eq!(
+        config.installation.ownership,
+        Some(OwnershipSettings {
+            policy: AcceptancePolicy {
+                changes: OwnershipChanges::Github,
+                bypass_by_owner: false,
+            },
+            default_branch: None,
+            settings_branch: None,
+        })
+    );
+}
+
+#[test]
+fn reviewed_with_bypass_by_owner_loads_both_values() {
+    let config = with_ownership("changes: reviewed\nbypass_by_owner: true").expect("loads");
+    let ownership = config.installation.ownership.expect("a policy");
+    assert_eq!(
+        ownership.policy,
+        AcceptancePolicy {
+            changes: OwnershipChanges::Reviewed,
+            bypass_by_owner: true,
+        }
+    );
+    let config = with_ownership("changes: reviewed").expect("loads");
+    let ownership = config.installation.ownership.expect("a policy");
+    assert!(!ownership.policy.bypass_by_owner);
+}
+
+#[test]
+fn stated_branch_rules_load_per_branch() {
+    let config = with_ownership(
+        "changes: github\nstated:\n  default_branch: { code_owner_review: true, dismiss_stale_approvals: false }",
+    )
+    .expect("loads");
+    let ownership = config.installation.ownership.expect("a policy");
+    assert_eq!(
+        ownership.default_branch,
+        Some(StatedRules {
+            code_owner_review: true,
+            dismiss_stale_approvals: false,
+        })
+    );
+    assert_eq!(ownership.settings_branch, None);
+}
+
+#[test]
+fn an_unknown_changes_value_is_refused_at_its_key() {
+    for value in ["sometimes", "1", "[github]", "Reviewed"] {
+        let error = schema_error_at(
+            with_ownership(&format!("changes: {value}")),
+            "installation.ownership.changes",
+        );
+        assert!(error.message().contains("github or reviewed"), "{error}");
+    }
+}
+
+#[test]
+fn bypass_by_owner_outside_reviewed_is_refused_at_its_key() {
+    for ownership in [
+        "changes: github\nbypass_by_owner: true",
+        "changes: github\nbypass_by_owner: false",
+        "bypass_by_owner: true",
+    ] {
+        let error = schema_error_at(
+            with_ownership(ownership),
+            "installation.ownership.bypass_by_owner",
+        );
+        assert!(error.message().contains("changes: reviewed"), "{error}");
+    }
+    schema_error_at(
+        with_ownership("changes: reviewed\nbypass_by_owner: yes please"),
+        "installation.ownership.bypass_by_owner",
+    );
+}
+
+#[test]
+fn a_stated_rule_is_required_and_boolean() {
+    schema_error_at(
+        with_ownership("stated:\n  settings_branch: { code_owner_review: true }"),
+        "installation.ownership.stated.settings_branch.dismiss_stale_approvals",
+    );
+    schema_error_at(
+        with_ownership(
+            "stated:\n  default_branch: { code_owner_review: 1, dismiss_stale_approvals: true }",
+        ),
+        "installation.ownership.stated.default_branch.code_owner_review",
+    );
+    schema_error_at(
+        with_ownership("stated:\n  default_branch: true"),
+        "installation.ownership.stated.default_branch",
+    );
+}
+
+#[test]
+fn the_admin_window_defaults_to_two_hours() {
+    let config = local("").expect("loads");
+    assert_eq!(config.installation.admin_window, DEFAULT_ADMIN_WINDOW);
+    assert_eq!(config.installation.admin_window, Duration::from_secs(7200));
+    let config = local("installation:\n  admin_window: null\n").expect("loads");
+    assert_eq!(config.installation.admin_window, DEFAULT_ADMIN_WINDOW);
+}
+
+#[test]
+fn a_configured_admin_window_is_kept() {
+    let config = local("installation:\n  admin_window: 600\n").expect("loads");
+    assert_eq!(config.installation.admin_window, Duration::from_secs(600));
+}
+
+#[test]
+fn an_admin_window_that_is_not_whole_seconds_above_zero_is_refused() {
+    for value in ["0", "-1", "2h", "1.5"] {
+        let error = schema_error_at(
+            local(&format!("installation:\n  admin_window: {value}\n")),
+            "installation.admin_window",
+        );
+        assert!(error.message().contains("whole seconds"), "{error}");
+    }
+}
+
+/// A location on GitHub at `repository`, `git_ref` and `path`.
+fn location(repository: &str, git_ref: &str, path: &str) -> Location {
+    Location {
+        host: Host::Github,
+        repository: repository.to_owned(),
+        git_ref: BranchName(git_ref.to_owned()),
+        path: path.to_owned(),
+        installation_id: None,
+    }
+}
+
+/// An `installation.yaml` with a github, an oidc and a token provider.
+const INSTALLATION: &str = "providers:
+  sso:
+    kind: oidc
+    issuer: https://id.example.test
+    client_id: mintswarm
+    admission:
+      claims: { groups: [engineers] }
+  gh:
+    kind: github
+    admission:
+      organisations: [acme]
+      logins: [octocat]
+      role: maintain
+  ci:
+    kind: token
+    session_limits: { idle: 60, absolute: 600 }
+";
+
+/// The plane config of one project serving `o/x`, its settings at `o/s`, `mintswarm-settings`,
+/// the root.
+fn one_project_plane() -> PlaneConfig {
+    local(&format!("projects:\n{}", project("p", &["o/x"]))).expect("loads")
+}
+
+#[test]
+fn installation_yaml_at_the_config_repositorys_settings_location_parses_its_providers() {
+    let config = one_project_plane();
+    let home = config
+        .config_settings_location()
+        .expect("a config repository");
+    assert_eq!(home, &location("o/s", "mintswarm-settings", ""));
+    let content =
+        read_installation(INSTALLATION, home, Some(home)).expect("installation.yaml is read");
+    let github = &content.providers[&ProviderId("gh".to_owned())];
+    assert_eq!(
+        github.kind,
+        ProviderKind::GitHub(GitHubAdmission {
+            organisations: vec!["acme".to_owned()],
+            logins: vec!["octocat".to_owned()],
+            role: Some(RepoRole::Maintain),
+        })
+    );
+    assert_eq!(github.session_limits, SessionLimits::default());
+    let sso = &content.providers[&ProviderId("sso".to_owned())];
+    assert_eq!(
+        sso.kind,
+        ProviderKind::Oidc(OidcSettings {
+            issuer: "https://id.example.test".to_owned(),
+            client_id: "mintswarm".to_owned(),
+            client_secret: None,
+            scopes: Vec::new(),
+            admission: ClaimRule {
+                claims: [("groups".to_owned(), vec!["engineers".to_owned()])]
+                    .into_iter()
+                    .collect(),
+            },
+        })
+    );
+    let token = &content.providers[&ProviderId("ci".to_owned())];
+    assert_eq!(token.kind, ProviderKind::Token);
+    assert_eq!(
+        token.session_limits,
+        SessionLimits {
+            idle: Duration::from_secs(60),
+            absolute: Duration::from_secs(600),
+        }
+    );
+    // The repository is compared ignoring case, and a null document holds no providers.
+    let found = location("O/S", "mintswarm-settings", "");
+    let content = read_installation("~\n", &found, Some(home)).expect("an empty document");
+    assert!(content.providers.is_empty());
+}
+
+#[test]
+fn installation_yaml_elsewhere_is_refused_naming_its_home() {
+    let config = one_project_plane();
+    let home = config
+        .config_settings_location()
+        .expect("a config repository");
+    let elsewhere = [
+        location("o/t", "main", ".mintswarm"),
+        location("o/s", "main", ""),
+        location("o/s", "mintswarm-settings", ".mintswarm"),
+        location("o/other", "mintswarm-settings", ""),
+    ];
+    let cases = elsewhere
+        .iter()
+        .map(|found| (found, Some(home)))
+        .chain([(home, None)]);
+    for (found, home) in cases {
+        let error = read_installation(INSTALLATION, found, home).expect_err("refused");
+        assert!(matches!(error, Error::Schema { .. }), "{error:?}");
+        assert_eq!(error.path(), "", "{error}");
+        let text = error.to_string();
+        assert!(text.contains(INSTALLATION_FILE), "{text}");
+        assert!(
+            text.contains("the config repository's settings location"),
+            "{text}"
+        );
+        assert!(text.contains(&found.repository), "{text}");
+    }
+}
+
+#[test]
+fn installation_yaml_refuses_keys_homed_elsewhere() {
+    let home = location("o/s", "mintswarm-settings", "");
+    let error = read_installation("pipeline:\n  clear: nit\n", &home, Some(&home))
+        .expect_err("pipeline.clear is refused");
+    assert_eq!(error.path(), "pipeline.clear", "{error}");
+    assert!(error.to_string().contains("settings.yaml"), "{error}");
+    let error = read_installation("bogus: 1\n", &home, Some(&home)).expect_err("refused");
+    assert_eq!(error.path(), "bogus", "{error}");
+    assert!(error.message().starts_with("unknown key"), "{error}");
+}
+
+#[test]
+fn the_installation_path_is_under_the_settings_location() {
+    assert_eq!(
+        installation_path(&location("o/s", "main", ".mintswarm")),
+        ".mintswarm/installation.yaml"
+    );
+    assert_eq!(
+        installation_path(&location("o/s", "mintswarm-settings", "")),
+        "installation.yaml"
+    );
 }

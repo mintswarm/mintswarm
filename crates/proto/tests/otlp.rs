@@ -733,3 +733,96 @@ fn an_integer_above_i64_max_is_refused_at_encode() {
         Err(Error::Value(_))
     ));
 }
+
+/// `fact` with its provenance flipped: `reconstructed` for a live fact, `live` for a
+/// reconstructed one.
+fn flipped(fact: &Fact) -> Fact {
+    let mut form = serde_json::to_value(fact).expect("the test data is well formed");
+    let provenance = &mut form["attributes"]["mintswarm.provenance"];
+    *provenance = if *provenance == "live" {
+        json!("reconstructed")
+    } else {
+        json!("live")
+    };
+    serde_json::from_value(form).expect("the test data is well formed")
+}
+
+#[test]
+fn every_golden_line_round_trips_through_its_bytes() {
+    for line in golden_lines() {
+        let export = json::from_json(&line).unwrap();
+        let bytes = otlp::to_bytes(&export);
+        let back = otlp::from_bytes(export.signal(), &bytes).unwrap();
+        assert_eq!(back, export, "{line}");
+        assert_eq!(otlp::to_bytes(&back), bytes, "{line}");
+        assert_eq!(
+            otlp::decode_bytes(export.signal(), &bytes),
+            otlp::decode_line(&line),
+            "{line}"
+        );
+        assert!(otlp::decode_bytes(export.signal(), &bytes).is_ok());
+    }
+}
+
+#[test]
+fn a_read_line_and_a_rebuilt_request_give_the_same_bytes() {
+    for (fact, line) in golden_facts().iter().zip(golden_lines()) {
+        let read = otlp::to_bytes(&json::from_json(&line).unwrap());
+        let rebuilt = otlp::to_bytes(&otlp::encode(fact, &origin()).unwrap());
+        assert_eq!(read, rebuilt, "{line}");
+        assert_eq!(otlp::sha256(&read), otlp::sha256(&rebuilt));
+    }
+}
+
+#[test]
+fn another_origin_or_provenance_gives_other_bytes() {
+    let other = Origin {
+        instance_id: "00000000-0000-4000-8000-000000000002".into(),
+        ..origin()
+    };
+    for fact in golden_facts() {
+        let bytes = otlp::to_bytes(&otlp::encode(&fact, &origin()).unwrap());
+        let elsewhere = otlp::to_bytes(&otlp::encode(&fact, &other).unwrap());
+        let rebuilt = otlp::to_bytes(&otlp::encode(&flipped(&fact), &origin()).unwrap());
+        for copy in [&elsewhere, &rebuilt] {
+            assert_ne!(*copy, bytes, "{:?}", fact.kind());
+            assert_ne!(otlp::sha256(copy), otlp::sha256(&bytes));
+        }
+    }
+}
+
+#[test]
+fn the_hash_of_nothing_is_the_empty_digest() {
+    let hex: String = otlp::sha256(b"")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[test]
+fn bytes_that_are_no_request_are_refused() {
+    for signal in [Signal::Span, Signal::Log] {
+        assert!(matches!(
+            otlp::from_bytes(signal, &[0xff, 0xff, 0xff]),
+            Err(Error::Protobuf(_))
+        ));
+        assert!(matches!(
+            otlp::decode_bytes(signal, &[0x0a, 0x05]),
+            Err(Error::Protobuf(_))
+        ));
+    }
+}
+
+#[test]
+fn a_request_has_the_signal_of_its_records() {
+    let span = json::from_json(&line_for(FactKind::Turn)).unwrap();
+    assert!(matches!(span, otlp::Export::Traces(_)));
+    assert_eq!(span.signal(), Signal::Span);
+    let log = json::from_json(&line_for(FactKind::PrMerged)).unwrap();
+    assert!(matches!(log, otlp::Export::Logs(_)));
+    assert_eq!(log.signal(), Signal::Log);
+}

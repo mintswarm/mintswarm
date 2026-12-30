@@ -34,7 +34,7 @@ use mintswarm_domain::priority::{
     DEFAULT_KNEE, MAX_SCORE, MIN_SCORE, Priority, ShareError, ShareState,
 };
 use mintswarm_domain::project::{
-    AppRole, CodeRepository, Installation, MemoryBackend, MemoryStore, Owner, OwnerKind,
+    AppRole, CodeRepository, Installation, Location, MemoryBackend, MemoryStore, Owner, OwnerKind,
     ProjectMode, ProjectParts, ProjectRecord, Tracker,
 };
 pub use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
@@ -158,8 +158,9 @@ pub struct PlaneConfig {
     /// `secret_store`: the settings the SecretStore is opened with, which `serve` opens it from at
     /// start. Checked at load.
     pub secret_store: SecretStoreSettings,
-    /// `installation`: the public origin, each App role's webhook URL and the config repository,
-    /// with the defaults and derived values filled in.
+    /// `installation`: the public origin, each App role's webhook URL, the config repository, the
+    /// ownership policy and the admin window length, with the defaults and derived values filled
+    /// in.
     pub installation: InstallationSettings,
     /// `providers`: the login providers by id, empty when absent. Checked at load; `serve`
     /// serves the token and github entries through `AuthService`, whose session check and login
@@ -175,6 +176,25 @@ pub struct PlaneConfig {
     pub act_as_user: bool,
 }
 
+impl PlaneConfig {
+    /// The config repository's settings location, where `installation.yaml` is read: the
+    /// settings location of the first project, in the file's order, whose repositories include
+    /// [`InstallationSettings::config_repository`], compared ignoring ASCII case. `None` when the
+    /// plane has no config repository.
+    pub fn config_settings_location(&self) -> Option<&Location> {
+        let config = self.installation.config_repository.as_deref()?;
+        self.projects
+            .iter()
+            .find(|project| {
+                project
+                    .repositories()
+                    .iter()
+                    .any(|repository| repository.repository.eq_ignore_ascii_case(config))
+            })
+            .map(ProjectRecord::settings)
+    }
+}
+
 /// One entry of `apps`: an App's identifiers and the SecretStore references to its secrets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
@@ -183,7 +203,9 @@ pub struct AppSettings {
     /// `id`: the App's numeric id.
     pub id: u64,
     /// `private_key`: the entry holding the App's private key; required for the bee and the
-    /// keeper, and refused for the sign-in App, which mints nothing.
+    /// keeper, and optional for the sign-in App. The sign-in App acts only through user tokens:
+    /// its key is stored only for its own hook configuration (#663), and nothing in `serve` reads
+    /// it, since `serve` reads App keys by role, the bee's and the keeper's.
     pub private_key: Option<SecretRef>,
     /// `client_secret`: the entry holding the sign-in App's client secret; only the sign-in App
     /// has one.
@@ -356,15 +378,18 @@ struct Override {
 /// `approvals`, a mapping of `since` (a UTC time `YYYY-MM-DDTHH:MM:SSZ`, absent by default),
 /// `apps`, a mapping keyed by the roles of [`APP_ROLE_SUFFIXES`], each role optional, and
 /// `secret_store`, a mapping of `key`, `installation`, a mapping of `public_origin`,
-/// `webhook_url` and `config_repository`, `providers`, a mapping of login providers by id, and
+/// `webhook_url`, `config_repository`, `ownership` and `admin_window`, `providers`, a mapping of login providers by id, and
 /// `bootstrap_operators`, a sequence of strings. Any other key is rejected. An empty text holds
 /// no keys.
 ///
 /// An `apps` entry is a mapping of `slug` (a non-empty string) and `id` (a positive integer),
 /// both required, and SecretStore references, each a non-empty string: `private_key`, required
-/// for `bee` and `keeper` and refused for `sign-in`, `client_secret`, allowed only for
+/// for `bee` and `keeper` and optional for `sign-in`, `client_secret`, allowed only for
 /// `sign-in`, and `webhook_secret`, optional for every role. A `sign-in` entry may also hold
-/// `client_id`, the App's OAuth client id, a non-empty string. `secret_store.key` is a key-store
+/// `client_id`, the App's OAuth client id, a non-empty string. The sign-in App acts only through
+/// user tokens: its `private_key` is stored only for its own hook configuration (#663), and
+/// nothing in `serve` reads it, since `serve` reads App keys by role, the bee's and the keeper's.
+/// `secret_store.key` is a key-store
 /// entry, a mapping of `store` (one of the [`KeyStore`] names), `service` and `account` (names
 /// key stores accept), all required; it is required itself unless [`SECRET_STORE_KEY_ENV`] gives
 /// the key, which then wins over it. The file's `secret_store`, its `key` entry included, is
@@ -380,17 +405,32 @@ struct Override {
 /// of a repository some project serves, compared ignoring ASCII case and kept as written; it
 /// defaults to the one served repository, and is required when there are several.
 ///
-/// A `providers` entry is a mapping of `kind`, `github` or `token`, and `session_limits`, a
-/// mapping of `idle` and `absolute`, each whole seconds above 0, the [`SessionLimits`] default
-/// for each one absent. A `github` entry also requires `admission`, a mapping of `organisations`
-/// and `logins` (non-empty lists of non-empty strings) and `role` (`write`, `maintain` or
-/// `admin`), at least one of the three. A `bootstrap_operators` entry is `github:<user id>`, a
+/// `installation.ownership` is a mapping of `changes`, `github` (the default) or `reviewed`,
+/// `bypass_by_owner`, a boolean allowed only under `changes: reviewed` and false there when
+/// absent, and `stated`, a mapping of `default_branch` and `settings_branch`, each a mapping of
+/// the required booleans `code_owner_review` and `dismiss_stale_approvals`. Absent or null, it
+/// records no policy. `installation.admin_window` is whole seconds above 0,
+/// [`DEFAULT_ADMIN_WINDOW`] (2 hours) when absent. Both are checked at load; the
+/// `AuthService` and the availability loader read `installation.admin_window`, and
+/// `installation.ownership` is not read yet.
+///
+/// A `providers` entry is a mapping of `kind`, `github`, `oidc` or `token`, and
+/// `session_limits`, a mapping of `idle` and `absolute`, each whole seconds above 0, the
+/// [`SessionLimits`] default for each one absent. A `github` entry also requires `admission`, a
+/// mapping of `organisations` and `logins` (non-empty lists of non-empty strings) and `role`
+/// (`write`, `maintain` or `admin`), at least one of the three. An `oidc` entry requires
+/// `issuer` (an `https` URL, or `http` on a loopback host, with no user info, query or
+/// fragment, kept as written), `client_id` (a non-empty string) and `admission.claims` (a
+/// non-empty mapping of claim names to non-empty lists of non-empty strings), and takes
+/// `client_secret` (a reference into the store of secrets) and `scopes` (a non-empty list of
+/// non-empty strings, asked for beside `openid`). A `bootstrap_operators` entry is `github:<user id>`, a
 /// positive decimal, `token:<name>`, a non-empty name, or `oidc:<issuer>#<subject>`, an `http` or
 /// `https` issuer and a non-empty subject split at the first `#`.
 ///
 /// [`WEBHOOK_ROLES`]: crate::WEBHOOK_ROLES
 /// [`webhook_path`]: crate::webhook_path
 /// [`SessionLimits`]: mintswarm_domain::auth::SessionLimits
+/// [`DEFAULT_ADMIN_WINDOW`]: mintswarm_domain::auth::DEFAULT_ADMIN_WINDOW
 /// [`DEFAULT_GITHUB_API`]: crate::DEFAULT_GITHUB_API
 /// [`DEFAULT_GITHUB_WEB`]: crate::DEFAULT_GITHUB_WEB
 /// [`DEFAULT_GIT_HOST`]: crate::DEFAULT_GIT_HOST
@@ -606,14 +646,15 @@ fn apps(value: &Value, path: &Path) -> Result<BTreeMap<AppRole, AppSettings>, Er
 fn app(value: &Value, path: &Path, role: AppRole) -> Result<AppSettings, Error> {
     let map = mapping(value, path)?;
     let signs_in = role == AppRole::SignIn;
-    if signs_in && map.contains_key("private_key") {
-        return Err(Error::schema(
-            &path.key("private_key"),
-            "is refused: the sign-in App holds no private key",
-        ));
-    }
     let keys: &[&str] = if signs_in {
-        &["slug", "id", "client_id", "client_secret", "webhook_secret"]
+        &[
+            "slug",
+            "id",
+            "private_key",
+            "client_id",
+            "client_secret",
+            "webhook_secret",
+        ]
     } else {
         &["slug", "id", "private_key", "webhook_secret"]
     };
@@ -627,7 +668,9 @@ fn app(value: &Value, path: &Path, role: AppRole) -> Result<AppSettings, Error> 
         .try_into()
         .expect("a positive i64 fits in u64");
     let private_key = if signs_in {
-        None
+        map.get("private_key")
+            .map(|value| secret_ref(value, &path.key("private_key")))
+            .transpose()?
     } else {
         Some(secret_ref(
             field(map, path, "private_key")?,

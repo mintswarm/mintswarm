@@ -6,12 +6,14 @@ import "google/api/annotations.proto";
 import "google/protobuf/timestamp.proto";
 import "mintswarm/control/v1/resources.proto";
 import "mintswarm/job/v1/job.proto";
+import "mintswarm/job/v1/permission.proto";
 import "mintswarm/watch/v1/github.proto";
 
-// The attention reads of the Control API (design #926, §10): what waits for
-// a person, read from the open interaction jobs in one snapshot of the
-// queue. Every call is unary and binds `GET`, and pages and errs as
-// `ObserveService` does.
+// The attention calls of the Control API (design #926, §8.1 and §10): what
+// waits for a person, read from the open interaction jobs in one snapshot of
+// the queue, and the writes that answer it. Every call is unary. The reads
+// bind `GET`, and page and err as `ObserveService` does; the writes bind
+// `POST` with `body: "*"`.
 //
 // An entry is an open interaction a person can answer now: a job that
 // something still blocks is not one, and a `capacity` job, which waits for a
@@ -23,11 +25,25 @@ import "mintswarm/watch/v1/github.proto";
 // `authorization`, with its GitHub link; a caller the plane cannot identify
 // sees the full list.
 //
+// The writes: `Respond` answers an item's question sets and sends a message,
+// `SaveDraft` keeps a person's unsent reply for an item, and
+// `AnswerPermission` answers a permission request with the item rule it
+// becomes. Each runs in one locked transaction of the job queue with its
+// action record. The caller is named by `session`, its console session's
+// UUID, recorded as `session:<uuid>`, and its client by the
+// `x-mintswarm-client` metadata: `Respond` and `AnswerPermission` need one of
+// `ui`, `console-mcp`, `cli`, `tracker` and `check_action`, and refuse any
+// other as `REQUEST_INVALID` naming `x-mintswarm-client`. A `request_id`, a
+// UUID, that the same `session` sends again for the same call and target
+// within 24 hours of the committed answer gets that answer and changes
+// nothing; it is answered before anything else is checked. A refused write
+// writes nothing. No write checks who its caller is yet.
+//
 // Errors: `NOT_FOUND` with `PROJECT_NOT_FOUND`, or `ITEM_NOT_FOUND` for an
 // issue with no full row in the tracker repository; `INVALID_ARGUMENT` with
 // `PAGE_SIZE_INVALID`, `PAGE_TOKEN_INVALID`, or `FILTER_INVALID` for an
 // unknown view; `UNAVAILABLE` with `DATABASE_UNAVAILABLE`; `INTERNAL` with
-// `DATABASE_FAILED`.
+// `DATABASE_FAILED`. Each write's own refusals are listed on it.
 service AttentionService {
   // Lists what waits for a person in a project: one row per work item, one
   // per pull request without a work item, and one per notice, blocking rows
@@ -43,6 +59,74 @@ service AttentionService {
   // its live runs, the default one marked.
   rpc GetItemAttention(GetItemAttentionRequest) returns (GetItemAttentionResponse) {
     option (google.api.http) = {get: "/v1/projects/{project}/items/{number}/attention"};
+  }
+
+  // Applies one person's reply to an item, or a message alone to a pull
+  // request: it settles each question set it names, writes its message for
+  // the run it is for, and removes what it sent from the sender's draft. The
+  // target is `projects/{project}/items/{number}`, or
+  // `projects/{project}/pulls/{owner}/{repo}/{number}`.
+  //
+  // Errors: a late set is `FAILED_PRECONDITION` with the first late set's
+  // reason (`ALREADY_RESOLVED`, `INTERACTION_WITHDRAWN`, `INTERACTION_HELD` or
+  // `NOT_ANSWERABLE`); `REPLY_INVALID` (`INVALID_ARGUMENT`) for faults;
+  // `RUN_ENDED` (`INVALID_ARGUMENT`) for a `run` that is no live run of the
+  // item; `ITEM_ENDED` (`FAILED_PRECONDITION`) for a message on an issue with
+  // no work item; `REQUEST_INVALID` (`INVALID_ARGUMENT`) for a malformed
+  // field. The first four carry a `RespondRefusalDetail` beside the
+  // `ErrorInfo`.
+  rpc Respond(RespondRequest) returns (RespondResponse) {
+    option (google.api.http) = {
+      post: "/v1/projects/{project}/items/{number}:respond"
+      body: "*"
+      additional_bindings {
+        post: "/v1/projects/{project}/pulls/{owner}/{repo}/{number}:respond"
+        body: "*"
+      }
+    };
+  }
+
+  // Stores the caller's draft for an item and answers it with its new
+  // `etag`. Without an `etag` it creates the draft, and is refused when one
+  // exists; with an `etag` it replaces the draft only when the `etag` is the
+  // revision the draft holds. The target is
+  // `projects/{project}/items/{number}`.
+  //
+  // Errors: `ITEM_ENDED` (`FAILED_PRECONDITION`) for an issue with no work
+  // item; `ETAG_STALE` (`ABORTED`) for an `etag` that is not the revision the
+  // draft holds, an `etag` when there is no draft, and no `etag` when there
+  // is one; `REQUEST_INVALID` (`INVALID_ARGUMENT`).
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc SaveDraft(SaveDraftRequest) returns (ItemDraft) {
+    option (google.api.http) = {
+      post: "/v1/projects/{project}/items/{number}/draft:save"
+      body: "*"
+    };
+  }
+
+  // Lists the drafts of `session` in a project, by issue number, each with
+  // its `etag`.
+  rpc ListDrafts(ListDraftsRequest) returns (ListDraftsResponse) {
+    option (google.api.http) = {get: "/v1/projects/{project}/drafts"};
+  }
+
+  // Answers a permission request: makes the item rule the answer becomes,
+  // ends the interaction with it, and ends every other open request of the
+  // same item and agent that the rule settles. The target is
+  // `projects/{project}/interactions/{interaction}`.
+  //
+  // Errors: `INTERACTION_NOT_FOUND` (`NOT_FOUND`) for an interaction that is
+  // not of the project, whatever its state; `STALE_SUBJECT` (`ABORTED`) for a
+  // `subject_sha256` other than the entry's; `FAILED_PRECONDITION` with
+  // `NOT_PERMISSION_REQUEST`, `NO_POLICY`, `UNKNOWN_AGENT`,
+  // `RAW_ALLOW_REFUSED`, `SIMILAR_NOT_OFFERED`, `NARROWING_REFUSED`,
+  // `ALREADY_RESOLVED`, `INTERACTION_WITHDRAWN`, `INTERACTION_HELD` or
+  // `NOT_ANSWERABLE`; `REQUEST_INVALID` (`INVALID_ARGUMENT`).
+  rpc AnswerPermission(AnswerPermissionRequest) returns (AnswerPermissionResponse) {
+    option (google.api.http) = {
+      post: "/v1/projects/{project}/interactions/{interaction}:answerPermission"
+      body: "*"
+    };
   }
 }
 
@@ -269,4 +353,246 @@ message PullEscalationDetail {
   string assignee = 2;
   // The head commit it was raised for, when it is keyed; empty otherwise.
   string head_sha = 3;
+}
+
+// One person's reply: answers to an item's question sets, a message, or both.
+message Reply {
+  // The entries, in the order they were written.
+  repeated ReplyEntry entries = 1;
+  // The message, when there is one; a blank message counts as none.
+  optional string message = 2;
+  // The live run the reply is for, a UUID; empty when the person names
+  // none. It is checked whatever the message: a run that is no live run of
+  // the item refuses the reply as `RUN_ENDED`.
+  string run = 3;
+}
+
+// One entry of a reply.
+message ReplyEntry {
+  // The set's rank among the item's question sets, from 1.
+  uint64 set = 1;
+  // What the entry says of its set.
+  oneof kind {
+    // The answer to one question.
+    ReplyAnswer answer = 2;
+    // `investigate`: the set's other outcome.
+    ReplyInvestigate investigate = 3;
+  }
+}
+
+// The answer to one question: the options named by label, and free text.
+// With no option the text is the answer; with options it is the notes.
+message ReplyAnswer {
+  // The question's id within the set.
+  string question = 1;
+  // The options' labels, as written.
+  repeated string labels = 2;
+  // The text, when there is any.
+  optional string text = 3;
+}
+
+// A set sent back as `investigate`.
+message ReplyInvestigate {
+  // The text, when there is any.
+  optional string text = 1;
+}
+
+// The request of `Respond`.
+message RespondRequest {
+  // The project id.
+  string project = 1;
+  // The issue number, or the pull request's number with `owner` and `repo`.
+  uint64 number = 2;
+  // The pull request's repository owner; empty for an issue.
+  string owner = 3;
+  // The pull request's repository name; empty for an issue.
+  string repo = 4;
+  // The caller's console session, a UUID.
+  string session = 5;
+  // The request id, a UUID.
+  string request_id = 6;
+  // The reply.
+  Reply reply = 7;
+}
+
+// How a reply ended a set.
+enum SetOutcome {
+  // Not set; never sent.
+  SET_OUTCOME_UNSPECIFIED = 0;
+  // Its questions were answered.
+  SET_OUTCOME_ANSWERED = 1;
+  // It was sent back as `investigate`.
+  SET_OUTCOME_INVESTIGATE = 2;
+}
+
+// Where an answer to a question came from.
+enum AnswerSource {
+  // Not set; never sent.
+  ANSWER_SOURCE_UNSPECIFIED = 0;
+  // The person chose it.
+  ANSWER_SOURCE_PERSON = 1;
+  // The person left the question out, and it takes the stage's
+  // recommendation.
+  ANSWER_SOURCE_RECOMMENDATION = 2;
+}
+
+// Where one question's answer came from.
+message QuestionSource {
+  // The question's id.
+  string question = 1;
+  // Where its answer came from.
+  AnswerSource source = 2;
+}
+
+// A set a reply ended.
+message RespondedSet {
+  // The set's reference, `s<n>`.
+  string reference = 1;
+  // How it ended.
+  SetOutcome outcome = 2;
+  // Each blocking question's source, in the set's order; empty for
+  // `investigate`.
+  repeated QuestionSource sources = 3;
+  // Whether no stage that could act on it lies ahead in its run.
+  bool no_stage_ahead = 4;
+  // The live run that holds the item while the set's run, live but yielded,
+  // waits for it, a UUID; empty otherwise.
+  string resumes_after = 5;
+}
+
+// The message a reply wrote.
+message RespondedMessage {
+  // Its id, a UUID.
+  string id = 1;
+  // The run it is for, a UUID; empty for none.
+  string run = 2;
+  // Whether no agent call lies ahead in its run, or it has no run.
+  bool no_stage_ahead = 3;
+}
+
+// What an accepted reply did.
+message RespondResponse {
+  // The sets it ended, by rank.
+  repeated RespondedSet sets = 1;
+  // The message it wrote; unset when it wrote none.
+  RespondedMessage message = 2;
+}
+
+// Why a reply was refused, carried beside the `ErrorInfo`. A refusal fills
+// one list, kept to its longest leading part whose encoded detail is within
+// 8,192 bytes; the first entry is always kept.
+message RespondRefusalDetail {
+  // The named sets that take no answer, by rank.
+  repeated LateReplySet late_sets = 1;
+  // The reply's faults.
+  repeated ReplyFaultDetail faults = 2;
+  // The item's live runs, first admitted first, for `RUN_ENDED`.
+  repeated AttentionRun live_runs = 3;
+}
+
+// A named set that a reply comes too late for.
+message LateReplySet {
+  // The set's reference, `s<n>`.
+  string reference = 1;
+  // Why it takes no answer: `ALREADY_RESOLVED`, `INTERACTION_WITHDRAWN`,
+  // `INTERACTION_HELD` or `NOT_ANSWERABLE`.
+  string reason = 2;
+  // Who ended it, when an identity did; empty otherwise.
+  string identity = 3;
+  // Their tracker login, when known; empty otherwise.
+  string login = 4;
+  // Where they answered, when known; empty otherwise.
+  string client = 5;
+  // When it ended; unset while it is open.
+  google.protobuf.Timestamp end_time = 6;
+  // Why it ended without an answer, when it did; empty otherwise.
+  string ending_reason = 7;
+}
+
+// One fault of a reply.
+message ReplyFaultDetail {
+  // The reference of the entry, set or question at fault, such as `s1/q1`;
+  // empty for the whole reply.
+  string reference = 1;
+  // The fault's stable name.
+  string name = 2;
+}
+
+// The request of `SaveDraft`.
+message SaveDraftRequest {
+  // The project id.
+  string project = 1;
+  // The item's issue number.
+  uint64 number = 2;
+  // The caller's console session, a UUID.
+  string session = 3;
+  // The request id, a UUID.
+  string request_id = 4;
+  // The etag of the draft it replaces; empty to create one.
+  string etag = 5;
+  // The unsent reply.
+  Reply reply = 6;
+}
+
+// A person's unsent reply for one work item.
+message ItemDraft {
+  // The item's issue number.
+  uint64 number = 1;
+  // The unsent reply.
+  Reply reply = 2;
+  // The revision the draft holds, opaque; a save gives a new one.
+  string etag = 3;
+  // When it was last saved.
+  google.protobuf.Timestamp update_time = 4;
+}
+
+// The request of `ListDrafts`.
+message ListDraftsRequest {
+  // The project id.
+  string project = 1;
+  // The console session whose drafts are listed, a UUID.
+  string session = 2;
+  // The page size; 0 for the default.
+  int32 page_size = 3;
+  // The previous page's `next_page_token`; empty for the first page.
+  string page_token = 4;
+}
+
+// One page of a session's drafts.
+message ListDraftsResponse {
+  // The drafts, by issue number.
+  repeated ItemDraft drafts = 1;
+  // The token of the next page; empty on the last page.
+  string next_page_token = 2;
+}
+
+// The request of `AnswerPermission`.
+message AnswerPermissionRequest {
+  // The project id.
+  string project = 1;
+  // The permission request's interaction id, a UUID.
+  string interaction = 2;
+  // The `subject_sha256` of the entry the person was shown.
+  string subject_sha256 = 3;
+  // The caller's console session, a UUID.
+  string session = 4;
+  // The request id, a UUID.
+  string request_id = 5;
+  // The decision.
+  mintswarm.job.v1.PermissionDecision decision = 6;
+  // The message for the agent; only with a reject.
+  optional string message = 7;
+  // The prefix's words, the suggestion or a narrowing of it; only with an
+  // allow similar, and required with one.
+  repeated string prefix = 8;
+}
+
+// What an accepted permission answer did.
+message AnswerPermissionResponse {
+  // The new item rule's id, a UUID.
+  string rule_id = 1;
+  // The answer, with the item rule it became.
+  mintswarm.job.v1.PermissionAnswer answer = 2;
+  // The other open requests the rule settled and ended, oldest first.
+  repeated string ended = 3;
 }

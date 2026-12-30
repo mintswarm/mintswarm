@@ -56,29 +56,41 @@ pub(super) const ACTIVE_FRAMES: &str = "SELECT f.call_path, f.position \
      FROM mintswarm.run_frames f WHERE f.run_id = $1::uuid AND f.status = 'active' \
      ORDER BY f.frame_id";
 
-/// The draft of identity `$3` for issue `$2` of project `$1`; no row when there is none.
-pub(super) const DRAFT: &str = "SELECT d.reply::text FROM mintswarm.item_drafts d \
+/// The draft of identity `$3` for issue `$2` of project `$1`: its reply and the revision it
+/// holds; no row when there is none.
+pub(super) const DRAFT: &str = "SELECT d.reply::text, d.revision FROM mintswarm.item_drafts d \
      WHERE d.project_id = $1::text AND d.issue = $2::bigint AND d.identity = $3::text";
 
-/// Saves `$4` as the draft of identity `$3` for issue `$2` of project `$1` at the kept clock, in
-/// place of any earlier one.
+/// Saves `$4` as the draft of identity `$3` for issue `$2` of project `$1` at the kept clock,
+/// holding the revision `$5`, in place of any earlier one; gives the time it was saved.
 pub(super) const SAVE_DRAFT: &str = concat!(
-    "INSERT INTO mintswarm.item_drafts (project_id, issue, identity, reply, updated_at) \
+    "INSERT INTO mintswarm.item_drafts (project_id, issue, identity, reply, updated_at, revision) \
      VALUES ($1::text, $2::bigint, $3::text, $4::text::jsonb, ",
     clock!(),
-    ") ON CONFLICT (project_id, issue, identity) \
-     DO UPDATE SET reply = EXCLUDED.reply, updated_at = EXCLUDED.updated_at"
+    ", $5::uuid) ON CONFLICT (project_id, issue, identity) \
+     DO UPDATE SET reply = EXCLUDED.reply, updated_at = EXCLUDED.updated_at, \
+     revision = EXCLUDED.revision \
+     RETURNING updated_at"
 );
+
+/// The highest draft revision the plane has issued; NULL before the first.
+pub(super) const DRAFT_REVISION: &str = "SELECT r.latest FROM mintswarm.item_draft_revision r";
+
+/// Raises the highest issued draft revision to `$1`, never lowering it: no row when `$1` is not
+/// above it.
+pub(super) const RAISE_DRAFT_REVISION: &str = "UPDATE mintswarm.item_draft_revision \
+     SET latest = $1::uuid WHERE latest IS NULL OR latest < $1::uuid RETURNING latest";
 
 /// Deletes the draft of identity `$3` for issue `$2` of project `$1`.
 pub(super) const DELETE_DRAFT: &str = "DELETE FROM mintswarm.item_drafts \
      WHERE project_id = $1::text AND issue = $2::bigint AND identity = $3::text";
 
-/// The drafts of identity `$2` in project `$1`, by issue: each one's issue, reply and the time it
-/// was last saved.
-pub(super) const DRAFTS_OF: &str = "SELECT d.issue, d.reply::text, d.updated_at \
+/// The drafts of identity `$2` in project `$1` for issues after `$3`, by issue, at most `$4` of
+/// them, every one when `$4` is NULL: each one's issue, reply, the time it was last saved and the
+/// revision it holds.
+pub(super) const DRAFTS_OF: &str = "SELECT d.issue, d.reply::text, d.updated_at, d.revision \
      FROM mintswarm.item_drafts d WHERE d.project_id = $1::text AND d.identity = $2::text \
-     ORDER BY d.issue";
+     AND d.issue > $3::bigint ORDER BY d.issue LIMIT $4::bigint";
 
 /// The newest message's id; no row when there is none.
 pub(super) const NEWEST_MESSAGE: &str =
@@ -108,6 +120,8 @@ pub(super) const ALL: &[&str] = &[
     ACTIVE_FRAMES,
     DRAFT,
     SAVE_DRAFT,
+    DRAFT_REVISION,
+    RAISE_DRAFT_REVISION,
     DELETE_DRAFT,
     DRAFTS_OF,
     NEWEST_MESSAGE,
@@ -121,7 +135,7 @@ mod tests {
     #[test]
     fn every_stamp_is_the_kept_clock() {
         assert!(
-            SAVE_DRAFT.contains(concat!("$4::text::jsonb, ", clock!(), ")")),
+            SAVE_DRAFT.contains(concat!("$4::text::jsonb, ", clock!(), ", $5::uuid)")),
             "{SAVE_DRAFT}"
         );
         assert!(
@@ -161,6 +175,7 @@ mod tests {
                 "work_item_owner ",
                 "run_frames ",
                 "item_drafts ",
+                "item_draft_revision ",
                 "steer_messages ",
             ] {
                 for (at, _) in text.match_indices(table) {

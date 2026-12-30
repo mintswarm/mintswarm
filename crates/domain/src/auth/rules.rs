@@ -9,7 +9,10 @@
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use super::{AdminPurpose, HostConfirmation, LoginToken, PreSession, Session};
+use super::{
+    AdminPurpose, AdminScope, AdminWindowOpener, AdminWindowState, HostConfirmation, LoginToken,
+    PreSession, Session,
+};
 
 /// How long a session may stay unused by default: 24 hours.
 pub const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -133,25 +136,73 @@ impl Session {
         Ok(())
     }
 
-    /// Whether the admin window is open at `now` for `purpose`: `admin_window_at` is set and no
-    /// more than `length` ago, inclusive at exactly `length`.
+    /// The session's admin window.
+    #[must_use]
+    pub fn admin_window(&self) -> AdminWindowState {
+        AdminWindowState {
+            at: self.admin_window_at,
+            purpose: self.admin_purpose.clone(),
+            opener: self.admin_window_opener,
+        }
+    }
+
+    /// Whether the admin window holds an action of `purpose` under `scope` at `now`; see
+    /// [`AdminWindowState::holds`].
     ///
-    /// A window with no `admin_purpose`, opened by a fresh sign-in, is open for every purpose;
-    /// a window a host confirmation opened is open only for its own purpose. W9 fixes the
-    /// purpose values.
+    /// A window a GitHub fresh sign-in opened holds the endpoint table's admin rows
+    /// ([`AdminScope::GitHub`]); a window an OIDC fresh sign-in or a host confirmation opened
+    /// holds only plane administration actions ([`AdminScope::Plane`]).
     #[must_use]
     pub fn admin_window_open(
         &self,
         now: SystemTime,
         length: Duration,
         purpose: &AdminPurpose,
+        scope: AdminScope,
     ) -> bool {
-        self.admin_window_at
-            .is_some_and(|at| elapsed(at, now) <= length)
+        self.admin_window().holds(now, length, purpose, scope)
+    }
+}
+
+impl AdminWindowState {
+    /// Whether the window is open at `now`: `at` is set and no more than `length` ago,
+    /// inclusive at exactly `length`.
+    #[must_use]
+    pub fn is_open(&self, now: SystemTime, length: Duration) -> bool {
+        self.at.is_some_and(|at| elapsed(at, now) <= length)
+    }
+
+    /// When the window closes: `at` plus `length`, or `at` itself when that cannot be
+    /// represented; `None` while it was never opened.
+    #[must_use]
+    pub fn closes_at(&self, length: Duration) -> Option<SystemTime> {
+        self.at.map(|at| at.checked_add(length).unwrap_or(at))
+    }
+
+    /// The window test: whether the window holds an action of `purpose` under `scope` at
+    /// `now`.
+    ///
+    /// The window must be open (see [`Self::is_open`]) and hold the purpose: a window with no
+    /// purpose holds every purpose, and one with a purpose holds only that one. Under
+    /// [`AdminScope::GitHub`] it must also have been opened by
+    /// [`AdminWindowOpener::GithubFreshSignIn`].
+    #[must_use]
+    pub fn holds(
+        &self,
+        now: SystemTime,
+        length: Duration,
+        purpose: &AdminPurpose,
+        scope: AdminScope,
+    ) -> bool {
+        self.is_open(now, length)
             && self
-                .admin_purpose
+                .purpose
                 .as_ref()
                 .is_none_or(|confirmed| confirmed == purpose)
+            && match scope {
+                AdminScope::GitHub => self.opener == Some(AdminWindowOpener::GithubFreshSignIn),
+                AdminScope::Plane => true,
+            }
     }
 }
 

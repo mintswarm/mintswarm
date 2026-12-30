@@ -9,6 +9,13 @@
 //!   by the stored `return_to`, never a value from the callback, clearing the pre-session cookie
 //!   and setting the session cookie. A `purpose=link` flow's callback links the signed-in
 //!   identity and sets no session cookie: it only clears the pre-session cookie.
+//! - `GET /auth/oidc/start?return_to=&provider=` starts an oidc provider's browser sign-in: `302`
+//!   to the issuer's authorise URL, setting the pre-session cookie. It takes only the `login`
+//!   purpose.
+//! - `GET /auth/oidc/callback` completes the issuer's redirect as `/auth/github/callback` completes
+//!   GitHub's: the same pre-session cookie check, which both callbacks share, then the session
+//!   cookie and a `302` to the stored `return_to`. A pre-session sent to the callback of another
+//!   kind's route, or one a loopback login holds, is refused and stays unused.
 //! - `POST /auth/github/device/poll` polls the web device fallback: `{"state":"pending",…}` with
 //!   the user code, or `{"state":"signed_in"}`, setting the session cookie.
 //! - `POST /auth/logout` revokes the session cookie's session and clears the cookie.
@@ -16,9 +23,9 @@
 //! The two POSTs need the CSRF header ([`CSRF_HEADER`]) and answer credentialed CORS for the
 //! public origin's own origin and each `--api-origin`, compared as [`AllowedOrigin`]s; a request
 //! with another `Origin` is `403` `ORIGIN_NOT_ALLOWED`, and one without `Origin` is judged by the
-//! CSRF header alone. Every cookie is `HttpOnly`, `Secure` and `SameSite=Lax`: the session
-//! cookie on `Path=/` with a `Max-Age` to the session's absolute expiry, the pre-session cookie
-//! on `Path=/auth/` for 600 seconds, and a cleared cookie with `Max-Age=0`. A cookie sent more
+//! CSRF header alone. Every cookie is `HttpOnly`, `Secure`, `SameSite=Lax` and on `Path=/`: the
+//! session cookie with a `Max-Age` to the session's absolute expiry, the pre-session cookie for
+//! 600 seconds, and a cleared cookie with `Max-Age=0`. A cookie sent more
 //! than once counts as absent. A refusal is a JSON `google.rpc.Status` with the HTTP status of
 //! its code; until the API services resolve, every route answers `503`. No body carries a
 //! session token.
@@ -49,6 +56,10 @@ use tonic::Code;
 pub const START_PATH: &str = "/auth/github/start";
 /// The callback route.
 pub const CALLBACK_PATH: &str = mintswarm_core::auth_service::web::CALLBACK_PATH;
+/// The oidc start route.
+pub const OIDC_START_PATH: &str = "/auth/oidc/start";
+/// The oidc callback route.
+pub const OIDC_CALLBACK_PATH: &str = mintswarm_core::auth_service::web::OIDC_CALLBACK_PATH;
 /// The web device fallback's poll route.
 pub const DEVICE_POLL_PATH: &str = "/auth/github/device/poll";
 /// The logout route.
@@ -130,6 +141,8 @@ pub fn router(edge: Edge) -> Router {
     Router::new()
         .route(START_PATH, get(start))
         .route(CALLBACK_PATH, get(callback))
+        .route(OIDC_START_PATH, get(start_oidc))
+        .route(OIDC_CALLBACK_PATH, get(oidc_callback))
         .route(DEVICE_POLL_PATH, post(device_poll).options(preflight))
         .route(LOGOUT_PATH, post(logout).options(preflight))
         .with_state(edge)
@@ -156,6 +169,24 @@ async fn start(
     query: Result<Query<StartQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
+    started(&edge, query, &headers, false).await
+}
+
+async fn start_oidc(
+    State(edge): State<Edge>,
+    query: Result<Query<StartQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    started(&edge, query, &headers, true).await
+}
+
+/// Starts a browser flow, through an oidc provider when `oidc` holds and a github one otherwise.
+async fn started(
+    edge: &Edge,
+    query: Result<Query<StartQuery>, QueryRejection>,
+    headers: &HeaderMap,
+    oidc: bool,
+) -> Response {
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejected) => return refusal(&query_refused(&rejected)),
@@ -164,14 +195,17 @@ async fn start(
         Ok(web) => web,
         Err(refused) => return refusal(&refused),
     };
-    let started = web
-        .start(StartRequest {
-            return_to: query.return_to.as_deref(),
-            provider: query.provider.as_deref(),
-            purpose: query.purpose.as_deref(),
-            session: only_cookie(&headers, edge.names.session),
-        })
-        .await;
+    let request = StartRequest {
+        return_to: query.return_to.as_deref(),
+        provider: query.provider.as_deref(),
+        purpose: query.purpose.as_deref(),
+        session: only_cookie(headers, edge.names.session),
+    };
+    let started = if oidc {
+        web.start_oidc(request).await
+    } else {
+        web.start(request).await
+    };
     match started {
         Ok(started) => {
             let mut response = match redirect(&started.location) {
@@ -223,7 +257,41 @@ async fn callback(
                 Ok(response) => response,
                 Err(refused) => return refusal(&refused),
             };
-            set_cookie(&mut response, &cleared(edge.names.pre_session, "/auth/"));
+            set_cookie(&mut response, &cleared(edge.names.pre_session));
+            response
+        }
+        Err(refused) => refusal(&refused),
+    }
+}
+
+async fn oidc_callback(
+    State(edge): State<Edge>,
+    query: Result<Query<CallbackQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejected) => return refusal(&query_refused(&rejected)),
+    };
+    let web = match edge.web() {
+        Ok(web) => web,
+        Err(refused) => return refusal(&refused),
+    };
+    let signed = web
+        .oidc_callback(CallbackRequest {
+            pre_session: only_cookie(&headers, edge.names.pre_session),
+            state: query.state.as_deref(),
+            code: query.code.as_deref(),
+            error: query.error.as_deref(),
+        })
+        .await;
+    match signed {
+        Ok(signed) => {
+            let mut response = match redirect(&signed.location) {
+                Ok(response) => response,
+                Err(refused) => return refusal(&refused),
+            };
+            signed_in(&mut response, &edge.names, &signed);
             response
         }
         Err(refused) => refusal(&refused),
@@ -280,7 +348,7 @@ async fn logout(State(edge): State<Edge>, headers: HeaderMap) -> Response {
     let response = match web.logout(only_cookie(&headers, edge.names.session)).await {
         Ok(()) => {
             let mut response = json(StatusCode::OK, &serde_json::json!({}));
-            set_cookie(&mut response, &cleared(edge.names.session, "/"));
+            set_cookie(&mut response, &cleared(edge.names.session));
             response
         }
         Err(refused) => refusal(&refused),
@@ -377,7 +445,7 @@ fn query_refused(rejected: &QueryRejection) -> WebRefusal {
 
 /// Sets the session cookie of `signed` and clears the pre-session cookie on `response`.
 fn signed_in(response: &mut Response, names: &CookieNames, signed: &SignedIn) {
-    set_cookie(response, &cleared(names.pre_session, "/auth/"));
+    set_cookie(response, &cleared(names.pre_session));
     set_cookie(
         response,
         &session_cookie(names.session, signed.session.expose(), signed.lifetime),
@@ -396,7 +464,7 @@ const ATTRIBUTES: &str = "HttpOnly; Secure; SameSite=Lax";
 
 /// The pre-session cookie `name` holding `value`.
 fn pre_session_cookie(name: &str, value: &str) -> String {
-    format!("{name}={value}; Path=/auth/; Max-Age={PRE_SESSION_MAX_AGE}; {ATTRIBUTES}")
+    format!("{name}={value}; Path=/; Max-Age={PRE_SESSION_MAX_AGE}; {ATTRIBUTES}")
 }
 
 /// The session cookie `name` holding `value` for `lifetime`.
@@ -407,9 +475,9 @@ fn session_cookie(name: &str, value: &str, lifetime: Duration) -> String {
     )
 }
 
-/// The cookie `name` on `path`, cleared.
-fn cleared(name: &str, path: &str) -> String {
-    format!("{name}=; Path={path}; Max-Age=0; {ATTRIBUTES}")
+/// The cookie `name` on `/`, cleared.
+fn cleared(name: &str) -> String {
+    format!("{name}=; Path=/; Max-Age=0; {ATTRIBUTES}")
 }
 
 /// `body` as JSON with `status`.

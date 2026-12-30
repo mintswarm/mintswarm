@@ -6,21 +6,27 @@
 //!   `client_kind` of `web` or unspecified and an unknown provider with `INVALID_ARGUMENT`, and
 //!   otherwise delegates to the provider; a github provider starts its device flow, and answers
 //!   `FAILED_PRECONDITION` when the sign-in App's own settings refuse it, naming the setting, and
-//!   `UNAVAILABLE` when GitHub cannot be reached. `PollDeviceLogin` finds the github device login
-//!   of its handle and polls GitHub at most once: `NOT_FOUND` for an unknown, expired or spent
+//!   `UNAVAILABLE` when GitHub cannot be reached. An oidc provider starts the device grant when
+//!   its issuer's metadata offers it, and otherwise answers a `redirect` to the client's
+//!   `loopback_redirect_uri`, `INVALID_ARGUMENT` when that is missing or not
+//!   `http://127.0.0.1:<port>/<path>`. `PollDeviceLogin` finds the device login of its handle
+//!   and polls its provider's issuer at most once: `NOT_FOUND` for an unknown, expired or spent
 //!   handle, `pending` while the flow is pending, `PERMISSION_DENIED` when the person declines or
-//!   admission refuses, `FAILED_PRECONDITION` for the App's own settings, `UNAVAILABLE` when
-//!   GitHub fails, after a grant with a new login needed, and otherwise the session, opened in
-//!   the transaction that deletes the device login. A device login of the `web` client kind,
+//!   admission or the claim rule refuses, `UNAUTHENTICATED` for an ID token the checks refuse,
+//!   `FAILED_PRECONDITION` for the provider's own settings, `UNAVAILABLE` when the issuer fails,
+//!   after a grant with a new login needed, and otherwise the session, opened in the transaction
+//!   that deletes the device login. A device login of the `web` client kind,
 //!   which the HTTP edge's web device fallback starts, is `NOT_FOUND` here: only the edge's poll
 //!   route completes one. So is a device login paired with a pre-session, a device-flow link's,
 //!   before any GitHub call: a link handle never opens a session. `CompleteLogin` refuses a bad client kind, an unknown
 //!   provider and the wrong credentials case with `INVALID_ARGUMENT`; refused credentials are
-//!   `UNAUTHENTICATED` and a refused login `PERMISSION_DENIED`. It then finds or creates the
+//!   `UNAUTHENTICATED` and a refused login `PERMISSION_DENIED`; an oidc provider takes the
+//!   loopback redirect's `code` and `state`. It then finds or creates the
 //!   login binding and its identity, refuses a disabled identity with `PERMISSION_DENIED`, mints
 //!   a session token of 256 random bits, stores only its SHA-256, and returns it once as a
 //!   `Secret` with the session's limits. The absolute expiry is capped by the credential's own
-//!   expiry, a static login token's.
+//!   expiry, a static login token's. An oidc login's subject is `<iss>#<sub>`, and its session
+//!   carries no GitHub facts and writes no GitHub link.
 //! - **With a session.** `GetSession`, `ListSessions`, `RevokeSession` and `Logout` call
 //!   [`SessionCheck::authenticate`] first. `ListSessions` lists the caller identity's sessions
 //!   that are still valid, newest first, with `current` on the caller's own. `RevokeSession` is
@@ -56,6 +62,15 @@
 //!     none, and never a token.
 //!   - `Unlink` deletes the caller's link and its SecretStore entry in one transaction, then
 //!     revokes the grant at best effort; a plane that serves no links is `FAILED_PRECONDITION`.
+//! - **Administration.** `BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn`,
+//!   `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners` are not built yet: each answers
+//!   `UNIMPLEMENTED` at once, with no session check. `GetSession` and `ListSessions` report each
+//!   session's admin window from the domain's window state, with the service's window length
+//!   ([`AuthServiceImpl::with_admin_window`]): open at the time of the read, with its purpose
+//!   (unspecified for every purpose) and its closing time, `admin_window_at` plus the length;
+//!   closed, with no purpose and no closing time, otherwise. A window whose stored purpose names
+//!   no `ActionKind`, or names `ACTION_KIND_UNSPECIFIED`, holds no action under the window test,
+//!   so it is reported closed.
 //! - **Refresh and the broken-link transition.** [`AuthServiceImpl::user_token`] gives an
 //!   interactive caller's user token, refreshing it on demand under the link's row lock when it
 //!   is within [`REFRESH_MARGIN`] of its expiry, once across replicas, and re-checking the
@@ -66,7 +81,9 @@
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
 //! login provider in `auth_service/providers.rs`, the github login provider in
-//! `auth_service/github.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
+//! `auth_service/github.rs`, the oidc login provider and its issuer client in
+//! `auth_service/oidc.rs` and `auth_service/oidc/issuer.rs`, the device-login bookkeeping both
+//! share in `auth_service/device.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
 //! and the broken-link transition in `auth_service/link_refresh.rs`, the RepoRole cache in
 //! `auth_service/repo_roles.rs`, the membership hook, which ends the sessions an organisation
 //! admitted on a removal and drops RepoRole entries, in `auth_service/membership.rs`
@@ -74,36 +91,42 @@
 //! ([`web::WebSignIn`]).
 
 mod check;
+mod device;
 mod github;
 mod link_refresh;
 mod links;
 mod membership;
+mod oidc;
 mod providers;
 pub mod repo_roles;
 pub mod web;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Pool;
 use mintswarm_config::ProviderSettings;
 use mintswarm_domain::auth::{
-    ClientKindName, GitHubSessionFacts, Identity, LoginBinding, PreSessionPurpose, Session,
-    TokenHash, absolute_expiry,
+    ClientKindName, DEFAULT_ADMIN_WINDOW, GitHubSessionFacts, Identity, LoginBinding,
+    PreSessionPurpose, Session, TokenHash, absolute_expiry,
 };
 use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProviderId, SessionId};
 use mintswarm_github::UserTokens;
 use mintswarm_proto::auth::v1::auth_service_server::AuthService;
 use mintswarm_proto::auth::v1::{
-    BeginLinkRequest, BeginLinkResponse, BeginLoginRequest, BeginLoginResponse, ClientKind,
-    CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
-    DeviceChallenge, DevicePending, GetLinkRequest, GetLinkResponse, GetSessionRequest,
-    GetSessionResponse, ListProvidersRequest, ListProvidersResponse, ListSessionsRequest,
-    ListSessionsResponse, LogoutRequest, LogoutResponse, PollDeviceLinkRequest,
-    PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse, RevokeSessionRequest,
+    AcceptOwnersRequest, AcceptOwnersResponse, ActionKind, AdminWindow, BeginFreshSignInRequest,
+    BeginFreshSignInResponse, BeginHostConfirmRequest, BeginHostConfirmResponse, BeginLinkRequest,
+    BeginLinkResponse, BeginLoginRequest, BeginLoginResponse, ClientKind,
+    CompleteFreshSignInRequest, CompleteFreshSignInResponse, CompleteLinkRequest,
+    CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse, DeviceChallenge,
+    DevicePending, GetAcceptedStateRequest, GetAcceptedStateResponse, GetLinkRequest,
+    GetLinkResponse, GetSessionRequest, GetSessionResponse, ListProvidersRequest,
+    ListProvidersResponse, ListSessionsRequest, ListSessionsResponse, LogoutRequest,
+    LogoutResponse, PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest,
+    PollDeviceLoginResponse, PollFreshSignInRequest, PollFreshSignInResponse, RevokeSessionRequest,
     RevokeSessionResponse, SessionGrant, UnlinkRequest, UnlinkResponse, begin_link_response,
     poll_device_link_response, poll_device_login_response,
 };
@@ -114,13 +137,18 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
+pub use device::DevicePollError;
 pub use github::{
-    AdmittedLogin, DevicePollError, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin,
-    GitHubProvider, GrantedLogin, GrantedPoll,
+    AdmittedLogin, DevicePollOutcome, DeviceStarted, DeviceTokens, GitHubLogin, GitHubProvider,
+    GrantedLogin, GrantedPoll,
 };
 pub use link_refresh::{REFRESH_MARGIN, mark_link_broken};
 pub use links::GitHubLinks;
 pub use membership::{MembershipChanges, MembershipEffects};
+pub use oidc::{
+    ClientSecret, DeviceAnswer, DeviceGrant, Issuer, IssuerHttp, IssuerHttpError, Metadata,
+    OidcLogin, OidcPoll, OidcProvider, loopback_uri,
+};
 pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
 use repo_roles::RepoRoleCache;
 
@@ -141,6 +169,7 @@ pub struct AuthServiceImpl {
     random: SystemRandom,
     links: Option<Arc<GitHubLinks>>,
     roles: Option<RepoRoleCache>,
+    admin_window: Duration,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -176,11 +205,37 @@ impl AuthServiceImpl {
         github: Option<GitHubLogin>,
         clock: Clock,
     ) -> Self {
+        Self::build(pool, settings, github, None, clock)
+    }
+
+    /// The service over `pool`, serving the providers of `settings` as [`Self::serving`] does,
+    /// and the oidc ones too, reaching their issuers through `oidc`. An oidc provider that names
+    /// a `client_secret` is served only when `oidc` holds its secret.
+    pub fn serving_oidc(
+        pool: Pool,
+        settings: &BTreeMap<ProviderId, ProviderSettings>,
+        github: Option<GitHubLogin>,
+        oidc: OidcLogin,
+        clock: Clock,
+    ) -> Self {
+        Self::build(pool, settings, github, Some(&oidc), clock)
+    }
+
+    /// The service over `pool`, serving the providers of `settings` that `github` and `oidc`
+    /// let it serve.
+    fn build(
+        pool: Pool,
+        settings: &BTreeMap<ProviderId, ProviderSettings>,
+        github: Option<GitHubLogin>,
+        oidc: Option<&OidcLogin>,
+        clock: Clock,
+    ) -> Self {
         let providers = Arc::new(LoginProviders::new(
             settings,
             &pool,
             &clock,
             github.as_ref(),
+            oidc,
         ));
         Self {
             check: SessionCheck::new(pool.clone(), providers.clone(), clock.clone()),
@@ -190,6 +245,7 @@ impl AuthServiceImpl {
             random: SystemRandom::new(),
             links: None,
             roles: github.map(|github| github.roles),
+            admin_window: DEFAULT_ADMIN_WINDOW,
         }
     }
 
@@ -199,6 +255,20 @@ impl AuthServiceImpl {
     pub fn with_links(mut self, links: GitHubLinks) -> Self {
         self.links = Some(Arc::new(links));
         self
+    }
+
+    /// The service with an admin window of `length`, `installation.admin_window`, in place of
+    /// [`DEFAULT_ADMIN_WINDOW`]; `GetSession`, `ListSessions` and the availability loader read
+    /// it.
+    #[must_use]
+    pub fn with_admin_window(mut self, length: Duration) -> Self {
+        self.admin_window = length;
+        self
+    }
+
+    /// How long an admin window stays open.
+    pub fn admin_window(&self) -> Duration {
+        self.admin_window
     }
 
     /// The session check the service's guarded RPCs call, for other services to share.
@@ -365,6 +435,7 @@ impl AuthServiceImpl {
                 login_fresh_at: interactive.then_some(now),
                 admin_window_at: None,
                 admin_purpose: None,
+                admin_window_opener: None,
                 admitted_at: Some(now),
                 interactive,
                 github: github.clone(),
@@ -522,7 +593,21 @@ fn login_refused(error: &AuthError) -> Status {
         AuthError::Refused(_) => Status::permission_denied("the login provider refuses the login"),
         AuthError::Unavailable(_) => Status::unavailable("the login provider is unavailable"),
         AuthError::Misconfigured(message) => Status::failed_precondition(message.clone()),
+        AuthError::BadRequest(message) => Status::invalid_argument(message.clone()),
     }
+}
+
+/// Whether `stored` and `given` are the same, in time that does not depend on where they
+/// differ: both are hashed with SHA-256, and the XOR of the two digests is folded.
+fn same(stored: &str, given: &str) -> bool {
+    use sha2::Digest as _;
+    let stored = sha2::Sha256::digest(stored.as_bytes());
+    let given = sha2::Sha256::digest(given.as_bytes());
+    stored
+        .iter()
+        .zip(given.iter())
+        .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 /// The status of a device-flow poll's failure. An `UNAVAILABLE` after GitHub granted says that
@@ -534,8 +619,14 @@ fn poll_refused(error: &AuthError) -> Status {
     }
 }
 
-/// `session` as its owner sees it, `current` when it is the caller's own.
-fn proto_session(session: &Session, current: bool) -> mintswarm_proto::auth::v1::Session {
+/// `session` as its owner sees it at `now`, `current` when it is the caller's own, with its
+/// admin window of `length` as the module docs say.
+fn proto_session(
+    session: &Session,
+    current: bool,
+    length: Duration,
+    now: SystemTime,
+) -> mintswarm_proto::auth::v1::Session {
     mintswarm_proto::auth::v1::Session {
         id: session.id.0.clone(),
         provider: session.provider.0.clone(),
@@ -548,7 +639,38 @@ fn proto_session(session: &Session, current: bool) -> mintswarm_proto::auth::v1:
         idle_limit: Some(proto_duration(session.idle_limit)),
         interactive: session.interactive,
         current,
+        admin_window: Some(proto_admin_window(session, length, now)),
     }
+}
+
+/// `session`'s admin window of `length` at `now`: open with its purpose and closing time while
+/// the window is open and its purpose is every purpose or an `ActionKind` other than
+/// unspecified, and closed otherwise.
+fn proto_admin_window(session: &Session, length: Duration, now: SystemTime) -> AdminWindow {
+    let state = session.admin_window();
+    let purpose = match &state.purpose {
+        None => Some(ActionKind::Unspecified),
+        Some(purpose) => {
+            ActionKind::from_str_name(&purpose.0).filter(|kind| *kind != ActionKind::Unspecified)
+        }
+    };
+    match (purpose, state.closes_at(length)) {
+        (Some(purpose), Some(closes_at)) if state.is_open(now, length) => AdminWindow {
+            open: true,
+            purpose: purpose as i32,
+            closes_at: Some(prost_types::Timestamp::from(closes_at)),
+        },
+        _ => AdminWindow {
+            open: false,
+            purpose: ActionKind::Unspecified as i32,
+            closes_at: None,
+        },
+    }
+}
+
+/// The `UNIMPLEMENTED` status of an administration RPC that is not built yet.
+fn not_built(rpc: &str) -> Status {
+    Status::unimplemented(format!("{rpc} is not built yet"))
 }
 
 /// The `FAILED_PRECONDITION` status of a link RPC on a plane that serves no links.
@@ -611,28 +733,48 @@ impl AuthService for AuthServiceImpl {
         if stored.client_kind.0 == ClientKind::Web.as_str_name() || paired.is_some() {
             return Err(device_not_found());
         }
-        let Some(provider @ ServedProvider::GitHub(github)) = self.providers.get(&stored.provider)
-        else {
-            return Err(device_not_found());
+        let pending = || {
+            Ok(Response::new(PollDeviceLoginResponse {
+                result: Some(poll_device_login_response::Result::Pending(
+                    DevicePending {},
+                )),
+            }))
         };
-        let (admitted, tokens, handle_hash) = match github.poll(&stored, &handle).await {
-            Ok(DevicePollOutcome::Pending) => {
-                return Ok(Response::new(PollDeviceLoginResponse {
-                    result: Some(poll_device_login_response::Result::Pending(
-                        DevicePending {},
-                    )),
-                }));
-            }
-            Ok(DevicePollOutcome::Granted(granted)) => {
-                let GrantedPoll {
-                    admitted,
-                    tokens,
+        let refused = |error: DevicePollError| match error {
+            DevicePollError::NotFound => device_not_found(),
+            DevicePollError::Login(error) => poll_refused(&error),
+        };
+        let provider = self
+            .providers
+            .get(&stored.provider)
+            .ok_or_else(device_not_found)?;
+        let (subject, facts, tokens, handle_hash) = match provider {
+            ServedProvider::GitHub(github) => match github.poll(&stored, &handle).await {
+                Ok(DevicePollOutcome::Pending) => return pending(),
+                Ok(DevicePollOutcome::Granted(granted)) => {
+                    let GrantedPoll {
+                        admitted,
+                        tokens,
+                        handle_hash,
+                    } = *granted;
+                    (
+                        admitted.subject,
+                        Some(admitted.facts),
+                        Some(tokens),
+                        handle_hash,
+                    )
+                }
+                Err(error) => return Err(refused(error)),
+            },
+            ServedProvider::Oidc(oidc) => match oidc.poll(&stored, &handle).await {
+                Ok(OidcPoll::Pending) => return pending(),
+                Ok(OidcPoll::Granted {
+                    subject,
                     handle_hash,
-                } = *granted;
-                (admitted, tokens, handle_hash)
-            }
-            Err(DevicePollError::NotFound) => return Err(device_not_found()),
-            Err(DevicePollError::Login(error)) => return Err(poll_refused(&error)),
+                }) => (subject, None, None, handle_hash),
+                Err(error) => return Err(refused(error)),
+            },
+            ServedProvider::Token(_) => return Err(device_not_found()),
         };
         let opened = self
             .open_session(
@@ -640,18 +782,22 @@ impl AuthService for AuthServiceImpl {
                 OpenedLogin {
                     client_kind: stored.client_kind.clone(),
                     host: stored.host.as_deref().unwrap_or_default(),
-                    subject: &admitted.subject,
-                    github: Some(admitted.facts.clone()),
+                    subject: &subject,
+                    github: facts,
                     device: Some(&handle_hash),
                     pre_session: None,
-                    tokens: Some(&tokens),
+                    tokens: tokens.as_ref(),
                 },
             )
             .await;
         drop(tokens);
         if opened.is_err() {
-            // GitHub has spent the device code, so the device login goes whatever happened.
-            github.forget_device_login(&handle_hash).await;
+            // The issuer has spent the device code, so the device login goes whatever happened.
+            match provider {
+                ServedProvider::GitHub(github) => github.forget_device_login(&handle_hash).await,
+                ServedProvider::Oidc(oidc) => oidc.forget_device_login(&handle_hash).await,
+                ServedProvider::Token(_) => {}
+            }
         }
         Ok(Response::new(PollDeviceLoginResponse {
             result: Some(poll_device_login_response::Result::Session(opened?)),
@@ -700,8 +846,9 @@ impl AuthService for AuthServiceImpl {
         request: Request<GetSessionRequest>,
     ) -> Result<Response<GetSessionResponse>, Status> {
         let caller = self.check.authenticate(request.metadata()).await?;
+        let now = (self.clock)();
         Ok(Response::new(GetSessionResponse {
-            session: Some(proto_session(&caller.session, true)),
+            session: Some(proto_session(&caller.session, true, self.admin_window, now)),
         }))
     }
 
@@ -720,7 +867,14 @@ impl AuthService for AuthServiceImpl {
         let sessions = listed
             .iter()
             .filter(|session| session.validity(now).is_ok())
-            .map(|session| proto_session(session, session.id == caller.session.id))
+            .map(|session| {
+                proto_session(
+                    session,
+                    session.id == caller.session.id,
+                    self.admin_window,
+                    now,
+                )
+            })
             .collect();
         Ok(Response::new(ListSessionsResponse { sessions }))
     }
@@ -809,6 +963,7 @@ impl AuthService for AuthServiceImpl {
             session: Some(caller.session.id.clone()),
             created_at: now,
             used_at: None,
+            redirect_uri: None,
         };
         let tx = PgTx::begin(&self.pool)
             .await
@@ -957,6 +1112,48 @@ impl AuthService for AuthServiceImpl {
             None => None,
         };
         Ok(Response::new(GetLinkResponse { link }))
+    }
+
+    async fn begin_fresh_sign_in(
+        &self,
+        _request: Request<BeginFreshSignInRequest>,
+    ) -> Result<Response<BeginFreshSignInResponse>, Status> {
+        Err(not_built("BeginFreshSignIn"))
+    }
+
+    async fn poll_fresh_sign_in(
+        &self,
+        _request: Request<PollFreshSignInRequest>,
+    ) -> Result<Response<PollFreshSignInResponse>, Status> {
+        Err(not_built("PollFreshSignIn"))
+    }
+
+    async fn complete_fresh_sign_in(
+        &self,
+        _request: Request<CompleteFreshSignInRequest>,
+    ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
+        Err(not_built("CompleteFreshSignIn"))
+    }
+
+    async fn begin_host_confirm(
+        &self,
+        _request: Request<BeginHostConfirmRequest>,
+    ) -> Result<Response<BeginHostConfirmResponse>, Status> {
+        Err(not_built("BeginHostConfirm"))
+    }
+
+    async fn get_accepted_state(
+        &self,
+        _request: Request<GetAcceptedStateRequest>,
+    ) -> Result<Response<GetAcceptedStateResponse>, Status> {
+        Err(not_built("GetAcceptedState"))
+    }
+
+    async fn accept_owners(
+        &self,
+        _request: Request<AcceptOwnersRequest>,
+    ) -> Result<Response<AcceptOwnersResponse>, Status> {
+        Err(not_built("AcceptOwners"))
     }
 }
 

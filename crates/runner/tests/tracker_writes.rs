@@ -20,7 +20,6 @@ use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::test_fixtures::writes::{ARTIFACT_CREATED, ARTIFACT_UPDATED};
 use mintswarm_rules::exit::{self, Outcome};
 use mintswarm_rules::render::artefact::name;
-use mintswarm_runner::journal;
 use mintswarm_runner::tool::artefact::{self, PIPELINE_STATE};
 use mintswarm_runner::tool::pr;
 use serde_json::Value;
@@ -142,9 +141,9 @@ impl Repo {
 
     /// The facts in the journal, in line order.
     fn facts(&self) -> Vec<Fact> {
-        journal::read(self.journal.path())
+        mintswarm_proto::otlp::journal::read(self.journal.path())
             .unwrap()
-            .flat_map(|day| day.unwrap().facts)
+            .flat_map(|day| day.unwrap().into_facts())
             .collect()
     }
 }

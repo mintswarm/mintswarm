@@ -1,5 +1,5 @@
-//! The rules the Control API's writes share, in `ControlService` (`control.rs`) and
-//! `IntakeService` (`intake.rs`).
+//! The rules the Control API's writes share, in `ControlService` (`control.rs`),
+//! `IntakeService` (`intake.rs`) and `AttentionService` (`attention/write.rs`).
 //!
 //! - [`locked`] runs a write in one locked transaction of the job queue, which its [`End`]
 //!   commits with its action record, or rolls back: a replay, a repeat and a refusal write
@@ -7,12 +7,12 @@
 //! - [`uuid_field`] reads a session or a `request_id` in its canonical text, [`client_of`] the
 //!   client the call names, and [`decode`] a stored answer.
 //! - [`invalid_request`] is the refusal of a malformed field, [`error_with_detail`] a refusal
-//!   that carries a `ValidateTicketResponse` beside its `ErrorInfo`, and [`write_error`] and
-//!   [`failed`] answer a store error.
+//!   that carries any detail message, such as a `ValidateTicketResponse` or a
+//!   `RespondRefusalDetail`, beside its `ErrorInfo`, and [`write_error`] and [`failed`] answer a
+//!   store error.
 
 use std::collections::HashMap;
 
-use mintswarm_proto::control::v1 as pb;
 use mintswarm_proto::prost_types::Any;
 use prost::{Message, Name};
 use tonic::metadata::MetadataMap;
@@ -46,13 +46,13 @@ pub(crate) fn invalid_request(field: &str) -> Status {
 const TYPE_URL_PREFIX: &str = "type.googleapis.com/";
 
 /// A `google.rpc.Status` of `code` with an `ErrorInfo` of `reason` and `metadata`, and `detail`
-/// as a second detail of the type `mintswarm.control.v1.ValidateTicketResponse`.
-pub(crate) fn error_with_detail(
+/// as a second detail of its own type, named by its full protobuf name.
+pub(crate) fn error_with_detail<D: Message + Name>(
     code: Code,
     reason: &str,
     message: &str,
     metadata: &[(&str, String)],
-    detail: &pb::ValidateTicketResponse,
+    detail: &D,
 ) -> Status {
     let info = tonic_types::pb::ErrorInfo {
         reason: reason.to_owned(),
@@ -71,10 +71,7 @@ pub(crate) fn error_with_detail(
                 value: info.encode_to_vec(),
             },
             Any {
-                type_url: format!(
-                    "{TYPE_URL_PREFIX}{}",
-                    pb::ValidateTicketResponse::full_name()
-                ),
+                type_url: format!("{TYPE_URL_PREFIX}{}", D::full_name()),
                 value: detail.encode_to_vec(),
             },
         ],

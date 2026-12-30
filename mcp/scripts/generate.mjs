@@ -12,7 +12,8 @@
 //   and the vendored opentelemetry collector logs and trace services with the logs, trace,
 //   common and resource protos beneath them;
 // - the console MCP's login client: the auth.v1 auth.proto and the common.v1 secret.proto it
-//   imports;
+//   imports; it also imports the auth.v1 availability.proto and the watch.v1 github.proto,
+//   which their own paths already generate;
 // - the vendored google.api files that the HTTP annotations import, annotations.proto and the
 //   http.proto it imports, and google/rpc/error_details.proto, whose ErrorInfo carries a
 //   Control API error's reason.

@@ -3,16 +3,18 @@
 //! `<stage>` expanded over every stage and the document's prefix taken off. Also the mapping
 //! scope, the trust and repository settings documents, the ceiling and the tree homes, whose keys
 //! are refused in every document, the project-record home, misplaced keys named as written in both
-//! documents, and actions blocks named by their actions' homes.
+//! documents, actions blocks named by their actions' homes, and the installation document, whose
+//! `providers` is refused elsewhere naming its home.
 
 #![cfg(test)]
 
 use std::collections::BTreeSet;
 
 use mintswarm_config::{
-    DefinitionsDocument, DocumentKind, HOMES, HomeError, LocationKind, Lookup, MappingDocument,
-    RepositoryDocument, RepositorySettingsDocument, Scope, SettingsDocument, Stage, TREE_HOMES,
-    TreeHome, TrustDocument, check_homes, home_of, leaf_paths, load_repo_config, parse_yaml, split,
+    DefinitionsDocument, DocumentKind, HOMES, HomeError, InstallationDocument, LocationKind,
+    Lookup, MappingDocument, RepositoryDocument, RepositorySettingsDocument, Scope,
+    SettingsDocument, Stage, TREE_HOMES, TreeHome, TrustDocument, check_homes, home_of, leaf_paths,
+    load_repo_config, parse_yaml, split,
 };
 use mintswarm_domain::permissions::Ceiling;
 use schemars::{JsonSchema, schema_for};
@@ -158,13 +160,74 @@ fn ceiling_document_matches_its_homes() {
 #[test]
 fn ceiling_kind_is_the_seventh_at_the_definitions_location() {
     let ceiling = DocumentKind::Ceiling;
-    assert_eq!(DocumentKind::ALL.len(), 7);
-    assert_eq!(DocumentKind::ALL.last(), Some(&ceiling));
+    assert_eq!(DocumentKind::ALL.len(), 8);
+    assert_eq!(DocumentKind::ALL[6], ceiling);
     assert_eq!(ceiling.template(), "ceiling.yaml");
     assert_eq!(ceiling.location_kind(), LocationKind::Definitions);
     assert_eq!(ceiling.scope(), Scope::Project);
     assert_eq!(ceiling.prefix(), ["ceiling"]);
     check_homes(&yaml("deny:\n  shell: [\"rm\"]\n"), ceiling).expect("deny is at home");
+}
+
+#[test]
+fn installation_kind_is_the_eighth_at_the_settings_location() {
+    let installation = DocumentKind::Installation;
+    assert_eq!(DocumentKind::ALL.len(), 8);
+    assert_eq!(DocumentKind::ALL.last(), Some(&installation));
+    assert_eq!(installation.template(), "installation.yaml");
+    assert_eq!(installation.location_kind(), LocationKind::Settings);
+    assert_eq!(installation.scope(), Scope::Project);
+    assert!(installation.prefix().is_empty());
+    check_homes(&yaml("providers:\n  ci: { kind: token }\n"), installation)
+        .expect("providers is at home");
+}
+
+#[test]
+fn installation_document_matches_its_homes() {
+    let (leaves, homes) = leaves_of::<InstallationDocument>(DocumentKind::Installation);
+    assert_eq!(leaves, homes);
+    assert_eq!(homes, BTreeSet::from(["providers".to_owned()]));
+}
+
+#[test]
+fn providers_outside_installation_yaml_names_its_home() {
+    for found in [
+        DocumentKind::Definitions,
+        DocumentKind::Repository,
+        DocumentKind::Settings,
+    ] {
+        let error = check_homes(&yaml("providers: {}\n"), found).expect_err("refused");
+        assert_eq!(
+            misplaced(&error),
+            ("providers", DocumentKind::Installation, "providers"),
+            "{found}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("its home is installation.yaml at the settings location"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn providers_in_a_prefixed_document_is_an_unknown_key() {
+    for found in [
+        DocumentKind::Mapping,
+        DocumentKind::Trust,
+        DocumentKind::RepositorySettings,
+        DocumentKind::Ceiling,
+    ] {
+        let error = check_homes(&yaml("providers: {}\n"), found).expect_err("refused");
+        let HomeError::Schema(error) = error else {
+            panic!("{found}: not a schema error: {error}");
+        };
+        assert_eq!(error.path(), "providers", "{found}");
+        assert!(
+            error.message().starts_with("unknown key"),
+            "{found}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -226,8 +289,17 @@ fn split_refuses_ceiling_and_permissions_blocks() {
         let error = split(&yaml(&text), None).expect_err(&text);
         assert_names_home(&error, key, home, location, &text);
     }
+    let error = split(&yaml("providers: {}\n"), None).expect_err("providers is refused");
+    assert_names_home(
+        &error,
+        "providers",
+        "installation.yaml",
+        "the config repository's settings location",
+        "providers in config.yaml",
+    );
     let documents = split(&yaml("{}"), None).expect("an empty config splits");
     assert_eq!(documents.document(DocumentKind::Ceiling), None);
+    assert_eq!(documents.document(DocumentKind::Installation), None);
 }
 
 #[test]

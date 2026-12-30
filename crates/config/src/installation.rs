@@ -1,6 +1,9 @@
 //! The plane's installation, sign-in and administration settings in `mintswarm.yaml`:
-//! `installation` (the public origin, each App role's webhook URL and the config repository),
-//! `providers` (the login providers with their admission rules and session limits) and
+//! `installation` (the public origin, each App role's webhook URL, the config repository, the
+//! ownership policy `installation.ownership` and the admin window length
+//! `installation.admin_window`),
+//! `providers` (the login providers with their admission rules or claim rules and session
+//! limits) and
 //! `bootstrap_operators`. [`load_plane_config`](crate::load_plane_config) reads them through
 //! [`installation_sections`] once `listen` and `projects` are known.
 //!
@@ -11,14 +14,17 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use mintswarm_domain::auth::SessionLimits;
+use mintswarm_domain::auth::{
+    AcceptancePolicy, DEFAULT_ADMIN_WINDOW, OwnershipChanges, SecretRef, SessionLimits,
+};
 use mintswarm_domain::ids::{GitHubUserId, ProviderId};
-use mintswarm_domain::project::{AppRole, ProjectRecord};
+use mintswarm_domain::project::{AppRole, Location, ProjectRecord};
 use mintswarm_domain::tracker::RepoRole;
 use serde_json::{Map, Value};
 
+use crate::homes::{DocumentKind, INSTALLATION_FILE, check_homes};
 use crate::record::{mapping, only_keys, owner_and_name, sequence};
-use crate::{Error, Path};
+use crate::{Error, HomeError, Path, parse_yaml};
 
 /// The path the webhook receiver serves under; each App role's own path is this followed by `/`
 /// and the role's segment in [`WEBHOOK_ROLES`].
@@ -70,6 +76,36 @@ pub struct InstallationSettings {
     /// administer the plane; the one served repository when there is exactly one, and `None`
     /// when there are none.
     pub config_repository: Option<String>,
+    /// `installation.ownership`: the ownership policy the operator recorded, `None` when the
+    /// block is absent or null. Checked at load and not read yet.
+    pub ownership: Option<OwnershipSettings>,
+    /// `installation.admin_window`: how long an admin window stays open, whole seconds above 0,
+    /// [`DEFAULT_ADMIN_WINDOW`] (2 hours) when absent; read by the `AuthService` and the
+    /// availability loader.
+    pub admin_window: Duration,
+}
+
+/// `installation.ownership`: which changes move an accepted state forward, with the branch rules
+/// the operator stated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnershipSettings {
+    /// `changes` (`github`, the default, or `reviewed`) and, only under `reviewed`,
+    /// `bypass_by_owner` (false when absent).
+    pub policy: AcceptancePolicy,
+    /// `stated.default_branch`: the branch rules the operator stated for the default branch.
+    pub default_branch: Option<StatedRules>,
+    /// `stated.settings_branch`: the branch rules the operator stated for a separate settings
+    /// branch.
+    pub settings_branch: Option<StatedRules>,
+}
+
+/// The branch rules an operator stated for one branch under `installation.ownership.stated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatedRules {
+    /// `code_owner_review`: whether the branch requires a code owner's review.
+    pub code_owner_review: bool,
+    /// `dismiss_stale_approvals`: whether a new push dismisses earlier approvals.
+    pub dismiss_stale_approvals: bool,
 }
 
 impl InstallationSettings {
@@ -127,6 +163,91 @@ impl InstallationSettings {
     }
 }
 
+/// What `installation.yaml` holds, read by [`read_installation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationContent {
+    /// `providers`: further login providers by id, in the grammar of `providers` in
+    /// `mintswarm.yaml`; empty when absent.
+    pub providers: BTreeMap<ProviderId, ProviderSettings>,
+}
+
+/// Reads `text`, an `installation.yaml` found at `found`, against `home`, the config
+/// repository's settings location ([`PlaneConfig::config_settings_location`]), `None` when the
+/// plane has no config repository.
+///
+/// The document is refused at its root unless `home` is the location it was found at: the same
+/// host, the same repository ignoring ASCII case, the same ref and the same path. The message
+/// names `found` and its home. Then the text is parsed, a null document reading as an empty
+/// mapping, checked against the home table, a misplaced or unknown key being refused at the key,
+/// and its `providers` parsed as `mintswarm.yaml`'s are.
+///
+/// [`PlaneConfig::config_settings_location`]: crate::PlaneConfig::config_settings_location
+pub fn read_installation(
+    text: &str,
+    found: &Location,
+    home: Option<&Location>,
+) -> Result<InstallationContent, Error> {
+    let root = Path::root();
+    if !home.is_some_and(|home| same_location(home, found)) {
+        let home_text = home.map_or_else(
+            || "the plane has no config repository".to_owned(),
+            |home| format!("that is {}", location_text(home)),
+        );
+        return Err(Error::schema(
+            &root,
+            format!(
+                "{INSTALLATION_FILE} found at {}: its home is {INSTALLATION_FILE} at the config repository's settings location, and {home_text}",
+                location_text(found),
+            ),
+        ));
+    }
+    let value = match parse_yaml(text)? {
+        Value::Null => Value::Object(Map::new()),
+        value => value,
+    };
+    check_homes(&value, DocumentKind::Installation).map_err(|error| match error {
+        HomeError::Schema(error) => error,
+        HomeError::Misplaced { ref key, .. } | HomeError::Record { ref key, .. } => {
+            Error::schema(&key_path(key), error.to_string())
+        }
+        HomeError::UnmappedApp { .. } => Error::schema(&root, error.to_string()),
+    })?;
+    let providers = match value.get("providers") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(value) => providers(value, &root.key("providers"))?,
+    };
+    Ok(InstallationContent { providers })
+}
+
+/// Whether `a` and `b` are the same location: the same host, the same repository ignoring ASCII
+/// case, the same ref and the same path.
+fn same_location(a: &Location, b: &Location) -> bool {
+    a.host == b.host
+        && a.repository.eq_ignore_ascii_case(&b.repository)
+        && a.git_ref == b.git_ref
+        && a.path == b.path
+}
+
+/// `location` as messages name it: host, repository, ref and path.
+fn location_text(location: &Location) -> String {
+    let path = if location.path.is_empty() {
+        "the root"
+    } else {
+        location.path.as_str()
+    };
+    format!(
+        "{} {} at ref {}, path {path}",
+        location.host.name(),
+        location.repository,
+        location.git_ref,
+    )
+}
+
+/// The `.`-separated key path `key` as an error path.
+fn key_path(key: &str) -> Path {
+    key.split('.').fold(Path::root(), |path, key| path.key(key))
+}
+
 /// One `providers` entry: a login provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderSettings {
@@ -141,8 +262,56 @@ pub struct ProviderSettings {
 pub enum ProviderKind {
     /// `github`: sign-in with a GitHub account, under its admission rule.
     GitHub(GitHubAdmission),
+    /// `oidc`: sign-in at an OpenID Connect issuer, under its claim rule.
+    Oidc(OidcSettings),
     /// `token`: sign-in with a token.
     Token,
+}
+
+/// What an oidc provider takes: its issuer, its client at that issuer and its claim rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcSettings {
+    /// `issuer`: the issuer identifier, an `https` URL, or `http` on a loopback host, with no
+    /// user info, query or fragment, kept exactly as written. The issuer's metadata must name
+    /// the same text byte for byte.
+    pub issuer: String,
+    /// `client_id`: the plane's client id at the issuer.
+    pub client_id: String,
+    /// `client_secret`: the entry in the store of secrets that holds the plane's client secret;
+    /// absent for a public client.
+    pub client_secret: Option<SecretRef>,
+    /// `scopes`: the scopes asked for beside `openid`; empty when absent.
+    pub scopes: Vec<String>,
+    /// `admission.claims`: who may sign in.
+    pub admission: ClaimRule,
+}
+
+/// An oidc provider's claim rule, its `admission.claims`: a mapping of ID token claim names to
+/// the values that admit. A claim admits when its string value, or any string element of its
+/// array value, is listed; any one listed claim admits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRule {
+    /// Each claim name with its accepted values, none empty.
+    pub claims: BTreeMap<String, Vec<String>>,
+}
+
+impl ClaimRule {
+    /// Whether the ID token claims `claims` meet the rule.
+    #[must_use]
+    pub fn admits(&self, claims: &Map<String, Value>) -> bool {
+        self.claims.iter().any(|(name, accepted)| {
+            let listed = |value: &Value| {
+                value
+                    .as_str()
+                    .is_some_and(|text| accepted.iter().any(|one| one == text))
+            };
+            match claims.get(name) {
+                Some(Value::Array(values)) => values.iter().any(listed),
+                Some(value) => listed(value),
+                None => false,
+            }
+        })
+    }
 }
 
 /// A github provider's `admission`: who may sign in through it. At least one rule is given;
@@ -220,7 +389,13 @@ fn installation(
     only_keys(
         map,
         path,
-        &["public_origin", "webhook_url", "config_repository"],
+        &[
+            "public_origin",
+            "webhook_url",
+            "config_repository",
+            "ownership",
+            "admin_window",
+        ],
     )?;
     let origin_path = path.key("public_origin");
     let public_origin = match map.get("public_origin") {
@@ -250,11 +425,107 @@ fn installation(
         &path.key("config_repository"),
         projects,
     )?;
+    let ownership = match map.get("ownership") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(ownership(value, &path.key("ownership"))?),
+    };
+    let admin_window = match map.get("admin_window") {
+        None | Some(Value::Null) => DEFAULT_ADMIN_WINDOW,
+        Some(value) => whole_seconds(value, &path.key("admin_window"))?,
+    };
     Ok(InstallationSettings {
         public_origin,
         webhook_urls,
         config_repository,
+        ownership,
+        admin_window,
     })
+}
+
+/// `installation.ownership` at `path`: `changes`, `bypass_by_owner` only under `reviewed`, and
+/// `stated` per branch.
+fn ownership(value: &Value, path: &Path) -> Result<OwnershipSettings, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["changes", "bypass_by_owner", "stated"])?;
+    let changes = match map.get("changes") {
+        None | Some(Value::Null) => OwnershipChanges::Github,
+        Some(Value::String(text)) if text == "github" => OwnershipChanges::Github,
+        Some(Value::String(text)) if text == "reviewed" => OwnershipChanges::Reviewed,
+        Some(_) => {
+            return Err(Error::schema(
+                &path.key("changes"),
+                "must be github or reviewed",
+            ));
+        }
+    };
+    let bypass_path = path.key("bypass_by_owner");
+    let bypass_by_owner = match map.get("bypass_by_owner") {
+        None => false,
+        Some(_) if changes != OwnershipChanges::Reviewed => {
+            return Err(Error::schema(
+                &bypass_path,
+                "is allowed only under changes: reviewed",
+            ));
+        }
+        Some(value) => boolean(value, &bypass_path)?,
+    };
+    let (default_branch, settings_branch) = match map.get("stated") {
+        None | Some(Value::Null) => (None, None),
+        Some(value) => {
+            let stated_path = path.key("stated");
+            let stated = mapping(value, &stated_path)?;
+            only_keys(stated, &stated_path, &["default_branch", "settings_branch"])?;
+            let rules = |key: &str| -> Result<Option<StatedRules>, Error> {
+                match stated.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(value) => stated_rules(value, &stated_path.key(key)).map(Some),
+                }
+            };
+            (rules("default_branch")?, rules("settings_branch")?)
+        }
+    };
+    Ok(OwnershipSettings {
+        policy: AcceptancePolicy {
+            changes,
+            bypass_by_owner,
+        },
+        default_branch,
+        settings_branch,
+    })
+}
+
+/// One branch's stated rules at `path`: `code_owner_review` and `dismiss_stale_approvals`, both
+/// required booleans.
+fn stated_rules(value: &Value, path: &Path) -> Result<StatedRules, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["code_owner_review", "dismiss_stale_approvals"])?;
+    let rule = |key: &str| -> Result<bool, Error> {
+        let rule_path = path.key(key);
+        let value = map
+            .get(key)
+            .ok_or_else(|| Error::schema(&rule_path, "is missing"))?;
+        boolean(value, &rule_path)
+    };
+    Ok(StatedRules {
+        code_owner_review: rule("code_owner_review")?,
+        dismiss_stale_approvals: rule("dismiss_stale_approvals")?,
+    })
+}
+
+/// A boolean at `path`.
+fn boolean(value: &Value, path: &Path) -> Result<bool, Error> {
+    value
+        .as_bool()
+        .ok_or_else(|| Error::schema(path, "must be true or false"))
+}
+
+/// Whole seconds above 0 at `path`.
+fn whole_seconds(value: &Value, path: &Path) -> Result<Duration, Error> {
+    value
+        .as_u64()
+        .filter(|&seconds| seconds > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(|| Error::schema(path, "must be whole seconds above 0"))
 }
 
 /// `installation.public_origin` at `path`: an `http` or `https` origin, a lone trailing `/`
@@ -366,20 +637,26 @@ fn provider(value: &Value, path: &Path) -> Result<ProviderSettings, Error> {
     let map = mapping(value, path)?;
     let kind_path = path.key("kind");
     let kind = match map.get("kind") {
-        Some(Value::String(kind)) if kind == "github" || kind == "token" => kind.as_str(),
-        Some(_) => return Err(Error::schema(&kind_path, "must be github or token")),
+        Some(Value::String(kind)) if ["github", "oidc", "token"].contains(&kind.as_str()) => {
+            kind.as_str()
+        }
+        Some(_) => return Err(Error::schema(&kind_path, "must be github, oidc or token")),
         None => return Err(Error::schema(&kind_path, "is missing")),
     };
-    let kind = if kind == "github" {
-        only_keys(map, path, &["kind", "admission", "session_limits"])?;
-        let admission_path = path.key("admission");
-        let admission = map
-            .get("admission")
-            .ok_or_else(|| Error::schema(&admission_path, "is missing"))?;
-        ProviderKind::GitHub(admission_rule(admission, &admission_path)?)
-    } else {
-        only_keys(map, path, &["kind", "session_limits"])?;
-        ProviderKind::Token
+    let kind = match kind {
+        "github" => {
+            only_keys(map, path, &["kind", "admission", "session_limits"])?;
+            let admission_path = path.key("admission");
+            let admission = map
+                .get("admission")
+                .ok_or_else(|| Error::schema(&admission_path, "is missing"))?;
+            ProviderKind::GitHub(admission_rule(admission, &admission_path)?)
+        }
+        "oidc" => ProviderKind::Oidc(oidc(map, path)?),
+        _ => {
+            only_keys(map, path, &["kind", "session_limits"])?;
+            ProviderKind::Token
+        }
     };
     let session_limits = match map.get("session_limits") {
         None | Some(Value::Null) => SessionLimits::default(),
@@ -389,6 +666,124 @@ fn provider(value: &Value, path: &Path) -> Result<ProviderSettings, Error> {
         kind,
         session_limits,
     })
+}
+
+/// What the oidc `providers` entry `map` at `path` takes.
+fn oidc(map: &Map<String, Value>, path: &Path) -> Result<OidcSettings, Error> {
+    only_keys(
+        map,
+        path,
+        &[
+            "kind",
+            "issuer",
+            "client_id",
+            "client_secret",
+            "scopes",
+            "admission",
+            "session_limits",
+        ],
+    )?;
+    let issuer_path = path.key("issuer");
+    let issuer = match map.get("issuer") {
+        None | Some(Value::Null) => return Err(Error::schema(&issuer_path, "is missing")),
+        Some(value) => oidc_issuer(value, &issuer_path)?,
+    };
+    let client_id_path = path.key("client_id");
+    let client_id = match map.get("client_id") {
+        Some(Value::String(id)) if !id.is_empty() => id.clone(),
+        None | Some(Value::Null) => return Err(Error::schema(&client_id_path, "is missing")),
+        Some(_) => return Err(Error::schema(&client_id_path, "must be a non-empty string")),
+    };
+    let client_secret = match map.get("client_secret") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.is_empty() => Some(SecretRef(name.clone())),
+        Some(_) => {
+            return Err(Error::schema(
+                &path.key("client_secret"),
+                "must be a non-empty string",
+            ));
+        }
+    };
+    let scopes = match map.get("scopes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => strings(value, &path.key("scopes"))?,
+    };
+    let admission_path = path.key("admission");
+    let admission = match map.get("admission") {
+        None | Some(Value::Null) => return Err(Error::schema(&admission_path, "is missing")),
+        Some(value) => claim_rule(value, &admission_path)?,
+    };
+    Ok(OidcSettings {
+        issuer,
+        client_id,
+        client_secret,
+        scopes,
+        admission,
+    })
+}
+
+/// An oidc provider's `issuer` at `path`: an `https` URL, or `http` on a loopback host, with no
+/// user info, query or fragment, kept as written.
+fn oidc_issuer(value: &Value, path: &Path) -> Result<String, Error> {
+    const MESSAGE: &str =
+        "must be an https URL, or http on a loopback host, with no user info, query or fragment";
+    let Some(text) = value.as_str() else {
+        return Err(Error::schema(path, MESSAGE));
+    };
+    let Some((host, after)) = split_url(text) else {
+        return Err(Error::schema(path, MESSAGE));
+    };
+    let secure = text.starts_with("https://") || is_loopback_host(host);
+    if !secure || after.contains(['?', '#']) {
+        return Err(Error::schema(path, MESSAGE));
+    }
+    Ok(text.to_owned())
+}
+
+/// An oidc provider's `admission` at `path`: a mapping with `claims`, a non-empty mapping of
+/// claim names to non-empty lists of non-empty strings.
+fn claim_rule(value: &Value, path: &Path) -> Result<ClaimRule, Error> {
+    let map = mapping(value, path)?;
+    only_keys(map, path, &["claims"])?;
+    let claims_path = path.key("claims");
+    let claims_map = match map.get("claims") {
+        None | Some(Value::Null) => return Err(Error::schema(&claims_path, "is missing")),
+        Some(value) => mapping(value, &claims_path)?,
+    };
+    if claims_map.is_empty() {
+        return Err(Error::schema(
+            &claims_path,
+            "must name at least one claim and the values that admit",
+        ));
+    }
+    let mut claims = BTreeMap::new();
+    for (name, accepted) in claims_map {
+        let name_path = claims_path.key(name);
+        if name.is_empty() {
+            return Err(Error::schema(&name_path, "a claim name must not be empty"));
+        }
+        claims.insert(name.clone(), strings(accepted, &name_path)?);
+    }
+    Ok(ClaimRule { claims })
+}
+
+/// A non-empty list of non-empty strings at `path`.
+fn strings(value: &Value, path: &Path) -> Result<Vec<String>, Error> {
+    let items = sequence(value, path)?;
+    if items.is_empty() {
+        return Err(Error::schema(path, "must not be empty"));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Value::String(text) if !text.is_empty() => Ok(text.clone()),
+            _ => Err(Error::schema(
+                &path.index(index),
+                "must be a non-empty string",
+            )),
+        })
+        .collect()
 }
 
 /// A github provider's `admission` at `path`.
@@ -460,13 +855,7 @@ fn session_limits(value: &Value, path: &Path) -> Result<SessionLimits, Error> {
     let mut limits = SessionLimits::default();
     let seconds = |key: &str| -> Result<Option<Duration>, Error> {
         map.get(key)
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|&seconds| seconds > 0)
-                    .map(Duration::from_secs)
-                    .ok_or_else(|| Error::schema(&path.key(key), "must be whole seconds above 0"))
-            })
+            .map(|value| whole_seconds(value, &path.key(key)))
             .transpose()
     };
     if let Some(idle) = seconds("idle")? {

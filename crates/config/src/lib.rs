@@ -2,7 +2,8 @@
 //! the runner config, the control plane's `mintswarm.yaml` ([`load_plane_config`], with the
 //! Apps by role through [`APP_ROLE_SUFFIXES`], the SecretStore settings, and the installation
 //! settings, login providers and bootstrap operators, with each App role's webhook receiver path
-//! in [`WEBHOOK_ROLES`]), the capability
+//! in [`WEBHOOK_ROLES`]), the GitHub App manifests `setup apps` posts, built from one
+//! [`AppSpec`] per role ([`manifest`], with the sign-in App's [`SIGN_IN_SPEC`]), the capability
 //! probe definitions, the activity rules, which share one schema between the runner's defaults
 //! and `metrics.activity` in the repository config, the GitHub host settings both the plane and
 //! the runner read ([`GithubSettings`]), and the project setup file ([`load_project_setup`]), the
@@ -10,8 +11,8 @@
 //!
 //! The project's factory definitions and factory settings, split into the documents of design
 //! #892 §5.1 and design #900 §7–§8 ([`DefinitionsDocument`], [`RepositoryDocument`],
-//! [`SettingsDocument`], [`MappingDocument`], [`TrustDocument`], [`RepositorySettingsDocument`])
-//! with one home per key ([`HOMES`]), are read from the project's two locations by
+//! [`SettingsDocument`], [`MappingDocument`], [`TrustDocument`], [`RepositorySettingsDocument`],
+//! [`InstallationDocument`]) with one home per key ([`HOMES`]), are read from the project's two locations by
 //! [`load_project_config`], over a [`LocationReader`], and one tracker's mapping alone by
 //! [`load_tracker_mapping`]. [`read_project_settings`] is the settings-only read of the settings
 //! documents of one settings commit, as a [`ProjectSettings`], and [`read_component_names`] the
@@ -23,6 +24,9 @@
 //! installation of that role on the repository's account, [`unresolved_roles`] returns each App
 //! role a loaded config's actions name that resolves to nothing as an [`UnresolvedRole`], and
 //! [`missing_repository_settings`] the code repositories with no repository settings document.
+//! [`read_installation`] reads `installation.yaml` only at the config repository's settings
+//! location, which [`PlaneConfig::config_settings_location`] gives, with [`installation_path`] as
+//! its path.
 //!
 //! [`read_definitions`] and [`read_packs`] read a definitions directory and a directory of
 //! pipeline packs into the pipeline loader's input. [`LoadContextFromConfig`] and
@@ -42,6 +46,7 @@
 //! it, and the repository config is then checked as the dogfood floors check it.
 
 mod activity;
+mod app_manifest;
 mod app_roles;
 mod cla;
 mod disk;
@@ -68,6 +73,7 @@ mod yaml;
 use std::fmt;
 
 pub use activity::{ActivityMatch, ActivityRule, load_activity_rules};
+pub use app_manifest::{AppSpec, SIGN_IN_EVENTS, SIGN_IN_SPEC, manifest};
 pub use app_roles::{
     UnresolvedRole, missing_repository_settings, role_installation, unresolved_roles,
 };
@@ -75,21 +81,23 @@ pub use cla::{Cla, ClaVersion, document_holds_line};
 pub use disk::{DiskError, list_disk};
 pub use documents::{
     AgentBlock, ArtefactReviewSettings, DefinitionsDocument, DesignSettings, GatesSettings,
-    LandingSettings, MappingDocument, PlanSettings, RepositoryComponent, RepositoryDocument,
-    RepositoryGates, RepositoryPipeline, RepositorySettingsDocument, ReviewSettings,
-    SettingsComponent, SettingsContributions, SettingsDocument, SettingsMetrics, SettingsPipeline,
-    TrustDocument,
+    InstallationDocument, LandingSettings, MappingDocument, PlanSettings, RepositoryComponent,
+    RepositoryDocument, RepositoryGates, RepositoryPipeline, RepositorySettingsDocument,
+    ReviewSettings, SettingsComponent, SettingsContributions, SettingsDocument, SettingsMetrics,
+    SettingsPipeline, TrustDocument,
 };
 pub use github::{DEFAULT_GIT_HOST, DEFAULT_GITHUB_API, DEFAULT_GITHUB_WEB, GithubSettings};
 pub use homes::{
     CONFIG_FILE, DEFINITIONS_DIR, DocumentKind, GLOSSARY_FILE, HOMES, Home, HomeError,
-    LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_DIR, STAGE_FILES,
-    STAGES_FILE, Scope, SplitActions, SplitDocuments, TENETS_FILE, TREE_HOMES, TreeHome,
-    UnmappedApp, check_homes, has_home_under, home_of, leaf_paths, normalise, split,
+    INSTALLATION_FILE, LocationKind, Lookup, RECORD_HOMES, SETUP_FILE, SINGLE_FILES, STAGE_DIR,
+    STAGE_FILES, STAGES_FILE, Scope, SplitActions, SplitDocuments, TENETS_FILE, TREE_HOMES,
+    TreeHome, UnmappedApp, check_homes, has_home_under, home_of, installation_path, leaf_paths,
+    normalise, split,
 };
 pub use installation::{
-    BootstrapOperator, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationSettings,
-    ProviderKind, ProviderSettings, WEBHOOK_PATH, WEBHOOK_ROLES, webhook_path,
+    BootstrapOperator, ClaimRule, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationContent,
+    InstallationSettings, OidcSettings, OwnershipSettings, ProviderKind, ProviderSettings,
+    StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, read_installation, webhook_path,
 };
 pub use mapping::TrackerMapping;
 pub use permission_sources::{
