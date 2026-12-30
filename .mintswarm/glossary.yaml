@@ -5061,3 +5061,13 @@ terms:
     see: ["control plane", "runner"]
     not: ["facts table"]
     refs: ["docs/architecture/runner-protocol.md", "docs/architecture/metrics.md"]
+
+  - term: "plane fact"
+    definition: >-
+      A fact the control plane writes about its own act on a work item, with live provenance and
+      source plane, appended in the completion or failure of the plane job that took the act, or
+      by a one-shot plane tool after its tracker writes.
+    kind: "project"
+    see: ["fact", "operational fact", "facts table", "locked transaction"]
+    refs: ["docs/architecture/metrics.md", "docs/architecture/job-log.md#sequencing"]
+    symbols: ["plane_fact", "plane_item", "plane_provenance"]
