@@ -755,10 +755,13 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
         operations,
         [
             "DELETE /v1/auth/link",
+            "GET /v1/auth/accepted-state",
             "GET /v1/auth/link",
             "GET /v1/auth/providers",
             "GET /v1/auth/session",
             "GET /v1/auth/sessions",
+            "POST /v1/auth/accepted-state/accept",
+            "POST /v1/auth/host-confirmations",
             "POST /v1/auth/sessions/{session_id}/revoke",
         ]
     );
@@ -770,6 +773,9 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
         "BeginLink",
         "PollDeviceLink",
         "CompleteLink",
+        "BeginFreshSignIn",
+        "PollFreshSignIn",
+        "CompleteFreshSignIn",
     ] {
         let reply = world
             .api_call(
@@ -779,6 +785,17 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
             )
             .await;
         assert_eq!(reply.status, 404, "{rpc}: {reply:?}");
+    }
+    // The administration routes are served, and answer `UNIMPLEMENTED` as 501 until built.
+    for (method, path) in [
+        (Method::GET, "/v1/auth/accepted-state?repository=o%2Fr"),
+        (Method::POST, "/v1/auth/host-confirmations"),
+        (Method::POST, "/v1/auth/accepted-state/accept"),
+    ] {
+        let reply = world
+            .api_call(method, path, &[(CSRF, "1".to_owned())])
+            .await;
+        assert_eq!(reply.status, 501, "{path}: {reply:?}");
     }
     world.stop().await;
 }
