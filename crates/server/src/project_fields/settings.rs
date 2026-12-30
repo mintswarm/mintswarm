@@ -105,9 +105,12 @@ fn at_location(path: &str, name: &str) -> String {
 /// `settings.yaml`, each tracker's mapping, `trust.yaml`, each code repository's repository
 /// settings document and a path under `permissions/`; `config.yaml` alone in the legacy shape,
 /// which holds them all.
-fn document_paths(record: &ProjectRecord, path: &str, legacy: bool) -> Vec<String> {
+/// Each path is given with the name an uncovered one is reported by: the path itself, but for
+/// the stand-in under `permissions/`, reported as the grants' template.
+fn document_paths(record: &ProjectRecord, path: &str, legacy: bool) -> Vec<(String, String)> {
     if legacy {
-        return vec![at_location(path, "config.yaml")];
+        let config = at_location(path, "config.yaml");
+        return vec![(config.clone(), config)];
     }
     let mut names = vec!["settings.yaml".to_owned()];
     for tracker in record.trackers() {
@@ -120,8 +123,18 @@ fn document_paths(record: &ProjectRecord, path: &str, legacy: bool) -> Vec<Strin
     for repository in record.repositories() {
         names.push(format!("repository-settings/{}.yaml", repository.repo_key));
     }
-    names.push("permissions/agent/capability/name.yaml".to_owned());
-    names.iter().map(|name| at_location(path, name)).collect()
+    let mut paths: Vec<(String, String)> = names
+        .iter()
+        .map(|name| {
+            let at = at_location(path, name);
+            (at.clone(), at)
+        })
+        .collect();
+    paths.push((
+        at_location(path, "permissions/agent/capability/name.yaml"),
+        at_location(path, "permissions/<agent>/<capability>/<name>.yaml"),
+    ));
+    paths
 }
 
 /// The CODEOWNERS check; whether it is an error.
@@ -177,12 +190,13 @@ async fn codeowners_check(inputs: &Inputs<'_>, out: &mut impl Write) -> bool {
     let parsed = codeowners::parse(&text);
     let uncovered: Vec<String> = document_paths(inputs.record, &location.path, legacy)
         .into_iter()
-        .filter(|path| {
+        .filter(|(path, _)| {
             !parsed
                 .rules
                 .matching_rule(path)
                 .is_some_and(|rule| !rule.owners.is_empty())
         })
+        .map(|(_, named)| named)
         .collect();
     if uncovered.is_empty() {
         line(out, &format!("ok {CHECK}"));

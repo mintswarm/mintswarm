@@ -337,7 +337,7 @@ async fn a_missing_or_uncovering_codeowners_is_an_error() {
         stdout.contains(
             "error codeowners: no CODEOWNERS rule gives settings.yaml, mappings/default.yaml, \
              trust.yaml, repository-settings/acme--widgets.yaml, \
-             permissions/agent/capability/name.yaml an owner"
+             permissions/<agent>/<capability>/<name>.yaml an owner"
         ),
         "{stdout}"
     );
@@ -353,7 +353,7 @@ async fn a_missing_or_uncovering_codeowners_is_an_error() {
     assert!(
         stdout.contains(
             "error codeowners: no CODEOWNERS rule gives mappings/default.yaml, \
-             repository-settings/acme--widgets.yaml, permissions/agent/capability/name.yaml \
+             repository-settings/acme--widgets.yaml, permissions/<agent>/<capability>/<name>.yaml \
              an owner"
         ),
         "{stdout}"

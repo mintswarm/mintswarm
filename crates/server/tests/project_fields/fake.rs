@@ -202,11 +202,12 @@ impl Fake {
         self.with(|world| world.seen.clone())
     }
 
-    /// Every request so far that is neither a `GET` nor a GraphQL query.
+    /// Every request so far that is neither a `GET` nor a GraphQL query: a `/graphql` request
+    /// counts as a write only when its `query`, trimmed, starts with `mutation`.
     pub fn writes(&self) -> Vec<Seen> {
         self.seen()
             .into_iter()
-            .filter(|seen| seen.method != Method::GET && seen.path != "/graphql")
+            .filter(|seen| seen.method != Method::GET && !is_graphql_query(seen))
             .collect()
     }
 
@@ -214,6 +215,16 @@ impl Fake {
     pub fn forget(&self) {
         self.with(|world| world.seen.clear());
     }
+}
+
+/// Whether `seen` is a GraphQL query: a `/graphql` request whose `query` is not a mutation.
+fn is_graphql_query(seen: &Seen) -> bool {
+    seen.path == "/graphql"
+        && seen
+            .body
+            .get("query")
+            .and_then(Value::as_str)
+            .is_some_and(|query| !query.trim_start().starts_with("mutation"))
 }
 
 fn next(world: &mut World) -> u64 {
