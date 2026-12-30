@@ -45,6 +45,8 @@ mintswarm-proto = { path = "../proto" }
 mintswarm-rules = { path = "../rules" }
 # The Control API's OpenAPI document.
 mintswarm-transcode = { path = "../transcode" }
+# The machine's `uname` node name, the host name of the plane's facts.
+rustix = { workspace = true, features = ["system"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
