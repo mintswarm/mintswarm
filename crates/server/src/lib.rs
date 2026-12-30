@@ -20,7 +20,10 @@
 //! head, and [`review`] posts one review by the keeper's posting rule, as the keeper, which the
 //! `workflow-runs approve` and `review post` subcommands do. [`reclassify`] re-types a split implementation issue as a plan,
 //! and checks that a parent is a plan or a design issue, as the keeper, which the `reclassify
-//! split` and `reclassify check-parent` subcommands do. [`setup`] fills in a project setup file's settings location
+//! split` and `reclassify check-parent` subcommands do. [`project_fields`] creates a tracker's
+//! missing issue fields and options, checks its field roles and its settings location, and
+//! prints its field roles' states, with the operator's own token, which the `project fields
+//! setup|check|status` subcommands do. [`setup`] fills in a project setup file's settings location
 //! and writes the default repository settings documents, sending no request, which the `project
 //! setup settings` subcommand does. [`setup_memories`] creates the memory store branch as the bee
 //! and its two rulesets as the envoy's signed-in user, which the `project setup memories`
@@ -51,6 +54,7 @@ pub mod label;
 pub mod land;
 pub mod login_tokens;
 pub mod pr;
+pub mod project_fields;
 pub mod reclassify;
 pub mod records;
 pub mod request_review;
