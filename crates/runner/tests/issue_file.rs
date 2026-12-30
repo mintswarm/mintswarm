@@ -497,6 +497,11 @@ async fn a_field_with_no_cached_id_and_a_refused_organisation_read_exits_1() {
     responder.reply(200, "[]");
     responder.reply(201, created(&[], None));
     responder.reply(200, "[]");
+    // The repository's issue fields refused, as GitHub's GraphQL API answers.
+    responder.reply(
+        200,
+        r#"{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","path":["repository"],"message":"Resource not accessible by integration"}]}"#,
+    );
     responder.reply(
         403,
         r#"{"message":"Resource not accessible by integration"}"#,
@@ -511,8 +516,10 @@ async fn a_field_with_no_cached_id_and_a_refused_organisation_read_exits_1() {
     assert_eq!(ran.code, 1, "{ran:?}");
     assert!(ran.stderr.starts_with("issue file: #601: "), "{ran:?}");
     let requests = responder.requests();
-    assert!(requests[3].path.starts_with("/orgs/acme/issue-fields"));
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].method, "POST");
+    assert_eq!(requests[3].path, "/graphql");
+    assert!(requests[4].path.starts_with("/orgs/acme/issue-fields"));
+    assert_eq!(requests.len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]

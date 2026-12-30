@@ -52,6 +52,9 @@ const GADGETS: &str = "acme/gadgets";
 const ISSUE: u64 = 7;
 /// How GitHub refuses the organisation's field listing to an installation token.
 const FORBIDDEN: &str = r#"{"message":"Resource not accessible by integration"}"#;
+/// The repository's issue fields refused, as GitHub's GraphQL API answers a token that may not
+/// read them.
+const REPO_REFUSED: &str = r#"{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","path":["repository"],"message":"Resource not accessible by integration"}]}"#;
 
 /// A throwaway 2048-bit RSA private key in PEM, generated with `openssl` once per test binary.
 fn private_key() -> &'static [u8] {
@@ -264,9 +267,11 @@ fn script_values(github: &Responder, fields: &[(&str, u64)]) {
     github.reply(200, serde_json::Value::Array(entries).to_string());
 }
 
-/// Scripts `count` refused organisation listings.
+/// Scripts `count` lookups that find nothing: each a refused repository read, then a refused
+/// organisation listing.
 fn script_refused_listings(github: &Responder, count: usize) {
     for _ in 0..count {
+        github.reply(200, REPO_REFUSED);
         github.reply(403, FORBIDDEN);
     }
 }
@@ -447,6 +452,7 @@ async fn a_tracker_without_field_account_resolves_under_its_locator_owner() {
     let github = Responder::start().await;
     script_mint(&github, GADGETS);
     script_values(&github, &[("Effort", 101), ("msw-state", 202)]);
+    github.reply(200, REPO_REFUSED);
     github.reply(200, r#"[{"id": 303, "name": "Component"}]"#);
     let ids = world
         .cache(&github)
