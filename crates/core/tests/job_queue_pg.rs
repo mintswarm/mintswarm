@@ -2712,12 +2712,10 @@ const OIDC_LOGIN_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229210114_oidc_login.up.sql");
 const OIDC_LOGIN_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261229210114_oidc_login.down.sql");
-const ADMIN_WINDOW_OPENER_UP: &str = include_str!(
-    "../migrations/mintswarm/migrations/20261230041118_admin_window_opener.up.sql"
-);
-const ADMIN_WINDOW_OPENER_DOWN: &str = include_str!(
-    "../migrations/mintswarm/migrations/20261230041118_admin_window_opener.down.sql"
-);
+const ADMIN_WINDOW_OPENER_UP: &str =
+    include_str!("../migrations/mintswarm/migrations/20261230041118_admin_window_opener.up.sql");
+const ADMIN_WINDOW_OPENER_DOWN: &str =
+    include_str!("../migrations/mintswarm/migrations/20261230041118_admin_window_opener.down.sql");
 /// The migration that adds the item rules of permission requests.
 const ITEM_RULES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261226113634_item_permission_rules.up.sql");
