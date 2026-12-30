@@ -4904,3 +4904,25 @@ terms:
     see: ["component"]
     refs: ["docs/architecture/project-trackers.md"]
     symbols: ["ComponentLabels"]
+
+  - term: "operator check"
+    definition: >-
+      A check of one tracker that an operator runs by hand with their own token through project
+      fields check, comparing each field role's listed options with the tracker mapping and
+      checking the settings location's code-owner protection, the roles each tracker can serve
+      and settings on a fork's work branch.
+    kind: "project"
+    see: ["field role", "tracker mapping"]
+    refs: ["docs/architecture/field-maps.md#clearing", "docs/architecture/project-trackers.md"]
+    symbols: ["check_passed", "pass_check"]
+
+  - term: "field drift"
+    definition: >-
+      A difference between a field role's mapping and the tracker field it names, found by a
+      passive check or an operator check and recorded in the role's field_maps row, which runs
+      the affected scope on the role's default.
+    kind: "project"
+    see: ["field role", "operator check"]
+    not: ["drift check"]
+    refs: ["docs/architecture/field-maps.md#findings-and-fallback"]
+    symbols: ["field_map_drift"]
