@@ -192,8 +192,9 @@ pub struct Entry {
     /// Whether this is the settle repeat of a triggered evaluation, which is never repeated.
     pub repeat: bool,
     /// The ids of the webhook deliveries (their X-GitHub-Delivery GUIDs) that gave the entry its
-    /// state-sync cause, in arrival order with no repeats; empty when none is known, as for a
-    /// sweep, a fan-out, a children entry or a settle repeat.
+    /// state-sync cause, with no repeats: in arrival order on an entry the hand-off builds, and
+    /// in key order once decoded from a payload, as only their count is read; empty when none
+    /// is known, as for a sweep, a fan-out, a children entry or a settle repeat.
     pub deliveries: Vec<String>,
 }
 
