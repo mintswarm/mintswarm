@@ -49,16 +49,20 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_proto::auth::v1::auth_service_server::{AuthService, AuthServiceServer};
 use mintswarm_proto::auth::v1::{
-    ActionAvailability, ActionKind, ActionRefusal, AvailabilityReason, BeginLinkRequest,
-    BeginLinkResponse, BeginLoginRequest, BeginLoginResponse, CompleteLinkRequest,
-    CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse, CredentialsExpected,
-    DeviceChallenge, DevicePending, GetLinkRequest, GetLinkResponse, GetSessionRequest,
+    AcceptOwnersRequest, AcceptOwnersResponse, ActionAvailability, ActionKind, ActionRefusal,
+    AvailabilityReason, BeginFreshSignInRequest, BeginFreshSignInResponse, BeginHostConfirmRequest,
+    BeginHostConfirmResponse, BeginLinkRequest, BeginLinkResponse, BeginLoginRequest,
+    BeginLoginResponse, CompleteFreshSignInRequest, CompleteFreshSignInResponse,
+    CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
+    CredentialsExpected, DeviceChallenge, DevicePending, GetAcceptedStateRequest,
+    GetAcceptedStateResponse, GetLinkRequest, GetLinkResponse, GetSessionRequest,
     GetSessionResponse, Link, LinkState, ListProvidersRequest, ListProvidersResponse,
     ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse,
     PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse,
-    Provider, ProviderKind as WireKind, RevokeSessionRequest, RevokeSessionResponse, Session,
-    SessionGrant, UnlinkRequest, UnlinkResponse, begin_link_response, begin_login_response,
-    complete_login_request, poll_device_link_response, poll_device_login_response,
+    PollFreshSignInRequest, PollFreshSignInResponse, Provider, ProviderKind as WireKind,
+    RevokeSessionRequest, RevokeSessionResponse, Session, SessionGrant, UnlinkRequest,
+    UnlinkResponse, begin_link_response, begin_login_response, complete_login_request,
+    poll_device_link_response, poll_device_login_response,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::control::v1::intake_service_server::{IntakeService, IntakeServiceServer};
@@ -896,6 +900,48 @@ impl AuthService for Service {
         _request: Request<GetLinkRequest>,
     ) -> Result<Response<GetLinkResponse>, Status> {
         Err(Status::unimplemented("the CLI does not link"))
+    }
+
+    async fn begin_fresh_sign_in(
+        &self,
+        _request: Request<BeginFreshSignInRequest>,
+    ) -> Result<Response<BeginFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn poll_fresh_sign_in(
+        &self,
+        _request: Request<PollFreshSignInRequest>,
+    ) -> Result<Response<PollFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn complete_fresh_sign_in(
+        &self,
+        _request: Request<CompleteFreshSignInRequest>,
+    ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn begin_host_confirm(
+        &self,
+        _request: Request<BeginHostConfirmRequest>,
+    ) -> Result<Response<BeginHostConfirmResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn get_accepted_state(
+        &self,
+        _request: Request<GetAcceptedStateRequest>,
+    ) -> Result<Response<GetAcceptedStateResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
+    }
+
+    async fn accept_owners(
+        &self,
+        _request: Request<AcceptOwnersRequest>,
+    ) -> Result<Response<AcceptOwnersResponse>, Status> {
+        Err(Status::unimplemented("not in the CLI tests"))
     }
 }
 
