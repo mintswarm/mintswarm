@@ -1,6 +1,7 @@
 //! `mintswarm-server facts import`: loads the fact journal's day files into the plane's facts
 //! table. Every day file is read through [`journal::read`] before the database is reached, so a
-//! journal that cannot be read stores nothing. The days are then appended oldest first, one
+//! journal that cannot be read stores nothing. One connection is then taken, so a database that
+//! cannot be reached fails the import whatever the journal holds. The days are then appended oldest first, one
 //! [`PgFacts::append`] per day file with its lines in file order, so feed order is journal write
 //! order while nothing else appends meanwhile. The store drops exact copies, so a second import
 //! stores nothing and reports every record as already there.
@@ -40,6 +41,8 @@ enum ImportError {
     Read(#[from] ReadError),
     #[error("cannot open a connection pool")]
     Pool,
+    #[error("cannot connect to the database")]
+    Connect,
     #[error("cannot append {}", path.display())]
     Append {
         path: PathBuf,
@@ -95,7 +98,12 @@ pub async fn run(
 
 async fn import(dir: &Path, config: &Config) -> Result<Report, ImportError> {
     let days = read_all(dir)?;
-    let store = PgFacts::new(plane::open_pool(config).map_err(|_| ImportError::Pool)?);
+    let pool = plane::open_pool(config).map_err(|_| ImportError::Pool)?;
+    // The pool connects lazily, and a journal without decodable lines appends nothing, so one
+    // connection is taken here for an unreachable database to fail whatever the journal holds.
+    // It goes back to the pool at once, for the appends to take.
+    drop(pool.get().await.map_err(|_| ImportError::Connect)?);
+    let store = PgFacts::new(pool);
     let mut report = Report::default();
     for day in days {
         for skipped in &day.skipped {

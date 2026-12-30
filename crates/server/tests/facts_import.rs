@@ -2,7 +2,7 @@
 //! journal write order, idempotence, the skipped lines, and failures that store nothing.
 //!
 //! The tests against a migrated database run only with `--features pg-tests` and a local
-//! Postgres or container image; the unreachable-database test always runs.
+//! Postgres or container image; the unreachable-database tests always run.
 
 use std::path::{Path, PathBuf};
 
@@ -47,18 +47,26 @@ fn assert_failed(ran: &Ran) {
     assert!(ran.stderr.ends_with('\n'), "{}", ran.stderr);
 }
 
-#[tokio::test]
-async fn an_unreachable_database_fails() {
-    // A port nothing listens on: bound, then released.
+/// The config of a database nothing listens for: a port bound, then released.
+fn unreachable() -> Config {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port")
         .port();
-    let config: Config = format!("host=127.0.0.1 port={port} user=nobody dbname=none")
+    format!("host=127.0.0.1 port={port} user=nobody dbname=none")
         .parse()
-        .expect("the config parses");
-    let ran = import(&fixture(), &config).await;
-    assert_failed(&ran);
+        .expect("the config parses")
+}
+
+#[tokio::test]
+async fn an_unreachable_database_fails() {
+    assert_failed(&import(&fixture(), &unreachable()).await);
+}
+
+#[tokio::test]
+async fn an_unreachable_database_fails_on_an_empty_journal() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    assert_failed(&import(dir.path(), &unreachable()).await);
 }
 
 #[cfg(feature = "pg-tests")]
