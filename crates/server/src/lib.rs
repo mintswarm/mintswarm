@@ -33,7 +33,9 @@
 //! subcommands do. [`login_tokens`] creates, revokes, removes and lists the static login tokens
 //! of the plane's token login providers, which the `login-tokens create|revoke|remove|list`
 //! subcommands do. [`secret`] loads a file's bytes, such as an App's private key, into the
-//! SecretStore as a new version of one entry, which the `secret set` subcommand does. [`tool`]
+//! SecretStore as a new version of one entry, which the `secret set` subcommand does.
+//! [`facts_import`] loads the fact journal's day files into the plane's facts table, which the
+//! `facts import` subcommand does. [`tool`]
 //! runs the plane's jobs and built-ins for one subject, as the keeper
 //! where they write: `tool file-tickets` files an approved decomposition's children, `tool
 //! land`, through [`land`], lands a pull request through the keeper's land operation, `tool
@@ -49,6 +51,7 @@ pub mod check_run;
 pub mod cla;
 pub mod comment;
 pub mod control_api;
+pub mod facts_import;
 pub mod label;
 pub mod land;
 pub mod login_tokens;
