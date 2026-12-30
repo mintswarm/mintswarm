@@ -99,6 +99,17 @@ pub(super) const CHECK_PASSED: &str = concat!(
     " RETURNING f.revision"
 );
 
+/// Records a failing operator check on the locked row: `$4` the options, `$5` the drift, `$6`
+/// the state, `$7` the clock reading; the raised revision as `checked_revision`, and
+/// `full_checked_at` left alone.
+pub(super) const CHECK_FAILED: &str = concat!(
+    "UPDATE mintswarm.field_maps f SET options = $4::text::jsonb, drift = $5::text::jsonb, \
+     state = $6::text, checked_at = $7::timestamptz, \
+     revision = f.revision + 1, checked_revision = f.revision + 1 WHERE ",
+    key!(),
+    " RETURNING f.revision"
+);
+
 /// Every SQL text above, for the checks below.
 #[cfg(test)]
 const ALL: &[&str] = &[
@@ -109,6 +120,7 @@ const ALL: &[&str] = &[
     CHECKED,
     RECORD,
     CHECK_PASSED,
+    CHECK_FAILED,
 ];
 
 #[cfg(test)]
