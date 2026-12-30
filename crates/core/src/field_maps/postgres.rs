@@ -24,8 +24,8 @@ use tokio_postgres::types::ToSql;
 
 use super::{
     DecodeError, FIELD_MAP_DRIFT, FieldMapKey, FieldMapRow, FieldReading, MapState, Observation,
-    ObservingJob, Outcome, Report, covering, drift_from_json, drift_to_json, evaluate,
-    options_from_json, options_to_json, pass_check, sql,
+    ObservingJob, OperatorFinding, Outcome, Report, covering, drift_from_json, drift_to_json,
+    evaluate, fail_check, options_from_json, options_to_json, pass_check, sql,
 };
 use crate::job_log::{NewEvent, PgJobLog, PgJobLogError, Source};
 use crate::limited::{Ending, LimitedClient, LimitedTx, SessionFailure};
@@ -546,6 +546,57 @@ impl PgFieldMaps {
         }
         .await;
         tx.end(passed).await
+    }
+
+    /// Records a failing operator check of the entry `sha256` that listed `options` and found
+    /// `findings`, as [`fail_check`] gives the row: `drifted`, the findings added, kept or
+    /// revived, every other mapping finding cleared, the options, `revision` raised and
+    /// `checked_revision` set to it, in one locked transaction. It appends no event: the check's
+    /// findings go to the operator's command. Returns whether it wrote: false when the row is gone
+    /// or under another sha256.
+    pub async fn check_failed(
+        &self,
+        key: &FieldMapKey,
+        sha256: &str,
+        options: BTreeMap<String, u64>,
+        findings: &[OperatorFinding],
+    ) -> Result<bool, PgFieldMapsError> {
+        let tx = self.begin().await?;
+        let failed = async {
+            let now: SystemTime = tx
+                .query_one(sql::CLOCK, &[])
+                .await?
+                .try_get(0)
+                .map_err(pg)?;
+            let locked = tx
+                .query_opt(
+                    sql::LOCK_ROW,
+                    &[&key.project.0, &key.tracker.as_str(), &key.role],
+                )
+                .await?;
+            let Some(row) = locked.as_ref().map(row_of).transpose()?.flatten() else {
+                return Ok(Ending::Rollback(false));
+            };
+            if row.config_sha256 != sha256 {
+                return Ok(Ending::Rollback(false));
+            }
+            let next = fail_check(&row, findings, options, now);
+            let options = options_to_json(&next.options).to_string();
+            let drift = drift_to_json(&next.drift).to_string();
+            let params: [&(dyn ToSql + Sync); 7] = [
+                &key.project.0,
+                &key.tracker.as_str(),
+                &key.role,
+                &options,
+                &drift,
+                &next.state.as_str(),
+                &now,
+            ];
+            tx.execute(sql::CHECK_FAILED, &params).await?;
+            Ok(Ending::Commit(true))
+        }
+        .await;
+        tx.end(failed).await
     }
 
     /// The fallback scope that covers a read of `option` on `issue`, with its finding, read

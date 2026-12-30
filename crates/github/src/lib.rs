@@ -11,6 +11,8 @@
 //! secrets, once and with no credential. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
+//! [`IssueFieldWrites`] creates an organisation's issue fields and adds options to them with the
+//! operator's token.
 //!
 //! [`GitHubReads`] is the read-only view of one repository, design §9 "Reads and writes":
 //! issues with their comments since a cursor, an issue's parent and its sub-issue links, a
@@ -185,6 +187,7 @@ mod git_data;
 mod identity;
 mod installations;
 mod issue_blockers;
+mod issue_field_writes;
 mod issue_text;
 mod jwt;
 mod key_store;
@@ -251,6 +254,9 @@ pub use installations::{UserInstallation, UserInstallationReads};
 pub use issue_blockers::{
     BLOCKERS_PER_ISSUE, IssueBlockers, IssueFilter, LABEL_EVENTS_PER_ISSUE, OpenIssues,
 };
+pub use issue_field_writes::{
+    FieldCreated, IssueField, IssueFieldWriteError, IssueFieldWrites, Written,
+};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_id_jwt, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use label_events::LabelEventReads;
@@ -297,6 +303,6 @@ pub use user_token::{
 };
 pub use workflow_runs::{WaitingRun, WorkflowRuns};
 pub use writes::{
-    ClosedIssue, CreatedIssue, IssueClose, IssueWrites, LISTING_WAITS, LinkWrite, NewIssue,
-    RecentIssue, WriteError,
+    ClosedIssue, CreatedIssue, EditedIssue, IssueClose, IssueWrites, LISTING_WAITS, LinkWrite,
+    NewIssue, RecentIssue, WriteError,
 };

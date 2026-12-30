@@ -1,5 +1,5 @@
 //! The typed sections of a tracker mapping, `mappings/<mapping-name>.yaml`: [`TrackerMapping`]
-//! reads a [`MappingDocument`]'s kinds, state, short title, verdicts and fields.
+//! reads a [`MappingDocument`]'s kinds, state, short title, verdicts, decision state and fields.
 //!
 //! The state takes either form a mapping may hold, and both give one [`StateSettings`]. The flat
 //! form's `options` stay as written. The section form, `states` and `extra` beside the location
@@ -13,6 +13,7 @@ use mintswarm_domain::role::Role;
 use mintswarm_domain::tracker::Kinds;
 use serde_json::Value;
 
+use crate::decision::{DecisionSettings, check_decision};
 use crate::documents::MappingDocument;
 use crate::schema::{check_kinds, check_location, field_spec, known, mapping};
 use crate::state::{check_options, check_state_section};
@@ -26,6 +27,7 @@ pub struct TrackerMapping {
     short_title: Option<FieldSource>,
     plan_verdict: Option<FieldSource>,
     decomp_verdict: Option<FieldSource>,
+    decision: Option<DecisionSettings>,
     fields: Option<Value>,
 }
 
@@ -57,6 +59,11 @@ impl TrackerMapping {
             short_title: location(&document.short_title, "short_title")?,
             plan_verdict: location(&document.plan_verdict, "plan_verdict")?,
             decomp_verdict: location(&document.decomp_verdict, "decomp_verdict")?,
+            decision: document
+                .decision
+                .as_ref()
+                .map(|block| check_decision(block, &root.key("decision")))
+                .transpose()?,
             fields: document.fields.clone(),
         })
     }
@@ -84,6 +91,11 @@ impl TrackerMapping {
     /// Where `decomp_verdict` lives on the tracker, `None` when the mapping has none.
     pub fn decomp_verdict(&self) -> Option<&FieldSource> {
         self.decomp_verdict.as_ref()
+    }
+
+    /// `decision`, where a Decision issue's state is kept, `None` when the mapping has none.
+    pub fn decision(&self) -> Option<&DecisionSettings> {
+        self.decision.as_ref()
     }
 
     /// The role's map from `fields.<role>`, with its mode, `None` when the entry is absent or

@@ -4,7 +4,8 @@
 //! observation whose commit got no answer, on the locked path or the clean one, is
 //! [`Recorded::Unconfirmed`]; a long wait for the row is the server's lock error; and every
 //! transaction that now rolls back, because it records or changes nothing or finds its row gone
-//! or under another sha256, writes no row and returns its connection.
+//! or under another sha256, a failing operator check's among them, writes no row and returns its
+//! connection.
 //!
 //! Against the server that never answers, the store has a lock wait of 100 ms and a margin of
 //! 200 ms, so a limit of 300 ms, on the real timer. Through a relay it has the default limits,
@@ -21,7 +22,7 @@ use mintswarm_domain::scale::Size;
 use tokio_postgres::{Client, NoTls};
 
 use super::{PgFieldMaps, PgFieldMapsError, Recorded};
-use crate::field_maps::{FieldMapKey, Observation, ObservingJob, sql};
+use crate::field_maps::{FieldMapKey, Observation, ObservingJob, OperatorFinding, sql};
 use crate::migrations;
 use crate::queue::{LOCK_IDLE_DEFAULT, LockBounds};
 use crate::testing::pg::silent::{GREETING, Last, Relay, bounded, pool, silent_server};
@@ -113,17 +114,27 @@ enum Call {
     Get,
     TrackConfig,
     CheckPassed,
+    CheckFailed,
     Scope,
 }
 
 impl Call {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Clock,
         Self::Get,
         Self::TrackConfig,
         Self::CheckPassed,
+        Self::CheckFailed,
         Self::Scope,
     ];
+}
+
+/// The findings of a failing check: the field is gone.
+fn findings() -> Vec<OperatorFinding> {
+    vec![OperatorFinding {
+        finding: FieldFinding::FieldMissing,
+        option: None,
+    }]
 }
 
 /// Makes `call` on `maps`.
@@ -135,6 +146,10 @@ async fn call(maps: &PgFieldMaps, call: Call) -> Result<(), PgFieldMapsError> {
         Call::TrackConfig => track(maps, &key, SHA, "1").await.map(drop),
         Call::CheckPassed => maps
             .check_passed(&key, SHA, Default::default())
+            .await
+            .map(drop),
+        Call::CheckFailed => maps
+            .check_failed(&key, SHA, Default::default(), &findings())
             .await
             .map(drop),
         Call::Scope => maps.scope(&key, &IssueNumber(1), None).await.map(drop),
@@ -282,33 +297,37 @@ async fn a_clean_observation_whose_commit_got_no_answer_is_unconfirmed() {
 
 #[tokio::test]
 async fn an_unanswered_commit_of_a_write_may_have_happened() {
-    for check in [false, true] {
+    for call in [Call::TrackConfig, Call::CheckPassed, Call::CheckFailed] {
         let (db, _admin) = setup().await;
         track(&direct(&db), &key("t"), SHA, "1")
             .await
             .expect("the row is tracked");
-        let arming = if check {
-            sql::CHECK_PASSED
-        } else {
-            sql::TRACK_CONFIG
+        let arming = match call {
+            Call::CheckPassed => sql::CHECK_PASSED,
+            Call::CheckFailed => sql::CHECK_FAILED,
+            _ => sql::TRACK_CONFIG,
         };
         let relay = Relay::start(db.config(), arming, "COMMIT", Last::Passed).await;
         let maps = relayed(&relay);
-        let ended = if check {
-            bounded(maps.check_passed(&key("t"), SHA, Default::default()))
+        let ended = match call {
+            Call::CheckPassed => bounded(maps.check_passed(&key("t"), SHA, Default::default()))
                 .await
-                .map(drop)
-        } else {
-            bounded(track(&maps, &key("t"), OTHER_SHA, "2"))
+                .map(drop),
+            Call::CheckFailed => {
+                bounded(maps.check_failed(&key("t"), SHA, Default::default(), &findings()))
+                    .await
+                    .map(drop)
+            }
+            _ => bounded(track(&maps, &key("t"), OTHER_SHA, "2"))
                 .await
-                .map(drop)
+                .map(drop),
         };
         let error = match ended {
             Err(error @ PgFieldMapsError::Unanswered(_)) => error,
-            ended => panic!("check {check}: {ended:?}"),
+            ended => panic!("{call:?}: {ended:?}"),
         };
-        assert!(error.may_have_committed(), "check {check}: {error:?}");
-        assert_eq!(maps.pool.status().size, 0, "check {check}");
+        assert!(error.may_have_committed(), "{call:?}: {error:?}");
+        assert_eq!(maps.pool.status().size, 0, "{call:?}");
     }
 }
 
@@ -407,6 +426,11 @@ async fn every_transaction_that_rolls_back_writes_no_row_and_returns_its_connect
             .await
             .expect("the database answers");
         assert!(!passed, "{which}");
+        let failed = maps
+            .check_failed(&key(which), sha256, Default::default(), &findings())
+            .await
+            .expect("the database answers");
+        assert!(!failed, "{which}");
         assert_eq!(writes(&admin).await, start, "{which}");
         pooled(which);
     }

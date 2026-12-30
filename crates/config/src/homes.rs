@@ -326,6 +326,7 @@ pub const HOMES: &[Home] = &[
     row("tracker.plan_verdict", M),
     row("tracker.decomp_verdict", M),
     row("tracker.short_title", M),
+    row("tracker.decision", M),
     row("tracker.fields", M),
     row("ceiling.version", C),
     row("ceiling.capabilities", C),

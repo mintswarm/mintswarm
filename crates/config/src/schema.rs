@@ -66,8 +66,12 @@
 //! unmapped, so no issue resolves to it. A present entry is a mapping holding only the source's
 //! key, `issue_type` or `label`, as a string: the other key is an unknown key, and a missing one is
 //! refused as missing. An absent `tracker.kinds` maps no kind, read from issue types. The optional
-//! `goal` and `idea` entries take the same shape and are held beside the work kinds: they are not
-//! work, and are never consulted when an issue's work kind is resolved.
+//! `goal`, `idea` and `decision` entries take the same shape and are held beside the work kinds:
+//! they are not work, and are never consulted when an issue's work kind is resolved.
+//!
+//! The `tracker.decision` check is the loader's own as well, `decision.rs` `check_decision`: the
+//! location keys of `tracker.state` and an `options` list holding each decision state exactly
+//! once.
 //!
 //! The `pipeline.gates.run` and `pipeline.gates.run_all` checks below are the loader's own: no
 //! dogfood floor refuses them on load. The loader refuses:
@@ -149,6 +153,7 @@ use serde_json::{Map, Value};
 
 use crate::activity::check_activity;
 use crate::cla::{Cla, check_contributions};
+use crate::decision::check_decision;
 use crate::homes::{DocumentKind, HomeError, refuse_homed_blocks};
 use crate::state::{check_options, check_state_section};
 use crate::{
@@ -343,7 +348,7 @@ pub(crate) const TOP_KEYS: [&str; 8] = [
 pub(crate) const COMPONENT_KEYS: [&str; 5] =
     ["description", "paths", "reviewers", "system", "domain"];
 /// The keys of `tracker`.
-pub(crate) const TRACKER_KEYS: [&str; 10] = [
+pub(crate) const TRACKER_KEYS: [&str; 11] = [
     "kind",
     "kinds",
     "components",
@@ -351,6 +356,7 @@ pub(crate) const TRACKER_KEYS: [&str; 10] = [
     "plan_verdict",
     "decomp_verdict",
     "short_title",
+    "decision",
     "fields",
     "ingest",
     "actions",
@@ -1087,6 +1093,9 @@ pub(crate) fn check_tracker(
             }
         }
     }
+    if let Some(decision) = tracker.get("decision") {
+        check_decision(decision, &path.key("decision"))?;
+    }
     if let Some(fields) = tracker.get("fields") {
         check_fields(fields, &path.key("fields"), roles)?;
     }
@@ -1130,14 +1139,22 @@ fn check_components_block(value: &Value, path: &Path) -> Result<(), Error> {
 }
 
 /// `tracker.kinds`, built into a [`Kinds`]. A missing `source` reads as `issue_types`; a missing
-/// kind entry leaves that kind unmapped. It also reads the optional `goal` and `idea` entries,
-/// held beside the work kinds.
+/// kind entry leaves that kind unmapped. It also reads the optional `goal`, `idea` and
+/// `decision` entries, held beside the work kinds.
 pub(crate) fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
     let map = mapping(value, path)?;
     known(
         map,
         path,
-        &["source", "design", "plan", "implementation", "goal", "idea"],
+        &[
+            "source",
+            "design",
+            "plan",
+            "implementation",
+            "goal",
+            "idea",
+            "decision",
+        ],
     )?;
     let labels = match map.get("source") {
         None => false,
@@ -1176,6 +1193,9 @@ pub(crate) fn check_kinds(value: &Value, path: &Path) -> Result<Kinds, Error> {
     }
     if let Some(idea) = kind_entry(map, path, "idea", name_key)? {
         kinds = kinds.with_idea(idea);
+    }
+    if let Some(decision) = kind_entry(map, path, "decision", name_key)? {
+        kinds = kinds.with_decision(decision);
     }
     Ok(kinds)
 }

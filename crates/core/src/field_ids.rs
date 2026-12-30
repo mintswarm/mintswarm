@@ -8,7 +8,8 @@
 //!   resolved for.
 //! - **Names.** Only the mapping's field-mode names are resolved ([`field_mode_names`]): those of
 //!   its state, short title, verdicts, `components` and `fields` roles. A labels-mode source asks
-//!   for nothing.
+//!   for nothing. [`field_mode_fields`] gives the same fields but the components field, each with
+//!   the shape the mapping asks of it, for the operator's `project fields setup`.
 //! - **Resolution.** A name with no entry at the lookup's settings commit is resolved through a
 //!   [`FieldIdResolver`], outside any transaction, all of a lookup's misses in one call. The
 //!   plane's resolver is [`InstallationFieldIdResolver`], which mints one token from the tracker's
@@ -35,12 +36,14 @@ use std::sync::Arc;
 
 use deadpool_postgres::Pool;
 use mintswarm_config::{MappingDocument, TrackerMapping};
-use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
+use mintswarm_domain::field::{FieldError, FieldFinding, FieldOption, FieldSource};
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId};
 use mintswarm_domain::project::Tracker;
 use mintswarm_domain::role::{PriorityRole, SizeRole};
+use mintswarm_domain::scale::Scale;
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{ClientError, FieldClient, RetryPolicy, TokenClient, TokenError};
+use mintswarm_rules::plan_decision::envelope::BANDS;
 
 pub use store::FieldIdStoreError;
 
@@ -59,34 +62,80 @@ pub fn field_account(tracker: &Tracker) -> Login {
     Login(account.to_ascii_lowercase())
 }
 
+/// The shape a field-mode section of a mapping asks of its field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldShape {
+    /// A single-select field with these options, by name, in mapping order.
+    SingleSelect(Vec<String>),
+    /// A free-text field.
+    Text,
+}
+
+/// The fields `document` puts in field mode, by name, each with its shape: the state's field
+/// over its options, each verdict's over the five bands, each field role's over its map's options,
+/// and the short title's as text. A field two sections name gets the options of both, in the
+/// order they are first named. The `components` block is left out, since its options are the
+/// project's components, not the mapping's. Labels-mode sources add nothing. A document that
+/// does not type is the error.
+pub fn field_mode_fields(
+    document: &MappingDocument,
+) -> Result<BTreeMap<String, FieldShape>, mintswarm_config::Error> {
+    let mapping = TrackerMapping::from_document(document)?;
+    let mut fields: BTreeMap<String, FieldShape> = BTreeMap::new();
+    let mut add = |source: Option<&FieldSource>, shape: FieldShape| {
+        let Some(FieldSource::Field { name }) = source else {
+            return;
+        };
+        match (fields.get_mut(name), shape) {
+            (None, shape) => {
+                fields.insert(name.clone(), shape);
+            }
+            (Some(FieldShape::SingleSelect(known)), FieldShape::SingleSelect(more)) => {
+                for option in more {
+                    if !known.contains(&option) {
+                        known.push(option);
+                    }
+                }
+            }
+            (Some(_), _) => {}
+        }
+    };
+    if let Some(state) = mapping.state() {
+        let options = state.options.iter().map(|option| option.name.clone());
+        add(
+            Some(&state.source),
+            FieldShape::SingleSelect(options.collect()),
+        );
+    }
+    let bands = || FieldShape::SingleSelect(BANDS.iter().map(|band| band.0.to_owned()).collect());
+    add(mapping.plan_verdict(), bands());
+    add(mapping.decomp_verdict(), bands());
+    if let Some(map) = mapping.field_map::<SizeRole>() {
+        add(Some(map.source()), map_options(map.options()));
+    }
+    if let Some(map) = mapping.field_map::<PriorityRole>() {
+        add(Some(map.source()), map_options(map.options()));
+    }
+    add(mapping.short_title(), FieldShape::Text);
+    Ok(fields)
+}
+
+/// A field role's map options as a single-select shape, in map order.
+fn map_options<S: Scale>(options: &[FieldOption<S>]) -> FieldShape {
+    FieldShape::SingleSelect(options.iter().map(|option| option.name.clone()).collect())
+}
+
 /// The names of the fields `document` puts in field mode: those of its state, short title and
 /// verdicts, of its size and priority fields, and of its `components` block. Labels-mode
 /// sources add nothing. A document that does not type is the error.
 ///
-/// The `components` block is read from its JSON, its `field` when its `source` is `field`:
-/// the config crate checks it only as strings and does not type it.
+/// They are the names of [`field_mode_fields`] and the `components` block's field, read from its
+/// JSON, its `field` when its `source` is `field`: the config crate checks it only as strings and
+/// does not type it.
 pub fn field_mode_names(
     document: &MappingDocument,
 ) -> Result<BTreeSet<String>, mintswarm_config::Error> {
-    let mapping = TrackerMapping::from_document(document)?;
-    let size = mapping.field_map::<SizeRole>();
-    let priority = mapping.field_map::<PriorityRole>();
-    let sources = [
-        mapping.state().map(|state| &state.source),
-        mapping.short_title(),
-        mapping.plan_verdict(),
-        mapping.decomp_verdict(),
-        size.as_ref().map(|map| map.source()),
-        priority.as_ref().map(|map| map.source()),
-    ];
-    let mut names: BTreeSet<String> = sources
-        .into_iter()
-        .flatten()
-        .filter_map(|source| match source {
-            FieldSource::Field { name } => Some(name.clone()),
-            FieldSource::Labels { .. } => None,
-        })
-        .collect();
+    let mut names: BTreeSet<String> = field_mode_fields(document)?.into_keys().collect();
     if let Some(name) = document.components.as_ref().and_then(components_field) {
         names.insert(name);
     }
@@ -521,4 +570,155 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = next.source();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use mintswarm_config::{MappingDocument, REQUIRED_OPTIONS};
+    use mintswarm_rules::plan_decision::envelope::BANDS;
+    use serde_json::{Value, json};
+
+    use super::{FieldShape, field_mode_fields, field_mode_names};
+
+    /// A mapping document of `value`.
+    fn document(value: Value) -> MappingDocument {
+        serde_json::from_value(value).expect("a mapping document")
+    }
+
+    fn single(options: &[&str]) -> FieldShape {
+        FieldShape::SingleSelect(options.iter().map(|option| (*option).to_owned()).collect())
+    }
+
+    fn bands() -> FieldShape {
+        FieldShape::SingleSelect(BANDS.iter().map(|band| band.0.to_owned()).collect())
+    }
+
+    /// The flat state on the field `msw-state`, over the required options.
+    fn flat_state() -> Value {
+        let options: Vec<Value> = REQUIRED_OPTIONS
+            .iter()
+            .map(|name| json!({ "name": name }))
+            .collect();
+        json!({ "source": "field", "field": "msw-state", "label": "msw-state:{option}", "status": "off", "options": options })
+    }
+
+    #[test]
+    fn every_field_mode_section_gives_its_field_and_shape() {
+        let mapping = document(json!({
+            "state": flat_state(),
+            "plan_verdict": { "source": "field", "field": "msw-plan", "label": "msw-plan:{option}" },
+            "decomp_verdict": { "source": "field", "field": "msw-decomp", "label": "msw-decomp:{option}" },
+            "short_title": { "source": "field", "field": "msw-short-title", "label": "msw-short-title:{option}" },
+            "components": { "source": "field", "field": "Component", "label": "component:{option}" },
+            "fields": {
+                "size": {
+                    "source": "field", "field": "Effort", "label": "effort:{option}", "default": "M",
+                    "options": {
+                        "XS": { "range": "XS" }, "S": { "range": "S" }, "M": { "range": "M" },
+                        "L": { "range": "L" }, "XL": { "range": "XL" }, "2XL": { "range": "2XL" },
+                        "3XL": { "range": "3XL" }, "4XL": { "range": "4XL" },
+                    },
+                },
+                "priority": {
+                    "source": "field", "field": "Priority", "label": "priority:{option}", "default": "medium",
+                    "options": {
+                        "High": { "range": "high", "write": false },
+                        "Medium": { "range": "medium", "write": false },
+                        "Low": { "range": "low", "write": false },
+                        "Urgent": { "range": "urgent", "write": false },
+                    },
+                },
+            },
+        }));
+        let fields = field_mode_fields(&mapping).expect("the mapping types");
+        let mut expected = BTreeMap::new();
+        expected.insert("msw-state".to_owned(), single(&REQUIRED_OPTIONS));
+        expected.insert("msw-plan".to_owned(), bands());
+        expected.insert("msw-decomp".to_owned(), bands());
+        expected.insert("msw-short-title".to_owned(), FieldShape::Text);
+        let FieldShape::SingleSelect(effort) = &fields["Effort"] else {
+            panic!("Effort is a single select: {fields:?}");
+        };
+        let mut effort = effort.clone();
+        effort.sort();
+        let mut sizes = vec!["XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL"];
+        sizes.sort_unstable();
+        assert_eq!(effort, sizes);
+        let FieldShape::SingleSelect(priority) = &fields["Priority"] else {
+            panic!("Priority is a single select: {fields:?}");
+        };
+        assert_eq!(priority.len(), 4, "{priority:?}");
+        for name in ["Effort", "Priority"] {
+            expected.insert(name.to_owned(), fields[name].clone());
+        }
+        assert_eq!(fields, expected);
+        assert!(!fields.contains_key("Component"), "{fields:?}");
+        let names = field_mode_names(&mapping).expect("the mapping types");
+        assert!(names.contains("Component"));
+        assert_eq!(names.len(), fields.len() + 1);
+    }
+
+    #[test]
+    fn a_section_form_state_gives_its_options_in_lifecycle_order_then_the_extra() {
+        let mapping = document(json!({
+            "state": {
+                "source": "field", "field": "msw-state", "label": "msw-state:{option}", "status": "off",
+                "states": { "queued": { "option": "waiting" } },
+                "extra": [{ "name": "plan approved" }],
+            },
+        }));
+        let fields = field_mode_fields(&mapping).expect("the mapping types");
+        let FieldShape::SingleSelect(options) = &fields["msw-state"] else {
+            panic!("the state is a single select: {fields:?}");
+        };
+        assert!(options.contains(&"waiting".to_owned()), "{options:?}");
+        assert!(!options.contains(&"queued".to_owned()), "{options:?}");
+        assert_eq!(options.last().map(String::as_str), Some("plan approved"));
+        assert_eq!(fields.len(), 1, "{fields:?}");
+    }
+
+    #[test]
+    fn labels_mode_and_off_give_no_field() {
+        let mapping = document(json!({
+            "state": {
+                "source": "labels", "label": "s:{option}", "status": "off",
+                "options": REQUIRED_OPTIONS.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+            },
+            "plan_verdict": { "source": "labels", "label": "plan:{option}" },
+            "short_title": { "source": "labels", "label": "title:{option}" },
+            "components": { "source": "labels", "label": "component:{name}" },
+            "fields": {
+                "size": { "source": "off" },
+                "priority": {
+                    "source": "labels", "label": "priority:{option}", "default": "medium",
+                    "options": {
+                        "High": { "range": "high" }, "Medium": { "range": "medium" },
+                        "Low": { "range": "low" }, "Urgent": { "range": "urgent" },
+                    },
+                },
+            },
+        }));
+        assert!(
+            field_mode_fields(&mapping)
+                .expect("the mapping types")
+                .is_empty()
+        );
+        assert!(
+            field_mode_names(&mapping)
+                .expect("the mapping types")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn two_verdicts_on_one_field_give_it_the_bands_once() {
+        let mapping = document(json!({
+            "plan_verdict": { "source": "field", "field": "Verdict", "label": "verdict:{option}" },
+            "decomp_verdict": { "source": "field", "field": "Verdict", "label": "verdict:{option}" },
+        }));
+        let fields = field_mode_fields(&mapping).expect("the mapping types");
+        assert_eq!(fields.get("Verdict"), Some(&bands()));
+    }
 }
