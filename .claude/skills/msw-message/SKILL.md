@@ -43,7 +43,7 @@ bash .claude/skills/msw-message/message.sh KIND NUMBER DATA_FILE [--again]
   {"steps": [{"text": "Create the ruleset.", "details": "```sh\nscripts/rules.sh\n```"}], "pr": "https://example.invalid/pull/17", "plan": "https://example.invalid/issues/1/artifacts/4"}
   ```
 
-- `qa-record`: `answers` (each `answer` with either `artefact` and `id`, which read the question from the saved artefact, or `question`), `answered` (`by`, and `url` of the comment for an answer on the tracker or `date`, `YYYY-MM-DD`, for one in the session), `about?`, `asked?` (`label` and `url` of where it was asked), `notes?` (a list). Prefer `artefact` and `id`: `preconditions.py` looks for the question word for word. For an answer to a review-cap comment, link that comment in `asked` and say in `notes` what it does not approve.
+- `qa-record`: `answers` (each `answer` with either `artefact` and `id`, which read the question from the saved artefact, or `question`), `answered` (`by`, and `url` of the comment for an answer on the tracker or `date`, `YYYY-MM-DD`, for one in the session), `about?`, `asked?` (`label` and `url` of where it was asked), `notes?` (a list). Prefer `artefact` and `id`: `preconditions.py` looks for the question word for word. For an answer to a review-cap comment, link that comment in `asked` and say in `notes` what it does not approve; for an `accept`, `notes` also list each accepted open finding, by id and severity, as a documented limit.
 
   ```json
   {"answers": [{"artefact": ".mintswarm/worktrees/mintswarm-1-x/.mintswarm/job/outputs/plan.md", "id": "q1", "answer": "Per user."}], "answered": {"by": "the maintainer", "date": "2026-12-20"}}

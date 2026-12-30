@@ -509,7 +509,7 @@ pipeline:
   merge-triage:
     agent: { model: haiku }          # the light triage of a conflict-resolving merge, before any re-review
   # The review caps of the artefact review stages: how many review rounds each may run before the owner
-  # is asked to continue or to accept.
+  # is asked to continue, to accept or to steer, the issue waiting at escalated (Session procedure, step 23).
   plan-review: { max_rounds: 3 }
   design-review: { max_rounds: 3 }
   decomposition-review: { max_rounds: 3 }
