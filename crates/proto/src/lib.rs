@@ -544,6 +544,11 @@ pub mod test_fixtures {
     /// re-blessed.
     pub const JOURNAL_V1_LINES: &str = include_str!("../tests/fixtures/otlp/journal-v1.jsonl");
 
+    /// The 23 golden journal lines at catalogue version 2, as the codec wrote them before
+    /// version 3: kept so that tests prove lines of older versions keep decoding, and never
+    /// re-blessed.
+    pub const JOURNAL_V2_LINES: &str = include_str!("../tests/fixtures/otlp/journal-v2.jsonl");
+
     /// Where the glossary schema is committed, relative to the workspace root: the one file
     /// outside [`FRONTMATTER_SCHEMAS`] that a reference relative to that directory may reach, such
     /// as the glossary drift test's reference to its `$defs/Entry`.
