@@ -48,8 +48,8 @@ name!(
     LinkStateName
 );
 name!(
-    /// The administration action kind a host confirmation or an admin window is bound to; W9
-    /// fixes its values.
+    /// The administration action kind a host confirmation or an admin window is bound to: an
+    /// auth.v1 `ActionKind` value name, such as `ACTION_KIND_BRANCH_PROTECTION`.
     AdminPurpose
 );
 name!(
@@ -256,6 +256,41 @@ pub struct GitHubLink {
     pub state: LinkStateName,
 }
 
+/// What opened a session's admin window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminWindowOpener {
+    /// A fresh GitHub authorisation of the session's linked account; the only opener whose
+    /// window holds the admin-level GitHub actions.
+    GithubFreshSignIn,
+    /// A fresh sign-in through an OIDC login provider.
+    OidcFreshSignIn,
+    /// A host operator's confirmation of a one-time code.
+    HostConfirmation,
+}
+
+/// Which admin window rule an admin-level action is tested under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdminScope {
+    /// An admin-level GitHub action, one of the endpoint table's admin rows: it needs a window
+    /// a GitHub fresh sign-in opened.
+    GitHub,
+    /// A plane administration action: any opener's window holds it.
+    Plane,
+}
+
+/// A session's admin window: when it last opened or was reset, the purpose it holds and what
+/// opened it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminWindowState {
+    /// When the window last opened or was reset; `None` is never opened.
+    pub at: Option<SystemTime>,
+    /// The one purpose the window holds; `None` holds every purpose.
+    pub purpose: Option<AdminPurpose>,
+    /// What opened the window; `None` while it was never opened.
+    pub opener: Option<AdminWindowOpener>,
+}
+
 /// A signed-in session of an identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -279,9 +314,10 @@ pub struct Session {
     pub login_fresh_at: Option<SystemTime>,
     /// When the admin window last opened or was reset; `None` is never opened.
     pub admin_window_at: Option<SystemTime>,
-    /// The confirmed purpose of a window a host confirmation opened; `None` for a window a
-    /// fresh sign-in opened.
+    /// The one purpose the admin window holds; `None` holds every purpose.
     pub admin_purpose: Option<AdminPurpose>,
+    /// What opened the admin window; `None` while it was never opened.
+    pub admin_window_opener: Option<AdminWindowOpener>,
     /// The last admission check.
     pub admitted_at: Option<SystemTime>,
     /// False for token-provider sessions.
