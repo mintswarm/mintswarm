@@ -13,6 +13,7 @@ pub mod auth;
 pub mod bundle;
 pub mod cla;
 pub mod codeowners;
+pub mod component_label;
 pub mod corpus;
 pub mod cost;
 pub mod ctrf;
