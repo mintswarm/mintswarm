@@ -3574,6 +3574,7 @@ terms:
     refs: ["docs/architecture/authentication.md"]
 
   - term: "config repository"
+    aliases: ["home repository"]
     definition: >-
       The served repository whose mintswarm config owners administer the plane,
       installation.config_repository in mintswarm.yaml; it defaults to the one served repository
@@ -4972,4 +4973,39 @@ terms:
       review states at merge.
     kind: "project"
     see: ["accepted state", "config owner"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "installation administrator"
+    definition: >-
+      A config owner of the config repository, who may perform every plane administration action
+      on any served repository.
+    kind: "project"
+    see: ["config owner", "config repository", "plane administration action"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "repository administrator"
+    definition: >-
+      A config owner of a served repository other than the config repository, who may perform
+      that repository's plane administration actions but not the installation-wide ones such as
+      revoking any session or static login tokens.
+    kind: "project"
+    see: ["config owner", "installation administrator", "plane administration action"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "bootstrap fallback"
+    definition: >-
+      The state in which no config owner with write access resolves for .mintswarm/config.yaml
+      in the config repository, during which bootstrap operators hold the installation
+      administrators' plane-record actions and the config repository's accept owners.
+    kind: "project"
+    see: ["bootstrap operator", "config owner", "installation administrator"]
+    refs: ["docs/architecture/authentication.md"]
+
+  - term: "admin check"
+    definition: >-
+      The plane's decision on whether a session may perform a plane administration action on a
+      repository, answered as allowed, confirm, refused or unavailable after recomputing the
+      accepted states.
+    kind: "project"
+    see: ["plane administration action", "admin window", "accepted state", "bootstrap fallback"]
     refs: ["docs/architecture/authentication.md"]
