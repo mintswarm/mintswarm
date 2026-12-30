@@ -5,7 +5,8 @@
 //! [`ItemDag`](crate::item_dag::ItemDag) passes, valid project records, handle registries of one tracker, registered runners, a
 //! scripted [`PinHost`](crate::pins::PinHost) and
 //! [`ProjectProbeHost`](crate::probe::ProjectProbeHost) in [`host`], a scripted
-//! [`PermissionSource`](crate::trust_permissions::PermissionSource) in [`permissions`], and,
+//! [`PermissionSource`](crate::trust_permissions::PermissionSource) in [`permissions`], a
+//! scripted [`OwnershipReads`](crate::accepted_states::OwnershipReads) in [`ownership`], and,
 //! behind the `pg-tests`
 //! feature, pinned permission policies and short-lived Postgres instances, and, behind the
 //! `test-fixtures` feature, a fake OpenID Connect issuer in `oidc_issuer`.
@@ -16,6 +17,7 @@ pub mod host;
 pub mod item_dag;
 #[cfg(feature = "test-fixtures")]
 pub mod oidc_issuer;
+pub mod ownership;
 pub mod permissions;
 #[cfg(feature = "pg-tests")]
 pub mod pg;
