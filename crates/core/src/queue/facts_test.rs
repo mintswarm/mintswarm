@@ -1,7 +1,9 @@
 //! [`PgJobQueue::complete_with_facts`] and [`PgJobQueue::fail_with_facts`] on a real database:
 //! the facts are stored with the end that commits, appended after the body's row locks and before
 //! the job log's head, never by an end that rolls back or whose fence is stale, not at all when
-//! there are none, and without deadlock beside other appenders of the facts and the job log.
+//! there are none, and without deadlock beside other appenders of the facts and the job log. A
+//! failing's facts are built after the fail, from the decision, the failed attempt's number and
+//! the transaction's kept clock, and never for a stale fence.
 //!
 //! Every completion here inserts an answer interaction and every failure withdraws an assumption
 //! its attempt asked, so each end writes job-log rows and takes the job log's head. Lock probes
@@ -9,7 +11,8 @@
 //! holds the row, and rolled back either way.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::Pool;
 use mintswarm_domain::ids::{AttemptId, Fence, IssueNumber, JobId, LeaseEpoch, ProjectId};
@@ -17,8 +20,8 @@ use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    Fenced, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope, NewWorkItem, RetrySettings,
-    Successors, TakeFilter, Taken,
+    AttemptFailure, Fenced, Holder, JobQueue, LoggedOutcome, NewJob, NewJobScope, NewWorkItem,
+    RetrySettings, Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{Executor, InteractionKind, JobKind, WorkItemKind};
 use mintswarm_proto::otlp::{self, Export, Origin};
@@ -33,7 +36,7 @@ use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 use super::question_sets::SetAsker;
-use super::{LimitedClient, PgJobQueue, PgJobQueueError};
+use super::{FailedAttempt, LimitedClient, PgJobQueue, PgJobQueueError};
 use crate::facts::{FactsAppended, PgFacts};
 use crate::job_log::{NewEvent, PgJobLog, Source};
 use crate::limited::LimitedTx;
@@ -163,6 +166,13 @@ async fn leased(queue: &PgJobQueue) -> Taken {
         .await
         .expect("the job is inserted")
         .remove(0);
+    let taken = take_effect(queue).await;
+    assert_eq!(taken.job.id, id);
+    taken
+}
+
+/// The one ready `effect` plane job, taken.
+async fn take_effect(queue: &PgJobQueue) -> Taken {
     let mut taken = queue
         .take(
             TakeFilter {
@@ -178,9 +188,7 @@ async fn leased(queue: &PgJobQueue) -> Taken {
         .await
         .expect("the queue answers");
     assert_eq!(taken.len(), 1, "one job is ready");
-    let taken = taken.remove(0);
-    assert_eq!(taken.job.id, id);
-    taken
+    taken.remove(0)
 }
 
 /// A fence of `taken`'s attempt with another lease epoch.
@@ -511,7 +519,7 @@ async fn failing_under(
                 AttemptOutcomeKind::Failed.into(),
                 Value::Null,
                 RETRIES,
-                &records(2),
+                |_: &FailedAttempt| records(2),
             )
             .await
     });
@@ -557,18 +565,77 @@ async fn failure_facts_follow_the_row_locks_and_precede_the_head() {
 async fn a_stale_failure_stores_no_fact() {
     let (_db, queue, admin) = setup().await;
     let taken = leased_with_assumption(&queue).await;
+    let mut built = false;
     let failed = queue
         .fail_with_facts(
             stale(&taken),
             AttemptOutcomeKind::Failed.into(),
             Value::Null,
             RETRIES,
-            &records(2),
+            |_: &FailedAttempt| {
+                built = true;
+                records(2)
+            },
         )
         .await
         .expect("the queue answers");
     assert_eq!(failed, Fenced::Stale);
+    assert!(!built, "a stale fence never builds the facts");
     assert_eq!(fact_rows(&admin).await, 0);
+}
+
+/// The end stamp the attempt log holds for the attempt of `fence`.
+async fn ended_at(admin: &Client, fence: &Fence) -> SystemTime {
+    admin
+        .query_one(
+            "SELECT ended_at FROM mintswarm.job_attempts WHERE attempt = $1",
+            &[&fence.attempt.0],
+        )
+        .await
+        .expect("the attempt is logged")
+        .get(0)
+}
+
+#[tokio::test]
+async fn built_failure_facts_see_the_decision_and_attempt() {
+    let (_db, queue, admin) = setup().await;
+    let mut taken = leased(&queue).await;
+    for (attempt, decision) in [
+        (1, RETRIES.decide(1)),
+        (2, RETRIES.decide(2)),
+        (3, RetryDecision::Escalate),
+    ] {
+        let seen = Arc::new(Mutex::new(None));
+        let builder_seen = Arc::clone(&seen);
+        let fence = taken.fence.clone();
+        let failed = queue
+            .fail_with_facts(
+                taken.fence,
+                AttemptOutcomeKind::Failed.into(),
+                Value::Null,
+                RETRIES,
+                move |failed: &FailedAttempt| {
+                    *builder_seen.lock().unwrap() = Some(*failed);
+                    records(1)
+                },
+            )
+            .await
+            .expect("the queue answers");
+        let Fenced::Accepted((answered, appended)) = failed else {
+            panic!("the fence is current");
+        };
+        let seen = seen.lock().unwrap().expect("the builder ran");
+        assert_eq!(seen.attempt, attempt);
+        assert_eq!(seen.decision, decision);
+        assert_eq!(answered, decision);
+        assert_eq!(seen.at, ended_at(&admin, &fence).await);
+        assert_eq!(appended.stored, 1);
+        if attempt < 3 {
+            taken = take_effect(&queue).await;
+        } else {
+            break;
+        }
+    }
 }
 
 #[tokio::test]
@@ -716,6 +783,26 @@ async fn log_appends(pool: &Pool, round: usize) {
     tx.commit().await.expect("the log alone commits");
 }
 
+/// The failing shape: a leased job whose attempt asked an assumption, refused with one fact, so
+/// no later round takes it again.
+async fn failure_with_facts(queue: &PgJobQueue, round: usize) {
+    let taken = leased_with_assumption(queue).await;
+    let failed = queue
+        .fail_with_facts(
+            taken.fence,
+            AttemptFailure::refused(AttemptOutcomeKind::Failed),
+            Value::Null,
+            RETRIES,
+            |_: &FailedAttempt| vec![record("failure", round)],
+        )
+        .await
+        .expect("the failing commits");
+    let Fenced::Accepted((_, appended)) = failed else {
+        panic!("the fence is current");
+    };
+    assert_eq!(appended.stored, 1);
+}
+
 /// The own-transaction shape: facts alone.
 async fn facts_alone(facts: &PgFacts, round: usize) {
     let appended = facts
@@ -756,6 +843,43 @@ async fn completions_with_facts_run_with_log_and_fact_appends_without_deadlock()
     let logged: i64 = scalar(&admin, "SELECT count(*) FROM mintswarm.job_log").await;
     // Each completion logs its answer's opening; each log round logs two plane events.
     assert_eq!(logged - logged_before, 3 * rounds);
+    let ids: BTreeSet<Uuid> = admin
+        .query("SELECT feed_id FROM mintswarm.facts", &[])
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(facts_head(&admin).await, ids.last().copied());
+}
+
+#[tokio::test]
+async fn failures_with_facts_run_with_log_and_fact_appends_without_deadlock() {
+    let (db, queue, admin) = setup().await;
+    let logs = pool(db.config());
+    let facts = PgFacts::new(pool(db.config())).with_lock_wait(LOCK_WAIT);
+    let failures = async {
+        for round in 0..ROUNDS {
+            failure_with_facts(&queue, round).await;
+        }
+    };
+    let log = async {
+        for round in 0..ROUNDS {
+            log_appends(&logs, round).await;
+        }
+    };
+    let alone = async {
+        for round in 0..ROUNDS {
+            facts_alone(&facts, round).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(failures, log, alone)
+    })
+    .await
+    .expect("every shape ends");
+    let rounds = i64::try_from(ROUNDS).unwrap();
+    assert_eq!(fact_rows(&admin).await, 3 * rounds);
     let ids: BTreeSet<Uuid> = admin
         .query("SELECT feed_id FROM mintswarm.facts", &[])
         .await

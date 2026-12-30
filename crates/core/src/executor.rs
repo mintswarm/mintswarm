@@ -18,6 +18,14 @@
 //!   queue's locked transaction, so they are stored exactly when that end commits. The records
 //!   the append refuses are reported as [`ExecutorReport::FactsRefused`], and the end commits
 //!   all the same.
+//! - **Failure facts.** An executor started with [`PlaneExecutor::start_with_facts`] adds its own
+//!   facts to the failure of a job whose handler names an issue
+//!   ([`PlaneJobHandler::fact_issue`]): an `error`, a `retry` when the queue retries it, and a
+//!   `rate_limited` for a throttled failure with the host's wait ([`facts`]). It names the
+//!   issue's item before the fail, outside the lock, and builds the facts in the failing's
+//!   locked transaction from the queue's decision, the failed attempt's number and the
+//!   transaction's plane clock. A plane-wide job, one with no number, a pull request's job and
+//!   an issue whose item is not found write none.
 //! - **Renewer.** Every [`Timings::renew`] it renews every running lease without the lock. A
 //!   revoked fence aborts its handler at once. A renewal that has not answered within
 //!   [`Timings::renew`] is given up and counts as failed, so a hanging call never holds up the
@@ -65,6 +73,9 @@
 pub mod effect;
 #[cfg(all(test, feature = "pg-tests"))]
 mod effect_test;
+pub mod facts;
+#[cfg(test)]
+mod facts_test;
 pub mod github_status;
 #[cfg(all(test, feature = "pg-tests"))]
 mod grace_test;
@@ -84,7 +95,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mintswarm_domain::ids::Fence;
-use mintswarm_domain::ids::JobId;
+use mintswarm_domain::ids::{IssueNumber, JobId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
@@ -103,9 +114,10 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::facts::{FactsAppended, Refusal};
-use crate::queue::{PgJobQueue, PgJobQueueError};
+use crate::queue::{FailedAttempt, PgJobQueue, PgJobQueueError};
 use crate::tracker::handles::TrackingError;
 
+use self::facts::{FailureFacts, failure_facts};
 use self::prune::PRUNE_INTERVAL;
 
 /// The coalesce key of the one `prune_attempts` job.
@@ -252,6 +264,14 @@ pub trait PlaneJobHandler: Send + Sync {
     /// to leave it exhausted for its escalation. `None` by default.
     fn reopen_exhausted(&self) -> Option<Duration> {
         None
+    }
+
+    /// The issue a failed `job` of this kind writes the executor's failure facts about, or
+    /// `None` for none: the number of a service job of one issue by default
+    /// ([`crate::facts::plane::job_issue`]). A handler whose number is a pull request's gives
+    /// `None`.
+    fn fact_issue(&self, job: &Job) -> Option<IssueNumber> {
+        crate::facts::plane::job_issue(job)
     }
 }
 
@@ -426,6 +446,8 @@ struct Shared {
     /// Asks the re-open task to re-open the exhausted repeating jobs and the exhausted jobs of
     /// the re-opened kinds. A request made while the task is busy is kept, so none is lost.
     reopen_repeating: Notify,
+    /// What the executor writes its failure facts with; `None` writes none.
+    facts: Option<FailureFacts>,
 }
 
 /// A running executor. Dropping it aborts every task it started, handlers included.
@@ -458,6 +480,54 @@ impl PlaneExecutor {
         timings: Timings,
         report: impl Fn(&ExecutorReport<'_>) + Send + Sync + 'static,
     ) -> Self {
+        Self::launch(
+            queue, listen, handlers, repeating, retries, timings, report, None,
+        )
+    }
+
+    /// [`PlaneExecutor::start`], writing the executor's own failure facts with `facts` on each
+    /// failed attempt of a job whose handler names an issue ([`facts`](self::facts)).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "start's arguments and the failure facts' writer, each given"
+    )]
+    pub fn start_with_facts(
+        queue: PgJobQueue,
+        listen: Config,
+        handlers: Handlers,
+        repeating: Vec<RepeatingJob>,
+        retries: RetrySettings,
+        timings: Timings,
+        report: impl Fn(&ExecutorReport<'_>) + Send + Sync + 'static,
+        facts: FailureFacts,
+    ) -> Self {
+        Self::launch(
+            queue,
+            listen,
+            handlers,
+            repeating,
+            retries,
+            timings,
+            report,
+            Some(facts),
+        )
+    }
+
+    /// Starts the executor of [`PlaneExecutor::start`], with failure facts when `facts` is set.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "start's arguments and the optional failure facts' writer, each given"
+    )]
+    fn launch(
+        queue: PgJobQueue,
+        listen: Config,
+        handlers: Handlers,
+        repeating: Vec<RepeatingJob>,
+        retries: RetrySettings,
+        timings: Timings,
+        report: impl Fn(&ExecutorReport<'_>) + Send + Sync + 'static,
+        facts: Option<FailureFacts>,
+    ) -> Self {
         let holder = Holder::Plane(Uuid::now_v7().to_string());
         let reopened = handlers
             .iter()
@@ -474,6 +544,7 @@ impl PlaneExecutor {
             repeating,
             reopened,
             reopen_repeating: Notify::new(),
+            facts,
         });
         let notify = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
@@ -735,6 +806,12 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
     };
     let id = job.id.clone();
     let kind = job.kind;
+    // The job and its issue, kept only when the executor writes failure facts about it.
+    let fact_job = shared
+        .facts
+        .as_ref()
+        .and_then(|_| handler.fact_issue(&job))
+        .map(|issue| (job.clone(), issue));
     let mut handle = AbortOnDrop(tokio::spawn(handler.run(job)));
     let result = match (&mut handle.0).await {
         Ok(result) => result,
@@ -783,9 +860,25 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 reopen: &shared.reopen_repeating,
                 settled: !repeats,
             };
+            // The item is named before the fail, outside the queue's lock.
+            let named = match (&shared.facts, fact_job) {
+                (Some(writer), Some((job, issue))) => writer
+                    .items
+                    .item(&job, issue)
+                    .await
+                    .map(|item| (&writer.origin, item)),
+                _ => None,
+            };
+            let build = move |attempt: &FailedAttempt| {
+                let mut built = facts;
+                if let Some((origin, item)) = &named {
+                    built.extend(failure_facts(origin, item, &failure, attempt));
+                }
+                built
+            };
             match shared
                 .queue
-                .fail_with_facts(fence, failure, Value::Null, retries, &facts)
+                .fail_with_facts(fence, failure, Value::Null, retries, build)
                 .await
             {
                 Ok(Fenced::Accepted((decision, appended))) => {

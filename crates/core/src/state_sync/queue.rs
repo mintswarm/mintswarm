@@ -1505,4 +1505,74 @@ where
     fn reopen_exhausted(&self) -> Option<Duration> {
         Some(PENDING_RETRY)
     }
+
+    /// [`evaluate_fact_issue`]: no issue for a pull request's evaluation.
+    fn fact_issue(&self, job: &Job) -> Option<IssueNumber> {
+        evaluate_fact_issue(job)
+    }
+}
+
+/// The issue a failed `evaluate` job writes the executor's failure facts about: `None` when its
+/// payload holds the PR cause, whose number is a pull request's, and otherwise the job's number
+/// ([`crate::facts::plane::job_issue`]).
+pub fn evaluate_fact_issue(job: &Job) -> Option<IssueNumber> {
+    if job.payload.get(PULL).is_some() {
+        return None;
+    }
+    crate::facts::plane::job_issue(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use mintswarm_domain::ids::{JobId, LeaseEpoch};
+    use mintswarm_proto::job::v1::JobStatus;
+
+    use super::*;
+
+    /// An `evaluate` job of issue 7 in project `p`, with `payload`.
+    fn evaluate_job(payload: Value) -> Job {
+        Job {
+            id: JobId("1".to_owned()),
+            scope: JobScope::Service(ServiceScope {
+                project: ProjectId("p".to_owned()),
+                issue: Some(IssueNumber(7)),
+            }),
+            kind: Kind::Job(JobKind::Evaluate),
+            executor: Executor::Plane,
+            status: JobStatus::Leased,
+            requirements: Value::Null,
+            payload,
+            priority: 0,
+            not_before: SystemTime::UNIX_EPOCH,
+            open_since: SystemTime::UNIX_EPOCH,
+            created_at: SystemTime::UNIX_EPOCH,
+            attempts: 0,
+            gate_rounds: 0,
+            coalesce_key: None,
+            rerun: false,
+            assigned_runner: None,
+            assigned_at: None,
+            last_executor: None,
+            lease: None,
+            lease_epoch: LeaseEpoch(1),
+            refused_at: None,
+        }
+    }
+
+    #[test]
+    fn a_pull_requests_evaluation_names_no_issue() {
+        let payload = Entry::pull().to_payload("h");
+        assert_eq!(evaluate_fact_issue(&evaluate_job(payload)), None);
+    }
+
+    #[test]
+    fn an_issues_evaluation_names_its_number() {
+        let payload = Entry::triggered(Vec::new()).to_payload("h");
+        assert_eq!(
+            evaluate_fact_issue(&evaluate_job(payload)),
+            Some(IssueNumber(7))
+        );
+    }
 }

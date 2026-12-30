@@ -89,6 +89,8 @@ fn state_changed(item: Item, provenance: Provenance) -> Fact {
             provenance,
             from: "ready".to_owned(),
             to: "implementing".to_owned(),
+            cause: None,
+            delivery: None,
         },
     })
 }

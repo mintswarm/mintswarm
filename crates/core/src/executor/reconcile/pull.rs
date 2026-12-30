@@ -76,15 +76,15 @@ use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
+use super::TrackerReads;
 use super::observed::{self, ObserveError, Reviewed, ReviewedCalls};
 use super::review_requests::{self, PullWriteError, RequestInputs};
-use super::{TrackerReads, failure};
 use crate::executor::{Done, HandlerFailure, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::postgres::PgTrackedItems;
 use crate::item_dag::{Mark, PullWrite, TrackedItems, TrackedItemsError};
 use crate::queue::PgJobQueue;
 use crate::state_sync::queue::PENDING_RETRY;
-use crate::tracker::{ReadFailure, ReadFailureKind};
+use crate::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
 use crate::watch::item_events::Changes;
 use crate::watch::{AdmissionLookup, AdmissionSettings, ProjectAdmission, TRANSIENT_RETRY_MIN};
 
@@ -422,7 +422,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
             let observed = observed::observe(calls, self.reads.as_ref(), &settings, reviewed)
                 .await
                 .map_err(|error| match error {
-                    ObserveError::Read(error) => failure(&error),
+                    ObserveError::Read(error) => attempt_failure(&error),
                     ObserveError::Calls(error) => {
                         tracing::warn!(target: "reconcile_pull", repository = key.repository(),
                             number = key.number().0, %error, "the observed review was not written");
@@ -454,7 +454,7 @@ impl<R: PullReads + 'static> ReconcilePull<R> {
         let pr = key.number().clone();
         let gone_or = |error: &R::Error| match error.read_failure() {
             ReadFailureKind::NotFound => Ok(Read::Gone),
-            _ => Err(failure(error)),
+            _ => Err(attempt_failure(error)),
         };
         let detail = match self.reads.read_pull(repository, settings, pr.clone()).await {
             Ok(detail) => detail,
@@ -593,5 +593,11 @@ impl<R: PullReads + 'static> PlaneJobHandler for ReconcilePull<R> {
 
     fn reopen_exhausted(&self) -> Option<Duration> {
         Some(PENDING_RETRY)
+    }
+
+    /// `None`: the job's number is a pull request's, so a failed `reconcile_pull` writes no
+    /// executor facts on it.
+    fn fact_issue(&self, _job: &Job) -> Option<IssueNumber> {
+        None
     }
 }

@@ -1085,6 +1085,24 @@ impl PgJobQueue {
         retries: impl FnOnce(Kind) -> Retries,
         expect: Option<(i64, &Holder)>,
     ) -> Result<Fenced<RetryDecision>, PgJobQueueError> {
+        Ok(
+            match Self::fail_counted_in(tx, fence, failure, usage, retries, expect).await? {
+                Fenced::Accepted((decision, _)) => Fenced::Accepted(decision),
+                Fenced::Stale => Fenced::Stale,
+            },
+        )
+    }
+
+    /// [`PgJobQueue::fail_in`], giving with the decision the failed attempt's number: the job's
+    /// counted attempts before the fail, plus one, which the decision was made at.
+    pub(crate) async fn fail_counted_in(
+        tx: &LockedTx,
+        fence: &Fence,
+        failure: AttemptFailure,
+        usage: &Value,
+        retries: impl FnOnce(Kind) -> Retries,
+        expect: Option<(i64, &Holder)>,
+    ) -> Result<Fenced<(RetryDecision, u32)>, PgJobQueueError> {
         let Some(job) = fenced_in(tx, fence).await? else {
             return Ok(Fenced::Stale);
         };
@@ -1093,7 +1111,8 @@ impl PgJobQueue {
         {
             return Ok(Fenced::Stale);
         }
-        let decision = failure.decide(retries(job.kind), job.attempts.saturating_add(1));
+        let attempt = job.attempts.saturating_add(1);
+        let decision = failure.decide(retries(job.kind), attempt);
         match decision {
             RetryDecision::Retry { delay } => {
                 tx.execute(sql::FAIL_RETRY, &[&job.key, &seconds(delay)])
@@ -1116,7 +1135,7 @@ impl PgJobQueue {
         .await?;
         Self::withdraw_assumptions_in(tx, std::slice::from_ref(&fence.attempt.0), ATTEMPT_FAILED)
             .await?;
-        Ok(Fenced::Accepted(decision))
+        Ok(Fenced::Accepted((decision, attempt)))
     }
 
     /// [`JobQueue::coalesce`] in the caller's locked transaction `tx`, whose end writes it: no
@@ -2566,26 +2585,37 @@ impl PgJobQueue {
         stale_as_value(completed)
     }
 
-    /// [`JobQueue::fail`], appending the records of `facts` with `PgFacts::append_in` in the same
-    /// locked transaction, as the facts of the act the failed attempt took.
+    /// [`JobQueue::fail`], appending the records that `facts` builds with `PgFacts::append_in` in
+    /// the same locked transaction, as the facts of the act the failed attempt took and of the
+    /// failure itself.
     ///
-    /// The append is the body's last statement: after `fail_in`, its row locks and its withdrawal
-    /// of the attempt's assumptions, and immediately before the transaction's finish, whose first
-    /// call that takes the job log's head appends the interaction changes, with no other lock
-    /// between them. A stale fence, which `fail_in` answers as [`Fenced::Stale`], appends nothing,
-    /// and neither does an empty `facts`. A failure that does not commit stores none of its facts.
+    /// The order is `fail_in`, with its row locks and its withdrawal of the attempt's
+    /// assumptions; then a read of the transaction's kept clock, which reads a setting and takes
+    /// no lock; then `facts`, given the [`FailedAttempt`], with no I/O; then the append, the
+    /// body's last statement, immediately before the transaction's finish, whose first call that
+    /// takes the job log's head appends the interaction changes, with no other lock between them.
+    /// [`FailedAttempt::at`] is that kept clock, the reading `fail_in` stamps the retry's
+    /// `not_before` and the job log's end of the attempt with. A stale fence, which `fail_in`
+    /// answers as [`Fenced::Stale`], never calls `facts` and appends nothing, and an empty list
+    /// sends nothing. A failure that does not commit stores none of its facts.
     pub async fn fail_with_facts(
         &self,
         fence: Fence,
         failure: AttemptFailure,
         usage: Value,
         retries: Retries,
-        facts: &[Export],
+        facts: impl FnOnce(&FailedAttempt) -> Vec<Export> + Send,
     ) -> Result<Fenced<(RetryDecision, FactsAppended)>, PgJobQueueError> {
         self.locked(async |tx| {
-            match Self::fail_in(tx, &fence, failure, &usage, |_| retries, None).await? {
-                Fenced::Accepted(decision) => {
-                    let appended = append_facts_in(tx, facts).await?;
+            match Self::fail_counted_in(tx, &fence, failure, &usage, |_| retries, None).await? {
+                Fenced::Accepted((decision, attempt)) => {
+                    let at = Self::clock_in(tx).await?;
+                    let built = facts(&FailedAttempt {
+                        decision,
+                        attempt,
+                        at,
+                    });
+                    let appended = append_facts_in(tx, &built).await?;
                     Ok(Fenced::Accepted((decision, appended)))
                 }
                 Fenced::Stale => Ok(Fenced::Stale),
@@ -2593,6 +2623,19 @@ impl PgJobQueue {
         })
         .await
     }
+}
+
+/// What [`PgJobQueue::fail_with_facts`] gives the builder of a failure's facts, read in its
+/// locked transaction after the fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedAttempt {
+    /// The queue's retry decision for the failed attempt.
+    pub decision: RetryDecision,
+    /// The failed attempt's number, counting from 1: the job's counted attempts before the fail,
+    /// plus one.
+    pub attempt: u32,
+    /// The failing transaction's kept plane clock, the reading taken after its lock was granted.
+    pub at: SystemTime,
 }
 
 /// The first of an accepted pair, leaving out what its facts append did.
@@ -2708,7 +2751,7 @@ impl JobQueue for PgJobQueue {
         retries: Retries,
     ) -> Result<Fenced<RetryDecision>, PgJobQueueError> {
         let failed = self
-            .fail_with_facts(fence, outcome.into(), usage, retries, &[])
+            .fail_with_facts(fence, outcome.into(), usage, retries, |_| Vec::new())
             .await?;
         Ok(first(failed))
     }
