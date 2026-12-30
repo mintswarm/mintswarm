@@ -414,6 +414,7 @@ impl AuthServiceImpl {
                 login_fresh_at: interactive.then_some(now),
                 admin_window_at: None,
                 admin_purpose: None,
+                admin_window_opener: None,
                 admitted_at: Some(now),
                 interactive,
                 github: github.clone(),

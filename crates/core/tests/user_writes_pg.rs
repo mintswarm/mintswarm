@@ -500,6 +500,7 @@ async fn linked_caller(pool: &Pool, now: SystemTime) -> Caller {
         login_fresh_at: Some(now),
         admin_window_at: None,
         admin_purpose: None,
+        admin_window_opener: None,
         admitted_at: Some(now),
         interactive: true,
         github: Some(GitHubSessionFacts {
