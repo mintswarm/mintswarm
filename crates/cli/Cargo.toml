@@ -31,9 +31,10 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # The current-thread runtime `main` runs each command on, `time` for the call deadline,
 # `sync` for the session read once per command, `process` and `io-util` for the keychain tools
-# and their stdin, `signal` for Ctrl-C at the token prompt, and `net` for the oidc login's
-# loopback listener on 127.0.0.1.
-tokio = { workspace = true, features = ["rt", "time", "sync", "process", "io-util", "signal", "net"] }
+# and their stdin, `signal` for Ctrl-C at the token prompt, `net` for the oidc login's
+# loopback listener on 127.0.0.1, and `macros` for the `select!` that listener answers its
+# connections with concurrently.
+tokio = { workspace = true, features = ["rt", "time", "sync", "process", "io-util", "signal", "net", "macros"] }
 # Reads the config file.
 toml = { workspace = true }
 tonic = { workspace = true }

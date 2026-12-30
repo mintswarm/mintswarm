@@ -3,15 +3,18 @@
 //!
 //! When the plane answers `redirect`, the issuer sends the browser back to
 //! `http://127.0.0.1:<port>/callback` with the flow's `state` and a `code` or an `error`. The
-//! listener answers each request on its own: another path is `404` and a `state` other than the
-//! flow's is `400`, both ignored; an `error` with the flow's `state` ends the login, and the first
-//! `code` with it gets a short page and completes it. Dropping the listener closes the socket.
+//! listener answers each connection on its own and concurrently, giving each 10 s to send its
+//! request: another path is `404` and a `state` other than the flow's is `400`, both ignored; an
+//! `error` with the flow's `state` ends the login, and the first `code` with it gets a short page
+//! and completes it. Dropping the listener closes the socket.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout};
 
 /// The path the issuer redirects to.
 const CALLBACK_PATH: &str = "/callback";
@@ -76,15 +79,25 @@ impl Loopback {
     /// [`Wait::TimedOut`] when none comes within `within`, and [`Wait::Failed`] when the socket
     /// fails.
     pub async fn wait(&self, state: &str, within: Duration) -> Result<Callback, Wait> {
-        let deadline = Instant::now() + within;
+        let deadline = sleep_until(Instant::now() + within);
+        tokio::pin!(deadline);
+        let state: Arc<str> = Arc::from(state);
+        // Each connection is answered in its own task, so one that is idle or slow (a browser's
+        // speculative preconnect, another local process) never holds the redirect back. The
+        // tasks still running are aborted when the set drops.
+        let mut answers = JoinSet::new();
         loop {
-            let (stream, _) = match timeout_at(deadline, self.listener.accept()).await {
-                Ok(Ok(accepted)) => accepted,
-                Ok(Err(error)) => return Err(Wait::Failed(error)),
-                Err(_) => return Err(Wait::TimedOut),
-            };
-            if let Some(callback) = answer(stream, state).await {
-                return Ok(callback);
+            tokio::select! {
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        answers.spawn(answer(stream, Arc::clone(&state)));
+                    }
+                    Err(error) => return Err(Wait::Failed(error)),
+                },
+                Some(Ok(Some(callback))) = answers.join_next(), if !answers.is_empty() => {
+                    return Ok(callback);
+                }
+                () = &mut deadline => return Err(Wait::TimedOut),
             }
         }
     }
@@ -92,7 +105,7 @@ impl Loopback {
 
 /// Reads one request from `stream` and answers it: the callback when it carries `state` with a
 /// `code` or an `error`, and `None` for anything else.
-async fn answer(mut stream: TcpStream, state: &str) -> Option<Callback> {
+async fn answer(mut stream: TcpStream, state: Arc<str>) -> Option<Callback> {
     let Ok(Some(target)) = timeout(REQUEST_TIMEOUT, request_target(&mut stream)).await else {
         respond(&mut stream, 400, "This is not a sign-in redirect.").await;
         return None;
@@ -108,7 +121,7 @@ async fn answer(mut stream: TcpStream, state: &str) -> Option<Callback> {
             (decode(key)? == name).then(|| decode(value)).flatten()
         })
     };
-    if parameter("state").as_deref() != Some(state) {
+    if parameter("state").as_deref() != Some(&*state) {
         respond(&mut stream, 400, "This redirect is not this sign-in's.").await;
         return None;
     }
@@ -214,7 +227,39 @@ pub fn state_of(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, state_of};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    use super::{Callback, Loopback, decode, state_of};
+
+    #[tokio::test]
+    async fn an_idle_connection_does_not_hold_the_redirect_back() {
+        let loopback = Loopback::open().await.expect("bind");
+        let address = loopback.listener.local_addr().expect("address");
+        let redirect = async {
+            // Opened first and never sends a byte, as a browser's speculative preconnect.
+            let _idle = TcpStream::connect(address).await.expect("idle connect");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut stream = TcpStream::connect(address).await.expect("connect");
+            stream
+                .write_all(b"GET /callback?state=s-1&code=c-1 HTTP/1.1\r\nhost: x\r\n\r\n")
+                .await
+                .expect("write");
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer).await;
+            answer
+        };
+        // Well under the 10 s a connection is given to send its request.
+        let (callback, answer) =
+            tokio::join!(loopback.wait("s-1", Duration::from_secs(3)), redirect);
+        assert_eq!(
+            callback.expect("callback"),
+            Callback::Code("c-1".to_owned())
+        );
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    }
 
     #[test]
     fn a_query_value_is_percent_decoded() {
