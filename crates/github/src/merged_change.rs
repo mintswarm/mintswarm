@@ -75,7 +75,9 @@ impl GitHubReads {
     }
 
     /// The merged pull request whose merge commit `commit` is, with its opener, its merger and
-    /// its reviews at the merge; `None` when GitHub lists none, as for a direct push. Of the
+    /// its reviews at the merge; `None` when GitHub lists none, as for a direct push, and when
+    /// none of those listed has `commit` as its merge commit, as for any but the last commit of
+    /// a rebase merge, which the ownership rule then does not count. Of the
     /// pull requests listed with a merge time, in GitHub's order, the first that is merged with
     /// `commit` as its merge commit is taken. One that is merged without a merge time is
     /// [`ReadError::Unexpected`].

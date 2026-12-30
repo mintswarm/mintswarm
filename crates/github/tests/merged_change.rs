@@ -216,6 +216,27 @@ async fn a_pull_request_merged_as_another_commit_is_no_change() {
     assert_eq!(responder.requests().len(), 2);
 }
 
+/// Any but the last commit of a rebase merge: GitHub lists the pull request that introduced it,
+/// whose merge commit is the last rebased commit, so the commit reads as no change.
+#[tokio::test]
+async fn an_earlier_commit_of_a_rebase_merge_is_no_change() {
+    let responder = Responder::start().await;
+    responder.reply(200, COMMIT_PULLS);
+    responder.reply(
+        200,
+        changed(PULL, |pull| {
+            pull["merge_commit_sha"] = json!("9a8b7c6d5e4f30211f0e9d8c7b6a5f4e3d2c1b0a");
+        }),
+    );
+    assert_eq!(merged_change(&responder).await.unwrap(), None);
+    let paths: Vec<String> = responder
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(paths, [PULLS_PATH.to_owned(), PULL_PATH.to_owned()]);
+}
+
 #[tokio::test]
 async fn a_deleted_merger_is_read_as_none() {
     let responder = Responder::start().await;

@@ -1,10 +1,10 @@
 //! The ownership rule: which commits move a branch's accepted state forward under the ownership
 //! policy, and the state of each review of a merged change as it stood at the merge.
 //!
-//! [`advance`] walks the commits since the accepted state, oldest first, each as a
-//! [`BranchCommit`] with its CODEOWNERS change flag, its [`MergedChange`] and the config owners
-//! under the state before it, and returns the new accepted commit with the first commit that did
-//! not count. [`reviews_at_merge`] folds a pull request's timed review timeline into each review's
+//! [`advance`] walks the branch's first-parent commits since the accepted state, oldest first,
+//! each as a [`BranchCommit`] with its CODEOWNERS change flag, its [`MergedChange`] and the config
+//! owners under the state before it, and returns the new accepted commit with the first commit
+//! that did not count. [`reviews_at_merge`] folds a pull request's timed review timeline into each review's
 //! state at its merge, as GitHub reported it. The rule makes no read and never compares a
 //! review's commit with a head.
 
@@ -136,13 +136,17 @@ pub fn touches_codeowners<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool 
         .any(|path| CODEOWNERS_PATHS.contains(&path))
 }
 
-/// One commit on a branch since its accepted state, with what the rule needs of it.
+/// One commit of a branch's first-parent history since its accepted state, with what the rule
+/// needs of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchCommit {
     pub commit: RevId,
     /// Whether it adds, changes or removes a file at any of [`CODEOWNERS_PATHS`].
     pub codeowners_change: bool,
-    /// The merged pull request whose merge commit it is; `None` for a direct push.
+    /// The merged pull request whose merge commit it is; `None` for a direct push, and for a
+    /// commit that a merged pull request introduced but that is not its merge commit, such as
+    /// any but the last commit of a rebase merge. A `None` change never counts under
+    /// [`OwnershipChanges::Reviewed`].
     pub change: Option<MergedChange>,
     /// The config owners under the state before the commit.
     pub owners: Vec<Login>,
@@ -157,8 +161,8 @@ pub struct Advance {
     pub drift: Option<RevId>,
 }
 
-/// The accepted state of `branch` after `commits`, its commits since `accepted`, oldest first,
-/// under `policy`.
+/// The accepted state of `branch` after `commits`, its first-parent history since `accepted`,
+/// oldest first, under `policy`.
 ///
 /// Under [`OwnershipChanges::Github`] the last commit is accepted, with no drift. Under
 /// [`OwnershipChanges::Reviewed`] a commit on the settings branch, or a CODEOWNERS change, counts
