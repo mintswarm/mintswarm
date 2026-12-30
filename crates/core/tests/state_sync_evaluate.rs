@@ -1385,3 +1385,90 @@ async fn a_parent_closed_in_another_value_with_an_open_child_is_reopened_in_one_
     assert_eq!(own.outcome, Outcome::Unchanged);
     assert_eq!(fake.writes().len(), writes);
 }
+
+#[tokio::test]
+async fn a_written_value_gives_its_transition() {
+    let fake = tracker();
+    seed(&fake, 5, true, BLOCKED, &[], 0);
+    let before = SystemTime::now();
+    let evaluation = evaluate(
+        &fake,
+        &settings(StatusMode::Off),
+        IssueNumber(5),
+        &no_change(),
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(evaluation.outcome, Outcome::Written);
+    let transition = evaluation.transition.expect("a value was written");
+    assert_eq!(transition.from, BLOCKED);
+    assert_eq!(transition.to, QUEUED);
+    assert!(transition.at >= before);
+    assert_eq!(transition.kind, Some(IssueType::Implementation));
+    assert_eq!(transition.labels, ["mintswarm"]);
+}
+
+#[tokio::test]
+async fn an_unchanged_value_gives_no_transition() {
+    let fake = tracker();
+    seed(&fake, 5, true, QUEUED, &[], 0);
+    let evaluation = evaluate(
+        &fake,
+        &settings(StatusMode::Off),
+        IssueNumber(5),
+        &no_change(),
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(evaluation.outcome, Outcome::Unchanged);
+    assert_eq!(evaluation.transition, None);
+}
+
+#[tokio::test]
+async fn a_failure_after_the_value_write_keeps_the_transition() {
+    let fake = tracker();
+    seed(&fake, 5, true, BLOCKED, &[], 0);
+    fake.fail_next_call(FakeCall::SetStatus);
+    let evaluation = evaluate(
+        &fake,
+        &settings(StatusMode::IssueStatus),
+        IssueNumber(5),
+        &no_change(),
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(evaluation.outcome, Outcome::Failed);
+    assert_eq!(set_fields(&fake.writes(), 5), vec![Some(QUEUED.to_owned())]);
+    let transition = evaluation.transition.expect("the value write is kept");
+    assert_eq!(
+        (transition.from.as_str(), transition.to.as_str()),
+        (BLOCKED, QUEUED)
+    );
+}
+
+#[tokio::test]
+async fn a_restarted_evaluation_gives_the_transition_of_its_second_pass() {
+    // The value moves from `blocked` to `done` after the first read, so the evaluation starts
+    // again once and writes from `done`.
+    let fake = tracker();
+    seed(&fake, 5, true, BLOCKED, &[], 0);
+    fake.script_field_changes(&IssueNumber(5), field_source(), vec![Some(DONE.to_owned())]);
+    let evaluation = evaluate(
+        &fake,
+        &settings(StatusMode::Off),
+        IssueNumber(5),
+        &no_change(),
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(evaluation.outcome, Outcome::Written);
+    let transition = evaluation.transition.expect("the second pass wrote");
+    assert_eq!(
+        (transition.from.as_str(), transition.to.as_str()),
+        (DONE, QUEUED)
+    );
+}
