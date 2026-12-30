@@ -1,0 +1,195 @@
+[
+  {
+    "author": {
+      "date": "2026-12-20T08:55:00Z",
+      "email": "bob@example.com",
+      "name": "Bob"
+    },
+    "committer": {
+      "date": "2026-12-20T08:55:00Z",
+      "email": "bob@example.com",
+      "name": "Bob"
+    },
+    "event": "committed",
+    "html_url": "https://github.com/acme/widgets/commit/9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+    "message": "chore: add carol",
+    "node_id": "C_placeholder1000400",
+    "parents": [
+      {
+        "html_url": "https://github.com/acme/widgets/commit/1f2e3d4c5b6a79881726354453627180a9b8c7d6",
+        "sha": "1f2e3d4c5b6a79881726354453627180a9b8c7d6",
+        "url": "https://api.github.com/repos/acme/widgets/git/commits/1f2e3d4c5b6a79881726354453627180a9b8c7d6"
+      }
+    ],
+    "sha": "9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+    "tree": {
+      "sha": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d",
+      "url": "https://api.github.com/repos/acme/widgets/git/trees/0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d"
+    },
+    "url": "https://api.github.com/repos/acme/widgets/git/commits/9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+    "verification": {
+      "payload": null,
+      "reason": "unsigned",
+      "signature": null,
+      "verified": false,
+      "verified_at": null
+    }
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000001,
+      "login": "bob",
+      "node_id": "U_placeholder1000001",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-20T09:01:00Z",
+    "event": "review_requested",
+    "id": 1000501,
+    "node_id": "E_placeholder1000501",
+    "performed_via_github_app": null,
+    "requested_reviewer": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "review_requester": {
+      "gravatar_id": "",
+      "id": 1000001,
+      "login": "bob",
+      "node_id": "U_placeholder1000001",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000501"
+  },
+  {
+    "author_association": "CONTRIBUTOR",
+    "commit_id": "9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+    "event": "reviewed",
+    "id": 1000601,
+    "node_id": "PRR_placeholder1000601",
+    "state": "dismissed",
+    "submitted_at": "2026-12-20T10:00:00Z",
+    "updated_at": "2026-12-20T10:30:00Z",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000002,
+      "login": "carol",
+      "node_id": "U_placeholder1000002",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-20T10:30:00Z",
+    "dismissed_review": {
+      "dismissal_commit_id": null,
+      "dismissal_message": "Not an owner of this file yet.",
+      "review_id": 1000601,
+      "state": "approved"
+    },
+    "event": "review_dismissed",
+    "id": 1000502,
+    "node_id": "E_placeholder1000502",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000502"
+  },
+  {
+    "author_association": "CONTRIBUTOR",
+    "commit_id": "9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+    "event": "reviewed",
+    "id": 1000602,
+    "node_id": "PRR_placeholder1000602",
+    "state": "approved",
+    "submitted_at": "2026-12-20T11:00:00Z",
+    "updated_at": "2026-12-20T11:00:00Z",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    }
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "commit_id": "5e7f3a91c04b2d68e1f0a9b8c7d6e5f4a3b2c1d0",
+    "commit_url": "https://api.github.com/repos/acme/widgets/commits/5e7f3a91c04b2d68e1f0a9b8c7d6e5f4a3b2c1d0",
+    "created_at": "2026-12-20T12:00:00Z",
+    "event": "merged",
+    "id": 1000503,
+    "node_id": "E_placeholder1000503",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000503"
+  },
+  {
+    "actor": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    },
+    "commit_id": null,
+    "commit_url": null,
+    "created_at": "2026-12-20T12:00:00Z",
+    "event": "closed",
+    "id": 1000504,
+    "node_id": "E_placeholder1000504",
+    "performed_via_github_app": null,
+    "url": "https://api.github.com/repos/acme/widgets/issues/events/1000504"
+  },
+  {
+    "author_association": "CONTRIBUTOR",
+    "commit_id": "9c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d",
+    "event": "reviewed",
+    "id": 1000603,
+    "node_id": "PRR_placeholder1000603",
+    "state": "commented",
+    "submitted_at": "2026-12-20T13:00:00Z",
+    "updated_at": "2026-12-20T13:00:00Z",
+    "user": {
+      "gravatar_id": "",
+      "id": 1000000,
+      "login": "ada",
+      "node_id": "U_placeholder1000000",
+      "site_admin": false,
+      "type": "User",
+      "user_view_type": "public"
+    }
+  }
+]

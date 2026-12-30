@@ -92,7 +92,11 @@
 //! order, and [`GitHubReads::read_review_timeline`] reads a pull request's review requests,
 //! reviews and dismissals as
 //! [`ReviewTimelineEvent`](mintswarm_domain::tracker::ReviewTimelineEvent)s, in timeline order
-//! too.
+//! too. For the ownership rule (R20), [`GitHubReads::read_commit_pulls`] lists a commit's pull
+//! requests as [`CommitPull`]s, [`GitHubReads::read_review_states`] reads a pull request's reviews
+//! and dismissals with their ids and times, and [`GitHubReads::read_merged_change`] reads the
+//! merged pull request a commit came from, with its opener, its merger and its reviews at the
+//! merge, as a [`MergedChange`](mintswarm_domain::auth::MergedChange).
 //! [`EditHistoryReads`] reads the edit history of its body or of a comment on it through
 //! read-only GraphQL queries, as
 //! [`EditHistory`](mintswarm_domain::cla::EditHistory): each edit's editor and time, whether the
@@ -186,6 +190,7 @@ mod label_setters;
 mod labels;
 mod limit;
 mod membership;
+mod merged_change;
 mod merges;
 mod meter;
 mod project_reads;
@@ -249,6 +254,7 @@ pub use label_events::LabelEventReads;
 pub use labels::LabelWrites;
 pub use limit::{CONTENT_PER_HOUR, CONTENT_PER_MINUTE, ContentLimiter};
 pub use membership::{Membership, MembershipReads};
+pub use merged_change::CommitPull;
 pub use merges::{MergeClient, MergeError};
 pub use meter::{CORE_RESOURCE, GRAPHQL_RESOURCE, Meter, Metered, Quota};
 pub use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
