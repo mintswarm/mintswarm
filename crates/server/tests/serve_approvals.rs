@@ -669,6 +669,7 @@ impl PlaneJobHandler for Reconciled {
             Ok(Done {
                 usage: Value::Null,
                 successors: Successors::default(),
+                facts: Vec::new(),
             })
         })
     }

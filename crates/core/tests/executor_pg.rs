@@ -828,7 +828,7 @@ struct AlwaysFails;
 
 impl PlaneJobHandler for AlwaysFails {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptFailure::failed()) })
+        Box::pin(async { Err(AttemptFailure::failed().into()) })
     }
 }
 
@@ -842,7 +842,8 @@ impl PlaneJobHandler for ThrottledForAnHour {
                 outcome: AttemptOutcomeKind::Throttled,
                 retry_after: Some(Duration::from_secs(3600)),
                 class: RetryClass::Retryable,
-            })
+            }
+            .into())
         })
     }
 }
@@ -1117,7 +1118,7 @@ struct FailsAndReopens {
 
 impl PlaneJobHandler for FailsAndReopens {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptFailure::failed()) })
+        Box::pin(async { Err(AttemptFailure::failed().into()) })
     }
 
     fn reopen_exhausted(&self) -> Option<Duration> {
@@ -1284,7 +1285,8 @@ impl PlaneJobHandler for RefusesOrFails {
                 AttemptFailure::refused(AttemptOutcomeKind::Failed)
             } else {
                 AttemptFailure::failed()
-            })
+            }
+            .into())
         })
     }
 

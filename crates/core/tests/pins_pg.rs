@@ -302,7 +302,7 @@ impl Setup {
             .pop()
             .expect("a pin job is ready");
         let result = handler.run(taken.job.clone()).await;
-        let result = match result {
+        let result = match result.map_err(|failed| failed.failure) {
             Ok(done) => {
                 let completed = self
                     .queue

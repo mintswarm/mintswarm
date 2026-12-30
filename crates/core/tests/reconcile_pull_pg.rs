@@ -271,7 +271,10 @@ impl Fixture {
         self.plan(key).await;
         let taken = self.take().await;
         let id = taken.job.id.clone();
-        let result = handler.run(taken.job).await;
+        let result = handler
+            .run(taken.job)
+            .await
+            .map_err(|failed| failed.failure);
         match &result {
             Ok(done) => {
                 self.queue

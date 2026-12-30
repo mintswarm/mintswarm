@@ -1090,7 +1090,7 @@ where
             _ => None,
         };
         let Some((project, sweep, admission)) = scope else {
-            return Box::pin(async { Err(AttemptFailure::failed()) });
+            return Box::pin(async { Err(AttemptFailure::failed().into()) });
         };
         let AdmissionLookup::Loaded(settings) = admission else {
             return Box::pin(async {
@@ -1098,7 +1098,8 @@ where
                     outcome: AttemptOutcomeKind::Failed,
                     retry_after: Some(TRANSIENT_RETRY_MIN),
                     class: RetryClass::Retryable,
-                })
+                }
+                .into())
             });
         };
         let sweep = Sweep {
@@ -1142,6 +1143,7 @@ where
                     }),
                     ..Successors::default()
                 },
+                facts: Vec::new(),
             })
         })
     }
@@ -1200,7 +1202,7 @@ impl<C: CheckpointStore + 'static> PlaneJobHandler for SweepCommitHandler<C> {
         let since = commit_since(&job.payload).map(str::to_owned);
         Box::pin(async move {
             let (Some((repository, store)), Some(since)) = (scope, since) else {
-                return Err(AttemptFailure::failed());
+                return Err(AttemptFailure::failed().into());
             };
             store.advance(&repository, &since).await.map_err(|error| {
                 let warning = checkpoint_warning(C::may_have_committed(&error));
@@ -1210,6 +1212,7 @@ impl<C: CheckpointStore + 'static> PlaneJobHandler for SweepCommitHandler<C> {
             Ok(Done {
                 usage: json!({ "since": since }),
                 successors: Successors::default(),
+                facts: Vec::new(),
             })
         })
     }

@@ -529,6 +529,7 @@ impl PlaneJobHandler for Reconciled {
             Ok(Done {
                 usage: Value::Null,
                 successors: Successors::default(),
+                facts: Vec::new(),
             })
         })
     }
@@ -956,7 +957,7 @@ impl PlaneJobHandler for Held {
         Box::pin(async move {
             held.fetch_add(1, Ordering::SeqCst);
             if released.wait_for(|released| *released).await.is_err() {
-                return Err(AttemptFailure::failed());
+                return Err(AttemptFailure::failed().into());
             }
             inner.run(job).await
         })

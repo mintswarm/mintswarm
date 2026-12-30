@@ -398,7 +398,7 @@ struct AlwaysFails;
 
 impl PlaneJobHandler for AlwaysFails {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptFailure::failed()) })
+        Box::pin(async { Err(AttemptFailure::failed().into()) })
     }
 }
 

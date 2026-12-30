@@ -79,7 +79,7 @@ use serde_json::{Value, json};
 use super::observed::{self, ObserveError, Reviewed, ReviewedCalls};
 use super::review_requests::{self, PullWriteError, RequestInputs};
 use super::{TrackerReads, failure};
-use crate::executor::{Done, HandlerFuture, PlaneJobHandler};
+use crate::executor::{Done, HandlerFailure, HandlerFuture, PlaneJobHandler};
 use crate::item_dag::postgres::PgTrackedItems;
 use crate::item_dag::{Mark, PullWrite, TrackedItems, TrackedItemsError};
 use crate::queue::PgJobQueue;
@@ -583,7 +583,12 @@ pub fn reconcile_pull_job(key: &PullKey, priority: i32) -> NewJob {
 impl<R: PullReads + 'static> PlaneJobHandler for ReconcilePull<R> {
     fn run(&self, job: Job) -> HandlerFuture {
         let handler = self.clone();
-        Box::pin(async move { handler.reconcile_pull(&job).await })
+        Box::pin(async move {
+            handler
+                .reconcile_pull(&job)
+                .await
+                .map_err(HandlerFailure::from)
+        })
     }
 
     fn reopen_exhausted(&self) -> Option<Duration> {
