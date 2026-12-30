@@ -42,10 +42,12 @@ use mintswarm_proto::job::queue::{
 };
 use mintswarm_proto::job::specified;
 use mintswarm_proto::job::v1::{BlockReason, Executor, InteractionKind, JobKind, JobStatus};
+use mintswarm_proto::otlp::Export;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 
+use crate::facts::{FactsAppended, PgFacts, PgFactsError};
 use crate::item_dag::PgItemDag;
 use crate::runs::{PgRuns, RunId};
 
@@ -170,6 +172,10 @@ pub enum PgJobQueueError {
     /// A value is out of the store's or the domain's range.
     #[error("a job queue value is out of range: {0}")]
     OutOfRange(String),
+    /// A facts append in the locked transaction failed for a reason with no queue meaning: the
+    /// transaction's isolation level, a `feed_id` past the last, or an unreadable stored row.
+    #[error("the facts append failed")]
+    Facts(#[source] PgFactsError),
 }
 
 impl PgJobQueueError {
@@ -187,6 +193,20 @@ impl From<TxError> for PgJobQueueError {
             TxError::Lock(error) => Self::Lock(error),
             TxError::Unanswered(error) => Self::Unanswered(error),
             error @ TxError::LogId(_) => Self::OutOfRange(error.to_string()),
+        }
+    }
+}
+
+/// A facts append's error as the queue's: a refused statement as the module's `pg` maps it, so a
+/// lock wait that ran out is [`PgJobQueueError::Lock`], a missing answer and a pool error as the
+/// queue's own, and every other as [`PgJobQueueError::Facts`].
+impl From<PgFactsError> for PgJobQueueError {
+    fn from(error: PgFactsError) -> Self {
+        match error {
+            PgFactsError::Query(error) => pg(error),
+            PgFactsError::Unanswered(error) => Self::Unanswered(error),
+            PgFactsError::Pool(error) => Self::Pool(error),
+            error => Self::Facts(error),
         }
     }
 }
@@ -2513,6 +2533,87 @@ impl PgJobQueue {
     }
 }
 
+impl PgJobQueue {
+    /// [`JobQueue::complete`], appending the records of `facts` with `PgFacts::append_in` in the
+    /// same locked transaction, as the facts of the act the job took.
+    ///
+    /// The append is the body's last statement: after `end_leased_in` and `continue_in` and
+    /// every row lock they take, and immediately before the transaction's finish, whose first
+    /// call that takes the job log's head appends the interaction changes, with no other lock
+    /// between them (`docs/architecture/job-log.md`, "The `append_in` contract", rule 3). A stale
+    /// fence is refused inside `end_leased_in`, before the append, and the transaction rolls back
+    /// with nothing stored. An empty `facts` sends no facts statement and takes no `facts_head`
+    /// lock. A completion that does not commit stores none of its facts.
+    pub async fn complete_with_facts(
+        &self,
+        fence: Fence,
+        outcome: LoggedOutcome,
+        usage: Value,
+        successors: Successors,
+        continue_for: Option<ContinueFor>,
+        facts: &[Export],
+    ) -> Result<Fenced<(Completed, FactsAppended)>, PgJobQueueError> {
+        let completed = self
+            .locked(async |tx| {
+                let ended =
+                    Self::end_leased_in(tx, &fence, outcome, &usage, successors, continue_for)
+                        .await?;
+                let completed = self.continue_in(tx, ended, &[]).await?;
+                let appended = append_facts_in(tx, facts).await?;
+                Ok((completed, appended))
+            })
+            .await;
+        stale_as_value(completed)
+    }
+
+    /// [`JobQueue::fail`], appending the records of `facts` with `PgFacts::append_in` in the same
+    /// locked transaction, as the facts of the act the failed attempt took.
+    ///
+    /// The append is the body's last statement: after `fail_in`, its row locks and its withdrawal
+    /// of the attempt's assumptions, and immediately before the transaction's finish, whose first
+    /// call that takes the job log's head appends the interaction changes, with no other lock
+    /// between them. A stale fence, which `fail_in` answers as [`Fenced::Stale`], appends nothing,
+    /// and neither does an empty `facts`. A failure that does not commit stores none of its facts.
+    pub async fn fail_with_facts(
+        &self,
+        fence: Fence,
+        failure: AttemptFailure,
+        usage: Value,
+        retries: Retries,
+        facts: &[Export],
+    ) -> Result<Fenced<(RetryDecision, FactsAppended)>, PgJobQueueError> {
+        self.locked(async |tx| {
+            match Self::fail_in(tx, &fence, failure, &usage, |_| retries, None).await? {
+                Fenced::Accepted(decision) => {
+                    let appended = append_facts_in(tx, facts).await?;
+                    Ok(Fenced::Accepted((decision, appended)))
+                }
+                Fenced::Stale => Ok(Fenced::Stale),
+            }
+        })
+        .await
+    }
+}
+
+/// The first of an accepted pair, leaving out what its facts append did.
+fn first<T, U>(fenced: Fenced<(T, U)>) -> Fenced<T> {
+    match fenced {
+        Fenced::Accepted((value, _)) => Fenced::Accepted(value),
+        Fenced::Stale => Fenced::Stale,
+    }
+}
+
+/// Appends `facts` in the locked transaction `tx`, with nothing sent for an empty list.
+async fn append_facts_in(
+    tx: &LockedTx,
+    facts: &[Export],
+) -> Result<FactsAppended, PgJobQueueError> {
+    if facts.is_empty() {
+        return Ok(FactsAppended::default());
+    }
+    Ok(PgFacts::append_in(tx.client(), facts).await?)
+}
+
 /// `result`, of a fenced write that has been rolled back if it failed, with the refusal of a stale
 /// fence as a value.
 fn stale_as_value<T>(result: Result<T, PgJobQueueError>) -> Result<Fenced<T>, PgJobQueueError> {
@@ -2594,14 +2695,9 @@ impl JobQueue for PgJobQueue {
         continue_for: Option<ContinueFor>,
     ) -> Result<Fenced<Completed>, PgJobQueueError> {
         let completed = self
-            .locked(async |tx| {
-                let ended =
-                    Self::end_leased_in(tx, &fence, outcome, &usage, successors, continue_for)
-                        .await?;
-                self.continue_in(tx, ended, &[]).await
-            })
-            .await;
-        stale_as_value(completed)
+            .complete_with_facts(fence, outcome, usage, successors, continue_for, &[])
+            .await?;
+        Ok(first(completed))
     }
 
     async fn fail(
@@ -2611,9 +2707,10 @@ impl JobQueue for PgJobQueue {
         usage: Value,
         retries: Retries,
     ) -> Result<Fenced<RetryDecision>, PgJobQueueError> {
-        let failure: AttemptFailure = outcome.into();
-        self.locked(async |tx| Self::fail_in(tx, &fence, failure, &usage, |_| retries, None).await)
-            .await
+        let failed = self
+            .fail_with_facts(fence, outcome.into(), usage, retries, &[])
+            .await?;
+        Ok(first(failed))
     }
 
     async fn suspend(

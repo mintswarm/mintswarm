@@ -49,7 +49,7 @@ impl PlaneJobHandler for GithubStatusPoll {
                     "{}",
                     store_warning(error.may_have_committed())
                 );
-                return Err(AttemptFailure::failed());
+                return Err(AttemptFailure::failed().into());
             }
             Ok(Done {
                 usage: json!({ "reachable": reachable }),
@@ -57,6 +57,7 @@ impl PlaneJobHandler for GithubStatusPoll {
                     repeat_after: Some(handler.interval),
                     ..Successors::default()
                 },
+                facts: Vec::new(),
             })
         })
     }

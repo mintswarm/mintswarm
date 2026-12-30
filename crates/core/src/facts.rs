@@ -28,11 +28,18 @@
 //!   `ListFacts` pages the rows after a feed-id cursor, `GetReport` folds every row through
 //!   `rules::metrics` into the report `tool metrics report` prints; `GetTotals` answers
 //!   `UNIMPLEMENTED` after the session check until the plane serves the totals snapshot.
+//! - **Plane facts.** [`plane`] builds the facts the plane writes about its own acts, with
+//!   provenance `live` and source `plane`, keyed by the tracker and issue number the caller
+//!   gives; a plane job's handler hands them to its job's completion or failure, which appends
+//!   them in the queue's locked transaction.
 //! - **No update or delete.** The store has no statement that updates or deletes a `facts` row,
 //!   and no retention.
 
 #[cfg(all(test, feature = "pg-tests"))]
 mod in_tx_test;
+pub mod plane;
+#[cfg(test)]
+mod plane_test;
 mod service;
 #[cfg(test)]
 mod service_test;

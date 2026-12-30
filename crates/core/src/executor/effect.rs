@@ -259,11 +259,11 @@ where
         Box::pin(async move {
             let run = match run {
                 Some(Ok(run)) => run,
-                Some(Err(error)) => return Err(tracking_failure(&error)),
-                None => return Err(AttemptFailure::failed()),
+                Some(Err(error)) => return Err(tracking_failure(&error).into()),
+                None => return Err(AttemptFailure::failed().into()),
             };
             if !run.sync(&Asked::of(&job.payload)).await {
-                return Err(AttemptFailure::failed());
+                return Err(AttemptFailure::failed().into());
             }
             Ok(Done {
                 usage: Value::Null,
@@ -274,6 +274,7 @@ where
                     }),
                     ..Successors::default()
                 },
+                facts: Vec::new(),
             })
         })
     }

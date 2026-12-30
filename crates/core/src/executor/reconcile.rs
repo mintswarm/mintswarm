@@ -89,7 +89,7 @@ use mintswarm_proto::watch::v1::ActorClass;
 use mintswarm_rules::approver::item_owner;
 use serde_json::{Value, json};
 
-use super::{Done, HandlerFuture, PlaneJobHandler, priority_read};
+use super::{Done, HandlerFailure, HandlerFuture, PlaneJobHandler, priority_read};
 use crate::item_dag::postgres::PgTrackedItems;
 use crate::item_dag::sources::{self, ProjectSources, SourceItem};
 use crate::item_dag::{
@@ -756,7 +756,7 @@ impl<R: ReconcileReads + 'static> Reconcile<R> {
 impl<R: ReconcileReads + 'static> PlaneJobHandler for Reconcile<R> {
     fn run(&self, job: Job) -> HandlerFuture {
         let handler = self.clone();
-        Box::pin(async move { handler.reconcile(&job).await })
+        Box::pin(async move { handler.reconcile(&job).await.map_err(HandlerFailure::from) })
     }
 
     fn reopen_exhausted(&self) -> Option<Duration> {

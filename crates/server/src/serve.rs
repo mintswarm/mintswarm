@@ -595,6 +595,12 @@ impl Report {
             ),
             ExecutorReport::Exhausted(job) => event("exhausted", None, Some(job), None),
             ExecutorReport::Graced(moved) => event("graced", None, None, Some(moved.to_string())),
+            ExecutorReport::FactsRefused { job, refused } => event(
+                "facts_refused",
+                None,
+                Some(job),
+                Some(refused.len().to_string()),
+            ),
         }
     }
 
@@ -4782,6 +4788,7 @@ projects:
     fn each_executor_assigner_and_queue_report_is_one_json_line_with_its_keys() {
         use mintswarm_core::assigner::AssignerReport;
         use mintswarm_core::executor::{ExecutorReport, Step};
+        use mintswarm_core::facts::Refusal;
         use mintswarm_core::watch::{JobLogReport, PgWatchLogError, WatchError};
         use mintswarm_domain::ids::{JobId, RunnerId};
         use mintswarm_domain::queue::RetryDecision;
@@ -4789,6 +4796,11 @@ projects:
         use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
         let job = JobId("7".to_owned());
+        let refused = [0, 1].map(|record| Refusal {
+            request: 0,
+            record,
+            error: mintswarm_proto::otlp::Error::Fact("not a fact".to_owned()),
+        });
         let cases = [
             (
                 Report::QueueWaiting("not migrated".to_owned()),
@@ -4833,6 +4845,13 @@ projects:
             (
                 Report::executor(&ExecutorReport::Graced(3)),
                 serde_json::json!({ "executor": "graced", "detail": "3" }),
+            ),
+            (
+                Report::executor(&ExecutorReport::FactsRefused {
+                    job: &job,
+                    refused: &refused,
+                }),
+                serde_json::json!({ "executor": "facts_refused", "job": "7", "detail": "2" }),
             ),
             (
                 Report::executor(&ExecutorReport::Failed {

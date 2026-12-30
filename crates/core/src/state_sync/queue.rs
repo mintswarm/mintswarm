@@ -1460,7 +1460,7 @@ where
         };
         Box::pin(async move {
             let Some((project, issue, evaluator)) = scope else {
-                return Err(AttemptFailure::failed());
+                return Err(AttemptFailure::failed().into());
             };
             let now = queue
                 .plane_time()
@@ -1483,7 +1483,7 @@ where
                 .await
                 .map_err(|_| AttemptFailure::failed())?;
             if evaluated.retry {
-                return Err(AttemptFailure::failed());
+                return Err(AttemptFailure::failed().into());
             }
             let (base, repeat_after) =
                 completion(evaluated.settle, decoded.aside.as_ref(), now, settle);
@@ -1497,6 +1497,7 @@ where
                     }),
                     ..Successors::default()
                 },
+                facts: Vec::new(),
             })
         })
     }

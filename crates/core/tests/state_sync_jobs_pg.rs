@@ -938,6 +938,7 @@ impl PlaneJobHandler for Reconciled {
             Ok(Done {
                 usage: Value::Null,
                 successors: Successors::default(),
+                facts: Vec::new(),
             })
         })
     }
@@ -1815,7 +1816,8 @@ async fn an_evaluation_of_a_project_whose_tracker_is_a_source_is_refused_for_goo
     let failure = handler
         .run(taken.job)
         .await
-        .expect_err("a source write is refused");
+        .expect_err("a source write is refused")
+        .failure;
     assert_eq!(failure.class, RetryClass::Never);
     let decision = world
         .queue
