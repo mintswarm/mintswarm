@@ -370,6 +370,8 @@ mintswarm-server secret set bee-key --config mintswarm.yaml --from-file bee.priv
 
 It writes the bytes of the `--from-file` file, unchanged and trailing newline included, as a new version of the SecretStore entry the name gives, such as the `private_key` of an `apps` entry, in a transaction of its own. It uses `database` and `secret_store`, but the whole file must load, `listen` included, with the same overrides as `serve`, `MINTSWARM_SECRET_STORE_KEY` among them. It reads the file, then opens the SecretStore from `secret_store` as `serve` does, and only then connects, so a refusal writes nothing. On success it prints `set <name> version <uuid>` on stdout and exits 0; it never prints the value, in errors either. It exits 2 for a bad argument, an empty name among them, settings that do not load, a file that cannot be read or is empty, and a `secret_store.key` that cannot be read or is not the base64 of 32 bytes, all before the database is reached, and 1 when the database fails. A commit that got no answer may have written the version all the same, and the error says so. Setting a name again only adds a newer version, which reads then give, so a retry is harmless. On a fresh database, run [`migrate`](#applying-the-migrations) first.
 
+An oidc provider of the installation document, `installation.yaml`, names its client secret only under `oidc-clients/`, such as `oidc-clients/corp`. Store there only client secrets meant for those providers, which the config repository's owners may use, and never those of `mintswarm.yaml`'s own oidc providers, which name entries outside it.
+
 ## Creating the sign-in App with `setup apps`
 
 ```sh
