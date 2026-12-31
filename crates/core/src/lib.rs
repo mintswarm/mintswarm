@@ -52,9 +52,9 @@
 //! endpoint accepts a user token (R11), and whether a person is ever offered it.
 //! [`accepted_states`] keeps each project's accepted ownership states of its default branch and
 //! settings location up to date on pushes, with drift, and gives their config owners.
-//! [`availability`] decides each action's availability for a caller on an item or pull request,
-//! with its fallback URLs, CODEOWNERS ownership at accepted states, the envoy's grants cache and
-//! the per-request loader. [`admin_window`] holds the admin window's rules for actions: the
+//! [`availability`] decides each action's availability for a caller on an item, a pull request
+//! or a repository, with its fallback URLs, CODEOWNERS ownership at accepted states, the envoy's
+//! grants cache and the per-request loader. [`admin_window`] holds the admin window's rules for actions: the
 //! endpoint admin rows, an action's purpose, the confirm hook and the window step an admin
 //! action performs under the session's row lock. [`admin_check`] is the admin check: whether a
 //! session may perform a plane administration action on a repository, as an installation or

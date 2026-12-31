@@ -117,8 +117,9 @@ pub fn confirm_hook() -> ConfirmHook {
 /// What an admin action's window step answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowStep {
-    /// The window held the action and was reset to the given time; the caller's write goes on
-    /// in the same transaction, under the session's row lock.
+    /// The window held the action and was reset to the given time. The transaction holds the
+    /// caller's own store writes, for example an admin write's `started` record; a GitHub admin
+    /// write commits it before it takes the user token and sends the request.
     Reset,
     /// The window does not hold the action, or the session is gone: the caller answers
     /// `confirm`, and nothing was written.

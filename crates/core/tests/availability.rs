@@ -474,6 +474,83 @@ fn only_a_github_fresh_sign_in_window_holds_the_endpoint_admin_rows() {
     ));
 }
 
+fn repository() -> Target {
+    Target::Repository {
+        repository: REPOSITORY.to_owned(),
+    }
+}
+
+#[test]
+fn an_endpoint_admin_row_on_a_repository_opens_its_settings_or_confirms() {
+    let mut unlinked = baseline();
+    unlinked.link = None;
+    let settings = [
+        (
+            ActionKind::BranchProtection,
+            "https://github.com/acme/widgets/settings/branches",
+        ),
+        (
+            ActionKind::Rulesets,
+            "https://github.com/acme/widgets/settings/rules",
+        ),
+        (
+            ActionKind::RepositorySettings,
+            "https://github.com/acme/widgets/settings",
+        ),
+        (
+            ActionKind::IssueTypes,
+            "https://github.com/organizations/acme/settings",
+        ),
+        (
+            ActionKind::IssueFields,
+            "https://github.com/organizations/acme/settings",
+        ),
+    ];
+    assert_eq!(settings.map(|(kind, _)| kind), ENDPOINT_ADMIN_ROWS);
+    for (kind, url) in settings {
+        assert_open(
+            &decided(&unlinked, kind, &repository()),
+            AvailabilityReason::NoLink,
+            url,
+        );
+    }
+    let oidc = windowed(Some(read_at()), AdminWindowOpener::OidcFreshSignIn, None);
+    let host = windowed(Some(read_at()), AdminWindowOpener::HostConfirmation, None);
+    let github = windowed(Some(read_at()), AdminWindowOpener::GithubFreshSignIn, None);
+    for kind in ENDPOINT_ADMIN_ROWS {
+        for facts in [&oidc, &host] {
+            assert_eq!(
+                decided(facts, kind, &repository()).state,
+                AvailabilityState::Confirm as i32,
+                "{kind:?} under {:?}",
+                facts.admin_window
+            );
+        }
+        assert_eq!(
+            decided(&github, kind, &repository()).state,
+            AvailabilityState::Act as i32,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn an_item_action_on_a_repository_falls_back_to_the_repository_s_page() {
+    for kind in [
+        ActionKind::Comment,
+        ActionKind::EditComment,
+        ActionKind::Review,
+        ActionKind::Merge,
+        ActionKind::ApprovePlan,
+    ] {
+        assert_eq!(
+            fallback_url(&git(), kind, &repository()),
+            "https://github.com/acme/widgets",
+            "{kind:?}"
+        );
+    }
+}
+
 /// Every combination of the inputs the merge and URL properties range over.
 fn every_facts() -> Vec<Facts> {
     let mut all = Vec::new();
