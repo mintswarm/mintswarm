@@ -182,7 +182,7 @@ pub use links::GitHubLinks;
 pub use membership::{MembershipChanges, MembershipEffects};
 pub use oidc::{
     ClientSecret, DeviceAnswer, DeviceGrant, Issuer, IssuerHttp, IssuerHttpError, Metadata,
-    OidcLogin, OidcPoll, OidcProvider, loopback_uri,
+    OidcLogin, OidcPoll, OidcProvider, SecretUnusable, loopback_uri, read_client_secret,
 };
 pub use providers::{
     Admission, AdmitError, LoginProviders, ProviderConflict, ServedProvider, TokenProvider,

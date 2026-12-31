@@ -157,8 +157,8 @@ use mintswarm_core::auth_service::repo_roles::{
 };
 use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{
-    AuthServiceImpl, ClientSecret, GitHubLinks, GitHubLogin, IssuerHttp, MembershipChanges,
-    OidcLogin, system_clock,
+    AuthServiceImpl, GitHubLinks, GitHubLogin, IssuerHttp, MembershipChanges, OidcLogin,
+    SecretUnusable, read_client_secret, system_clock,
 };
 use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
 use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
@@ -1609,31 +1609,14 @@ pub async fn oidc_login(
         let Some(secret) = &settings.client_secret else {
             continue;
         };
-        let read = match PgTx::begin(queue.pool()).await {
-            Ok(tx) => {
-                let read = store.read(&tx, secret).await.map_err(|error| chain(&error));
-                // Read only: a failed rollback closes the connection, and nothing is lost.
-                let _ = tx.rollback().await;
-                read
-            }
-            Err(error) => Err(chain(&error)),
-        };
-        let value = match read {
-            Ok(Some(entry)) if !entry.value.expose().is_empty() => {
-                String::from_utf8(entry.value.expose().to_vec()).map_err(|_| "it is not UTF-8")
-            }
-            Ok(Some(_)) => Err("its entry is empty"),
-            Ok(None) => Err("its entry is missing"),
-            Err(error) => {
+        match read_client_secret(store, queue.pool(), secret).await {
+            Ok(value) => login = login.with_secret(id.clone(), value),
+            Err(SecretUnusable::Unreadable(error)) => {
                 tracing::warn!(
                     "providers.{id}.client_secret cannot be read, so provider {id} is not served: {error}",
                     id = id.0
                 );
-                continue;
             }
-        };
-        match value {
-            Ok(value) => login = login.with_secret(id.clone(), ClientSecret::new(value)),
             Err(why) => {
                 tracing::warn!(
                     "providers.{id}.client_secret cannot be used, so provider {id} is not served: {why}",

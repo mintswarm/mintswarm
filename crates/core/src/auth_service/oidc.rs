@@ -36,7 +36,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::Pool;
 use mintswarm_config::{ClaimRule, OidcSettings};
-use mintswarm_domain::auth::{ClientKindName, PreSession, PreSessionPurpose, TokenHash};
+use mintswarm_domain::auth::{ClientKindName, PreSession, PreSessionPurpose, SecretRef, TokenHash};
 use mintswarm_domain::ids::ProviderId;
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::{
@@ -57,7 +57,7 @@ use super::device::{DATABASE_FAILED, DeviceLogins, DevicePollError, request_desc
 use super::{mint_token, same};
 use crate::auth_store::device_logins::DeviceLogin;
 use crate::auth_store::{Consumed, pre_sessions};
-use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
+use crate::ext::{AuthError, AuthProvider, PgSecretStore, PgTx, SecretStore as _, VerifiedSubject};
 
 /// The message of a failure after the issuer granted, when the device code is spent.
 const AFTER_GRANT: &str =
@@ -67,8 +67,66 @@ const DECLINED: &str = "the person declined the authorisation";
 /// The message of a person the claim rule does not admit.
 const NOT_ADMITTED: &str = "the provider's claim rule does not admit the person";
 
+/// Why a provider's client secret, an entry in the store of secrets, cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum SecretUnusable {
+    /// The store holds no entry of that name.
+    #[error("its entry is missing")]
+    Missing,
+    /// The entry is empty.
+    #[error("its entry is empty")]
+    Empty,
+    /// The entry's bytes are not UTF-8.
+    #[error("it is not UTF-8")]
+    NotText,
+    /// The entry could not be read; the read's error, with its sources.
+    #[error("{0}")]
+    Unreadable(String),
+}
+
+/// The client secret held in the store of secrets `store` as `reference`, read on `pool` in
+/// a read-only transaction. It reads whatever `reference` it is given: its callers bound it.
+///
+/// # Errors
+///
+/// [`SecretUnusable`] when the entry is missing, empty, not UTF-8 or unreadable.
+pub async fn read_client_secret(
+    store: &PgSecretStore,
+    pool: &Pool,
+    reference: &SecretRef,
+) -> Result<ClientSecret, SecretUnusable> {
+    let tx = PgTx::begin(pool)
+        .await
+        .map_err(|error| SecretUnusable::Unreadable(chain(&error)))?;
+    let read = store.read(&tx, reference).await;
+    // Read only: a failed rollback closes the connection, and nothing is lost.
+    let _ = tx.rollback().await;
+    let entry = read
+        .map_err(|error| SecretUnusable::Unreadable(chain(&error)))?
+        .ok_or(SecretUnusable::Missing)?;
+    if entry.value.expose().is_empty() {
+        return Err(SecretUnusable::Empty);
+    }
+    String::from_utf8(entry.value.expose().to_vec())
+        .map(ClientSecret::new)
+        .map_err(|_| SecretUnusable::NotText)
+}
+
+/// `error` with each of its sources, separated by `: `.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        source = next.source();
+    }
+    text
+}
+
 /// What the oidc providers reach their issuers with: one HTTP client, and the client secret of
-/// each provider that names one. `serve` builds it once.
+/// each provider that names one. `serve` builds it once for the server config's providers, and
+/// the settings provider reader at each read for the installation document's.
 #[derive(Clone, Debug)]
 pub struct OidcLogin {
     http: IssuerHttp,
