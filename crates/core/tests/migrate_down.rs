@@ -27,7 +27,7 @@ fn down_file(version: &str, name: &str) -> String {
 }
 
 /// A tree of `(path, text)` pairs as the runner takes it.
-fn tree<'a>(files: &'a [(String, String)]) -> Vec<(&'a str, &'a [u8])> {
+fn tree(files: &[(String, String)]) -> Vec<(&str, &[u8])> {
     files
         .iter()
         .map(|(path, text)| (path.as_str(), text.as_bytes()))
