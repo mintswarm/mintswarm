@@ -1,4 +1,4 @@
-//! A stub `ObserveService`, `IntakeService` and `AuthService` on loopback, which log every
+//! A stub `ObserveService`, `IntakeService`, `AuthService` and `FactsService` on loopback, which log every
 //! request with its `x-mintswarm-client` and `authorization` values and answer fixed responses,
 //! and a temporary home to run the built `mintswarm` binary in, with fake keychain tools.
 //!
@@ -41,6 +41,12 @@
 //! name ending in [`REFUSED_DRAFT`] as the plane refuses a person's write, with
 //! `PERMISSION_DENIED`, `ACTION_REFUSED` and an `ActionRefusal` of `comment`, `link_broken` and
 //! [`REFUSED_URL`].
+//!
+//! `GetReport` answers [`REPORT_TEXT`], a text with a CRLF, a non-ASCII character and no final
+//! newline. It refuses the window [`REFUSE_INVALID`] with `INVALID_ARGUMENT` and the
+//! `ErrorInfo` reason `WINDOW_INVALID`, [`REFUSE_UNAUTHENTICATED`] with `UNAUTHENTICATED`,
+//! [`REFUSE_DENIED`] with `PERMISSION_DENIED` and [`REFUSE_UNAVAILABLE`] with `UNAVAILABLE`, each
+//! with no details but the first's. `ListFacts` answers `UNIMPLEMENTED`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -79,6 +85,10 @@ use mintswarm_proto::control::v1::{
     SubmitTicketRequest, Ticket, TicketDraft, TicketDraftState, TicketFinding,
     ValidateTicketRequest, ValidateTicketResponse,
 };
+use mintswarm_proto::facts::v1::facts_service_server::{FactsService, FactsServiceServer};
+use mintswarm_proto::facts::v1::{
+    GetReportRequest, GetReportResponse, ListFactsRequest, ListFactsResponse,
+};
 use mintswarm_proto::prost_types;
 use mintswarm_proto::watch::v1::UntrustedText;
 use prost::{Message, Name as _};
@@ -108,6 +118,26 @@ pub const REFUSED_DRAFT: &str = "/refused";
 
 /// The fallback URL of the refused `SubmitTicket`.
 pub const REFUSED_URL: &str = "https://github.com/acme/widgets/issues/42#new_comment_field";
+
+/// The text `GetReport` answers: a CRLF, a non-ASCII character and no final newline.
+#[allow(dead_code, reason = "tests/facts.rs alone uses it")]
+pub const REPORT_TEXT: &str = "| item | landed |\r\n| #7 — the widget | yes |";
+
+/// The window `GetReport` refuses with `INVALID_ARGUMENT` and `WINDOW_INVALID`.
+#[allow(dead_code, reason = "tests/facts.rs alone uses it")]
+pub const REFUSE_INVALID: &str = "refuse-invalid";
+
+/// The window `GetReport` refuses with `UNAUTHENTICATED`.
+#[allow(dead_code, reason = "tests/facts.rs alone uses it")]
+pub const REFUSE_UNAUTHENTICATED: &str = "refuse-unauthenticated";
+
+/// The window `GetReport` refuses with `PERMISSION_DENIED`.
+#[allow(dead_code, reason = "tests/facts.rs alone uses it")]
+pub const REFUSE_DENIED: &str = "refuse-denied";
+
+/// The window `GetReport` refuses with `UNAVAILABLE`.
+#[allow(dead_code, reason = "tests/facts.rs alone uses it")]
+pub const REFUSE_UNAVAILABLE: &str = "refuse-unavailable";
 
 /// The handle of the link's device challenge.
 pub const LINK_HANDLE: &str = "link-handle";
@@ -169,6 +199,7 @@ pub enum Logged {
     BeginLink(BeginLinkRequest),
     PollDeviceLink(PollDeviceLinkRequest),
     Unlink(UnlinkRequest),
+    GetReport(GetReportRequest),
 }
 
 /// How the stub's link flow answers.
@@ -211,6 +242,7 @@ impl Logged {
             Self::BeginLink(request) => ("BeginLink", request.encode_to_vec()),
             Self::PollDeviceLink(request) => ("PollDeviceLink", request.encode_to_vec()),
             Self::Unlink(request) => ("Unlink", request.encode_to_vec()),
+            Self::GetReport(request) => ("GetReport", request.encode_to_vec()),
         }
     }
 }
@@ -972,6 +1004,36 @@ impl AuthService for Service {
     }
 }
 
+#[tonic::async_trait]
+impl FactsService for Service {
+    async fn list_facts(
+        &self,
+        _request: Request<ListFactsRequest>,
+    ) -> Result<Response<ListFactsResponse>, Status> {
+        Err(Status::unimplemented("the CLI has no facts list command"))
+    }
+
+    async fn get_report(
+        &self,
+        request: Request<GetReportRequest>,
+    ) -> Result<Response<GetReportResponse>, Status> {
+        let request = self.record(request, Logged::GetReport);
+        match request.window.as_str() {
+            REFUSE_INVALID => Err(refusal(
+                Code::InvalidArgument,
+                "the window is malformed",
+                "WINDOW_INVALID",
+            )),
+            REFUSE_UNAUTHENTICATED => Err(Status::unauthenticated("a session is needed")),
+            REFUSE_DENIED => Err(Status::permission_denied("the report is not yours")),
+            REFUSE_UNAVAILABLE => Err(Status::unavailable("the facts table is down")),
+            _ => Ok(Response::new(GetReportResponse {
+                text: REPORT_TEXT.to_owned(),
+            })),
+        }
+    }
+}
+
 /// A served stub; stops when dropped.
 pub struct Stub {
     addr: SocketAddr,
@@ -1009,7 +1071,8 @@ impl Stub {
             Server::builder()
                 .add_service(ObserveServiceServer::new(service.clone()))
                 .add_service(IntakeServiceServer::new(service.clone()))
-                .add_service(AuthServiceServer::new(service))
+                .add_service(AuthServiceServer::new(service.clone()))
+                .add_service(FactsServiceServer::new(service))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                     let _ = stopped.await;
                 }),
