@@ -14,7 +14,9 @@
 //!   [`ProbeRun`] and waits for the project's signal. When every failure of the run is transient
 //!   ([`ProbeReport::all_transient`]) it also reruns after the trust loop's wait,
 //!   [`transient_wait`] of the run's longest `retry_after`, whichever comes first; a run with a
-//!   permanent failure waits for the signal alone.
+//!   permanent failure waits for the signal alone. Each run counts as one poll of the project
+//!   probe in the instance's totals: `failed` when every failure is transient, otherwise
+//!   `changed` or `unchanged` as [`ProbeRun::changed`] says.
 //!
 //! Nothing here is persisted: every instance probes its own projects.
 
@@ -27,6 +29,8 @@ use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::vcs::BranchName;
 use tokio::sync::Notify;
+
+use crate::totals::{PollResult, PollSource, Polls};
 
 use super::{
     ProbeFailure, ProbeReport, ProbeWarning, ProjectProbeHost, ServesReport, probe_project,
@@ -193,13 +197,16 @@ type Found = (Vec<ProbeFailure>, Vec<ProbeWarning>, Vec<ServesReport>);
 ///
 /// Each run records its verdict for the project in `verdicts` and is given to `report` as a
 /// [`ProbeRun`]. The next run starts when `signal` is notified, or, when every failure of the run
-/// is transient, after [`transient_wait`] of its `retry_after`, whichever comes first.
+/// is transient, after [`transient_wait`] of its `retry_after`, whichever comes first. Each run
+/// is counted on `polls` before it is reported: `failed` when every failure is transient, else
+/// `changed` or `unchanged`.
 pub async fn probe_loop<H: ProjectProbeHost>(
     record: &ProjectRecord,
     host: &H,
     apps: &[(String, AppRole)],
     verdicts: &ProbeVerdicts,
     signal: &Notify,
+    polls: &Polls,
     mut report: impl FnMut(ProbeRun),
 ) {
     let mut previous: Option<Found> = None;
@@ -216,6 +223,14 @@ pub async fn probe_loop<H: ProjectProbeHost>(
         let rerun_in = found
             .all_transient()
             .then(|| transient_wait(found.retry_after));
+        let result = if found.all_transient() {
+            PollResult::Failed
+        } else if changed {
+            PollResult::Changed
+        } else {
+            PollResult::Unchanged
+        };
+        polls.record(PollSource::ProjectProbe, result);
         report(ProbeRun {
             report: found,
             changed,

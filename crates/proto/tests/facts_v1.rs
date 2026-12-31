@@ -1,8 +1,9 @@
-//! The `FactsService` contract of `mintswarm.facts.v1`: its two reads bound to `GET` at their
+//! The `FactsService` contract of `mintswarm.facts.v1`: its three reads bound to `GET` at their
 //! routes, a page that holds its records only as the vendored OTLP export requests, the report's
-//! request and response, its enums' unspecified zero values, and a page through ProtoJSON with
-//! its ids in base64, checked against the embedded descriptor set; and the exported tonic client
-//! and server.
+//! request and response, the totals' empty request and their response holding one OTLP metrics
+//! export request, its enums' unspecified zero values, and a page through ProtoJSON with its ids
+//! in base64, checked against the embedded descriptor set; and the exported tonic client and
+//! server.
 
 #![cfg(test)]
 
@@ -10,7 +11,8 @@ use std::collections::BTreeSet;
 
 use mintswarm_proto::facts::v1::{
     FactRecord, FactsReportFormat, FactsReportGrouping, GetReportRequest, GetReportResponse,
-    ListFactsRequest, ListFactsResponse, fact_record, facts_service_client, facts_service_server,
+    GetTotalsRequest, GetTotalsResponse, ListFactsRequest, ListFactsResponse, fact_record,
+    facts_service_client, facts_service_server,
 };
 use mintswarm_proto::json;
 use mintswarm_proto::opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest;
@@ -27,9 +29,10 @@ use prost_reflect::{
 const PACKAGE: &str = "mintswarm.facts.v1";
 
 /// Each read with the `get` path of its route.
-const ROUTES: [(&str, &str); 2] = [
+const ROUTES: [(&str, &str); 3] = [
     ("ListFacts", "/v1/facts"),
     ("GetReport", "/v1/facts/report"),
+    ("GetTotals", "/v1/facts/totals"),
 ];
 
 /// The trace export request's full name.
@@ -37,6 +40,9 @@ const TRACE_EXPORT: &str = "opentelemetry.proto.collector.trace.v1.ExportTraceSe
 
 /// The logs export request's full name.
 const LOGS_EXPORT: &str = "opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest";
+
+/// The metrics export request's full name.
+const METRICS_EXPORT: &str = "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest";
 
 fn pool() -> &'static DescriptorPool {
     mintswarm_proto::descriptor_pool().expect("the embedded descriptor set decodes")
@@ -82,7 +88,7 @@ fn field(name: &str, kind: &str, repeated: bool) -> (String, String, bool) {
 }
 
 #[test]
-fn facts_service_declares_list_facts_and_get_report_on_get() {
+fn facts_service_declares_its_reads_on_get() {
     let methods: Vec<String> = service()
         .methods()
         .map(|method| method.name().to_owned())
@@ -206,6 +212,15 @@ fn get_report_takes_window_by_format_and_at() {
     assert_eq!(
         fields("GetReportResponse"),
         [field("text", "string", false)]
+    );
+}
+
+#[test]
+fn get_totals_takes_nothing_and_answers_an_otlp_metrics_export() {
+    assert_eq!(fields("GetTotalsRequest"), []);
+    assert_eq!(
+        fields("GetTotalsResponse"),
+        [field("metrics", METRICS_EXPORT, false)]
     );
 }
 
@@ -343,6 +358,13 @@ impl facts_service_server::FactsService for Unused {
         &self,
         _: tonic::Request<GetReportRequest>,
     ) -> Result<tonic::Response<GetReportResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn get_totals(
+        &self,
+        _: tonic::Request<GetTotalsRequest>,
+    ) -> Result<tonic::Response<GetTotalsResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
 }

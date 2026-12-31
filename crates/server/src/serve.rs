@@ -166,6 +166,7 @@ use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::echo_links::EchoLinks;
+use mintswarm_core::executor::facts::{DagItems, FailureFacts};
 use mintswarm_core::executor::github_status::GithubStatusPoll;
 use mintswarm_core::executor::pin::PinHandler;
 use mintswarm_core::executor::priority_read::{PriorityReadHandler, PriorityReads};
@@ -177,6 +178,7 @@ use mintswarm_core::executor::replan::Replan;
 use mintswarm_core::executor::{ExecutorReport, Handlers, PlaneExecutor, RepeatingJob, Timings};
 use mintswarm_core::ext::SecretEntry;
 use mintswarm_core::ext::{OpenError, PgSecretStore, PgTx, SecretStore as _, SecretStoreError};
+use mintswarm_core::facts::plane::plane_origin;
 use mintswarm_core::facts::{FactsServiceImpl, PgFacts};
 use mintswarm_core::field_maps::{PgFieldMaps, TracingWarnings};
 use mintswarm_core::github_status::PgGithubStatus;
@@ -199,6 +201,10 @@ use mintswarm_core::registry::PgRegistry;
 use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
+use mintswarm_core::telemetry_sink::PgTelemetrySink;
+use mintswarm_core::totals::{
+    FLUSH_INTERVAL, PgTotals, Polls, Totals, TotalsObserver, flush_periodically,
+};
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
@@ -216,6 +222,7 @@ use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_domain::tracker::Login;
+use mintswarm_github::observe;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     ClientError, Clock, KeyStoreEnv, RetryPolicy, TokenClient, Tools, UserInstallationReads,
@@ -230,6 +237,7 @@ use mintswarm_proto::facts::v1::facts_service_server::FactsServiceServer;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{AffinityGraces, AssignSettings, RetrySettings};
 use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::otlp::Origin;
 use mintswarm_proto::watch::v1::watch_service_server::WatchServiceServer;
 use mintswarm_transcode::{AllowedOrigin, Transcoder};
 use serde::Serialize;
@@ -405,6 +413,8 @@ pub enum Report {
     },
     /// A prune failed, for this reason; the next one is due in ten minutes.
     PruneFailed(String),
+    /// A flush of the running totals failed, for this reason; the next tick tries again.
+    TotalsFlushFailed(String),
     /// Reading the store's head started failing, for this reason.
     HeadFailing(String),
     /// Reading the store's head works again.
@@ -591,6 +601,12 @@ impl Report {
             ),
             ExecutorReport::Exhausted(job) => event("exhausted", None, Some(job), None),
             ExecutorReport::Graced(moved) => event("graced", None, None, Some(moved.to_string())),
+            ExecutorReport::FactsRefused { job, refused } => event(
+                "facts_refused",
+                None,
+                Some(job),
+                Some(refused.len().to_string()),
+            ),
         }
     }
 
@@ -715,6 +731,14 @@ struct AssignerLine<'a> {
 struct JobLogFollowerLine<'a> {
     at: String,
     job_log_follower: &'static str,
+    error: &'a str,
+}
+
+/// A running totals line.
+#[derive(Serialize)]
+struct TotalsLine<'a> {
+    at: String,
+    totals: &'static str,
     error: &'a str,
 }
 
@@ -869,6 +893,11 @@ impl Report {
                 event: event.as_deref(),
             }),
             Self::PruneFailed(error) => serde_json::to_string(&store("prune_failed", Some(error))),
+            Self::TotalsFlushFailed(error) => serde_json::to_string(&TotalsLine {
+                at: format_rfc3339_utc(SystemTime::now()),
+                totals: "flush_failed",
+                error,
+            }),
             Self::HeadFailing(error) => serde_json::to_string(&store("head_failing", Some(error))),
             Self::HeadRecovered => serde_json::to_string(&store("head_recovered", None)),
             Self::StoreWaiting(error) => {
@@ -1170,6 +1199,64 @@ impl Drop for DevelopmentTask {
         self.stop.send_replace(true);
         self.task.abort();
     }
+}
+
+/// How long [`run`] gives the running totals' task to make its stop flush once its stop signal
+/// fires, after the development `RunnerService` has stopped; it is aborted then.
+const TOTALS_STOP: Duration = Duration::from_secs(5);
+
+/// The running totals' flush task and its stop signal. [`TotalsTask::stop`] ends it with its stop
+/// flush in time; dropping it without that aborts the task.
+struct TotalsTask {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl TotalsTask {
+    /// Fires the stop signal, which makes the task's stop flush, and waits for that within
+    /// [`TOTALS_STOP`], aborting the task if it still runs then.
+    async fn stop(mut self) {
+        self.stop.send_replace(true);
+        if tokio::time::timeout(TOTALS_STOP, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
+
+impl Drop for TotalsTask {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        self.task.abort();
+    }
+}
+
+/// Flushes `totals` on the queue `open_queue` opens, with [`flush_periodically`] every
+/// [`FLUSH_INTERVAL`] and once on stop, each failed flush reported as
+/// [`Report::TotalsFlushFailed`]. A stop before the queue opens ends the task with no flush.
+fn spawn_totals(
+    totals: Arc<Totals>,
+    open_queue: impl Future<Output = PgJobQueue> + Send + 'static,
+) -> TotalsTask {
+    let (stop, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut stopped = stop_rx.clone();
+        let queue = tokio::select! {
+            queue = open_queue => queue,
+            _ = stopped.wait_for(|stopped| *stopped) => return,
+        };
+        flush_periodically(
+            PgTotals::new(queue.pool().clone()),
+            totals,
+            FLUSH_INTERVAL,
+            stop_rx,
+            |error| write_report(&Report::TotalsFlushFailed(chain(&error))),
+        )
+        .await;
+    });
+    TotalsTask { stop, task }
 }
 
 /// What the host hands its ingest beyond the deliveries: the relay, whose hand-off gets each
@@ -2023,7 +2110,7 @@ impl SignInSecret {
 /// others need one, and its nine annotated RPCs, `ListProviders`, `GetSession`, `ListSessions`,
 /// `RevokeSession`, `Unlink`, `GetLink`, `BeginHostConfirm`, `GetAcceptedState` and
 /// `AcceptOwners`, also answer over HTTP JSON. While at least one login provider is served,
-/// every watch RPC and both `FactsService` RPCs need a session too, and an open `Subscribe`
+/// every watch RPC and every `FactsService` RPC need a session too, and an open `Subscribe`
 /// stream checks its session again at most every [`SESSION_RECHECK_INTERVAL`]. With
 /// [`ApiListener::with_session_cookie`], an HTTP JSON request that carries the session cookie and
 /// no `authorization` gets the cookie's token as its `authorization`, and a state-changing one
@@ -2238,7 +2325,8 @@ async fn drain<S: WatchLog>(
 /// logins, trusted to set a trusted label. Each project is registered in `marks`, whose wake
 /// re-reads it, and its loop sets its entries in `senders` and `admission` and offers the
 /// project on `loaded` once both halves load ([`trust_task`]), which announces it once its probe
-/// has passed too. The loops run until the returned set is dropped.
+/// has passed too. Each loop counts its head checks on `polls`. The loops run until the returned
+/// set is dropped.
 ///
 /// With no project it does nothing. Each loop's reports become [`Report::TrustFailing`] and
 /// [`Report::TrustLoaded`]; a project with no code repository gets one [`Report::TrustFailing`]
@@ -2255,6 +2343,7 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
     admission: &ProjectAdmission,
     marks: &SettingsMarks,
     loaded: &LoadedOnce,
+    polls: &Polls,
     tokens: &Arc<T>,
     bot: &Login,
     bees: &[Login],
@@ -2286,6 +2375,7 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
             senders.clone(),
             admission.clone(),
             loaded.clone(),
+            polls.clone(),
             report.clone(),
         ));
     }
@@ -2399,8 +2489,13 @@ pub fn probe_reports(project: &ProjectId, run: &ProbeRun) -> Vec<Report> {
 /// Starts one probe loop per record of `projects` over `host`, with the slug-to-role pairs
 /// `apps` ([`probe_loop`]), each recording its verdicts in `admission` and waiting on its signal
 /// in `reruns`. Each run's [`probe_reports`] go to `report`, and after each run that passes the
-/// project is offered on `loaded`, which announces it once its trust has loaded too. One
-/// project's failure holds back no other. The loops run until the returned set is dropped.
+/// project is offered on `loaded`, which announces it once its trust has loaded too. Each run is
+/// counted on `polls`. One project's failure holds back no other. The loops run until the
+/// returned set is dropped.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input or table of the probe loops"
+)]
 pub fn spawn_probes<H: ProjectProbeHost + Send + Sync + 'static>(
     projects: &[ProjectRecord],
     host: &Arc<H>,
@@ -2408,6 +2503,7 @@ pub fn spawn_probes<H: ProjectProbeHost + Send + Sync + 'static>(
     admission: &ProjectAdmission,
     reruns: &ProbeReruns,
     loaded: &LoadedOnce,
+    polls: &Polls,
     report: impl Fn(&Report) + Clone + Send + Sync + 'static,
 ) -> JoinSet<()> {
     let mut loops = JoinSet::new();
@@ -2420,17 +2516,26 @@ pub fn spawn_probes<H: ProjectProbeHost + Send + Sync + 'static>(
             .signal(project.id())
             .unwrap_or_else(|| Arc::new(Notify::new()));
         let loaded = loaded.clone();
+        let polls = polls.clone();
         let report = report.clone();
         loops.spawn(async move {
             let id = record.id().clone();
-            probe_loop(&record, host.as_ref(), &apps, &verdicts, &signal, |run| {
-                for line in probe_reports(&id, &run) {
-                    report(&line);
-                }
-                if run.report.passed() {
-                    loaded.offer(&id);
-                }
-            })
+            probe_loop(
+                &record,
+                host.as_ref(),
+                &apps,
+                &verdicts,
+                &signal,
+                &polls,
+                |run| {
+                    for line in probe_reports(&id, &run) {
+                        report(&line);
+                    }
+                    if run.report.passed() {
+                        loaded.offer(&id);
+                    }
+                },
+            )
             .await;
         });
     }
@@ -2461,6 +2566,11 @@ pub fn no_repository(project: &ProjectRecord) -> Report {
 /// for each new settings commit, and at [`TrustReport::Ready`], once both halves of the
 /// project's settings have loaded, the project is offered on `loaded`, which announces it for
 /// state-sync to build from the settings `admission` then holds once its probe has passed too.
+/// Each head check is counted on `polls`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input or table of the trust loop"
+)]
 pub async fn trust_task(
     source: impl TrustSource,
     project: ProjectId,
@@ -2468,27 +2578,36 @@ pub async fn trust_task(
     senders: ProjectSenders,
     admission: ProjectAdmission,
     loaded: LoadedOnce,
+    polls: Polls,
     report: impl Fn(&Report),
 ) {
     let id = project.0.clone();
-    trust_loop(source, &project, &senders, &admission, &wake, |trust| {
-        let line = match trust {
-            TrustReport::Failing { class, error } => Report::TrustFailing {
-                project: id.clone(),
-                class,
-                error,
-            },
-            TrustReport::Loaded { authors } => Report::TrustLoaded {
-                project: id.clone(),
-                authors,
-            },
-            TrustReport::Ready => {
-                loaded.offer(&project);
-                return;
-            }
-        };
-        report(&line);
-    })
+    trust_loop(
+        source,
+        &project,
+        &senders,
+        &admission,
+        &wake,
+        &polls,
+        |trust| {
+            let line = match trust {
+                TrustReport::Failing { class, error } => Report::TrustFailing {
+                    project: id.clone(),
+                    class,
+                    error,
+                },
+                TrustReport::Loaded { authors } => Report::TrustLoaded {
+                    project: id.clone(),
+                    authors,
+                },
+                TrustReport::Ready => {
+                    loaded.offer(&project);
+                    return;
+                }
+            };
+            report(&line);
+        },
+    )
     .await;
 }
 
@@ -2853,6 +2972,9 @@ pub struct StateSyncSetup {
     /// The reads the sweep lists the code repositories' pull requests with, the same as
     /// [`ReconcileSetup::reads`]; `None` without the keeper App.
     pub reads: Option<Arc<GitHubReconcileReads<TokenClient>>>,
+    /// The plane process as the writer of the facts state-sync's evaluators build: the
+    /// instance's running totals' `service.instance.id` and the machine's host name.
+    pub origin: Origin,
 }
 
 /// What the plane executor's handlers need beside the job queue and its settings: the status
@@ -2873,6 +2995,8 @@ pub struct HandlerSetup<R, H> {
     /// follower's `plane.job_changed` events too; state-sync's loader waits for it before it
     /// loads a project. `None` appends none and starts no follower.
     pub plane_events: Option<OpenWatchLog>,
+    /// The instance's poll counts, which `github_status_poll` counts each poll on.
+    pub polls: Polls,
 }
 
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
@@ -2899,14 +3023,23 @@ pub struct HandlerSetup<R, H> {
 /// retry settings; the assigner appends `plane.directive_pending` through `handlers.plane_events`
 /// once it opens, with issue addresses on `git`. With `handlers.plane_events` it also runs the
 /// instance's [`JobLogFollower`] every [`JOB_LOG_TICK`] and on each job-log notification, which
-/// appends `plane.job_changed` to the same log. Dropping the returned set aborts the task and,
-/// with it, the executor, the assigner and the follower.
+/// appends `plane.job_changed` to the same log. The executor writes its failure facts, the
+/// `error`, `retry` and `rate_limited` of an issue's failed attempt, as `origin`, naming each
+/// issue's item from the queue's work-item DAG with `handlers.reconcile`'s admission settings and
+/// project repositories ([`DagItems`]). Dropping the returned set aborts the task and, with it,
+/// the executor, the assigner and the follower.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the queue, its database, the settings, the git host, the facts' writer and the \
+              handlers are each given"
+)]
 pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'static>(
     open: impl Future<Output = PgJobQueue> + Send + 'static,
     database: plane::Config,
     github_status: GithubStatusSettings,
     queue_settings: QueueSettings,
     git: GitHost,
+    origin: Origin,
     handlers: HandlerSetup<R, H>,
     report: impl Fn(&Report) + Send + Sync + 'static,
 ) -> JoinSet<()> {
@@ -2916,6 +3049,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
         pins,
         state_sync,
         plane_events,
+        polls,
     } = handlers;
     let report = Arc::new(report);
     let mut task = JoinSet::new();
@@ -2968,6 +3102,14 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 move |event: &JobLogReport<'_>| report(&Report::job_log_follower(event))
             })
         });
+        let failure_facts = FailureFacts {
+            origin,
+            items: Arc::new(DagItems::new(
+                queue.item_dag(),
+                reconcile.admission.clone(),
+                reconcile.projects.clone(),
+            )),
+        };
         let mut handlers = Handlers::new();
         handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));
         let priority = pins
@@ -3046,9 +3188,10 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 status_page,
                 PgGithubStatus::new(queue.pool().clone()),
                 github_status.interval,
+                polls,
             )),
         );
-        let _executor = PlaneExecutor::start(
+        let _executor = PlaneExecutor::start_with_facts(
             queue,
             database,
             handlers,
@@ -3061,10 +3204,24 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
             RetrySettings::default(),
             Timings::default(),
             move |event: &ExecutorReport<'_>| report(&Report::executor(event)),
+            failure_facts,
         );
         std::future::pending::<()>().await;
     });
     task
+}
+
+/// The plane instance as the writer of its facts: [`plane_origin`] with the `service.instance.id`
+/// its running `totals` draw, so facts and totals name one instance, and the machine's `uname`
+/// node name.
+fn plane_writer(totals: &Totals) -> Origin {
+    plane_origin(
+        totals.id().to_string(),
+        rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// The keeper's tracker, whose field client the priority reads share with state-sync.
@@ -3160,6 +3317,7 @@ fn start_state_sync(
             tables: setup.tables,
             relay: setup.relay,
             sink,
+            origin: setup.origin,
             priority,
         };
         let report = Arc::clone(report);
@@ -3213,9 +3371,14 @@ fn start_state_sync(
 /// A delivery log that cannot be opened fails it with [`ServeError::DeliveryLog`]; once bound,
 /// it says on stderr that it appends to the log.
 ///
+/// Once it has bound, it makes the instance's running [`Totals`], which draw its
+/// `service.instance.id`, and flushes them on a queue pool of their own every
+/// [`FLUSH_INTERVAL`] and once on stop, each failure a [`Report::TotalsFlushFailed`] line.
+///
 /// A stop at any point returns `Ok` once the servers, the host task and the log writer have
 /// stopped, within twice [`Limits::stop_deadline`] plus [`STOP_MARGIN`], and then the development
 /// `RunnerService`, whose open `Connect` streams end with `UNAVAILABLE`, within [`RUNNER_STOP`]
+/// more, and the running totals' task, which makes its stop flush, within [`TOTALS_STOP`]
 /// more. An error from the start, the server, the host task or the log writer, or a lost lock
 /// once leader, stops them the same way and returns the error.
 pub async fn run(
@@ -3236,21 +3399,34 @@ async fn run_with_log(
     stop: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError> {
     let mut development = None;
-    let result = serve_plane(config, settings, open_log, stop, &mut development).await;
+    let mut totals = None;
+    let result = serve_plane(
+        config,
+        settings,
+        open_log,
+        stop,
+        &mut development,
+        &mut totals,
+    )
+    .await;
     if let Some(development) = development {
         development.stop().await;
+    }
+    if let Some(totals) = totals {
+        totals.stop().await;
     }
     result
 }
 
 /// [`run`] up to the development `RunnerService`'s stop: the service it starts, if any, is left
-/// in `development` for [`run`] to stop.
+/// in `development`, and the running totals' task in `totals`, for [`run`] to stop.
 async fn serve_plane(
     config: PlaneConfig,
     settings: ServeSettings,
     open_log: impl FnOnce() -> Result<Option<DeliveryLog>, webhooks::LogError>,
     stop: impl Future<Output = ()> + Send,
     development: &mut Option<DevelopmentTask>,
+    totals_task: &mut Option<TotalsTask>,
 ) -> Result<(), ServeError> {
     check_development_runner(&config)?;
     let project_routes = ProjectRoutes::new(&config.projects).map_err(ServeError::Projects)?;
@@ -3434,6 +3610,18 @@ async fn serve_plane(
         )),
         _ => None,
     };
+    // This instance's running totals, under the `service.instance.id` they draw, flushed on
+    // their own queue's pool from now on and once more when `run` stops the task.
+    let totals = Arc::new(Totals::new());
+    // Every GitHub request this process makes from here on is timed into them, and every poll
+    // of the status poll, the probe loops and the trust loops is counted in them. Only `serve`
+    // installs an observer, so the runner's and the other subcommands' requests are not timed.
+    observe::install(Arc::new(TotalsObserver::new(Arc::clone(&totals))));
+    let polls = Polls::new(Arc::clone(&totals));
+    *totals_task = Some(spawn_totals(
+        Arc::clone(&totals),
+        plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
+    ));
 
     let (receiver, deliveries, mut writer) = match log {
         Some(log) => {
@@ -3506,6 +3694,7 @@ async fn serve_plane(
             &admission,
             &marks,
             &loaded,
+            &polls,
             &keeper.tokens,
             &keeper.bot,
             &keeper.bees,
@@ -3542,6 +3731,7 @@ async fn serve_plane(
                 &admission,
                 &reruns,
                 &loaded,
+                &polls,
                 write_report,
             )
         }
@@ -3629,6 +3819,7 @@ async fn serve_plane(
         self_logins,
         api_base: config.github.api.clone(),
         reads: reads.clone(),
+        origin: plane_writer(&totals),
     };
     let pins = PinSetup {
         host: keeper.map(|keeper| {
@@ -3660,12 +3851,14 @@ async fn serve_plane(
         config.github_status.clone(),
         config.queue.clone(),
         config.github.git.clone(),
+        plane_writer(&totals),
         HandlerSetup {
             status_page,
             reconcile,
             pins,
             state_sync,
             plane_events: Some(OpenWatchLog(Box::pin(open_plane_events))),
+            polls,
         },
         write_report,
     );
@@ -3861,7 +4054,8 @@ impl Log {
 /// Serves the development `RunnerService` of `project`, whose remotes are on the git host `git`,
 /// on `listener`, after printing its address, minting with `tokens`, the bee's token client built
 /// once from its SecretStore entry or why there is none, recording the pushed heads runners report in the
-/// project's [`PgHeadShapes`] on the queue `open_queue` opens; it serves once that queue is open.
+/// project's [`PgHeadShapes`] and storing the runners' `Telemetry` samples in a
+/// [`PgTelemetrySink`], both on the queue `open_queue` opens; it serves once that queue is open.
 /// A server that stops with an error says so on stderr.
 fn spawn_development_runner(
     project: ProjectRecord,
@@ -3883,9 +4077,16 @@ fn spawn_development_runner(
             queue = open_queue => queue,
             () = runner_service::stopped(stop_rx.clone()) => return,
         };
+        let telemetry = Arc::new(PgTelemetrySink::new(queue.clone()));
         let head_shapes = Arc::new(PgHeadShapes::new(queue, project.id().clone()));
-        let service =
-            DevelopmentRunnerService::new(project, &git, tokens, head_shapes, stop_rx.clone());
+        let service = DevelopmentRunnerService::new(
+            project,
+            &git,
+            tokens,
+            head_shapes,
+            telemetry,
+            stop_rx.clone(),
+        );
         let served =
             runner_service::serve_grpc(listener, service, runner_service::stopped(stop_rx)).await;
         if let Err(error) = served {
@@ -4638,6 +4839,26 @@ projects:
     }
 
     #[test]
+    fn the_totals_report_is_one_json_line_with_its_keys() {
+        let line = Report::TotalsFlushFailed("the totals database failed".to_owned()).line();
+        assert!(!line.contains('\n'), "{line}");
+        let mut value: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+        let at = value
+            .as_object_mut()
+            .and_then(|object| object.remove("at"))
+            .expect("an at key");
+        assert!(at.is_string(), "{line}");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "totals": "flush_failed",
+                "error": "the totals database failed",
+            }),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn only_a_long_or_ungranted_lock_wait_is_reported() {
         let reported = |waited_ms, granted| {
             super::is_reported(mintswarm_core::queue::LockWait {
@@ -4654,6 +4875,7 @@ projects:
     fn each_executor_assigner_and_queue_report_is_one_json_line_with_its_keys() {
         use mintswarm_core::assigner::AssignerReport;
         use mintswarm_core::executor::{ExecutorReport, Step};
+        use mintswarm_core::facts::Refusal;
         use mintswarm_core::watch::{JobLogReport, PgWatchLogError, WatchError};
         use mintswarm_domain::ids::{JobId, RunnerId};
         use mintswarm_domain::queue::RetryDecision;
@@ -4661,6 +4883,11 @@ projects:
         use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
         let job = JobId("7".to_owned());
+        let refused = [0, 1].map(|record| Refusal {
+            request: 0,
+            record,
+            error: mintswarm_proto::otlp::Error::Fact("not a fact".to_owned()),
+        });
         let cases = [
             (
                 Report::QueueWaiting("not migrated".to_owned()),
@@ -4705,6 +4932,13 @@ projects:
             (
                 Report::executor(&ExecutorReport::Graced(3)),
                 serde_json::json!({ "executor": "graced", "detail": "3" }),
+            ),
+            (
+                Report::executor(&ExecutorReport::FactsRefused {
+                    job: &job,
+                    refused: &refused,
+                }),
+                serde_json::json!({ "executor": "facts_refused", "job": "7", "detail": "2" }),
             ),
             (
                 Report::executor(&ExecutorReport::Failed {
@@ -4827,6 +5061,7 @@ projects:
             self_logins: Vec::new(),
             api_base: "https://api.invalid".to_owned(),
             reads: None,
+            origin: mintswarm_core::facts::plane::plane_origin("i", "h"),
         };
         let mut handlers = super::Handlers::new();
         let report = Arc::new(|_: &Report| {});

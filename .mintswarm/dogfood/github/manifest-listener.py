@@ -33,13 +33,19 @@ the code, the state or any part of a request: there is no request log, the
 parser's error messages are dropped and an error in a handler prints one fixed
 line without a traceback.
 
+Any other exception prints only the crash line of ../errors.py (loaded by path
+without writing bytecode), `manifest-listener.py: internal error: unexpected
+CLASS`, never a traceback, and exits 1.
+
 Exits 0 with the code on stdout; 1 on timeout ("no matching redirect within N
-seconds"), when the port cannot be bound or when stdin cannot be read, with
-nothing on stdout; 2 on bad usage or a malformed state; 130 when interrupted.
-Standard library only; Python 3.9 or later.
+seconds"), when the port cannot be bound, when stdin cannot be read or on an
+unexpected exception, with nothing on stdout; 2 on bad usage, a malformed state
+or when errors.py cannot be loaded; 130 when interrupted. Standard library
+only; Python 3.9 or later.
 """
 
 import hmac
+import importlib.util
 import io
 import re
 import socket
@@ -48,7 +54,28 @@ import sys
 import time
 import typing
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from urllib.parse import parse_qsl
+
+
+def load_errors():
+    """../errors.py, loaded by path without writing bytecode; a failure prints a fixed line and exits 2."""
+    written = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no __pycache__ next to errors.py
+    try:
+        path = Path(__file__).resolve().parent.parent / "errors.py"
+        spec = importlib.util.spec_from_file_location("msw_dogfood_errors", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.stderr.write("manifest-listener.py: cannot load errors.py\n")
+        sys.exit(2)
+    finally:
+        sys.dont_write_bytecode = written
+    return module
+
+
+E = load_errors()
 
 # Used with fullmatch: "$" would also match before a trailing newline.
 CODE = re.compile(r"[A-Za-z0-9._-]{1,256}")
@@ -219,3 +246,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         say("interrupted")
         sys.exit(130)
+    except Exception as exc:
+        sys.stderr.write(E.crash_line("manifest-listener.py", exc) + "\n")
+        sys.exit(1)

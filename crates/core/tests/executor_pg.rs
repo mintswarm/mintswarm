@@ -3,7 +3,9 @@
 //! attempt-log pruning, the one `prune_attempts` job and its re-opening once exhausted by a
 //! failure or a lost lease, the re-opening of exhausted jobs of a handler kind that asks for it
 //! and never of a refused one, how often an idle executor takes and how soon it takes a job that
-//! becomes due or is added, and the job queue's opening once the leader has migrated.
+//! becomes due or is added, the job queue's opening once the leader has migrated, the facts a
+//! handler hands to its job's completion or failure, and the executor's own `error`, `retry` and
+//! `rate_limited` on an issue's failed attempt.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -16,23 +18,31 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
+use mintswarm_core::executor::facts::{FactItems, FailureFacts, ItemFuture};
 use mintswarm_core::executor::prune::{ATTEMPT_LOG_RETENTION, PRUNE_INTERVAL, PruneAttempts};
 use mintswarm_core::executor::{
-    Done, ExecutorReport, HandlerFuture, Handlers, PRUNE_ATTEMPTS_KEY, PlaneExecutor,
-    PlaneJobHandler, RepeatingJob, Timings,
+    Done, ExecutorReport, HandlerFailure, HandlerFuture, Handlers, PRUNE_ATTEMPTS_KEY,
+    PlaneExecutor, PlaneJobHandler, RepeatingJob, Timings,
 };
+use mintswarm_core::facts;
 use mintswarm_core::migrations;
 use mintswarm_core::plane;
 use mintswarm_core::queue::{LockReport, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
-use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId};
+use mintswarm_core::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
+use mintswarm_domain::facts::{Fact, Item, LogFact, Signal, kinds};
+use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::{IssueNumber, JobId, MappingName, ProjectId, TrackerKey};
+use mintswarm_domain::project::{Tracker, TrackerRole};
 use mintswarm_domain::queue::{Retries, RetryClass};
+use mintswarm_domain::tracker::IssueType;
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Edge, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
     RetrySettings, ServiceScope, TakeFilter,
 };
 use mintswarm_proto::job::v1::{BlockReason, Executor, JobKind, JobStatus, WorkItemKind};
+use mintswarm_proto::otlp::{self, Export};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -828,7 +838,7 @@ struct AlwaysFails;
 
 impl PlaneJobHandler for AlwaysFails {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptFailure::failed()) })
+        Box::pin(async { Err(AttemptFailure::failed().into()) })
     }
 }
 
@@ -842,7 +852,8 @@ impl PlaneJobHandler for ThrottledForAnHour {
                 outcome: AttemptOutcomeKind::Throttled,
                 retry_after: Some(Duration::from_secs(3600)),
                 class: RetryClass::Retryable,
-            })
+            }
+            .into())
         })
     }
 }
@@ -1117,7 +1128,7 @@ struct FailsAndReopens {
 
 impl PlaneJobHandler for FailsAndReopens {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptFailure::failed()) })
+        Box::pin(async { Err(AttemptFailure::failed().into()) })
     }
 
     fn reopen_exhausted(&self) -> Option<Duration> {
@@ -1284,7 +1295,8 @@ impl PlaneJobHandler for RefusesOrFails {
                 AttemptFailure::refused(AttemptOutcomeKind::Failed)
             } else {
                 AttemptFailure::failed()
-            })
+            }
+            .into())
         })
     }
 
@@ -1399,4 +1411,510 @@ async fn a_refused_job_of_a_reopened_kind_is_never_reopened() {
         attempts_logged(&admin, &refused_id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await,
         0
     );
+}
+
+/// The key of the work item of issue 1 on the tracker `o/r`.
+const ITEM_KEY: &str = "github.com/o/r#1";
+
+/// A plane `state_changed` fact about the work item of issue 1, entering `to`.
+fn plane_fact(to: &str) -> Export {
+    let tracker = Tracker {
+        tracker_key: TrackerKey::new("main").expect("a tracker key"),
+        kind: Host::Github,
+        locator: "o/r".to_owned(),
+        field_account: None,
+        installation_id: None,
+        role: TrackerRole::Tracking,
+        mapping: MappingName::new("default").expect("a mapping name"),
+        target: None,
+    };
+    let item = facts::plane::plane_item(
+        &tracker,
+        IssueNumber(1),
+        IssueType::Implementation,
+        Vec::new(),
+    )
+    .expect("an item");
+    let origin = facts::plane::plane_origin("0190a9b8-0000-7000-8000-000000000001", "plane-host");
+    facts::plane::plane_fact(&origin, item, |item, provenance| {
+        Fact::StateChanged(LogFact {
+            item,
+            time: 1_767_000_000_000_000_000,
+            concerns: None,
+            attributes: kinds::StateChanged {
+                provenance,
+                from: "ready".to_owned(),
+                to: to.to_owned(),
+                cause: None,
+                delivery: None,
+            },
+        })
+    })
+    .expect("a plane fact")
+}
+
+/// A record whose fact does not decode: a plane fact with an event no kind has.
+fn undecodable() -> Export {
+    let mut export = plane_fact("broken");
+    let Export::Logs(request) = &mut export else {
+        panic!("a state_changed fact is a log");
+    };
+    request.resource_logs[0].scope_logs[0].log_records[0].event_name =
+        "mintswarm.no.such.event".to_owned();
+    export
+}
+
+/// The facts rows stored under [`ITEM_KEY`].
+async fn item_facts(admin: &Client) -> i64 {
+    scalar(
+        admin,
+        "SELECT count(*) FROM mintswarm.facts WHERE item = $1",
+        &[&ITEM_KEY],
+    )
+    .await
+}
+
+/// Completes every run with `facts`.
+struct DoneWith(Vec<Export>);
+
+impl PlaneJobHandler for DoneWith {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        let facts = self.0.clone();
+        Box::pin(async move {
+            Ok(Done {
+                facts,
+                ..Done::default()
+            })
+        })
+    }
+}
+
+/// Fails every run with `facts`.
+struct FailsWith(Vec<Export>);
+
+impl PlaneJobHandler for FailsWith {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        let facts = self.0.clone();
+        Box::pin(async move { Err(HandlerFailure::with_facts(AttemptFailure::failed(), facts)) })
+    }
+}
+
+#[tokio::test]
+async fn a_done_with_two_facts_stores_both_after_the_commit() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    queue.insert(vec![effect(1)], vec![]).await.unwrap();
+    let handler = DoneWith(vec![plane_fact("implementing"), plane_fact("reviewing")]);
+    let _executor = executor(&db, effect_handlers(handler), TIMINGS);
+    until("the completion", async || jobs_left(&admin).await == 0).await;
+    assert_eq!(item_facts(&admin).await, 2);
+}
+
+#[tokio::test]
+async fn a_failure_with_facts_stores_them() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![effect(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let handler = FailsWith(vec![plane_fact("blocked")]);
+    let _executor = executor(&db, effect_handlers(handler), TIMINGS);
+    until("the failed attempt", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_FAILED")).await >= 1
+    })
+    .await;
+    assert_eq!(item_facts(&admin).await, 1);
+}
+
+#[tokio::test]
+async fn a_refused_fact_is_reported_and_the_job_completes() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![effect(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reported);
+    let _executor = PlaneExecutor::start(
+        queue_on(&db),
+        db.config().clone(),
+        effect_handlers(DoneWith(vec![undecodable()])),
+        vec![RepeatingJob::prune_attempts()],
+        RetrySettings::default(),
+        TIMINGS,
+        move |report: &ExecutorReport<'_>| {
+            if let ExecutorReport::FactsRefused { job, refused } = report {
+                seen.lock().unwrap().push(((*job).clone(), refused.len()));
+            }
+        },
+    );
+    until("the completion", async || jobs_left(&admin).await == 0).await;
+    until("the report", async || !reported.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await,
+        1
+    );
+    assert_eq!(*reported.lock().unwrap(), [(id, 1)]);
+    assert_eq!(item_facts(&admin).await, 0);
+}
+
+/// Names the item of issue 1, an implementation in `o/r` keyed [`ITEM_KEY`], for any job, and
+/// no other.
+struct IssueOne;
+
+impl FactItems for IssueOne {
+    fn item<'a>(&'a self, _job: &'a Job, issue: IssueNumber) -> ItemFuture<'a> {
+        Box::pin(async move {
+            (issue == IssueNumber(1)).then(|| {
+                facts::plane::plane_item_at(
+                    Host::Github,
+                    "o/r",
+                    issue,
+                    IssueType::Implementation,
+                    Vec::new(),
+                )
+                .expect("an item")
+            })
+        })
+    }
+}
+
+/// An executor on `db` with `handlers` and `retries`, writing failure facts about [`IssueOne`].
+fn facts_executor(db: &TestDatabase, handlers: Handlers, retries: RetrySettings) -> PlaneExecutor {
+    PlaneExecutor::start_with_facts(
+        queue_on(db),
+        db.config().clone(),
+        handlers,
+        Vec::new(),
+        retries,
+        TIMINGS,
+        |_: &ExecutorReport<'_>| {},
+        FailureFacts {
+            origin: facts::plane::plane_origin("0190a9b8-0000-7000-8000-000000000002", "plane"),
+            items: Arc::new(IssueOne),
+        },
+    )
+}
+
+/// Retries of `kind` with `max_attempts` and no backoff.
+fn retries_of(kind: JobKind, max_attempts: u32) -> RetrySettings {
+    let mut retries = RetrySettings::default();
+    retries.by_kind.insert(
+        kind,
+        Retries {
+            max_attempts,
+            backoff_seconds: 0,
+        },
+    );
+    retries
+}
+
+/// Handlers running `handler` for `kind`.
+fn handlers_of(kind: JobKind, handler: impl PlaneJobHandler + 'static) -> Handlers {
+    let mut handlers = Handlers::new();
+    handlers.insert(Kind::Job(kind), Arc::new(handler));
+    handlers
+}
+
+/// Every fact stored under [`ITEM_KEY`], decoded.
+async fn stored_facts(admin: &Client) -> Vec<Fact> {
+    admin
+        .query(
+            "SELECT bytes FROM mintswarm.facts WHERE item = $1 ORDER BY feed_id",
+            &[&ITEM_KEY],
+        )
+        .await
+        .expect("the test database answers")
+        .iter()
+        .map(|row| otlp::decode_bytes(Signal::Log, row.get(0)).expect("a stored fact decodes"))
+        .collect()
+}
+
+/// Every facts row, whatever its item.
+async fn all_facts(admin: &Client) -> i64 {
+    scalar(admin, "SELECT count(*) FROM mintswarm.facts", &[]).await
+}
+
+/// Fails the first run, and completes every later one.
+#[derive(Default)]
+struct FailsOnce(AtomicBool);
+
+impl PlaneJobHandler for FailsOnce {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        let failed_before = self.0.swap(true, Ordering::SeqCst);
+        Box::pin(async move {
+            if failed_before {
+                Ok(Done::default())
+            } else {
+                Err(AttemptFailure::failed().into())
+            }
+        })
+    }
+}
+
+/// Refuses every run.
+struct Refuses;
+
+impl PlaneJobHandler for Refuses {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async { Err(AttemptFailure::refused(AttemptOutcomeKind::Failed).into()) })
+    }
+}
+
+/// A tracker error that is a rate limit, with the host's wait when one is given.
+#[derive(Clone, Copy)]
+struct RateLimit(Option<Duration>);
+
+impl ReadFailure for RateLimit {
+    fn read_failure(&self) -> ReadFailureKind {
+        ReadFailureKind::RateLimited {
+            retry_after: self.0,
+        }
+    }
+
+    fn may_clear(&self) -> bool {
+        true
+    }
+}
+
+/// Fails every run as its tracker call was limited: [`attempt_failure`] of the rate limit.
+struct TrackerLimited(RateLimit);
+
+impl PlaneJobHandler for TrackerLimited {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        let failure = attempt_failure(&self.0);
+        Box::pin(async move { Err(failure.into()) })
+    }
+}
+
+/// Fails every run, and names no issue for its facts, as `reconcile_pull` does.
+struct PullFails;
+
+impl PlaneJobHandler for PullFails {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async { Err(AttemptFailure::failed().into()) })
+    }
+
+    fn fact_issue(&self, _job: &Job) -> Option<IssueNumber> {
+        None
+    }
+}
+
+/// A service job of `kind`, of number `issue` when one is given.
+fn service(kind: JobKind, issue: Option<u64>) -> NewJob {
+    NewJob {
+        scope: NewJobScope::Service(ServiceScope {
+            project: ProjectId(PROJECT.into()),
+            issue: issue.map(IssueNumber),
+        }),
+        kind: Kind::Job(kind),
+        coalesce_key: None,
+        ..effect(1)
+    }
+}
+
+/// The class and time of each `error` among `facts`.
+fn errors_in(facts: &[Fact]) -> Vec<(String, u64)> {
+    facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::Error(error) => Some((error.attributes.class.clone(), error.time)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The attempt of each `retry` among `facts`.
+fn retries_in(facts: &[Fact]) -> Vec<u32> {
+    facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::Retry(retry) => Some(retry.attributes.attempt),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The limit and reset of each `rate_limited` among `facts`.
+fn limits_in(facts: &[Fact]) -> Vec<(String, u64)> {
+    facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::RateLimited(limited) => {
+                Some((limited.attributes.limit.clone(), limited.attributes.reset))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every stored fact is about issue 1's item, on its root.
+fn about_issue_one(facts: &[Fact]) {
+    for fact in facts {
+        let item: &Item = fact.item();
+        assert_eq!(item.key().to_string(), ITEM_KEY, "{fact:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_retried_failure_of_an_issues_job_stores_an_error_and_a_retry() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![service(JobKind::Evaluate, Some(1))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let _executor = facts_executor(
+        &db,
+        handlers_of(JobKind::Evaluate, FailsOnce::default()),
+        retries_of(JobKind::Evaluate, 3),
+    );
+    until("the retried run's success", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+    })
+    .await;
+    let facts = stored_facts(&admin).await;
+    about_issue_one(&facts);
+    assert_eq!(facts.len(), 2, "{facts:?}");
+    let errors = errors_in(&facts);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "failed");
+    assert_eq!(retries_in(&facts), [2]);
+}
+
+#[tokio::test]
+async fn a_refused_failure_stores_the_error_and_no_retry() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![service(JobKind::Evaluate, Some(1))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let _executor = facts_executor(
+        &db,
+        handlers_of(JobKind::Evaluate, Refuses),
+        retries_of(JobKind::Evaluate, 3),
+    );
+    until("the refusal", async || refused(&admin, &id).await).await;
+    let facts = stored_facts(&admin).await;
+    about_issue_one(&facts);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(errors_in(&facts)[0].0, "failed");
+    assert!(retries_in(&facts).is_empty());
+}
+
+#[tokio::test]
+async fn a_rate_limited_tracker_call_stores_rate_limited_until_its_reset() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![service(JobKind::Evaluate, Some(1))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let wait = Duration::from_secs(90);
+    let _executor = facts_executor(
+        &db,
+        handlers_of(JobKind::Evaluate, TrackerLimited(RateLimit(Some(wait)))),
+        retries_of(JobKind::Evaluate, 3),
+    );
+    until("the throttled run", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_THROTTLED")).await == 1
+    })
+    .await;
+    let facts = stored_facts(&admin).await;
+    about_issue_one(&facts);
+    let errors = errors_in(&facts);
+    assert_eq!(errors.len(), 1, "{facts:?}");
+    let (class, time) = errors[0].clone();
+    assert_eq!(class, "rate_limited");
+    let reset = time + u64::try_from(wait.as_nanos()).unwrap();
+    assert_eq!(limits_in(&facts), [("github".to_owned(), reset)]);
+    // The retry is planned, after the host's wait, past the test's end.
+    assert_eq!(retries_in(&facts), [2]);
+}
+
+#[tokio::test]
+async fn a_rate_limit_without_a_wait_stores_its_error_alone() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![service(JobKind::Evaluate, Some(1))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let _executor = facts_executor(
+        &db,
+        handlers_of(JobKind::Evaluate, TrackerLimited(RateLimit(None))),
+        retries_of(JobKind::Evaluate, 1),
+    );
+    until("the throttled run", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_THROTTLED")).await == 1
+    })
+    .await;
+    let facts = stored_facts(&admin).await;
+    about_issue_one(&facts);
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(errors_in(&facts)[0].0, "rate_limited");
+    assert!(limits_in(&facts).is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_plane_wide_job_or_one_without_a_number_stores_no_fact() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let sweep = queue
+        .insert(vec![service(JobKind::Sweep, None)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let prune = queue
+        .insert(vec![RepeatingJob::prune_attempts().new_job()], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let mut handlers = handlers_of(JobKind::Sweep, AlwaysFails);
+    handlers.insert(Kind::Job(JobKind::PruneAttempts), Arc::new(AlwaysFails));
+    let mut retries = retries_of(JobKind::Sweep, 1);
+    retries.by_kind.insert(
+        JobKind::PruneAttempts,
+        Retries {
+            max_attempts: 1,
+            backoff_seconds: 0,
+        },
+    );
+    let _executor = facts_executor(&db, handlers, retries);
+    until("both failed runs", async || {
+        attempts_logged(&admin, &sweep, Some("ATTEMPT_OUTCOME_KIND_FAILED")).await >= 1
+            && attempts_logged(&admin, &prune, Some("ATTEMPT_OUTCOME_KIND_FAILED")).await >= 1
+    })
+    .await;
+    assert_eq!(all_facts(&admin).await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_pull_requests_job_stores_no_fact_on_its_number() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![service(JobKind::ReconcilePull, Some(1))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let _executor = facts_executor(
+        &db,
+        handlers_of(JobKind::ReconcilePull, PullFails),
+        retries_of(JobKind::ReconcilePull, 1),
+    );
+    until("the failed run", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_FAILED")).await == 1
+    })
+    .await;
+    assert_eq!(all_facts(&admin).await, 0);
 }

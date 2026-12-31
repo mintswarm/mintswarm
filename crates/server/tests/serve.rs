@@ -21,6 +21,7 @@ use mintswarm_core::plane::Readiness;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::project::record;
+use mintswarm_core::totals::{Polls, Totals};
 use mintswarm_core::tracker::github::GitHubTracker;
 use mintswarm_core::watch::{
     AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned,
@@ -862,6 +863,7 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
             tokio::sync::mpsc::unbounded_channel().0,
             ProjectAdmission::default(),
         ),
+        &Polls::new(Arc::new(Totals::new())),
         &keeper.tokens,
         &keeper.bot,
         &keeper.bees,
@@ -1712,6 +1714,69 @@ github:
             bound[1].contains(&format!("serving the API on http://{api}")),
             "{stderr}"
         );
+    }
+
+    /// A foreign instance's counter row whose last flush is an hour old is deleted by `serve`'s
+    /// first totals flush, which runs at start.
+    #[tokio::test]
+    async fn serve_flushes_its_totals_and_deletes_an_expired_series() {
+        let db = pg::database().await.expect("a test database");
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let listen = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        // Migrates the database too.
+        load_keys(&db, &[keeper_key()]).await;
+        let (client, connection) = db
+            .config()
+            .connect(NoTls)
+            .await
+            .expect("the test database accepts connections");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let foreign = uuid::Uuid::now_v7();
+        client
+            .execute(
+                "INSERT INTO mintswarm.totals \
+                 (instance_id, started_at, name, labels, kind, value, last_flush) \
+                 VALUES ($1, now() - interval '2 hours', 'polls', '{}'::jsonb, 'counter', 3, \
+                 now() - interval '1 hour')",
+                &[&foreign],
+            )
+            .await
+            .expect("the foreign row is written");
+        let mut serving = spawn_serve_with(
+            &db,
+            &dir,
+            listen,
+            api,
+            &super::support::apps_yaml(false),
+            "",
+        );
+        let started = Instant::now();
+        loop {
+            let left: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM mintswarm.totals WHERE instance_id = $1",
+                    &[&foreign],
+                )
+                .await
+                .expect("the table reads")
+                .get(0);
+            if left == 0 {
+                break;
+            }
+            if let Some((status, stderr)) = serving.exited() {
+                panic!("serve exited with {status} before it flushed; stderr:\n{stderr}");
+            }
+            if started.elapsed() >= READY_WITHIN {
+                let stderr = serving.kill();
+                panic!("serve did not flush within {READY_WITHIN:?}; stderr:\n{stderr}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let stderr = serving.kill();
+        assert!(!stderr.contains("\"totals\""), "{stderr}");
     }
 
     #[tokio::test]

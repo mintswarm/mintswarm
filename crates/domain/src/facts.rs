@@ -167,7 +167,7 @@ use ids::{FactId, ItemKey, SpanId, SpanKind, TraceId};
 
 /// The catalogue's version: the scope version of every fact, raised with each addition from the
 /// first written fact on.
-pub const CATALOGUE_VERSION: u32 = 2;
+pub const CATALOGUE_VERSION: u32 = 3;
 
 /// The OTLP instrumentation scope name of every fact.
 pub const SCOPE_NAME: &str = "mintswarm.facts";
@@ -1323,6 +1323,8 @@ mod tests {
         "mintswarm.intervention.url",
         "mintswarm.state.from",
         "mintswarm.state.to",
+        "mintswarm.state.cause",
+        "mintswarm.state.delivery",
         "mintswarm.link.kind",
         "mintswarm.link.target",
         "mintswarm.link.op",
@@ -1354,8 +1356,8 @@ mod tests {
     ];
 
     #[test]
-    fn catalogue_version_is_two() {
-        assert_eq!(CATALOGUE_VERSION, 2_u32);
+    fn catalogue_version_is_three() {
+        assert_eq!(CATALOGUE_VERSION, 3_u32);
     }
 
     #[test]
@@ -1575,6 +1577,10 @@ mod tests {
             ),
             (spellings(LinkOp::ALL), &["added", "removed"]),
             (spellings(PrAuthor::ALL), &["factory", "human"]),
+            (
+                spellings(StateCause::ALL),
+                &["delivery", "sweep", "approval", "session"],
+            ),
             (
                 spellings(&[
                     serde_json::to_value(InvokeAgent::InvokeAgent).unwrap(),

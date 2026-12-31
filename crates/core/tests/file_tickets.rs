@@ -15,6 +15,7 @@ use mintswarm_core::file_tickets::{
 };
 use mintswarm_core::testing::tracker::{FAKE_REPOSITORY, FakeTracker, FakeTrackerError, FakeWrite};
 use mintswarm_domain::ArtefactKind;
+use mintswarm_domain::component_label::ComponentLabels;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::pipeline::builtins::{self, Inputs};
 use mintswarm_domain::tracker::{Artifact, Comment, Issue, IssueType, Issues, Login};
@@ -150,10 +151,23 @@ fn labels() -> Vec<String> {
     vec!["mintswarm".to_owned()]
 }
 
-/// One round on `fake` for `decomposition`, with the pauses it asked for.
+/// One round on `fake` for `decomposition`, with the pauses it asked for, labelling components
+/// `component:{name}`.
 async fn round(
     fake: &FakeTracker,
     decomposition: &ApprovedDecomposition,
+) -> (
+    Result<Filed<FakeTrackerError>, FileTicketsError<FakeTrackerError>>,
+    Vec<Duration>,
+) {
+    round_labelled(fake, decomposition, &ComponentLabels::default()).await
+}
+
+/// [`round`], labelling components by `components`.
+async fn round_labelled(
+    fake: &FakeTracker,
+    decomposition: &ApprovedDecomposition,
+    components: &ComponentLabels,
 ) -> (
     Result<Filed<FakeTrackerError>, FileTicketsError<FakeTrackerError>>,
     Vec<Duration>,
@@ -169,7 +183,7 @@ async fn round(
         filer: &filer,
         repository: FAKE_REPOSITORY,
         trusted_labels: &trusted,
-        component_label_pattern: "component:{name}",
+        component_labels: components,
     };
     let pause = |wait: Duration| {
         pauses.lock().unwrap().push(wait);
@@ -376,6 +390,36 @@ async fn files_every_child_with_type_labels_links_and_edges() {
             .filter(|link| link.kind == LinkAdded::BlockedBy)
             .count(),
         7
+    );
+}
+
+#[tokio::test]
+async fn children_carry_the_labels_tracker_components_builds() {
+    let fake = seeded();
+    let text = decomposition();
+    let components = ComponentLabels::from_block(Some(&serde_json::json!({
+        "source": "labels",
+        "label": "{name}",
+        "labels": { "core": "svc:core" },
+    })))
+    .expect("the block resolves");
+    let (result, _) = round_labelled(&fake, &approved(&text), &components).await;
+    result.unwrap();
+    let labels: Vec<Vec<String>> = creates(&fake)
+        .into_iter()
+        .map(|(_, _, labels, _)| labels)
+        .collect();
+    assert_eq!(
+        labels[..3],
+        [
+            vec!["mintswarm".to_owned(), "svc:core".to_owned()],
+            vec!["mintswarm".to_owned(), "docs".to_owned()],
+            vec![
+                "mintswarm".to_owned(),
+                "svc:core".to_owned(),
+                "docs".to_owned()
+            ],
+        ]
     );
 }
 

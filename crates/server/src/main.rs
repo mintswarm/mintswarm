@@ -32,6 +32,7 @@ use mintswarm_server::label;
 use mintswarm_server::land;
 use mintswarm_server::login_tokens;
 use mintswarm_server::pr;
+use mintswarm_server::project_fields;
 use mintswarm_server::reclassify;
 use mintswarm_server::records::RecordArgs;
 use mintswarm_server::request_review;
@@ -810,6 +811,75 @@ struct ProjectArgs {
 enum ProjectAction {
     /// The steps of a project's setup
     Setup(SetupArgs),
+    /// A tracker's issue fields and field roles, with the operator's own token
+    Fields(FieldsArgs),
+}
+
+/// The `project fields` options.
+#[derive(Debug, Args)]
+struct FieldsArgs {
+    #[command(subcommand)]
+    action: FieldsAction,
+}
+
+/// The `project fields` subcommands. Each prints one line per result on stdout and one line per
+/// refusal on stderr, and exits 0 when everything passed, warnings included, 1 for an
+/// error-level finding, a refusal from GitHub or a write or record that failed, and 2 for a
+/// usage error or a refusal before anything is written (settings that do not load, an unknown
+/// project or tracker, an unreadable token file, or a field-mode mapping on a user account,
+/// which waits on #2518).
+#[derive(Debug, Subcommand)]
+enum FieldsAction {
+    /// Create the issue fields, and the options, that the tracker's mapping names in field mode
+    /// and its field account lacks, keeping every option a field holds; print `present`,
+    /// `created` or `refused <status>` per field and option. Opens no database and writes no
+    /// file: exit 0 when done, 1 when anything was refused, 2 when refused before any write
+    Setup(FieldsSetupArgs),
+    /// List the options of each field role of the tracker, compare them with its mapping and
+    /// record `ok` or the findings in the plane's database; then check the settings location's
+    /// CODEOWNERS, the ruleset code-owner review on its ref, the roles each tracker serves (with
+    /// the keeper's key from the SecretStore) and whether it sits on a fork's work branch. Exit 0
+    /// when everything passed, warnings included, 1 for any finding or error, 2 when refused
+    /// before any write
+    Check(FieldsSetupArgs),
+    /// Print each field role's state, full_checked_at and active findings, from the plane's
+    /// database: exit 0, 1 when the rows cannot be read, 2 when refused
+    Status(FieldsStatusArgs),
+}
+
+/// The `project fields setup` and `check` options.
+#[derive(Debug, Args)]
+struct FieldsSetupArgs {
+    /// The project, by its id in the settings' `projects`
+    #[arg(value_name = "PROJECT")]
+    project: String,
+    /// The tracker, by its key in the project's record
+    #[arg(long, value_name = "KEY")]
+    tracker: String,
+    /// The file holding the operator's GitHub token, trimmed of surrounding white space
+    #[arg(long, value_name = "FILE", required = true)]
+    token_file: PathBuf,
+    /// The plane's settings file
+    #[arg(long, value_name = "FILE", default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    /// GitHub's REST API; the settings' `github.api` when not given
+    #[arg(long, value_name = "URL")]
+    github_api: Option<String>,
+}
+
+/// The `project fields status` options.
+#[derive(Debug, Args)]
+struct FieldsStatusArgs {
+    /// The project, by its id in the settings' `projects`
+    #[arg(value_name = "PROJECT")]
+    project: String,
+    /// The tracker, by its key in the project's record; every tracker of the project when not
+    /// given
+    #[arg(long, value_name = "KEY")]
+    tracker: Option<String>,
+    /// The plane's settings file
+    #[arg(long, value_name = "FILE", default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
 }
 
 /// The `project setup` options.
@@ -1554,6 +1624,9 @@ fn main() -> ExitCode {
                     action: SetupAction::Landing(args),
                 }),
         }) => run_project_setup_landing(args),
+        Command::Project(ProjectArgs {
+            action: ProjectAction::Fields(FieldsArgs { action }),
+        }) => run_project_fields(action),
         Command::Reclassify(ReclassifyArgs { action }) => run_reclassify(action),
         Command::Cla(ClaArgs { action }) => run_cla(action),
         Command::Facts(FactsArgs {
@@ -1574,6 +1647,45 @@ fn main() -> ExitCode {
             action: ToolAction::SettleThreads(args),
         }) => run_settle_threads(args),
     }
+}
+
+/// Runs `project fields setup|check|status`: exit 0, 1 or 2 as the subcommands' help says.
+fn run_project_fields(action: FieldsAction) -> ExitCode {
+    let Ok(runtime) = runtime() else {
+        eprintln!("mintswarm-server project fields: cannot start the runtime");
+        return ExitCode::from(project_fields::REFUSED);
+    };
+    let setup_request = |args: FieldsSetupArgs| project_fields::Request {
+        config: args.config,
+        project: args.project,
+        tracker: Some(args.tracker),
+        token_file: Some(args.token_file),
+        github_api: args.github_api,
+    };
+    let out = &mut std::io::stdout().lock();
+    let err = &mut std::io::stderr();
+    let code = match action {
+        FieldsAction::Setup(args) => {
+            runtime.block_on(project_fields::setup(&setup_request(args), out, err))
+        }
+        FieldsAction::Check(args) => runtime.block_on(project_fields::check(
+            &setup_request(args),
+            KeyStoreEnv::from_process(),
+            out,
+            err,
+        )),
+        FieldsAction::Status(args) => {
+            let request = project_fields::Request {
+                config: args.config,
+                project: args.project,
+                tracker: args.tracker,
+                token_file: None,
+                github_api: None,
+            };
+            runtime.block_on(project_fields::status(&request, out, err))
+        }
+    };
+    ExitCode::from(code)
 }
 
 /// Runs `tool file-tickets` against GitHub's API with the process's environment and a real

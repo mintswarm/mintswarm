@@ -469,7 +469,11 @@ impl World {
     async fn settle(&self) -> Vec<bool> {
         let mut attempts = Vec::new();
         while let Some(taken) = take(&self.queue, "a").await {
-            let ran = self.handler().run(taken.job).await;
+            let ran = self
+                .handler()
+                .run(taken.job)
+                .await
+                .map_err(|failed| failed.failure);
             attempts.push(ran.is_ok());
             assert!(attempts.len() < 10, "the job never ends: {attempts:?}");
             match ran {
@@ -850,9 +854,10 @@ async fn an_unanswered_record_of_a_removal_removes_nobody() {
         world.ended_after_assigning(&["ann"]).await;
         let queue = world.silenced("restore:ann", "COMMIT", last).await;
         let taken = world.take().await;
-        let Err(failure) = bounded(world.handler_on(&queue).run(taken.job)).await else {
+        let Err(failed) = bounded(world.handler_on(&queue).run(taken.job)).await else {
             panic!("the attempt fails");
         };
+        let failure = failed.failure;
         assert_eq!(world.tracker.inner.writes(), [assigned(&["ann"])]);
         // It waits for the queue's lock, so for the end of the unanswered transaction.
         world
@@ -887,7 +892,8 @@ async fn a_project_whose_tracker_is_a_source_refuses_the_job_for_good() {
         .handler()
         .run(taken.job)
         .await
-        .expect_err("a source write is refused");
+        .expect_err("a source write is refused")
+        .failure;
     assert_eq!(failure.class, RetryClass::Never);
     let decision = world
         .queue

@@ -99,7 +99,8 @@ pub fn purpose(action: ActionKind) -> AdminPurpose {
 /// action.
 ///
 /// Plane administration actions have no endpoint row, so `decide` never reaches the hook for
-/// them; their `confirm` comes from their own check, which uses the same window test.
+/// them; their `confirm` comes from the [admin check](crate::admin_check), which uses the same
+/// window test.
 #[must_use]
 pub fn confirm_hook() -> ConfirmHook {
     Arc::new(|facts, action| {

@@ -131,7 +131,9 @@ async fn seed_pulls(dag: &MemoryItemDag, rows: impl IntoIterator<Item = PullRow>
     tx.commit().await.expect("commit of the pulls");
 }
 
-/// The project's admission settings, with `tracker.components` as `component:{name}`.
+/// The project's admission settings, with `tracker.components` in labels mode as
+/// `component:{name}` and `svc:station` for `station`, and the components `core`, `docs` and
+/// `station`.
 fn settings() -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust {
@@ -146,8 +148,13 @@ fn settings() -> AdmissionSettings {
         state: None,
         short_title: None,
         actions: ProjectActions::default(),
-        components: ComponentLabels::parse("component:{name}"),
-        component_names: BTreeSet::new(),
+        components: ComponentLabels::from_block(Some(&serde_json::json!({
+            "source": "labels",
+            "label": "component:{name}",
+            "labels": { "station": "svc:station" },
+        })))
+        .ok(),
+        component_names: ["core", "docs", "station"].map(str::to_owned).into(),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
@@ -560,6 +567,26 @@ async fn item_state_waiting_on_and_reconciled_at() {
         Some(Timestamp::from(stored.reconciled_at))
     );
     assert_eq!(got.components, ["docs", "core"]);
+}
+
+#[tokio::test]
+async fn components_are_the_declared_ones_the_labels_name() {
+    let (dag, service) = service();
+    let mut item = row(1, Some(100));
+    item.labels = [
+        "svc:station",
+        "component:gone",
+        "bug",
+        "component:core",
+        "station",
+    ]
+    .map(str::to_owned)
+    .into();
+    seed(&dag, [insert(item, [])]).await;
+    let got = get_item(&service, 1, pb::ItemView::Full)
+        .await
+        .expect("the item");
+    assert_eq!(got.components, ["station", "core"]);
 }
 
 #[tokio::test]

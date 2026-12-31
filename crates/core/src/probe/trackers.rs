@@ -21,13 +21,13 @@
 //! any other capability is refused with those reasons.
 
 use mintswarm_config::{MappingDocument, TrackerMapping};
+use mintswarm_domain::component_label::ComponentLabels;
 use mintswarm_domain::field::{FieldSource, LabelPattern};
 use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::role::{PriorityRole, Role, SizeRole};
 use mintswarm_domain::tracker::{IssueType, KindSource};
 use mintswarm_github::IssuesReadable;
 use mintswarm_rules::plan_decision::envelope::BANDS;
-use serde_json::Value;
 
 use super::coverage::{Coverage, Covered, Subject};
 use super::documents::{Documents, MappingState};
@@ -36,9 +36,6 @@ use super::{
     ProjectProbeHost, Reads, ServesReport,
 };
 use crate::pins::{HostedRepo, read_class};
-
-/// The placeholder of the components' label pattern.
-const COMPONENT_PLACEHOLDER: &str = "{name}";
 
 /// Checks every tracker of `record`, adding its serves report, and a refusal when its record
 /// role misses a capability, to `report`.
@@ -317,14 +314,11 @@ fn labels_named(
         names = kind_names(mapping);
     }
     if let (Some(block), Some(components)) = (&document.components, components)
-        && block.get("source").and_then(Value::as_str) == Some("labels")
-        && let Some(pattern) = block
-            .get("label")
-            .and_then(Value::as_str)
-            .and_then(|label| LabelPattern::with_placeholder(label, COMPONENT_PLACEHOLDER))
+        && let Ok(labels) = ComponentLabels::from_block(Some(block))
+        && labels.reads_labels()
     {
         for component in components {
-            push_new(&mut names, pattern.label(component));
+            push_new(&mut names, labels.label(component));
         }
     }
     if let Some(state) = mapping.state() {

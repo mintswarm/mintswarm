@@ -27,6 +27,7 @@
 
 use std::fmt;
 
+use mintswarm_domain::component_label::ComponentLabels;
 use mintswarm_domain::tracker::IssueType;
 use mintswarm_domain::{ChildKind, DecompositionChild};
 use mintswarm_proto::frontmatter::KindFrontmatter;
@@ -40,9 +41,6 @@ use crate::render::decision::{
     Decided, DecisionLine, JUDGED_POLICY, Marker, Ruling, decision_line, read,
 };
 use crate::render::span;
-
-/// The placeholder a component label pattern holds once.
-pub const COMPONENT_PLACEHOLDER: &str = "{name}";
 
 /// The sentence of a record that names the maintainer's approving comment, before its URL.
 const MAINTAINER_APPROVED: &str = "The maintainer approved the decomposition";
@@ -259,8 +257,9 @@ pub struct Inputs<'a> {
     pub decomposition_url: &'a str,
     /// The labels every child carries, `tracker.ingest.trusted.labels`, in their order.
     pub trusted_labels: &'a [String],
-    /// The component label pattern, holding [`COMPONENT_PLACEHOLDER`] once.
-    pub component_label_pattern: &'a str,
+    /// The component labels `tracker.components` gives, which build each child's component
+    /// labels.
+    pub component_labels: &'a ComponentLabels,
 }
 
 /// One child as its tracker issue is filed.
@@ -362,7 +361,7 @@ fn rendered(child: &DecompositionChild, body: &[&str], inputs: &Inputs<'_>) -> R
     let components = child
         .components
         .iter()
-        .map(|name| component_label(inputs.component_label_pattern, name));
+        .map(|name| inputs.component_labels.label(name));
     for label in inputs.trusted_labels.iter().cloned().chain(components) {
         if !labels
             .iter()
@@ -385,11 +384,6 @@ fn rendered(child: &DecompositionChild, body: &[&str], inputs: &Inputs<'_>) -> R
         external_waits: child.external_waits.clone(),
         existing: child.existing.map(|number| u64::from(number.get())),
     }
-}
-
-/// The component label of `name` by `pattern`: its [`COMPONENT_PLACEHOLDER`] replaced.
-pub fn component_label(pattern: &str, name: &str) -> String {
-    pattern.replacen(COMPONENT_PLACEHOLDER, name, 1)
 }
 
 /// The section `body` with every heading of level 4 or deeper outside fenced blocks shifted up

@@ -11,6 +11,8 @@
 //! secrets, once and with no credential. [`FieldClient`]
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
+//! [`IssueFieldWrites`] creates an organisation's issue fields and adds options to them with the
+//! operator's token.
 //!
 //! [`GitHubReads`] is the read-only view of one repository, design §9 "Reads and writes":
 //! issues with their comments since a cursor, an issue's parent and its sub-issue links, a
@@ -162,6 +164,10 @@
 //! A [`Meter`] counts the requests of the work run in its scope and keeps the quota GitHub says is
 //! left, per resource, as [`Metered`].
 //!
+//! [`observe`] holds the request observer, called once per attempt by the retry layer and once
+//! per status-page read with the request's operation class, outcome and elapsed time, and on a
+//! rate limit the limit's resource; `serve` installs one over the plane's totals.
+//!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
 //! replies under `tests/fixtures/` that other crates' tests replay, the scripted responder
 //! that serves them, and a stateful fake GitHub over a local bare repository that serves the
@@ -185,6 +191,7 @@ mod git_data;
 mod identity;
 mod installations;
 mod issue_blockers;
+mod issue_field_writes;
 mod issue_text;
 mod jwt;
 mod key_store;
@@ -196,6 +203,7 @@ mod membership;
 mod merged_change;
 mod merges;
 mod meter;
+pub mod observe;
 mod project_reads;
 mod pull_commits;
 mod pull_request;
@@ -251,6 +259,9 @@ pub use installations::{UserInstallation, UserInstallationReads};
 pub use issue_blockers::{
     BLOCKERS_PER_ISSUE, IssueBlockers, IssueFilter, LABEL_EVENTS_PER_ISSUE, OpenIssues,
 };
+pub use issue_field_writes::{
+    FieldCreated, IssueField, IssueFieldWriteError, IssueFieldWrites, Written,
+};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_id_jwt, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use label_events::LabelEventReads;
@@ -297,6 +308,6 @@ pub use user_token::{
 };
 pub use workflow_runs::{WaitingRun, WorkflowRuns};
 pub use writes::{
-    ClosedIssue, CreatedIssue, IssueClose, IssueWrites, LISTING_WAITS, LinkWrite, NewIssue,
-    RecentIssue, WriteError,
+    ClosedIssue, CreatedIssue, EditedIssue, IssueClose, IssueWrites, LISTING_WAITS, LinkWrite,
+    NewIssue, RecentIssue, WriteError,
 };

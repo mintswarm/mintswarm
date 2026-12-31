@@ -24,6 +24,7 @@ use mintswarm_domain::field::FieldError;
 use mintswarm_domain::retry::{Failure, RetryPolicy};
 
 use crate::meter::{self, QuotaHeaders};
+use crate::observe::RateResource;
 use crate::retry::{Attempt, Request, Retrying, Transport};
 
 use crate::token::{CONNECT_TIMEOUT, REQUEST_TIMEOUT};
@@ -100,6 +101,9 @@ pub(crate) struct Reply {
     pub retry_after: Option<Duration>,
     /// With `x-ratelimit-remaining: 0`, the time until `x-ratelimit-reset`.
     pub reset_wait: Option<Duration>,
+    /// The rate limit's resource the `x-ratelimit-resource` header names, or the request's own
+    /// API's when it names none.
+    pub resource: RateResource,
     /// Whether the `Link` header names a `rel="next"` page; `None` when there is no `Link`.
     pub next_page: Option<bool>,
     /// The raw `Date` header: GitHub's clock at the reply, in IMF-fixdate form.
@@ -217,13 +221,15 @@ impl Transport for Http {
         let exhausted = remaining
             .as_deref()
             .is_some_and(|remaining| remaining.trim() == "0");
+        let resource_header = header(HeaderName::from_static("x-ratelimit-resource"));
+        let resource = RateResource::of(resource_header.as_deref(), graphql);
         meter::note_reply(
             graphql,
             status == StatusCode::NOT_MODIFIED,
             QuotaHeaders {
                 remaining,
                 limit: header(HeaderName::from_static("x-ratelimit-limit")),
-                resource: header(HeaderName::from_static("x-ratelimit-resource")),
+                resource: resource_header,
             },
         );
         let retry_after = header(RETRY_AFTER)
@@ -253,6 +259,7 @@ impl Transport for Http {
             rate_limited,
             retry_after,
             reset_wait,
+            resource,
             next_page,
             date,
             body,

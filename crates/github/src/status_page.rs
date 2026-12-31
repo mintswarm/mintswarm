@@ -6,12 +6,17 @@
 //! one GET under a short timeout, the next poll being the retry. A failed read is classed as
 //! [`StatusPageError::Unreachable`] (no answer, or one that is not a success) or
 //! [`StatusPageError::Unreadable`] (a success whose body is not the components document).
+//!
+//! Each read is given to the [request observer](crate::observe) once, though it goes through no
+//! retry layer.
 
 use std::time::Duration;
 
 use reqwest::header::USER_AGENT;
 use serde_json::Value;
+use tokio::time::Instant;
 
+use crate::observe::{self, Observed, Operation, Outcome};
 use crate::rest::ClientError;
 
 /// How long the client waits for a connection to the status page.
@@ -104,22 +109,48 @@ impl StatusPageClient {
 
     /// Reads the components document once and gives one reading per watched component, in
     /// [`WatchedComponent::ALL`] order.
+    ///
+    /// The read is given to the [request observer](crate::observe) once, as a
+    /// [`StatusPage`](Operation::StatusPage) request.
     pub async fn read(&self) -> Result<Vec<ComponentReading>, StatusPageError> {
-        let response = self
+        let started = Instant::now();
+        let (outcome, result) = self.fetch().await;
+        observe::notify(&Observed {
+            operation: Operation::StatusPage,
+            outcome,
+            elapsed: started.elapsed(),
+            resource: None,
+        });
+        result
+    }
+
+    /// One GET of the document and the read of its body, with the outcome the observer is given:
+    /// a send or body read that failed is a transport error, a 5xx a server error and any other
+    /// status but a success a client error, a 429 included, since the page names no rate limit's
+    /// resource; a success is one whatever its body holds.
+    async fn fetch(&self) -> (Outcome, Result<Vec<ComponentReading>, StatusPageError>) {
+        let sent = self
             .http
             .get(&self.endpoint)
             .header(USER_AGENT, "mintswarm")
             .send()
-            .await
-            .map_err(|_| StatusPageError::Unreachable)?;
-        if !response.status().is_success() {
-            return Err(StatusPageError::Unreachable);
+            .await;
+        let Ok(response) = sent else {
+            return (Outcome::TransportError, Err(StatusPageError::Unreachable));
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let outcome = if status.is_server_error() {
+                Outcome::ServerError
+            } else {
+                Outcome::ClientError
+            };
+            return (outcome, Err(StatusPageError::Unreachable));
         }
-        let body = response
-            .bytes()
-            .await
-            .map_err(|_| StatusPageError::Unreachable)?;
-        readings(&body)
+        match response.bytes().await {
+            Ok(body) => (Outcome::Success, readings(&body)),
+            Err(_) => (Outcome::TransportError, Err(StatusPageError::Unreachable)),
+        }
     }
 }
 

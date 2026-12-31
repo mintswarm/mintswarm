@@ -5,6 +5,10 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use mintswarm_github::observe::{self, Observed, Operation, Outcome, RequestObserver};
 use mintswarm_github::status_page::{
     ComponentReading, StatusPageClient, StatusPageError, WatchedComponent,
 };
@@ -41,6 +45,42 @@ fn reading(component: WatchedComponent, status: Option<&str>) -> ComponentReadin
 async fn client_on(responder: &Responder) -> StatusPageClient {
     StatusPageClient::new(format!("{}/api/v2/components.json", responder.base))
         .expect("the client is built")
+}
+
+/// An observer that keeps what it is given.
+#[derive(Default)]
+struct Recording(Mutex<Vec<Observed>>);
+
+impl RequestObserver for Recording {
+    fn observe(&self, observed: &Observed) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(*observed);
+    }
+}
+
+/// Reads the page once under a recording observer, and checks that the read was observed once,
+/// as a status-page request with no resource and an elapsed time within the call's; gives the
+/// read's result and the observed outcome.
+async fn observed_read(
+    responder: &Responder,
+) -> (Result<Vec<ComponentReading>, StatusPageError>, Outcome) {
+    let client = client_on(responder).await;
+    let recording = Arc::new(Recording::default());
+    let started = Instant::now();
+    let result = observe::scope(recording.clone(), client.read()).await;
+    let took = started.elapsed();
+    let seen = recording
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].operation, Operation::StatusPage);
+    assert_eq!(seen[0].resource, None);
+    assert!(seen[0].elapsed <= took, "{seen:?} took {took:?}");
+    (result, seen[0].outcome)
 }
 
 #[tokio::test]
@@ -126,6 +166,51 @@ async fn a_dropped_connection_is_unreachable() {
     responder.drop_connection();
     let result = client_on(&responder).await.read().await;
     assert_eq!(result, Err(StatusPageError::Unreachable));
+}
+
+#[tokio::test]
+async fn a_good_read_is_observed_as_a_success() {
+    let responder = Responder::start().await;
+    responder.reply(200, GOOD);
+    let (result, outcome) = observed_read(&responder).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(outcome, Outcome::Success);
+}
+
+#[tokio::test]
+async fn an_unreadable_success_is_observed_as_a_success() {
+    let responder = Responder::start().await;
+    responder.reply(200, "<html>maintenance</html>");
+    let (result, outcome) = observed_read(&responder).await;
+    assert_eq!(result, Err(StatusPageError::Unreadable));
+    assert_eq!(outcome, Outcome::Success);
+}
+
+#[tokio::test]
+async fn a_server_error_is_observed_as_one() {
+    let responder = Responder::start().await;
+    responder.reply(503, GOOD);
+    let (result, outcome) = observed_read(&responder).await;
+    assert_eq!(result, Err(StatusPageError::Unreachable));
+    assert_eq!(outcome, Outcome::ServerError);
+}
+
+#[tokio::test]
+async fn a_not_found_is_observed_as_a_client_error() {
+    let responder = Responder::start().await;
+    responder.reply(404, "not here");
+    let (result, outcome) = observed_read(&responder).await;
+    assert_eq!(result, Err(StatusPageError::Unreachable));
+    assert_eq!(outcome, Outcome::ClientError);
+}
+
+#[tokio::test]
+async fn a_dropped_connection_is_observed_as_a_transport_error() {
+    let responder = Responder::start().await;
+    responder.drop_connection();
+    let (result, outcome) = observed_read(&responder).await;
+    assert_eq!(result, Err(StatusPageError::Unreachable));
+    assert_eq!(outcome, Outcome::TransportError);
 }
 
 #[test]

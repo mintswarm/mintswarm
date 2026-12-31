@@ -5,7 +5,8 @@
 //! # The development service
 //!
 //! [`DevelopmentRunnerService`] serves one project and writes only the pushed heads runners
-//! report, to its [`HeadShapes`](crate::keeper::shape::HeadShapes) store. It relaxes
+//! report, to its [`HeadShapes`](crate::keeper::shape::HeadShapes) store, and the `Telemetry`
+//! samples they send, to its [`TelemetrySink`](crate::telemetry_sink::TelemetrySink). It relaxes
 //! runner authentication as the plane's development flag does, so a runner sends its
 //! authentication messages and the plane ignores them:
 //!
@@ -19,7 +20,10 @@
 //!   `FAILED_PRECONDITION`. `HelloAccepted` carries the repositories, the memory store and the
 //!   definitions and settings locations, a heartbeat is acknowledged with no lease states, a
 //!   `Claim` gets `NoWork`, a `Reauthenticate` gets a far expiry, `Goodbye` ends the stream, and
-//!   events, capabilities, telemetry and claim cancels are ignored. A `HeadPushed` has its repo key resolved to the repository's
+//!   events, capabilities and claim cancels are ignored. A `Telemetry` is stored, from its own
+//!   task and unanswered, as one sample of a `dev-` runner id minted for the stream when its
+//!   `Hello` is accepted, since a development stream carries no runner id; a failed write is
+//!   only logged, and a stop drops it. A `HeadPushed` has its repo key resolved to the repository's
 //!   `owner/name` in the project record and is written as a row of the head shapes store, then
 //!   answered `HeadRecorded` with `recorded: true`, or with `recorded: false` and a detail for a
 //!   repo key the record does not name or a write that fails;
