@@ -632,12 +632,6 @@ impl AdminCheck {
         self.placements.get(project)
     }
 
-    /// `project`'s ownership reads: its own, or reads that fail every read as unavailable.
-    #[must_use]
-    pub fn reads(&self, project: &ProjectId) -> Option<&PlacementReads> {
-        self.reads.get(project)
-    }
-
     /// The ownership policy of `installation.ownership`, when it is set.
     #[must_use]
     pub fn policy(&self) -> Option<AcceptancePolicy> {
