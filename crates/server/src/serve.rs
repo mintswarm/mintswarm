@@ -202,7 +202,9 @@ use mintswarm_core::runner_service::{self, BeeTokens, DevelopmentRunnerService};
 use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::Sink;
 use mintswarm_core::telemetry_sink::PgTelemetrySink;
-use mintswarm_core::totals::{FLUSH_INTERVAL, PgTotals, Totals, flush_periodically};
+use mintswarm_core::totals::{
+    FLUSH_INTERVAL, PgTotals, Polls, Totals, TotalsObserver, flush_periodically,
+};
 use mintswarm_core::tracker::github::InstallationTokens;
 use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
@@ -220,6 +222,7 @@ use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_domain::tracker::Login;
+use mintswarm_github::observe;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
     ClientError, Clock, KeyStoreEnv, RetryPolicy, TokenClient, Tools, UserInstallationReads,
@@ -2322,7 +2325,8 @@ async fn drain<S: WatchLog>(
 /// logins, trusted to set a trusted label. Each project is registered in `marks`, whose wake
 /// re-reads it, and its loop sets its entries in `senders` and `admission` and offers the
 /// project on `loaded` once both halves load ([`trust_task`]), which announces it once its probe
-/// has passed too. The loops run until the returned set is dropped.
+/// has passed too. Each loop counts its head checks on `polls`. The loops run until the returned
+/// set is dropped.
 ///
 /// With no project it does nothing. Each loop's reports become [`Report::TrustFailing`] and
 /// [`Report::TrustLoaded`]; a project with no code repository gets one [`Report::TrustFailing`]
@@ -2339,6 +2343,7 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
     admission: &ProjectAdmission,
     marks: &SettingsMarks,
     loaded: &LoadedOnce,
+    polls: &Polls,
     tokens: &Arc<T>,
     bot: &Login,
     bees: &[Login],
@@ -2370,6 +2375,7 @@ pub fn spawn_trust<T: InstallationTokens + 'static>(
             senders.clone(),
             admission.clone(),
             loaded.clone(),
+            polls.clone(),
             report.clone(),
         ));
     }
@@ -2483,8 +2489,13 @@ pub fn probe_reports(project: &ProjectId, run: &ProbeRun) -> Vec<Report> {
 /// Starts one probe loop per record of `projects` over `host`, with the slug-to-role pairs
 /// `apps` ([`probe_loop`]), each recording its verdicts in `admission` and waiting on its signal
 /// in `reruns`. Each run's [`probe_reports`] go to `report`, and after each run that passes the
-/// project is offered on `loaded`, which announces it once its trust has loaded too. One
-/// project's failure holds back no other. The loops run until the returned set is dropped.
+/// project is offered on `loaded`, which announces it once its trust has loaded too. Each run is
+/// counted on `polls`. One project's failure holds back no other. The loops run until the
+/// returned set is dropped.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input or table of the probe loops"
+)]
 pub fn spawn_probes<H: ProjectProbeHost + Send + Sync + 'static>(
     projects: &[ProjectRecord],
     host: &Arc<H>,
@@ -2492,6 +2503,7 @@ pub fn spawn_probes<H: ProjectProbeHost + Send + Sync + 'static>(
     admission: &ProjectAdmission,
     reruns: &ProbeReruns,
     loaded: &LoadedOnce,
+    polls: &Polls,
     report: impl Fn(&Report) + Clone + Send + Sync + 'static,
 ) -> JoinSet<()> {
     let mut loops = JoinSet::new();
@@ -2504,17 +2516,26 @@ pub fn spawn_probes<H: ProjectProbeHost + Send + Sync + 'static>(
             .signal(project.id())
             .unwrap_or_else(|| Arc::new(Notify::new()));
         let loaded = loaded.clone();
+        let polls = polls.clone();
         let report = report.clone();
         loops.spawn(async move {
             let id = record.id().clone();
-            probe_loop(&record, host.as_ref(), &apps, &verdicts, &signal, |run| {
-                for line in probe_reports(&id, &run) {
-                    report(&line);
-                }
-                if run.report.passed() {
-                    loaded.offer(&id);
-                }
-            })
+            probe_loop(
+                &record,
+                host.as_ref(),
+                &apps,
+                &verdicts,
+                &signal,
+                &polls,
+                |run| {
+                    for line in probe_reports(&id, &run) {
+                        report(&line);
+                    }
+                    if run.report.passed() {
+                        loaded.offer(&id);
+                    }
+                },
+            )
             .await;
         });
     }
@@ -2545,6 +2566,11 @@ pub fn no_repository(project: &ProjectRecord) -> Report {
 /// for each new settings commit, and at [`TrustReport::Ready`], once both halves of the
 /// project's settings have loaded, the project is offered on `loaded`, which announces it for
 /// state-sync to build from the settings `admission` then holds once its probe has passed too.
+/// Each head check is counted on `polls`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input or table of the trust loop"
+)]
 pub async fn trust_task(
     source: impl TrustSource,
     project: ProjectId,
@@ -2552,27 +2578,36 @@ pub async fn trust_task(
     senders: ProjectSenders,
     admission: ProjectAdmission,
     loaded: LoadedOnce,
+    polls: Polls,
     report: impl Fn(&Report),
 ) {
     let id = project.0.clone();
-    trust_loop(source, &project, &senders, &admission, &wake, |trust| {
-        let line = match trust {
-            TrustReport::Failing { class, error } => Report::TrustFailing {
-                project: id.clone(),
-                class,
-                error,
-            },
-            TrustReport::Loaded { authors } => Report::TrustLoaded {
-                project: id.clone(),
-                authors,
-            },
-            TrustReport::Ready => {
-                loaded.offer(&project);
-                return;
-            }
-        };
-        report(&line);
-    })
+    trust_loop(
+        source,
+        &project,
+        &senders,
+        &admission,
+        &wake,
+        &polls,
+        |trust| {
+            let line = match trust {
+                TrustReport::Failing { class, error } => Report::TrustFailing {
+                    project: id.clone(),
+                    class,
+                    error,
+                },
+                TrustReport::Loaded { authors } => Report::TrustLoaded {
+                    project: id.clone(),
+                    authors,
+                },
+                TrustReport::Ready => {
+                    loaded.offer(&project);
+                    return;
+                }
+            };
+            report(&line);
+        },
+    )
     .await;
 }
 
@@ -2960,6 +2995,8 @@ pub struct HandlerSetup<R, H> {
     /// follower's `plane.job_changed` events too; state-sync's loader waits for it before it
     /// loads a project. `None` appends none and starts no follower.
     pub plane_events: Option<OpenWatchLog>,
+    /// The instance's poll counts, which `github_status_poll` counts each poll on.
+    pub polls: Polls,
 }
 
 /// Spawns the task that waits for `open`, the job queue, and then runs the instance's
@@ -3012,6 +3049,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
         pins,
         state_sync,
         plane_events,
+        polls,
     } = handlers;
     let report = Arc::new(report);
     let mut task = JoinSet::new();
@@ -3150,6 +3188,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 status_page,
                 PgGithubStatus::new(queue.pool().clone()),
                 github_status.interval,
+                polls,
             )),
         );
         let _executor = PlaneExecutor::start_with_facts(
@@ -3574,6 +3613,11 @@ async fn serve_plane(
     // This instance's running totals, under the `service.instance.id` they draw, flushed on
     // their own queue's pool from now on and once more when `run` stops the task.
     let totals = Arc::new(Totals::new());
+    // Every GitHub request this process makes from here on is timed into them, and every poll
+    // of the status poll, the probe loops and the trust loops is counted in them. Only `serve`
+    // installs an observer, so the runner's and the other subcommands' requests are not timed.
+    observe::install(Arc::new(TotalsObserver::new(Arc::clone(&totals))));
+    let polls = Polls::new(Arc::clone(&totals));
     *totals_task = Some(spawn_totals(
         Arc::clone(&totals),
         plane::open_job_queue(&database, OPEN_INTERVAL, |_| {})?,
@@ -3650,6 +3694,7 @@ async fn serve_plane(
             &admission,
             &marks,
             &loaded,
+            &polls,
             &keeper.tokens,
             &keeper.bot,
             &keeper.bees,
@@ -3686,6 +3731,7 @@ async fn serve_plane(
                 &admission,
                 &reruns,
                 &loaded,
+                &polls,
                 write_report,
             )
         }
@@ -3812,6 +3858,7 @@ async fn serve_plane(
             pins,
             state_sync,
             plane_events: Some(OpenWatchLog(Box::pin(open_plane_events))),
+            polls,
         },
         write_report,
     );

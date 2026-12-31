@@ -42,6 +42,7 @@ use mintswarm_core::state_sync::{EvaluateHandler, Served};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
+use mintswarm_core::totals::{Polls, Totals};
 use mintswarm_core::tracker::handles::TrackingError;
 use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
@@ -814,6 +815,7 @@ async fn a_project_is_swept_when_its_trust_loads() {
         ),
         world.admission.clone(),
         loaded.clone(),
+        Polls::new(Arc::new(Totals::new())),
         |_| {},
     ));
     until("the trust load", async || {
