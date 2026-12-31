@@ -154,6 +154,7 @@ export function startConsole(options: ConsoleOptions): Console {
     auth: options.clients.auth,
     now: () => options.scheduler.now(),
     prompter,
+    scheduler: options.scheduler,
   });
   const admin = adminTools({ auth: options.clients.auth, prompter });
   // No tools capability in the options and no registerTool: the SDK then installs no tool handlers.

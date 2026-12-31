@@ -23,9 +23,11 @@ export type Method =
   | "completeLogin"
   | "beginLink"
   | "pollDeviceLink"
+  | "getLink"
   | "getSession"
   | "beginFreshSignIn"
   | "pollFreshSignIn"
+  | "completeFreshSignIn"
   | "beginHostConfirm"
   | "getAcceptedState"
   | "acceptOwners";
@@ -87,10 +89,10 @@ export function confirmRefused(message: string): ConnectError {
 /**
  * A scripted plane, `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and these
  * RPCs of `AuthService`: the login and link ones (`ListProviders`, `BeginLogin`,
- * `PollDeviceLogin`, `CompleteLogin`, `BeginLink` and `PollDeviceLink`) and the administration
- * ones (`GetSession`, `BeginFreshSignIn`, `PollFreshSignIn`, `BeginHostConfirm`,
- * `GetAcceptedState` and `AcceptOwners`), on one loopback port, served with `connectNodeAdapter`
- * (gRPC) over `node:http2`. It answers each method with the next answer queued for it, else its standing
+ * `PollDeviceLogin`, `CompleteLogin`, `BeginLink`, `PollDeviceLink` and `GetLink`) and the
+ * administration ones (`GetSession`, `BeginFreshSignIn`, `PollFreshSignIn`,
+ * `CompleteFreshSignIn`, `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners`), on one
+ * loopback port, served with `connectNodeAdapter` (gRPC) over `node:http2`. It answers each method with the next answer queued for it, else its standing
  * answer, else an empty response, and records every call with its request, client header and
  * authorization header.
  */
@@ -268,6 +270,8 @@ export class FakeObserve {
         this.answer("beginLink", request, context.requestHeader, auth.beginLink.output),
       pollDeviceLink: (request, context) =>
         this.answer("pollDeviceLink", request, context.requestHeader, auth.pollDeviceLink.output),
+      getLink: (request, context) =>
+        this.answer("getLink", request, context.requestHeader, auth.getLink.output),
       getSession: (request, context) =>
         this.answer("getSession", request, context.requestHeader, auth.getSession.output),
       beginFreshSignIn: (request, context) =>
@@ -279,6 +283,13 @@ export class FakeObserve {
         ),
       pollFreshSignIn: (request, context) =>
         this.answer("pollFreshSignIn", request, context.requestHeader, auth.pollFreshSignIn.output),
+      completeFreshSignIn: (request, context) =>
+        this.answer(
+          "completeFreshSignIn",
+          request,
+          context.requestHeader,
+          auth.completeFreshSignIn.output,
+        ),
       beginHostConfirm: (request, context) =>
         this.answer(
           "beginHostConfirm",
