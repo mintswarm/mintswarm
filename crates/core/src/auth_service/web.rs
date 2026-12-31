@@ -41,13 +41,25 @@
 //!   for another account, `GITHUB_ACCOUNT_LINKED`, and `NOT_ADMITTED` for a removal from the
 //!   admitting organisation, which ends the sessions it admitted.
 //! - **Oidc start.** [`WebSignIn::start_oidc`] refuses an insecure public origin and a bad
-//!   `return_to` as [`WebSignIn::start`] does, and sweeps the same way. It takes only the `login`
-//!   purpose (`PURPOSE_INVALID` otherwise) and a served oidc provider, stores a pre-session with
-//!   `state`, a PKCE verifier and a nonce, and gives the issuer's authorise URL, whose
-//!   `redirect_uri` is the public origin followed by [`OIDC_CALLBACK_PATH`].
+//!   `return_to` as [`WebSignIn::start`] does, and sweeps the same way. It takes the `login` and
+//!   `fresh_sign_in` purposes (`PURPOSE_INVALID` otherwise) and a served oidc provider, stores a
+//!   pre-session with `state`, a PKCE verifier and a nonce, and gives the issuer's authorise URL,
+//!   whose `redirect_uri` is the public origin followed by [`OIDC_CALLBACK_PATH`]. A
+//!   `fresh_sign_in` needs the session cookie's session and is refused before any pre-session
+//!   is stored as `BeginFreshSignIn` refuses it, `PROVIDER_INVALID` for an oidc provider that is
+//!   not the session's own; its pre-session is bound to that session, and its authorise URL
+//!   asks the issuer for a new login (`prompt=login`, `max_age=0`).
 //! - **Oidc callback.** [`WebSignIn::oidc_callback`] runs the check for oidc providers, then
-//!   exchanges the code, checks the ID token with the stored nonce, applies the claim rule and
-//!   opens a `web` session, which writes no GitHub link.
+//!   exchanges the code and checks the ID token with the stored nonce. For a `login` pre-session
+//!   it applies the claim rule and opens a `web` session, which writes no GitHub link
+//!   ([`CallbackOutcome::SignedIn`]). For a `fresh_sign_in` pre-session it runs the OIDC fresh
+//!   sign-in's core (`auth_service/fresh_sign_in.rs`) with the pre-session's creation time,
+//!   which opens the pre-session's session's admin window at `auth_time` as
+//!   `oidc_fresh_sign_in` and opens no session: the outcome is a redirect to `return_to`
+//!   ([`CallbackOutcome::WindowOpened`]), the session cookie kept. Its refusals are
+//!   `SESSION_REQUIRED` for a session no longer valid, `NOT_ADMITTED` for the claim rule,
+//!   `DIFFERENT_SUBJECT` for another subject and `NOT_REAUTHENTICATED` for an `auth_time` that
+//!   shows no new login.
 //! - **Poll.** [`WebSignIn::poll_device`] needs the live device-fallback pre-session of the
 //!   cookie, answers pending with what GitHub asked the person to enter, and once GitHub grants
 //!   consumes the pre-session and the device login in the transaction that opens the session.
@@ -73,7 +85,7 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 
 use super::check::{database_unavailable, store_status};
 use super::device::DevicePollError;
-use super::fresh_sign_in::{FreshProvider, FreshRefusal, oidc_not_built};
+use super::fresh_sign_in::{FreshProvider, FreshRefusal};
 use super::github::{DevicePollOutcome, GitHubProvider, GrantedLogin, GrantedPoll};
 use super::links::{self, LinkOutcome};
 use super::oidc::OidcProvider;
@@ -285,7 +297,8 @@ pub struct SignedIn {
     pub location: String,
 }
 
-/// What a completed GitHub redirect gives.
+/// What a completed GitHub or OpenID Connect issuer redirect gives; an issuer's is never
+/// [`CallbackOutcome::Linked`].
 #[derive(Clone, Debug)]
 pub enum CallbackOutcome {
     /// A login: the browser is signed in.
@@ -438,8 +451,10 @@ impl WebSignIn {
                 if purpose == PreSessionPurpose::FreshSignIn {
                     match self.service.fresh_provider(&caller, provider).await {
                         Ok(FreshProvider::GitHub(_)) => {}
-                        Ok(FreshProvider::Oidc) => {
-                            return Err(WebRefusal::of_status(&oidc_not_built()));
+                        // This route serves github providers; an oidc one starts at the oidc
+                        // start route.
+                        Ok(FreshProvider::Oidc(_)) => {
+                            return Err(fresh_refused(&FreshRefusal::ProviderInvalid));
                         }
                         Err(refusal) => return Err(fresh_refused(&refusal)),
                     }
@@ -516,22 +531,44 @@ impl WebSignIn {
     ///
     /// `FAILED_PRECONDITION` with reason `INSECURE_PUBLIC_ORIGIN` on a public origin that drops
     /// the `Secure` cookies; `INVALID_ARGUMENT` with `RETURN_TO_INVALID` for a bad `return_to`,
-    /// with `PURPOSE_INVALID` for any purpose but `login`, and with `PROVIDER_UNKNOWN` for a
-    /// provider that is not a served oidc one; `FAILED_PRECONDITION` for the provider's own
-    /// settings; `UNAVAILABLE` when the database or the issuer fails.
+    /// with `PURPOSE_INVALID` for any purpose but `login` and `fresh_sign_in`, and with
+    /// `PROVIDER_UNKNOWN` for a provider that is not a served oidc one; for a `fresh_sign_in`,
+    /// `UNAUTHENTICATED` with `SESSION_REQUIRED` without a valid session, `PERMISSION_DENIED`
+    /// with `NON_INTERACTIVE_SESSION` for a non-interactive one, and `INVALID_ARGUMENT` with
+    /// `PROVIDER_INVALID` for a provider that is not the session's own;
+    /// `FAILED_PRECONDITION` for the provider's own settings; `UNAVAILABLE` when the database or
+    /// the issuer fails.
     pub async fn start_oidc(&self, request: StartRequest<'_>) -> Result<Started, WebRefusal> {
         self.secure_origin()?;
         self.sweep().await?;
         let return_to = return_to(request.return_to)?;
-        if request.purpose.unwrap_or("login") != "login" {
-            return Err(WebRefusal::new(
-                Code::InvalidArgument,
-                "PURPOSE_INVALID",
-                "an oidc sign-in takes only the login purpose",
-            ));
-        }
+        let purpose = match request.purpose.unwrap_or("login") {
+            "login" => PreSessionPurpose::Login,
+            "fresh_sign_in" => PreSessionPurpose::FreshSignIn,
+            _ => {
+                return Err(WebRefusal::new(
+                    Code::InvalidArgument,
+                    "PURPOSE_INVALID",
+                    "an oidc sign-in takes only the login and fresh_sign_in purposes",
+                ));
+            }
+        };
         let (provider, oidc) = self.oidc_provider(request.provider)?;
         let (provider, oidc) = (&provider, &oidc);
+        let session = if purpose == PreSessionPurpose::FreshSignIn {
+            let caller = self.caller(request.session).await?;
+            // A fresh sign-in is refused as at `BeginFreshSignIn`.
+            match self.service.fresh_provider(&caller, provider).await {
+                Ok(FreshProvider::Oidc(_)) => {}
+                Ok(FreshProvider::GitHub(_)) => {
+                    return Err(fresh_refused(&FreshRefusal::ProviderInvalid));
+                }
+                Err(refusal) => return Err(fresh_refused(&refusal)),
+            }
+            Some(caller.session.id)
+        } else {
+            None
+        };
         let mint = || {
             oidc.mint().map_err(|_| {
                 WebRefusal::new(Code::Internal, "INTERNAL", "no random value could be made")
@@ -542,18 +579,24 @@ impl WebSignIn {
         let verifier = mint()?;
         let nonce = mint()?;
         let location = oidc
-            .authorise_url(&self.oidc_redirect_uri(), &state, &nonce, &verifier)
+            .authorise_url(
+                &self.oidc_redirect_uri(),
+                &state,
+                &nonce,
+                &verifier,
+                session.is_some(),
+            )
             .await
             .map_err(|error| WebRefusal::of_login(&error))?;
         let pre_session = PreSession {
             cookie_hash: TokenHash::of(cookie.as_bytes()),
             provider: provider.clone(),
-            purpose: PreSessionPurpose::Login,
+            purpose,
             state: Some(state),
             pkce_verifier: Some(verifier),
             nonce: Some(nonce),
             return_to: Some(return_to.as_str().to_owned()),
-            session: None,
+            session,
             created_at: (self.service.clock)(),
             used_at: None,
             redirect_uri: None,
@@ -635,12 +678,15 @@ impl WebSignIn {
     /// The pre-session check's refusals, as for [`WebSignIn::callback`], all changing nothing;
     /// then, the pre-session used, `PERMISSION_DENIED` with `ISSUER_REFUSED` for an issuer
     /// `error` or a missing `code`, `UNAUTHENTICATED` with `SIGN_IN_INVALID` for a code or ID
-    /// token the checks refuse, and `NOT_ADMITTED` when the claim rule refuses; `UNAVAILABLE`
-    /// when the issuer or the database fails.
+    /// token the checks refuse, and `NOT_ADMITTED` when the claim rule refuses. For a fresh
+    /// sign-in, `UNAUTHENTICATED` with `SESSION_REQUIRED` when its session is no longer valid,
+    /// and `PERMISSION_DENIED` with `NOT_ADMITTED`, `DIFFERENT_SUBJECT` or
+    /// `NOT_REAUTHENTICATED`, each ending no session. `UNAVAILABLE` when the issuer or the
+    /// database fails.
     pub async fn oidc_callback(
         &self,
         request: CallbackRequest<'_>,
-    ) -> Result<SignedIn, WebRefusal> {
+    ) -> Result<CallbackOutcome, WebRefusal> {
         let pre_session = self.take_pre_session(&request, WireKind::Oidc).await?;
         let code = match (request.error, request.code) {
             (None, Some(code)) if !code.is_empty() => code,
@@ -654,24 +700,50 @@ impl WebSignIn {
         };
         let (provider, oidc) = self.served_oidc(&pre_session.provider)?;
         let (provider, oidc) = (&provider, &oidc);
-        let (PreSessionPurpose::Login, Some(verifier), Some(nonce)) = (
+        let (purpose, Some(verifier), Some(nonce)) = (
             pre_session.purpose,
             pre_session.pkce_verifier.as_deref(),
             pre_session.nonce.as_deref(),
         ) else {
             return Err(WebRefusal::pre_session());
         };
+        let redeem_refused = |error: AuthError| match error {
+            AuthError::WrongCredentials => WebRefusal::new(
+                Code::Unauthenticated,
+                "SIGN_IN_INVALID",
+                "the issuer's answer to the sign-in is not valid",
+            ),
+            other => WebRefusal::of_login(&other),
+        };
+        match purpose {
+            PreSessionPurpose::Login => {}
+            PreSessionPurpose::FreshSignIn => {
+                let session = pre_session.session.as_ref().ok_or_else(session_required)?;
+                let claims = oidc
+                    .redeem_claims(code, verifier, &self.oidc_redirect_uri(), nonce)
+                    .await
+                    .map_err(redeem_refused)?;
+                self.service
+                    .oidc_granted(oidc, session, pre_session.created_at, None, &claims)
+                    .await
+                    .map_err(|refusal| fresh_refused(&refusal))?;
+                return Ok(CallbackOutcome::WindowOpened {
+                    location: self.on_origin(
+                        pre_session
+                            .return_to
+                            .as_deref()
+                            .unwrap_or(DEFAULT_RETURN_TO),
+                    ),
+                });
+            }
+            PreSessionPurpose::Link | PreSessionPurpose::DeviceFallback => {
+                return Err(WebRefusal::pre_session());
+            }
+        }
         let subject = oidc
             .redeem(code, verifier, &self.oidc_redirect_uri(), nonce)
             .await
-            .map_err(|error| match error {
-                AuthError::WrongCredentials => WebRefusal::new(
-                    Code::Unauthenticated,
-                    "SIGN_IN_INVALID",
-                    "the issuer's answer to the sign-in is not valid",
-                ),
-                other => WebRefusal::of_login(&other),
-            })?;
+            .map_err(redeem_refused)?;
         let grant = self
             .service
             .open_session(
@@ -689,6 +761,7 @@ impl WebSignIn {
             .await
             .map_err(|status| WebRefusal::of_status(&status))?;
         self.signed_in(grant, pre_session.return_to.as_deref())
+            .map(CallbackOutcome::SignedIn)
     }
 
     /// Completes GitHub's redirect.
@@ -1259,7 +1332,9 @@ fn fresh_refused(refusal: &FreshRefusal) -> WebRefusal {
         FreshRefusal::SessionGone => return session_required(),
         FreshRefusal::DifferentAccount => "DIFFERENT_GITHUB_ACCOUNT",
         FreshRefusal::LinkedElsewhere => "GITHUB_ACCOUNT_LINKED",
-        FreshRefusal::NotAdmitted => "NOT_ADMITTED",
+        FreshRefusal::NotAdmitted | FreshRefusal::ClaimRuleRefused => "NOT_ADMITTED",
+        FreshRefusal::DifferentSubject => "DIFFERENT_SUBJECT",
+        FreshRefusal::NotReauthenticated => "NOT_REAUTHENTICATED",
         FreshRefusal::NotFound | FreshRefusal::Status(_) => {
             return WebRefusal::of_status(&status);
         }
