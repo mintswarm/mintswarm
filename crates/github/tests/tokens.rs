@@ -13,8 +13,8 @@ use std::time::Duration;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use mintswarm_domain::ids::InstallationId;
 use mintswarm_github::{
-    AppConfig, Clock, Permissions, RetryPolicy, TokenClient, TokenError, Workflows,
-    plane_installation_permissions,
+    AppConfig, Clock, Permissions, RetryPolicy, SourceRepository, Sources, TokenClient, TokenError,
+    Workflows, plane_installation_permissions,
 };
 use mintswarm_proto::runner::v1::credential_request::Binding;
 use mintswarm_proto::runner::v1::{FetchBinding, OpenPullRequestBinding, PushBinding};
@@ -50,6 +50,11 @@ fn capture() -> &'static Capture {
 }
 
 async fn setup() -> Setup {
+    setup_with(Sources::from_records([])).await
+}
+
+/// A client like [`setup`]'s, built with `sources`.
+async fn setup_with(sources: Sources) -> Setup {
     capture();
     let fakes = Fakes::new(false);
     let home = Home::new();
@@ -67,6 +72,7 @@ async fn setup() -> Setup {
         fakes.tools.clone(),
         home.env.clone(),
         clock,
+        sources,
     )
     .unwrap()
     // A single attempt per request, so each request takes one scripted reply.
@@ -476,6 +482,7 @@ async fn setup_in_memory(key: &[u8]) -> (TokenClient, Responder) {
         APP_ID,
         mintswarm_github::SecretBytes::new(key.to_vec()),
         Clock::from_fn(|| NOW),
+        Sources::from_records([]),
     )
     .unwrap()
     .with_retry(RetryPolicy {
@@ -1197,6 +1204,7 @@ async fn clients_built_without_a_limit_mint_merge_contents_and_administration_to
         setup._fakes.tools.clone(),
         setup._home.env.clone(),
         Clock::from_fn(|| NOW),
+        Sources::from_records([]),
     )
     .unwrap()
     .with_retry(RetryPolicy {
@@ -1286,4 +1294,214 @@ async fn the_installation_permission_read_refuses_invalid_names_before_any_reque
         assert!(matches!(error, TokenError::InvalidName { .. }), "{error}");
     }
     assert!(setup.server.requests().is_empty());
+}
+
+/// `upstream/widgets` as a source, and `acme/code` as a source that is also a code repository.
+fn sources() -> Sources {
+    Sources::from_records([
+        SourceRepository {
+            repository: String::from("upstream/widgets"),
+            also_code: false,
+        },
+        SourceRepository {
+            repository: String::from("acme/code"),
+            also_code: true,
+        },
+    ])
+}
+
+/// What `client` answers for `permissions` on `owner/repo`, through `token` and through
+/// `token_for_installation`.
+async fn both(
+    client: &TokenClient,
+    owner: &str,
+    repo: &str,
+    permissions: &Permissions,
+) -> [Result<mintswarm_github::Token, TokenError>; 2] {
+    [
+        client.token(owner, repo, permissions).await,
+        client
+            .token_for_installation(&installation(4242), owner, repo, permissions)
+            .await,
+    ]
+}
+
+#[tokio::test]
+async fn a_source_refuses_anything_beyond_issues_and_metadata_read_before_any_request() {
+    let setup = setup_with(sources()).await;
+    for (owner, repo) in [("upstream", "widgets"), ("UpStream", "Widgets")] {
+        for (permissions, refused) in [
+            (Permissions::write(["issues"]), "issues"),
+            (
+                Permissions::read(["contents", "issues", "metadata"]),
+                "contents",
+            ),
+            (
+                Permissions::write(["metadata"]).and(Permissions::read(["issues"])),
+                "metadata",
+            ),
+        ] {
+            for answer in both(&setup.client, owner, repo, &permissions).await {
+                match answer {
+                    Err(TokenError::SourceRead { repository, name }) => {
+                        assert_eq!(repository, format!("{owner}/{repo}"));
+                        assert_eq!(name, refused);
+                    }
+                    other => panic!("not refused as a source: {other:?}"),
+                }
+            }
+        }
+    }
+    assert!(setup.server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_source_mints_issues_and_metadata_read() {
+    let setup = setup_with(sources()).await;
+    for permissions in [
+        Permissions::read(["issues", "metadata"]),
+        Permissions::read(["metadata"]),
+    ] {
+        script_mint(&setup.server, TOKEN);
+        let token = setup
+            .client
+            .token("upstream", "widgets", &permissions)
+            .await
+            .unwrap();
+        assert_eq!(token.expose(), TOKEN);
+        script_installation_mint(&setup.server, TOKEN, Some(&["upstream/widgets"]));
+        setup
+            .client
+            .token_for_installation(&installation(4242), "upstream", "widgets", &permissions)
+            .await
+            .unwrap();
+    }
+    let bodies: Vec<serde_json::Value> = setup
+        .server
+        .requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/access_tokens"))
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 4);
+    for (body, expected) in bodies.iter().zip([
+        serde_json::json!({"issues": "read", "metadata": "read"}),
+        serde_json::json!({"issues": "read", "metadata": "read"}),
+        serde_json::json!({"metadata": "read"}),
+        serde_json::json!({"metadata": "read"}),
+    ]) {
+        assert_eq!(body["permissions"], expected);
+    }
+}
+
+#[tokio::test]
+async fn another_repository_mints_issues_write_unchanged() {
+    let setup = setup_with(sources()).await;
+    script_mint(&setup.server, TOKEN);
+    let token = setup
+        .client
+        .token("mintswarm", "mintswarm", &Permissions::write(["issues"]))
+        .await
+        .unwrap();
+    assert_eq!(token.expose(), TOKEN);
+    script_installation_mint(&setup.server, TOKEN, Some(OURS));
+    setup
+        .client
+        .token_for_installation(
+            &installation(4242),
+            "mintswarm",
+            "mintswarm",
+            &Permissions::write(["issues"]),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_source_that_is_also_code_refuses_only_issues_write() {
+    let setup = setup_with(sources()).await;
+    for permissions in [
+        Permissions::write(["issues"]),
+        Permissions::write(["contents", "issues"]),
+    ] {
+        for answer in both(&setup.client, "acme", "code", &permissions).await {
+            assert!(
+                matches!(&answer, Err(TokenError::SourceRead { name, .. }) if name == "issues"),
+                "{answer:?}"
+            );
+        }
+    }
+    assert!(setup.server.requests().is_empty());
+    let landing = Permissions::merge().and(Permissions::read(["issues"]));
+    script_mint(&setup.server, TOKEN);
+    setup.client.token("acme", "code", &landing).await.unwrap();
+    script_installation_mint(&setup.server, TOKEN, Some(&["acme/code"]));
+    setup
+        .client
+        .token_for_installation(&installation(4242), "acme", "code", &landing)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_read_only_exemption_refuses_every_write_and_mints_a_read_set() {
+    const REASON: &str = "the test holds no project records";
+    let setup = setup_with(Sources::read_only_without_records(REASON)).await;
+    assert!(format!("{:?}", setup.client).contains(REASON));
+    for (owner, repo) in [("mintswarm", "mintswarm"), ("upstream", "widgets")] {
+        for permissions in [
+            Permissions::write(["issues"]),
+            Permissions::merge(),
+            Permissions::read(["contents"]).and(Permissions::write(["statuses"])),
+        ] {
+            for answer in both(&setup.client, owner, repo, &permissions).await {
+                match answer {
+                    Err(TokenError::ReadOnly { reason, .. }) => assert_eq!(reason, REASON),
+                    other => panic!("not refused as read-only: {other:?}"),
+                }
+            }
+        }
+    }
+    assert!(setup.server.requests().is_empty());
+    let reads = Permissions::read(["contents", "issues", "pull_requests", "metadata"]);
+    script_mint(&setup.server, TOKEN);
+    setup
+        .client
+        .token("mintswarm", "mintswarm", &reads)
+        .await
+        .unwrap();
+    script_installation_mint(&setup.server, TOKEN, Some(OURS));
+    setup
+        .client
+        .token_for_installation(&installation(4242), "mintswarm", "mintswarm", &reads)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn repeated_sources_fold_and_stay_code_only_when_every_entry_says_so() {
+    let entry = |repository: &str, also_code| SourceRepository {
+        repository: repository.to_owned(),
+        also_code,
+    };
+    let setup = setup_with(Sources::from_records([
+        entry("acme/shared", true),
+        entry("ACME/Shared", false),
+        entry("acme/both", true),
+        entry("Acme/Both", true),
+    ]))
+    .await;
+    let landing = Permissions::merge();
+    let refused = setup
+        .client
+        .token("acme", "shared", &landing)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, TokenError::SourceRead { name, .. } if name == "contents"),
+        "{refused}"
+    );
+    assert!(setup.server.requests().is_empty());
+    script_mint(&setup.server, TOKEN);
+    setup.client.token("acme", "both", &landing).await.unwrap();
 }

@@ -18,7 +18,7 @@ use mintswarm_github::test_fixtures::fake_github::{
 };
 use mintswarm_github::{
     Clock, ContentLimiter, EMPTY_TREE, GitDataWrites, Permissions, PullWrites, RetryPolicy,
-    SecretBytes, Token, TokenClient, TokenError,
+    SecretBytes, Sources, Token, TokenClient, TokenError,
 };
 use reqwest::StatusCode;
 use support::{Fakes, Home, key_pair, temp_dir};
@@ -86,6 +86,7 @@ impl World {
             self.fakes.tools.clone(),
             self.home.env.clone(),
             Clock::system(),
+            Sources::from_records([]),
         )
         .unwrap()
         .with_retry(one_attempt())
@@ -247,6 +248,7 @@ async fn no_token_for_an_unregistered_key() {
         APP_ID,
         SecretBytes::new(std::fs::read(&other).unwrap()),
         Clock::system(),
+        Sources::from_records([]),
     )
     .unwrap()
     .with_retry(one_attempt());

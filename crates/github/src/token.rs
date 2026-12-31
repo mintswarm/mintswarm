@@ -325,6 +325,107 @@ impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
     }
 }
 
+/// One repository a project record names as a source tracker, as `owner/name`, and whether
+/// every record that names it as a source also names it as a code repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRepository {
+    /// The repository, as `owner/name`.
+    pub repository: String,
+    /// Whether the records naming it as a source also name it as a code repository.
+    pub also_code: bool,
+}
+
+/// The token sources a [`TokenClient`] is built with: the source-tracker repositories of the
+/// project records, or the read-only exemption of a caller that holds no records. Every
+/// constructor takes one, and every token is checked against it before the cache or any request.
+#[derive(Clone)]
+pub struct Sources(Arc<SourceSet>);
+
+/// What a [`Sources`] holds.
+enum SourceSet {
+    /// The source repositories, by lowercased `owner/name`, each with whether it is also a code
+    /// repository.
+    Records(BTreeMap<String, bool>),
+    /// No records, for the reason given: every write is refused.
+    ReadOnly(&'static str),
+}
+
+impl Sources {
+    /// The repositories the project records name as sources. A token for one of them may ask only
+    /// for `issues: read` and `metadata: read`; for one the records also name as a code
+    /// repository, for anything but `issues: write`. Other repositories pass unchanged.
+    /// Repeated repositories fold, compared ASCII case-insensitively, and a repository stays a
+    /// code repository only when every entry for it says so.
+    pub fn from_records(repositories: impl IntoIterator<Item = SourceRepository>) -> Self {
+        let mut set = BTreeMap::new();
+        for source in repositories {
+            let also_code = set
+                .entry(source.repository.to_ascii_lowercase())
+                .or_insert(source.also_code);
+            *also_code = *also_code && source.also_code;
+        }
+        Self(Arc::new(SourceSet::Records(set)))
+    }
+
+    /// The read-only exemption of a caller that holds no project records, with the `reason` it
+    /// holds none: every token asking for a write permission, on any repository, is refused.
+    pub fn read_only_without_records(reason: &'static str) -> Self {
+        Self(Arc::new(SourceSet::ReadOnly(reason)))
+    }
+
+    /// Refuses `permissions` on `owner/repo` when these sources do not allow them.
+    fn check(&self, owner: &str, repo: &str, permissions: &Permissions) -> Result<(), TokenError> {
+        match &*self.0 {
+            SourceSet::ReadOnly(reason) => match permissions
+                .0
+                .iter()
+                .find(|(_, access)| **access == Access::Write)
+            {
+                Some((name, _)) => Err(TokenError::ReadOnly {
+                    name: name.clone(),
+                    reason,
+                }),
+                None => Ok(()),
+            },
+            SourceSet::Records(set) => {
+                let repository = format!("{owner}/{repo}");
+                let Some(also_code) = set.get(&repository.to_ascii_lowercase()) else {
+                    return Ok(());
+                };
+                let refused = if *also_code {
+                    permissions
+                        .0
+                        .iter()
+                        .find(|(name, access)| *name == "issues" && **access == Access::Write)
+                } else {
+                    permissions.0.iter().find(|(name, access)| {
+                        !(matches!(name.as_str(), "issues" | "metadata")
+                            && **access == Access::Read)
+                    })
+                };
+                match refused {
+                    Some((name, _)) => Err(TokenError::SourceRead {
+                        repository,
+                        name: name.clone(),
+                    }),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Sources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &*self.0 {
+            SourceSet::Records(set) => f.debug_tuple("Sources::Records").field(set).finish(),
+            SourceSet::ReadOnly(reason) => {
+                f.debug_tuple("Sources::ReadOnly").field(reason).finish()
+            }
+        }
+    }
+}
+
 /// Why a token could not be had. No variant carries a response body or a credential.
 #[derive(Debug, thiserror::Error)]
 pub enum TokenError {
@@ -345,6 +446,25 @@ pub enum TokenError {
     OutsideLimit {
         /// The permission's name.
         name: String,
+    },
+    /// A permission asked for on a source tracker's repository goes beyond what its token
+    /// sources allow: `issues: read` and `metadata: read`, or anything but `issues: write` on a
+    /// source that is also a code repository. It is refused before any request.
+    #[error("the permission '{name}' is refused on the source repository '{repository}'")]
+    SourceRead {
+        /// The repository, as `owner/name`.
+        repository: String,
+        /// The permission's name.
+        name: String,
+    },
+    /// A permission was asked for at write by a client with the read-only exemption, which
+    /// holds no project records; it is refused before any request.
+    #[error("the permission '{name}' is asked at write by a read-only client ({reason})")]
+    ReadOnly {
+        /// The permission's name.
+        name: String,
+        /// Why the client holds no records.
+        reason: &'static str,
     },
     /// The App configuration could not be used.
     #[error(transparent)]
@@ -445,7 +565,9 @@ struct LoadedKey {
 /// Mints installation tokens as one App: the App configured at an `app_config_path`, whose key
 /// is read from a key store ([`TokenClient::new`]), or the App whose id and private key are
 /// held in memory ([`TokenClient::with_app_key`]). A client may be limited to a permission set
-/// with [`TokenClient::with_limit`]; one built without is unlimited.
+/// with [`TokenClient::with_limit`]; one built without is unlimited. Every client carries its
+/// [`Sources`], which refuse a token for a source tracker's repository beyond `issues: read` and
+/// `metadata: read`, or any write when the client holds no project records.
 pub struct TokenClient {
     rest: Rest,
     api_base: String,
@@ -453,6 +575,7 @@ pub struct TokenClient {
     clock: Clock,
     cache: Mutex<Cache>,
     limit: Option<Permissions>,
+    sources: Sources,
 }
 
 impl fmt::Debug for TokenClient {
@@ -470,6 +593,7 @@ impl fmt::Debug for TokenClient {
         };
         out.field("clock", &self.clock)
             .field("limit", &self.limit)
+            .field("sources", &self.sources)
             .field("cache", &cache)
             .finish_non_exhaustive()
     }
@@ -524,13 +648,14 @@ struct GrantedRepository {
 impl TokenClient {
     /// A client for the API at `api_base` (normally [`GITHUB_API`]), reading the App's
     /// configuration from `app_config_path` and its key with `tools` in `env`, retrying with
-    /// the default [`RetryPolicy`].
+    /// the default [`RetryPolicy`]. Every token is checked against `sources` before any request.
     pub fn new(
         api_base: impl Into<String>,
         app_config_path: PathBuf,
         tools: Tools,
         env: KeyStoreEnv,
         clock: Clock,
+        sources: Sources,
     ) -> Result<Self, TokenError> {
         let api_base = api_base.into().trim_end_matches('/').to_owned();
         Ok(Self {
@@ -544,19 +669,22 @@ impl TokenClient {
             clock,
             cache: Mutex::new(Cache::default()),
             limit: None,
+            sources,
         })
     }
 
     /// A client for the API at `api_base` (normally [`GITHUB_API`]) acting as the App `config`
     /// describes, which the caller has loaded and checked, reading its key with `tools` in `env`
     /// and retrying with the default [`RetryPolicy`]. The file `config` came from is never read
-    /// again, so the configuration checked is the one used.
+    /// again, so the configuration checked is the one used. Every token is checked against
+    /// `sources` before any request.
     pub fn with_app_config(
         api_base: impl Into<String>,
         config: AppConfig,
         tools: Tools,
         env: KeyStoreEnv,
         clock: Clock,
+        sources: Sources,
     ) -> Result<Self, TokenError> {
         let api_base = api_base.into().trim_end_matches('/').to_owned();
         Ok(Self {
@@ -566,18 +694,21 @@ impl TokenClient {
             clock,
             cache: Mutex::new(Cache::default()),
             limit: None,
+            sources,
         })
     }
 
     /// A client for the API at `api_base` (normally [`GITHUB_API`]) acting as the App
     /// `app_id`, whose PEM private key `key` it holds only in memory, retrying with the default
     /// [`RetryPolicy`]. Its App JWTs are issued by the App id. The key is parsed at each mint,
-    /// so a key that is not an RSA private key in PEM fails there as [`TokenError::Jwt`].
+    /// so a key that is not an RSA private key in PEM fails there as [`TokenError::Jwt`]. Every
+    /// token is checked against `sources` before any request.
     pub fn with_app_key(
         api_base: impl Into<String>,
         app_id: u64,
         key: SecretBytes,
         clock: Clock,
+        sources: Sources,
     ) -> Result<Self, TokenError> {
         let api_base = api_base.into().trim_end_matches('/').to_owned();
         Ok(Self {
@@ -587,6 +718,7 @@ impl TokenClient {
             clock,
             cache: Mutex::new(Cache::default()),
             limit: None,
+            sources,
         })
     }
 
@@ -609,7 +741,9 @@ impl TokenClient {
 
     /// An installation token for `owner/repo` with `permissions` only, each at its level: the
     /// cached one while more than [`REFRESH_MARGIN_SECS`] remain, otherwise a new one. A set
-    /// outside the client's limit is refused as [`TokenError::OutsideLimit`] before any request.
+    /// outside the client's limit is refused as [`TokenError::OutsideLimit`], and one its
+    /// [`Sources`] do not allow as [`TokenError::SourceRead`] or [`TokenError::ReadOnly`], before
+    /// any request.
     pub async fn token(
         &self,
         owner: &str,
@@ -618,6 +752,7 @@ impl TokenClient {
     ) -> Result<Token, TokenError> {
         validate(owner, repo, permissions)?;
         self.within_limit(permissions)?;
+        self.sources.check(owner, repo, permissions)?;
         let key = CacheKey::Lookup {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
@@ -716,8 +851,9 @@ impl TokenClient {
     /// (GitHub's names are case-insensitive), or the token is refused as
     /// [`TokenError::Response`] and neither logged as minted nor cached. A token cached here is
     /// never returned by [`TokenClient::token`], nor for another installation. An id that is not
-    /// positive is refused as [`TokenError::InvalidName`], and a set outside the client's limit as
-    /// [`TokenError::OutsideLimit`], before any request.
+    /// positive is refused as [`TokenError::InvalidName`], a set outside the client's limit as
+    /// [`TokenError::OutsideLimit`], and one its [`Sources`] do not allow as
+    /// [`TokenError::SourceRead`] or [`TokenError::ReadOnly`], before any request.
     pub async fn token_for_installation(
         &self,
         installation: &InstallationId,
@@ -734,6 +870,7 @@ impl TokenClient {
             })?;
         validate(owner, repo, permissions)?;
         self.within_limit(permissions)?;
+        self.sources.check(owner, repo, permissions)?;
         let key = CacheKey::Installation {
             installation: id,
             owner: owner.to_owned(),
