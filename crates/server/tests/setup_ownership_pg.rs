@@ -718,7 +718,13 @@ async fn a_file_changed_during_the_prompts_is_left_as_the_operator_wrote_it() {
         "{}",
         ran.stdout
     );
-    assert_the_row_holds_the_policy(&world).await;
+    assert!(
+        ran.stderr.contains("it changed since it was read"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(stored(&world.pool, AcceptedBranch::Default).await, None);
+    assert_eq!(stored(&world.pool, AcceptedBranch::Settings).await, None);
 }
 
 #[tokio::test]

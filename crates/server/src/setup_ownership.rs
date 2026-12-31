@@ -25,9 +25,10 @@
 //! 4. **The confirmation.** Only `yes` goes on; anything else, or the end of input, writes
 //!    nothing. With no accepted state, it records the shown commit as the default branch's
 //!    first accepted state, origin `onboarding`, under the project's accepted-state lock, unless
-//!    a state was recorded meanwhile, when it writes nothing at all. It then writes
-//!    `installation.ownership` into the settings file at its real path, every other line kept,
-//!    unless the file changed since it was read. With an accepted state, it records none.
+//!    a state was recorded meanwhile, or the settings file changed since it was read, when it
+//!    writes nothing at all. It then writes `installation.ownership` into the settings file at
+//!    its real path, every other line kept, unless the file changed since it was read again.
+//!    With an accepted state, it records none.
 //!
 //! A write that fails after the state was recorded prints the block to add by hand; the row
 //! holds the policy, which the recompute uses until `installation.ownership` is set. A running
@@ -495,6 +496,16 @@ pub async fn session(
     }
 
     let recorded = if found.is_none() {
+        // A file changed during the prompts is caught before the record, so the record and the
+        // write go together; `write_unchanged` covers the window between the two.
+        if let Err(why) = unchanged(inputs.path, inputs.text) {
+            tell(
+                stderr,
+                &format!("cannot write {}: {why}; {NOTHING}", inputs.path.display()),
+            );
+            by_hand(stdout, inputs.path, &block);
+            return FAILED;
+        }
         let state = AcceptedState {
             project: placement.project.clone(),
             branch: AcceptedBranch::Default,
@@ -739,11 +750,17 @@ pub async fn record(pool: &Pool, state: &AcceptedState) -> Result<Recorded, Stri
 /// Writes `edited` to `path` when the file still holds `original`; otherwise, or when the
 /// re-read or the write fails, says why and writes nothing.
 fn write_unchanged(path: &Path, original: &str, edited: &str) -> Result<(), String> {
+    unchanged(path, original)?;
+    replace(path, edited).map_err(|error| error.to_string())
+}
+
+/// Reads `path` again and says why when it no longer holds `original`, or cannot be read.
+fn unchanged(path: &Path, original: &str) -> Result<(), String> {
     let now = fs::read(path).map_err(|error| format!("cannot read it again: {error}"))?;
     if now != original.as_bytes() {
         return Err("it changed since it was read, and is left as it is".to_owned());
     }
-    replace(path, edited).map_err(|error| error.to_string())
+    Ok(())
 }
 
 /// Prints `block` as the block to add to `path` by hand.
