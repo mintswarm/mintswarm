@@ -4348,7 +4348,8 @@ def journal_lines(journal: Path) -> list:
 
 
 def test_real_facts(tmp: Path):
-    """The real binary writes the request of pr-ready.sh, and nothing for land.sh, then a placeholder."""
+    """The real binary writes the request of pr-ready.sh, and nothing for land.sh, then a decision's
+    placeholder run."""
     journal = tmp / "journal"
     seed(journal, "landing", "landing")
     repo, job, stub = stubbed(tmp / "landing")
@@ -4366,9 +4367,12 @@ def test_real_facts(tmp: Path):
     journal = tmp / "placeholder"
     seed(journal, None, "decomposition")
     repo, _, stub = stubbed(tmp / "placeholder-repo")
-    url = keeper_record(stub, decision_body("decomposition", "approved", 74))
-    done, _ = stub_run(f'bash "{repo}/.claude/skills/msw-record-approval/record-approval.sh" 1 x "{url}"',
-                       stub, tmp, MINTSWARM_JOURNAL=str(journal))  # fmt: skip
+    # The person's decomposition decision as `tool fact decision` records it, through the real msw_fact.
+    decide = f'source "{repo}/.claude/skills/msw-new-job/common.sh" && msw_fact decision --issue 1 '
+    decide += "--kind decomposition_approval --stage decompose --url https://example.invalid/issues/1#issuecomment-74 "
+    decide += "--request-url https://example.invalid/p --time 2026-12-08T09:59:00Z --actor-kind human --actor owner "
+    decide += "--verdict approved && msw_facts_done"
+    done, _ = stub_run(decide, stub, tmp, MINTSWARM_JOURNAL=str(journal))
     gaps = []
     for path in journal.glob("*.jsonl"):
         for line in path.read_text().splitlines():

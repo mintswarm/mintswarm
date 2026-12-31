@@ -556,8 +556,8 @@ fn changes(facts: &[Fact]) -> Vec<&LogFact<kinds::StateChanged>> {
         .collect()
 }
 
-/// The decision `record-approval.sh`'s `tool fact decision` call builds over `journal`: source
-/// `tool`, no item given, the package as the request URL.
+/// The decision `tool fact decision` builds over `journal` for the same record: source `tool`,
+/// no item given, the package as the request URL.
 fn tool_decision(
     journal: &[Fact],
     number: u64,
