@@ -313,7 +313,7 @@ fn comments(approved: &str) -> String {
 }
 
 /// Scripts the checks after the pull request read: threads, checks, statuses, threads, the
-/// issues-read mint when `mint`, the comments, inline comments and reviews.
+/// pull request conversation's mint when `mint`, the comments, inline comments and reviews.
 fn script_checks(server: &Responder, mint: bool, approved: &str) {
     script_checks_with(server, mint, approved, runs());
 }
@@ -359,6 +359,12 @@ fn steer_reads() -> Vec<String> {
         format!("GET /repos/{REPO}/pulls/{PR}/comments?per_page=100&page=1"),
         format!("GET /repos/{REPO}/pulls/{PR}/reviews?per_page=100&page=1"),
     ]
+}
+
+/// The permission set the pull request conversation's read mints: issues, pull requests and
+/// metadata read.
+fn conversation_set() -> serde_json::Value {
+    serde_json::json!({"issues": "read", "metadata": "read", "pull_requests": "read"})
 }
 
 fn mint_requests() -> Vec<String> {
@@ -787,10 +793,8 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
     // read-only repository token.
     assert_eq!(mint_bodies[3]["permissions"], checks_write_set());
     assert_eq!(mint_bodies[4]["permissions"], repo_read_set());
-    assert_eq!(
-        mint_bodies[1]["permissions"],
-        serde_json::json!({"issues": "read", "metadata": "read"})
-    );
+    // The pull request's conversation is read with its own set.
+    assert_eq!(mint_bodies[1]["permissions"], conversation_set());
     // A plain landing never asks for the review token's permission set.
     let review_set = serde_json::json!({"pull_requests": "write", "metadata": "read"});
     assert!(
@@ -1131,6 +1135,8 @@ async fn a_glossary_source_on_a_source_trackers_issue_is_refused_and_nothing_mer
     // A source on a pull request's comment is read as before.
     let server = Responder::start().await;
     script_glossary(&server, &format!("pull/{PR}"));
+    // The comment read asks for the issues-read set, which the conversation's read did not mint.
+    script_mint(&server, ISSUES_TOKEN);
     let outcome = run(&home, &server, &glossary(true)).await;
     assert!(
         !outcome.stderr.contains("source tracker"),
@@ -1370,7 +1376,7 @@ async fn a_landing_with_artefacts_mints_no_issues_write_token() {
         serde_json::json!({"artifact": {"name": "address 1", "body": address}}).to_string(),
     );
     server.reply(200, NO_THREADS);
-    script_checks(&server, false, SHA);
+    script_checks(&server, true, SHA);
     let request = land::Request {
         address: vec![3],
         dry_run: true,
@@ -1391,7 +1397,7 @@ async fn a_landing_with_artefacts_mints_no_issues_write_token() {
         .filter(|request| request.path.ends_with("/access_tokens"))
         .map(|request| serde_json::from_str(&request.body).unwrap())
         .collect();
-    assert_eq!(mints.len(), 2);
+    assert_eq!(mints.len(), 3);
     for mint in &mints {
         assert_ne!(mint["permissions"]["issues"], "write", "{mint}");
     }
@@ -1399,6 +1405,7 @@ async fn a_landing_with_artefacts_mints_no_issues_write_token() {
         mints[1]["permissions"],
         serde_json::json!({"issues": "read", "metadata": "read"})
     );
+    assert_eq!(mints[2]["permissions"], conversation_set());
 }
 
 #[tokio::test]
@@ -1670,7 +1677,8 @@ fn script_issue_comments(server: &Responder) {
 
 /// Scripts the judged checks: the record read with the issues-read mint, the changed files with
 /// the read mint, and the check pass: the pull request, the resolution's thread read and the
-/// checks, with no approval steer, and the issue's comments.
+/// checks, the pull request conversation's mint, with no approval steer, and the issue's
+/// comments.
 fn script_judged_checks(server: &Responder, record: &str) {
     script_judged_checks_with(server, record, "[]");
 }
@@ -1693,6 +1701,7 @@ fn script_judged_checks_with(server: &Responder, record: &str, conversation: &st
     server.reply(200, suites());
     server.reply(200, STATUSES);
     server.reply(200, NO_THREADS);
+    script_mint(server, ISSUES_TOKEN);
     server.reply(200, issue());
     server.reply(200, conversation);
     server.reply(200, "[]");
@@ -1710,6 +1719,7 @@ fn judged_check_requests() -> Vec<String> {
     expected.push(format!("GET /repos/{REPO}/pulls/{PR}"));
     expected.push("POST /graphql".to_owned());
     expected.extend(check_reads());
+    expected.extend(mint_requests());
     expected.extend(steer_reads());
     expected.extend(steer_reads().into_iter().take(2));
     expected
@@ -1878,6 +1888,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
                 "checks": "read", "contents": "read", "issues": "read", "metadata": "read",
                 "pull_requests": "read", "statuses": "read",
             }),
+            &conversation_set(),
             &serde_json::json!({"pull_requests": "write", "metadata": "read"}),
             // The steer comment, a decision write, with the tracker's write set.
             &serde_json::json!({
@@ -1917,7 +1928,7 @@ async fn judged_dry_run_sends_no_write() {
     );
     assert_eq!(writes(&outcome), Vec::<String>::new());
     assert_eq!(outcome.summary(), judged_check_requests());
-    assert_eq!(outcome.mints(), 2);
+    assert_eq!(outcome.mints(), 3);
 }
 
 #[tokio::test]
