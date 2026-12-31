@@ -79,6 +79,7 @@ use mintswarm_core::blob::{BlobStore, PgBlobs};
 use mintswarm_core::executor::effect::{EffectHandler, EffectProject};
 use mintswarm_core::executor::priority_read::{PriorityProject, plan_priority_read};
 use mintswarm_core::executor::{Handlers, PlaneJobHandler};
+use mintswarm_core::facts::PgFacts;
 use mintswarm_core::item_dag::ItemDag;
 use mintswarm_core::item_dag::sweep::{
     PullListing, SweepCommitHandler, SweepHandler, SweepProject, plan_sweep,
@@ -698,8 +699,9 @@ pub async fn load_projects_after<P, S>(
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
 /// builder, builds its handle registry from its trackers as the module says, and sets its effect
 /// entry, sweep (over its code repositories), commit entry and swept entry in the tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, state-sync's
-/// transitions written as facts by [`LoadSetup::origin`] on the decision tracker's record, with
-/// the components the settings read from labels, the
+/// transitions and the keeper's merges written as facts by [`LoadSetup::origin`] on the decision
+/// tracker's record, with the components the settings read from labels, the merges' decisions
+/// read over the facts table ([`Evaluator::with_item_facts`]), the
 /// keeper's skipped poster with the built bee logins, and a `skipped_poster_off` line when there
 /// are none, and the keeper's plane events appended through [`Tables::plane_events`] when it is
 /// set) and hand-off (approvals on, given the project's GitHub source trackers' locators, whose
@@ -896,12 +898,14 @@ pub async fn load_projects<P>(
             .iter()
             .find(|tracker| &tracker.tracker_key == decision_tracker)
         {
-            Some(record) => evaluator.with_facts(FactWriter {
-                origin: setup.origin.clone(),
-                tracker: record.clone(),
-                components: settings.components.clone(),
-                component_names: settings.component_names.clone(),
-            }),
+            Some(record) => evaluator
+                .with_facts(FactWriter {
+                    origin: setup.origin.clone(),
+                    tracker: record.clone(),
+                    components: settings.components.clone(),
+                    component_names: settings.component_names.clone(),
+                })
+                .with_item_facts(Arc::new(PgFacts::new(setup.queue.pool().clone()))),
             None => evaluator,
         };
         let evaluator = match tables.plane_events.get() {

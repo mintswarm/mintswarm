@@ -25,7 +25,8 @@
 //! 8. Merge through [`merge::merge`], with a merge token the tracker mints for the one call
 //!    ([`MergeTokens`]).
 //!
-//! A merge that posted a refusal passes it out as the evaluation's [`Evaluation::refusal`].
+//! A merge that posted a refusal passes it out as the evaluation's [`Evaluation::refusal`], and
+//! a merge at the recorded head what it landed as [`Evaluation::landed`].
 //!
 //! Each evaluation gives one JSON line: the poster's `keeper-skipped` line, [`merge::Report::line`]
 //! for a merge that ran, and otherwise `evaluator` (`keeper-merge`), `pr`, `outcome` (`skipped`
@@ -44,7 +45,7 @@ use serde_json::{Value, json};
 use super::checks;
 use super::land::{MergeTokens, settled_from};
 use super::landing_success::OnWait;
-use super::merge::{self, Config, MergeError, MergeTracker, Refusal, Request};
+use super::merge::{self, Config, Landed, MergeError, MergeTracker, Refusal, Request};
 use super::pipeline_pull::is_pipeline_pull;
 use super::rerequest::{self, Asked};
 use super::shape::HeadShapes;
@@ -60,13 +61,17 @@ pub const RETRY_DELAY: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evaluation {
     /// Whether the evaluation is tried again: a read, a write or the merge failed in a way that
-    /// may clear. Nothing landed, and the next attempt reads every fact again. A failed read or
+    /// may clear, and the next attempt reads every fact again. Nothing landed, except when the
+    /// release failed after the keeper's merge ([`merge::Report::retry`]), with
+    /// [`Evaluation::landed`] set. A failed read or
     /// write of the repeated review request ([`rerequest`]) does not set it.
     pub retry: bool,
     /// The evaluation's JSON line.
     pub line: Value,
     /// The merge refusal the keeper posted; `None` on every path that posted none.
     pub refusal: Option<Refusal>,
+    /// What the keeper's merge landed ([`merge::Report::landed`]); `None` on every other path.
+    pub landed: Option<Landed>,
 }
 
 /// Evaluates pull request `pr` of `settings.repository` against `work_branch`, the branch
@@ -97,6 +102,7 @@ where
     let stop = |outcome: &str, detail: String, retry: bool| Evaluation {
         retry,
         refusal: None,
+        landed: None,
         line: json!({
             "evaluator": "keeper-merge",
             "pr": pr.0,
@@ -177,9 +183,10 @@ where
     };
     let evaluation = match merge::merge(tracker, tracker, &request).await {
         Ok(report) => Evaluation {
-            retry: false,
+            retry: report.retry,
             line: report.line,
             refusal: report.refusal,
+            landed: report.landed,
         },
         Err(error) => failed(&pr, &error),
     };
@@ -205,6 +212,7 @@ fn failed<E: std::error::Error + 'static>(pr: &PrNumber, error: &MergeError<E>) 
             MergeError::UnrecordableHead { .. } | MergeError::Render { .. }
         ),
         refusal: None,
+        landed: None,
         line: json!({
             "evaluator": "keeper-merge",
             "pr": pr.0,

@@ -5,7 +5,8 @@
 //! `docs/architecture/metrics.md`, under "The journal", is the specification it follows.
 //!
 //! The journal is a directory: `MINTSWARM_JOURNAL` when it is set and not empty, else
-//! `$HOME/mintswarm-data/journal` ([`directory`]). It holds one file per UTC day of the write,
+//! `$HOME/mintswarm-data/journal` ([`directory`], by `mintswarm_proto::otlp::journal::directory`'s
+//! rule, which `mintswarm-server facts import` shares). It holds one file per UTC day of the write,
 //! `<YYYY-MM-DD>.jsonl` ([`day_file`]), each line one fact ending in `\n`, and the lock file
 //! `.lock`. [`append`] writes one line under this protocol:
 //!
@@ -33,14 +34,10 @@ use mintswarm_domain::time::civil_from_days;
 
 use crate::file_lock::FileLock;
 
-/// The variable that overrides the journal directory.
-pub const JOURNAL_ENV: &str = "MINTSWARM_JOURNAL";
+pub use mintswarm_proto::otlp::journal::{DEFAULT_UNDER_HOME, JOURNAL_ENV};
 
 /// The lock file's name within the journal directory.
 pub const LOCK_FILE: &str = ".lock";
-
-/// The journal directory under `HOME` when [`JOURNAL_ENV`] is not set.
-pub const DEFAULT_UNDER_HOME: &str = "mintswarm-data/journal";
 
 /// Why a line was not appended.
 #[derive(Debug, thiserror::Error)]
@@ -92,18 +89,15 @@ pub enum JournalError {
     },
 }
 
-/// The journal directory: `journal_env`, the value of [`JOURNAL_ENV`], when it is set and not
-/// empty, else [`DEFAULT_UNDER_HOME`] under `home`, the value of `HOME`, when that is set and not
-/// empty.
+/// The journal directory, by `mintswarm_proto::otlp::journal::directory`: `journal_env`, the
+/// value of [`JOURNAL_ENV`], when it is set and not empty, else [`DEFAULT_UNDER_HOME`] under
+/// `home`, the value of `HOME`, when that is set and not empty.
 pub fn directory(
     journal_env: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf, JournalError> {
-    match (journal_env, home) {
-        (Some(dir), _) if !dir.is_empty() => Ok(PathBuf::from(dir)),
-        (_, Some(home)) if !home.is_empty() => Ok(Path::new(home).join(DEFAULT_UNDER_HOME)),
-        _ => Err(JournalError::NoDirectory),
-    }
+    mintswarm_proto::otlp::journal::directory(journal_env, home)
+        .map_err(|_| JournalError::NoDirectory)
 }
 
 /// The day file in `dir` of a write at `unix_secs`: `<YYYY-MM-DD>.jsonl`, the UTC day.

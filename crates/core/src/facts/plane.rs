@@ -9,7 +9,8 @@
 //!   [`plane_item_for_job`] takes the number from the caller when one is given, and otherwise
 //!   the job's own number ([`job_issue`]).
 //! - **Fact.** [`plane_fact`] has the caller make the fact from the item and
-//!   [`plane_provenance`], checks that both are kept, and encodes it with the caller's
+//!   [`plane_provenance`], checks that the item and the provenance's kind and source are kept,
+//!   the caller free to add gaps, and encodes it with the caller's
 //!   [`Origin`], such as one [`plane_origin`] per process. The fact's time is the caller's: the
 //!   builder reads no clock.
 
@@ -38,7 +39,7 @@ pub enum PlaneFactError {
     /// The parts do not make an item key.
     #[error("the item key is not valid")]
     Key(#[source] ItemKeyError),
-    /// The fact made does not carry the plane's provenance.
+    /// The fact made does not carry the plane's provenance kind and source.
     #[error("a plane fact must carry provenance live and source plane")]
     Provenance,
     /// The fact made is about another item than the one given.
@@ -126,15 +127,17 @@ pub fn plane_item_for_job(
 }
 
 /// The export request of the fact `make` builds from `item` and [`plane_provenance`], written
-/// by `origin`. A fact with another provenance is [`PlaneFactError::Provenance`], and one about
-/// another item [`PlaneFactError::Item`]. The fact's time is whatever `make` writes.
+/// by `origin`. A fact whose provenance is not `live` from the `plane` is
+/// [`PlaneFactError::Provenance`], whatever its gaps, and one about another item
+/// [`PlaneFactError::Item`]. The fact's time is whatever `make` writes.
 pub fn plane_fact(
     origin: &Origin,
     item: Item,
     make: impl FnOnce(Item, Provenance) -> Fact,
 ) -> Result<Export, PlaneFactError> {
     let fact = make(item.clone(), plane_provenance());
-    if *fact.provenance() != plane_provenance() {
+    let provenance = fact.provenance();
+    if provenance.kind != ProvenanceKind::Live || provenance.source != ProvenanceSource::Plane {
         return Err(PlaneFactError::Provenance);
     }
     if *fact.item() != item {
