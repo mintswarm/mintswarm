@@ -26,7 +26,7 @@
 //! call is `GetSession`; `accept-owners` keeps the check before its first call. All three need
 //! a stored session and end with a usage error before any call without one.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::time::{Duration, SystemTime};
 
 use mintswarm_proto::auth::v1::auth_service_client::AuthServiceClient;
@@ -258,14 +258,16 @@ fn show(
     Ok(())
 }
 
-/// Writes `question` to stderr and reads one line from stdin: whether it is `yes`.
+/// Writes `question` to stderr and reads one line from stdin, then ends the prompt's line
+/// unless a terminal echoed the answer's newline: whether the answer is `yes`.
 async fn ask(question: &str) -> Result<bool, Error> {
     let mut stderr = std::io::stderr().lock();
     let _ = write!(stderr, "{question}");
     let _ = stderr.flush();
     drop(stderr);
     let line = auth::read_line().await?;
-    if !line.ends_with('\n') {
+    // A terminal echoes the answer's newline; a pipe does not, so the line is ended here.
+    if !std::io::stdin().is_terminal() || !line.ends_with('\n') {
         eprintln!();
     }
     Ok(is_yes(&line))
