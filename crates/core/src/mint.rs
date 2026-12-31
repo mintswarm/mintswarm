@@ -284,7 +284,7 @@ mod tests {
         std::fs::write(
             &config,
             r#"{"app_id": 2, "slug": "acme-keeper", "client_id": "Iv23liKeeper",
-                "keychain_service": "acme-keeper"}"#,
+                "keychain_service": "acme-keeper", "key_store": "file"}"#,
         )
         .expect("the keeper config is written");
         let lookup = |name: &str| (name == KEEPER_CONFIG_VAR).then(|| config.clone().into());
@@ -300,8 +300,9 @@ mod tests {
             .await
             .expect_err("issues write on a source is refused");
         assert!(refused_on_up_widgets(&error), "{error:?}");
-        // The key store holds no key, so a mint elsewhere fails reading it, still before any
-        // request.
+        // The config names the file key store, so the test does not depend on the host's: its
+        // directory under the temporary home holds no key, so a mint elsewhere fails reading it,
+        // still before any request.
         let elsewhere = client
             .token("acme", "home", &Permissions::write(["issues"]))
             .await
