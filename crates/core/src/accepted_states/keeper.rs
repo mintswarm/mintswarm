@@ -16,7 +16,9 @@ use mintswarm_github::{
 };
 
 use super::rules::BranchRulesReads;
-use super::{CommitFacts, FileReads, FileText, OwnershipRead, OwnershipReads, Unavailable};
+use super::{
+    CommitFacts, FileList, FileReads, FileText, OwnershipRead, OwnershipReads, Unavailable,
+};
 
 /// The keeper's [`OwnershipReads`], [`BranchRulesReads`] and [`FileReads`] of one repository:
 /// each read mints
@@ -263,25 +265,21 @@ impl FileReads for KeeperOwnershipReads {
             {
                 Ok(text) => Ok(text.map(FileText::Text)),
                 Err(RepoReadError::NotText) => Ok(Some(FileText::NotText)),
+                Err(RepoReadError::TooLarge) => Ok(Some(FileText::TooLarge)),
                 Err(error) => Err(unavailable(READ, &error)),
             }
         })
     }
 
-    fn files_under<'a>(
-        &'a self,
-        commit: &'a RevId,
-        dir: &'a str,
-    ) -> OwnershipRead<'a, Vec<String>> {
+    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str) -> OwnershipRead<'a, FileList> {
         Box::pin(async move {
             const READ: &str = "file_list";
             let token = self.token(READ).await?;
-            let listing = self
-                .reads
-                .repo_reads(&token)
-                .list_files(commit, dir)
-                .await
-                .map_err(|error| unavailable(READ, &error))?;
+            let listing = match self.reads.repo_reads(&token).list_files(commit, dir).await {
+                Ok(listing) => listing,
+                Err(RepoReadError::TooLarge) => return Ok(FileList::TooLarge),
+                Err(error) => return Err(unavailable(READ, &error)),
+            };
             listing
                 .files
                 .into_iter()
@@ -291,7 +289,8 @@ impl FileReads for KeeperOwnershipReads {
                         error: "a listed path is not UTF-8".to_owned(),
                     })
                 })
-                .collect()
+                .collect::<Result<_, _>>()
+                .map(FileList::Files)
         })
     }
 }

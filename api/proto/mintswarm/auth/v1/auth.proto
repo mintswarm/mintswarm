@@ -688,8 +688,9 @@ message PendingChange {
   string commit = 1;
   // What changed.
   oneof change {
-    // The diff of the owners files or of the settings, as GitHub users
-    // wrote it.
+    // The diff of the owners files, and on a separate settings branch of
+    // those and the files under the settings location's path, as GitHub
+    // users wrote it.
     mintswarm.watch.v1.UntrustedText diff = 2;
     // The resulting owners, for a branch with no accepted state yet.
     Owners resulting_owners = 3;

@@ -3,11 +3,11 @@
 //!
 //! [`line_diff`] renders one file's change from a longest-common-subsequence table, with three
 //! lines of context, and [`pending_diff`] joins the changes of a branch's paths: each of
-//! [`CODEOWNERS_PATHS`] on the default branch, and the files under the settings location's path
-//! on a separate settings branch. Its reads are bounded: at most [`MAX_DIFF_FILES`] paths are
-//! read, at both commits, and reading stops once the joined text passes [`BODY_LIMIT`]. Every
-//! path left unread is named in a note that opens the text, and the text is then marked
-//! truncated.
+//! [`CODEOWNERS_PATHS`] on the default branch, and those and the files under the settings
+//! location's path on a separate settings branch. Its reads are bounded: at most
+//! [`MAX_DIFF_FILES`] paths are read, at both commits, and reading stops once the joined text
+//! passes [`BODY_LIMIT`]. Every path left unread, and a listing too large to read, is named in a
+//! note that opens the text, and the text is then marked truncated.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -16,7 +16,7 @@ use mintswarm_domain::hosting::CODEOWNERS_PATHS;
 use mintswarm_domain::ids::RevId;
 use mintswarm_proto::watch::v1::UntrustedText;
 
-use super::{FileReads, FileText, Unavailable};
+use super::{FileList, FileReads, FileText, Unavailable};
 use crate::watch::{BODY_LIMIT, untrusted};
 
 /// The most lines a side of one file's diff is compared by; a longer side is shown as wholly
@@ -31,6 +31,9 @@ const CONTEXT: usize = 3;
 
 /// The line that stands for a side that is not UTF-8 text.
 const NOT_TEXT: &str = "(the file is not UTF-8 text)";
+
+/// The line that stands for a side too large to read inline.
+const TOO_LARGE: &str = "(the file is too large to show)";
 
 /// One step of the edit script between two sides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,28 +137,27 @@ fn push_line(out: &mut String, mark: char, line: &str) {
 /// The unified diff of the file at `path` from `old` to `new`, each `None` when there is no
 /// file, with `--- a/<path>` and `+++ b/<path>` (or `/dev/null` for a missing side) and `@@`
 /// hunks with three lines of context. A side over [`MAX_DIFF_LINES`] lines is shown as wholly
-/// removed and added, and a side that is not text as one line saying so. Identical sides, and
-/// two missing ones, give an empty string; two sides that are not text are shown, since whether
-/// they differ cannot be told.
+/// removed and added, and a side that is not text, or is too large to read, as one line saying
+/// so. Identical sides, and two missing ones, give an empty string; two such one-line sides are
+/// shown, since whether they differ cannot be told.
 pub fn line_diff(path: &str, old: Option<&FileText>, new: Option<&FileText>) -> String {
+    let unread = |content: Option<&FileText>| {
+        matches!(content, Some(FileText::NotText | FileText::TooLarge))
+    };
     let side = |content: Option<&FileText>| -> Option<Vec<String>> {
         content.map(|content| match content {
             FileText::Text(text) => lines(text).into_iter().map(str::to_owned).collect(),
             FileText::NotText => vec![format!("{NOT_TEXT}\n")],
+            FileText::TooLarge => vec![format!("{TOO_LARGE}\n")],
         })
     };
-    let both_not_text =
-        matches!(old, Some(FileText::NotText)) && matches!(new, Some(FileText::NotText));
-    if old == new && !both_not_text {
+    if old == new && !unread(old) {
         return String::new();
     }
     let (old_lines, new_lines) = (side(old).unwrap_or_default(), side(new).unwrap_or_default());
     let old_refs: Vec<&str> = old_lines.iter().map(String::as_str).collect();
     let new_refs: Vec<&str> = new_lines.iter().map(String::as_str).collect();
-    let script = if both_not_text
-        || matches!(old, Some(FileText::NotText))
-        || matches!(new, Some(FileText::NotText))
-    {
+    let script = if unread(old) || unread(new) {
         let mut script: Vec<Edit> = (0..old_refs.len()).map(Edit::Removed).collect();
         script.extend((0..new_refs.len()).map(Edit::Added));
         script
@@ -230,14 +232,15 @@ fn hunk_ranges(script: &[Edit], hunk: &std::ops::Range<usize>) -> (usize, usize,
 
 /// The pending change of a branch from `accepted` to `head`, read through `files`: the diffs, in
 /// path order, of every path that differs between the two commits, each of [`CODEOWNERS_PATHS`]
-/// when `settings_dir` is `None`, and the sorted union of the regular files under
-/// `settings_dir` at either commit otherwise.
+/// when `settings_dir` is `None`, and otherwise the sorted union, without repeats, of those and
+/// the regular files under `settings_dir` at either commit. When either listing is too large to
+/// read, only [`CODEOWNERS_PATHS`] are read and the note says so.
 ///
 /// At most [`MAX_DIFF_FILES`] paths are read, at both commits, so one call makes at most two list
 /// reads and twice that many text reads, and reading stops once the joined text passes
-/// [`BODY_LIMIT`]. A note that opens the text names every path left unread, at most
-/// [`MAX_DIFF_FILES`] of them, counting the rest, and the text is then marked truncated; it goes
-/// out through [`untrusted`], cut at [`BODY_LIMIT`].
+/// [`BODY_LIMIT`]. A note that opens the text names a listing too large to read and every path
+/// left unread, at most [`MAX_DIFF_FILES`] of them, counting the rest, and the text is then
+/// marked truncated; it goes out through [`untrusted`], cut at [`BODY_LIMIT`].
 ///
 /// # Errors
 ///
@@ -248,21 +251,24 @@ pub async fn pending_diff(
     head: &RevId,
     settings_dir: Option<&str>,
 ) -> Result<UntrustedText, Unavailable> {
-    let paths: Vec<String> = match settings_dir {
-        None => CODEOWNERS_PATHS
-            .iter()
-            .map(|path| (*path).to_owned())
-            .collect(),
-        Some(dir) => {
-            let mut union: BTreeSet<String> = files
-                .files_under(accepted, dir)
-                .await?
-                .into_iter()
-                .collect();
-            union.extend(files.files_under(head, dir).await?);
-            union.into_iter().collect()
+    let mut union: BTreeSet<String> = CODEOWNERS_PATHS
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect();
+    let mut too_large_dir = None;
+    if let Some(dir) = settings_dir {
+        match (
+            files.files_under(accepted, dir).await?,
+            files.files_under(head, dir).await?,
+        ) {
+            (FileList::Files(old), FileList::Files(new)) => {
+                union.extend(old);
+                union.extend(new);
+            }
+            _ => too_large_dir = Some(dir),
         }
-    };
+    }
+    let paths: Vec<String> = union.into_iter().collect();
     let mut diffs = String::new();
     let mut unread: Vec<&str> = Vec::new();
     for (at, path) in paths.iter().enumerate() {
@@ -275,14 +281,26 @@ pub async fn pending_diff(
         diffs.push_str(&line_diff(path, old.as_ref(), new.as_ref()));
     }
     let mut text = String::new();
+    if let Some(dir) = too_large_dir {
+        if dir.is_empty() {
+            text.push_str("The repository's files are too many to list");
+        } else {
+            let _ = write!(text, "The files under {dir} are too many to list");
+        }
+        text.push_str(", so their changes are not shown.\n");
+    }
     if !unread.is_empty() {
         let named: Vec<&str> = unread.iter().take(MAX_DIFF_FILES).copied().collect();
-        let _ = write!(
-            text,
-            "{} paths were not read, so their changes are not shown: {}",
-            unread.len(),
-            named.join(", ")
-        );
+        if unread.len() == 1 {
+            text.push_str("1 path was not read, so its changes are not shown: ");
+        } else {
+            let _ = write!(
+                text,
+                "{} paths were not read, so their changes are not shown: ",
+                unread.len()
+            );
+        }
+        text.push_str(&named.join(", "));
         if unread.len() > named.len() {
             let _ = write!(text, ", and {} more", unread.len() - named.len());
         }
@@ -290,7 +308,7 @@ pub async fn pending_diff(
     }
     text.push_str(&diffs);
     let mut shown = untrusted(&text);
-    if !unread.is_empty() {
+    if too_large_dir.is_some() || !unread.is_empty() {
         shown.truncated = true;
     }
     Ok(shown)

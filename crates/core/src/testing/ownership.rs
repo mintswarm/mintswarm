@@ -14,7 +14,8 @@ use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{BranchRule, CommitRange, CompareStatus, RangeCommit};
 
 use crate::accepted_states::{
-    BranchRulesReads, CommitFacts, FileReads, FileText, OwnershipRead, OwnershipReads, Unavailable,
+    BranchRulesReads, CommitFacts, FileList, FileReads, FileText, OwnershipRead, OwnershipReads,
+    Unavailable,
 };
 
 /// The path the CODEOWNERS texts of [`FakeOwnership::codeowners`] are read at.
@@ -40,6 +41,8 @@ struct State {
     rules: HashMap<String, Vec<BranchRule>>,
     /// Each file set at a commit: its content, or `None` where the commit removes it.
     files: HashMap<(RevId, String), Option<FileText>>,
+    /// The directories whose listing is too large, at every commit.
+    too_large_dirs: BTreeSet<String>,
     fail: Option<&'static str>,
     calls: Vec<String>,
 }
@@ -133,6 +136,17 @@ impl FakeOwnership {
     /// Sets the file at `path` to bytes that are not UTF-8 text from `commit` on.
     pub fn binary_file(&self, commit: &RevId, path: &str) -> &Self {
         self.set_file(commit, path, Some(FileText::NotText))
+    }
+
+    /// Sets the file at `path` to one too large to read inline from `commit` on.
+    pub fn too_large_file(&self, commit: &RevId, path: &str) -> &Self {
+        self.set_file(commit, path, Some(FileText::TooLarge))
+    }
+
+    /// Makes the listing of `dir` too large at every commit.
+    pub fn too_large_dir(&self, dir: &str) -> &Self {
+        self.state().too_large_dirs.insert(dir.to_owned());
+        self
     }
 
     /// Removes the file at `path` from `commit` on.
@@ -407,21 +421,20 @@ impl FileReads for FakeOwnership {
         Box::pin(async move { result })
     }
 
-    fn files_under<'a>(
-        &'a self,
-        commit: &'a RevId,
-        dir: &'a str,
-    ) -> OwnershipRead<'a, Vec<String>> {
+    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str) -> OwnershipRead<'a, FileList> {
         let result = self
             .read("file_list", format!("file_list {} {dir}", commit.0))
             .map(|()| {
                 let state = self.state();
+                if state.too_large_dirs.contains(dir) {
+                    return FileList::TooLarge;
+                }
                 let mut paths: BTreeSet<String> =
                     state.files.keys().map(|(_, path)| path.clone()).collect();
                 if Self::file_at(&state, commit, CODEOWNERS).is_some() {
                     paths.insert(CODEOWNERS.to_owned());
                 }
-                paths
+                let paths = paths
                     .into_iter()
                     .filter(|path| {
                         dir.is_empty()
@@ -430,7 +443,8 @@ impl FileReads for FakeOwnership {
                                 .is_some_and(|rest| rest.starts_with('/'))
                     })
                     .filter(|path| Self::file_at(&state, commit, path).is_some())
-                    .collect()
+                    .collect();
+                FileList::Files(paths)
             });
         Box::pin(async move { result })
     }

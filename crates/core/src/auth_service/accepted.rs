@@ -58,9 +58,9 @@ use tonic::Status;
 use super::Caller;
 use super::check::{database_unavailable, store_status};
 use crate::accepted_states::{
-    BranchRules, BranchRulesReads, CommitFacts, DefaultNames, FileReads, FileText, OwnershipRead,
-    OwnershipReads, Placement, PlacementFiles, PlacementReads, PlacementRules, RuleFacts,
-    Unavailable, branch_rules, owners_at, pending_diff,
+    BranchRules, BranchRulesReads, CommitFacts, DefaultNames, FileList, FileReads, FileText,
+    OwnershipRead, OwnershipReads, Placement, PlacementFiles, PlacementReads, PlacementRules,
+    RuleFacts, Unavailable, branch_rules, owners_at, pending_diff,
 };
 use crate::admin_check::{AdminAnswer, AdminCheck, Checked, Via};
 use crate::admin_window::{self, WindowStep};
@@ -698,7 +698,7 @@ impl FileReads for Unread {
         Self::fail()
     }
 
-    fn files_under<'a>(&'a self, _: &'a RevId, _: &'a str) -> OwnershipRead<'a, Vec<String>> {
+    fn files_under<'a>(&'a self, _: &'a RevId, _: &'a str) -> OwnershipRead<'a, FileList> {
         Self::fail()
     }
 }

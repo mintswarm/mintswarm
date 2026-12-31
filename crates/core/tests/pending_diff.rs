@@ -1,7 +1,9 @@
 //! The pending change's line diff and its limits, over a scripted `FakeOwnership`: added,
 //! changed and removed CODEOWNERS files with unchanged ones left out, a settings file under the
-//! location's directory, the line cap, a file that is not text, a failing read, the 50-file cap
-//! with its read count, and the stop at 64 KiB with the note of unread paths. No network is used.
+//! location's directory, a CODEOWNERS change on a settings branch, the line cap, a file that is
+//! not text, a file too large to read, a listing too large to read, a failing read, the 50-file
+//! cap with its read count, and the stop at 64 KiB with the note of unread paths, one or many.
+//! No network is used.
 
 use mintswarm_core::accepted_states::{
     FileText, MAX_DIFF_FILES, MAX_DIFF_LINES, line_diff, pending_diff,
@@ -113,6 +115,28 @@ fn a_side_that_is_not_text_is_one_line() {
     );
 }
 
+#[test]
+fn a_side_too_large_to_read_is_one_line() {
+    let diff = line_diff("big.yaml", Some(&text("a\n")), Some(&FileText::TooLarge));
+    assert_eq!(
+        diff,
+        "--- a/big.yaml\n+++ b/big.yaml\n@@ -1 +1 @@\n-a\n+(the file is too large to show)\n"
+    );
+    let both = line_diff(
+        "big.yaml",
+        Some(&FileText::TooLarge),
+        Some(&FileText::TooLarge),
+    );
+    assert!(
+        both.contains("-(the file is too large to show)\n"),
+        "{both}"
+    );
+    assert!(
+        both.contains("+(the file is too large to show)\n"),
+        "{both}"
+    );
+}
+
 #[tokio::test]
 async fn codeowners_files_added_changed_and_removed_are_shown_in_path_order() {
     let repo = repo();
@@ -172,6 +196,101 @@ async fn a_settings_file_under_the_location_is_shown_and_others_are_not() {
 }
 
 #[tokio::test]
+async fn a_settings_branch_shows_a_codeowners_change_outside_the_location() {
+    let repo = repo();
+    repo.file(&c(1), ".github/CODEOWNERS", "* @alice\n")
+        .file(&c(2), ".github/CODEOWNERS", "* @bob\n")
+        .file(&c(1), ".mintswarm/installation.yaml", "a: 1\n")
+        .file(&c(2), ".mintswarm/installation.yaml", "a: 2\n");
+    let shown = pending_diff(&repo, &c(1), &c(2), Some(".mintswarm"))
+        .await
+        .expect("the reads succeed");
+    assert!(!shown.truncated);
+    let owners = shown
+        .text
+        .find("--- a/.github/CODEOWNERS\n+++ b/.github/CODEOWNERS\n")
+        .expect("the CODEOWNERS change is shown");
+    let settings = shown
+        .text
+        .find("--- a/.mintswarm/installation.yaml")
+        .expect("the settings change is shown");
+    assert!(owners < settings, "path order: {}", shown.text);
+    assert!(
+        shown.text.contains("-* @alice\n+* @bob\n"),
+        "{}",
+        shown.text
+    );
+    assert_eq!(
+        shown.text.matches("+++ b/.github/CODEOWNERS").count(),
+        1,
+        "each path once"
+    );
+}
+
+#[tokio::test]
+async fn a_settings_branch_at_the_root_reads_each_codeowners_path_once() {
+    let repo = repo();
+    repo.file(&c(1), ".github/CODEOWNERS", "* @alice\n").file(
+        &c(2),
+        ".github/CODEOWNERS",
+        "* @bob\n",
+    );
+    let shown = pending_diff(&repo, &c(1), &c(2), Some(""))
+        .await
+        .expect("the reads succeed");
+    assert_eq!(shown.text.matches("+++ b/.github/CODEOWNERS").count(), 1);
+    let reads = repo
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("file_text") && call.ends_with(" .github/CODEOWNERS"))
+        .count();
+    assert_eq!(reads, 2, "one read at each commit");
+}
+
+#[tokio::test]
+async fn a_file_too_large_to_read_is_shown_as_one_line() {
+    let repo = repo();
+    repo.file(&c(1), ".mintswarm/big.yaml", "a: 1\n")
+        .too_large_file(&c(2), ".mintswarm/big.yaml");
+    let shown = pending_diff(&repo, &c(1), &c(2), Some(".mintswarm"))
+        .await
+        .expect("a file too large to read does not fail the call");
+    assert!(
+        shown
+            .text
+            .contains("-a: 1\n+(the file is too large to show)\n"),
+        "{}",
+        shown.text
+    );
+    assert!(!shown.truncated);
+}
+
+#[tokio::test]
+async fn a_listing_too_large_to_read_is_named_in_the_note() {
+    let repo = repo();
+    repo.file(&c(1), ".github/CODEOWNERS", "* @alice\n")
+        .file(&c(2), ".github/CODEOWNERS", "* @bob\n")
+        .file(&c(1), ".mintswarm/installation.yaml", "a: 1\n")
+        .file(&c(2), ".mintswarm/installation.yaml", "a: 2\n")
+        .too_large_dir(".mintswarm");
+    let shown = pending_diff(&repo, &c(1), &c(2), Some(".mintswarm"))
+        .await
+        .expect("a listing too large to read does not fail the call");
+    let note = shown.text.lines().next().expect("a note opens the text");
+    assert_eq!(
+        note,
+        "The files under .mintswarm are too many to list, so their changes are not shown."
+    );
+    assert!(
+        shown.text.contains("-* @alice\n+* @bob\n"),
+        "{}",
+        shown.text
+    );
+    assert!(!shown.text.contains("installation.yaml"), "{}", shown.text);
+    assert!(shown.truncated);
+}
+
+#[tokio::test]
 async fn a_failing_read_is_unavailable() {
     let repo = repo();
     repo.file(&c(2), "CODEOWNERS", "* @alice\n");
@@ -198,7 +317,8 @@ async fn the_file_cap_reads_fifty_paths_and_names_the_rest() {
     let shown = pending_diff(&repo, &c(1), &c(2), Some(".mintswarm"))
         .await
         .expect("the reads succeed");
-    assert_eq!(shown.text.matches("\n+++ b/").count(), MAX_DIFF_FILES);
+    // `.github/CODEOWNERS` sorts first and is read, unchanged, so one fewer file is shown.
+    assert_eq!(shown.text.matches("\n+++ b/").count(), MAX_DIFF_FILES - 1);
     let calls = repo.calls();
     let lists = calls
         .iter()
@@ -211,8 +331,11 @@ async fn the_file_cap_reads_fifty_paths_and_names_the_rest() {
     assert_eq!(lists, 2);
     assert_eq!(texts, 2 * MAX_DIFF_FILES);
     let note = shown.text.lines().next().expect("a note opens the text");
+    assert!(note.starts_with("4 paths were not read"), "{note}");
+    assert!(note.contains(".mintswarm/f49.yaml"), "{note}");
     assert!(note.contains(".mintswarm/f50.yaml"), "{note}");
-    assert!(!note.contains(".mintswarm/f49.yaml"), "{note}");
+    assert!(note.contains("docs/CODEOWNERS"), "{note}");
+    assert!(!note.contains(".mintswarm/f48.yaml"), "{note}");
     assert!(shown.truncated);
     assert_eq!(shown.original_length as usize, shown.text.len());
 }
@@ -242,4 +365,23 @@ async fn the_byte_stop_reads_nothing_after_64_kib_and_names_what_is_left() {
     assert!(shown.text.len() <= BODY_LIMIT);
     assert!(shown.truncated);
     assert!(shown.original_length as usize > BODY_LIMIT);
+}
+
+#[tokio::test]
+async fn one_unread_path_is_named_in_the_singular() {
+    let repo = repo();
+    // With the three CODEOWNERS paths, 48 settings files make 51 paths, one past the cap.
+    for n in 0..MAX_DIFF_FILES - 2 {
+        let path = format!(".mintswarm/f{n:02}.yaml");
+        repo.file(&c(1), &path, "old\n").file(&c(2), &path, "new\n");
+    }
+    let shown = pending_diff(&repo, &c(1), &c(2), Some(".mintswarm"))
+        .await
+        .expect("the reads succeed");
+    let note = shown.text.lines().next().expect("a note opens the text");
+    assert_eq!(
+        note,
+        "1 path was not read, so its changes are not shown: docs/CODEOWNERS"
+    );
+    assert!(shown.truncated);
 }
