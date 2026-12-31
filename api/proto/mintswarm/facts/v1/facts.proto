@@ -42,10 +42,11 @@ service FactsService {
 
   // Returns the totals snapshot: the running totals as OTel metrics. It holds
   // one `ResourceMetrics` per live plane instance, keyed by its
-  // `service.instance.id`, with `service.name` set, and one per runner, with
-  // the runner's own resource. Cumulative counters and histograms carry their
-  // instance's start as `start_time_unix_nano`. The answer is the same
-  // whichever plane instance serves it.
+  // `service.instance.id`, with `service.name` set, and the resources of every
+  // runner sample the plane holds, passed through as the runner sent them.
+  // Cumulative counters and histograms carry their instance's start as
+  // `start_time_unix_nano` and its last flush as `time_unix_nano`. The answer
+  // is the same whichever plane instance serves it.
   //
   // Errors: `UNAUTHENTICATED`, `PERMISSION_DENIED` and `UNAVAILABLE` as for
   // every RPC.
@@ -113,8 +114,9 @@ message GetTotalsRequest {}
 message GetTotalsResponse {
   // The totals snapshot as one OTLP metrics export request: one
   // `ResourceMetrics` per live plane instance, keyed by its
-  // `service.instance.id`, and one per runner, the same whichever plane
-  // instance serves it.
+  // `service.instance.id`, its points timed at the instance's last flush, and
+  // the resources of every runner sample the plane holds, passed through as
+  // the runner sent them, the same whichever plane instance serves it.
   opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest metrics = 1;
 }
 
