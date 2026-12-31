@@ -1053,7 +1053,11 @@ fn oidc_installation(name: &str) -> String {
 #[test]
 fn installation_yaml_bounds_an_oidc_client_secret_to_its_prefix() {
     let home = location("o/s", "mintswarm-settings", "");
-    for name in ["apps-sign-in-client-secret", "oidc-clients/", "github-link/1"] {
+    for name in [
+        "apps-sign-in-client-secret",
+        "oidc-clients/",
+        "github-link/1",
+    ] {
         let error = read_installation(&oidc_installation(name), &home, Some(&home))
             .expect_err("a client secret outside oidc-clients/ is refused");
         assert!(matches!(error, Error::Schema { .. }), "{error:?}");
