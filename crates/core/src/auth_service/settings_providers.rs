@@ -121,6 +121,11 @@ impl SettingsProviders {
         })
     }
 
+    /// The config repository's project, whose accepted-state loop wakes the reader.
+    pub fn project(&self) -> &mintswarm_domain::ids::ProjectId {
+        &self.placement.project
+    }
+
     /// Reads the installation document's providers once and swaps them in, as the module docs
     /// say.
     pub async fn reread(&self) -> SettingsRead {
