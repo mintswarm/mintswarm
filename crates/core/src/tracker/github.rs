@@ -98,8 +98,10 @@ use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadF
 use crate::watch::token_read_error;
 
 mod user;
+mod user_admin;
 
 pub use user::{InvalidTarget, USER_WRITE_RETRY, UserWrite, UserWriteError, UserWrites};
+pub use user_admin::AdminWrite;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
 const FIELD_IDS_STEP: &str = "set the field on one issue by hand so its values show the field's \
