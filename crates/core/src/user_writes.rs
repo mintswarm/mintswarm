@@ -1,6 +1,10 @@
 //! The write path of a person's GitHub writes (design #634 §11.1, B2, B3, B8, G3, W8): the
-//! non-admin writes a person starts, made with their user token, each kept as a user action
-//! record in `user_actions`.
+//! writes a person starts, made with their user token, each kept as a user action record in
+//! `user_actions`. [`UserWritePath::write`] makes the non-admin writes on an item, a pull request
+//! or a comment. [`UserWritePath::admin_write`] makes the admin writes of the five endpoint admin
+//! rows on a repository, behind the admin window's window step, which only a window a GitHub
+//! fresh sign-in opened passes; its docs give its steps. Both record and answer a write's outcome
+//! through the same step 5 below.
 //!
 //! [`UserWritePath::write`] runs these steps for one write:
 //!
@@ -44,6 +48,7 @@ use std::time::Duration;
 use deadpool_postgres::Pool;
 use mintswarm_domain::auth::{ActionKindName, ActionOutcome, ActionRecord, ActionTarget};
 use mintswarm_domain::ids::{ActionId, GitHubUserId, ProjectId};
+use mintswarm_github::Token;
 use mintswarm_proto::auth::v1::{ActionKind, ActionRefusal, AvailabilityReason, AvailabilityState};
 use mintswarm_proto::prost_types::Any;
 use prost::{Message, Name};
@@ -61,6 +66,10 @@ use crate::ext::PgTx;
 use crate::observe::ERROR_DOMAIN;
 use crate::tracker::github::{UserWrite, UserWriteError, UserWrites};
 use crate::watch::{AdmissionLookup, ProjectAdmission};
+
+mod admin;
+
+pub use admin::{AdminWriteRequest, AdminWritten};
 
 /// The `ErrorInfo` reason of a refused write.
 pub const ACTION_REFUSED: &str = "ACTION_REFUSED";
@@ -205,15 +214,51 @@ impl UserWritePath {
             tracing::warn!(error = %error, "a user write's started record failed");
             return Err(Status::unavailable("the database is unreachable"));
         }
-        let token = match self.tokens.user_token(caller).await {
-            Ok(token) => token,
+        let token = self.user_token(caller, &mut record).await?;
+        let written = self.writes.write(&token, &login, &target, &write).await;
+        self.finish(
+            record,
+            kind,
+            target.repository(),
+            &github_user,
+            fallback,
+            written,
+        )
+        .await
+    }
+
+    /// Takes `caller`'s user token, refreshed on demand. A refusal records `record` `failed` and
+    /// is answered as it is.
+    async fn user_token(
+        &self,
+        caller: &Caller,
+        record: &mut ActionRecord,
+    ) -> Result<Token, Status> {
+        match self.tokens.user_token(caller).await {
+            Ok(token) => Ok(token),
             Err(status) => {
                 record.outcome = ActionOutcome::Failed;
-                self.log_outcome(self.outcome(&record).await);
-                return Err(status);
+                self.log_outcome(self.outcome(record).await);
+                Err(status)
             }
-        };
-        match self.writes.write(&token, &login, &target, &write).await {
+        }
+    }
+
+    /// Records and answers the outcome of `record`'s write of `kind` on `repository`, by the
+    /// person whose GitHub user is `github_user`, which GitHub answered with `written`: `done`
+    /// with the object id; `refused` for a 403 or a 404, with the role and grants drop and the
+    /// refusal of reason `github_refused` and `fallback`; `failed` for a 401, with the broken-link
+    /// transition; and `failed` for a rate limit or any other failure.
+    async fn finish(
+        &self,
+        mut record: ActionRecord,
+        kind: ActionKind,
+        repository: &str,
+        github_user: &GitHubUserId,
+        fallback: String,
+        written: Result<Option<String>, UserWriteError>,
+    ) -> Result<Written, Status> {
+        match written {
             Ok(object_id) => {
                 record.outcome = ActionOutcome::Done;
                 record.github_object_id.clone_from(&object_id);
@@ -230,8 +275,7 @@ impl UserWritePath {
                     "GitHub refused a user write"
                 );
                 record.outcome = ActionOutcome::Refused;
-                self.refused(&record, target.repository(), &github_user)
-                    .await;
+                self.refused(&record, repository, github_user).await;
                 Err(refusal(kind, AvailabilityReason::GithubRefused, fallback))
             }
             Err(UserWriteError::Unauthorised { detail }) => {
@@ -391,12 +435,18 @@ impl UserWritePath {
     }
 }
 
-/// The record's target: `owner/name#N`, or `owner/name#N/comments/ID` for a comment.
+/// The record's target: `owner/name#N`, `owner/name#N/comments/ID` for a comment, or
+/// `owner/name` for a repository.
 fn target_name(target: &Target) -> String {
-    let base = format!("{}#{}", target.repository(), target.number());
+    let repository = target.repository();
     match target {
-        Target::Comment { comment, .. } => format!("{base}/comments/{comment}"),
-        Target::Item { .. } | Target::Pull { .. } => base,
+        Target::Comment {
+            number, comment, ..
+        } => format!("{repository}#{number}/comments/{comment}"),
+        Target::Item { number, .. } | Target::Pull { number, .. } => {
+            format!("{repository}#{number}")
+        }
+        Target::Repository { .. } => repository.to_owned(),
     }
 }
 

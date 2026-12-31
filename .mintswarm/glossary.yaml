@@ -5109,3 +5109,34 @@ terms:
     kind: "project"
     see: ["request observer", "running totals", "operational fact"]
     refs: ["docs/architecture/metrics.md#totals", "https://github.com/mintswarm/mintswarm/issues/2603"]
+
+  - term: "endpoint admin row"
+    aliases: ["admin-level GitHub action"]
+    definition: >-
+      One of the five rows of the action endpoint table that change GitHub through an
+      administration or organisation permission (branch protection, rulesets, repository
+      settings, issue types and issue fields), which only a window a GitHub fresh sign-in opened
+      holds.
+    kind: "project"
+    see: ["action endpoint table", "admin window", "confirm hook"]
+    refs: ["crates/core/src/admin_window.rs"]
+    symbols: ["ENDPOINT_ADMIN_ROWS"]
+
+  - term: "window step"
+    aliases: ["perform step"]
+    definition: >-
+      The step an admin action runs before its write: it locks the session's row, tests the
+      admin window again, and either resets admin_window_at to the action's time or answers
+      confirm and writes nothing.
+    kind: "project"
+    see: ["admin window", "confirm hook"]
+    refs: ["crates/core/src/admin_window.rs"]
+    symbols: ["WindowStep"]
+
+  - term: "sudo mode"
+    definition: >-
+      GitHub's re-authentication of a signed-in person before a protected high-impact action on
+      GitHub.com, valid for two hours and reset by each such action.
+    kind: "domain"
+    see: ["admin window"]
+    refs: ["https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/sudo-mode"]

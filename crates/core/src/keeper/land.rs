@@ -72,6 +72,8 @@ use std::time::Duration;
 use mintswarm_config::ActionTrust;
 use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::source_ref::Surface;
+use mintswarm_domain::squash::commit_list;
 use mintswarm_domain::tracker::{
     ArtifactReads, ChangedFile, CheckRun, CodeOwners, Collaborators, CommentReads, Issues, Login,
     MergeOutcome, Merges, PullDetail, Reviews, ThreadWrites, TrackerBase,
@@ -772,15 +774,17 @@ pub(super) enum Squashed {
     },
 }
 
-/// The squash merge of `pr` pinned to `sha` and titled `TITLE (#PR)`, with one token from
-/// `tokens`, dropped when this returns, and its read-back: a merge that answered, or failed in
-/// a way that may have landed, counts only when the pull request then reads merged. A merged
-/// pull request's head branch is then read as [`head_branch`] reads it, with
-/// [`HEAD_BRANCH_RETRIES`] retries `delay` apart.
+/// The squash merge of `pr` pinned to `sha`, titled `TITLE (#PR)` and with the pull request's
+/// commit list as its message ([`commit_list`]), both neutralised by the tracker on the squash
+/// surfaces ([`Merges::neutralise`]), with one token from `tokens`, dropped when this returns,
+/// and its read-back: a merge that answered, or failed in a way that may have landed, counts
+/// only when the pull request then reads merged. A merged pull request's head branch is then
+/// read as [`head_branch`] reads it, with [`HEAD_BRANCH_RETRIES`] retries `delay` apart.
 ///
 /// With `landing`, the keeper's own `mintswarm/landing` on the head before the call, it runs in
-/// this order: the token's mint, whose failure, a rate limit's pause among them, ends the call
-/// with nothing posted and no merge asked for; the success post ([`landing_success::post_success`]) unless
+/// this order: the read of the pull request's commits, whose failure ends the call with nothing
+/// minted, posted or merged; the token's mint, whose failure, a rate limit's pause among them,
+/// ends the call with nothing posted and no merge asked for; the success post ([`landing_success::post_success`]) unless
 /// `landing` is [`Before::Success`], whose failure is [`Squashed::LandingNotPosted`] with no
 /// merge asked for; the merge call; the read-back. After a post, a merge that landed nothing,
 /// [`Squashed::HeadMoved`], [`Squashed::NotMergeable`], [`LandError::Merge`] or
@@ -793,7 +797,8 @@ pub(super) enum Squashed {
 ///
 /// # Errors
 ///
-/// [`LandError::Tracker`] when the token or the read-back fails, [`LandError::Merge`] when the
+/// [`LandError::Tracker`] when the commits' read, the token or the read-back fails,
+/// [`LandError::Merge`] when the
 /// merge fails and cannot have landed, and [`LandError::NotMerged`] when the pull request does
 /// not read merged.
 #[expect(
@@ -814,6 +819,12 @@ where
     T: Merges + Reviews + RepoReads + CheckRunPosts,
     M: MergeTokens<T>,
 {
+    let commits = tracker
+        .read_pull_commits(pr.clone())
+        .await
+        .map_err(LandError::Tracker)?;
+    let title = tracker.neutralise(&format!("{title} (#{})", pr.0), Surface::SquashTitle);
+    let message = tracker.neutralise(&commit_list(&commits), Surface::SquashMessage);
     let token = tokens.merge_token().await.map_err(LandError::Tracker)?;
     let mut check = None;
     let post = SuccessPost::unique();
@@ -840,8 +851,10 @@ where
         }
         _ => check,
     };
-    let title = format!("{title} (#{})", pr.0);
-    match tracker.merge(&token, pr.clone(), sha.clone(), title).await {
+    match tracker
+        .merge(&token, pr.clone(), sha.clone(), title, message)
+        .await
+    {
         Ok(MergeOutcome::Merged(_)) => {}
         Ok(MergeOutcome::HeadMoved) => return Ok((Squashed::HeadMoved, set_back(check).await)),
         Ok(MergeOutcome::NotMergeable) => {

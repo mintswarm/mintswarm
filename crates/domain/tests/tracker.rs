@@ -1,6 +1,7 @@
 //! The tracker's capability traits, their composition, and the shapes they read.
 
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::source_ref::{RepoLocator, SourceRefs, Surface, neutralise};
 use mintswarm_domain::tracker::{
     Artifacts, Assignee, Assignments, CodeOwners, Collaborators, CommentEdits, Comments,
     Dependency, Direction, Fields, Issue, IssueType, Issues, KindSource, Kinds, LabelChange,
@@ -38,8 +39,12 @@ const _: () = {
         tracker.read_permission(Login("someone".into())).await?;
         tracker.read_reviews(PrNumber(1)).await?;
         tracker.read_codeowners(RevId("0".repeat(40))).await?;
+        let landing = RepoLocator::parse("owner/repo").expect("a locator");
+        let title = neutralise("", Surface::SquashTitle, &landing, &SourceRefs::empty());
+        let message = neutralise("", Surface::SquashMessage, &landing, &SourceRefs::empty());
+        tracker.read_pull_commits(PrNumber(1)).await?;
         tracker
-            .merge(token, PrNumber(1), RevId("0".repeat(40)), String::new())
+            .merge(token, PrNumber(1), RevId("0".repeat(40)), title, message)
             .await?;
         Ok(())
     }

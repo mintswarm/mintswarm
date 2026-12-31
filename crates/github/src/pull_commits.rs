@@ -67,23 +67,33 @@ impl PullCommitReads {
         Permissions::read(["pull_requests", "metadata"])
     }
 
+    /// The commits of pull request `pr`, as [`GitHubReads::read_pull_commits`] reads them.
+    pub async fn read(&self, token: &Token, pr: PrNumber) -> Result<PullCommits, ReadError> {
+        self.reads.read_pull_commits(token, pr).await
+    }
+}
+
+impl GitHubReads {
     /// The commits of pull request `pr`, up to [`MAX_PR_COMMITS`], and its `commits` count.
     ///
     /// A pull request GitHub does not show is [`ReadError::NotFound`], and a commit or a count
     /// of another shape, or an account id of zero, [`ReadError::Unexpected`].
-    pub async fn read(&self, token: &Token, pr: PrNumber) -> Result<PullCommits, ReadError> {
-        let pull = format!("{}/pulls/{}", self.reads.repo_path(), pr.0);
+    pub async fn read_pull_commits(
+        &self,
+        token: &Token,
+        pr: PrNumber,
+    ) -> Result<PullCommits, ReadError> {
+        let pull = format!("{}/pulls/{}", self.repo_path(), pr.0);
         let path = format!("{pull}/commits");
         let endpoint = format!("GET {path}");
         let mut commits = self
-            .reads
             .get_paged_upto(token, &path, COMMIT_PAGES)
             .await?
             .iter()
             .map(|commit| pull_commit(commit, &endpoint))
             .collect::<Result<Vec<_>, _>>()?;
         commits.truncate(MAX_PR_COMMITS);
-        let body = self.reads.get(token, &pull).await?;
+        let body = self.get(token, &pull).await?;
         let total = u64_at(&body, "commits", &format!("GET {pull}"))?;
         let truncated = commits.len() == MAX_PR_COMMITS && total > MAX_PR_COMMITS as u64;
         Ok(PullCommits {
