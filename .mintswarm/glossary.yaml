@@ -5025,10 +5025,10 @@ terms:
   - term: "totals snapshot"
     definition: >-
       FactsService.GetTotals' answer: one OTLP ExportMetricsServiceRequest holding one
-      ResourceMetrics per live plane instance and one per runner, the same whichever plane
-      instance serves it.
+      ResourceMetrics per live plane instance and, passed through unchanged, the resources of
+      every runner sample the telemetry sink holds, the same whichever plane instance serves it.
     kind: "project"
-    see: ["running totals", "fact feed"]
+    see: ["running totals", "fact feed", "telemetry sink"]
     refs: ["docs/architecture/control-api.md#facts", "docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2502"]
 
   - term: "branch rules"
