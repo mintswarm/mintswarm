@@ -12,6 +12,9 @@
 //!   its PKCE verifier, and the device authorisation endpoint, whose grants stay pending until
 //!   [`FakeIssuer::approve_devices`] or [`FakeIssuer::deny_devices`].
 //!
+//! It records the query of each authorise request ([`FakeIssuer::authorise_requests`]) and the
+//! form of each device authorisation request ([`FakeIssuer::device_requests`]).
+//!
 //! The ID token it issues is the [`TokenSpec`] set by [`FakeIssuer::set_token`], signed with the
 //! current key. [`FakeIssuer::sign`] signs any claims, and [`Signing`] gives a token signed by a
 //! key not in the JWKS, with HS256, with `alg` `none`, or with a header `alg` the key does not
@@ -175,6 +178,7 @@ struct Shared {
     jwks_reads: usize,
     token_requests: usize,
     authorise_requests: Vec<HashMap<String, String>>,
+    device_requests: Vec<HashMap<String, String>>,
     slow_down: bool,
 }
 
@@ -238,6 +242,7 @@ impl FakeIssuer {
             jwks_reads: 0,
             token_requests: 0,
             authorise_requests: Vec::new(),
+            device_requests: Vec::new(),
             slow_down: false,
         }));
         let (stop, stopped) = oneshot::channel::<()>();
@@ -372,6 +377,12 @@ impl FakeIssuer {
     #[must_use]
     pub fn authorise_requests(&self) -> Vec<HashMap<String, String>> {
         self.with(|shared| shared.authorise_requests.clone())
+    }
+
+    /// The form of each request the device authorisation endpoint received.
+    #[must_use]
+    pub fn device_requests(&self) -> Vec<HashMap<String, String>> {
+        self.with(|shared| shared.device_requests.clone())
     }
 
     /// `claims` signed with the current key, as the issuer signs its ID tokens.
@@ -709,6 +720,7 @@ async fn device(
     let Ok(mut shared) = shared.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    shared.device_requests.push(form.clone());
     if !authenticated(&shared, &headers, &form) {
         return answer(
             StatusCode::UNAUTHORIZED,

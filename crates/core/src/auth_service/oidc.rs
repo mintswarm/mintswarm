@@ -250,7 +250,7 @@ impl OidcProvider {
         let handle = self.mint()?;
         let now = self.now();
         self.devices.sweep(now).await?;
-        let grant = self.issuer.start_device().await?;
+        let grant = self.issuer.start_device(false).await?;
         let handle_hash = TokenHash::of(handle.as_bytes());
         let (sealed_code, nonce) = self
             .devices
@@ -299,7 +299,7 @@ impl OidcProvider {
         let nonce = self.mint()?;
         let url = self
             .issuer
-            .authorise_url(redirect_uri, &state, &nonce, &challenge(&verifier))
+            .authorise_url(redirect_uri, &state, &nonce, &challenge(&verifier), false)
             .await?;
         let now = self.now();
         let pre_session = PreSession {
@@ -339,7 +339,7 @@ impl OidcProvider {
         verifier: &str,
     ) -> Result<String, AuthError> {
         self.issuer
-            .authorise_url(redirect_uri, state, nonce, &challenge(verifier))
+            .authorise_url(redirect_uri, state, nonce, &challenge(verifier), false)
             .await
     }
 
