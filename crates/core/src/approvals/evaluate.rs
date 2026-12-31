@@ -20,13 +20,13 @@
 //!    runs the shared steps; a lasting fault in the check sets the value back with its reason;
 //!    otherwise the value is set back with one set-back answer per current
 //!    package, and under [`ApprovalCause::Opened`] the owner is assigned as on opening. The
-//!    label and the open commands are taken in time order: when the owner's `approve` or bare
-//!    `reject` still to answer predates the label's delivery, the label is not judged, the value
+//!    label and the open commands are taken in time order: when the owner's `approve`, `changes`
+//!    or bare `reject` still to answer predates the label's delivery, the label is not judged, the value
 //!    is set back, and the commands decide. A command by anyone else could never decide, and a
 //!    `reject` naming a target stage decides nothing, so neither holds the label back. The
 //!    delivery's time is when the plane received it, an upper bound on when the label was set.
-//! 5. Only when [`judge::needs_approver`] says a person's `approve` or `reject` is still to
-//!    answer, or a label is judged, read the issue's owner up its parent chain, then the owner's
+//! 5. Only when [`judge::needs_approver`] says a person's `approve`, `changes` or `reject` is
+//!    still to answer, or a label is judged, read the issue's owner up its parent chain, then the owner's
 //!    role, or, on an unowned issue, the role of each person whose command or label is judged
 //!    ([`judge::deciders`]); each is read once. Only when such a command is still to answer and the value the
 //!    commands are judged with is not `awaiting approval`, read the `msw-state` history from the
@@ -35,13 +35,13 @@
 //!    again.
 //! 6. [`judge::judge`] every command comment, with the value steps 3 and 4 left and the history
 //!    step 5 read. After a label's record, the commands are judged with that record among the
-//!    comments and as the label found the issue, `awaiting approval`, so a later `approve` or
-//!    `reject` is refused as already decided (check 9).
+//!    comments and as the label found the issue, `awaiting approval`, so a later `approve`,
+//!    `changes` or `reject` is refused as already decided (check 9).
 //! 7. Carry out the verdicts in judging order, through [`write`](super::write): a fresh
 //!    `approve` has its package's listed artefacts checked and stored first (check 12); then a
-//!    fresh `approve` or `reject` reacts `+1`, posts its record, the commit point, and runs the
-//!    shared steps (`msw-state` and the status, the release of the plane's assignments, and for a
-//!    plan the shadow line and the decision artefact); a refusal, a help or a near miss gets its
+//!    fresh `approve`, `changes` or `reject` reacts `+1`, posts its record, the commit point, and
+//!    runs the shared steps (`msw-state` and the status, the release of the plane's assignments,
+//!    and for an approved or rejected plan the shadow line and the decision artefact); a refusal, a help or a near miss gets its
 //!    one answer. A fresh decision whose value is outside the shared steps' window
 //!    ([`write::in_window`]), a command posted while awaiting approval and judged later, runs
 //!    the plan steps alone ([`write::plan_steps`]): no value, status or release. An `approve` refused by check 12 gets the refusal answer, and the pass stops
@@ -53,21 +53,31 @@
 //!    only while `msw-state` is `awaiting approval` or the decision's target, and the completion pass runs
 //!    no plan steps outside that window.
 //!
+//! With a [`FactWriter`] and a reader of the item's stored facts ([`evaluate_with_facts`]), the
+//! item's facts are read once, for a fresh decision only, after its check 12 and before its first
+//! write on the tracker (the reaction, or a label's record): a read that fails fails the
+//! evaluation with nothing written, and its job tries again. Once the steps end, however they
+//! end, the decision, its wait, a decomposed root and the `state_changed` of each value written
+//! are built (`facts::build`), so a record posted before a later failure
+//! keeps its facts.
+//!
 //! Each evaluation gives one JSON line. The number's `evaluate` job runs it after state-sync, so
 //! the value it reads is the one state-sync left.
 
 use std::collections::BTreeMap;
 
 use mintswarm_config::{AWAITING_APPROVAL, BLOCKED, PLAN_APPROVED};
+use mintswarm_domain::facts::Fact;
 use mintswarm_domain::field::FieldChange;
 use mintswarm_domain::hosting::RepoReads;
 use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, Comment, CommentEdits,
-    Comments, FieldHistory, Fields, Issue, Issues, LabelHistory, Login, Reactions, RepoRole,
-    Statuses, is_bot,
+    Comments, FieldHistory, Fields, Issue, IssueType, Issues, LabelHistory, Login, Reactions,
+    RepoRole, Statuses, is_bot,
 };
 use mintswarm_domain::vcs::BranchName;
+use mintswarm_proto::otlp::Export;
 use mintswarm_rules::approver::IssueOwner;
 use mintswarm_rules::command::PackageKind;
 use mintswarm_rules::render::decision::Ruling;
@@ -75,14 +85,17 @@ use mintswarm_rules::render::message::Reason;
 use serde_json::{Value, json};
 
 use super::approver::{self, ApproverError, issue_owner};
+use super::facts::{self, Fresh, Subject};
 use super::judge::{
     self, Approver, Facts, Judged, Refusal, Verdict, latest_package, needs_approver, placed,
 };
 use super::trigger::{ApprovalCause, Sender};
 use super::write::{self, Checked, Decided, Effects, Failed, target_of};
 use crate::blob::BlobStore;
+use crate::facts::ItemFacts;
 use crate::state_sync::Settings;
 use crate::state_sync::evaluate::CLOSED;
+use crate::state_sync::queue::FactWriter;
 use crate::tracker::{ReadFailure, is_eligible};
 
 /// The name of the set-back reason when no one judged who set `plan approved`.
@@ -105,8 +118,8 @@ const COMMAND_FIRST: &str = "CommandFirst";
 ///   whether or not it added anyone);
 /// - `release_called`: whether the plane's assignments were released; it does not mean anyone
 ///   was removed;
-/// - `event`: the decision's `job/v1` `Event` by its generated name (`EVENT_APPROVED` or
-///   `EVENT_REJECT`) once its record, value, status, shadow line or artefact was written, else
+/// - `event`: the decision's `job/v1` `Event` by its generated name (`EVENT_APPROVED`,
+///   `EVENT_CHANGES_REQUESTED` or `EVENT_REJECT`) once its record, value, status, shadow line or artefact was written, else
 ///   `null`, and `approval_matches`, `true` with an event, else `null`; opening the wait and a
 ///   set-back log no event; lines logged before the generated names keep `approved` or `reject`
 ///   as written;
@@ -124,7 +137,9 @@ const COMMAND_FIRST: &str = "CommandFirst";
 ///   unconfigured value and a labels conflict. It is also `false`, whatever failed, where the
 ///   next evaluation would not take the step up: the status repair after a set-back, unless the
 ///   cause is [`ApprovalCause::Opened`] and the latest package is current, and a late decision's
-///   plan steps.
+///   plan steps;
+/// - `facts`: `off`, since this form builds no fact; [`evaluate_with_facts`] gives the facts'
+///   summary there.
 ///
 /// `blobs` is where the canonical bytes of an approval's listed artefacts are put.
 /// `work_branch` is the branch whose head CODEOWNERS is read at for the root code owners of an
@@ -138,6 +153,61 @@ pub async fn evaluate<T, B>(
     cause: ApprovalCause,
     label: Option<&Sender>,
 ) -> Value
+where
+    T: Issues
+        + Fields
+        + Collaborators
+        + Statuses
+        + Comments
+        + Assignments
+        + Reactions
+        + CommentEdits
+        + ArtifactReads
+        + FieldHistory
+        + LabelHistory
+        + CodeOwners
+        + RepoReads,
+    T::Error: ReadFailure,
+    B: BlobStore,
+{
+    evaluate_with_facts(
+        tracker,
+        blobs,
+        settings,
+        work_branch,
+        issue,
+        cause,
+        label,
+        None,
+        None,
+    )
+    .await
+    .0
+}
+
+/// [`evaluate`], with the facts of what it decided and wrote: written by `writer`, over the
+/// item's stored facts `item_facts` reads, as the module doc describes. The line's `facts` is
+/// `off` without a writer, and otherwise the summary `facts::build`
+/// gives: `decision`, `wait`, `root` and `state_changed`. Without a reader a fresh decision's
+/// facts are `unrecorded`, as `no item facts reader`.
+///
+/// The facts come back beside the line, whatever the line's outcome and `retry`, for the
+/// caller to append in the job's completion or failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the evaluation's inputs and the facts' writer and reader"
+)]
+pub async fn evaluate_with_facts<T, B>(
+    tracker: &T,
+    blobs: &B,
+    settings: &Settings,
+    work_branch: Option<&BranchName>,
+    issue: IssueNumber,
+    cause: ApprovalCause,
+    label: Option<&Sender>,
+    writer: Option<&FactWriter>,
+    item_facts: Option<&dyn ItemFacts>,
+) -> (Value, Vec<Export>)
 where
     T: Issues
         + Fields
@@ -172,18 +242,26 @@ where
         "detail": Value::Null,
         "history": "not_read",
         "retry": false,
+        "facts": "off",
     });
     let mut effects = Effects::default();
+    let mut stored = Stored {
+        writer,
+        reader: item_facts,
+        subject: None,
+        read: None,
+    };
     let result = run(
         tracker,
         blobs,
         settings,
         work_branch,
-        issue,
+        issue.clone(),
         cause,
         label,
         &mut line,
         &mut effects,
+        &mut stored,
     )
     .await;
     line["wrote"] = effects.wrote.clone().into();
@@ -191,6 +269,12 @@ where
     if let Some(event) = effects.event {
         line["event"] = event.as_str_name().into();
         line["approval_matches"] = true.into();
+    }
+    let mut exports = Vec::new();
+    if let Some(writer) = writer {
+        let built = stored.build(tracker, writer, &issue, &effects).await;
+        line["facts"] = built.summary;
+        exports = built.exports;
     }
     let mut failures = effects.failures;
     if let Err(failed) = result {
@@ -204,7 +288,104 @@ where
         line["outcome"] = "deferred".into();
         line["detail"] = detail.into();
     }
-    line
+    (line, exports)
+}
+
+/// The issue as the facts' subject: what the evaluation read of it.
+struct Read {
+    kind: Option<IssueType>,
+    labels: Vec<String>,
+    created_at: Option<String>,
+}
+
+/// The facts' writer and the reader of the item's stored facts, with what was read: the issue,
+/// once its read succeeded, and the item's facts, once a fresh decision needed them.
+struct Stored<'a> {
+    writer: Option<&'a FactWriter>,
+    reader: Option<&'a dyn ItemFacts>,
+    subject: Option<Read>,
+    /// The item's facts as read; `None` until read, and never read without a writer, a reader
+    /// and an item.
+    read: Option<Vec<Fact>>,
+}
+
+impl Stored<'_> {
+    /// `read` as the facts' subject of `issue`.
+    fn subject<'a>(read: &'a Read, issue: &'a IssueNumber) -> Subject<'a> {
+        Subject {
+            issue,
+            kind: read.kind,
+            labels: &read.labels,
+            created_at: read.created_at.as_deref(),
+        }
+    }
+
+    /// Reads the item's stored facts for a fresh decision on `issue`, once: only with a writer,
+    /// a reader and an item to key them by. A read that fails is a failure tried again, with
+    /// nothing written on the tracker yet.
+    async fn ensure(&mut self, issue: &IssueNumber) -> Result<(), Failed> {
+        let (Some(writer), Some(reader), Some(subject), None) =
+            (self.writer, self.reader, &self.subject, &self.read)
+        else {
+            return Ok(());
+        };
+        let Ok(item) = facts::item(writer, &Self::subject(subject, issue)) else {
+            return Ok(());
+        };
+        let read = reader
+            .item_facts(item.key())
+            .await
+            .map_err(|error| Failed {
+                detail: format!("item facts read: {error}"),
+                retry: true,
+            })?;
+        self.read = Some(read);
+        Ok(())
+    }
+
+    /// The facts of `effects` on `issue`, written by `writer`; the issue's parent is read only
+    /// for an approved decomposition.
+    async fn build<T>(
+        &self,
+        tracker: &T,
+        writer: &FactWriter,
+        issue: &IssueNumber,
+        effects: &Effects,
+    ) -> facts::ApprovalFacts
+    where
+        T: Collaborators,
+        T::Error: ReadFailure,
+    {
+        let unread = Read {
+            kind: None,
+            labels: Vec::new(),
+            created_at: None,
+        };
+        let subject = Self::subject(self.subject.as_ref().unwrap_or(&unread), issue);
+        let fresh = effects.fresh.as_ref();
+        let parent = if fresh.is_some_and(facts::wants_root) {
+            tracker
+                .read_parent(issue.clone())
+                .await
+                .map(|parent| parent.map(|parent| parent.number))
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(None)
+        };
+        let stored = match (self.reader, &self.read) {
+            (None, _) => None,
+            (Some(_), Some(read)) => Some(Ok(read.clone())),
+            (Some(_), None) => Some(Err("the item's facts were not read".to_owned())),
+        };
+        facts::build(
+            writer,
+            &subject,
+            fresh,
+            stored,
+            parent,
+            &effects.transitions,
+        )
+    }
 }
 
 /// The issue's owner and the roles judged with, each read once, at its first need.
@@ -376,6 +557,7 @@ async fn run<T, B>(
     label: Option<&Sender>,
     line: &mut Value,
     effects: &mut Effects,
+    stored: &mut Stored<'_>,
 ) -> Result<(), Failed>
 where
     T: Issues
@@ -398,6 +580,11 @@ where
         .read_issue(issue.clone(), None)
         .await
         .map_err(|error| Failed::tracker("issue read", &error))?;
+    stored.subject = Some(Read {
+        kind: read.issue.issue_type,
+        labels: read.issue.labels.clone(),
+        created_at: read.created_at.clone(),
+    });
     if !read.issue.state.eq_ignore_ascii_case("open") {
         line["outcome"] = "skipped".into();
         line["detail"] = CLOSED.into();
@@ -520,6 +707,7 @@ where
                                     .ok_or_else(|| {
                                         format!("package comment {} not found", binding.package_id)
                                     })?;
+                                stored.ensure(&issue).await?;
                                 let record = write::post_record(
                                     tracker,
                                     &issue,
@@ -532,6 +720,14 @@ where
                                     effects,
                                 )
                                 .await?;
+                                effects.fresh = Some(Fresh {
+                                    kind: binding.kind,
+                                    ruling: Ruling::Approved,
+                                    url: record.url.clone(),
+                                    time: record.created_at.clone(),
+                                    actor: sender.login.clone(),
+                                    package_url: binding.package_url.clone(),
+                                });
                                 let decided = Decided {
                                     kind: binding.kind,
                                     ruling: Ruling::Approved,
@@ -540,6 +736,7 @@ where
                                     approver: Some((sender.login.clone(), sender.at.clone())),
                                     record_url: record.url.clone(),
                                     decision: write::decision_of(&record.body),
+                                    delegated: false,
                                 };
                                 write::complete(
                                     tracker, settings, &issue, comments, &state, &decided, effects,
@@ -642,6 +839,7 @@ where
     for (at, judged) in judged_all.iter().enumerate() {
         let (ruling, binding, note) = match &judged.verdict {
             Verdict::Approve { binding, note } => (Ruling::Approved, binding, note),
+            Verdict::Changes { binding, note } => (Ruling::ChangesRequested, binding, note),
             Verdict::Reject { binding, note } => (Ruling::Rejected, binding, note),
             verdict => {
                 write::answer(tracker, &issue, judged.comment, verdict, effects).await?;
@@ -680,6 +878,7 @@ where
                 Checked::Failed(failed) => return Err(failed),
             }
         }
+        stored.ensure(&issue).await?;
         write::react(tracker, command.id, effects).await?;
         let record = write::post_record(
             tracker,
@@ -693,6 +892,14 @@ where
             effects,
         )
         .await?;
+        effects.fresh = Some(Fresh {
+            kind: binding.kind,
+            ruling,
+            url: command.url.clone(),
+            time: command.created_at.clone(),
+            actor: command.author.clone(),
+            package_url: binding.package_url.clone(),
+        });
         let decided = Decided {
             kind: binding.kind,
             ruling,
@@ -701,6 +908,7 @@ where
             approver: Some((command.author.clone(), command.created_at.clone())),
             decision: write::decision_of(&record.body),
             record_url: record.url,
+            delegated: false,
         };
         if write::in_window(&state, decided.kind, ruling) {
             write::complete(
@@ -734,6 +942,7 @@ fn judged_line(judged: &Judged) -> Value {
         "author": judged.author.0,
         "verdict": match &judged.verdict {
             Verdict::Approve { .. } => "approve",
+            Verdict::Changes { .. } => "changes",
             Verdict::Reject { .. } => "reject",
             Verdict::Refused(_) => "refused",
             Verdict::Help { .. } => "help",

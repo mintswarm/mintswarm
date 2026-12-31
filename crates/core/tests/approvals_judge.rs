@@ -206,6 +206,7 @@ impl Case {
 #[derive(Debug, PartialEq, Eq)]
 enum Class {
     Approve,
+    Changes,
     Reject,
     Check(u8),
     Help(Option<PackageKind>),
@@ -216,6 +217,7 @@ impl Class {
     fn of(verdict: &Verdict) -> Self {
         match verdict {
             Verdict::Approve { .. } => Class::Approve,
+            Verdict::Changes { .. } => Class::Changes,
             Verdict::Reject { .. } => Class::Reject,
             Verdict::Refused(refusal) => Class::Check(refusal.check()),
             Verdict::Help { context } => Class::Help(*context),
@@ -641,6 +643,43 @@ fn a_passing_reject_binds_the_package() {
         &judged[0].verdict,
         Verdict::Reject { binding, note } if binding.sha256 == SHA && note == "Not yet."
     ));
+}
+
+#[test]
+fn a_passing_changes_binds_the_package_with_its_note() {
+    let case = case(vec![
+        package(10, 0),
+        comment(11, OWNER, 5, "changes\nSplit the reader."),
+    ]);
+    assert_eq!(case.classes(), [(11, Class::Changes)]);
+    let judged = case.run().unwrap();
+    assert!(matches!(
+        &judged[0].verdict,
+        Verdict::Changes { binding, note } if binding.sha256 == SHA && note == "Split the reader."
+    ));
+}
+
+#[test]
+fn a_changes_by_someone_else_is_refused_as_a_reject_is() {
+    let case = case(vec![package(10, 0), comment(11, "mallory", 5, "changes")]);
+    assert_eq!(case.classes(), [(11, Class::Check(3))]);
+    assert_eq!(refusal_of(&case, 11), Refusal::NotOwner);
+    let own = [Login(BOT.to_owned())];
+    let comments = [package(10, 0), comment(11, "mallory", 5, "changes")];
+    assert!(needs_approver(&comments, &own));
+}
+
+#[test]
+fn a_changes_decides_the_package_and_needs_no_binding_list() {
+    let case = case(vec![
+        bot_comment(10, BOT, 0, &unlisted_body(PackageKind::Plan, SHA)),
+        comment(11, OWNER, 5, "changes"),
+        comment(12, OWNER, 6, "approve"),
+    ]);
+    assert_eq!(
+        case.classes(),
+        [(11, Class::Changes), (12, Class::Check(9))]
+    );
 }
 
 #[test]

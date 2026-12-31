@@ -2,14 +2,14 @@
 //!
 //! [`judge`] is pure: the caller reads the issue, its comments, its owner and that owner's
 //! role, its `msw-state` value and, when needed, that value's history, and passes them in
-//! [`Facts`]; nothing here reads or writes. Each `approve` or `reject` a person posted is judged by the nine ordered checks of
-//! §6.3, and the first that fails is its [`Refusal`]; one that passes every check is bound to
-//! the current approval package's kind, URL, comment id and sha256. A `reject` that names a
-//! target stage and passes all nine is refused by a tenth check, because the plane does not act
-//! on targets yet; it decides nothing. An `approve` that passes the first ten is refused by an
-//! eleventh check when the package has no binding list, or one that does not read
-//! ([`command::bindings`]), so the session posts a new package; a `reject` approves nothing and
-//! needs no list. A passing command's [`Binding`] carries the list's entries. A `help` or a near
+//! [`Facts`]; nothing here reads or writes. Each `approve`, `changes` or `reject` a person posted
+//! is judged by the nine ordered checks of §6.3, and the first that fails is its [`Refusal`]; one
+//! that passes every check is bound to the current approval package's kind, URL, comment id and
+//! sha256. A `reject` that names a target stage and passes all nine is refused by a tenth check,
+//! because the plane does not act on targets yet; it decides nothing. An `approve` that passes
+//! the first ten is refused by an eleventh check when the package has no binding list, or one
+//! that does not read ([`command::bindings`]), so the session posts a new package; a `changes` or
+//! a `reject` approves nothing and needs no list. A passing command's [`Binding`] carries the list's entries. A `help` or a near
 //! miss gets its answer's context, and a partial reading is answered only by its near miss, if it
 //! has one.
 //!
@@ -314,9 +314,11 @@ pub enum Verdict {
         /// The comment's other lines, as [`command::read`] gives them.
         note: String,
     },
+    /// A `changes` that passed every check: the note says what to change.
+    Changes { binding: Binding, note: String },
     /// A `reject` that passed every check.
     Reject { binding: Binding, note: String },
-    /// An `approve` or `reject` that failed a check.
+    /// An `approve`, `changes` or `reject` that failed a check.
     Refused(Refusal),
     /// A `help`: the package kind its answer lists the commands of, `None` when no approval
     /// is awaited.
@@ -340,7 +342,7 @@ pub struct Judged {
 
 /// A command needed the approver, but the caller passed [`Approver::NotRead`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("an approve or reject needs the issue's owner, which was not read")]
+#[error("an approve, changes or reject needs the issue's owner, which was not read")]
 pub struct ApproverNotRead;
 
 /// The value a set of `msw-state` options reads as: `none` for none, the one option, `plan
@@ -513,7 +515,7 @@ fn open_commands<'a>(comments: &'a [Comment], self_logins: &[Login]) -> Vec<Open
         .collect()
 }
 
-/// Whether any `approve` or `reject` by a person is still to answer: only then does
+/// Whether any `approve`, `changes` or `reject` by a person is still to answer: only then does
 /// [`judge`] need the owner and role, so the caller reads them only then.
 pub fn needs_approver(comments: &[Comment], self_logins: &[Login]) -> bool {
     open_commands(comments, self_logins)
@@ -521,8 +523,8 @@ pub fn needs_approver(comments: &[Comment], self_logins: &[Login]) -> bool {
         .any(|open| !open.bot && is_decision(&open.reading))
 }
 
-/// The distinct person authors, logins as given, of the `approve` and `reject` commands still
-/// to answer, in judging order: whose roles [`Approver::Unowned`] needs.
+/// The distinct person authors, logins as given, of the `approve`, `changes` and `reject`
+/// commands still to answer, in judging order: whose roles [`Approver::Unowned`] needs.
 pub fn deciders(comments: &[Comment], self_logins: &[Login]) -> Vec<Login> {
     let mut logins: Vec<Login> = Vec::new();
     for open in open_commands(comments, self_logins) {
@@ -533,9 +535,9 @@ pub fn deciders(comments: &[Comment], self_logins: &[Login]) -> Vec<Login> {
     logins
 }
 
-/// Whether an `approve` or `reject` that could decide is still to answer and was posted before
-/// `at`, the RFC 3339 strings compared: such a command, not a label set after it, decides the
-/// package. Only a person's command can decide: the owner's, compared ASCII
+/// Whether an `approve`, `changes` or `reject` that could decide is still to answer and was
+/// posted before `at`, the RFC 3339 strings compared: such a command, not a label set after it,
+/// decides the package. Only a person's command can decide: the owner's, compared ASCII
 /// case-insensitively, or, on an unowned issue, one by a person with write access; with no
 /// owner, none can.
 pub fn decision_before(
@@ -553,12 +555,12 @@ pub fn decision_before(
     })
 }
 
-/// Whether `reading` is an `approve` or a `reject`.
+/// Whether `reading` is an `approve`, a `changes` or a `reject`.
 fn is_decision(reading: &Reading) -> bool {
     matches!(
         reading,
         Reading::Command {
-            command: Command::Approve | Command::Reject,
+            command: Command::Approve | Command::Changes | Command::Reject,
             ..
         }
     )
@@ -587,8 +589,8 @@ fn action_of(kind: PackageKind) -> Action {
 /// Every command comment of the issue still to answer, judged in `(created_at, id)` order.
 ///
 /// A help or near miss from a bot gives no outcome, and so does a command judged again after
-/// the no-owner refusal that is refused again. Fails only when an `approve` or `reject` reaches
-/// check 3 while the approver is [`Approver::NotRead`].
+/// the no-owner refusal that is refused again. Fails only when an `approve`, `changes` or
+/// `reject` reaches check 3 while the approver is [`Approver::NotRead`].
 pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
     let package = latest_package(facts.comments, facts.self_logins);
     let awaiting = facts.state == AWAITING_APPROVAL;
@@ -646,6 +648,10 @@ pub fn judge(facts: &Facts<'_>) -> Result<Vec<Judged>, ApproverNotRead> {
                     (Ok(binding), None) if command == Command::Reject => {
                         taken = true;
                         Verdict::Reject { binding, note }
+                    }
+                    (Ok(binding), None) if command == Command::Changes => {
+                        taken = true;
+                        Verdict::Changes { binding, note }
                     }
                     (Ok(binding), None) => match listed {
                         Err(refusal) => Verdict::Refused(refusal),

@@ -354,7 +354,10 @@ fn a_changes_record_spells_its_ruling_once() {
             )),
             "{body}"
         );
-        assert!(body.contains("{\"ruling\":\"changes_requested\","), "{body}");
+        assert!(
+            body.contains("{\"ruling\":\"changes_requested\","),
+            "{body}"
+        );
         assert!(
             body.contains(&format!("**{} changes requested** by `zmij`", kind.label())),
             "{body}"
