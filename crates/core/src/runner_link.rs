@@ -21,7 +21,13 @@
 //!   budget is used up. Otherwise it takes up to `slots` of the jobs assigned to the runner, each
 //!   under a lease, and long-polls outside the lock, up to its claim wait, when there are none. A
 //!   notification on `msw_jobs`, which an assigner pass that assigns sends, wakes every waiting
-//!   claim; the poll is the fallback when one is lost.
+//!   claim; the poll is the fallback when one is lost. The take sets every stage and step job's
+//!   `sources` from the runner's project's resolved sources, given by
+//!   [`RunnerLink::with_sources`], over whatever its payload holds; a project resolved with no
+//!   sources gets an empty `SourceRefs`. A runner whose project's sources failed to resolve, or
+//!   are missing from the table, takes nothing: the claim reports
+//!   [`LinkReport::SourcesUnresolved`], waits out its claim wait and answers
+//!   [`ClaimAnswer::NoWork`].
 //! - **Heartbeat** renews every held attempt with [`JobQueue::renew`], then writes presence. No
 //!   presence field can stop the renewal: an unreadable `throttled_until` is stored as throttled
 //!   and listed, and a failed presence write is reported in the answer.
@@ -42,7 +48,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use mintswarm_domain::hosting::GitHost;
-use mintswarm_domain::ids::{AttemptId, DirectiveId, Fence, JobId, LeaseEpoch, RunnerId};
+use mintswarm_domain::ids::{
+    AttemptId, DirectiveId, Fence, JobId, LeaseEpoch, ProjectId, RunnerId,
+};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_proto::job::assignment::work_from_payload;
 use mintswarm_proto::job::queue::{Fenced, Holder, JobQueue, RetrySettings, TakeFilter, Taken};
@@ -51,7 +59,7 @@ use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::assignment::Work;
 use mintswarm_proto::runner::v1::{
     Assignment, AttemptOutcomeKind, DirectiveReceipt, Heartbeat, Hello, Lease, RunnerMode,
-    RunnerState,
+    RunnerState, SourceRefs,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -68,6 +76,7 @@ use crate::queue::{
     capabilities_json,
 };
 use crate::registry::{PgRegistry, RegistryError, RunnerRegistration};
+use crate::tracker::sources::ResolvedProjectSources;
 
 mod directive_feed;
 #[cfg(all(test, feature = "pg-tests"))]
@@ -267,6 +276,17 @@ pub enum LinkReport<'a> {
         /// Why.
         error: String,
     },
+    /// The runner's project has no resolved sources, so its claim took nothing and answered
+    /// `NoWork` after its claim wait.
+    SourcesUnresolved {
+        /// The runner.
+        runner: &'a RunnerId,
+        /// Its project.
+        project: &'a ProjectId,
+        /// Why the project's sources could not be resolved; `None` when the link was given
+        /// nothing for the project.
+        error: Option<&'a str>,
+    },
     /// Failing an undecodable job's attempt failed.
     FailFailed {
         /// The job.
@@ -286,6 +306,7 @@ pub struct RunnerLink {
     instance: String,
     settings: LinkSettings,
     retries: RetrySettings,
+    sources: ResolvedProjectSources,
     wake: Arc<Notify>,
     directive_wake: Arc<Notify>,
     report: Arc<dyn Fn(&LinkReport<'_>) + Send + Sync>,
@@ -368,6 +389,7 @@ impl RunnerLink {
             instance: instance.into(),
             settings,
             retries,
+            sources: ResolvedProjectSources::new(),
             wake,
             directive_wake,
             report,
@@ -379,6 +401,13 @@ impl RunnerLink {
     /// `github.com`.
     pub fn with_git_host(mut self, git: GitHost) -> Self {
         self.registry = self.registry.with_git_host(git);
+        self
+    }
+
+    /// This link, filling each stage and step job it hands out with its runner's project's
+    /// resolved `sources`. A link not given a project's sources takes nothing for its runners.
+    pub fn with_sources(mut self, sources: ResolvedProjectSources) -> Self {
+        self.sources = sources;
         self
     }
 
@@ -609,7 +638,9 @@ impl RunnerLink {
     /// the claim wait outside the lock when there are none.
     /// [`RunnerLinkError::UnknownRunner`] or [`RunnerLinkError::Revoked`] with nothing taken:
     /// each take locks the runner's row `FOR SHARE`, so a revocation committed while the claim
-    /// waits is seen too.
+    /// waits is seen too. Every job taken carries the runner's project's resolved sources. A
+    /// runner whose project's sources failed to resolve, or are missing from the table, takes
+    /// nothing, and the claim answers `NoWork` after its claim wait.
     pub async fn claim(
         &self,
         runner: &RunnerId,
@@ -618,7 +649,7 @@ impl RunnerLink {
         if slots == 0 {
             return Err(RunnerLinkError::NoSlots);
         }
-        self.admitted(runner).await?;
+        let registration = self.admitted(runner).await?;
         let presence = self
             .queue
             .runner_presence(runner)
@@ -635,11 +666,24 @@ impl RunnerLink {
         if let Some(refusal) = refusal {
             return Ok(ClaimAnswer::Refused(refusal));
         }
+        let sources = match self.sources.get(&registration.project) {
+            Some(Ok(resolved)) => SourceRefs::from(resolved.refs()),
+            unresolved => {
+                (self.report)(&LinkReport::SourcesUnresolved {
+                    runner,
+                    project: &registration.project,
+                    error: unresolved.and_then(|entry| entry.as_ref().err().map(String::as_str)),
+                });
+                tokio::time::sleep(self.settings.claim_wait).await;
+                self.admitted(runner).await?;
+                return Ok(ClaimAnswer::NoWork);
+            }
+        };
         let deadline = Instant::now() + self.settings.claim_wait;
         loop {
             let mut woken = pin!(self.wake.notified());
             woken.as_mut().enable();
-            let assignments = self.take(runner, slots).await?;
+            let assignments = self.take(runner, slots, &sources).await?;
             if !assignments.is_empty() {
                 return Ok(ClaimAnswer::Assignments(assignments));
             }
@@ -655,13 +699,15 @@ impl RunnerLink {
         }
     }
 
-    /// One take of up to `slots` of `runner`'s assigned jobs, mapped to assignments; a job whose
-    /// payload gives no work fails its attempt and is left out. [`RunnerLinkError::Revoked`],
-    /// with nothing taken, for a revoked runner.
+    /// One take of up to `slots` of `runner`'s assigned jobs, mapped to assignments, each stage
+    /// and step job carrying `sources` over whatever its payload holds; a job whose payload gives
+    /// no work fails its attempt and is left out. [`RunnerLinkError::Revoked`], with nothing
+    /// taken, for a revoked runner.
     async fn take(
         &self,
         runner: &RunnerId,
         slots: u32,
+        sources: &SourceRefs,
     ) -> Result<Vec<Assignment>, RunnerLinkError> {
         let filter = TakeFilter {
             executor: Executor::Runner,
@@ -683,6 +729,7 @@ impl RunnerLink {
                         Ok(Some((sha256, rules))) => {
                             stage.policy_sha256 = sha256;
                             stage.item_rules = rules;
+                            stage.sources = Some(sources.clone());
                             Ok(Work::Stage(stage))
                         }
                         Err(error) => {
@@ -701,6 +748,10 @@ impl RunnerLink {
                             continue;
                         }
                     }
+                }
+                Ok(Work::Step(mut step)) => {
+                    step.sources = Some(sources.clone());
+                    Ok(Work::Step(step))
                 }
                 other => other,
             };

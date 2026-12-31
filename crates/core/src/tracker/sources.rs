@@ -11,17 +11,21 @@
 //!   [`GitHubReads::fork_parent_permissions`], `metadata: read`, minted for each code repository.
 //! - [`ResolvedSources`] is the result, built only by [`resolve`] and, for tests, by
 //!   [`ResolvedSources::fixture`] behind `test-fixtures`; the registry's builders
-//!   ([`handles`](super::handles)) are the only takers.
+//!   ([`handles`](super::handles)) and the runner link
+//!   ([`RunnerLink`](crate::runner_link::RunnerLink)) are the only takers.
+//! - [`ResolvedProjectSources`] is each project's resolution, as serve keeps it.
 //! - [`LandingRefs`] is a write-capable client's own repository with the resolved sources: every
 //!   text the client writes goes through [`LandingRefs::text`], [`neutralise`] for its surface.
 //!
 //! The result is recomputed: serve resolves once per project at start, and each keeper command
 //! once per run. Nothing is kept in local files.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
 use mintswarm_domain::hosting::Host;
+use mintswarm_domain::ids::ProjectId;
 use mintswarm_domain::project::{
     CodeRepository, ProjectDraft, ProjectRecord, Tracker, TrackerRole,
 };
@@ -278,6 +282,10 @@ impl ResolvedSources {
         }
     }
 }
+
+/// Each project's sources, as `serve` resolved them at start: the resolved sources, or why they
+/// could not be resolved.
+pub type ResolvedProjectSources = HashMap<ProjectId, Result<ResolvedSources, String>>;
 
 /// The sources `record` names, each with the code repositories whose GitHub parent, read through
 /// `parents`, is that source, compared ASCII case-insensitively; a code repository forked from

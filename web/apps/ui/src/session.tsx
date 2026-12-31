@@ -1,4 +1,5 @@
 import {
+  type AdminWindowJson,
   type AuthClient,
   type ClientOptions,
   createAuthClient,
@@ -18,6 +19,7 @@ import {
   useState,
 } from "react";
 import { AvailabilityProvider } from "./availability";
+import { ConfirmContext, confirmer, Time } from "./confirm";
 import { LinkEntry, linkProvider, linkStarter, LinkStartContext } from "./link";
 import { assignLocation, DeviceLoginPage, LoginPage, type Navigate } from "./login";
 import { returnTo } from "./return-to";
@@ -46,6 +48,11 @@ interface Entry {
 export interface SessionContextValue {
   /** Passes an error a call met; an UNAUTHENTICATED one sends the user to the login page. */
   readonly report: (error: unknown) => void;
+  /**
+   * The signed-in session, replaced each time it is read again; `undefined` without a sign-in,
+   * as in the read-only view.
+   */
+  readonly session?: SessionJson | undefined;
 }
 
 const SessionContext = createContext<SessionContextValue>({ report: () => undefined });
@@ -53,6 +60,20 @@ const SessionContext = createContext<SessionContextValue>({ report: () => undefi
 /** The gate's context: children report the errors their calls meet through it. */
 export function useSession(): SessionContextValue {
   return useContext(SessionContext);
+}
+
+/** Whether the admin window is open and, when it is, the time it closes. */
+function AdminWindowStatus({ adminWindow }: { readonly adminWindow: AdminWindowJson | undefined }) {
+  if (adminWindow?.open !== true) {
+    return <p>Admin window closed.</p>;
+  }
+  return adminWindow.closesAt === undefined ? (
+    <p>Admin window open.</p>
+  ) : (
+    <p>
+      Admin window open until <Time value={adminWindow.closesAt} />.
+    </p>
+  );
 }
 
 /** The message of `error`. */
@@ -157,9 +178,10 @@ export interface SessionGateProps {
  * Gates the UI on the caller's session. It asks `GetSession` first; without a session it polls
  * the web device fallback once, then shows the login page, or opens the read-only view when the
  * plane serves no login provider. A signed-in person without an active GitHub link gets the
- * read-only notice, and an interactive session also the 'Link GitHub' entry. A child reporting an
- * UNAUTHENTICATED error sends the user to the login page. Children are inside an
- * {@link AvailabilityProvider}; its `link_changed` reads the link again.
+ * read-only notice, and an interactive session also the 'Link GitHub' entry. The signed-in header
+ * shows the session's admin window, and children get the {@link ConfirmContext} that opens it.
+ * A child reporting an UNAUTHENTICATED error sends the user to the login page. Children are inside
+ * an {@link AvailabilityProvider}; its `link_changed` reads the link again.
  */
 export function SessionGate({ options, navigate, children }: SessionGateProps) {
   const auth = useMemo(() => createAuthClient(options), [options]);
@@ -208,6 +230,31 @@ export function SessionGate({ options, navigate, children }: SessionGateProps) {
     [auth, linkTarget, navigate],
   );
   const session = signedIn?.session;
+  const signedInContext = useMemo<SessionContextValue>(
+    () => ({ report: context.report, session }),
+    [context, session],
+  );
+  const recheck = useCallback(() => {
+    auth.getSession().then(
+      (response) => {
+        const reread = response.session ?? {};
+        setState((current) =>
+          current.kind === "signed_in" ? { ...current, session: reread } : current,
+        );
+      },
+      (error: unknown) => {
+        context.report(error);
+      },
+    );
+  }, [auth, context]);
+  const providerId = signedIn === undefined ? undefined : (session?.provider ?? "");
+  const confirm = useMemo(
+    () =>
+      providerId === undefined
+        ? undefined
+        : confirmer(auth, providerId, navigate ?? assignLocation, recheck, context.report),
+    [auth, providerId, navigate, recheck, context],
+  );
   const onLinkChanged = useCallback(() => {
     if (session === undefined) {
       return;
@@ -268,29 +315,32 @@ export function SessionGate({ options, navigate, children }: SessionGateProps) {
     case "signed_in": {
       const linked = state.link?.state === "LINK_STATE_ACTIVE" ? state.link.login : undefined;
       return (
-        <SessionContext.Provider value={context}>
+        <SessionContext.Provider value={signedInContext}>
           <LinkStartContext.Provider value={linkStart}>
-            <header>
-              {linked === undefined ? (
-                <>
-                  <p>Signed in with {state.session.provider}.</p>
-                  <p role="status">Without a GitHub link the interface is read-only.</p>
-                  <LinkEntry />
-                </>
-              ) : (
-                <p>Signed in as {linked} on GitHub.</p>
-              )}
-              <button type="button" onClick={logout}>
-                Log out
-              </button>
-            </header>
-            <AvailabilityProvider
-              options={options}
-              report={context.report}
-              onLinkChanged={onLinkChanged}
-            >
-              {children}
-            </AvailabilityProvider>
+            <ConfirmContext.Provider value={confirm}>
+              <header>
+                {linked === undefined ? (
+                  <>
+                    <p>Signed in with {state.session.provider}.</p>
+                    <p role="status">Without a GitHub link the interface is read-only.</p>
+                    <LinkEntry />
+                  </>
+                ) : (
+                  <p>Signed in as {linked} on GitHub.</p>
+                )}
+                <AdminWindowStatus adminWindow={state.session.adminWindow} />
+                <button type="button" onClick={logout}>
+                  Log out
+                </button>
+              </header>
+              <AvailabilityProvider
+                options={options}
+                report={context.report}
+                onLinkChanged={onLinkChanged}
+              >
+                {children}
+              </AvailabilityProvider>
+            </ConfirmContext.Provider>
           </LinkStartContext.Provider>
         </SessionContext.Provider>
       );

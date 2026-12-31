@@ -24,6 +24,7 @@ use mintswarm_core::runs::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::policy::{pin_policy, policy};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::ids::{
@@ -182,6 +183,11 @@ async fn setup() -> Plane {
         },
         RetrySettings::default(),
         |_: &mintswarm_core::runner_link::LinkReport<'_>| {},
+    )
+    .with_sources(
+        [(ProjectId(PROJECT.into()), Ok(ResolvedSources::default()))]
+            .into_iter()
+            .collect(),
     );
     let blobs = PgBlobs::new(pool);
     Plane {

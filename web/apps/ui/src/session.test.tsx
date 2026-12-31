@@ -2,6 +2,7 @@ import { ControlApiError, CSRF_HEADER, WatchStreamError } from "@mintswarm/api";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { useAvailability } from "./availability";
+import { useConfirm } from "./confirm";
 import { SessionGate, useSession } from "./session";
 
 type Reply = readonly [number, unknown];
@@ -298,4 +299,93 @@ test("a child's link_changed event reads the link again", async () => {
   await waitFor(() => {
     expect(routesOf(requests).filter((route) => route === "GET /v1/auth/link")).toHaveLength(2);
   });
+});
+
+const CLOSES_AT = "2026-12-31T12:30:00Z";
+
+test("an open admin window shows the time it closes, from GetSession", async () => {
+  const { fetch } = stubFetch({
+    "GET /v1/auth/session": [
+      [
+        200,
+        {
+          session: {
+            id: "s",
+            provider: "github",
+            interactive: true,
+            adminWindow: { open: true, purpose: "ACTION_KIND_ACCEPT_OWNERS", closesAt: CLOSES_AT },
+          },
+        },
+      ],
+    ],
+    "GET /v1/auth/link": [LINKED],
+  });
+
+  render(<SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()} />);
+
+  const open = await screen.findByText(/^Admin window open until/);
+  expect(open.querySelector("time")?.getAttribute("dateTime")).toBe(CLOSES_AT);
+});
+
+test.each([
+  ["a closed window", { open: false }],
+  ["an absent window", undefined],
+])("%s shows the admin window closed", async (_, adminWindow) => {
+  const { fetch } = stubFetch({
+    "GET /v1/auth/session": [
+      [200, { session: { id: "s", provider: "github", interactive: true, adminWindow } }],
+    ],
+    "GET /v1/auth/link": [LINKED],
+  });
+
+  render(<SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()} />);
+
+  expect(await screen.findByText("Admin window closed.")).toBeDefined();
+});
+
+/** A child that rereads the session through the confirm context when its button is clicked. */
+function Rechecker() {
+  const confirm = useConfirm();
+  return (
+    <button type="button" onClick={confirm?.recheck}>
+      Recheck
+    </button>
+  );
+}
+
+test("a recheck that reads an open window turns the header to open", async () => {
+  const { fetch, requests } = stubFetch({
+    "GET /v1/auth/session": [
+      [200, { session: { id: "s", provider: "github", interactive: true } }],
+      [
+        200,
+        {
+          session: {
+            id: "s",
+            provider: "github",
+            interactive: true,
+            adminWindow: { open: true, closesAt: CLOSES_AT },
+          },
+        },
+      ],
+    ],
+    "GET /v1/auth/link": [LINKED],
+  });
+
+  render(
+    <SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()}>
+      <Rechecker />
+    </SessionGate>,
+  );
+  expect(await screen.findByText("Admin window closed.")).toBeDefined();
+  fireEvent.click(screen.getByRole("button", { name: "Recheck" }));
+
+  const open = await screen.findByText(/^Admin window open until/);
+  expect(open.querySelector("time")?.getAttribute("dateTime")).toBe(CLOSES_AT);
+  expect(screen.getByText("Signed in as octocat on GitHub.")).toBeDefined();
+  expect(routesOf(requests)).toEqual([
+    "GET /v1/auth/session",
+    "GET /v1/auth/link",
+    "GET /v1/auth/session",
+  ]);
 });

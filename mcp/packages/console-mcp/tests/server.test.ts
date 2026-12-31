@@ -36,6 +36,9 @@ import { findTool } from "../src/tools.js";
 import { FakeObserve, planeError } from "./fake-observe.js";
 import { fileStore, LIMITS, ManualScheduler, temporaryRoot, warnLine } from "./harness.js";
 
+/** The administration tools, listed after login and link in this order. */
+const AUTH_TOOL_NAMES = ["fresh_sign_in", "session", "accepted_state", "accept_owners"];
+
 /** The directive tools, served beside the observe tools. */
 const DIRECTIVE_TOOL_NAMES = ["directive_acknowledge", "directive_list", "directive_release"];
 
@@ -319,12 +322,13 @@ describe("the console MCP against a scripted ObserveService", () => {
     fake.reset();
   });
 
-  it("lists the login, link, observe, directive and ticket tools, each with an object input schema", async () => {
+  it("lists the login, link, administration, observe, directive and ticket tools, each with an object input schema", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name).sort()).toEqual(
       [
         "login",
         "link",
+        ...AUTH_TOOL_NAMES,
         ...Object.keys(CASES),
         "tail_events",
         "get_event",
@@ -336,7 +340,7 @@ describe("the console MCP against a scripted ObserveService", () => {
       expect(tool.inputSchema.type).toBe("object");
       expect(tool.inputSchema["additionalProperties"]).toBe(false);
       expect(tool.description).toMatch(
-        tool.name === "login" || tool.name === "link"
+        tool.name === "login" || tool.name === "link" || AUTH_TOOL_NAMES.includes(tool.name)
           ? /AuthService\./
           : DIRECTIVE_TOOL_NAMES.includes(tool.name)
             ? /(Observe|Control)Service\./
@@ -349,7 +353,11 @@ describe("the console MCP against a scripted ObserveService", () => {
     expect(login?.description).toMatch(/relay all three to the person word for word/);
     expect(login?.description).toMatch(/check that the description names their own client/);
     expect(login?.description).toMatch(/replaces the current session token/);
-    expect(tools.map((tool) => tool.name).slice(0, 2)).toEqual(["login", "link"]);
+    expect(tools.map((tool) => tool.name).slice(0, 6)).toEqual([
+      "login",
+      "link",
+      ...AUTH_TOOL_NAMES,
+    ]);
     const link = tools.find((tool) => tool.name === "link");
     expect(link?.description).toMatch(/relay both to the person word for word/);
     expect(link?.inputSchema).toEqual({

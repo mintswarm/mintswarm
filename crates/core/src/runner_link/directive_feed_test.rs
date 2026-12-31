@@ -30,6 +30,7 @@ use crate::queue::{PgJobQueue, PgJobQueueError, RunnerDirectiveDelivery, RunnerR
 use crate::registry::PgRegistry;
 use crate::testing::pg::{self, TestDatabase};
 use crate::testing::registry::register_runner;
+use crate::tracker::sources::ResolvedSources;
 
 const PROJECT: &str = "p";
 const RUNNER: &str = "r";
@@ -99,6 +100,11 @@ fn link_with(
         },
         RetrySettings::default(),
         report,
+    )
+    .with_sources(
+        [(ProjectId(PROJECT.into()), Ok(ResolvedSources::default()))]
+            .into_iter()
+            .collect(),
     )
 }
 

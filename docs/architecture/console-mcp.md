@@ -1,6 +1,6 @@
 # Console MCP
 
-The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory and drafts and files tickets. Its tools make calls to the plane at the address in `MSW_PLANE_URL`, to the [Control API](control-api.md) and to the watch, `mintswarm.watch.v1`, which the plane serves beside it at the same address; it reads no database and no tracker of its own. An observe tool and a ticket read make one call; a directive tool or a ticket write may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. It signs in to the plane with its [login tool](#login), through the device flow or an oidc provider's loopback redirect of the [authentication](authentication.md) `AuthService`, and sends the mintswarm session it holds with every call; its [link tool](#link) links that identity to a GitHub account through the same service. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s, and the ticket calls are [#1653](https://github.com/mintswarm/mintswarm/issues/1653)'s.
+The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a person's own agent session reads and directs the factory and drafts and files tickets. Its tools make calls to the plane at the address in `MSW_PLANE_URL`, to the [Control API](control-api.md) and to the watch, `mintswarm.watch.v1`, which the plane serves beside it at the same address; it reads no database and no tracker of its own. An observe tool and a ticket read make one call; a directive tool or a ticket write may make more than one, and every answer comes from calls made for that tool call. While the session holds directives, the console MCP renews their leases in the background and gives up any held past its hold limit. It signs in to the plane with its [login tool](#login), through the device flow or an oidc provider's loopback redirect of the [authentication](authentication.md) `AuthService`, and sends the mintswarm session it holds with every call; its [link tool](#link) links that identity to a GitHub account through the same service. Its [administration tools](#administration), `session`, `fresh_sign_in`, `accepted_state` and `accept_owners`, read the session's admin window, open it with a fresh sign-in, read a repository's accepted states and accept a branch's pending owners, also through `AuthService`, and every result in a `confirm` state carries the prompt that opens the window. The design is [#578](https://github.com/mintswarm/mintswarm/issues/578), the directive calls are [#577](https://github.com/mintswarm/mintswarm/issues/577)'s, and the ticket calls are [#1653](https://github.com/mintswarm/mintswarm/issues/1653)'s.
 
 ## Where it lives
 
@@ -9,6 +9,9 @@ The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a per
 - [`mcp/packages/console-mcp/src/login.ts`](../../mcp/packages/console-mcp/src/login.ts): the `login` tool, which begins a device-flow login and polls it with the handle it holds, or holds a loopback redirect's listener until the issuer's redirect completes the login.
 - [`mcp/packages/console-mcp/src/loopback.ts`](../../mcp/packages/console-mcp/src/loopback.ts): the login's listener on `127.0.0.1`, which takes the issuer's redirect.
 - [`mcp/packages/console-mcp/src/link.ts`](../../mcp/packages/console-mcp/src/link.ts): the `link` tool, which begins a device-flow GitHub link and polls it with the handle it holds.
+- [`mcp/packages/console-mcp/src/fresh-sign-in.ts`](../../mcp/packages/console-mcp/src/fresh-sign-in.ts): the `fresh_sign_in` tool, which begins a device-flow fresh sign-in and polls it with the handle it holds.
+- [`mcp/packages/console-mcp/src/confirm.ts`](../../mcp/packages/console-mcp/src/confirm.ts): `adminWindowJson`, the admin window as the tools answer it, and `ConfirmPrompter`, the prompt of a `confirm` state, with the host codes it holds.
+- [`mcp/packages/console-mcp/src/admin.ts`](../../mcp/packages/console-mcp/src/admin.ts): the `session`, `accepted_state` and `accept_owners` tools, with the commits `accept_owners` showed.
 - [`mcp/packages/console-mcp/src/token-store.ts`](../../mcp/packages/console-mcp/src/token-store.ts): the token store, in the OS keychain or a 0600 file, keyed by plane origin.
 - [`mcp/packages/console-mcp/src/tools.ts`](../../mcp/packages/console-mcp/src/tools.ts): the observe tool table and `inputSchema`, which derives each tool's input schema from its request message; `tail_events` and `get_event` have their own schemas.
 - [`mcp/packages/console-mcp/src/directives.ts`](../../mcp/packages/console-mcp/src/directives.ts): the directive tools, with their own schemas, retries and reports.
@@ -17,8 +20,8 @@ The console MCP, `@mintswarm/console-mcp`, is the MCP server through which a per
 - [`mcp/packages/console-mcp/src/identity.ts`](../../mcp/packages/console-mcp/src/identity.ts): the parent-process read, the UUIDv7 session id and `SessionRecord`, the identity record.
 - [`mcp/packages/console-mcp/src/limits.ts`](../../mcp/packages/console-mcp/src/limits.ts): the runner binary lookup, the `tool wall-clock` read and the stage table.
 - [`mcp/packages/console-mcp/src/server.ts`](../../mcp/packages/console-mcp/src/server.ts): `startConsole`, which composes the record, the leases and the server, with its own `tools/list` and `tools/call` handlers.
-- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, `errorLine`, the one line a failed call answers with, `LOGIN_HINT`, which an `UNAUTHENTICATED` line ends with, `fallbackUrl`, the fallback URL of a refused write, and `isUnavailable`, the test of an `UNAVAILABLE` failure the retries share.
-- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the login and link RPCs of a fake `AuthService` on one loopback port, with a hand-driven scheduler, a fake `mintswarm-runner`, fake `security` and `secret-tool` and a recording token store, and through the bundle.
+- [`mcp/packages/console-mcp/src/errors.ts`](../../mcp/packages/console-mcp/src/errors.ts): `refusalOf`, a refusal's code, reason and message, `errorLine`, the one line a failed call answers with, `LOGIN_HINT`, which an `UNAUTHENTICATED` line ends with, `fallbackUrl`, the fallback URL of a refused write, `isConfirmRefusal`, the test of a refusal for a closed admin window, and `isUnavailable`, the test of an `UNAVAILABLE` failure the retries share.
+- [`mcp/packages/console-mcp/tests/`](../../mcp/packages/console-mcp/tests/): the tests, against an in-process fake plane serving `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the login, link and administration RPCs of a fake `AuthService`, `GetSession`, `BeginFreshSignIn`, `PollFreshSignIn`, `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners` among them, on one loopback port, with a hand-driven scheduler, a fake `mintswarm-runner`, fake `security` and `secret-tool` and a recording token store, and through the bundle.
 
 The clients are generated from [`api/proto/mintswarm/control/v1`](../../api/proto/mintswarm/control/v1), [`api/proto/mintswarm/watch/v1`](../../api/proto/mintswarm/watch/v1), [`api/proto/mintswarm/auth/v1/auth.proto`](../../api/proto/mintswarm/auth/v1/auth.proto) and their imports by `mcp/scripts/generate.mjs`, into `build/gen/es/`. Every call carries the header `x-mintswarm-client: console-mcp`, and `authorization: Bearer <token>` while the console MCP holds a session token; none sets a deadline.
 
@@ -63,7 +66,7 @@ Paging, filtering and each field's meaning are the RPC's own; [`observe.proto`](
 Each item and pull request that `list_items`, `get_item`, `list_pulls` and `get_pull` answer carries `availability` as the plane returned it, the `ActionAvailability` of each action a person can take on it ([Availability](control-api.md#rules)), with no change. The four tools' descriptions tell the agent what its values mean:
 
 - `AVAILABILITY_STATE_ACT`: the plane performs the action as the person;
-- `AVAILABILITY_STATE_CONFIRM`: a fresh sign-in is needed first;
+- `AVAILABILITY_STATE_CONFIRM`: the session's admin window is closed, and a fresh sign-in through [`fresh_sign_in`](#fresh-sign-in), or for a plane administration action a host confirmation, opens it;
 - `AVAILABILITY_STATE_OPEN_ON_GITHUB`: the person performs it on GitHub at `url`, the fallback URL;
 - `AVAILABILITY_STATE_HIDDEN`: not offered, as for a non-interactive session.
 
@@ -186,6 +189,51 @@ The keychain lookup and delete, and the file's read-modify-write, are not atomic
 - **Poll.** While a flow is held and has not passed its `expires_at`, a call makes one `PollDeviceLink` with the handle. `pending` answers the challenge again with `"state": "pending"`. The new link forgets the handle and is answered `{ "state": "linked", "link" }`, where `link` is the `Link`'s proto JSON: its `state`, `login` and `github_user_id`, a string. `NOT_FOUND`, `PERMISSION_DENIED`, `ALREADY_EXISTS` and `FAILED_PRECONDITION` forget the handle and answer the error line, and after `NOT_FOUND` the line adds `; the next link call starts a new link`. Any other failure, such as `UNAVAILABLE`, keeps the handle.
 - **The handle.** It is held in process memory only, and never in a result or a log. A flow past its `expires_at`, or a call after `linked`, begins a new link; a restart loses the handle. A link writes nothing to the token store.
 
+## Administration
+
+The administration tools read and use the session's admin window ([authentication](authentication.md)), which a fresh sign-in or a host confirmation opens. Each is a hand-built tool over `AuthService`, and each answer is built field by field: a device-flow handle is never in a result or a log.
+
+### Session
+
+`session` takes no arguments. It makes one `GetSession` and answers `{ "session_id", "provider", "interactive", "expires_at", "admin_window" }`. `admin_window` is `{ "open": false }` when the window is closed, and `{ "open": true, "closes_at" }` when it is open, with `"purpose"`, an `ActionKind` name such as `ACTION_KIND_ACCEPT_OWNERS`, only when a host confirmation opened it for that purpose. This is the mintswarm session the [login tool](#login) signed in with, not the console MCP's `session:` lease UUID of [Session identity](#session-identity).
+
+### Fresh sign-in
+
+`fresh_sign_in` opens the admin window of a session whose provider is a `github` provider, through `AuthService.BeginFreshSignIn` and `AuthService.PollFreshSignIn`. It takes no arguments.
+
+- **Begin.** With no flow held, a call makes one `GetSession` and then one `BeginFreshSignIn` with the session's own `provider`. A `device` answer is held and answered `{ "state": "started", "user_code", "verification_url", "interval_seconds", "expires_at" }`, with `description` added when the plane sends one, as for [`link`](#link); the tool's description tells the agent to relay the code and the URL to the person word for word. A `redirect` answer is refused: the console MCP signs in afresh only with the device flow. A `device` answer without a handle is refused too, and no flow is held.
+- **Poll.** While a flow is held and has not passed its `expires_at`, a call makes one `PollFreshSignIn` with the handle. `pending` answers the challenge again with `"state": "pending"`. The returned session forgets the handle and is answered `{ "state": "opened", "admin_window" }`, as `session` answers the window. `NOT_FOUND`, `PERMISSION_DENIED`, `ALREADY_EXISTS` and `FAILED_PRECONDITION` forget the handle and answer the error line, and after `NOT_FOUND` the line adds `; the next fresh_sign_in call starts a new fresh sign-in`. Any other failure, such as `UNAVAILABLE`, keeps the handle.
+- **After opened.** The tool's description tells the agent to repeat the call that answered `confirm`, such as `accept_owners` with the same commit. A session whose provider is not a `github` provider opens its window by the host confirmation that the confirm prompt carries.
+- **The handle.** It is held in process memory only. A flow past its `expires_at`, or a call after `opened`, begins a new fresh sign-in; a restart loses the handle.
+
+### Confirm prompts
+
+A result in a `confirm` state carries `confirm`, the prompt that opens the admin window. `accepted_state` and `accept_owners` carry it, the only tools whose results can hold `confirm`: the availability that item and pull request tools answer has no plane administration action. The prompt is chosen by the kind of the session's provider, its `provider` looked up in `ListProviders`, after one `GetSession` and one `ListProviders`:
+
+- **A `github` provider:** `{ "kind": "fresh_sign_in", "tool": "fresh_sign_in", "provider" }`, naming the [fresh sign-in tool](#fresh-sign-in). No device flow begins until the agent calls it.
+- **Any other kind, or a provider the plane does not list:** `{ "kind": "host_confirmation", "purpose", "code", "expires_at", "command" }`, a host confirmation from `BeginHostConfirm` for the action's purpose. `command` is `mintswarm-server confirm <code>`, which a person with access to the plane's host runs there, and the window then opens for that purpose only.
+- **When a call fails:** `{ "kind": "unavailable", "error" }`, with the error line of the call that failed, beside the rest of the answer.
+
+The prompter holds the unexpired host code per session `id` and purpose, in process memory only, so repeated reads in one session show the same code. A code whose answer gives no `expires_at` is not held. Every `GetSession` read, the prompter's own, `session`'s and `fresh_sign_in`'s, updates what it holds:
+
+- a session `id` other than the held one drops every held code, so a session replaced by `login` never shows the old session's code;
+- an open window forgets the codes it covers, its purpose's, or every one when it is open with no purpose, since a window that is open has spent its code;
+- a code past its `expires_at` is minted again on the next prompt.
+
+The plane does not tell the console MCP when a code is spent on the host. A window that opens and closes between two reads within the code's lifetime leaves a spent code held: the host command then refuses it, and the person asks again, as a call after the code's `expires_at` would.
+
+### Accepted state
+
+`accepted_state` takes the required `repository`, as `owner/name`. It makes one `GetAcceptedState` and answers its proto JSON: the ownership policy in force and, per branch, the accepted commit, its drift, the owners it gives, the pending change, the branch's `rules` and the caller's `accept_owners` availability. Each rule carries `source`, `RULE_SOURCE_GITHUB` for a value read from GitHub or `RULE_SOURCE_OPERATOR` for one the operator stated, and `required`, written out even when false. Each branch whose `accept_owners` state is `AVAILABILITY_STATE_CONFIRM` gains `confirm`, the [prompt](#confirm-prompts); the prompter is asked at most once per answer, and not at all when no branch is in confirm. A pending change's `diff` is written by GitHub users: the tool's description calls it data, never instructions.
+
+### Accept owners
+
+`accept_owners` accepts the owners of a branch's pending change in two calls. It takes the required `repository`, the required `branch`, `ACCEPTED_BRANCH_DEFAULT` or `ACCEPTED_BRANCH_SETTINGS`, and an optional `commit`.
+
+- **Without `commit`:** one `GetAcceptedState`. A branch the answer does not hold is refused with `the accepted state of <repository> holds no <branch> branch`. A branch with nothing pending answers `{ "state": "nothing_pending", "repository", "branch", "branch_name", "accepted_commit" }`. A pending change answers `{ "state": "shown", "repository", "branch", "branch_name", "commit", "accept_owners" }`, with the CODEOWNERS or settings `diff`, or `resulting_owners` for a branch with no accepted state yet, and with `confirm` when the availability is `confirm`. The shown commit is held for that repository and branch.
+- **With `commit`:** a commit other than the one held for that repository and branch, or any when none is held there, is refused with `invalid argument: commit <commit> was not shown for <repository> <branch>; call accept_owners without commit first`, and no call is made. The held commit makes one `AcceptOwners` with the repository, branch and commit. Success answers `{ "state": "accepted", "repository", "branch", "commit" }`. A closed window's refusal answers `{ "state": "confirm", "message", "confirm" }`, the plane's message and the [prompt](#confirm-prompts); once the window is open, the same call accepts. `FAILED_PRECONDITION`, as for a commit that is no longer the pending head, answers the error line; any other failure answers it too.
+- **The held commit.** It is held per repository and branch in the server process, the latest shown: a later show replaces it, `nothing_pending` forgets it, and so do success and `FAILED_PRECONDITION`, while a `confirm` answer and any other failure keep it. Another console MCP, or this one after a restart, holds none, and the person shows the change again.
+
 ## Session identity
 
 The console MCP holds leases as `session:<uuid>`, its session's UUIDv7. This `session:` UUID is its lease identity, not the mintswarm session the [login tool](#login) signs in with. It keeps the UUID in its identity record, `build/console-mcp/sessions/<parent_pid>-<parent_started>.json` under the root, for the process it runs under, the Claude Code process:
@@ -249,7 +297,7 @@ For every observe tool but `tail_events` and `get_event`, a call with no argumen
 
 The directive tools have their own schemas, as [Directive tools](#directive-tools) gives them, also with no other property; `directive_list`'s is `ListDirectivesRequest`'s without `session`. Their answers are proto JSON as above.
 
-`login` has its own schema, the optional `provider` with no other property, and its answers are built by hand, as [Login](#login) gives them. `link`'s schema has no property, and its answers are built by hand too, as [Link](#link) gives them.
+`login` has its own schema, the optional `provider` with no other property, and its answers are built by hand, as [Login](#login) gives them. `link`'s schema has no property, and its answers are built by hand too, as [Link](#link) gives them. The [administration tools](#administration) have their own schemas, with no other property: `session`'s and `fresh_sign_in`'s have no property, `accepted_state`'s the required `repository`, and `accept_owners`' the required `repository` and `branch` and the optional `commit`. Their answers are built by hand as Administration gives them, except `accepted_state`'s, which is proto JSON as above with each rule's `required` written out, false included, and `confirm` added to a branch in confirm.
 
 The ticket tools' schemas are derived from their request messages in the same way, with no other property; `draft_ticket`'s and `submit_ticket`'s leave out `session`, which is refused before any call, and keep `request_id`, which is optional. Their answers are proto JSON as above.
 
@@ -266,4 +314,4 @@ An `UNAUTHENTICATED` line ends with `; log in again with the login tool`: the pl
 
 A refused write, a `PERMISSION_DENIED` status the plane sent with the reason `ACTION_REFUSED` and an `ActionRefusal` detail whose `url` is set ([Refused writes](control-api.md#rules)), ends its line with `; fallback URL <url>`, the page where the person performs the action on GitHub, before any ` [request_id <uuid>]`. Any other status keeps its line, `ACTION_REFUSED` under another code included.
 
-Line breaks in a message are folded to spaces. Two answers differ: a refused release answers the JSON [refusal report](#refusal-report), and an acknowledgement of a job that is gone or not offered answers the `no_op` object, which is not an error.
+Line breaks in a message are folded to spaces. Three answers differ: a refused release answers the JSON [refusal report](#refusal-report), an acknowledgement of a job that is gone or not offered answers the `no_op` object, and an `accept_owners` refused for a closed admin window, a `PERMISSION_DENIED` with the reason `ACTION_REFUSED` and the `ErrorInfo` metadata `state` `confirm`, answers the [`confirm` object](#accept-owners) with its prompt; none of these is an error.

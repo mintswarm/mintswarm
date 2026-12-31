@@ -27,6 +27,7 @@ use mintswarm_core::registry::{
 };
 use mintswarm_core::runner_link::{HelloOutcome, LinkSettings, RunnerLink, RunnerLinkError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::hosting::GitHost;
 use mintswarm_domain::ids::{IssueNumber, ProjectId, RunnerId};
@@ -215,6 +216,12 @@ fn link_on(db: &TestDatabase) -> RunnerLink {
         },
         RetrySettings::default(),
         |_| {},
+    )
+    .with_sources(
+        [PROJECT, OTHER_PROJECT]
+            .into_iter()
+            .map(|project| (ProjectId(project.into()), Ok(ResolvedSources::default())))
+            .collect(),
     )
 }
 

@@ -321,9 +321,7 @@ pub trait ProjectBuilder: Send + Sync + 'static {
     ) -> Result<BuiltBy<Self>, String>;
 }
 
-/// Each project's sources, as `serve` resolved them at start: the resolved sources, or why they
-/// could not be resolved.
-pub type ResolvedProjectSources = HashMap<ProjectId, Result<ResolvedSources, String>>;
+pub use mintswarm_core::tracker::sources::ResolvedProjectSources;
 
 /// `serve`'s builder: a keeper [`GitHubTracker`] over the project's repository on the API at
 /// `api_base`, built by [`keeper_tracker`], with one keeper token client for every project, and

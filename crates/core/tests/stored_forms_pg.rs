@@ -16,6 +16,7 @@ use mintswarm_core::runner_link::{ClaimAnswer, LinkSettings, RunnerLink};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::policy::{pin_policy, policy};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::queue::DEFAULT_ASSIGNMENT_TIMEOUT;
 use mintswarm_proto::job::assignment::ProbeSummary;
@@ -207,6 +208,11 @@ fn link_on(db: &TestDatabase, queue: &PgJobQueue) -> RunnerLink {
         },
         RetrySettings::default(),
         |_| {},
+    )
+    .with_sources(
+        [(ProjectId(PROJECT.into()), Ok(ResolvedSources::default()))]
+            .into_iter()
+            .collect(),
     )
 }
 

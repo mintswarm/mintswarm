@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { CSRF_HEADER, openRequest } from "../src/client";
+import { CSRF_HEADER, openRequest, readStatus } from "../src/client";
 import { ControlApiError, createClient } from "../src/index";
 
 interface Document {
@@ -154,5 +154,91 @@ describe("openRequest", () => {
     expect(requests[0]?.method).toBe(method);
     expect(requests[0]?.headers.has(CSRF_HEADER)).toBe(false);
     expect(requests[0]?.credentials).toBe("include");
+  });
+
+  it("sends a body as JSON with its content type and the CSRF header", async () => {
+    const { fetch, requests } = stubFetch(200, "{}");
+
+    await openRequest(
+      { baseUrl, fetch, clientName: "web" },
+      { method: "POST", path: "/v1/x", accept: "application/json", body: { purpose: "p" } },
+    );
+
+    expect(requests[0]?.headers.get("content-type")).toBe("application/json");
+    expect(requests[0]?.headers.get(CSRF_HEADER)).toBe("1");
+    expect(requests[0]?.headers.get("x-mintswarm-client")).toBe("web");
+    expect(requests[0]?.headers.get("accept")).toBe("application/json");
+    expect(requests[0]?.credentials).toBe("include");
+    expect(await requests[0]?.text()).toBe('{"purpose":"p"}');
+  });
+
+  it("sends no content type and no body without a body", async () => {
+    const { fetch, requests } = stubFetch(200, "{}");
+
+    await openRequest(
+      { baseUrl, fetch },
+      { method: "POST", path: "/v1/x", accept: "application/json" },
+    );
+
+    expect(requests[0]?.headers.has("content-type")).toBe(false);
+    expect(await requests[0]?.text()).toBe("");
+  });
+});
+
+describe("readStatus", () => {
+  it("reads the ErrorInfo metadata state", () => {
+    const status = readStatus({
+      code: 7,
+      message: "needs a window",
+      details: [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          reason: "ACTION_REFUSED",
+          domain: "mintswarm.dev",
+          metadata: { state: "confirm" },
+        },
+      ],
+    });
+
+    expect(status).toEqual({
+      code: 7,
+      message: "needs a window",
+      reason: "ACTION_REFUSED",
+      state: "confirm",
+    });
+  });
+
+  it.each([
+    ["no metadata", { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "R" }],
+    [
+      "a state that is no string",
+      { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "R", metadata: { state: 1 } },
+    ],
+  ])("leaves the state undefined for %s", (_, detail) => {
+    expect(readStatus({ code: 7, details: [detail] }).state).toBeUndefined();
+  });
+
+  it("gives the refusal's state on the thrown ControlApiError", async () => {
+    const refused = {
+      code: 7,
+      details: [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          reason: "ACTION_REFUSED",
+          metadata: { state: "confirm" },
+        },
+      ],
+    };
+    const { fetch } = stubFetch(403, JSON.stringify(refused));
+
+    const error = await rejection(
+      openRequest(
+        { baseUrl, fetch },
+        { method: "POST", path: "/v1/x", accept: "application/json" },
+      ),
+    );
+
+    expect(error).toBeInstanceOf(ControlApiError);
+    expect(error).toMatchObject({ code: 7, reason: "ACTION_REFUSED", state: "confirm" });
   });
 });
