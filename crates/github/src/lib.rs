@@ -133,13 +133,15 @@
 //!
 //! [`RepoAdmin`], [`OrgAdmin`] and [`SettingsWrites`] declare the permissions of repository
 //! administration, organisation administration and the keeper's settings-branch write (R12).
-//! The admin clients make the admin calls with a token their caller passes in, each budgeted by
-//! a [`ContentLimiter`]: [`BranchProtectionWrites`] sets a branch's whole protection with `PUT
+//! The admin clients make the admin calls with a token their caller passes in, each but
+//! [`IssueFieldWrites`] budgeted by a [`ContentLimiter`] and given the token per call:
+//! [`BranchProtectionWrites`] sets a branch's whole protection with `PUT
 //! /repos/{owner}/{repo}/branches/{branch}/protection`, always sending the four keys GitHub
 //! requires; [`RulesetClient::create`] creates a ruleset; [`RepositorySettingsWrites`] sets the
 //! repository settings it is given with `PATCH /repos/{owner}/{repo}`; [`IssueTypeWrites`]
 //! creates an organisation's issue type with `POST /orgs/{org}/issue-types`, probed by listing
-//! the types; and [`IssueFieldWrites::create_field`] creates an organisation's issue field. The
+//! the types; and [`IssueFieldWrites::create_field`] creates an organisation's issue field, with
+//! no content budget and the token [`IssueFieldWrites`] was built with. The
 //! first three ask for [`RepoAdmin`]'s set, the last two for [`OrgAdmin`]'s.
 //! [`plane_installation_permissions`] is the union of
 //! the permissions of every client the plane's installation tokens serve, and

@@ -3,8 +3,10 @@
 //! and issue fields.
 //!
 //! [`UserWrites::admin_write`] builds the one `mintswarm-github` client its write needs, for that
-//! write only, with a [`ContentLimiter`](mintswarm_github::ContentLimiter) of its own and
-//! [`USER_WRITE_RETRY`], as the item writes do, and takes the user token per call. No admin write
+//! write only, with [`USER_WRITE_RETRY`], as the item writes do. Every client but the issue
+//! fields' has a [`ContentLimiter`](mintswarm_github::ContentLimiter) of its own and takes the
+//! user token per call; [`IssueFieldWrites`], the operator's `project fields setup` client, has
+//! no content budget and is given the user token when it is built for the write. No admin write
 //! asks for an installation token. The repository's writes go to `owner/name`, and the issue
 //! types and issue fields to its owner, the organisation.
 //!
