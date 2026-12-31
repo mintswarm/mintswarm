@@ -23,9 +23,10 @@
 //!   the next flush of any other instance deletes it. An instance's own flush never deletes its
 //!   own rows: it rewrites them.
 //! - **The read.** [`PgTotals::read`] gives every live instance's series, grouped by instance,
-//!   each with its own start time. A histogram is paired with the bounds in code by its name; a
+//!   each with its own start time and the time of its last flush. A histogram is paired with the bounds in code by its name; a
 //!   row the code cannot pair, because its name is unknown or its bucket count differs, is left
-//!   out of the series and listed as [`Unpaired`].
+//!   out of the series and listed as [`Unpaired`]. [`HISTOGRAMS`] lists the histograms in code
+//!   a read is given.
 //! - **Loss.** What was counted since the last flush is lost when the process dies, or when its
 //!   stop flush fails: up to one [`FLUSH_INTERVAL`] of counts.
 //! - **The routine counters.** [`POLLS`] counts the plane's polls by [`PollSource`] and
@@ -52,7 +53,9 @@ pub use operational::{
     OPERATIONAL, Operational, OperationalClass, OperationalKind, OperationalSource, itemless,
     itemless_source,
 };
-pub use routine::{POLLS, PollResult, PollSource, Polls, REQUEST_DURATION, TotalsObserver};
+pub use routine::{
+    HISTOGRAMS, POLLS, PollResult, PollSource, Polls, REQUEST_DURATION, TotalsObserver,
+};
 pub use store::{Flushed, PgTotals, PgTotalsError, flush_periodically};
 
 use std::collections::BTreeMap;
@@ -261,6 +264,8 @@ pub struct Series {
 pub struct InstanceTotals {
     /// The instance and its start time.
     pub instance: Instance,
+    /// The time of its last flush, plane time: the greatest last flush of its rows read.
+    pub flushed: SystemTime,
     /// Its series.
     pub series: Vec<Series>,
 }

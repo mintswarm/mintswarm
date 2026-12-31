@@ -1500,7 +1500,8 @@ pub struct ApiServices {
     pub auth: AuthServiceImpl,
     /// The attention reads over the open interaction jobs.
     pub attention: AttentionService,
-    /// The fact feed over the facts table.
+    /// The fact feed over the facts table, and its totals snapshot over the totals table and the
+    /// telemetry sink.
     pub facts: FactsServiceImpl,
 }
 
@@ -1739,8 +1740,8 @@ pub async fn oidc_login(
 /// the settings of `admission`, searching the tickets of the work-item DAG, with URLs on `git`,
 /// and filing submitted tickets through `filers`; and the `mintswarm.auth.v1.AuthService` over
 /// the same queue's pool, serving the token login providers of `providers`, and its github ones
-/// when `github` is given; and the fact feed's `FactsService` over the facts table on the same
-/// pool.
+/// when `github` is given; and the fact feed's `FactsService` over the facts table, the totals
+/// table and the telemetry sink, all on the same pool.
 pub fn api_services(
     queue: PgJobQueue,
     admission: ProjectAdmission,
@@ -1751,7 +1752,11 @@ pub fn api_services(
 ) -> ApiServices {
     ApiServices {
         auth: AuthServiceImpl::serving(queue.pool().clone(), providers, github, system_clock()),
-        facts: FactsServiceImpl::new(PgFacts::new(queue.pool().clone())),
+        facts: FactsServiceImpl::new(
+            PgFacts::new(queue.pool().clone()),
+            PgTotals::new(queue.pool().clone()),
+            Arc::new(PgTelemetrySink::new(queue.clone())),
+        ),
         observe: observe_service(queue.clone(), admission.clone(), git.clone()),
         attention: AttentionService::new(queue.clone(), admission.clone()),
         intake: IntakeService::new(queue.clone(), admission, git.clone(), filers),
@@ -2102,8 +2107,8 @@ impl SignInSecret {
 
 /// The API listener: the bound socket that answers `mintswarm.watch.v1` over gRPC and its
 /// `Subscribe` over HTTP JSON at its annotated route and, with the Control API's services, its
-/// `ObserveService`, `ControlService` and `IntakeService` and the fact feed's `FactsService`
-/// over gRPC and over HTTP JSON at their annotated routes, through `mintswarm_transcode`, which
+/// `ObserveService`, `ControlService` and `IntakeService` and the fact feed's `FactsService`,
+/// its totals snapshot included, over gRPC and over HTTP JSON at their annotated routes, through `mintswarm_transcode`, which
 /// forwards the `x-mintswarm-client` and `authorization` headers as metadata and answers only web
 /// pages of the listener's own origin and of the allowed ones. With them it also answers
 /// `AuthService` over gRPC: `ListProviders` and the login RPCs answer without a session and the

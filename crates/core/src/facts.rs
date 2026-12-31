@@ -26,8 +26,8 @@
 //!   [`PgFacts::every`] reads every row in feed order, page by page, until a short page.
 //! - **Serving.** [`FactsServiceImpl`] serves `mintswarm.facts.v1.FactsService` over the store:
 //!   `ListFacts` pages the rows after a feed-id cursor, `GetReport` folds every row through
-//!   `rules::metrics` into the report `tool metrics report` prints; `GetTotals` answers
-//!   `UNIMPLEMENTED` after the session check until the plane serves the totals snapshot.
+//!   `rules::metrics` into the report `tool metrics report` prints; `GetTotals` serves the
+//!   totals snapshot from the totals read and the telemetry sink.
 //! - **Plane facts.** [`plane`] builds the facts the plane writes about its own acts, with
 //!   provenance `live` and source `plane`, keyed by the tracker and issue number the caller
 //!   gives; a plane job's handler hands them to its job's completion or failure, which appends
