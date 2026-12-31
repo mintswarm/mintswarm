@@ -1400,7 +1400,10 @@ impl AuthService for AuthServiceImpl {
             return Err(accepted::not_served());
         };
         let now = (self.clock)();
-        accepted.get(&caller, request, now).await.map(Response::new)
+        accepted
+            .get(&caller, request, self.providers.conflict(), now)
+            .await
+            .map(Response::new)
     }
 
     async fn accept_owners(

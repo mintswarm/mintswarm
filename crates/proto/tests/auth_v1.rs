@@ -626,6 +626,30 @@ fn accepted_state_carries_the_code_owner_review_warning() {
     assert_eq!(warning.r#type(), Type::Bool);
 }
 
+/// `AcceptedBranchState.provider_conflict` is field 10, a `ProviderConflict`
+/// of the accepted commit (field 1, a string) and the refused provider ids
+/// (field 2, a repeated string), so the plane shows the settings location's
+/// provider conflict.
+#[test]
+fn accepted_state_carries_the_provider_conflict() {
+    use mintswarm_proto::prost_types::field_descriptor_proto::{Label, Type};
+
+    let conflict = field("AcceptedBranchState", "provider_conflict");
+    assert_eq!(conflict.number(), 10);
+    assert_eq!(conflict.r#type(), Type::Message);
+    assert_eq!(conflict.type_name(), ".mintswarm.auth.v1.ProviderConflict");
+
+    let commit = field("ProviderConflict", "commit");
+    assert_eq!(commit.number(), 1);
+    assert_eq!(commit.r#type(), Type::String);
+    assert_eq!(commit.label(), Label::Optional);
+
+    let ids = field("ProviderConflict", "provider_ids");
+    assert_eq!(ids.number(), 2);
+    assert_eq!(ids.r#type(), Type::String);
+    assert_eq!(ids.label(), Label::Repeated);
+}
+
 #[test]
 fn client_kind_values() {
     assert_values("ClientKind", "CLIENT_KIND", &["web", "cli", "console_mcp"]);
