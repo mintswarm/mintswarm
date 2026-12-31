@@ -1,12 +1,12 @@
 //! Runner assignment on the Postgres harness: presence, the assigner pass, stale reassignment,
-//! `capacity` jobs, and the runner link's claims and heartbeats.
+//! `capacity` jobs, and the runner link's claims, with the sources they fill, and heartbeats.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
@@ -14,16 +14,18 @@ use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::registry::RegistryError;
 use mintswarm_core::runner_link::{
-    ClaimAnswer, ClaimRefusal, LeaseState, LinkSettings, RunnerLink,
+    ClaimAnswer, ClaimRefusal, LeaseState, LinkReport, LinkSettings, RunnerLink,
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_core::tracker::sources::{ResolvedProjectSources, ResolvedSources};
 use mintswarm_domain::ids::{
     AttemptId, Fence, InteractionId, IssueNumber, JobId, LeaseEpoch, ProjectId, RunnerId,
 };
 use mintswarm_domain::interaction::Answerer;
 use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::queue::{DEFAULT_ASSIGNMENT_TIMEOUT, Retries};
+use mintswarm_domain::source_ref::{self as domain, RepoLocator, SourceRepo};
 use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_proto::job::assignment::capacity_key;
 use mintswarm_proto::job::interaction::{Answer, Answered, NewInteraction, RecordedJob};
@@ -39,7 +41,7 @@ use mintswarm_proto::prost_types::Timestamp;
 use mintswarm_proto::runner::v1::assignment::Work;
 use mintswarm_proto::runner::v1::{
     Assignment, AttemptOutcomeKind, Harness, Heartbeat, HeldAttempt, Hello, ProbeResult,
-    RunnerMode, RunnerState, StepKind, probe_result, usage,
+    RunnerMode, RunnerState, SourceRefs, StepKind, probe_result, usage,
 };
 use serde_json::{Value, json};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
@@ -301,11 +303,34 @@ async fn capacity_jobs(admin: &Client) -> i64 {
         .get(0)
 }
 
+/// Both test projects with no sources, resolved.
+fn no_sources() -> ResolvedProjectSources {
+    [PROJECT, OTHER_PROJECT]
+        .into_iter()
+        .map(|project| (ProjectId(project.into()), Ok(ResolvedSources::default())))
+        .collect()
+}
+
 fn link_on(
     db: &TestDatabase,
     queue: &PgJobQueue,
     claim_wait: Duration,
     poll: Duration,
+) -> RunnerLink {
+    link_with(db, queue, claim_wait, poll, no_sources(), Arc::default())
+}
+
+/// An unresolved project a link reported: the runner, the project and the error.
+type Unresolved = Vec<(String, String, Option<String>)>;
+
+/// A link given `sources`, recording every unresolved project it reports in `unresolved`.
+fn link_with(
+    db: &TestDatabase,
+    queue: &PgJobQueue,
+    claim_wait: Duration,
+    poll: Duration,
+    sources: ResolvedProjectSources,
+    unresolved: Arc<Mutex<Unresolved>>,
 ) -> RunnerLink {
     RunnerLink::start(
         queue.clone(),
@@ -317,8 +342,43 @@ fn link_on(
             poll,
         },
         RetrySettings::default(),
-        |_| {},
+        move |report| {
+            if let LinkReport::SourcesUnresolved {
+                runner,
+                project,
+                error,
+            } = report
+            {
+                unresolved.lock().expect("the reports lock").push((
+                    runner.0.clone(),
+                    project.0.clone(),
+                    error.map(str::to_owned),
+                ));
+            }
+        },
     )
+    .with_sources(sources)
+}
+
+/// The fixture source `up/stream` with its fork `Owner/Fork`.
+fn upstream() -> domain::SourceRefs {
+    let locator = |text: &str| RepoLocator::parse(text).expect("the locator is owner/name");
+    domain::SourceRefs::new(vec![SourceRepo {
+        locator: locator("up/stream"),
+        forks: vec![locator("Owner/Fork")],
+    }])
+}
+
+/// The step job of the one assignment a claim of `runner` answers.
+async fn claimed_step(link: &RunnerLink, runner: &str) -> mintswarm_proto::runner::v1::StepJob {
+    let ClaimAnswer::Assignments(mut assignments) = claim(link, runner, 1).await else {
+        panic!("the runner has an assignment");
+    };
+    assert_eq!(assignments.len(), 1);
+    match assignments.remove(0).work {
+        Some(Work::Step(step)) => step,
+        other => panic!("the assignment is a step job: {other:?}"),
+    }
 }
 
 async fn claim(link: &RunnerLink, runner: &str, slots: u32) -> ClaimAnswer {
@@ -845,6 +905,122 @@ async fn claim_waits_then_answers_no_work() {
     let begun = Instant::now();
     assert_eq!(claim(&link, "a", 1).await, ClaimAnswer::NoWork);
     assert!(begun.elapsed() >= Duration::from_millis(300));
+}
+
+#[tokio::test]
+async fn a_claimed_step_job_carries_its_projects_source_and_forks() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 1).await;
+    let mut job = runner_job(1);
+    job.payload["work"]["job"]["sources"] =
+        json!({"sources": [{"locator": "other/stale", "forks": []}]});
+    let job = queue
+        .insert(vec![job], vec![])
+        .await
+        .expect("the queue answers")
+        .remove(0);
+    set_assigned(&admin, &job, "a").await;
+    let expected = upstream();
+    let mut sources = no_sources();
+    sources.insert(project(), Ok(ResolvedSources::fixture(expected.clone())));
+    let link = link_with(
+        &db,
+        &queue,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+        sources,
+        Arc::default(),
+    );
+    let step = claimed_step(&link, "a").await;
+    assert_eq!(step.sources, Some(SourceRefs::from(&expected)));
+    let refs = step
+        .source_refs()
+        .expect("the sources pass the receive check");
+    assert_eq!(refs, expected);
+    assert!(
+        !format!("{:?}", step.sources).contains("other/stale"),
+        "the stored sources are replaced"
+    );
+}
+
+#[tokio::test]
+async fn a_project_without_sources_gets_empty_source_refs() {
+    let (db, queue, admin) = setup().await;
+    join(&queue, "a", 1).await;
+    let job = insert(&queue, 1).await;
+    set_assigned(&admin, &job, "a").await;
+    let link = link_on(
+        &db,
+        &queue,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+    );
+    let step = claimed_step(&link, "a").await;
+    assert_eq!(step.sources, Some(SourceRefs::default()));
+    assert!(
+        step.source_refs()
+            .expect("the sources pass the receive check")
+            .sources()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_unresolved_project_takes_nothing() {
+    let failed = || {
+        let mut sources = no_sources();
+        sources.insert(project(), Err("the parent read failed".to_owned()));
+        sources
+    };
+    let missing = || {
+        let mut sources = no_sources();
+        sources.remove(&project());
+        sources
+    };
+    for (sources, error) in [
+        (failed(), Some("the parent read failed".to_owned())),
+        (missing(), None),
+    ] {
+        let (db, queue, admin) = setup().await;
+        join(&queue, "a", 1).await;
+        let job = insert(&queue, 1).await;
+        set_assigned(&admin, &job, "a").await;
+        let unresolved = Arc::default();
+        let link = link_with(
+            &db,
+            &queue,
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            sources,
+            Arc::clone(&unresolved),
+        );
+        let begun = Instant::now();
+        assert_eq!(claim(&link, "a", 1).await, ClaimAnswer::NoWork);
+        assert!(begun.elapsed() >= Duration::from_millis(200));
+        assert_eq!(
+            *unresolved.lock().expect("the reports lock"),
+            vec![("a".to_owned(), PROJECT.to_owned(), error)]
+        );
+        let row = admin
+            .query_one(
+                "SELECT status, assigned_runner, lease_holder FROM mintswarm.jobs WHERE id = $1",
+                &[&key(&job)],
+            )
+            .await
+            .expect("the test database answers");
+        assert_eq!(row.get::<_, String>(0), JobStatus::Open.as_str_name());
+        assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("a"));
+        assert_eq!(row.get::<_, Option<String>>(2), None);
+        let attempts: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM mintswarm.job_attempts WHERE job_id = $1",
+                &[&key(&job)],
+            )
+            .await
+            .expect("the test database answers")
+            .get(0);
+        assert_eq!(attempts, 0);
+    }
 }
 
 #[tokio::test]

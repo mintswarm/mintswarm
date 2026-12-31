@@ -24,6 +24,7 @@ use mintswarm_core::runner_link::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{AttemptId, JobId, LeaseEpoch, ProjectId, RunnerId};
 use mintswarm_domain::records::RecordKind;
@@ -89,6 +90,11 @@ async fn setup() -> (TestDatabase, RunnerLink, Pool, Client) {
         },
         RetrySettings::default(),
         |_| {},
+    )
+    .with_sources(
+        [(ProjectId(PROJECT.into()), Ok(ResolvedSources::default()))]
+            .into_iter()
+            .collect(),
     );
     (db, link, pool, admin)
 }

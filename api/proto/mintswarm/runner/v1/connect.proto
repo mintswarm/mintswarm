@@ -487,8 +487,8 @@ message StageJob {
   repeated mintswarm.job.v1.ItemRule item_rules = 15;
   // The tracker the job works against; unset until the plane fills it.
   TrackerBinding tracker = 16;
-  // The project's source repositories; unset means none, and until the plane
-  // fills it (#1195).
+  // The project's source repositories, which the plane fills at the take;
+  // unset reads as none.
   SourceRefs sources = 17;
 }
 
@@ -527,8 +527,8 @@ message StepJob {
 
   // The tracker the job works against; unset until the plane fills it.
   TrackerBinding tracker = 7;
-  // The project's source repositories; unset means none, and until the plane
-  // fills it (#1195).
+  // The project's source repositories, which the plane fills at the take;
+  // unset reads as none.
   SourceRefs sources = 8;
 }
 
