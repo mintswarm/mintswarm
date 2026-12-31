@@ -23,10 +23,12 @@ use std::time::{Duration, SystemTime};
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{PlaneConfig, load_plane_config};
 use mintswarm_core::accepted_states::{
-    DefaultNames, Placement, PlacementReads, StoredAcceptedStates, recompute,
+    DefaultNames, Placement, PlacementFiles, PlacementReads, PlacementRules, StoredAcceptedStates,
+    recompute,
 };
 use mintswarm_core::auth_service::{
-    AuthServiceImpl, Clock, IssuerHttp, ProviderConflict, SettingsProviders, SettingsRead,
+    AcceptedReads, AuthServiceImpl, Clock, IssuerHttp, ProviderConflict, SettingsProviders,
+    SettingsRead,
 };
 use mintswarm_core::auth_store::{accepted, login_tokens};
 use mintswarm_core::availability::ownership::{AcceptedStateSource, Read};
@@ -323,6 +325,20 @@ fn reads_of(repo: &Arc<FakeOwnership>) -> PlacementReads {
     }
 }
 
+fn accepted_reads_of(repo: &Arc<FakeOwnership>) -> AcceptedReads {
+    AcceptedReads {
+        ownership: reads_of(repo),
+        rules: PlacementRules {
+            default: Arc::clone(repo) as _,
+            settings: Arc::clone(repo) as _,
+        },
+        files: PlacementFiles {
+            default: Arc::clone(repo) as _,
+            settings: Arc::clone(repo) as _,
+        },
+    }
+}
+
 fn begin_request(provider: &str) -> BeginLoginRequest {
     BeginLoginRequest {
         provider: provider.to_owned(),
@@ -382,7 +398,7 @@ impl World {
             &self.config,
             self.auth.login_providers(),
             Arc::clone(&self.source) as Arc<dyn AcceptedStateSource>,
-            &BTreeMap::from([(widgets(), reads_of(&self.repo))]),
+            &BTreeMap::from([(widgets(), accepted_reads_of(&self.repo))]),
             Some((self.store.clone(), self.pool.clone())),
             Some(IssuerHttp::new().expect("the issuer client builds")),
         )
@@ -589,7 +605,7 @@ async fn a_settings_oidc_provider_logs_in_end_to_end() {
         "providers:\n{}",
         corp(world.issuer.issuer(), "oidc-clients/corp")
     );
-    world.repo.file(&c(1), IN_TREE, Some(&document));
+    world.repo.file(&c(1), IN_TREE, &document);
     world.accept(&c(1)).await;
     assert_eq!(world.reader().reread().await, served(1, &[]));
     assert_eq!(
@@ -614,7 +630,7 @@ async fn a_settings_oidc_provider_logs_in_end_to_end() {
 #[tokio::test]
 async fn a_settings_token_provider_admits_only_its_tokens() {
     let world = setup(in_tree_config()).await;
-    world.repo.file(&c(1), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(1), IN_TREE, &ops_and(""));
     world.accept(&c(1)).await;
     world.reader().reread().await;
     world.store_token("ops-token", "ops", OPS_TOKEN).await;
@@ -638,7 +654,7 @@ async fn a_settings_oidc_provider_follows_its_secret_with_the_document_unchanged
         "providers:\n{}",
         corp(world.issuer.issuer(), "oidc-clients/corp")
     );
-    world.repo.file(&c(1), IN_TREE, Some(&document));
+    world.repo.file(&c(1), IN_TREE, &document);
     world.accept(&c(1)).await;
     let reader = world.reader();
     reader.reread().await;
@@ -677,7 +693,7 @@ async fn a_settings_oidc_provider_follows_its_secret_with_the_document_unchanged
 async fn a_settings_github_entry_without_a_file_github_provider_is_left_out() {
     let world = setup(in_tree_config()).await;
     let document = ops_and("  gh:\n    kind: github\n    admission: { role: write }\n");
-    world.repo.file(&c(1), IN_TREE, Some(&document));
+    world.repo.file(&c(1), IN_TREE, &document);
     world.accept(&c(1)).await;
     assert_eq!(world.reader().reread().await, served(1, &[]));
     assert_eq!(world.ids().await, vec![CI, "ops"]);
@@ -693,7 +709,7 @@ async fn a_settings_oidc_secret_outside_the_prefix_is_never_read() {
         "providers:\n{}",
         corp(world.issuer.issuer(), "apps-sign-in-client-secret")
     );
-    world.repo.file(&c(1), IN_TREE, Some(&document));
+    world.repo.file(&c(1), IN_TREE, &document);
     world.accept(&c(1)).await;
     assert_eq!(
         world.reader().reread().await,
@@ -719,11 +735,11 @@ async fn a_settings_oidc_secret_outside_the_prefix_is_never_read() {
 #[tokio::test]
 async fn a_provider_added_past_a_drifted_accepted_state_is_not_listed() {
     let world = setup(in_tree_config()).await;
-    world.repo.file(&c(1), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(1), IN_TREE, &ops_and(""));
     world.push(1, 2);
     world
         .repo
-        .file(&c(2), IN_TREE, Some(&ops_and("  late:\n    kind: token\n")));
+        .file(&c(2), IN_TREE, &ops_and("  late:\n    kind: token\n"));
     world
         .accept_with(AcceptedBranch::Default, &c(1), Some(c(2)), REVIEWED_POLICY)
         .await;
@@ -745,18 +761,18 @@ async fn no_or_an_empty_installation_yaml_lists_only_the_file_providers() {
     assert_eq!(reader.reread().await, SettingsRead::NoDocument);
     assert_eq!(world.ids().await, vec![CI]);
     world.push(1, 2);
-    world.repo.file(&c(2), IN_TREE, Some("~\n"));
+    world.repo.file(&c(2), IN_TREE, "~\n");
     world.accept(&c(2)).await;
     assert_eq!(reader.reread().await, served(2, &[]));
     assert_eq!(world.ids().await, vec![CI]);
     // A settings provider served before is dropped when the document goes.
     world.push(2, 3);
-    world.repo.file(&c(3), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(3), IN_TREE, &ops_and(""));
     world.accept(&c(3)).await;
     reader.reread().await;
     assert_eq!(world.ids().await, vec![CI, "ops"]);
     world.push(3, 4);
-    world.repo.file(&c(4), IN_TREE, None);
+    world.repo.remove_file(&c(4), IN_TREE);
     world.accept(&c(4)).await;
     assert_eq!(reader.reread().await, SettingsRead::NoDocument);
     assert_eq!(world.ids().await, vec![CI]);
@@ -765,7 +781,7 @@ async fn no_or_an_empty_installation_yaml_lists_only_the_file_providers() {
 #[tokio::test]
 async fn a_refused_installation_yaml_lists_only_the_file_providers() {
     let world = setup(in_tree_config()).await;
-    world.repo.file(&c(1), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(1), IN_TREE, &ops_and(""));
     world.accept(&c(1)).await;
     let reader = world.reader();
     reader.reread().await;
@@ -773,7 +789,7 @@ async fn a_refused_installation_yaml_lists_only_the_file_providers() {
     world.push(1, 2);
     world
         .repo
-        .file(&c(2), IN_TREE, Some(&format!("{}bogus: 1\n", ops_and(""))));
+        .file(&c(2), IN_TREE, &format!("{}bogus: 1\n", ops_and("")));
     world.accept(&c(2)).await;
     assert_eq!(
         reader.reread().await,
@@ -784,7 +800,7 @@ async fn a_refused_installation_yaml_lists_only_the_file_providers() {
     assert_eq!(world.ids().await, vec![CI]);
     world.push(2, 3);
     let outside = ops_and(&corp(world.issuer.issuer(), "oidc-sso-client"));
-    world.repo.file(&c(3), IN_TREE, Some(&outside));
+    world.repo.file(&c(3), IN_TREE, &outside);
     world.accept(&c(3)).await;
     assert_eq!(
         reader.reread().await,
@@ -802,7 +818,7 @@ async fn while_the_bootstrap_fallback_is_in_force_only_the_file_providers_are_li
         .repo
         .codeowners(&c(1), "* @eve\n")
         .role("eve", RepoRole::Read);
-    world.repo.file(&c(1), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(1), IN_TREE, &ops_and(""));
     world.accept(&c(1)).await;
     let reader = world.reader();
     assert_eq!(reader.reread().await, SettingsRead::Fallback);
@@ -829,7 +845,7 @@ async fn while_the_bootstrap_fallback_is_in_force_only_the_file_providers_are_li
 async fn a_settings_entry_with_a_file_provider_id_is_skipped_as_a_provider_conflict() {
     let world = setup(in_tree_config()).await;
     let document = ops_and("  ci:\n    kind: github\n    admission: { role: write }\n");
-    world.repo.file(&c(1), IN_TREE, Some(&document));
+    world.repo.file(&c(1), IN_TREE, &document);
     world.accept(&c(1)).await;
     let reader = world.reader();
     let providers = world.auth.login_providers();
@@ -865,19 +881,19 @@ async fn a_settings_entry_with_a_file_provider_id_is_skipped_as_a_provider_confl
     assert_eq!(reader.reread().await, served(2, &[CI]));
     assert_eq!(providers.conflict(), conflict(2));
     // An unavailable read keeps it.
-    world.repo.fail(Some("installation"));
+    world.repo.fail(Some("file_text"));
     assert_eq!(reader.reread().await, SettingsRead::Kept);
     assert_eq!(providers.conflict(), conflict(2));
     world.repo.fail(None);
     // Dropping the entry clears it.
     world.push(2, 3);
-    world.repo.file(&c(3), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(3), IN_TREE, &ops_and(""));
     world.recompute().await;
     assert_eq!(reader.reread().await, served(3, &[]));
     assert_eq!(providers.conflict(), None);
     // So does a read that serves no settings provider.
     world.push(3, 4);
-    world.repo.file(&c(4), IN_TREE, Some(&document));
+    world.repo.file(&c(4), IN_TREE, &document);
     world.recompute().await;
     assert_eq!(reader.reread().await, served(4, &[CI]));
     assert_eq!(providers.conflict(), conflict(4));
@@ -889,13 +905,11 @@ async fn a_settings_entry_with_a_file_provider_id_is_skipped_as_a_provider_confl
 #[tokio::test]
 async fn an_in_tree_settings_location_reads_at_the_default_rows_commit() {
     let world = setup(in_tree_config()).await;
-    world.repo.file(&c(1), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(1), IN_TREE, &ops_and(""));
     world.push(1, 2);
-    world.repo.file(
-        &c(2),
-        IN_TREE,
-        Some("providers:\n  late:\n    kind: token\n"),
-    );
+    world
+        .repo
+        .file(&c(2), IN_TREE, "providers:\n  late:\n    kind: token\n");
     world.accept(&c(1)).await;
     assert_eq!(world.reader().reread().await, served(1, &[]));
     assert_eq!(world.ids().await, vec![CI, "ops"]);
@@ -905,16 +919,14 @@ async fn an_in_tree_settings_location_reads_at_the_default_rows_commit() {
 async fn a_separate_settings_branch_reads_at_its_own_rows_commit() {
     let world = setup(separate_config()).await;
     // The default branch's root holds a document too, which is not the settings location's.
-    world.repo.file(
-        &c(1),
-        AT_ROOT,
-        Some("providers:\n  late:\n    kind: token\n"),
-    );
+    world
+        .repo
+        .file(&c(1), AT_ROOT, "providers:\n  late:\n    kind: token\n");
     world
         .repo
         .line(None, &[c(101)])
         .head(SETTINGS_BRANCH, &c(101))
-        .file(&c(101), AT_ROOT, Some(&ops_and("")));
+        .file(&c(101), AT_ROOT, &ops_and(""));
     world.accept(&c(1)).await;
     world
         .accept_with(AcceptedBranch::Settings, &c(101), None, GITHUB_POLICY)
@@ -926,7 +938,7 @@ async fn a_separate_settings_branch_reads_at_its_own_rows_commit() {
 #[tokio::test]
 async fn an_unavailable_read_keeps_the_last_set() {
     let world = setup(in_tree_config()).await;
-    world.repo.file(&c(1), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(1), IN_TREE, &ops_and(""));
     world.accept(&c(1)).await;
     let reader = world.reader();
     assert_eq!(
@@ -937,14 +949,21 @@ async fn an_unavailable_read_keeps_the_last_set() {
     reader.reread().await;
     assert_eq!(world.ids().await, vec![CI, "ops"]);
     world.push(1, 2);
-    world.repo.file(&c(2), IN_TREE, None);
+    world.repo.remove_file(&c(2), IN_TREE);
     world.accept(&c(2)).await;
-    for read in ["codeowners", "installation"] {
+    for read in ["codeowners", "file_text"] {
         world.repo.fail(Some(read));
         assert_eq!(reader.reread().await, SettingsRead::Kept, "{read}");
         assert_eq!(world.ids().await, vec![CI, "ops"], "{read}");
     }
     world.repo.fail(None);
+    // A document that is not text, or too large to read inline, is no answer either.
+    world.repo.binary_file(&c(2), IN_TREE);
+    assert_eq!(reader.reread().await, SettingsRead::Kept);
+    world.repo.too_large_file(&c(2), IN_TREE);
+    assert_eq!(reader.reread().await, SettingsRead::Kept);
+    assert_eq!(world.ids().await, vec![CI, "ops"]);
+    world.repo.remove_file(&c(2), IN_TREE);
     world.source.failing.store(true, Ordering::SeqCst);
     assert_eq!(reader.reread().await, SettingsRead::Kept);
     assert_eq!(world.ids().await, vec![CI, "ops"]);
@@ -956,7 +975,7 @@ async fn an_unavailable_read_keeps_the_last_set() {
 #[tokio::test]
 async fn a_wake_rereads_the_providers() {
     let world = setup(in_tree_config()).await;
-    world.repo.file(&c(1), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(1), IN_TREE, &ops_and(""));
     world.accept(&c(1)).await;
     let wake = Arc::new(Notify::new());
     let task = world.reader().spawn(Arc::clone(&wake));
@@ -1085,7 +1104,7 @@ async fn the_watch_and_the_fact_feed_need_a_session_once_a_settings_provider_is_
     let world = setup(no_providers_config()).await;
     let feeds = Feeds::of(&world);
     let reader = world.reader();
-    world.repo.file(&c(1), IN_TREE, Some(&ops_and("")));
+    world.repo.file(&c(1), IN_TREE, &ops_and(""));
     world.accept(&c(1)).await;
     assert_eq!(world.ids().await, Vec::<String>::new());
     assert_eq!(
@@ -1193,7 +1212,7 @@ async fn the_watch_and_the_fact_feed_need_a_session_once_a_settings_provider_is_
     );
 
     world.push(1, 2);
-    world.repo.file(&c(2), IN_TREE, None);
+    world.repo.remove_file(&c(2), IN_TREE);
     world.accept(&c(2)).await;
     assert_eq!(reader.reread().await, SettingsRead::NoDocument);
     drop(

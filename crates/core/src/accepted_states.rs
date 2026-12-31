@@ -42,8 +42,16 @@
 //! - **Branch rules.** [`branch_rules`] reads whether a branch requires Code Owners review and
 //!   dismisses stale approvals from its ruleset rules through [`BranchRulesReads`], or takes the
 //!   rules the operator stated where they cannot be read, as `setup ownership` shows them.
+//! - **Pending change.** [`pending_diff`] renders what lies past a branch's accepted commit at
+//!   its head as a unified line diff of the files at
+//!   [`CODEOWNERS_PATHS`](mintswarm_domain::hosting::CODEOWNERS_PATHS) on the default branch, and
+//!   of those and the files under the settings location's path on a separate settings branch,
+//!   read at both commits through [`FileReads`]. It reads at most [`MAX_DIFF_FILES`] paths and
+//!   stops once the text passes 64 KiB, naming every path left unread, and a listing too large to
+//!   read, so one call's reads stay bounded.
 
 mod keeper;
+mod pending;
 mod pushes;
 mod recompute;
 mod rules;
@@ -65,6 +73,7 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{CommitRange, RangeCommit};
 
 pub use keeper::KeeperOwnershipReads;
+pub use pending::{MAX_DIFF_FILES, MAX_DIFF_LINES, line_diff, pending_diff};
 pub use pushes::{AcceptedMarks, AcceptedReport, accepted_loop, pushes};
 pub use recompute::{
     MAX_RANGE_COMMITS, RECOMPUTE_ATTEMPTS, RecomputeError, Recomputed, Rows, compute, recompute,
@@ -142,12 +151,57 @@ pub trait OwnershipReads: Send + Sync {
 
     /// `login`'s role on the repository.
     fn role<'a>(&'a self, login: &'a Login) -> OwnershipRead<'a, RepoRole>;
+}
 
-    /// The text of the file at `path`, from the repository's root, in `commit`: `None` when
-    /// there is no file there. A failed read, or a file that is not UTF-8, is [`Unavailable`]
-    /// with read `installation`.
-    fn text_at<'a>(&'a self, commit: &'a RevId, path: &'a str)
-    -> OwnershipRead<'a, Option<String>>;
+/// A file's content at a commit, as the pending change shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileText {
+    /// The file's UTF-8 text.
+    Text(String),
+    /// The file is there but is not UTF-8 text.
+    NotText,
+    /// The file is there but too large for the host to return inline.
+    TooLarge,
+}
+
+/// The regular files under a directory at a commit, as the pending change reads them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileList {
+    /// Their paths from the repository's root, sorted.
+    Files(Vec<String>),
+    /// The directory holds too many files, or too deep a tree, to list.
+    TooLarge,
+}
+
+/// The file reads of one repository that the pending change needs, each failing as
+/// [`Unavailable`].
+pub trait FileReads: Send + Sync {
+    /// The content of the file at `path` in `commit`, or `None` when there is no file.
+    fn text_at<'a>(
+        &'a self,
+        commit: &'a RevId,
+        path: &'a str,
+    ) -> OwnershipRead<'a, Option<FileText>>;
+
+    /// The paths of the regular files below `dir` in `commit`, from the repository's root,
+    /// sorted: the whole commit for an empty `dir`, and nothing when `dir` is not there.
+    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str) -> OwnershipRead<'a, FileList>;
+}
+
+/// The file reads of a placement's two repositories; the same reads when the settings location
+/// is in the default repository.
+#[derive(Clone)]
+pub struct PlacementFiles {
+    /// The default repository's.
+    pub default: Arc<dyn FileReads>,
+    /// The settings location's repository's.
+    pub settings: Arc<dyn FileReads>,
+}
+
+impl fmt::Debug for PlacementFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlacementFiles").finish_non_exhaustive()
+    }
 }
 
 /// Where a project's accepted states are kept: its default repository, the first code

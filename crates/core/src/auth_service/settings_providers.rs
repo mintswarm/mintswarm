@@ -9,7 +9,7 @@
 //!   ([`admin_check::bootstrap_fallback`]): while it is in force no settings provider is served.
 //!   It then reads the settings location's stored accepted commit, never a head, so under drift
 //!   a newer head is never read; the document at that commit, through the settings location's
-//!   ownership reads; and parses it with [`read_installation`]. A settings oidc entry's client
+//!   file reads; and parses it with [`read_installation`]. A settings oidc entry's client
 //!   secret is read from the store of secrets on every read, and only once
 //!   [`settings_client_secret`] accepts its name again; an entry whose secret is unusable is
 //!   left out.
@@ -35,9 +35,10 @@ use mintswarm_domain::project::Location;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::accepted::AcceptedReads;
 use super::oidc::{ClientSecret, IssuerHttp, OidcLogin, read_client_secret};
 use super::providers::LoginProviders;
-use crate::accepted_states::{Placement, PlacementReads};
+use crate::accepted_states::{FileText, Placement, Unavailable};
 use crate::admin_check;
 use crate::availability::ownership::AcceptedStateSource;
 use crate::ext::PgSecretStore;
@@ -73,7 +74,7 @@ pub struct SettingsProviders {
     providers: Arc<LoginProviders>,
     source: Arc<dyn AcceptedStateSource>,
     placement: Placement,
-    reads: PlacementReads,
+    reads: AcceptedReads,
     home: Option<Location>,
     secrets: Option<(PgSecretStore, Pool)>,
     http: Option<IssuerHttp>,
@@ -94,13 +95,13 @@ impl SettingsProviders {
     /// the store of secrets on a pool, and building its oidc providers on `http`.
     ///
     /// `None` when the plane has no config repository, no project serves it, or that project
-    /// has no placement or no ownership reads: then only the server config's providers are
+    /// has no placement or no reads: then only the server config's providers are
     /// served.
     pub fn of(
         config: &PlaneConfig,
         providers: Arc<LoginProviders>,
         source: Arc<dyn AcceptedStateSource>,
-        reads: &BTreeMap<ProjectId, PlacementReads>,
+        reads: &BTreeMap<ProjectId, AcceptedReads>,
         secrets: Option<(PgSecretStore, Pool)>,
         http: Option<IssuerHttp>,
     ) -> Option<Self> {
@@ -140,7 +141,7 @@ impl SettingsProviders {
         };
         match admin_check::bootstrap_fallback(
             self.source.as_ref(),
-            self.reads.default.as_ref(),
+            self.reads.ownership.default.as_ref(),
             Some(&self.placement),
         )
         .await
@@ -161,8 +162,20 @@ impl SettingsProviders {
             Err(error) => return kept(&error),
         };
         let path = self.placement.settings_path();
-        let text = match self.reads.settings.text_at(&commit, &path).await {
-            Ok(Some(text)) => text,
+        let text = match self.reads.files.settings.text_at(&commit, &path).await {
+            Ok(Some(FileText::Text(text))) => text,
+            Ok(Some(FileText::NotText)) => {
+                return kept(&Unavailable {
+                    read: "file_text",
+                    error: format!("{path} is not UTF-8 text"),
+                });
+            }
+            Ok(Some(FileText::TooLarge)) => {
+                return kept(&Unavailable {
+                    read: "file_text",
+                    error: format!("{path} is too large to read inline"),
+                });
+            }
             Ok(None) => {
                 self.providers.clear_settings();
                 return SettingsRead::NoDocument;

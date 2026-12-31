@@ -145,8 +145,8 @@ use mintswarm_config::{
     GithubStatusSettings, PlaneConfig, ProviderKind, ProviderSettings, QueueSettings, Trust,
 };
 use mintswarm_core::accepted_states::{
-    AcceptedMarks, AcceptedReport, DefaultNames, KeeperOwnershipReads, OwnershipReads, Placement,
-    PlacementReads, StoredAcceptedStates, accepted_loop, pushes as accepted_pushes,
+    AcceptedMarks, AcceptedReport, DefaultNames, KeeperOwnershipReads, Placement, PlacementFiles,
+    PlacementReads, PlacementRules, StoredAcceptedStates, accepted_loop, pushes as accepted_pushes,
 };
 use mintswarm_core::admin_window;
 use mintswarm_core::app_keys::{AppKeyError, app_token_client, bot_login, read_app_keys};
@@ -157,8 +157,9 @@ use mintswarm_core::auth_service::repo_roles::{
 };
 use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{
-    AuthServiceImpl, GitHubLinks, GitHubLogin, IssuerHttp, MembershipChanges, OidcLogin,
-    SecretUnusable, SettingsProviders, read_client_secret, system_clock,
+    AcceptedReads, AcceptedStates, AuthServiceImpl, GitHubLinks, GitHubLogin, IssuerHttp,
+    MembershipChanges, OidcLogin, Pool, SecretUnusable, SettingsProviders, read_client_secret,
+    system_clock,
 };
 use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
 use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
@@ -1761,7 +1762,9 @@ pub fn api_services(
 /// placement, the wake of its accepted-state loop, and, with the keeper, the ownership reads of
 /// its default repository and its settings location's repository, under
 /// `installation.ownership`'s policy. [`AvailabilitySetup::on`] puts it on the API listener's
-/// pool and `AuthService`, and starts the accepted-state loops.
+/// pool and `AuthService`, and starts the accepted-state loops, and
+/// [`AvailabilitySetup::accepted_states`] gives `GetAcceptedState` and `AcceptOwners` the same
+/// readers, with their branch rules and file reads.
 pub struct AvailabilitySetup {
     act_as_user: bool,
     envoy: Option<u64>,
@@ -1773,6 +1776,8 @@ pub struct AvailabilitySetup {
     marks: AcceptedMarks,
     wakes: BTreeMap<ProjectId, Arc<Notify>>,
     ownership: BTreeMap<ProjectId, PlacementReads>,
+    /// Each project's reads for the accepted-state RPCs, over the same readers as `ownership`.
+    accepted_reads: BTreeMap<ProjectId, AcceptedReads>,
     policy: Option<AcceptancePolicy>,
 }
 
@@ -1807,7 +1812,8 @@ impl AvailabilitySetup {
         let marks = AcceptedMarks::default();
         let mut wakes = BTreeMap::new();
         let mut ownership = BTreeMap::new();
-        let mut readers: BTreeMap<String, Arc<dyn OwnershipReads>> = BTreeMap::new();
+        let mut accepted_reads = BTreeMap::new();
+        let mut readers: BTreeMap<String, Arc<KeeperOwnershipReads>> = BTreeMap::new();
         for project in &config.projects {
             let Some(repository) = code_repositories(project).into_iter().next() else {
                 continue;
@@ -1826,7 +1832,7 @@ impl AvailabilitySetup {
                     if let Some(reader) = readers.get(&key) {
                         return Ok(Arc::clone(reader));
                     }
-                    let reader: Arc<dyn OwnershipReads> = Arc::new(
+                    let reader = Arc::new(
                         KeeperOwnershipReads::new(
                             &config.github.api,
                             Arc::clone(tokens),
@@ -1837,10 +1843,23 @@ impl AvailabilitySetup {
                     readers.insert(key, Arc::clone(&reader));
                     Ok(reader)
                 };
+                let default = reader_of(&placement.repository)?;
+                let settings = reader_of(&placement.settings.repository)?;
                 let reads = PlacementReads {
-                    default: reader_of(&placement.repository)?,
-                    settings: reader_of(&placement.settings.repository)?,
+                    default: default.clone(),
+                    settings: settings.clone(),
                 };
+                accepted_reads.insert(
+                    project.id().clone(),
+                    AcceptedReads {
+                        ownership: reads.clone(),
+                        rules: PlacementRules {
+                            default: default.clone(),
+                            settings: settings.clone(),
+                        },
+                        files: PlacementFiles { default, settings },
+                    },
+                );
                 ownership.insert(project.id().clone(), reads);
             }
             placements.insert(project.id().clone(), placement);
@@ -1856,11 +1875,24 @@ impl AvailabilitySetup {
             marks,
             wakes,
             ownership,
+            accepted_reads,
             policy: config
                 .installation
                 .ownership
                 .map(|ownership| ownership.policy),
         })
+    }
+
+    /// `GetAcceptedState` and `AcceptOwners` over `pool`, from `config`, on the default branch
+    /// names the accepted-state loops keep, with each project's reads; without the keeper there
+    /// are none, so every project's reads fail as unavailable.
+    pub fn accepted_states(&self, pool: Pool, config: &PlaneConfig) -> AcceptedStates {
+        AcceptedStates::new(
+            pool,
+            config,
+            self.names.clone(),
+            self.accepted_reads.clone(),
+        )
     }
 
     /// The ingest hook that wakes a project's accepted-state loop on a push to its default branch
@@ -1909,8 +1941,8 @@ impl AvailabilitySetup {
     /// It also starts the reader of `config`'s installation document's login providers
     /// ([`SettingsProviders`]), filling `auth`'s served set, with its oidc client secrets read
     /// from `secret_store`, woken after every run of the config repository's project's loop.
-    /// Without a config repository, or without its project's ownership reads, as without the
-    /// keeper, one line says that only the server config's providers are served.
+    /// Without a config repository, or without its project's reads, as without the keeper, one
+    /// line says that only the server config's providers are served.
     pub fn on(
         self,
         queue: &PgJobQueue,
@@ -1939,7 +1971,7 @@ impl AvailabilitySetup {
             config,
             auth.login_providers(),
             Arc::clone(&accepted) as Arc<dyn AcceptedStateSource>,
-            &self.ownership,
+            &self.accepted_reads,
             Some((secret_store.clone(), pool.clone())),
             http,
         );
@@ -1952,7 +1984,7 @@ impl AvailabilitySetup {
             }
             None => {
                 tracing::info!(
-                    "the plane serves only the server config's login providers: installation.yaml is not read without a config repository whose project has ownership reads"
+                    "the plane serves only the server config's login providers: installation.yaml is not read without a config repository whose project has the keeper's reads"
                 );
                 None
             }
@@ -3938,6 +3970,9 @@ async fn serve_plane(
                 services.auth = services.auth.with_links(links);
             }
             services.auth = services.auth.with_admin_window(installation.admin_window);
+            services.auth = services.auth.with_accepted_states(
+                availability.accepted_states(reads_queue.pool().clone(), &oidc_config),
+            );
             let availability = Arc::new(availability.on(
                 &reads_queue,
                 &services.auth,

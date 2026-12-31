@@ -458,11 +458,30 @@ fn not_evaluated() -> Status {
 /// `PERMISSION_DENIED` with an `ErrorInfo` of reason [`ACTION_REFUSED`] in [`ERROR_DOMAIN`] and
 /// an `ActionRefusal` of `action`, `reason` and `url`.
 pub fn refusal(action: ActionKind, reason: AvailabilityReason, url: String) -> Status {
-    let message = "the write is refused; perform it on GitHub";
+    refusal_with(
+        action,
+        reason,
+        url,
+        "the write is refused; perform it on GitHub",
+        HashMap::new(),
+    )
+}
+
+/// The status of [`refusal`] with `message` and the `ErrorInfo` `metadata`: `PERMISSION_DENIED`
+/// with an `ErrorInfo` of reason [`ACTION_REFUSED`] in [`ERROR_DOMAIN`] and an `ActionRefusal`
+/// of `action`, `reason` and `url`. A refused plane administration action has no GitHub page, so
+/// it passes an empty `url` and a message of its own.
+pub fn refusal_with(
+    action: ActionKind,
+    reason: AvailabilityReason,
+    url: String,
+    message: &str,
+    metadata: HashMap<String, String>,
+) -> Status {
     let info = tonic_types::pb::ErrorInfo {
         reason: ACTION_REFUSED.to_owned(),
         domain: ERROR_DOMAIN.to_owned(),
-        metadata: HashMap::new(),
+        metadata,
     };
     let detail = ActionRefusal {
         action: action as i32,
