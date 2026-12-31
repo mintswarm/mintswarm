@@ -14,7 +14,8 @@ const HOST_COMMAND = "mintswarm-server confirm";
 
 /** The proto name of `action`, such as `ACTION_KIND_ACCEPT_OWNERS`. */
 export function actionName(action: ActionKind): string {
-  return ActionKindSchema.value[action]?.name ?? String(action);
+  const number: number = action;
+  return ActionKindSchema.values.find((value) => value.number === number)?.name ?? String(action);
 }
 
 /**
@@ -23,7 +24,7 @@ export function actionName(action: ActionKind): string {
  * opened it for one.
  */
 export function adminWindowJson(window: AdminWindow | undefined): JsonObject {
-  if (window === undefined || !window.open) {
+  if (!window?.open) {
     return { open: false };
   }
   const open: JsonObject = { open: true, closes_at: timeJson(window.closesAt) };
@@ -73,7 +74,7 @@ export class ConfirmPrompter {
       return;
     }
     const window = session.adminWindow;
-    if (window === undefined || !window.open) {
+    if (!window?.open) {
       return;
     }
     if (window.purpose === ActionKind.UNSPECIFIED) {
