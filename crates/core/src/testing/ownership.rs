@@ -1,5 +1,5 @@
 //! A scripted [`OwnershipReads`] of one repository for tests: a commit graph, branch heads,
-//! merged changes, CODEOWNERS texts and roles set by the test, with comparisons computed from
+//! merged changes, CODEOWNERS texts, other files' texts and roles set by the test, with comparisons computed from
 //! the graph as GitHub's compare answers them, one read the test names failing, and every read
 //! logged.
 
@@ -31,13 +31,15 @@ struct State {
     nodes: HashMap<RevId, Node>,
     changes: HashMap<RevId, MergedChange>,
     codeowners: HashMap<RevId, String>,
+    files: HashMap<(RevId, String), Option<String>>,
     roles: HashMap<String, RepoRole>,
     fail: Option<&'static str>,
     calls: Vec<String>,
 }
 
-/// The scripted reads of one repository. A commit's CODEOWNERS file is the text set at the
-/// nearest commit of its first-parent line; a login without a role set has no access.
+/// The scripted reads of one repository. A commit's CODEOWNERS file, and its file at any other
+/// path, is the text set at the nearest commit of its first-parent line; a login without a role
+/// set has no access.
 #[derive(Debug, Default)]
 pub struct FakeOwnership {
     state: Mutex<State>,
@@ -104,6 +106,15 @@ impl FakeOwnership {
             node.codeowners_change = true;
         }
         drop(state);
+        self
+    }
+
+    /// Sets the file at `path` in `commit` to `text`, or removes it there with `None`; the
+    /// commits after it on a first-parent line hold the same until one sets it again.
+    pub fn file(&self, commit: &RevId, path: &str, text: Option<&str>) -> &Self {
+        self.state()
+            .files
+            .insert((commit.clone(), path.to_owned()), text.map(str::to_owned));
         self
     }
 
@@ -317,6 +328,29 @@ impl OwnershipReads for FakeOwnership {
                 .copied()
                 .unwrap_or(RepoRole::NoAccess)
         });
+        Box::pin(async move { result })
+    }
+    fn text_at<'a>(
+        &'a self,
+        commit: &'a RevId,
+        path: &'a str,
+    ) -> OwnershipRead<'a, Option<String>> {
+        let result = self
+            .read("installation", format!("installation {} {path}", commit.0))
+            .map(|()| {
+                let state = self.state();
+                let mut at = Some(commit.clone());
+                while let Some(commit) = at {
+                    if let Some(text) = state.files.get(&(commit.clone(), path.to_owned())) {
+                        return text.clone();
+                    }
+                    at = state
+                        .nodes
+                        .get(&commit)
+                        .and_then(|node| node.parents.first().cloned());
+                }
+                None
+            });
         Box::pin(async move { result })
     }
 }

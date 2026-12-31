@@ -135,6 +135,12 @@ pub trait OwnershipReads: Send + Sync {
 
     /// `login`'s role on the repository.
     fn role<'a>(&'a self, login: &'a Login) -> OwnershipRead<'a, RepoRole>;
+
+    /// The text of the file at `path`, from the repository's root, in `commit`: `None` when
+    /// there is no file there. A failed read, or a file that is not UTF-8, is [`Unavailable`]
+    /// with read `installation`.
+    fn text_at<'a>(&'a self, commit: &'a RevId, path: &'a str)
+    -> OwnershipRead<'a, Option<String>>;
 }
 
 /// Where a project's accepted states are kept: its default repository, the first code

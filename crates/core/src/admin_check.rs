@@ -395,6 +395,9 @@ impl OwnershipReads for NoReads {
     fn role<'a>(&'a self, _: &'a Login) -> OwnershipRead<'a, RepoRole> {
         Self::fail()
     }
+    fn text_at<'a>(&'a self, _: &'a RevId, _: &'a str) -> OwnershipRead<'a, Option<String>> {
+        Self::fail()
+    }
 }
 
 /// The store-backed admin check: the config's projects and their placements, the config

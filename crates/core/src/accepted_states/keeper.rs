@@ -8,7 +8,7 @@ use mintswarm_domain::auth::MergedChange;
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReads};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::{Kinds, Login, RepoRole};
-use mintswarm_domain::vcs::BranchName;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     ClientError, CommitRange, EMPTY_TREE, GitHubReads, GitHubRepoReads, Permissions, RangeCommit,
     Token, TokenClient,
@@ -201,6 +201,21 @@ impl OwnershipReads for KeeperOwnershipReads {
             let token = self.token(READ).await?;
             self.reads
                 .read_permission(&token, login)
+                .await
+                .map_err(|error| unavailable(READ, &error))
+        })
+    }
+    fn text_at<'a>(
+        &'a self,
+        commit: &'a RevId,
+        path: &'a str,
+    ) -> OwnershipRead<'a, Option<String>> {
+        Box::pin(async move {
+            const READ: &str = "installation";
+            let token = self.token(READ).await?;
+            self.reads
+                .repo_reads(&token)
+                .read_text(commit, &RepoPath(path.as_bytes().to_vec()))
                 .await
                 .map_err(|error| unavailable(READ, &error))
         })
