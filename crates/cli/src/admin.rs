@@ -505,10 +505,12 @@ fn branch_name(branch: Branch) -> &'static str {
 }
 
 /// `text` safe to write on a terminal: newline and tab kept, and every other control character
-/// (C0, DEL and C1), every format character of Unicode category Cf (U+00AD, U+0600 to U+0605,
-/// U+061C, U+06DD, U+070F, U+180E, U+200B to U+200F, U+202A to U+202E, U+2060 to U+2064, U+2066
-/// to U+206F, U+FEFF, U+FFF9 to U+FFFB, U+E0001 and U+E0020 to U+E007F, the bidi controls among
-/// them) and the separators U+2028 and U+2029 written as `\u{..}`.
+/// (C0, DEL and C1), every format character of Unicode category Cf as of Unicode 15.1 (U+00AD,
+/// U+0600 to U+0605, U+061C, U+06DD, U+070F, U+0890 and U+0891, U+08E2, U+180E, U+200B to
+/// U+200F, U+202A to U+202E, U+2060 to U+2064, U+2066 to U+206F, U+FEFF, U+FFF9 to U+FFFB,
+/// U+110BD, U+110CD, U+13430 to U+1343F, U+1BCA0 to U+1BCA3, U+1D173 to U+1D17A, U+E0001 and
+/// U+E0020 to U+E007F, the bidi controls among them) and the separators U+2028 and U+2029
+/// written as `\u{..}`.
 pub(crate) fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -520,6 +522,8 @@ pub(crate) fn shown(text: &str) -> String {
             | '\u{061C}'
             | '\u{06DD}'
             | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'
@@ -529,6 +533,11 @@ pub(crate) fn shown(text: &str) -> String {
             | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0001}'
             | '\u{E0020}'..='\u{E007F}' => true,
             _ => false,
@@ -562,6 +571,8 @@ mod tests {
         assert_eq!(shown("@octo\u{200b}cat"), "@octo\\u{200b}cat");
         assert_eq!(shown("\u{feff}a\u{2028}b"), "\\u{feff}a\\u{2028}b");
         assert_eq!(shown("@octo\u{2060}cat"), "@octo\\u{2060}cat");
+        assert_eq!(shown("@octo\u{1d173}cat"), "@octo\\u{1d173}cat");
+        assert_eq!(shown("@octo\u{1bca0}cat"), "@octo\\u{1bca0}cat");
         assert_eq!(
             shown("a\u{e0001}b\u{e0041}c\u{e007f}d\u{ad}e"),
             "a\\u{e0001}b\\u{e0041}c\\u{e007f}d\\u{ad}e"
