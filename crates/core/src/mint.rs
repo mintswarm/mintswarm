@@ -85,6 +85,11 @@ pub struct MintSource {
 /// The bee's config is the one [`BotIdentity::config_path`] names. The keeper's is the one
 /// [`keeper_config`] gives, through [`keeper_token_client`], refused before any key is read or
 /// request sent; the config it checked is the one minted with.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the role, the repository, the permissions, where to mint, the environment, the key \
+              store and the token sources are each given, as no config is read here"
+)]
 pub async fn mint_token(
     role: Role,
     owner: &str,
