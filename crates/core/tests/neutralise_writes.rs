@@ -10,12 +10,14 @@
 //!   squash surfaces;
 //! - on a fork of the source, a bare `#N` reaches the tracker unchanged;
 //! - a text with no source reference reaches the tracker byte-identical.
+//! - an issue body rewrite's 404 reads as not found, and its rate limit keeps GitHub's wait.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use mintswarm_core::keeper_client::KeeperClient;
 use mintswarm_core::state_sync::report::{self, Report};
@@ -23,6 +25,7 @@ use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind};
 use mintswarm_core::tracker::github::{GitHubClients, GitHubTracker, InstallationTokens};
 use mintswarm_core::tracker::handles;
 use mintswarm_core::tracker::sources::ResolvedSources;
+use mintswarm_core::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::source_ref::{RepoLocator, SourceRefs, SourceRepo, Surface, neutralise};
 use mintswarm_domain::tracker::{
@@ -37,6 +40,7 @@ use mintswarm_github::{
     Kinds, MergeClient, NOTE_MARKER, Permissions, PullWrites, RetryPolicy, ReviewWrites,
     SecretBytes, StatusClient, Token, TokenClient, TokenError,
 };
+use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 
 const BOT: &str = "mintswarm-dev-keeper[bot]";
@@ -659,4 +663,44 @@ async fn a_squash_merge_sends_its_title_and_message_neutralised() {
     let (sent_title, sent_message) = squash_merge(LANDING, title, PLAIN).await;
     assert_eq!(sent_title.as_bytes(), title.as_bytes());
     assert_eq!(sent_message.as_bytes(), PLAIN.as_bytes());
+}
+
+#[tokio::test]
+async fn a_body_rewrite_of_an_issue_github_does_not_have_is_not_found() {
+    let github = Responder::start().await;
+    let tracker = tracker(&github, LANDING);
+    github.reply(404, r#"{"message":"Not Found"}"#);
+    let error = tracker
+        .rewrite_issue_body(ISSUE, SOURCED.to_owned())
+        .await
+        .unwrap_err();
+    assert_eq!(error.read_failure(), ReadFailureKind::NotFound, "{error:?}");
+    assert!(!error.may_clear(), "{error:?}");
+    let request = github.requests().pop().unwrap();
+    assert_eq!(request.method, "PATCH");
+}
+
+#[tokio::test]
+async fn a_rate_limited_body_rewrite_keeps_githubs_wait() {
+    let github = Responder::start().await;
+    let tracker = tracker(&github, LANDING);
+    github.reply_with(
+        429,
+        &[("retry-after", "60")],
+        r#"{"message":"API rate limit exceeded"}"#,
+    );
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        tracker.rewrite_issue_body(ISSUE, SOURCED.to_owned()),
+    )
+    .await
+    .expect("the rewrite does not wait out the limit")
+    .unwrap_err();
+    let ReadFailureKind::RateLimited { retry_after } = error.read_failure() else {
+        panic!("not a rate limit: {error:?}");
+    };
+    assert!(retry_after.is_some(), "{error:?}");
+    let failure = attempt_failure(&error);
+    assert_eq!(failure.outcome, AttemptOutcomeKind::Throttled, "{error:?}");
+    assert_eq!(failure.retry_after, retry_after);
 }
