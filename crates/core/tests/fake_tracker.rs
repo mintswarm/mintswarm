@@ -10,12 +10,14 @@ use mintswarm_core::testing::tracker::{
     FakeCall, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
 };
 use mintswarm_core::tracker::Listing;
+use mintswarm_domain::cla::{CommitIdentity, PrCommit};
 use mintswarm_domain::field::{
     FieldChange, FieldChangeKind, FieldError, FieldFinding, FieldRead, FieldRef, FieldSource,
     FieldValue,
 };
 use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+use mintswarm_domain::source_ref::{Neutralised, RepoLocator, SourceRefs, Surface, neutralise};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, Assignee, AssignmentReason, Assignments, ChangedFile, CheckRun,
     CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits,
@@ -654,6 +656,19 @@ fn with_pull() -> FakeTracker {
     fake
 }
 
+/// `text` neutralised on the squash title surface of a repository that reads from no source,
+/// so unchanged.
+fn title(text: &str) -> Neutralised {
+    let landing = RepoLocator::parse("acme/widgets").unwrap();
+    neutralise(text, Surface::SquashTitle, &landing, &SourceRefs::empty())
+}
+
+/// `text` neutralised on the squash message surface, unchanged as [`title`] gives a title.
+fn message(text: &str) -> Neutralised {
+    let landing = RepoLocator::parse("acme/widgets").unwrap();
+    neutralise(text, Surface::SquashMessage, &landing, &SourceRefs::empty())
+}
+
 fn merge_token() -> Token {
     Token::new(MERGE_TOKEN.to_owned(), u64::MAX)
 }
@@ -828,7 +843,8 @@ async fn a_merge_at_the_head_succeeds_and_is_recorded_with_its_token() {
             &merge_token(),
             PR,
             RevId(HEAD.into()),
-            "Title (#400)".into(),
+            title("Title (#400)"),
+            message("* feat(core): one\n\n* fix(core): two"),
         )
         .await;
     let commit = RevId(format!("{:040x}", 400));
@@ -849,11 +865,17 @@ async fn a_merge_at_the_head_succeeds_and_is_recorded_with_its_token() {
             pr,
             sha,
             title,
+            message,
             token,
         } => {
             assert_eq!(
-                (pr, sha, title.as_str()),
-                (&PR, &RevId(HEAD.into()), "Title (#400)")
+                (pr, sha, title.as_str(), message.as_str()),
+                (
+                    &PR,
+                    &RevId(HEAD.into()),
+                    "Title (#400)",
+                    "* feat(core): one\n\n* fix(core): two"
+                )
             );
             assert!(
                 token.expose() == MERGE_TOKEN,
@@ -864,9 +886,55 @@ async fn a_merge_at_the_head_succeeds_and_is_recorded_with_its_token() {
     }
     // A second merge of the merged pull request is refused.
     assert_eq!(
-        fake.merge(&merge_token(), PR, RevId(HEAD.into()), "Title".into())
+        fake.merge(&merge_token(), PR, RevId(HEAD.into()), title("Title"), message(""))
             .await,
         Ok(MergeOutcome::NotMergeable)
+    );
+}
+
+#[test]
+fn the_fakes_neutraliser_gives_every_text_back_unchanged() {
+    let fake = fake();
+    for text in [
+        "feat(core): upstream/widgets#3 and #12 (#400)",
+        "See https://github.com/upstream/widgets/issues/4.\r\nCo-authored-by: Ann <ann@example.com>",
+        "",
+    ] {
+        for surface in [Surface::SquashTitle, Surface::SquashMessage] {
+            assert_eq!(fake.neutralise(text, surface).as_str(), text, "{surface:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pull_commits_are_the_seeded_ones() {
+    let fake = with_pull();
+    assert_eq!(fake.read_pull_commits(PR).await, Ok(Vec::new()));
+    let commit = PrCommit {
+        sha: "1".repeat(40),
+        author: CommitIdentity {
+            name: Some("Ann".into()),
+            email: Some("ann@example.com".into()),
+            account: None,
+        },
+        committer: CommitIdentity {
+            name: None,
+            email: None,
+            account: None,
+        },
+        message: "feat(core): one".into(),
+        verified: true,
+    };
+    fake.set_pull_commits(&PR, vec![commit.clone()]);
+    assert_eq!(fake.read_pull_commits(PR).await, Ok(vec![commit]));
+    assert_eq!(
+        fake.read_pull_commits(PrNumber(401)).await,
+        Err(FakeTrackerError::NoSuchPull { pr: PrNumber(401) })
+    );
+    fake.fail_next_call(FakeCall::ReadPullCommits);
+    assert_eq!(
+        fake.read_pull_commits(PR).await,
+        Err(FakeTrackerError::CallFailed(FakeCall::ReadPullCommits))
     );
 }
 
@@ -876,7 +944,7 @@ async fn a_head_moved_between_check_and_merge_is_head_moved() {
     let checked = fake.read_pull(PR).await.unwrap().head;
     fake.move_head(&PR, RevId(MOVED.into()));
     assert_eq!(
-        fake.merge(&merge_token(), PR, checked, "Title".into())
+        fake.merge(&merge_token(), PR, checked, title("Title"), message(""))
             .await,
         Ok(MergeOutcome::HeadMoved)
     );
@@ -891,14 +959,14 @@ async fn a_scripted_refusal_is_not_mergeable() {
     fake.script_merge(&PR, FakeMerge::NotMergeable);
     let head = RevId(HEAD.into());
     assert_eq!(
-        fake.merge(&merge_token(), PR, head.clone(), "Title".into())
+        fake.merge(&merge_token(), PR, head.clone(), title("Title"), message(""))
             .await,
         Ok(MergeOutcome::NotMergeable)
     );
     assert!(!fake.pull(&PR).unwrap().merged);
     // The script is used up: the next merge is answered from the state.
     assert!(matches!(
-        fake.merge(&merge_token(), PR, head, "Title".into()).await,
+        fake.merge(&merge_token(), PR, head, title("Title"), message("")).await,
         Ok(MergeOutcome::Merged(_))
     ));
 }
@@ -911,7 +979,7 @@ async fn a_lost_merge_says_whether_it_may_have_landed() {
     let mut landed = Vec::new();
     for _ in 0..2 {
         let error = fake
-            .merge(&merge_token(), PR, RevId(HEAD.into()), "Title".into())
+            .merge(&merge_token(), PR, RevId(HEAD.into()), title("Title"), message(""))
             .await
             .unwrap_err();
         landed.push(FakeTracker::may_have_landed(&error));
@@ -936,7 +1004,7 @@ async fn scripted_merges_carry_their_effect_on_the_pull_request() {
         },
     );
     assert_eq!(
-        fake.merge(&merge_token(), PR, head.clone(), "Title".into())
+        fake.merge(&merge_token(), PR, head.clone(), title("Title"), message(""))
             .await,
         Ok(MergeOutcome::HeadMoved)
     );
@@ -945,7 +1013,7 @@ async fn scripted_merges_carry_their_effect_on_the_pull_request() {
     // A scripted refusal leaves the pull request as it is.
     fake.script_merge(&PR, FakeMerge::NotMergeable);
     assert_eq!(
-        fake.merge(&merge_token(), PR, moved.clone(), "Title".into())
+        fake.merge(&merge_token(), PR, moved.clone(), title("Title"), message(""))
             .await,
         Ok(MergeOutcome::NotMergeable)
     );
@@ -957,7 +1025,7 @@ async fn scripted_merges_carry_their_effect_on_the_pull_request() {
     // A lost merge that did not land leaves it as it is too.
     fake.script_merge(&PR, FakeMerge::Lost { landed: true });
     let error = fake
-        .merge(&merge_token(), PR, moved.clone(), "Title".into())
+        .merge(&merge_token(), PR, moved.clone(), title("Title"), message(""))
         .await
         .unwrap_err();
     assert!(FakeTracker::may_have_landed(&error));
@@ -971,7 +1039,7 @@ async fn scripted_merges_carry_their_effect_on_the_pull_request() {
         }),
     );
     let error = fake
-        .merge(&merge_token(), PR, moved.clone(), "Title".into())
+        .merge(&merge_token(), PR, moved.clone(), title("Title"), message(""))
         .await
         .unwrap_err();
     assert!(FakeTracker::may_have_landed(&error));
@@ -989,7 +1057,7 @@ async fn scripted_merges_carry_their_effect_on_the_pull_request() {
         }),
     );
     assert_eq!(
-        fake.merge(&merge_token(), PR, head, "Title".into()).await,
+        fake.merge(&merge_token(), PR, head, title("Title"), message("")).await,
         Ok(MergeOutcome::Merged(Merged {
             sha: commit.clone()
         }))
@@ -1011,7 +1079,7 @@ async fn a_scripted_merge_of_an_unknown_pull_request_is_no_such_pull() {
             &merge_token(),
             other.clone(),
             RevId(HEAD.into()),
-            "Title".into()
+            title("Title"), message("")
         )
         .await,
         Err(FakeTrackerError::NoSuchPull { pr: other })
@@ -1043,7 +1111,7 @@ async fn an_unmergeable_pull_request_is_not_mergeable_before_its_head_is_checked
             let fake = fake();
             fake.add_pull(seeded.clone());
             assert_eq!(
-                fake.merge(&merge_token(), PR, sha.clone(), "Title".into())
+                fake.merge(&merge_token(), PR, sha.clone(), title("Title"), message(""))
                     .await,
                 Ok(MergeOutcome::NotMergeable),
                 "{seeded:?} at {sha:?}"
@@ -1058,7 +1126,7 @@ async fn an_unmergeable_pull_request_is_not_mergeable_before_its_head_is_checked
         ..pull()
     });
     assert!(matches!(
-        fake.merge(&merge_token(), PR, head, "Title".into()).await,
+        fake.merge(&merge_token(), PR, head, title("Title"), message("")).await,
         Ok(MergeOutcome::Merged(_))
     ));
 }
@@ -1070,21 +1138,21 @@ async fn every_merge_call_is_recorded_whatever_its_outcome() {
     let head = RevId(HEAD.into());
     let moved = RevId(MOVED.into());
     let _ = fake
-        .merge(&merge_token(), PR, head.clone(), "Lost".into())
+        .merge(&merge_token(), PR, head.clone(), title("Lost"), message(""))
         .await;
     let _ = fake
-        .merge(&merge_token(), PR, moved.clone(), "Moved".into())
+        .merge(&merge_token(), PR, moved.clone(), title("Moved"), message(""))
         .await;
     let _ = fake
         .merge(
             &merge_token(),
             PrNumber(401),
             head.clone(),
-            "Unknown".into(),
+            title("Unknown"), message(""),
         )
         .await;
     let _ = fake
-        .merge(&merge_token(), PR, head.clone(), "Merged".into())
+        .merge(&merge_token(), PR, head.clone(), title("Merged"), message(""))
         .await;
     let recorded: Vec<_> = fake
         .writes()
@@ -1095,6 +1163,7 @@ async fn every_merge_call_is_recorded_whatever_its_outcome() {
                 sha,
                 title,
                 token,
+                ..
             } => {
                 assert!(
                     token.expose() == MERGE_TOKEN,
