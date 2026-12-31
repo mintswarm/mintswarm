@@ -1,5 +1,6 @@
-//! [`FactsServiceImpl`], the RPCs of `mintswarm.facts.v1.FactsService` over the facts table: the
-//! fact feed's `ListFacts`, and `GetReport`, the report `tool metrics report` prints.
+//! [`FactsServiceImpl`], the RPCs of `mintswarm.facts.v1.FactsService` over the facts table, the
+//! totals table and the telemetry sink: the fact feed's `ListFacts`, `GetReport`, the report
+//! `tool metrics report` prints, and `GetTotals`, the totals snapshot.
 //!
 //! - **Cursor.** A page's `next` is its last row's feed id as hyphenated UUID text, and `after`
 //!   on an empty page. An `after` that does not parse as a UUID is `INVALID_ARGUMENT`
@@ -7,9 +8,10 @@
 //! - **Limit.** Zero reads as [`PAGE_SIZE_DEFAULT`], a larger limit is capped at
 //!   [`PAGE_SIZE_MAX`], and a negative one is `INVALID_ARGUMENT` `LIMIT_INVALID`.
 //! - **Failures.** No connection, a closed one or no answer in time is `UNAVAILABLE`
-//!   `DATABASE_UNAVAILABLE`; any other failure, a stored row that does not decode included, is
-//!   `INTERNAL` `DATABASE_FAILED`. Each failure is logged.
-//! - **Sessions.** With [`FactsServiceImpl::with_sessions`], both RPCs call the session check
+//!   `DATABASE_UNAVAILABLE`; any other failure, a stored row or runner sample that does not
+//!   decode included, is `INTERNAL` `DATABASE_FAILED`. This holds alike for the facts table, the
+//!   totals table and the telemetry sink. Each failure is logged.
+//! - **Sessions.** With [`FactsServiceImpl::with_sessions`], every RPC calls the session check
 //!   first while at least one login provider is served at the time of the call.
 //! - **Report.** `GetReport` reads every row in feed order through [`PgFacts::every`], decodes
 //!   each with [`otlp::decode_bytes`], and folds, reports and renders them with
@@ -21,17 +23,25 @@
 //!   unset, at the service's clock: `SystemTime::now` unless [`FactsServiceImpl::with_clock`]
 //!   sets another. A clock before the Unix epoch is logged and answered `INTERNAL`
 //!   `CLOCK_INVALID`.
+//! - **Totals.** `GetTotals`, after the session check, reads every live instance's series through
+//!   [`PgTotals::read`], paired with [`HISTOGRAMS`], and every stored runner sample through
+//!   [`TelemetrySink::read`], and answers the totals snapshot [`otlp::totals_snapshot`] builds:
+//!   one resource per live instance, by id, then every sample's resources as the runner sent
+//!   them, newest first. Every value comes from the database, so every instance reading the
+//!   same rows answers the same bytes. A stored histogram the read cannot pair is logged and
+//!   left out.
 //!
-//! The rows' bytes go to [`otlp::list_facts_page`] and [`otlp::decode_bytes`], so this module
-//! names no OTLP type.
+//! The rows' bytes go to [`otlp::list_facts_page`], [`otlp::decode_bytes`] and
+//! [`otlp::totals_snapshot`], and the totals as plain values, so this module names no OTLP type.
 
 use std::str::FromStr as _;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mintswarm_proto::facts::v1::facts_service_server::FactsService;
 use mintswarm_proto::facts::v1::{
-    FactsReportFormat, FactsReportGrouping, GetReportRequest, GetReportResponse, ListFactsRequest,
-    ListFactsResponse,
+    FactsReportFormat, FactsReportGrouping, GetReportRequest, GetReportResponse, GetTotalsRequest,
+    GetTotalsResponse, ListFactsRequest, ListFactsResponse,
 };
 use mintswarm_proto::otlp;
 use mintswarm_proto::prost_types::Timestamp;
@@ -40,24 +50,33 @@ use mintswarm_rules::metrics::{By, Window, fold, report};
 use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
 
+use super::plane::PLANE_SERVICE_NAME;
 use super::{PgFacts, PgFactsError, StoredFact};
 use crate::auth_service::SessionCheck;
 use crate::observe::{PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, error};
+use crate::telemetry_sink::{TelemetrySink, TelemetrySinkError};
+use crate::totals::{HISTOGRAMS, InstanceTotals, PgTotals, PgTotalsError, SeriesValue};
 
-/// The fact feed's `FactsService` over a [`PgFacts`] store.
+/// The fact feed's `FactsService` over a [`PgFacts`] store, the totals table ([`PgTotals`]) and
+/// the telemetry sink ([`TelemetrySink`]).
 #[derive(Clone, Debug)]
 pub struct FactsServiceImpl {
     store: PgFacts,
+    totals: PgTotals,
+    telemetry: Arc<dyn TelemetrySink>,
     sessions: Option<SessionCheck>,
     /// The time a report without `at` is rendered at.
     clock: fn() -> SystemTime,
 }
 
 impl FactsServiceImpl {
-    /// The service over `store`, answering without a session.
-    pub fn new(store: PgFacts) -> Self {
+    /// The service over the facts `store`, the `totals` table and the `telemetry` sink, answering
+    /// without a session.
+    pub fn new(store: PgFacts, totals: PgTotals, telemetry: Arc<dyn TelemetrySink>) -> Self {
         Self {
             store,
+            totals,
+            telemetry,
             sessions: None,
             clock: SystemTime::now,
         }
@@ -70,7 +89,7 @@ impl FactsServiceImpl {
         self
     }
 
-    /// The service requiring a session through `check` on both RPCs called while at least one
+    /// The service requiring a session through `check` on every RPC called while at least one
     /// login provider is served at the time of the call: a refused session is
     /// `UNAUTHENTICATED`, before the request is read.
     #[must_use]
@@ -217,6 +236,32 @@ pub(crate) fn store_status(failure: PgFactsError) -> Status {
         PgFactsError::Query(error) => error.is_closed(),
         _ => false,
     };
+    unreachable_or_failed(unreachable)
+}
+
+/// The status of a totals table failure, logged, as [`store_status`] gives a facts store's.
+pub(crate) fn totals_status(failure: PgTotalsError) -> Status {
+    tracing::warn!(error = %failure, "a totals read failed");
+    let unreachable = match &failure {
+        PgTotalsError::Pool(_) | PgTotalsError::Unanswered(_) => true,
+        PgTotalsError::Query(error) => error.is_closed(),
+        _ => false,
+    };
+    unreachable_or_failed(unreachable)
+}
+
+/// The status of a telemetry sink failure, logged, as [`store_status`] gives a facts store's.
+pub(crate) fn sink_status(failure: TelemetrySinkError) -> Status {
+    tracing::warn!(error = %failure, "a telemetry sink read failed");
+    let unreachable = match &failure {
+        TelemetrySinkError::Pool(_) | TelemetrySinkError::Unanswered(_) => true,
+        TelemetrySinkError::Postgres(error) => error.is_closed(),
+    };
+    unreachable_or_failed(unreachable)
+}
+
+/// `UNAVAILABLE` `DATABASE_UNAVAILABLE` when `unreachable`, else `INTERNAL` `DATABASE_FAILED`.
+fn unreachable_or_failed(unreachable: bool) -> Status {
     if unreachable {
         error(
             Code::Unavailable,
@@ -226,6 +271,35 @@ pub(crate) fn store_status(failure: PgFactsError) -> Status {
         )
     } else {
         failed()
+    }
+}
+
+/// `instance` as the snapshot builder's plain input, its id as hyphenated UUID text.
+fn totals_instance(instance: InstanceTotals) -> otlp::TotalsInstance {
+    otlp::TotalsInstance {
+        id: instance.instance.id.hyphenated().to_string(),
+        started: instance.instance.started,
+        flushed: instance.flushed,
+        series: instance
+            .series
+            .into_iter()
+            .map(|series| otlp::TotalsSeries {
+                name: series.name,
+                labels: series.labels,
+                value: match series.value {
+                    SeriesValue::Counter(value) => otlp::TotalsValue::Counter(value),
+                    SeriesValue::Histogram {
+                        bounds,
+                        counts,
+                        sum,
+                    } => otlp::TotalsValue::Histogram {
+                        bounds: bounds.to_vec(),
+                        counts,
+                        sum,
+                    },
+                },
+            })
+            .collect(),
     }
 }
 
@@ -280,5 +354,34 @@ impl FactsService for FactsServiceImpl {
         let ledger = fold(facts);
         let text = render(&report(&ledger, &window, by), format, at);
         Ok(Response::new(GetReportResponse { text }))
+    }
+
+    async fn get_totals(
+        &self,
+        request: Request<GetTotalsRequest>,
+    ) -> Result<Response<GetTotalsResponse>, Status> {
+        self.authenticate(&request).await?;
+        let read = self.totals.read(HISTOGRAMS).await.map_err(totals_status)?;
+        let samples = self.telemetry.read().await.map_err(sink_status)?;
+        for unpaired in &read.unpaired {
+            tracing::warn!(
+                instance = %unpaired.instance,
+                name = %unpaired.name,
+                labels = ?unpaired.labels,
+                why = ?unpaired.why,
+                "a stored histogram is left out of the totals snapshot"
+            );
+        }
+        let instances: Vec<_> = read.instances.into_iter().map(totals_instance).collect();
+        let response = otlp::totals_snapshot(
+            PLANE_SERVICE_NAME,
+            &instances,
+            samples.iter().map(|sample| sample.bytes.as_slice()),
+        )
+        .map_err(|failure| {
+            tracing::warn!(error = %failure, "a stored runner sample does not decode");
+            failed()
+        })?;
+        Ok(Response::new(response))
     }
 }

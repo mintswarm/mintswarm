@@ -88,8 +88,8 @@ use mintswarm_core::keeper::merge::MergeTracker;
 use mintswarm_core::keeper::shape::PgHeadShapes;
 use mintswarm_core::queue::{PgJobQueue, PgJobQueueError};
 use mintswarm_core::state_sync::queue::{
-    Entry, EvaluateHandler, Evaluator, Pair, Sink, StateSync, TRIGGERED_PRIORITY, evaluate_key,
-    plan_evaluate, plan_pair,
+    Entry, EvaluateHandler, Evaluator, FactWriter, Pair, Sink, StateSync, TRIGGERED_PRIORITY,
+    evaluate_key, plan_evaluate, plan_pair,
 };
 use mintswarm_core::state_sync::rule::Cause;
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
@@ -118,6 +118,7 @@ use mintswarm_github::{
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::Coalesced;
 use mintswarm_proto::job::v1::JobKind;
+use mintswarm_proto::otlp::Origin;
 use tokio::sync::{Notify, mpsc};
 
 use crate::serve::Report;
@@ -589,6 +590,8 @@ pub struct LoadSetup<P: ProjectBuilder> {
     pub relay: DeliveryRelay,
     /// Where each evaluation's line goes; the sweeps' go to the one [`Tables::register`] takes.
     pub sink: Sink,
+    /// The plane process as the writer of the facts the evaluators build.
+    pub origin: Origin,
     /// The priority reads, when the plane runs `priority_read` jobs: each loaded project's
     /// entry goes in its table, with the project's own tracker, and its `priority_read` is
     /// planned.
@@ -696,7 +699,9 @@ pub async fn load_projects_after<P, S>(
 ///
 /// For each it reads the project's loaded settings, builds its tracker and stores with the
 /// builder, builds its handle registry from its trackers as the module says, and sets its effect
-/// entry, sweep (over its code repositories), commit entry and swept entry in the tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, the
+/// entry, sweep (over its code repositories), commit entry and swept entry in the tables. With `tracker.state` it also sets its evaluators (approvals and the keeper on, state-sync's
+/// transitions written as facts by [`LoadSetup::origin`] on the decision tracker's record, with
+/// the components the settings read from labels, the
 /// keeper's skipped poster with the built bee logins, and a `skipped_poster_off` line when there
 /// are none, and the keeper's plane events appended through [`Tables::plane_events`] when it is
 /// set) and hand-off (approvals on, given the project's GitHub source trackers' locators, whose
@@ -889,6 +894,18 @@ pub async fn load_projects<P>(
             project.clone(),
         )))
         .with_sink(Arc::clone(&setup.sink));
+        let evaluator = match trackers
+            .iter()
+            .find(|tracker| &tracker.tracker_key == decision_tracker)
+        {
+            Some(record) => evaluator.with_facts(FactWriter {
+                origin: setup.origin.clone(),
+                tracker: record.clone(),
+                components: settings.components.clone(),
+                component_names: settings.component_names.clone(),
+            }),
+            None => evaluator,
+        };
         let evaluator = match tables.plane_events.get() {
             Some(plane_events) => evaluator.with_plane_events(Arc::clone(plane_events)),
             None => evaluator,

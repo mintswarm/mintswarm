@@ -138,6 +138,7 @@ use std::time::Duration;
 
 pub use mintswarm_domain::records::{Mode, ReviewCaps, ReviewClear};
 
+use mintswarm_domain::component_label::{ComponentLabels, Error as ComponentLabelError};
 use mintswarm_domain::field::{
     FieldMap, FieldMapError, FieldMapSpec, FieldSource, LabelPattern, OptionSpec, SourceSpec,
 };
@@ -709,6 +710,14 @@ impl RepoConfig {
         &self.components
     }
 
+    /// The component labels `tracker.components` gives, [`ComponentLabels::from_block`] of the
+    /// block; the field-mode default when it is absent. The load checks only the block's shape,
+    /// so a template without one `{name}`, or a labels-mode block without one, is an error here,
+    /// and whether the labels suit the components is [`ComponentLabels::checked`] apart.
+    pub fn component_labels(&self) -> Result<ComponentLabels, ComponentLabelError> {
+        ComponentLabels::from_block(self.value.pointer("/tracker/components"))
+    }
+
     /// The role's map from `tracker.fields.<role>`, `None` when the entry is absent or `off`.
     ///
     /// The entry was checked at load when the role was registered then; an entry that does not
@@ -1069,12 +1078,7 @@ pub(crate) fn check_tracker(
         None => Kinds::issue_types([]),
     };
     if let Some(components) = tracker.get("components") {
-        strings_only(
-            components,
-            &path.key("components"),
-            &["source", "label", "field"],
-            &[],
-        )?;
+        check_components_block(components, &path.key("components"))?;
     }
     let state = match tracker.get("state") {
         Some(state) => check_tracker_value(state, &path.key("state"), true)?.1,
@@ -1110,6 +1114,28 @@ pub(crate) fn check_tracker(
         short_title,
         actions,
     })
+}
+
+/// `tracker.components`: the strings `source`, `label` and `field`, and `labels`, a mapping of
+/// component names to non-empty label strings. Whether the template holds `{name}` once and
+/// whether `labels` names declared components is for the users of the labels to check
+/// ([`RepoConfig::component_labels`]).
+fn check_components_block(value: &Value, path: &Path) -> Result<(), Error> {
+    let map = mapping(value, path)?;
+    known(map, path, &["source", "label", "field", "labels"])?;
+    for (key, value) in map {
+        let key_path = path.key(key);
+        if key != "labels" {
+            string(value, &key_path)?;
+            continue;
+        }
+        for (name, label) in mapping(value, &key_path)? {
+            if string(label, &key_path.key(name))?.is_empty() {
+                return Err(Error::schema(&key_path.key(name), "must not be empty"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `tracker.kinds`, built into a [`Kinds`]. A missing `source` reads as `issue_types`; a missing

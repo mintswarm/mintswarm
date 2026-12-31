@@ -357,6 +357,7 @@ decision_tracker: acme--widgets
 - **Keep the organisation issue fields at `source: field`:** `tracker.state` (`msw-state`), `tracker.plan_verdict` (`msw-plan`), `tracker.decomp_verdict` (`msw-decomp`), `tracker.short_title` (`msw-short-title`) and `tracker.fields.size` (`Effort`). Create them in your organisation (below).
 - **Replace `components`** with your own: one entry per part of your repository, each with a `description` and its `paths`. Keep an `agents` component that covers the tooling's paths: the stages treat its paths as protected.
 - **Replace `shared`** with the files any component may touch.
+- **Name your component labels** in `tracker.components`, with the labels your tracker already uses. `label` is a template that holds `{name}` exactly once, with any prefix or suffix or none: `component:{name}`, `area/{name}` and a bare `{name}` all work. `labels`, optional, maps a component to its exact label, for labels no one template builds, such as `station: "svc:station"` beside a bare `{name}` for `infra`. A label may hold any character GitHub allows, `:` included. Only the labels built for your declared components count as component labels, so `bug` is never read as one; the one label a template or `labels` must not build is mintswarm's own `msw-<family>:<value>`. In `source: labels` mode `label` is required; in `source: field` mode it names the labels put on pull requests, `component:{name}` when absent.
 - **Replace each mintswarm value:**
   - `tracker.ingest.trusted.authors`: your maintainers' logins, the people who may set the trusted label. An issue enters work only when it carries a label of `tracker.ingest.trusted.labels` that one of them, or one of your own Apps, the keeper and the bee, set; an issue one of them wrote without the label does not. Leave the Apps out of the list, since their logins come from their App configs. A `match` key in `tracker.ingest` is accepted and not read, so even `match: all` counts no author as a reporter;
   - `tracker.actions.merge.apps`: your keeper's slug. `mintswarm-server tool land` acts only as a keeper whose slug is listed there;
@@ -383,7 +384,9 @@ tracker:
     implementation: { issue_type: Task }
   components:
     source: labels
-    label: "component:{name}"
+    label: "{name}"
+    labels:
+      app: "svc:widgets"
   state:
     source: field
     field: msw-state
@@ -521,7 +524,7 @@ It reports, as `activity:` findings, a gate whose command the runner's default a
 - **Issue types.** The organisation's issue types include `Design`, `Plan` and `Task`, the names `tracker.kinds` uses. `Goal` and `Idea` are optional types, named by `tracker.kinds.goal` and `tracker.kinds.idea`: a Goal is a milestone-tracking issue that is not work, and using goals as targets and in the UI is planned; an Idea is not work.
 - **Issue fields.** An organisation admin creates the organisation issue fields once: `msw-state`, a single select whose options are the names in `tracker.state.options`, `plan approved` included; `msw-plan` and `msw-decomp`, single selects with the options `blocked`, `uncertain`, `needs-review`, `likely-safe` and `safe`, in that order; `msw-short-title`, free text; and `Effort`, a single select with the options in `tracker.fields.size.options`. When the bot can read neither the repository's issue fields nor the organisation's, once the first issue exists, set each field on it in GitHub and run `python3 .mintswarm/dogfood/github/msw-state.py fields resolve <issue> --base origin/main`, which learns their ids into `~/.config/mintswarm/issue-fields.json`. Where issue fields are not available, every block takes `source: labels` instead.
 - **Issue status.** `tracker.state.status: issue_status` sets GitHub's issue status from the state's `status`: the repository's statuses must include `Todo`, `In progress`, `In review` and `Done`, or set `status: off`.
-- **Labels.** Create `mintswarm`, the trusted label in `tracker.ingest.trusted.labels`, and one `component:<name>` label per component. To hand an issue to mintswarm, a maintainer sets `mintswarm` on it. When someone else set the label first, remove it and set it again, since only who set it last counts.
+- **Labels.** Create `mintswarm`, the trusted label in `tracker.ingest.trusted.labels`, and use your own existing labels for the components, as `tracker.components` names them; create only those that do not exist yet. To hand an issue to mintswarm, a maintainer sets `mintswarm` on it. When someone else set the label first, remove it and set it again, since only who set it last counts.
 - **Conventions.** The stages follow your `AGENTS.md` and `CONTRIBUTING.md`. Write them, with your language, style and commit rules.
 
 ### Gates
@@ -773,6 +776,17 @@ Then, in the keeper App's settings (organisation settings, Developer settings, G
 4. Check that **Subscribe to events** lists the events of `keeper.json`'s `default_events`.
 
 GitHub sends a `ping` at once; the App's **Advanced**, **Recent Deliveries** shows it answered `202`. The bee keeps no webhook.
+
+### Choose the ownership policy
+
+The plane trusts the owners that `CODEOWNERS` names for `.mintswarm/config.yaml` only at an accepted state, which the host operator records once. From your checkout with the environment file sourced, run:
+
+```sh
+MINTSWARM_DATABASE_PASSWORD_FILE=~/.config/mintswarm/acme/widgets/db-password \
+  mintswarm-server setup ownership --config ~/.config/mintswarm/acme/widgets/serve.yaml
+```
+
+It shows the rules of `main` read from its rulesets as the keeper, or asks whether `main` requires Code Owners review and dismisses stale approvals when they cannot be read; classic branch protection is never read. It then asks `changes`, `github` or `reviewed`, and `bypass_by_owner` under `reviewed`, and shows the config owners at the head of `main`. Only `yes` records that head as the first accepted state and writes `installation.ownership` into `serve.yaml`; anything else writes nothing. Then `systemctl --user restart mintswarm-serve`, since `serve` reads the policy at start. [Setting up ownership](../architecture/authentication.md#setting-up-ownership-setup-ownership) describes the prompts, the writes and what a failed write leaves.
 
 ### The runner directory
 

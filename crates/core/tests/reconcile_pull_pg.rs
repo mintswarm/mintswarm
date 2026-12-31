@@ -271,7 +271,10 @@ impl Fixture {
         self.plan(key).await;
         let taken = self.take().await;
         let id = taken.job.id.clone();
-        let result = handler.run(taken.job).await;
+        let result = handler
+            .run(taken.job)
+            .await
+            .map_err(|failed| failed.failure);
         match &result {
             Ok(done) => {
                 self.queue
@@ -593,6 +596,15 @@ async fn a_rate_limited_read_fails_throttled_with_retry_after() {
     assert_eq!(failed.outcome, AttemptOutcomeKind::Throttled);
     assert_eq!(failed.retry_after, Some(Duration::from_secs(90)));
     assert_eq!(fx.pull_row(&key).await, None);
+}
+
+#[tokio::test]
+async fn a_reconcile_pull_names_no_issue_for_its_failure_facts() {
+    let fx = Fixture::new().await;
+    fx.plan(&pull_key(REPO, 47)).await;
+    let taken = fx.take().await;
+    assert!(mintswarm_core::facts::plane::job_issue(&taken.job).is_some());
+    assert_eq!(fx.handler_with(Limited).fact_issue(&taken.job), None);
 }
 
 #[tokio::test]

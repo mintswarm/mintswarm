@@ -6,6 +6,9 @@
 //! The reasons the renderer gives are the floor's own wording, so they are pinned; no parser's
 //! text is.
 
+use std::sync::LazyLock;
+
+use mintswarm_domain::component_label::ComponentLabels;
 use mintswarm_domain::tracker::{IssueType, Kinds};
 use mintswarm_rules::children::{
     Inputs, Refused, RenderedChild, approval_sentence, filed_key, key_prefix, render,
@@ -19,11 +22,13 @@ const RECORD_URL_831: &str =
     "https://github.com/mintswarm/mintswarm/issues/831#issuecomment-7276052778";
 const ARTEFACT_831: &str = "https://github.com/mintswarm/mintswarm/issues/831/artifacts/5";
 const ANSWER_RECORD: &str = include_str!("fixtures/approval-record/record.md");
-const PATTERN: &str = "component:{name}";
 
 fn trusted() -> Vec<String> {
     vec!["mintswarm".to_owned()]
 }
+
+/// The component labels of the project #831's children were filed in, `component:{name}`.
+static LABELS: LazyLock<ComponentLabels> = LazyLock::new(ComponentLabels::default);
 
 fn inputs<'a>(parent: u64, sentence: &'a str, labels: &'a [String]) -> Inputs<'a> {
     Inputs {
@@ -31,7 +36,7 @@ fn inputs<'a>(parent: u64, sentence: &'a str, labels: &'a [String]) -> Inputs<'a
         approval_sentence: sentence,
         decomposition_url: ARTEFACT_831,
         trusted_labels: labels,
-        component_label_pattern: PATTERN,
+        component_labels: &LABELS,
     }
 }
 
@@ -112,6 +117,31 @@ const TWO: &str = "children:\n  - key: a\n    kind: implementation\n    title: \
 fn rendered(text: &str) -> Result<Vec<RenderedChild>, Refused> {
     let labels = trusted();
     render(text, &inputs(9, "Approved (u).", &labels))
+}
+
+#[test]
+fn each_child_carries_the_labels_tracker_components_builds() {
+    let text = document(
+        TWO,
+        &format!("{}{}", section("a", "P a."), section("b", "P b.")),
+    );
+    let components = ComponentLabels::from_block(Some(&serde_json::json!({
+        "source": "labels",
+        "label": "{name}",
+        "labels": { "core": "svc:core" },
+    })))
+    .expect("the block resolves");
+    let labels = trusted();
+    let children = render(
+        &text,
+        &Inputs {
+            component_labels: &components,
+            ..inputs(9, "Approved (u).", &labels)
+        },
+    )
+    .unwrap();
+    assert_eq!(children[0].labels, ["mintswarm", "svc:core"]);
+    assert_eq!(children[1].labels, ["mintswarm", "docs", "svc:core"]);
 }
 
 #[test]

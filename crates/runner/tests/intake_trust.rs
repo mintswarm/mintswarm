@@ -80,9 +80,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_config(CONFIG)
+    }
+
+    /// A fixture whose config at the base is `config`.
+    fn with_config(config: &str) -> Self {
         let repo = TempDir::new().unwrap();
         let apps = TempDir::new().unwrap();
-        for (path, text) in [(SETUP_FILE, SETUP), (".mintswarm/config.yaml", CONFIG)] {
+        for (path, text) in [(SETUP_FILE, SETUP), (".mintswarm/config.yaml", config)] {
             let path = repo.path().join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
@@ -484,7 +489,13 @@ async fn the_text_judged_is_written_byte_for_byte() {
     assert_eq!(ran.code, 0, "{ran:?}");
     assert_eq!(
         fixture.written(ISSUE_OUT),
-        json!({ "number": 7, "title": text["title"], "body": body, "labels": ["mintswarm"] })
+        json!({
+            "number": 7,
+            "title": text["title"],
+            "body": body,
+            "labels": ["mintswarm"],
+            "components": [],
+        })
     );
     for part in ["quoted", "$(id)"] {
         assert!(
@@ -492,6 +503,58 @@ async fn the_text_judged_is_written_byte_for_byte() {
             "{ran:?}"
         );
     }
+}
+
+/// [`CONFIG`] with its components labelled by `components`, a `tracker.components` block, and
+/// the components `runner` and `docs`.
+fn labelled_config(components: &str) -> String {
+    CONFIG
+        .replace(
+            "components:\n  runner:",
+            "components:\n  docs:\n    paths: [\"docs/**\"]\n  runner:",
+        )
+        .replace(
+            "tracker:\n",
+            &format!("tracker:\n  components:\n{components}"),
+        )
+}
+
+#[tokio::test]
+async fn the_components_the_labels_map_to_are_handed_over() {
+    let mut text = taken_in();
+    text["labels"] = json!({ "nodes": [
+        { "name": "mintswarm" },
+        { "name": "svc:runner" },
+        { "name": "bug" },
+        { "name": "Docs" },
+        { "name": "runner" },
+    ] });
+    let responder = Responder::start().await;
+    responder.reply(200, reply(&text));
+    responder.reply(200, reply(&text));
+    let fixture = Fixture::with_config(&labelled_config(
+        "    source: labels\n    label: \"{name}\"\n    labels:\n      runner: \"svc:runner\"\n",
+    ));
+    let ran = fixture.run(&responder.base, true).await;
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let written = fixture.written(ISSUE_OUT);
+    assert_eq!(written["components"], json!(["runner", "docs"]));
+    assert_eq!(
+        written["labels"],
+        json!(["mintswarm", "svc:runner", "bug", "Docs", "runner"])
+    );
+}
+
+#[tokio::test]
+async fn a_labels_mode_block_that_does_not_resolve_fails_the_run() {
+    let responder = Responder::start().await;
+    responder.reply(200, reply(&taken_in()));
+    let fixture = Fixture::with_config(&labelled_config(
+        "    source: labels\n    label: \"component\"\n",
+    ));
+    let ran = fixture.run(&responder.base, true).await;
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert!(ran.stderr.starts_with("intake-trust: "), "{ran:?}");
 }
 
 /// A run on issue 7 whose parent is `parent`, issue 5, judged with it: the run and its fixture.
@@ -540,7 +603,13 @@ async fn the_parents_text_is_judged_by_the_same_rule_and_handed_over() {
             .collect();
         assert_eq!(
             fixture.written(PARENT_OUT),
-            json!({ "number": 5, "title": TITLE, "body": BODY, "labels": labels })
+            json!({
+                "number": 5,
+                "title": TITLE,
+                "body": BODY,
+                "labels": labels,
+                "components": [],
+            })
         );
         assert_eq!(fixture.written(ISSUE_OUT)["number"], 7);
     }

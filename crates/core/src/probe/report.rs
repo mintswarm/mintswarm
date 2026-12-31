@@ -200,6 +200,39 @@ impl ProbeFailure {
         }
     }
 
+    /// The class of each transient read of the failure, in order: its read class when that is
+    /// `read_rate_limited` or `read_transport`, and, for a [`ProbeFailure::TrackerRefused`], the
+    /// class of each [`MissingCapability::ReadFailed`] reason of those classes. Empty for every
+    /// other failure.
+    pub fn transient_reads(&self) -> Vec<&'static str> {
+        match self {
+            Self::NotCovered { class, .. } | Self::NotShownCovered { class, .. } => class
+                .filter(|class| transient_class(class))
+                .into_iter()
+                .collect(),
+            Self::Unreachable { class, .. }
+            | Self::HeadNotRead { class, .. }
+            | Self::DocumentNotLoaded { class, .. } => Some(*class)
+                .filter(|class| transient_class(class))
+                .into_iter()
+                .collect(),
+            Self::TrackerRefused { reasons, .. } => reasons
+                .iter()
+                .filter_map(|reason| match reason {
+                    MissingCapability::ReadFailed { class, .. } if transient_class(class) => {
+                        Some(*class)
+                    }
+                    _ => None,
+                })
+                .collect(),
+            Self::MissingRef { .. }
+            | Self::MissingRepositoryFile { .. }
+            | Self::MissingRepositorySettings { .. }
+            | Self::MissingMapping { .. }
+            | Self::DuplicateComponent { .. } => Vec::new(),
+        }
+    }
+
     /// The check that failed, one snake-case name per variant, such as `missing_ref`.
     pub fn check(&self) -> &'static str {
         match self {

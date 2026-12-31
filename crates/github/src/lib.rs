@@ -12,7 +12,7 @@
 //! and [`GitHubFieldCatalogue`] read and write a role's issue field or labels with a token their
 //! caller passes in, and [`FieldPass::read_named`] reads any field's raw value by its name.
 //! [`IssueFieldWrites`] creates an organisation's issue fields and adds options to them with the
-//! operator's token.
+//! operator's token or a person's user token.
 //!
 //! [`GitHubReads`] is the read-only view of one repository, design §9 "Reads and writes":
 //! issues with their comments since a cursor, an issue's parent and its sub-issue links, a
@@ -132,8 +132,18 @@
 //! repositories.
 //!
 //! [`RepoAdmin`], [`OrgAdmin`] and [`SettingsWrites`] declare the permissions of repository
-//! administration, organisation administration and the keeper's settings-branch write (R12),
-//! whose calls the administration plan adds. [`plane_installation_permissions`] is the union of
+//! administration, organisation administration and the keeper's settings-branch write (R12).
+//! The admin clients make the admin calls with a token their caller passes in, each but
+//! [`IssueFieldWrites`] budgeted by a [`ContentLimiter`] and given the token per call:
+//! [`BranchProtectionWrites`] sets a branch's whole protection with `PUT
+//! /repos/{owner}/{repo}/branches/{branch}/protection`, always sending the four keys GitHub
+//! requires; [`RulesetClient::create`] creates a ruleset; [`RepositorySettingsWrites`] sets the
+//! repository settings it is given with `PATCH /repos/{owner}/{repo}`; [`IssueTypeWrites`]
+//! creates an organisation's issue type with `POST /orgs/{org}/issue-types`, probed by listing
+//! the types; and [`IssueFieldWrites::create_field`] creates an organisation's issue field, with
+//! no content budget and the token [`IssueFieldWrites`] was built with. The
+//! first three ask for [`RepoAdmin`]'s set, the last two for [`OrgAdmin`]'s.
+//! [`plane_installation_permissions`] is the union of
 //! the permissions of every client the plane's installation tokens serve, and
 //! [`TokenClient::with_limit`] limits a client to it. [`TokenClient::installation_permissions`]
 //! reads the permissions the App's installation on a repository was granted, as a
@@ -164,6 +174,10 @@
 //! A [`Meter`] counts the requests of the work run in its scope and keeps the quota GitHub says is
 //! left, per resource, as [`Metered`].
 //!
+//! [`observe`] holds the request observer, called once per attempt by the retry layer and once
+//! per status-page read with the request's operation class, outcome and elapsed time, and on a
+//! rate limit the limit's resource; `serve` installs one over the plane's totals.
+//!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
 //! replies under `tests/fixtures/` that other crates' tests replay, the scripted responder
 //! that serves them, and a stateful fake GitHub over a local bare repository that serves the
@@ -172,6 +186,7 @@
 mod admin;
 mod app_manifest;
 mod assignees;
+mod branch_protection;
 mod catalogue;
 mod check_runs;
 mod comments;
@@ -189,6 +204,7 @@ mod installations;
 mod issue_blockers;
 mod issue_field_writes;
 mod issue_text;
+mod issue_types;
 mod jwt;
 mod key_store;
 mod label_events;
@@ -199,6 +215,7 @@ mod membership;
 mod merged_change;
 mod merges;
 mod meter;
+pub mod observe;
 mod project_reads;
 mod pull_commits;
 mod pull_request;
@@ -207,6 +224,7 @@ mod pull_writes;
 mod pulls;
 mod reads;
 mod repo;
+mod repository_settings;
 mod rest;
 mod retry;
 mod review_timeline;
@@ -229,6 +247,10 @@ pub use app_manifest::{
     AppOwner, CONVERSION_ENDPOINT, ConversionError, ConvertedApp, ManifestCode, convert_manifest,
 };
 pub use assignees::{AssignedEvent, releasable};
+pub use branch_protection::{
+    BranchProtection, BranchProtectionError, BranchProtectionWrites, ProtectionCheck,
+    PushRestrictions, RequiredChecks, RequiredReviews,
+};
 pub use catalogue::GitHubFieldCatalogue;
 pub use check_runs::{
     ANNOTATION_BATCH, Annotation, AnnotationLevel, CHECK_RUN_ACTIONS, CheckRunAction,
@@ -257,6 +279,7 @@ pub use issue_blockers::{
 pub use issue_field_writes::{
     FieldCreated, IssueField, IssueFieldWriteError, IssueFieldWrites, Written,
 };
+pub use issue_types::{IssueTypeCreate, IssueTypeMade, IssueTypeWrites};
 pub use jwt::{JWT_BACKDATE_SECS, JWT_LIFETIME_SECS, JwtError, app_id_jwt, app_jwt};
 pub use key_store::{DEFAULT_TIMEOUT, KeyStoreEnv, KeyStoreError, Tools, read_key};
 pub use label_events::LabelEventReads;
@@ -281,6 +304,7 @@ pub use reads::{
 pub use repo::{
     CommitChange, CommitRange, GitHubRepoReads, RangeCommit, is_commit_id, is_readable_path,
 };
+pub use repository_settings::{RepositorySettings, RepositorySettingsWrites};
 pub use rest::ClientError;
 pub use retry::SECONDARY_LIMIT_WAIT;
 pub use reviews::{DiffSide, LineComment, ReviewEvent, ReviewWrites};

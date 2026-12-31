@@ -1,5 +1,6 @@
 //! The keeper's ownership reads of one repository, over `GitHubReads` and its repository reads,
-//! with a keeper installation token for that repository.
+//! with a `RulesetClient` for the branch rules read, each with a keeper installation token for
+//! that repository.
 
 use std::fmt;
 use std::sync::Arc;
@@ -10,21 +11,26 @@ use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::{Kinds, Login, RepoRole};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
-    ClientError, CommitRange, EMPTY_TREE, GitHubReads, GitHubRepoReads, Permissions, RangeCommit,
-    Token, TokenClient,
+    BranchRule, ClientError, Clock, CommitRange, ContentLimiter, EMPTY_TREE, GitHubReads,
+    GitHubRepoReads, Permissions, RangeCommit, RulesetClient, Token, TokenClient,
 };
 
+use super::rules::BranchRulesReads;
 use super::{CommitFacts, OwnershipRead, OwnershipReads, Unavailable};
 
-/// The keeper's [`OwnershipReads`] of one repository: each read mints a keeper token for that
-/// repository alone with [`KeeperOwnershipReads::permissions`], through the plane's limited
-/// token client. An error reaches its caller as [`Unavailable`] with the read's name and the
-/// plane's own error text; no GitHub text passes through.
+/// The keeper's [`OwnershipReads`] and [`BranchRulesReads`] of one repository: each read mints
+/// a keeper token for that repository alone with [`KeeperOwnershipReads::permissions`], through
+/// the plane's limited token client, except the branch rules read, whose token asks only for
+/// [`RulesetClient::read_permissions`], metadata read. An error reaches its caller as
+/// [`Unavailable`] with the read's name and the plane's own error text; no GitHub text passes
+/// through.
 pub struct KeeperOwnershipReads {
     tokens: Arc<TokenClient>,
     owner: String,
     name: String,
     reads: GitHubReads,
+    /// The branch rules read's client; its limiter budgets creates only, which it never sends.
+    rulesets: RulesetClient,
 }
 
 impl fmt::Debug for KeeperOwnershipReads {
@@ -62,11 +68,18 @@ impl KeeperOwnershipReads {
             Vec::new(),
             Login(String::new()),
         )?;
+        let rulesets = RulesetClient::new(
+            api_base,
+            owner,
+            name,
+            Arc::new(ContentLimiter::new(Clock::system())),
+        )?;
         Ok(Self {
             tokens,
             owner: owner.to_owned(),
             name: name.to_owned(),
             reads,
+            rulesets,
         })
     }
 
@@ -79,8 +92,18 @@ impl KeeperOwnershipReads {
 
     /// A keeper token for the repository, its failure as the unavailable `read`.
     async fn token(&self, read: &'static str) -> Result<Token, Unavailable> {
+        self.token_with(read, &Self::permissions()).await
+    }
+
+    /// A keeper token for the repository with `permissions`, its failure as the unavailable
+    /// `read`.
+    async fn token_with(
+        &self,
+        read: &'static str,
+        permissions: &Permissions,
+    ) -> Result<Token, Unavailable> {
         self.tokens
-            .token(&self.owner, &self.name, &Self::permissions())
+            .token(&self.owner, &self.name, permissions)
             .await
             .map_err(|error| unavailable(read, &error))
     }
@@ -216,6 +239,21 @@ impl OwnershipReads for KeeperOwnershipReads {
             self.reads
                 .repo_reads(&token)
                 .read_text(commit, &RepoPath(path.as_bytes().to_vec()))
+                .await
+                .map_err(|error| unavailable(READ, &error))
+        })
+    }
+}
+
+impl BranchRulesReads for KeeperOwnershipReads {
+    fn branch_rules<'a>(&'a self, branch: &'a BranchName) -> OwnershipRead<'a, Vec<BranchRule>> {
+        Box::pin(async move {
+            const READ: &str = "branch_rules";
+            let token = self
+                .token_with(READ, &RulesetClient::read_permissions())
+                .await?;
+            self.rulesets
+                .branch_rules(&token, branch)
                 .await
                 .map_err(|error| unavailable(READ, &error))
         })

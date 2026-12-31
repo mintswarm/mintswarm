@@ -1,7 +1,7 @@
-//! A scripted [`OwnershipReads`] of one repository for tests: a commit graph, branch heads,
-//! merged changes, CODEOWNERS texts, other files' texts and roles set by the test, with comparisons computed from
-//! the graph as GitHub's compare answers them, one read the test names failing, and every read
-//! logged.
+//! A scripted [`OwnershipReads`] and [`BranchRulesReads`] of one repository for tests: a commit
+//! graph, branch heads, merged changes, CODEOWNERS texts, other files' texts, roles and branch
+//! rules set by the test, with comparisons computed from the graph as GitHub's compare answers
+//! them, one read the test names failing, and every read logged.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
@@ -11,9 +11,11 @@ use mintswarm_domain::hosting::CodeOwnersFile;
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_domain::vcs::{BranchName, RepoPath};
-use mintswarm_github::{CommitRange, CompareStatus, RangeCommit};
+use mintswarm_github::{BranchRule, CommitRange, CompareStatus, RangeCommit};
 
-use crate::accepted_states::{CommitFacts, OwnershipRead, OwnershipReads, Unavailable};
+use crate::accepted_states::{
+    BranchRulesReads, CommitFacts, OwnershipRead, OwnershipReads, Unavailable,
+};
 
 /// One commit of the graph.
 #[derive(Clone, Debug)]
@@ -33,13 +35,14 @@ struct State {
     codeowners: HashMap<RevId, String>,
     files: HashMap<(RevId, String), Option<String>>,
     roles: HashMap<String, RepoRole>,
+    rules: HashMap<String, Vec<BranchRule>>,
     fail: Option<&'static str>,
     calls: Vec<String>,
 }
 
 /// The scripted reads of one repository. A commit's CODEOWNERS file, and its file at any other
 /// path, is the text set at the nearest commit of its first-parent line; a login without a role
-/// set has no access.
+/// set has no access, and a branch without rules set has none.
 #[derive(Debug, Default)]
 pub struct FakeOwnership {
     state: Mutex<State>,
@@ -135,6 +138,12 @@ impl FakeOwnership {
     /// Sets `login`'s role.
     pub fn role(&self, login: &str, role: RepoRole) -> &Self {
         self.state().roles.insert(login.to_ascii_lowercase(), role);
+        self
+    }
+
+    /// Sets the rules that apply to `branch`.
+    pub fn rules(&self, branch: &str, rules: Vec<BranchRule>) -> &Self {
+        self.state().rules.insert(branch.to_owned(), rules);
         self
     }
 
@@ -350,6 +359,21 @@ impl OwnershipReads for FakeOwnership {
                         .and_then(|node| node.parents.first().cloned());
                 }
                 None
+            });
+        Box::pin(async move { result })
+    }
+}
+
+impl BranchRulesReads for FakeOwnership {
+    fn branch_rules<'a>(&'a self, branch: &'a BranchName) -> OwnershipRead<'a, Vec<BranchRule>> {
+        let result = self
+            .read("branch_rules", format!("branch_rules {}", branch.0))
+            .map(|()| {
+                self.state()
+                    .rules
+                    .get(&branch.0)
+                    .cloned()
+                    .unwrap_or_default()
             });
         Box::pin(async move { result })
     }

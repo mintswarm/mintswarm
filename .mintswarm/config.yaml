@@ -350,8 +350,8 @@ pipeline:
         command: "make -f Makefile cargo-test -- --doc {lib_packages}"
         crates: workspace
       - name: rust-test-postgres
-        command: "make -f Makefile cargo-nextest -- -p mintswarm-core -p mintswarm-server --features mintswarm-core/pg-tests,mintswarm-server/pg-tests"
-        crates: [mintswarm-core, mintswarm-server]
+        command: "make -f Makefile cargo-nextest -- -p mintswarm-core -p mintswarm-server -p mintswarm-cli --features mintswarm-core/pg-tests,mintswarm-server/pg-tests,mintswarm-cli/pg-tests"
+        crates: [mintswarm-core, mintswarm-server, mintswarm-cli]
         cache: false
       # The session listener's interop test: builds the bundle, then runs it against the watch service.
       - name: rust-test-listener-interop

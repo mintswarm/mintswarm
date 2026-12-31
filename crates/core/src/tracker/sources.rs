@@ -24,7 +24,7 @@ use std::sync::Arc;
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::project::{ProjectRecord, TrackerRole};
 use mintswarm_domain::source_ref::{
-    LocatorError, RepoLocator, SourceRefs, SourceRepo, Surface, neutralise,
+    LocatorError, Neutralised, RepoLocator, SourceRefs, SourceRepo, Surface, neutralise,
 };
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::{ClientError, GitHubReads, Kinds, ReadError, RetryPolicy, TokenError};
@@ -315,6 +315,12 @@ impl LandingRefs {
             return text.to_owned();
         }
         neutralise(text, surface, &self.landing, &self.refs).into_string()
+    }
+
+    /// `text` as it is written on `surface` of the landing repository, as a [`Neutralised`]
+    /// for a write that takes only that, such as a squash merge's title and message.
+    pub fn neutralised(&self, text: &str, surface: Surface) -> Neutralised {
+        neutralise(text, surface, &self.landing, &self.refs)
     }
 
     /// The landing repository.

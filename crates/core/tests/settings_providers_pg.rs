@@ -33,9 +33,11 @@ use mintswarm_core::availability::ownership::{AcceptedStateSource, Read};
 use mintswarm_core::ext::{PgSecretStore, PgTx, SecretStore as _};
 use mintswarm_core::facts::{FactsServiceImpl, PgFacts};
 use mintswarm_core::migrations;
+use mintswarm_core::telemetry_sink::MemoryTelemetrySink;
 use mintswarm_core::testing::oidc_issuer::{CLIENT_SECRET, ClientAuth, FakeIssuer, TokenSpec};
 use mintswarm_core::testing::ownership::FakeOwnership;
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::totals::PgTotals;
 use mintswarm_core::watch::{
     AppendOutcome, Cursor, MemoryWatchLog, Retention, WEBHOOK_KIND, WatchLog, WatchService,
 };
@@ -135,6 +137,7 @@ installation:
     installations:
       - installation_id: 42
         account: acme
+        role: keeper
     repositories:
       - repo_key: acme--widgets
         repo: acme/widgets
@@ -989,7 +992,12 @@ impl Feeds {
                 .with_sessions(check.clone(), HOUR),
             store,
             head,
-            facts: FactsServiceImpl::new(PgFacts::new(world.pool.clone())).with_sessions(check),
+            facts: FactsServiceImpl::new(
+                PgFacts::new(world.pool.clone()),
+                PgTotals::new(world.pool.clone()),
+                Arc::new(MemoryTelemetrySink::new()),
+            )
+            .with_sessions(check),
         }
     }
 

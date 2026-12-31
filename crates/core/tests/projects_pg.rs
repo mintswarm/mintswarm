@@ -4,7 +4,8 @@
 //! target written, the required CI checks stored with an absent key kept apart from an empty
 //! list, and the refusals of a shared repository and of an installation given two
 //! accounts or two roles. `projects::project_observed` answers from the stored mode and the probe
-//! verdict.
+//! verdict. The migration that keeps `installations.role` from being null applies where every
+//! installation has a role, and fails naming a roleless one, leaving the schema unchanged.
 
 #![cfg(feature = "pg-tests")]
 
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::load_plane_config;
+use mintswarm_core::migrations::{self, ApplyError};
 use mintswarm_core::plane;
 use mintswarm_core::probe::{ProbeVerdict, ProbeVerdicts};
 use mintswarm_core::projects::{
@@ -24,6 +26,7 @@ use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{InstallationId, ProjectId, TrackerKey};
 use mintswarm_domain::project::{AppRole, Installation, ProjectRecord, TrackerRole};
 use mintswarm_domain::tracker::Login;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Config, NoTls};
 
 /// The child tables the migration creates, with `projects` the five of §4.7.
@@ -147,6 +150,7 @@ projects:
     installations:
       - installation_id: 42
         account: acme
+        role: keeper
     repositories:
       - repo_key: acme--widgets
         repo: acme/widgets
@@ -351,7 +355,7 @@ async fn a_shared_repository_is_refused_naming_both_and_writes_nothing() {
     assert_eq!(snapshot(&client).await, stored, "nothing is written");
 }
 
-/// Project `id` on `acme/<id>` whose installation 1 is on `account`.
+/// Project `id` on `acme/<id>` whose installation 1 is on `account`, with the role `bee`.
 fn installed(id: &str, account: &str) -> ProjectRecord {
     let repository = format!("acme/{id}");
     let mut parts = parts(id, &[(&repository, "main")], &repository);
@@ -359,7 +363,7 @@ fn installed(id: &str, account: &str) -> ProjectRecord {
         host: Host::Github,
         id: InstallationId(1),
         account: Login(account.to_owned()),
-        role: None,
+        role: AppRole::Bee,
     }];
     ProjectRecord::new(parts).expect("a valid record")
 }
@@ -490,12 +494,12 @@ async fn a_target_and_a_role_are_stored_and_a_changed_target_is_written() {
         stored_target(&client).await.as_deref(),
         Some("acme--widgets")
     );
-    let role: Option<String> = client
+    let role: String = client
         .query_one("SELECT role FROM mintswarm.installations", &[])
         .await
         .expect("reads")
         .get(0);
-    assert_eq!(role.as_deref(), Some("keeper"));
+    assert_eq!(role, "keeper");
     let tracking: Vec<Option<String>> = client
         .query(
             "SELECT target_tracker_key FROM mintswarm.project_trackers \
@@ -578,7 +582,7 @@ async fn an_installation_given_two_roles_is_refused_and_writes_nothing() {
         host: Host::Github,
         id: InstallationId(1),
         account: Login("acme".to_owned()),
-        role: Some(AppRole::Keeper),
+        role: AppRole::Keeper,
     }];
     let keeper = ProjectRecord::new(keeper).expect("a valid record");
     let error = reconcile(&pool, &[keeper, installed("b", "acme")])
@@ -588,8 +592,8 @@ async fn an_installation_given_two_roles_is_refused_and_writes_nothing() {
         matches!(
             &error,
             ReconcileError::InstallationRole {
-                first: Some(AppRole::Keeper),
-                second: None,
+                first: AppRole::Keeper,
+                second: AppRole::Bee,
                 first_project,
                 second_project,
                 ..
@@ -599,7 +603,10 @@ async fn an_installation_given_two_roles_is_refused_and_writes_nothing() {
     );
     let message = error.to_string();
     assert!(
-        message.contains("keeper") && message.contains("\"a\"") && message.contains("\"b\""),
+        message.contains("keeper")
+            && message.contains("bee")
+            && message.contains("\"a\"")
+            && message.contains("\"b\""),
         "{message}"
     );
     assert!(snapshot(&client).await.is_empty(), "nothing is written");
@@ -722,4 +729,112 @@ async fn a_project_is_observed_only_when_stored_observed_and_its_probe_passed() 
             .expect("answers"),
         "no stored row"
     );
+}
+
+/// The migration that keeps `installations.role` from being null, by its file stem.
+const ROLE_REQUIRED: &str = "20261230104833_installation_role_required";
+const ROLE_REQUIRED_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261230104833_installation_role_required.down.sql"
+);
+
+/// The embedded files of the migrations before the one with file stem `stem`.
+fn tree_before(stem: &str) -> Vec<(&'static str, &'static [u8])> {
+    let version = &stem[..14];
+    migrations::embedded()
+        .iter()
+        .copied()
+        .filter(|(path, _)| {
+            let file = path.rsplit('/').next().unwrap_or(path);
+            file.get(..14)
+                .unwrap_or_else(|| panic!("{path} starts with a version"))
+                < version
+        })
+        .collect()
+}
+
+/// Whether `mintswarm.installations` takes a row without a role, tried in a transaction that is
+/// rolled back.
+async fn takes_a_roleless_row(client: &mut Client) -> bool {
+    let transaction = client.transaction().await.expect("a transaction begins");
+    let inserted = transaction
+        .execute(
+            "INSERT INTO mintswarm.installations (host, installation_id, account, role) \
+             VALUES ('github', 99, 'acme', NULL)",
+            &[],
+        )
+        .await;
+    transaction
+        .rollback()
+        .await
+        .expect("the transaction rolls back");
+    match inserted {
+        Ok(_) => true,
+        Err(error) if error.code() == Some(&SqlState::CHECK_VIOLATION) => false,
+        Err(error) => panic!("the insert fails otherwise: {error:?}"),
+    }
+}
+
+/// A database migrated up to [`ROLE_REQUIRED`], holding the installation rows `rows`, each a
+/// `(host, installation_id, account, role)` tuple of SQL text.
+async fn before_role_required(rows: &str) -> (pg::TestDatabase, Client) {
+    let (db, _) = pg::migrated_database(&tree_before(ROLE_REQUIRED))
+        .await
+        .expect("the test database is migrated up to the role migration");
+    let client = connect(db.config()).await;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO mintswarm.installations (host, installation_id, account, role) \
+             VALUES {rows}"
+        ))
+        .await
+        .expect("the rows are stored");
+    (db, client)
+}
+
+#[tokio::test]
+async fn the_role_migration_applies_where_every_installation_has_a_role() {
+    let (db, mut client) = before_role_required("('github', 1, 'acme', 'keeper')").await;
+    assert!(takes_a_roleless_row(&mut client).await);
+    migrations::apply(db.config(), migrations::embedded())
+        .await
+        .expect("the migrations apply");
+    assert!(!takes_a_roleless_row(&mut client).await);
+    client
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL search_path TO mintswarm; {ROLE_REQUIRED_DOWN} COMMIT;"
+        ))
+        .await
+        .expect("the down migration runs");
+    assert!(takes_a_roleless_row(&mut client).await);
+}
+
+#[tokio::test]
+async fn the_role_migration_fails_naming_a_roleless_installation_and_changes_nothing() {
+    let (db, mut client) =
+        before_role_required("('github', 1, 'acme', 'keeper'), ('github', 7, 'acme', NULL)").await;
+    let error = migrations::apply(db.config(), migrations::embedded())
+        .await
+        .expect_err("a roleless installation");
+    let ApplyError::Failed { file, source } = &error else {
+        panic!("the role migration fails: {error:?}");
+    };
+    assert!(file.contains(ROLE_REQUIRED), "{file}");
+    let message = source
+        .as_db_error()
+        .map(|db_error| db_error.message().to_owned())
+        .unwrap_or_default();
+    assert!(
+        message.contains("github/7") && !message.contains("github/1"),
+        "{message}"
+    );
+    assert!(takes_a_roleless_row(&mut client).await);
+    let recorded: i64 = client
+        .query_one(
+            "SELECT count(*) FROM mintswarm_migrations.ledger WHERE version = $1",
+            &[&&ROLE_REQUIRED[..14]],
+        )
+        .await
+        .expect("reads")
+        .get(0);
+    assert_eq!(recorded, 0);
 }

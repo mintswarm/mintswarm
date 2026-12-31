@@ -3,7 +3,9 @@
 //! trusted author classed MAINTAINER through `Ingest` in every repository of the project, the
 //! re-read on a settings push and on the periodic head check, the cache that serves an unchanged
 //! head with no settings read, the loop's waits and reports under paused tokio time, one project's
-//! failure leaving the others' deliveries ingested, and the not-loaded lookup.
+//! failure leaving the others' deliveries ingested, the not-loaded lookup, the count of each
+//! head check as a poll by its result, and the item-less counts of its transient retries and its
+//! rate-limited requests.
 //!
 //! The project names two code repositories, `acme/widgets` and `acme/gadgets`, its settings
 //! location in `acme/settings` and its definitions location in `acme/defs`, so each read's
@@ -22,6 +24,9 @@ use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::{parts, record};
+use mintswarm_core::totals::{
+    OPERATIONAL, POLLS, PollResult, PollSource, Polls, SeriesValue, Totals, TotalsObserver,
+};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, ComponentLabels, ComponentNames, Filter, Ingest,
     LocationTrustSource, MemoryWatchLog, Normalised, PERMANENT_RETRY, ProjectActions,
@@ -37,6 +42,7 @@ use mintswarm_domain::project::{
 };
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
+use mintswarm_github::observe::{Observed, Operation, Outcome, RateResource, RequestObserver};
 use mintswarm_proto::watch::v1::{ActorClass, WatchFilter};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc, watch};
@@ -157,8 +163,8 @@ fn project_of(repositories: &[&str], installations: Vec<Installation>) -> Projec
     ProjectRecord::new(parts).expect("a valid project record")
 }
 
-/// The GitHub installation `id` on `account`, playing `role`, if any.
-fn installation(id: i64, account: &str, role: Option<AppRole>) -> Installation {
+/// The GitHub installation `id` on `account`, playing `role`.
+fn installation(id: i64, account: &str, role: AppRole) -> Installation {
     Installation {
         host: Host::Github,
         id: InstallationId(id),
@@ -427,6 +433,8 @@ async fn comment_on(ingest: &Ingest<MemoryWatchLog>, first: usize, deliveries: &
 struct Running {
     reports: mpsc::UnboundedReceiver<TrustReport>,
     seen: Vec<TrustReport>,
+    /// The totals the loop counts its head checks in.
+    totals: Arc<Totals>,
     task: JoinHandle<()>,
 }
 
@@ -445,20 +453,99 @@ impl Running {
         admission: &ProjectAdmission,
         wake: Arc<Notify>,
     ) -> Self {
+        Self::start_counting(
+            source,
+            project,
+            senders,
+            admission,
+            wake,
+            Arc::new(Totals::new()),
+        )
+    }
+
+    /// [`Running::start`], counting into `totals`.
+    fn start_counting(
+        source: impl TrustSource + 'static,
+        project: ProjectId,
+        senders: &ProjectSenders,
+        admission: &ProjectAdmission,
+        wake: Arc<Notify>,
+        totals: Arc<Totals>,
+    ) -> Self {
         let (sent, reports) = mpsc::unbounded_channel();
         let senders = senders.clone();
         let admission = admission.clone();
+        let polls = Polls::new(Arc::clone(&totals));
         let task = tokio::spawn(async move {
-            trust_loop(source, &project, &senders, &admission, &wake, |report| {
-                let _ = sent.send(report);
-            })
+            trust_loop(
+                source,
+                &project,
+                &senders,
+                &admission,
+                &wake,
+                &polls,
+                |report| {
+                    let _ = sent.send(report);
+                },
+            )
             .await;
         });
         Self {
             reports,
             seen: Vec::new(),
+            totals,
             task,
         }
+    }
+
+    /// The head checks counted so far, as changed, unchanged and failed.
+    fn polls(&self) -> (u64, u64, u64) {
+        let count = |result: PollResult| {
+            self.totals
+                .points()
+                .into_iter()
+                .filter(|point| {
+                    point.name == POLLS.name
+                        && point.labels.iter().eq([
+                            ("result", result.as_str()),
+                            ("source", PollSource::TrustLoop.as_str()),
+                        ])
+                })
+                .map(|point| match point.value {
+                    SeriesValue::Counter(value) => value,
+                    other => panic!("not a counter: {other:?}"),
+                })
+                .sum::<u64>()
+        };
+        (
+            count(PollResult::Changed),
+            count(PollResult::Unchanged),
+            count(PollResult::Failed),
+        )
+    }
+
+    /// The loop's item-less counts, as `(kind, class, value)`, sorted.
+    fn operational(&self) -> Vec<(String, String, u64)> {
+        let mut series: Vec<_> = self
+            .totals
+            .points()
+            .into_iter()
+            .filter(|point| point.name == OPERATIONAL.name)
+            .map(|point| {
+                let labels = point.labels.to_owned_map();
+                assert_eq!(labels["source"], "trust_loop", "{labels:?}");
+                let SeriesValue::Counter(value) = point.value else {
+                    panic!("not a counter");
+                };
+                (
+                    labels["kind"].clone(),
+                    labels.get("class").cloned().unwrap_or_default(),
+                    value,
+                )
+            })
+            .collect();
+        series.sort();
+        series
     }
 
     /// Waits for the next report that `until` accepts, keeping every report seen.
@@ -605,13 +692,12 @@ async fn the_settings_hold_trust_kinds_grace_state_short_title_actions_and_their
             name: "msw-short-title".to_owned()
         })
     );
-    assert_eq!(
-        settings.components,
-        Some(ComponentLabels {
-            prefix: "component:".to_owned(),
-            suffix: String::new(),
-        })
-    );
+    let components = settings
+        .components
+        .as_ref()
+        .expect("the mapping's components resolve");
+    assert!(components.reads_labels());
+    assert_eq!(components.label("core"), "component:core");
     let actions = settings.actions.for_repository(WIDGETS);
     assert_eq!(actions.get(Action::ApprovePlan).people, People::IssueOwner);
     // The record has no installation of the keeper role on `acme`, so `merge: apps: [keeper]`
@@ -646,8 +732,11 @@ fn merge_apps(actions: &ProjectActions, repository: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn an_installation_without_a_role_resolves_no_keeper() {
-    let project = project_of(&[WIDGETS, GADGETS], vec![installation(1, "acme", None)]);
+async fn an_account_with_only_a_bee_installation_resolves_no_keeper() {
+    let project = project_of(
+        &[WIDGETS, GADGETS],
+        vec![installation(1, "acme", AppRole::Bee)],
+    );
     let actions = actions_read(&project, &pairs(), |_| {}).await;
     assert!(merge_apps(&actions, WIDGETS).is_empty());
 }
@@ -656,7 +745,7 @@ async fn an_installation_without_a_role_resolves_no_keeper() {
 async fn a_keeper_installation_on_the_account_trusts_the_keepers_merge() {
     let project = project_of(
         &[WIDGETS, GADGETS],
-        vec![installation(1, "acme", Some(AppRole::Keeper))],
+        vec![installation(1, "acme", AppRole::Keeper)],
     );
     let actions = actions_read(&project, &pairs(), |_| {}).await;
     assert_eq!(merge_apps(&actions, WIDGETS), [KEEPER_SLUG]);
@@ -685,8 +774,8 @@ async fn each_repository_resolves_the_keeper_through_its_own_account() {
     let project = project_of(
         &[WIDGETS, OTHER_GADGETS],
         vec![
-            installation(1, "acme", Some(AppRole::Keeper)),
-            installation(2, "other", None),
+            installation(1, "acme", AppRole::Keeper),
+            installation(2, "other", AppRole::Bee),
         ],
     );
     let actions = actions_read(&project, &pairs(), |host| {
@@ -702,8 +791,8 @@ async fn repository_rows_come_from_each_repositorys_document_and_project_rows_ar
     let project = project_of(
         &[WIDGETS, OTHER_GADGETS],
         vec![
-            installation(1, "acme", Some(AppRole::Keeper)),
-            installation(2, "other", Some(AppRole::Keeper)),
+            installation(1, "acme", AppRole::Keeper),
+            installation(2, "other", AppRole::Keeper),
         ],
     );
     let actions = actions_read(&project, &pairs(), |host| {
@@ -752,10 +841,7 @@ tracker:
 
 #[tokio::test]
 async fn a_config_yaml_alone_loads_its_slugs_through_the_pairs() {
-    let project = project_of(
-        &[WIDGETS],
-        vec![installation(1, "acme", Some(AppRole::Keeper))],
-    );
+    let project = project_of(&[WIDGETS], vec![installation(1, "acme", AppRole::Keeper)]);
     let host = FakeHost::new();
     host.put_file(
         SETTINGS_REPO,
@@ -792,8 +878,8 @@ async fn the_settings_hold_the_trust_permission_of_trust_yaml() {
     assert_eq!(listed.permission, TrustPermission::Write);
 }
 
-/// The component label pattern read from a mapping whose `components` block is `block`, or
-/// that has none when `block` is empty.
+/// The component labels read from a mapping whose `components` block is `block`, or that has
+/// none when `block` is empty; `None` when the block does not resolve.
 async fn components_read(block: &str) -> Option<ComponentLabels> {
     let host = FakeHost::new();
     let mapping = format!("kinds:\n  source: labels\n{block}");
@@ -810,34 +896,58 @@ async fn components_read(block: &str) -> Option<ComponentLabels> {
     .components
 }
 
+/// The settings with the components `components` and the component names `names`.
+fn with_components(components: Option<ComponentLabels>, names: &[&str]) -> AdmissionSettings {
+    AdmissionSettings::of(
+        SettingsAdmission {
+            trust: Trust::default(),
+            permission: TrustPermission::Off,
+            kinds: Kinds::issue_types([]),
+            item_kinds: Default::default(),
+            grace: Duration::ZERO,
+            state: None,
+            short_title: None,
+            actions: Default::default(),
+            components,
+            commit: RevId(SETTINGS_HEAD.to_owned()),
+        },
+        ComponentNames {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            commit: RevId(SETTINGS_HEAD.to_owned()),
+        },
+    )
+}
+
 #[tokio::test]
-async fn component_label_follows_the_pattern_and_falls_back_in_field_mode() {
+async fn component_label_follows_the_template_in_either_mode() {
     let labels =
         components_read("components:\n  source: labels\n  label: \"component:{name}\"\n").await;
-    assert_eq!(
-        ComponentLabels::label(labels.as_ref(), "core"),
-        "component:core"
-    );
+    assert_eq!(labels.expect("resolves").label("core"), "component:core");
     let custom =
         components_read("components:\n  source: labels\n  label: \"area/{name}-x\"\n").await;
+    assert_eq!(custom.expect("resolves").label("core"), "area/core-x");
+    let bare = components_read(
+        "components:\n  source: labels\n  label: \"{name}\"\n  labels:\n    station: \"svc:station\"\n",
+    )
+    .await
+    .expect("resolves");
+    assert_eq!(bare.label("core"), "core");
+    assert_eq!(bare.label("station"), "svc:station");
+    let field = components_read("components:\n  source: field\n  field: Component\n")
+        .await
+        .expect("resolves");
+    assert!(!field.reads_labels());
     assert_eq!(
-        ComponentLabels::label(custom.as_ref(), "core"),
-        "area/core-x"
-    );
-    let field = components_read("components:\n  source: field\n  field: Component\n").await;
-    assert_eq!(field, None);
-    assert_eq!(
-        ComponentLabels::label(field.as_ref(), "core"),
+        field.label("core"),
         "component:core",
-        "field mode falls back to the field-mode label"
+        "field mode builds the default template"
     );
 }
 
 #[tokio::test]
-async fn components_load_in_labels_mode_only() {
-    let field = components_read("components:\n  source: field\n  field: Component\n").await;
-    assert_eq!(field, None, "field mode serves no pattern");
-    assert_eq!(components_read("").await, None, "no block, no pattern");
+async fn components_that_do_not_resolve_read_as_none() {
+    let absent = components_read("").await.expect("no block is field mode");
+    assert!(!absent.reads_labels());
     for label in ["component", "{name}:{name}"] {
         let block = format!("components:\n  source: labels\n  label: \"{label}\"\n");
         assert_eq!(
@@ -849,22 +959,48 @@ async fn components_load_in_labels_mode_only() {
 }
 
 #[test]
-fn component_labels_name_the_components_in_label_order_once() {
-    let pattern = ComponentLabels::parse("component:{name}").expect("one {name}");
+fn component_labels_name_the_declared_components_in_label_order_once() {
+    let block = json!({ "source": "labels", "label": "component:{name}" });
+    let settings = with_components(
+        ComponentLabels::from_block(Some(&block)).ok(),
+        &["core", "docs"],
+    );
     let labels = [
         "mintswarm",
         "component:docs",
-        "component:core",
+        "Component:Core",
         "component:",
+        "component:gone",
         "component:docs",
         "msw-state:queued",
     ]
     .map(str::to_owned);
-    assert_eq!(pattern.of(&labels), ["docs", "core"]);
-    let wrapped = ComponentLabels::parse("[{name}]").expect("one {name}");
-    assert_eq!(wrapped.of(&["[api]".to_owned(), "[x".to_owned()]), ["api"]);
-    assert_eq!(ComponentLabels::parse("component"), None);
-    assert_eq!(ComponentLabels::parse("{name}-{name}"), None);
+    assert_eq!(settings.components_of(&labels), ["docs", "core"]);
+
+    let block = json!({
+        "source": "labels",
+        "label": "{name}",
+        "labels": { "station": "svc:station" },
+    });
+    let settings = with_components(
+        ComponentLabels::from_block(Some(&block)).ok(),
+        &["station", "infra"],
+    );
+    let labels = ["bug", "infra", "svc:station", "station"].map(str::to_owned);
+    assert_eq!(settings.components_of(&labels), ["infra", "station"]);
+
+    let field = with_components(Some(ComponentLabels::default()), &["core"]);
+    assert!(
+        field
+            .components_of(&["component:core".to_owned()])
+            .is_empty()
+    );
+    let unresolved = with_components(None, &["core"]);
+    assert!(
+        unresolved
+            .components_of(&["component:core".to_owned()])
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1548,5 +1684,148 @@ async fn each_tracking_tracker_s_mapping_gives_its_repository_s_kinds() {
         task("upstream/widgets"),
         None,
         "a source tracker has no kinds"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_head_check_counts_one_poll_and_a_new_commit_counts_changed() {
+    let host = scripted_host();
+    let senders = senders(&[widgets()]);
+    let admission = probed();
+    let marks = SettingsMarks::default();
+    let wake = marks.register(&widgets());
+    let mut running = Running::start(source(&host), project(), &senders, &admission, wake);
+    running.ready().await;
+    assert_eq!(
+        running.polls(),
+        (1, 0, 0),
+        "the first check reads the settings"
+    );
+
+    // A wake checks the head too.
+    assert!(marks.pushed(&project(), SETTINGS_REPO, SETTINGS_REF));
+    settle().await;
+    assert_eq!(running.polls(), (1, 1, 0), "the same head again");
+
+    tokio::time::advance(SETTINGS_CHECK).await;
+    settle().await;
+    assert_eq!(
+        running.polls(),
+        (1, 2, 0),
+        "the timed check of the same head"
+    );
+
+    push_settings(&host, &["carol"]);
+    tokio::time::advance(SETTINGS_CHECK).await;
+    running
+        .until(|report| *report == TrustReport::Loaded { authors: 1 })
+        .await;
+    assert_eq!(running.polls(), (2, 2, 0), "a new commit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_head_read_counts_failed_on_every_try() {
+    let (source, calls) =
+        Scripted::new(vec![Err(missing()), Err(missing()), Err(missing()), Ok(())]);
+    let mut running = Running::start(
+        source,
+        project(),
+        &senders(&[widgets()]),
+        &probed(),
+        Arc::new(Notify::new()),
+    );
+    running.ready().await;
+    assert_eq!(
+        calls.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        4
+    );
+    let failing = running
+        .seen
+        .iter()
+        .filter(|report| matches!(report, TrustReport::Failing { .. }))
+        .count();
+    assert_eq!(failing, 1, "the class is reported once");
+    assert_eq!(running.polls(), (1, 0, 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_transient_failure_counts_one_retry_under_its_class() {
+    let transport = read(RepoReadError::Transport("reset".to_owned()));
+    let (source, _) = Scripted::new(vec![Err(transport.clone()), Err(transport), Ok(())]);
+    let mut running = Running::start(
+        source,
+        project(),
+        &senders(&[widgets()]),
+        &probed(),
+        Arc::new(Notify::new()),
+    );
+    running.ready().await;
+    assert_eq!(
+        running.operational(),
+        [("retry".to_owned(), "read_transport".to_owned(), 2)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permanent_failure_counts_no_retry() {
+    let (source, _) = Scripted::new(vec![Err(missing()), Ok(())]);
+    let mut running = Running::start(
+        source,
+        project(),
+        &senders(&[widgets()]),
+        &probed(),
+        Arc::new(Notify::new()),
+    );
+    running.ready().await;
+    assert_eq!(running.operational(), []);
+}
+
+/// A source whose every head check first reports a rate-limited request on the `core`
+/// resource to its observer, as the GitHub client's retry layer would, and then reads the head.
+struct Limited {
+    inner: Scripted,
+    observer: TotalsObserver,
+}
+
+impl TrustSource for Limited {
+    async fn settings_head(&self) -> Result<RevId, TrustError> {
+        self.observer.observe(&Observed {
+            operation: Operation::Rest,
+            outcome: Outcome::RateLimited,
+            elapsed: Duration::from_millis(5),
+            resource: Some(RateResource::Core),
+        });
+        self.inner.settings_head().await
+    }
+
+    async fn read_settings(&self, commit: &RevId) -> Result<SettingsAdmission, TrustError> {
+        self.inner.read_settings(commit).await
+    }
+
+    async fn read_components(&self) -> Result<ComponentNames, TrustError> {
+        self.inner.read_components().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_request_of_the_loop_counts_under_its_resource() {
+    let totals = Arc::new(Totals::new());
+    let (inner, _) = Scripted::new(vec![Ok(())]);
+    let source = Limited {
+        inner,
+        observer: TotalsObserver::new(Arc::clone(&totals)),
+    };
+    let mut running = Running::start_counting(
+        source,
+        project(),
+        &senders(&[widgets()]),
+        &probed(),
+        Arc::new(Notify::new()),
+        totals,
+    );
+    running.ready().await;
+    assert_eq!(
+        running.operational(),
+        [("rate_limited".to_owned(), "core".to_owned(), 1)]
     );
 }

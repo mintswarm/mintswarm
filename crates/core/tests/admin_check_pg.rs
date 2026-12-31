@@ -78,6 +78,7 @@ projects:
     installations:
       - installation_id: 42
         account: acme
+        role: keeper
     repositories:
       - repo_key: acme--widgets
         repo: acme/widgets
@@ -103,6 +104,7 @@ projects:
     installations:
       - installation_id: 42
         account: acme
+        role: keeper
     repositories:
       - repo_key: acme--gadgets
         repo: acme/gadgets

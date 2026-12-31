@@ -13,7 +13,12 @@
 //! [`facts`] is the plane's facts table: the append-only store of the facts it is given, one
 //! row per exact copy of a record, in commit order, kept apart from the job log.
 //! Its [`FactsServiceImpl`](facts::FactsServiceImpl) serves the fact feed,
-//! `mintswarm.facts.v1.FactsService`, over it.
+//! `mintswarm.facts.v1.FactsService`, over it. [`telemetry_sink`] is the plane's store of the
+//! runners' `Telemetry` samples, each runner's kept for a 15-minute window, its latest always,
+//! until the runner has sent nothing for the expiry.
+//! [`totals`] is the plane's running totals: each instance's counters and fixed-bucket
+//! histograms in memory, flushed to a shared table under its `service.instance.id` and start
+//! time, and every live instance's series read back, with expiry.
 //! [`assigner`] runs the assigner pass on every instance, and [`runner_link`] answers a runner's
 //! `Hello`, `Claim` and `Heartbeat` from the job queue and stores an observer's events and blobs
 //! through the job log and the blob store. [`runner_service`] holds the plane's
@@ -47,9 +52,9 @@
 //! endpoint accepts a user token (R11), and whether a person is ever offered it.
 //! [`accepted_states`] keeps each project's accepted ownership states of its default branch and
 //! settings location up to date on pushes, with drift, and gives their config owners.
-//! [`availability`] decides each action's availability for a caller on an item or pull request,
-//! with its fallback URLs, CODEOWNERS ownership at accepted states, the envoy's grants cache and
-//! the per-request loader. [`admin_window`] holds the admin window's rules for actions: the
+//! [`availability`] decides each action's availability for a caller on an item, a pull request
+//! or a repository, with its fallback URLs, CODEOWNERS ownership at accepted states, the envoy's
+//! grants cache and the per-request loader. [`admin_window`] holds the admin window's rules for actions: the
 //! endpoint admin rows, an action's purpose, the confirm hook and the window step an admin
 //! action performs under the session's row lock. [`admin_check`] is the admin check: whether a
 //! session may perform a plane administration action on a repository, as an installation or
@@ -125,7 +130,9 @@ pub mod runner_service;
 pub mod runs;
 pub mod state_sync;
 pub mod store;
+pub mod telemetry_sink;
 pub mod testing;
+pub mod totals;
 pub mod tracker;
 pub mod trust_permissions;
 pub mod user_writes;

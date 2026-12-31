@@ -1,8 +1,8 @@
 //! The GitHub status poll against a real database and a fake status page: the plane-wide
 //! `github_status_poll` job and its one open row however many instances start, its repeat and
 //! its re-opening once exhausted, the stored component states, the outages opened and closed on
-//! a status's edges, also by two instances at once, and the unreachable flag, which never moves
-//! a status or an outage.
+//! a status's edges, also by two instances at once, the unreachable flag, which never moves
+//! a status or an outage, and the count of each poll by its result.
 //!
 //! Every wait polls with a bounded deadline. Runs only with `--features pg-tests` and a local
 //! Postgres or container image.
@@ -22,6 +22,7 @@ use mintswarm_core::github_status::{ComponentState, Outage, PgGithubStatus};
 use mintswarm_core::migrations;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::totals::{POLLS, PollResult, PollSource, Polls, SeriesValue, Totals};
 use mintswarm_domain::ids::{IssueNumber, ProjectId};
 use mintswarm_domain::queue::Retries;
 use mintswarm_github::status_page::{ComponentReading, StatusPageClient, WatchedComponent};
@@ -188,12 +189,55 @@ async fn poll_job(db: &TestDatabase) -> Job {
         .job
 }
 
+/// A poll recorder over totals of its own, which no test reads.
+fn uncounted() -> Polls {
+    Polls::new(Arc::new(Totals::new()))
+}
+
 /// Runs one poll through the handler.
 async fn poll(client: &StatusPageClient, db: &TestDatabase, job: &Job) -> Done {
-    GithubStatusPoll::new(client.clone(), store_on(db), INTERVAL)
+    poll_counted(client, db, job, &uncounted()).await
+}
+
+/// Runs one poll through the handler, counted on `polls`.
+async fn poll_counted(
+    client: &StatusPageClient,
+    db: &TestDatabase,
+    job: &Job,
+    polls: &Polls,
+) -> Done {
+    GithubStatusPoll::new(client.clone(), store_on(db), INTERVAL, polls.clone())
         .run(job.clone())
         .await
         .expect("the poll completes")
+}
+
+/// The status poll's count of `result` in `totals`; zero when it has none.
+fn polled(totals: &Totals, result: PollResult) -> u64 {
+    totals
+        .points()
+        .into_iter()
+        .filter(|point| point.name == POLLS.name)
+        .filter(|point| {
+            point.labels.iter().eq([
+                ("result", result.as_str()),
+                ("source", PollSource::GithubStatusPoll.as_str()),
+            ])
+        })
+        .map(|point| match point.value {
+            SeriesValue::Counter(value) => value,
+            other => panic!("not a counter: {other:?}"),
+        })
+        .sum()
+}
+
+/// The status poll's counts in `totals`, as changed, unchanged and failed.
+fn polls_of(totals: &Totals) -> (u64, u64, u64) {
+    (
+        polled(totals, PollResult::Changed),
+        polled(totals, PollResult::Unchanged),
+        polled(totals, PollResult::Failed),
+    )
 }
 
 async fn components(db: &TestDatabase) -> Vec<ComponentState> {
@@ -230,7 +274,12 @@ fn poll_handlers(client: StatusPageClient, db: &TestDatabase) -> Handlers {
     let mut handlers = Handlers::new();
     handlers.insert(
         Kind::Job(JobKind::GithubStatusPoll),
-        Arc::new(GithubStatusPoll::new(client, store_on(db), INTERVAL)),
+        Arc::new(GithubStatusPoll::new(
+            client,
+            store_on(db),
+            INTERVAL,
+            uncounted(),
+        )),
     );
     handlers
 }
@@ -398,7 +447,7 @@ struct AlwaysFails;
 
 impl PlaneJobHandler for AlwaysFails {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptFailure::failed()) })
+        Box::pin(async { Err(AttemptFailure::failed().into()) })
     }
 }
 
@@ -811,4 +860,65 @@ async fn actions_through_an_unreachable_span_closes_its_outage_on_the_first_good
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].ended_at, Some(actions.last_polled_at));
     assert!(gap(actions.last_polled_at, all[0].began_at) < DEADLINE);
+}
+
+#[tokio::test]
+async fn each_poll_counts_once_and_a_moved_status_counts_changed() {
+    let (db, _admin) = setup().await;
+    let responder = Responder::start().await;
+    let client = client_on(&responder);
+    let job = poll_job(&db).await;
+    let totals = Arc::new(Totals::new());
+    let polls = Polls::new(Arc::clone(&totals));
+
+    responder.reply(200, all_operational());
+    poll_counted(&client, &db, &job, &polls).await;
+    assert_eq!(polls_of(&totals), (1, 0, 0), "the first poll is a change");
+
+    responder.reply(200, all_operational());
+    poll_counted(&client, &db, &job, &polls).await;
+    assert_eq!(polls_of(&totals), (1, 1, 0), "the same reading again");
+
+    responder.reply(
+        200,
+        body(["major_outage", "operational", "operational", "operational"]),
+    );
+    poll_counted(&client, &db, &job, &polls).await;
+    assert_eq!(polls_of(&totals), (2, 1, 0), "a moved status");
+}
+
+#[tokio::test]
+async fn an_unreachable_or_unreadable_page_counts_failed() {
+    let (db, _admin) = setup().await;
+    let responder = Responder::start().await;
+    let job = poll_job(&db).await;
+    let totals = Arc::new(Totals::new());
+    let polls = Polls::new(Arc::clone(&totals));
+
+    poll_counted(&closed_port_client(), &db, &job, &polls).await;
+    assert_eq!(polls_of(&totals), (0, 0, 1));
+
+    responder.reply(200, "<html>maintenance</html>");
+    poll_counted(&client_on(&responder), &db, &job, &polls).await;
+    assert_eq!(polls_of(&totals), (0, 0, 2));
+}
+
+#[tokio::test]
+async fn of_two_stores_recording_one_change_exactly_one_sees_it_move() {
+    let (db, _admin) = setup().await;
+    let (one, two) = (store_on(&db), store_on(&db));
+    assert!(one.record(&readings("operational")).await.unwrap());
+    assert!(!two.record(&readings("operational")).await.unwrap());
+    for round in 1..=8 {
+        for status in ["major_outage", "operational"] {
+            let reading = readings(status);
+            let (a, b) = tokio::join!(one.record(&reading), two.record(&reading));
+            let moved = [a.unwrap(), b.unwrap()];
+            assert_eq!(
+                moved.iter().filter(|moved| **moved).count(),
+                1,
+                "round {round}, {status}: {moved:?}"
+            );
+        }
+    }
 }

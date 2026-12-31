@@ -14,7 +14,7 @@ use mintswarm_domain::facts::{
     CATALOGUE_VERSION, Fact, FactKind, SCHEMA_URL, SCOPE_NAME, Signal, envelope, ids,
 };
 use mintswarm_proto::otlp::{self, Error, Origin, json};
-use mintswarm_proto::test_fixtures::JOURNAL_V1_LINES;
+use mintswarm_proto::test_fixtures::{JOURNAL_V1_LINES, JOURNAL_V2_LINES};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -143,6 +143,29 @@ fn version_1_lines_decode_at_the_raised_version() {
             i + 1
         );
         let request = json::from_json(line).expect("a version-1 line reads");
+        assert_eq!(json::to_json(&request), line, "line {}", i + 1);
+    }
+}
+
+#[test]
+fn version_2_lines_decode_at_the_raised_version() {
+    const { assert!(CATALOGUE_VERSION > 2) };
+    let lines: Vec<&str> = JOURNAL_V2_LINES.lines().collect();
+    assert_eq!(lines.len(), 23);
+    let golden = golden_facts();
+    for (i, line) in lines.into_iter().enumerate() {
+        let tree = tree(line);
+        let version = tree
+            .pointer("/resourceSpans/0/scopeSpans/0/scope/version")
+            .or_else(|| tree.pointer("/resourceLogs/0/scopeLogs/0/scope/version"));
+        assert_eq!(version, Some(&json!("2")), "line {}", i + 1);
+        assert_eq!(
+            otlp::decode_line(line),
+            Ok(golden[i].clone()),
+            "line {}",
+            i + 1
+        );
+        let request = json::from_json(line).expect("a version-2 line reads");
         assert_eq!(json::to_json(&request), line, "line {}", i + 1);
     }
 }
@@ -533,6 +556,54 @@ fn golden_lines_decode_to_their_facts() {
             .is_some()
     );
     assert_eq!(otlp::decode_line(&line_of(&second)).unwrap(), second);
+}
+
+#[test]
+fn a_state_change_with_a_cause_and_a_delivery_round_trips() {
+    let fact = fixture_facts()
+        .into_iter()
+        .filter(|fact| fact.kind() == FactKind::StateChanged)
+        .nth(1)
+        .expect("the fixture has a second state_changed example");
+    let line = line_of(&fact);
+    assert!(
+        line.contains(
+            "{\"key\":\"mintswarm.state.cause\",\"value\":{\"stringValue\":\"delivery\"}}"
+        )
+    );
+    assert!(line.contains("\"key\":\"mintswarm.state.delivery\""));
+    let back = otlp::decode_line(&line).unwrap();
+    assert_eq!(back, fact);
+    assert_eq!(line_of(&back), line);
+    for cause in ["delivery", "sweep", "approval", "session"] {
+        let fact = with_attribute(
+            FactKind::StateChanged,
+            "mintswarm.state.cause",
+            json!(cause),
+        );
+        check_kind(&fact);
+    }
+}
+
+#[test]
+fn a_cause_outside_the_four_is_refused() {
+    let line = edited(FactKind::StateChanged, |v| {
+        v["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "key": "mintswarm.state.cause",
+                "value": { "stringValue": "rollback" },
+            }));
+    });
+    assert!(matches!(otlp::decode_line(&line), Err(Error::Fact(_))));
+    let fact = golden_facts()
+        .into_iter()
+        .find(|fact| fact.kind() == FactKind::StateChanged)
+        .expect("the test data is well formed");
+    let mut form = serde_json::to_value(&fact).expect("the test data is well formed");
+    form["attributes"]["mintswarm.state.cause"] = json!("rollback");
+    assert!(serde_json::from_value::<Fact>(form).is_err());
 }
 
 fn line_for(kind: FactKind) -> String {

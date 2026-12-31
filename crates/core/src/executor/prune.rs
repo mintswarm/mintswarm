@@ -55,6 +55,7 @@ impl PlaneJobHandler for PruneAttempts {
                     repeat_after: Some(PRUNE_INTERVAL),
                     ..Successors::default()
                 },
+                facts: Vec::new(),
             })
         })
     }
@@ -94,6 +95,7 @@ impl PlaneJobHandler for PruneJobLog {
                     repeat_after: Some(PRUNE_INTERVAL),
                     ..Successors::default()
                 },
+                facts: Vec::new(),
             })
         })
     }
@@ -126,6 +128,7 @@ impl PlaneJobHandler for PruneRunners {
                     repeat_after: Some(PRUNE_INTERVAL),
                     ..Successors::default()
                 },
+                facts: Vec::new(),
             })
         })
     }

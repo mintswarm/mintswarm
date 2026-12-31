@@ -48,7 +48,7 @@ use mintswarm_github::{
     AppConfig, Clock, Closed, ContentLimiter, FieldClient, Filing, IssueFiling, IssueWrites,
     Outcome as FilingOutcome,
 };
-use mintswarm_rules::pr_labels::{self, COMPONENT_PLACEHOLDER};
+use mintswarm_rules::pr_labels;
 use serde_json::Value;
 
 use super::changed::{failure, setup_error};
@@ -365,7 +365,7 @@ fn component_labels(
                     "--components: the config at the base names no component {component:?}"
                 )));
             }
-            Ok(view.label.replace(COMPONENT_PLACEHOLDER, component))
+            Ok(view.labels.label(component))
         })
         .collect()
 }

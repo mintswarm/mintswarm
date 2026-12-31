@@ -59,7 +59,7 @@ fn readings() -> Vec<ComponentReading> {
 /// Makes `call` on `store`.
 async fn call(store: &PgGithubStatus, call: Call) -> Result<(), PgGithubStatusError> {
     match call {
-        Call::Record => store.record(&readings()).await,
+        Call::Record => store.record(&readings()).await.map(drop),
         Call::MarkUnreachable => store.mark_unreachable().await,
         Call::Components => store.components().await.map(drop),
         Call::Outages => store.outages().await.map(drop),

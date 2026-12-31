@@ -1,5 +1,7 @@
 //! The fact feed on the API listener of `serve`, with `--features pg-tests`: `FactsService`'s
-//! `ListFacts` and `GetReport` over the facts table, end to end over gRPC and HTTP JSON.
+//! `ListFacts` and `GetReport` over the facts table, end to end over gRPC and HTTP JSON, and
+//! the served `GetTotals` checked here only for its session; `crates/core/tests` checks the
+//! totals snapshot itself.
 //!
 //! Each test sets up its own world on a migrated test database. The feed tests append facts
 //! with [`PgFacts::append`] from the journal fixture under `tests/fixtures/journal/`, each
@@ -23,7 +25,7 @@
 //!   one that holds none of its facts; `GET /v1/facts/report` answers the same text, and a
 //!   malformed window is `INVALID_ARGUMENT`.
 //! - A report without `at` is rendered at the service's clock.
-//! - With a login provider served, both RPCs need a session.
+//! - With a login provider served, every RPC needs a session.
 
 #[cfg(feature = "pg-tests")]
 mod pg {
@@ -41,7 +43,9 @@ mod pg {
     use mintswarm_core::plane;
     use mintswarm_core::projects::ProjectRoutes;
     use mintswarm_core::queue::PgJobQueue;
+    use mintswarm_core::telemetry_sink::MemoryTelemetrySink;
     use mintswarm_core::testing::pg::{self, TestDatabase};
+    use mintswarm_core::totals::PgTotals;
     use mintswarm_core::watch::{
         MemoryWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
     };
@@ -54,7 +58,7 @@ mod pg {
     use mintswarm_proto::facts::v1::facts_service_server::FactsService as _;
     use mintswarm_proto::facts::v1::{
         FactsReportFormat, FactsReportGrouping, GetReportRequest, GetReportResponse,
-        ListFactsRequest, ListFactsResponse,
+        GetTotalsRequest, ListFactsRequest, ListFactsResponse,
     };
     use mintswarm_proto::otlp::{self, Origin};
     use mintswarm_proto::prost_types::Timestamp;
@@ -564,7 +568,13 @@ mod pg {
     async fn an_unset_at_renders_at_the_service_clock() {
         let db = database().await;
         import_fixture(&db).await;
-        let service = FactsServiceImpl::new(store(&db)).with_clock(fixed);
+        let pool = plane::open_pool(db.config()).expect("a pool");
+        let service = FactsServiceImpl::new(
+            store(&db),
+            PgTotals::new(pool),
+            Arc::new(MemoryTelemetrySink::new()),
+        )
+        .with_clock(fixed);
 
         let mut request = report_request(
             INSIDE,
@@ -583,7 +593,7 @@ mod pg {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn with_a_login_provider_both_rpcs_need_a_session() {
+    async fn with_a_login_provider_every_rpc_needs_a_session() {
         let db = database().await;
         let providers = BTreeMap::from([(
             ProviderId("token".to_owned()),
@@ -598,6 +608,7 @@ mod pg {
         let refused = [
             client.list_facts(ListFactsRequest::default()).await.err(),
             client.get_report(GetReportRequest::default()).await.err(),
+            client.get_totals(GetTotalsRequest::default()).await.err(),
         ];
         for status in refused {
             let status = status.expect("the RPC needs a session");

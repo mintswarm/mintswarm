@@ -8,6 +8,7 @@ mod support;
 use std::time::Duration;
 
 use mintswarm_domain::ids::{PrNumber, RevId};
+use mintswarm_domain::source_ref::{Neutralised, RepoLocator, SourceRefs, Surface, neutralise};
 use mintswarm_domain::tracker::Merged;
 use mintswarm_github::{Failure, MergeClient, MergeError, Permissions, RetryPolicy, Token};
 use serde_json::Value;
@@ -19,6 +20,7 @@ const PR: PrNumber = PrNumber(400);
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const MERGE_PATH: &str = "/repos/acme/widgets/pulls/400/merge";
 const TITLE: &str = "feat(domain): GitHub REST reads (#400)";
+const MESSAGE: &str = "* feat(domain): read issues\n\n* fix(domain): read pulls\n\n---------\n\nCo-authored-by: Ann <ann@example.com>";
 
 fn token() -> Token {
     Token::new(TOKEN.to_owned(), 0)
@@ -26,6 +28,21 @@ fn token() -> Token {
 
 fn head() -> RevId {
     RevId(HEAD.to_owned())
+}
+
+/// `text` neutralised on `surface` of `acme/widgets`, which reads from no source, so it comes
+/// back unchanged.
+fn neutralised(text: &str, surface: Surface) -> Neutralised {
+    let landing = RepoLocator::parse("acme/widgets").unwrap();
+    neutralise(text, surface, &landing, &SourceRefs::empty())
+}
+
+fn title() -> Neutralised {
+    neutralised(TITLE, Surface::SquashTitle)
+}
+
+fn message() -> Neutralised {
+    neutralised(MESSAGE, Surface::SquashMessage)
 }
 
 /// The recorded reply under `key`, as JSON text.
@@ -58,11 +75,11 @@ fn merge_permissions_are_exact() {
 }
 
 #[tokio::test]
-async fn merge_sends_squash_sha_and_title() {
+async fn merge_sends_squash_sha_title_and_message() {
     let responder = Responder::start().await;
     responder.reply(200, recorded("merge_ok"));
     let merged = client(&responder)
-        .merge(&token(), PR, &head(), TITLE)
+        .merge(&token(), PR, &head(), &title(), &message())
         .await
         .unwrap();
     assert_eq!(
@@ -83,6 +100,7 @@ async fn merge_sends_squash_sha_and_title() {
             "merge_method": "squash",
             "sha": HEAD,
             "commit_title": TITLE,
+            "commit_message": MESSAGE,
         })
     );
     assert_eq!(
@@ -102,7 +120,7 @@ async fn refusals_are_typed() {
         let responder = Responder::start().await;
         responder.reply(status, recorded(key));
         let error = client(&responder)
-            .merge(&token(), PR, &head(), TITLE)
+            .merge(&token(), PR, &head(), &title(), &message())
             .await
             .unwrap_err();
         match status {
@@ -127,7 +145,7 @@ async fn other_statuses_keep_their_class() {
         let responder = Responder::start().await;
         responder.reply(status, body);
         let error = client(&responder)
-            .merge(&token(), PR, &head(), TITLE)
+            .merge(&token(), PR, &head(), &title(), &message())
             .await
             .unwrap_err();
         match status {
@@ -145,7 +163,7 @@ async fn a_success_without_a_merge_is_unexpected() {
     let responder = Responder::start().await;
     responder.reply(200, r#"{"merged":false,"sha":null}"#);
     let error = client(&responder)
-        .merge(&token(), PR, &head(), TITLE)
+        .merge(&token(), PR, &head(), &title(), &message())
         .await
         .unwrap_err();
     assert!(matches!(error, MergeError::Unexpected { .. }), "{error:?}");
@@ -157,7 +175,7 @@ async fn a_possibly_sent_attempt_is_not_repeated() {
     responder.reply(502, r#"{"message":"Server Error"}"#);
     responder.reply(200, recorded("merge_ok"));
     let error = client(&responder)
-        .merge(&token(), PR, &head(), TITLE)
+        .merge(&token(), PR, &head(), &title(), &message())
         .await
         .unwrap_err();
     assert!(
@@ -182,7 +200,7 @@ async fn a_rate_limited_attempt_is_sent_again() {
     );
     responder.reply(200, recorded("merge_ok"));
     client(&responder)
-        .merge(&token(), PR, &head(), TITLE)
+        .merge(&token(), PR, &head(), &title(), &message())
         .await
         .unwrap();
     assert_eq!(responder.requests().len(), 2);
@@ -203,7 +221,7 @@ async fn a_rate_limit_ends_the_next_merge_unsent() {
     });
     assert_eq!(client.pause_remaining(), Duration::ZERO);
     let first = client
-        .merge(&token(), PR, &head(), TITLE)
+        .merge(&token(), PR, &head(), &title(), &message())
         .await
         .unwrap_err();
     assert!(!first.may_have_landed(), "{first:?}");
@@ -212,7 +230,7 @@ async fn a_rate_limit_ends_the_next_merge_unsent() {
     // The 60 s would fit the call's total, so a merge that waited would end in the timeout.
     let error = tokio::time::timeout(
         Duration::from_secs(5),
-        client.merge(&token(), PR, &head(), TITLE),
+        client.merge(&token(), PR, &head(), &title(), &message()),
     )
     .await
     .expect("the merge waited out the pause")
@@ -241,7 +259,7 @@ async fn rate_limits_to_the_end_never_landed() {
         );
     }
     let error = client(&responder)
-        .merge(&token(), PR, &head(), TITLE)
+        .merge(&token(), PR, &head(), &title(), &message())
         .await
         .unwrap_err();
     assert!(matches!(error, MergeError::Exhausted(_)), "{error:?}");
@@ -254,7 +272,7 @@ async fn a_sha_that_is_not_a_commit_id_is_refused_unsent() {
     let responder = Responder::start().await;
     for sha in ["master", "0123456", &HEAD.to_uppercase()] {
         let error = client(&responder)
-            .merge(&token(), PR, &RevId(sha.to_owned()), TITLE)
+            .merge(&token(), PR, &RevId(sha.to_owned()), &title(), &message())
             .await
             .unwrap_err();
         assert!(matches!(error, MergeError::InvalidSha { .. }), "{error:?}");

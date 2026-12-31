@@ -20,9 +20,11 @@
 //!    status on `queued`, `blocked` and `done`. Under `status: off` no status is written.
 //!
 //! When the rule asks for a report, the blocker note is posted through
-//! [`report::post_if_changed`]. Every evaluation gives one [`Outcome`] and one JSON line.
+//! [`report::post_if_changed`]. Every evaluation gives one [`Outcome`] and one JSON line, and
+//! the [`Transition`] of the value it wrote, if any, which a later step's failure keeps.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use mintswarm_config::{
     ActionTable, BLOCKED, DONE, IMPLEMENTING, NONE, QUEUED, StateSettings, StatusMode,
@@ -120,6 +122,21 @@ impl Outcome {
     }
 }
 
+/// The `msw-state` value an evaluation wrote, for the `state_changed` the caller records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    /// The value replaced, as read again just before the write; `none` when it was unset.
+    pub from: String,
+    /// The value written.
+    pub to: String,
+    /// When the write returned, on the process's clock.
+    pub at: SystemTime,
+    /// The issue's type, as the pass that wrote read it; `None` when it has none.
+    pub kind: Option<IssueType>,
+    /// The issue's labels, as the pass that wrote read them.
+    pub labels: Vec<String>,
+}
+
 /// One evaluation's outcome and its JSON line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evaluation {
@@ -135,6 +152,9 @@ pub struct Evaluation {
     /// Whether the issues that hang on this one are to be evaluated after the write: the
     /// evaluation closed or reopened it, or made a closed parent `done` under the children mark.
     pub fan_out_after: bool,
+    /// The value the evaluation wrote, kept whatever the outcome, so a later step's failure does
+    /// not lose it; `None` when it wrote no new value.
+    pub transition: Option<Transition>,
 }
 
 /// What the evaluation has done so far, for its line.
@@ -149,6 +169,7 @@ struct Line {
     issue_state: Option<IssueState>,
     children: Option<Children>,
     fan_out_after: bool,
+    transition: Option<Transition>,
 }
 
 impl Line {
@@ -205,6 +226,7 @@ impl Line {
             line,
             issue_state: self.issue_state,
             fan_out_after: self.fan_out_after && outcome != Outcome::Failed,
+            transition: self.transition,
         }
     }
 }
@@ -526,6 +548,13 @@ where
                 .map_err(|error| Stop::Failed(format!("field write: {error}")))?;
             line.wrote.push("value");
             line.value_after = Some(next.to_owned());
+            line.transition = Some(Transition {
+                from: again,
+                to: next.to_owned(),
+                at: SystemTime::now(),
+                kind: read.issue.issue_type,
+                labels: read.issue.labels.clone(),
+            });
             written = Some(next);
             if mark_alone && next == DONE {
                 line.fan_out_after = true;

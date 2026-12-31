@@ -1,6 +1,11 @@
 //! The permissions of the administration families and of the settings-branch write, design #634
-//! §4 and R12. No call is made here yet: the administration plan's clients make the calls, and
-//! ask for these sets from their [`TokenClient`](crate::TokenClient).
+//! §4 and R12. No call is made here: the admin clients make the calls, and their `permissions()`
+//! return these sets. [`RepoAdmin`] is the set of
+//! [`BranchProtectionWrites`](crate::BranchProtectionWrites),
+//! [`RulesetClient::create_permissions`](crate::RulesetClient::create_permissions) and
+//! [`RepositorySettingsWrites`](crate::RepositorySettingsWrites); [`OrgAdmin`] is the set of
+//! [`IssueTypeWrites`](crate::IssueTypeWrites) and [`IssueFieldWrites`](crate::IssueFieldWrites).
+//! [`SettingsWrites`]' calls are still the settings-change flow's.
 
 use crate::token::Permissions;
 

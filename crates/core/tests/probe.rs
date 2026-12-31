@@ -1,5 +1,4 @@
-//! `probe_project` against the fake host: coverage by role, role-less and public source
-//! trackers, location refs and the orphan branch offer, the presence reads and the full load with
+//! `probe_project` against the fake host: coverage by role and public source trackers, location refs and the orphan branch offer, the presence reads and the full load with
 //! one entry per document, the repository settings and App-role checks, each tracker's checks
 //! for both roles with its serves report and refusal, the labels-mode expansion, several failures
 //! in one run, and a passing project with or without warnings. Only variants, subjects, classes
@@ -7,8 +6,9 @@
 //!
 //! The report's longest wait, its transient test and its entries' check names and subjects. The
 //! hold: the rerun signals of location pushes and installation events, and the probe loop under
-//! paused time, recording each verdict the admission lookup waits on and rerunning after a run
-//! that failed only on transient reads.
+//! paused time, recording each verdict the admission lookup waits on, rerunning after a run
+//! that failed only on transient reads, counting each run as a poll by its result, and counting
+//! a rerun's transient reads as retries and its rate-limited requests by resource, item-less.
 
 #![cfg(test)]
 
@@ -17,14 +17,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_config::{Action, LocationKind, Trust, TrustPermission};
-use mintswarm_core::pins::HostedRepo;
+use mintswarm_core::pins::{HostedRepo, PinHost};
 use mintswarm_core::probe::{
     Credential, Missing, MissingCapability, NotRun, NotRunReason, ProbeCheck, ProbeFailure,
-    ProbeRead, ProbeReport, ProbeReruns, ProbeRun, ProbeVerdict, ProbeWarning, probe_loop,
-    probe_project,
+    ProbeRead, ProbeReport, ProbeReruns, ProbeRun, ProbeVerdict, ProbeWarning, ProjectProbeHost,
+    RepositoryFacts, probe_loop, probe_project,
 };
 use mintswarm_core::testing::host::{FakeHost, ProbeCall};
 use mintswarm_core::testing::project::parts;
+use mintswarm_core::totals::{
+    OPERATIONAL, POLLS, PollResult, PollSource, Polls, SeriesValue, Totals, TotalsObserver,
+};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, ComponentNames, Normalised, ProjectActions,
     ProjectAdmission, Senders, SettingsAdmission, TRANSIENT_RETRY_MIN, normalise,
@@ -36,8 +39,9 @@ use mintswarm_domain::project::{
 };
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{Kinds, Login};
-use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::IssuesReadable;
+use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
+use mintswarm_github::observe::{Observed, Operation, Outcome, RateResource, RequestObserver};
+use mintswarm_github::{IssuesReadable, RepoInstallation};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
@@ -109,7 +113,7 @@ fn tracking_key() -> TrackerKey {
 }
 
 /// An installation `id` on `acme` with `role`.
-fn installation(id: i64, role: Option<AppRole>) -> Installation {
+fn installation(id: i64, role: AppRole) -> Installation {
     Installation {
         host: Host::Github,
         id: InstallationId(id),
@@ -140,7 +144,7 @@ fn name_installation(parts: &mut ProjectParts, id: i64) {
 fn base_parts(repositories: &[&str]) -> ProjectParts {
     let repositories: Vec<(&str, &str)> = repositories.iter().map(|repo| (*repo, "main")).collect();
     let mut parts = parts("p", &repositories, REPO);
-    parts.installations = vec![installation(INSTALLATION, Some(AppRole::Keeper))];
+    parts.installations = vec![installation(INSTALLATION, AppRole::Keeper)];
     name_installation(&mut parts, INSTALLATION);
     parts
 }
@@ -206,8 +210,7 @@ fn named(record: &ProjectRecord) -> Vec<(String, Option<InstallationId>)> {
 /// A host that serves everything a passing `record` needs: the keys of the bee and the keeper,
 /// each role installation on every repository that names it with [`FULL`], issues enabled and
 /// readable and no labels on every tracker and location repository, [`ISSUE_TYPES`] on every
-/// account, both location heads, and every document. A role-less installation is left to the
-/// test.
+/// account, both location heads, and every document.
 fn serve_passing(record: &ProjectRecord) -> FakeHost {
     let host = FakeHost::new();
     serve_passing_on(&host, record);
@@ -223,7 +226,7 @@ fn serve_passing_on(host: &FakeHost, record: &ProjectRecord) {
                 .installations()
                 .iter()
                 .find(|installation| installation.id == *id)
-                .and_then(|installation| installation.role)
+                .map(|installation| installation.role)
         });
         if let (Some(id), Some(role)) = (id, role) {
             host.set_installation(role, &repository, id.0, FULL);
@@ -613,52 +616,6 @@ async fn public_source_passes_coverage_with_its_targets_token() {
 }
 
 #[tokio::test]
-async fn roleless_installation_read_by_a_held_key_covers() {
-    let mut parts = base_parts(&[REPO]);
-    parts.installations = vec![installation(INSTALLATION, None)];
-    let record = build(parts);
-    let host = serve_passing(&record);
-    host.set_installation(AppRole::Keeper, REPO, INSTALLATION, FULL);
-    let report = probe(&record, &host).await;
-    assert_eq!(report.failures, []);
-    assert!(report.passed());
-    let calls = host.probe_calls();
-    assert!(calls.contains(&ProbeCall {
-        read: ProbeRead::Installation,
-        repository: REPO.to_owned(),
-        app: AppRole::Bee,
-        credential: None,
-    }));
-    let credentialed: Vec<&ProbeCall> = calls
-        .iter()
-        .filter(|call| call.credential.is_some())
-        .collect();
-    assert!(!credentialed.is_empty());
-    for call in credentialed {
-        assert_eq!(call.credential, Some(keeper_credential(REPO)), "{call:?}");
-    }
-}
-
-#[tokio::test]
-async fn roleless_installation_no_key_reads_is_not_shown_covered() {
-    let mut parts = base_parts(&[REPO]);
-    parts.repositories.push(code_repository(GADGETS));
-    parts.installations = vec![installation(INSTALLATION, None)];
-    let record = build(parts);
-    let host = serve_passing(&record);
-    let report = probe(&record, &host).await;
-    assert!(!report.passed());
-    assert_eq!(
-        coverage_failures(&report),
-        [&ProbeFailure::NotShownCovered {
-            installation: InstallationId(INSTALLATION),
-            repositories: vec![REPO.to_owned(), GADGETS.to_owned()],
-            class: None,
-        }]
-    );
-}
-
-#[tokio::test]
 async fn tracking_tracker_refused_with_each_reason() {
     let record = one_repo();
     let host = serve_passing(&record);
@@ -704,10 +661,10 @@ async fn tracking_tracker_refused_with_each_reason() {
 #[tokio::test]
 async fn unresolved_role_is_a_warning_only() {
     let mut parts = base_parts(&[REPO]);
-    parts.installations = vec![installation(INSTALLATION, None)];
+    parts.installations = vec![installation(INSTALLATION, AppRole::Bee)];
     let record = build(parts);
     let host = serve_passing(&record);
-    host.set_installation(AppRole::Keeper, REPO, INSTALLATION, FULL);
+    host.set_installation(AppRole::Bee, REPO, INSTALLATION, FULL);
     put_setting(
         &host,
         &record,
@@ -780,6 +737,27 @@ async fn labels_mode_missing_label_warns_or_refuses() {
     assert!(reasons.contains(&MissingCapability::LabelsMissing {
         labels: vec!["component:api".to_owned()],
     }));
+}
+
+#[tokio::test]
+async fn labels_mode_names_each_components_per_name_label() {
+    let record = one_repo();
+    let host = serve_passing(&record);
+    let text = format!(
+        "{}components:\n  source: labels\n  label: \"{{name}}\"\n  labels:\n    api: \"svc:api\"\n",
+        mapping()
+    );
+    put_setting(&host, &record, "mappings/default.yaml", &text);
+    let report = probe(&record, &host).await;
+    assert_eq!(
+        report.warnings,
+        [ProbeWarning::LabelsToCreate {
+            tracker: tracking_key(),
+            labels: vec!["svc:api".to_owned()],
+        }]
+    );
+    host.set_labels(REPO, &["SVC:api"]);
+    assert_eq!(probe(&record, &host).await.warnings, []);
 }
 
 #[tokio::test]
@@ -1200,7 +1178,7 @@ fn other_repo() -> ProjectRecord {
         host: Host::Github,
         id: InstallationId(OTHER_INSTALLATION),
         account: Login("other".to_owned()),
-        role: Some(AppRole::Keeper),
+        role: AppRole::Keeper,
     }];
     name_installation(&mut parts, OTHER_INSTALLATION);
     build(parts)
@@ -1257,6 +1235,8 @@ async fn location_pushes_and_installation_events_signal_their_project_only() {
 struct Looping {
     runs: mpsc::UnboundedReceiver<ProbeRun>,
     signal: Arc<Notify>,
+    /// The totals the loop counts its runs in.
+    totals: Arc<Totals>,
     _task: AbortOnDrop,
 }
 
@@ -1278,22 +1258,98 @@ impl Looping {
         admission: &ProjectAdmission,
         signal: Arc<Notify>,
     ) -> Self {
+        Self::start_on(
+            record,
+            Arc::clone(host),
+            admission,
+            signal,
+            Arc::new(Totals::new()),
+        )
+    }
+
+    /// [`Looping::start`] over any `host`, counting into `totals`.
+    fn start_on<H: ProjectProbeHost + 'static>(
+        record: &ProjectRecord,
+        host: Arc<H>,
+        admission: &ProjectAdmission,
+        signal: Arc<Notify>,
+        totals: Arc<Totals>,
+    ) -> Self {
         let (sent, runs) = mpsc::unbounded_channel();
         let record = record.clone();
-        let host = Arc::clone(host);
         let verdicts = admission.verdicts();
         let waiting = Arc::clone(&signal);
+        let polls = Polls::new(Arc::clone(&totals));
         let task = tokio::spawn(async move {
-            probe_loop(&record, host.as_ref(), &[], &verdicts, &waiting, |run| {
-                let _ = sent.send(run);
-            })
+            probe_loop(
+                &record,
+                host.as_ref(),
+                &[],
+                &verdicts,
+                &waiting,
+                &polls,
+                |run| {
+                    let _ = sent.send(run);
+                },
+            )
             .await;
         });
         Self {
             runs,
             signal,
+            totals,
             _task: AbortOnDrop(task),
         }
+    }
+
+    /// The runs counted so far, as changed, unchanged and failed.
+    fn polls(&self) -> (u64, u64, u64) {
+        let count = |result: PollResult| {
+            self.totals
+                .points()
+                .into_iter()
+                .filter(|point| {
+                    point.name == POLLS.name
+                        && point.labels.iter().eq([
+                            ("result", result.as_str()),
+                            ("source", PollSource::ProjectProbe.as_str()),
+                        ])
+                })
+                .map(|point| match point.value {
+                    SeriesValue::Counter(value) => value,
+                    other => panic!("not a counter: {other:?}"),
+                })
+                .sum::<u64>()
+        };
+        (
+            count(PollResult::Changed),
+            count(PollResult::Unchanged),
+            count(PollResult::Failed),
+        )
+    }
+
+    /// The loop's item-less counts, as `(kind, class, value)`, sorted.
+    fn operational(&self) -> Vec<(String, String, u64)> {
+        let mut series: Vec<_> = self
+            .totals
+            .points()
+            .into_iter()
+            .filter(|point| point.name == OPERATIONAL.name)
+            .map(|point| {
+                let labels = point.labels.to_owned_map();
+                assert_eq!(labels["source"], "project_probe", "{labels:?}");
+                let SeriesValue::Counter(value) = point.value else {
+                    panic!("not a counter");
+                };
+                (
+                    labels["kind"].clone(),
+                    labels.get("class").cloned().unwrap_or_default(),
+                    value,
+                )
+            })
+            .collect();
+        series.sort();
+        series
     }
 
     /// The next run.
@@ -1478,4 +1534,215 @@ async fn a_short_retry_after_waits_the_least_transient_wait() {
     let run = looping.next().await;
     assert!(run.report.all_transient());
     assert_eq!(run.rerun_in, Some(TRANSIENT_RETRY_MIN));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_run_counts_one_poll_under_its_result() {
+    let record = one_repo();
+    let host = Arc::new(serve_passing(&record));
+    let admission = ProjectAdmission::default();
+    let mut looping = Looping::start(&record, &host, &admission, Arc::new(Notify::new()));
+    assert!(looping.next().await.changed);
+    assert_eq!(looping.polls(), (1, 0, 0), "the first run is a change");
+
+    looping.signal.notify_one();
+    assert!(!looping.next().await.changed);
+    assert_eq!(looping.polls(), (1, 1, 0), "the same findings again");
+
+    host.fail_with(RepoReadError::Transport("reset".to_owned()));
+    looping.signal.notify_one();
+    assert!(looping.next().await.report.all_transient());
+    assert_eq!(looping.polls(), (1, 1, 1), "only transient failures");
+
+    host.clear_failure();
+    host.remove_head(REPO, "mintswarm-settings");
+    looping.signal.notify_one();
+    let run = looping.next().await;
+    assert!(!run.report.passed() && !run.report.all_transient());
+    assert!(run.changed);
+    assert_eq!(
+        looping.polls(),
+        (2, 1, 1),
+        "a run that newly holds the project"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_transient_failures_counts_one_retry_per_transient_read() {
+    let record = one_repo();
+    let host = Arc::new(serve_passing(&record));
+    host.fail_file(
+        REPO,
+        settings_commit(&record),
+        "mappings/default.yaml",
+        RepoReadError::RateLimited { retry_after: None },
+    );
+    host.fail_file(
+        REPO,
+        DEFINITIONS_HEAD,
+        ".mintswarm/repositories/acme--widgets.yaml",
+        RepoReadError::Transport("reset".to_owned()),
+    );
+    let admission = ProjectAdmission::default();
+    let mut looping = Looping::start(&record, &host, &admission, Arc::new(Notify::new()));
+    let run = looping.next().await;
+    assert!(run.rerun_in.is_some(), "{:?}", run.report.failures);
+    let mut reads: Vec<_> = run
+        .report
+        .failures
+        .iter()
+        .flat_map(ProbeFailure::transient_reads)
+        .collect();
+    reads.sort_unstable();
+    assert_eq!(reads, ["read_rate_limited", "read_transport"]);
+    assert_eq!(
+        looping.operational(),
+        [
+            ("retry".to_owned(), "read_rate_limited".to_owned(), 1),
+            ("retry".to_owned(), "read_transport".to_owned(), 1),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_with_a_permanent_failure_counts_no_retry() {
+    let record = one_repo();
+    let host = Arc::new(serve_passing(&record));
+    host.fail_file(
+        REPO,
+        settings_commit(&record),
+        "mappings/default.yaml",
+        RepoReadError::RateLimited { retry_after: None },
+    );
+    host.remove_file(
+        REPO,
+        DEFINITIONS_HEAD,
+        ".mintswarm/repositories/acme--widgets.yaml",
+    );
+    let admission = ProjectAdmission::default();
+    let mut looping = Looping::start(&record, &host, &admission, Arc::new(Notify::new()));
+    let run = looping.next().await;
+    assert_eq!(run.rerun_in, None);
+    assert_eq!(looping.operational(), []);
+}
+
+/// A [`FakeHost`] whose every branch-head read first reports a rate-limited request on the
+/// `core` resource to its observer, as the GitHub client's retry layer would.
+struct Limited {
+    host: Arc<FakeHost>,
+    observer: TotalsObserver,
+}
+
+impl Limited {
+    fn limit(&self) {
+        self.observer.observe(&Observed {
+            operation: Operation::Rest,
+            outcome: Outcome::RateLimited,
+            elapsed: Duration::from_millis(5),
+            resource: Some(RateResource::Core),
+        });
+    }
+}
+
+impl PinHost for Limited {
+    async fn branch_head(
+        &self,
+        repo: &HostedRepo,
+        branch: &BranchName,
+    ) -> Result<RevId, RepoReadError> {
+        self.limit();
+        self.host.branch_head(repo, branch).await
+    }
+
+    async fn read_file(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.host.read_file(repo, rev, path).await
+    }
+
+    async fn list_files(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        dir: &str,
+    ) -> Result<Listing, RepoReadError> {
+        self.host.list_files(repo, rev, dir).await
+    }
+}
+
+impl ProjectProbeHost for Limited {
+    fn held_apps(&self) -> Vec<AppRole> {
+        self.host.held_apps()
+    }
+
+    async fn installation(
+        &self,
+        app: AppRole,
+        repo: &HostedRepo,
+    ) -> Result<Option<RepoInstallation>, RepoReadError> {
+        self.host.installation(app, repo).await
+    }
+
+    async fn branch_head_with(
+        &self,
+        repo: &HostedRepo,
+        branch: &BranchName,
+        credential: &Credential,
+    ) -> Result<RevId, RepoReadError> {
+        self.limit();
+        self.host.branch_head_with(repo, branch, credential).await
+    }
+
+    async fn repository_facts(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<RepositoryFacts, RepoReadError> {
+        self.host.repository_facts(repo, credential).await
+    }
+
+    async fn issues_readable(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<IssuesReadable, RepoReadError> {
+        self.host.issues_readable(repo, credential).await
+    }
+
+    async fn issue_types(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<Vec<String>, RepoReadError> {
+        self.host.issue_types(repo, credential).await
+    }
+
+    async fn labels(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<Vec<String>, RepoReadError> {
+        self.host.labels(repo, credential).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_request_of_the_probe_counts_under_its_resource() {
+    let record = one_repo();
+    let totals = Arc::new(Totals::new());
+    let host = Arc::new(Limited {
+        host: Arc::new(serve_passing(&record)),
+        observer: TotalsObserver::new(Arc::clone(&totals)),
+    });
+    let admission = ProjectAdmission::default();
+    let mut looping = Looping::start_on(&record, host, &admission, Arc::new(Notify::new()), totals);
+    looping.next().await;
+    let series = looping.operational();
+    assert_eq!(series.len(), 1, "{series:?}");
+    let (kind, class, value) = &series[0];
+    assert_eq!((kind.as_str(), class.as_str()), ("rate_limited", "core"));
+    assert!(*value >= 1);
 }

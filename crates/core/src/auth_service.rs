@@ -143,7 +143,8 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use deadpool_postgres::Pool;
+/// The pool [`host_pool`] gives, named for the host commands that hold one.
+pub use deadpool_postgres::Pool;
 use mintswarm_config::ProviderSettings;
 use mintswarm_domain::auth::{
     ClientKindName, DEFAULT_ADMIN_WINDOW, GitHubSessionFacts, HostConfirmation, Identity,

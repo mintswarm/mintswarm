@@ -141,9 +141,9 @@ pub use trust::{
     KEEPER_CONFIG_VAR, KeeperConfigError, LoadTrustError, LocationTrustSource, PERMANENT_RETRY,
     ProjectActions, ProjectAdmission, ReadTrustError, SETTINGS_CHECK, SettingsAdmission,
     SettingsMarks, TRANSIENT_RETRY_MIN, TrackerKinds, TrustError, TrustReport, TrustSource,
-    bee_configs, bee_paths, keeper_config, load_admission, load_error, read_admission_components,
-    read_admission_settings, read_error, settings_push, token_error, token_read_error,
-    transient_wait, trust_loop,
+    bee_configs, bee_paths, keeper_config, label_components, load_admission, load_error,
+    read_admission_components, read_admission_settings, read_error, settings_push, token_error,
+    token_read_error, transient_wait, trust_loop,
 };
 
 /// A watch request or value that breaks the shared rules.

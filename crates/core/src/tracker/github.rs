@@ -4,7 +4,7 @@
 //! [`ThreadWrites`], [`ReviewApprovals`], [`ReviewRequests`], [`ReviewTimeline`], [`FieldHistory`],
 //! [`LabelHistory`] and [`Merges`])
 //! over the `mintswarm-github` clients, design §9, the sweep's [`Listing`] of issues and [`BlockersListing`], and the
-//! keeper's [`CheckRunPosts`].
+//! keeper's [`CheckRunPosts`] and [`PullConversations`].
 //!
 //! [`GitHubTracker::new`] is `pub(crate)` and takes a [`RegistryKey`], which only the registry
 //! module ([`handles`](crate::tracker::handles)) makes, so its builders are the only way to a
@@ -12,8 +12,9 @@
 //! [`neutralise`](mintswarm_domain::source_ref::neutralise) through its [`LandingRefs`], its
 //! repository with the project's resolved sources, before anything is keyed or sent: a comment,
 //! a comment edit, a review thread's reply and an approving review's body on the comment
-//! surface, and an artefact update on the artefact surface. Check runs and merges are written as
-//! they are.
+//! surface, an artefact update on the artefact surface, and a squash merge's title and message
+//! on the squash surfaces, which [`Merges::neutralise`] gives its caller. Check runs are written
+//! as they are.
 //!
 //! A comment is posted as a keyed comment, keyed by its [`comment_key`]: a record's or answer's
 //! `<!-- mintswarm: answer <id> -->` line, else its first key marker, so a retry after a lost
@@ -25,7 +26,9 @@
 //! [`GitHubTracker::permissions`], the union of the permissions of the clients it serves: the
 //! decision-write set with the reads its calls make. It opens a fresh pass of the client it uses, so each
 //! call reads GitHub again. An issue read, a comment read, an artefact read, a label setters read and a field history
-//! read ask instead for an issues-read token, [`GitHubTracker::issue_read_permissions`], and the pull request,
+//! read ask instead for an issues-read token, [`GitHubTracker::issue_read_permissions`]; the keeper's
+//! read of a pull request's conversation for a token that reads pull requests too,
+//! [`GitHubTracker::pull_conversation_permissions`]; and the pull request,
 //! review timeline, check, CODEOWNERS and collaborator permission reads for a read-only token,
 //! [`GitHubTracker::read_permissions`]. A thread's reply and resolution asks for the merge's
 //! permission set, [`GitHubTracker::thread_permissions`], since resolving a conversation needs
@@ -62,12 +65,13 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mintswarm_domain::cla::PrCommit;
 use mintswarm_domain::field::FieldChange;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::retry::{Exhausted, Failure};
-use mintswarm_domain::source_ref::Surface;
+use mintswarm_domain::source_ref::{Neutralised, Surface};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
@@ -94,12 +98,16 @@ use mintswarm_rules::render::decision::{Marker, answer_of};
 use crate::keeper::land::{MergeTokens, TrackerToken};
 use crate::tracker::handles::RegistryKey;
 use crate::tracker::sources::LandingRefs;
-use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{
+    BlockersListing, CheckRunPosts, Listing, PullConversations, ReadFailure, ReadFailureKind,
+};
 use crate::watch::token_read_error;
 
 mod user;
+mod user_admin;
 
 pub use user::{InvalidTarget, USER_WRITE_RETRY, UserWrite, UserWriteError, UserWrites};
+pub use user_admin::AdminWrite;
 
 /// The operator's step for a field whose id cannot be resolved, as the deferral log names it.
 const FIELD_IDS_STEP: &str = "set the field on one issue by hand so its values show the field's \
@@ -253,6 +261,16 @@ pub enum GitHubTrackerError {
     /// sent.
     #[error("the tracker's kinds are read from labels, and only issue types are written")]
     KindLabels,
+    /// The pull request has more commits than GitHub lists
+    /// ([`MAX_PR_COMMITS`](mintswarm_github::MAX_PR_COMMITS)), so its commit list cannot be read
+    /// in full.
+    #[error("#{} has {total} commits, more than GitHub lists", pr.0)]
+    CommitsTruncated {
+        /// The pull request.
+        pr: PrNumber,
+        /// Its commit count.
+        total: u64,
+    },
     /// The tracker does not support the operation yet; nothing was sent.
     #[error("the GitHub tracker does not support {operation}")]
     Unsupported {
@@ -307,6 +325,7 @@ impl ReadFailure for GitHubTrackerError {
             | Self::LabelsNotSet { .. }
             | Self::KindNotMapped { .. }
             | Self::KindLabels
+            | Self::CommitsTruncated { .. }
             | Self::Unsupported { .. } => false,
         }
     }
@@ -409,6 +428,14 @@ impl<T: InstallationTokens> GitHubTracker<T> {
     /// and the repository's metadata.
     pub fn issue_read_permissions() -> Permissions {
         Permissions::read(["issues", "metadata"])
+    }
+
+    /// The permissions of the token the read of a pull request's issue and its conversation
+    /// comments asks for: the issues-read set with reading pull requests. GitHub refuses a token
+    /// that reads issues only on a pull request's number, on a user account's repository among
+    /// others, through the issues API too.
+    pub fn pull_conversation_permissions() -> Permissions {
+        Self::issue_read_permissions().and(Permissions::read(["pull_requests"]))
     }
 
     /// The permissions of the token a review thread's reply and resolution asks for: writing
@@ -1197,6 +1224,30 @@ impl<T: InstallationTokens> MergeTokens<GitHubTracker<T>> for GitHubTracker<T> {
 impl<T: InstallationTokens> Merges for GitHubTracker<T> {
     type MergeToken = Token;
 
+    /// Neutralises through the tracker's [`LandingRefs`], as every other text it writes.
+    fn neutralise(&self, text: &str, surface: Surface) -> Neutralised {
+        self.landing.neutralised(text, surface)
+    }
+
+    /// Reads with a read-only token, [`GitHubTracker::read_permissions`]. A pull request with
+    /// more than [`MAX_PR_COMMITS`](mintswarm_github::MAX_PR_COMMITS) commits, which GitHub
+    /// does not list in full, is [`GitHubTrackerError::CommitsTruncated`].
+    async fn read_pull_commits(&self, pr: PrNumber) -> Result<Vec<PrCommit>, Self::Error> {
+        let token = self.read_token().await?;
+        let read = self
+            .clients
+            .reads
+            .read_pull_commits(&token, pr.clone())
+            .await?;
+        if read.truncated {
+            return Err(GitHubTrackerError::CommitsTruncated {
+                pr,
+                total: read.total,
+            });
+        }
+        Ok(read.commits)
+    }
+
     /// Merges with `token`, never asking the tracker's [`InstallationTokens`]. GitHub's 409 is
     /// [`MergeOutcome::HeadMoved`] and its 405 [`MergeOutcome::NotMergeable`]; every other
     /// failure is [`GitHubTrackerError::Merge`].
@@ -1205,9 +1256,15 @@ impl<T: InstallationTokens> Merges for GitHubTracker<T> {
         token: &Token,
         pr: PrNumber,
         sha: RevId,
-        title: String,
+        title: Neutralised,
+        message: Neutralised,
     ) -> Result<MergeOutcome, Self::Error> {
-        match self.clients.merges.merge(token, pr, &sha, &title).await {
+        match self
+            .clients
+            .merges
+            .merge(token, pr, &sha, &title, &message)
+            .await
+        {
             Ok(merged) => Ok(MergeOutcome::Merged(merged)),
             Err(MergeError::HeadMoved { .. }) => Ok(MergeOutcome::HeadMoved),
             Err(MergeError::NotMergeable { .. }) => Ok(MergeOutcome::NotMergeable),
@@ -1217,6 +1274,26 @@ impl<T: InstallationTokens> Merges for GitHubTracker<T> {
 
     fn may_have_landed(error: &GitHubTrackerError) -> bool {
         matches!(error, GitHubTrackerError::Merge(error) if error.may_have_landed())
+    }
+}
+
+impl<T: InstallationTokens> PullConversations for GitHubTracker<T> {
+    /// Reads the pull request's issue and comments through the issues API, with a token of
+    /// [`GitHubTracker::pull_conversation_permissions`].
+    async fn read_pull_conversation(&self, pr: PrNumber) -> Result<IssueRead, Self::Error> {
+        let token = self
+            .tokens
+            .token(
+                &self.owner,
+                &self.repo,
+                &Self::pull_conversation_permissions(),
+            )
+            .await?;
+        Ok(self
+            .clients
+            .reads
+            .read_issue(&token, IssueNumber(pr.0), None)
+            .await?)
     }
 }
 
