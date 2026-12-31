@@ -9,11 +9,16 @@
 //! [`facts`]). A failure prints one line on stderr and exits with
 //! its class's code (see [`error`]). The `tickets` commands draft, check, search for and file
 //! tickets (see [`tickets`]). `login` and `logout` sign in and out, and `link` and `unlink`
-//! link GitHub and drop the link, through `mintswarm.auth.v1.AuthService` (see [`auth`]); the
-//! item and pull request reads leave out the actions not offered (see [`availability`]). The
+//! link GitHub and drop the link, through `mintswarm.auth.v1.AuthService` (see [`auth`]).
+//! `session` shows the session and its admin window, `admin-window open` opens the window by
+//! fresh sign-in or host confirmation, and `accepted-state` and `accept-owners` show a
+//! repository's accepted states and accept a branch's pending owners after an explicit yes
+//! (see [`admin`]). The item and pull request reads leave out the actions not offered (see
+//! [`availability`]). The
 //! session is kept in the keychain or a 0600 file (see [`store`]), and every call carries it,
 //! checked before a command's first call (see [`commands`]).
 
+mod admin;
 mod auth;
 mod availability;
 mod commands;
@@ -82,6 +87,62 @@ enum Command {
     Link,
     /// Drop the GitHub link (Unlink)
     Unlink,
+    /// Show the stored session, with whether its admin window is open and until when
+    /// (GetSession)
+    Session,
+    /// The stored session's admin window
+    #[command(subcommand)]
+    AdminWindow(AdminWindow),
+    /// Show a repository's accepted states: the ownership policy and, per branch, the accepted
+    /// commit, the owners, the pending change and the branch's rules (GetAcceptedState)
+    AcceptedState {
+        /// The repository
+        #[arg(value_name = "OWNER/REPO")]
+        repository: String,
+    },
+    /// Show a branch's pending owners change, ask for yes on stdin, and accept the owners at
+    /// the commit shown, opening the admin window when needed (GetAcceptedState, AcceptOwners)
+    AcceptOwners {
+        /// The repository
+        #[arg(value_name = "OWNER/REPO")]
+        repository: String,
+        /// The branch whose pending change is accepted
+        #[arg(long, value_name = "BRANCH", value_enum, default_value_t = Branch::Default)]
+        branch: Branch,
+    },
+}
+
+/// `admin-window` verbs.
+#[derive(Debug, Subcommand)]
+enum AdminWindow {
+    /// Open the admin window: a fresh sign-in by device flow for a github session, else a host
+    /// confirmation code to enter on the plane's host (GetSession, ListProviders,
+    /// BeginFreshSignIn and PollFreshSignIn, or BeginHostConfirm)
+    Open {
+        /// The plane administration action the window is for; needed only for a host
+        /// confirmation, since a fresh sign-in's window covers every purpose
+        #[arg(long, value_name = "PURPOSE", value_enum)]
+        purpose: Option<Purpose>,
+    },
+}
+
+/// A plane administration purpose, as `admin-window open --purpose` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Purpose {
+    AcceptOwners,
+    RunnerRegistrationToken,
+    LoginToken,
+    RevokeAnySession,
+    PlaneSettings,
+}
+
+/// A branch with an accepted state, as `accept-owners --branch` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Branch {
+    /// The repository's default branch
+    Default,
+    /// The settings location's branch, when it is another
+    Settings,
 }
 
 /// `projects` verbs.
