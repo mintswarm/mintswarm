@@ -2,7 +2,8 @@
 //! reader of the item's stored facts: `pr_merged`, the landing decision with its human wait and
 //! the merged root, all on the issue the head branch names and none on the pull request's
 //! number; nothing for a refused merge, a completion pass or a merge at another head; the facts
-//! kept when the release fails after the merge, with a retry whose completion pass adds none; and the
+//! kept when the release fails after the merge, with a retry whose completion pass adds none, and
+//! when the read-back lags the merge and reads merged on a later read; and the
 //! decision's and the root's ids equal to the ones `tool fact decision` and `tool fact root`
 //! derive over the journal's facts of the same issue.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -865,6 +866,46 @@ async fn a_release_that_fails_after_the_merge_keeps_the_facts_and_asks_for_a_ret
     assert!(line.get("release").is_none(), "{line}");
     assert!(!again.retry);
     assert!(again.facts.is_empty());
+}
+
+#[tokio::test]
+async fn a_read_back_that_lags_the_merge_stores_the_facts_once_it_reads_merged() {
+    let fake = Arc::new(ready());
+    let open = fake.pull(&PrNumber(PR)).unwrap();
+    let merged = PullDetail {
+        merged: true,
+        state: "closed".into(),
+        merge_commit: Some(RevId("e".repeat(40))),
+        merged_at: Some(MERGED_AT.to_owned()),
+        ..open.clone()
+    };
+    // The merge's fate is unknown and the pull request is left open; the evaluation's own read
+    // and the merge's re-read answer it open, and so does the first read-back, after which it
+    // reads merged.
+    fake.script_merge(&PrNumber(PR), FakeMerge::Lost { landed: true });
+    fake.script_reads(
+        &PrNumber(PR),
+        vec![
+            FakeChange::Pull(Box::new(open.clone())),
+            FakeChange::Pull(Box::new(open)),
+            FakeChange::Pull(Box::new(merged)),
+        ],
+    );
+    let (evaluated, line) = evaluate(&fake, Some(Stored(Some(journal())))).await;
+    assert_eq!(line["outcome"], "merged", "{line}");
+    assert_eq!(line["merge_facts"]["pr_merged"], "built", "{line}");
+    assert_eq!(line["merge_facts"]["decision"], "built", "{line}");
+    assert!(!evaluated.retry);
+    let facts = decoded(&evaluated);
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|fact| matches!(fact, Fact::PrMerged(_)))
+            .count(),
+        1,
+        "{facts:?}"
+    );
+    assert_eq!(roots(&facts).len(), 1, "{facts:?}");
 }
 
 #[tokio::test]
