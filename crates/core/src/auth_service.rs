@@ -120,7 +120,8 @@
 //!   ([`user_writes`](crate::user_writes)).
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
-//! login provider in `auth_service/providers.rs`, the github login provider in
+//! login provider in `auth_service/providers.rs`, the reader of the installation document's
+//! providers in `auth_service/settings_providers.rs` ([`SettingsProviders`]), the github login provider in
 //! `auth_service/github.rs`, the oidc login provider and its issuer client in
 //! `auth_service/oidc.rs` and `auth_service/oidc/issuer.rs`, the device-login bookkeeping both
 //! share in `auth_service/device.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
@@ -143,6 +144,7 @@ mod membership;
 mod oidc;
 mod providers;
 pub mod repo_roles;
+mod settings_providers;
 pub mod web;
 
 use std::collections::BTreeMap;
@@ -194,10 +196,13 @@ pub use links::GitHubLinks;
 pub use membership::{MembershipChanges, MembershipEffects};
 pub use oidc::{
     ClientSecret, DeviceAnswer, DeviceGrant, Issuer, IssuerHttp, IssuerHttpError, Metadata,
-    OidcLogin, OidcPoll, OidcProvider, loopback_uri,
+    OidcLogin, OidcPoll, OidcProvider, SecretUnusable, loopback_uri, read_client_secret,
 };
-pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
+pub use providers::{
+    Admission, AdmitError, LoginProviders, ProviderConflict, ServedProvider, TokenProvider,
+};
 use repo_roles::RepoRoleCache;
+pub use settings_providers::{SettingsProviders, SettingsRead};
 
 use crate::admin_window;
 use crate::auth_store::{
@@ -329,6 +334,12 @@ impl AuthServiceImpl {
         self.admin_window
     }
 
+    /// The served login providers, shared with the session check and the HTTP edge, which the
+    /// settings provider reader fills with the installation document's.
+    pub fn login_providers(&self) -> Arc<LoginProviders> {
+        self.providers.clone()
+    }
+
     /// The session check the service's guarded RPCs call, for other services to share.
     pub fn session_check(&self) -> &SessionCheck {
         &self.check
@@ -340,7 +351,7 @@ impl AuthServiceImpl {
     }
 
     /// The served provider `id` and whether `client_kind` may log in through it.
-    fn login_provider(&self, id: &str, client_kind: i32) -> Result<&ServedProvider, Status> {
+    fn login_provider(&self, id: &str, client_kind: i32) -> Result<ServedProvider, Status> {
         client_kind_name(client_kind)?;
         self.providers
             .get(&ProviderId(id.to_owned()))
@@ -801,7 +812,7 @@ impl AuthService for AuthServiceImpl {
             .providers
             .get(&stored.provider)
             .ok_or_else(device_not_found)?;
-        let (subject, facts, tokens, handle_hash) = match provider {
+        let (subject, facts, tokens, handle_hash) = match &provider {
             ServedProvider::GitHub(github) => match github.poll(&stored, &handle).await {
                 Ok(DevicePollOutcome::Pending) => return pending(),
                 Ok(DevicePollOutcome::Granted(granted)) => {
@@ -831,7 +842,7 @@ impl AuthService for AuthServiceImpl {
         };
         let opened = self
             .open_session(
-                provider,
+                &provider,
                 OpenedLogin {
                     client_kind: stored.client_kind.clone(),
                     host: stored.host.as_deref().unwrap_or_default(),
@@ -846,7 +857,7 @@ impl AuthService for AuthServiceImpl {
         drop(tokens);
         if opened.is_err() {
             // The issuer has spent the device code, so the device login goes whatever happened.
-            match provider {
+            match &provider {
                 ServedProvider::GitHub(github) => github.forget_device_login(&handle_hash).await,
                 ServedProvider::Oidc(oidc) => oidc.forget_device_login(&handle_hash).await,
                 ServedProvider::Token(_) => {}
@@ -877,7 +888,7 @@ impl AuthService for AuthServiceImpl {
             .map_err(|error| login_refused(&error))?;
         let grant = self
             .open_session(
-                provider,
+                &provider,
                 OpenedLogin {
                     client_kind: client_kind_name(request.client_kind)?,
                     host: &request.host,
@@ -1110,7 +1121,7 @@ impl AuthService for AuthServiceImpl {
         let linked = self
             .link_granted(
                 links,
-                github,
+                &github,
                 &caller.identity.id,
                 &hash,
                 &handle_hash,
@@ -1291,7 +1302,7 @@ impl AuthService for AuthServiceImpl {
         };
         let opened = self
             .fresh_granted(
-                github,
+                &github,
                 self.links.as_deref(),
                 &caller.session.id,
                 Some((&hash, &handle_hash)),
@@ -1413,17 +1424,13 @@ impl AuthService for AuthServiceImpl {
 
 impl AuthServiceImpl {
     /// The github provider a session of `provider` links through: that provider when it is a
-    /// served github one, or else the single github provider served.
-    fn link_provider(&self, provider: &ProviderId) -> Result<&GitHubProvider, Status> {
+    /// served github one, or else the single github provider of the server config, whatever
+    /// github providers the installation document adds.
+    fn link_provider(&self, provider: &ProviderId) -> Result<GitHubProvider, Status> {
         if let Some(ServedProvider::GitHub(github)) = self.providers.get(provider) {
             return Ok(github);
         }
-        let mut served = self.providers.list().into_iter().filter_map(|listed| {
-            match self.providers.get(&ProviderId(listed.id)) {
-                Some(ServedProvider::GitHub(github)) => Some(github),
-                _ => None,
-            }
-        });
+        let mut served = self.providers.file_github().into_iter();
         match (served.next(), served.next()) {
             (Some(github), None) => Ok(github),
             _ => Err(Status::failed_precondition(

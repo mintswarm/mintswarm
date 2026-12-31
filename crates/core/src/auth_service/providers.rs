@@ -1,5 +1,12 @@
-//! The login providers the plane serves, built from the settings' `providers`, and the token
-//! login provider, which admits the static login tokens of `login_tokens`.
+//! The login providers the plane serves, built from the server config's `providers` and from
+//! those of the installation document, and the token login provider, which admits the static
+//! login tokens of `login_tokens`.
+//!
+//! The served set has two layers: the server config's providers, fixed when it is built, and
+//! the installation document's, which the settings provider reader swaps in at each read
+//! ([`LoginProviders::serve_settings`]). Every lookup takes the file layer first, a settings
+//! entry whose id the file defines is skipped and kept as the [`ProviderConflict`], and a watch
+//! ([`LoginProviders::served_changes`]) tells whether either layer serves a provider.
 //!
 //! The login provider trait, [`AuthProvider`], cannot be a `dyn` object, so the served providers
 //! are the cases of [`ServedProvider`]. Token, github and oidc entries are served, the github ones
@@ -16,13 +23,14 @@
 //! session is admitted while its provider is served: its claim rule admitted it at login, and
 //! the plane holds no issuer token to ask again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use deadpool_postgres::Pool;
 use mintswarm_config::{ProviderKind, ProviderSettings};
 use mintswarm_domain::auth::{LoginTokenRefusal, Session, SessionLimits, TokenHash};
-use mintswarm_domain::ids::ProviderId;
+use mintswarm_domain::ids::{ProviderId, RevId};
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::{
     BeginLoginRequest, CompleteLoginRequest, CredentialsExpected, Provider,
@@ -31,10 +39,11 @@ use mintswarm_proto::auth::v1::{
 
 use super::check::Clock;
 use super::github::{GitHubLogin, GitHubProvider, listed};
-use super::oidc::{OidcLogin, OidcProvider};
+use super::oidc::{ClientSecret, OidcLogin, OidcProvider};
 use super::repo_roles::{RefreshError, meets};
 use crate::auth_store::{AuthStoreError, login_tokens};
 use crate::ext::{AuthError, AuthProvider, PgTx, VerifiedSubject};
+use tokio::sync::watch;
 
 /// The message of a login the plane's database could not serve; it names no credential.
 const DATABASE_FAILED: &str = "the plane's database failed";
@@ -227,18 +236,120 @@ struct Entry {
     limits: SessionLimits,
 }
 
-/// The login providers the plane serves, by id, each with its session limits.
-#[derive(Clone, Debug, Default)]
-pub struct LoginProviders {
+/// The settings entries whose ids the server config file already defines, skipped in favour of
+/// the file's providers, with the accepted commit of the installation document they were read
+/// at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderConflict {
+    /// The accepted commit the installation document was read at.
+    pub commit: RevId,
+    /// The refused ids, sorted.
+    pub ids: Vec<ProviderId>,
+}
+
+/// The settings layer: the providers built from the installation document, the mapping and
+/// the resolved client secrets they were built from, and the provider conflict of the last
+/// read.
+#[derive(Debug, Default)]
+struct SettingsLayer {
     served: BTreeMap<ProviderId, Entry>,
+    built_from: Option<(
+        BTreeMap<ProviderId, ProviderSettings>,
+        BTreeMap<ProviderId, ClientSecret>,
+    )>,
+    conflict: Option<ProviderConflict>,
+}
+
+/// The login providers the plane serves, by id, each with its session limits: the server
+/// config's, a fixed file layer, and the installation document's, a settings layer that
+/// [`LoginProviders::serve_settings`] swaps in and [`LoginProviders::clear_settings`] empties.
+/// Every lookup takes the file layer first, and a settings entry whose id the file defines is
+/// never served, so the file's providers always win.
+pub struct LoginProviders {
+    file: BTreeMap<ProviderId, Entry>,
+    /// Every id of the server config's `providers`, served or not.
+    file_ids: BTreeSet<ProviderId>,
+    pool: Pool,
+    clock: Clock,
+    github: Option<GitHubLogin>,
+    settings: RwLock<SettingsLayer>,
+    /// True while either layer serves a provider.
+    served: watch::Sender<bool>,
+}
+
+impl fmt::Debug for LoginProviders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginProviders")
+            .field("file", &self.file)
+            .field("settings", &*self.layer())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The served entries of `settings`, each built as [`LoginProviders::new`] builds them, with
+/// each entry left out passed to `left_out` with the reason.
+fn build_entries(
+    settings: &BTreeMap<ProviderId, ProviderSettings>,
+    pool: &Pool,
+    clock: &Clock,
+    github: Option<&GitHubLogin>,
+    oidc: Option<&OidcLogin>,
+    mut left_out: impl FnMut(&ProviderId, &'static str),
+) -> BTreeMap<ProviderId, Entry> {
+    settings
+        .iter()
+        .filter_map(|(id, entry)| {
+            let provider = match (&entry.kind, github) {
+                (ProviderKind::Token, _) => ServedProvider::Token(TokenProvider::new(
+                    id.clone(),
+                    pool.clone(),
+                    clock.clone(),
+                )),
+                (ProviderKind::GitHub(admission), Some(login)) => {
+                    ServedProvider::GitHub(GitHubProvider::new(
+                        id.clone(),
+                        admission.clone(),
+                        login.clone(),
+                        pool.clone(),
+                        clock.clone(),
+                    ))
+                }
+                (ProviderKind::Oidc(oidc_settings), _) => {
+                    let built = oidc.and_then(|oidc| {
+                        OidcProvider::new(id.clone(), oidc_settings, oidc, pool.clone(), clock.clone())
+                    });
+                    let Some(provider) = built else {
+                        left_out(id, "the plane holds no usable client secret for it");
+                        return None;
+                    };
+                    ServedProvider::Oidc(provider)
+                }
+                (ProviderKind::GitHub(_), None) => {
+                    left_out(
+                        id,
+                        "a github provider is served only with a github provider in the server config",
+                    );
+                    return None;
+                }
+            };
+            Some((
+                id.clone(),
+                Entry {
+                    provider,
+                    limits: entry.session_limits,
+                },
+            ))
+        })
+        .collect()
 }
 
 impl LoginProviders {
-    /// The served providers of `settings`: each token-kind entry, reading `login_tokens` on
-    /// `pool`, each github entry when `github` is given, reading GitHub with it, and each oidc
-    /// entry when `oidc` is given, reaching its issuer through it, all judging time by `clock`.
-    /// Github entries are left out without `github`, oidc ones without `oidc`, and an oidc entry
-    /// whose `client_secret` `oidc` does not hold.
+    /// The served providers of `settings`, the server config's: each token-kind entry, reading
+    /// `login_tokens` on `pool`, each github entry when `github` is given, reading GitHub with
+    /// it, and each oidc entry when `oidc` is given, reaching its issuer through it, all judging
+    /// time by `clock`. Github entries are left out without `github`, oidc ones without `oidc`,
+    /// and an oidc entry whose `client_secret` `oidc` does not hold. The settings layer starts
+    /// empty.
     pub fn new(
         settings: &BTreeMap<ProviderId, ProviderSettings>,
         pool: &Pool,
@@ -246,51 +357,134 @@ impl LoginProviders {
         github: Option<&GitHubLogin>,
         oidc: Option<&OidcLogin>,
     ) -> Self {
-        let served = settings
-            .iter()
-            .filter_map(|(id, entry)| {
-                let provider = match (&entry.kind, github) {
-                    (ProviderKind::Token, _) => ServedProvider::Token(TokenProvider::new(
-                        id.clone(),
-                        pool.clone(),
-                        clock.clone(),
-                    )),
-                    (ProviderKind::GitHub(admission), Some(login)) => {
-                        ServedProvider::GitHub(GitHubProvider::new(
-                            id.clone(),
-                            admission.clone(),
-                            login.clone(),
-                            pool.clone(),
-                            clock.clone(),
-                        ))
-                    }
-                    (ProviderKind::Oidc(oidc_settings), _) => {
-                        ServedProvider::Oidc(OidcProvider::new(
-                            id.clone(),
-                            oidc_settings,
-                            oidc?,
-                            pool.clone(),
-                            clock.clone(),
-                        )?)
-                    }
-                    (ProviderKind::GitHub(_), None) => return None,
-                };
-                Some((
-                    id.clone(),
-                    Entry {
-                        provider,
-                        limits: entry.session_limits,
-                    },
-                ))
-            })
+        let file = build_entries(settings, pool, clock, github, oidc, |_, _| {});
+        let (served, _) = watch::channel(!file.is_empty());
+        Self {
+            file_ids: settings.keys().cloned().collect(),
+            file,
+            pool: pool.clone(),
+            clock: clock.clone(),
+            github: github.cloned(),
+            settings: RwLock::new(SettingsLayer::default()),
+            served,
+        }
+    }
+
+    fn layer(&self) -> RwLockReadGuard<'_, SettingsLayer> {
+        // A writer swaps whole values in, so a poisoned layer is still consistent.
+        self.settings.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn layer_mut(&self) -> RwLockWriteGuard<'_, SettingsLayer> {
+        self.settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Serves the providers of `settings`, the installation document's `providers` read at the
+    /// accepted commit `commit`, in place of the settings layer, and gives the ids it refused.
+    ///
+    /// Every id the server config defines is refused and kept as the provider conflict, with
+    /// one warning naming the ids and the commit. The rest are built as [`LoginProviders::new`]
+    /// builds them, oidc ones reaching their issuers through `oidc`, whose client secrets are
+    /// `secrets`, a github entry only when the server config's providers give a github login;
+    /// each entry left out is logged. When `settings` and `secrets` are those of the last call,
+    /// the built entries are kept and only the conflict changes.
+    pub fn serve_settings(
+        &self,
+        settings: &BTreeMap<ProviderId, ProviderSettings>,
+        oidc: Option<&OidcLogin>,
+        secrets: &BTreeMap<ProviderId, ClientSecret>,
+        commit: &RevId,
+    ) -> Vec<ProviderId> {
+        let refused: Vec<ProviderId> = settings
+            .keys()
+            .filter(|id| self.file_ids.contains(*id))
+            .cloned()
             .collect();
-        Self { served }
+        if !refused.is_empty() {
+            let ids: Vec<&str> = refused.iter().map(|id| id.0.as_str()).collect();
+            tracing::warn!(
+                commit = %commit.0,
+                ids = %ids.join(", "),
+                "installation.yaml defines login providers that the server config file already defines; the file's are kept"
+            );
+        }
+        let conflict = (!refused.is_empty()).then(|| ProviderConflict {
+            commit: commit.clone(),
+            ids: refused.clone(),
+        });
+        let mut layer = self.layer_mut();
+        let unchanged = layer
+            .built_from
+            .as_ref()
+            .is_some_and(|(last, last_secrets)| last == settings && last_secrets == secrets);
+        if !unchanged {
+            let usable: BTreeMap<ProviderId, ProviderSettings> = settings
+                .iter()
+                .filter(|(id, _)| !self.file_ids.contains(*id))
+                .map(|(id, entry)| (id.clone(), entry.clone()))
+                .collect();
+            layer.served = build_entries(
+                &usable,
+                &self.pool,
+                &self.clock,
+                self.github.as_ref(),
+                oidc,
+                |id, reason| {
+                    tracing::warn!(
+                        provider = %id.0,
+                        commit = %commit.0,
+                        "a login provider of installation.yaml is left out: {reason}"
+                    );
+                },
+            );
+            layer.built_from = Some((settings.clone(), secrets.clone()));
+        }
+        layer.conflict = conflict;
+        self.mark_served(&layer);
+        drop(layer);
+        refused
+    }
+
+    /// Empties the settings layer, the mapping and secrets it was built from, and the provider
+    /// conflict: only the server config's providers are served.
+    pub fn clear_settings(&self) {
+        let mut layer = self.layer_mut();
+        *layer = SettingsLayer::default();
+        self.mark_served(&layer);
+    }
+
+    /// Sends whether a provider is served on the served watch, while the caller holds the write
+    /// lock, so a receiver sees a new value only once the swap is visible.
+    fn mark_served(&self, layer: &SettingsLayer) {
+        let serves = !self.file.is_empty() || !layer.served.is_empty();
+        self.served.send_if_modified(|value| {
+            let changed = *value != serves;
+            *value = serves;
+            changed
+        });
+    }
+
+    /// The provider conflict of the last read of the installation document, if it had one.
+    pub fn conflict(&self) -> Option<ProviderConflict> {
+        self.layer().conflict.clone()
+    }
+
+    /// A receiver of whether a provider is served, which changes when a swap of the settings
+    /// layer first serves one or stops serving the last.
+    pub fn served_changes(&self) -> watch::Receiver<bool> {
+        self.served.subscribe()
     }
 
     /// The served providers, by id, each with its kind; the display name is the id.
     pub fn list(&self) -> Vec<Provider> {
-        self.served
-            .iter()
+        let layer = self.layer();
+        let mut entries: Vec<(&ProviderId, &Entry)> =
+            self.file.iter().chain(layer.served.iter()).collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        entries
+            .into_iter()
             .map(|(id, entry)| Provider {
                 id: id.0.clone(),
                 display_name: id.0.clone(),
@@ -299,24 +493,44 @@ impl LoginProviders {
             .collect()
     }
 
-    /// Whether no provider is served.
-    pub fn is_empty(&self) -> bool {
-        self.served.is_empty()
+    /// The github providers of the file layer, the server config's, by id: the providers the
+    /// GitHub link falls back to, whatever the settings layer serves.
+    pub fn file_github(&self) -> Vec<GitHubProvider> {
+        self.file
+            .values()
+            .filter_map(|entry| match &entry.provider {
+                ServedProvider::GitHub(github) => Some(github.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// The served provider `id`, if there is one.
-    pub fn get(&self, id: &ProviderId) -> Option<&ServedProvider> {
-        self.served.get(id).map(|entry| &entry.provider)
+    /// Whether no provider is served.
+    pub fn is_empty(&self) -> bool {
+        self.file.is_empty() && self.layer().served.is_empty()
+    }
+
+    /// The served entry `id`, the file layer's first.
+    fn entry(&self, id: &ProviderId) -> Option<Entry> {
+        self.file
+            .get(id)
+            .cloned()
+            .or_else(|| self.layer().served.get(id).cloned())
+    }
+
+    /// The served provider `id`, if there is one, the file layer's first.
+    pub fn get(&self, id: &ProviderId) -> Option<ServedProvider> {
+        self.entry(id).map(|entry| entry.provider)
     }
 
     /// The session limits of provider `id`, if it is served.
     pub fn limits(&self, id: &ProviderId) -> Option<SessionLimits> {
-        self.served.get(id).map(|entry| entry.limits)
+        self.entry(id).map(|entry| entry.limits)
     }
 
     /// Whether provider `id` opens interactive sessions; `None` when it is not served.
     pub fn interactive(&self, id: &ProviderId) -> Option<bool> {
-        self.get(id).map(ServedProvider::interactive)
+        self.get(id).as_ref().map(ServedProvider::interactive)
     }
 
     /// Whether `session`'s provider still admits it at `now`, as far as the database tells,

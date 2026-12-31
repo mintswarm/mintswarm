@@ -372,7 +372,9 @@ pub struct MappingDocument {
 #[serde(deny_unknown_fields)]
 pub struct InstallationDocument {
     /// Further login providers by id, each with its kind, admission rule and session limits, in
-    /// the grammar of `providers` in `mintswarm.yaml`.
+    /// the grammar of `providers` in `mintswarm.yaml`, except that an oidc entry's
+    /// `client_secret` must name an entry under
+    /// [`SETTINGS_CLIENT_SECRET_PREFIX`](crate::SETTINGS_CLIENT_SECRET_PREFIX).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers: Option<BTreeMap<String, Value>>,
 }

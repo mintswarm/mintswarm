@@ -85,10 +85,8 @@ impl AuthServiceImpl {
         let Some(links) = &self.links else {
             return Err(links_not_served());
         };
-        let provider = self
-            .link_provider(&caller.session.provider)
-            .ok()
-            .map(|github| &github.login().users);
+        let linked = self.link_provider(&caller.session.provider).ok();
+        let provider = linked.as_ref().map(|github| &github.login().users);
         let Some(client) = links.refresher().or(provider) else {
             return Err(Status::failed_precondition(
                 "no user-token client is served to refresh the GitHub link with",

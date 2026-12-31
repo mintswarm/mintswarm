@@ -157,12 +157,15 @@ use mintswarm_core::auth_service::repo_roles::{
 };
 use mintswarm_core::auth_service::web::{CSRF_HEADER, CookieNames};
 use mintswarm_core::auth_service::{
-    AcceptedReads, AcceptedStates, AuthServiceImpl, ClientSecret, GitHubLinks, GitHubLogin,
-    IssuerHttp, MembershipChanges, OidcLogin, Pool, system_clock,
+    AcceptedReads, AcceptedStates, AuthServiceImpl, GitHubLinks, GitHubLogin, IssuerHttp,
+    MembershipChanges, OidcLogin, Pool, SecretUnusable, SettingsProviders, read_client_secret,
+    system_clock,
 };
 use mintswarm_core::availability::grants::{self, AppGrants, InstallationReads};
 use mintswarm_core::availability::load::{Availability, AvailabilityParts, AvailabilityRest};
-use mintswarm_core::availability::ownership::{CodeOwnersAt, KeeperCodeOwners};
+use mintswarm_core::availability::ownership::{
+    AcceptedStateSource, CodeOwnersAt, KeeperCodeOwners,
+};
 use mintswarm_core::blob::PgBlobs;
 use mintswarm_core::control::{self, CLIENT_HEADER, ControlService};
 use mintswarm_core::echo_links::EchoLinks;
@@ -1697,31 +1700,14 @@ pub async fn oidc_login(
         let Some(secret) = &settings.client_secret else {
             continue;
         };
-        let read = match PgTx::begin(queue.pool()).await {
-            Ok(tx) => {
-                let read = store.read(&tx, secret).await.map_err(|error| chain(&error));
-                // Read only: a failed rollback closes the connection, and nothing is lost.
-                let _ = tx.rollback().await;
-                read
-            }
-            Err(error) => Err(chain(&error)),
-        };
-        let value = match read {
-            Ok(Some(entry)) if !entry.value.expose().is_empty() => {
-                String::from_utf8(entry.value.expose().to_vec()).map_err(|_| "it is not UTF-8")
-            }
-            Ok(Some(_)) => Err("its entry is empty"),
-            Ok(None) => Err("its entry is missing"),
-            Err(error) => {
+        match read_client_secret(store, queue.pool(), secret).await {
+            Ok(value) => login = login.with_secret(id.clone(), value),
+            Err(SecretUnusable::Unreadable(error)) => {
                 tracing::warn!(
                     "providers.{id}.client_secret cannot be read, so provider {id} is not served: {error}",
                     id = id.0
                 );
-                continue;
             }
-        };
-        match value {
-            Ok(value) => login = login.with_secret(id.clone(), ClientSecret::new(value)),
             Err(why) => {
                 tracing::warn!(
                     "providers.{id}.client_secret cannot be used, so provider {id} is not served: {why}",
@@ -1951,8 +1937,58 @@ impl AvailabilitySetup {
     /// reads, on the same pool, which writes one [`Report::AcceptedFailing`] line per run that
     /// changed nothing for an unavailable read or a failed store, and runs until the process
     /// ends.
-    pub fn on(self, queue: &PgJobQueue, auth: &AuthServiceImpl) -> Availability {
+    ///
+    /// It also starts the reader of `config`'s installation document's login providers
+    /// ([`SettingsProviders`]), filling `auth`'s served set, with its oidc client secrets read
+    /// from `secret_store`, woken after every run of the config repository's project's loop.
+    /// Without a config repository, or without its project's reads, as without the keeper, one
+    /// line says that only the server config's providers are served.
+    pub fn on(
+        self,
+        queue: &PgJobQueue,
+        auth: &AuthServiceImpl,
+        config: &PlaneConfig,
+        secret_store: &PgSecretStore,
+    ) -> Availability {
         let pool = queue.pool().clone();
+        let accepted = Arc::new(StoredAcceptedStates::new(
+            pool.clone(),
+            Arc::clone(&self.placements),
+            self.names.clone(),
+            self.ownership.clone(),
+        ));
+        let http = match IssuerHttp::new() {
+            Ok(http) => Some(http),
+            Err(error) => {
+                tracing::warn!(
+                    "the oidc issuer client cannot be built, so no oidc provider of installation.yaml is served: {}",
+                    chain(&error)
+                );
+                None
+            }
+        };
+        let settings = SettingsProviders::of(
+            config,
+            auth.login_providers(),
+            Arc::clone(&accepted) as Arc<dyn AcceptedStateSource>,
+            &self.accepted_reads,
+            Some((secret_store.clone(), pool.clone())),
+            http,
+        );
+        let settings_wake = match settings {
+            Some(reader) => {
+                let wake = Arc::new(Notify::new());
+                let project = reader.project().clone();
+                reader.spawn(Arc::clone(&wake));
+                Some((project, wake))
+            }
+            None => {
+                tracing::info!(
+                    "the plane serves only the server config's login providers: installation.yaml is not read without a config repository whose project has the keeper's reads"
+                );
+                None
+            }
+        };
         for (project, reads) in &self.ownership {
             let (Some(placement), Some(wake)) =
                 (self.placements.get(project), self.wakes.get(project))
@@ -1960,6 +1996,10 @@ impl AvailabilitySetup {
                 continue;
             };
             let id = project.0.clone();
+            let reread = settings_wake
+                .as_ref()
+                .filter(|(config_project, _)| config_project == project)
+                .map(|(_, wake)| Arc::clone(wake));
             tokio::spawn(accepted_loop(
                 pool.clone(),
                 reads.clone(),
@@ -1968,6 +2008,9 @@ impl AvailabilitySetup {
                 self.names.clone(),
                 Arc::clone(wake),
                 move |report| {
+                    if let Some(reread) = &reread {
+                        reread.notify_one();
+                    }
                     let (read, error) = match report {
                         AcceptedReport::Moved | AcceptedReport::Unchanged => return,
                         AcceptedReport::Unavailable(unavailable) => {
@@ -1983,12 +2026,6 @@ impl AvailabilitySetup {
                 },
             ));
         }
-        let accepted = StoredAcceptedStates::new(
-            pool.clone(),
-            Arc::clone(&self.placements),
-            self.names.clone(),
-            self.ownership.clone(),
-        );
         let grants = self.envoy.map(|app_id| {
             let reads: Arc<dyn InstallationReads> = self.reads;
             AppGrants::new(pool.clone(), reads, app_id, system_clock())
@@ -1999,7 +2036,7 @@ impl AvailabilitySetup {
             AvailabilityRest {
                 grants,
                 act_as_user: self.act_as_user,
-                accepted: Arc::new(accepted),
+                accepted,
                 codeowners: self.codeowners,
                 confirm: admin_window::confirm_hook(),
                 git: self.git,
@@ -2214,9 +2251,10 @@ impl ApiListener {
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
-/// any, while racing `stop`, gives the watch and the fact feed the auth service's session check
-/// when at least one login provider is served, then builds the routes once and serves them through the
-/// transcoder, with the Control API's descriptors and identity, forwarding the
+/// any, while racing `stop`, always gives the watch and the fact feed the auth service's session
+/// check, which they call while at least one login provider is served at the time of the call,
+/// a sessionless `Subscribe` stream ending when one is first served, then builds the routes once
+/// and serves them through the transcoder, with the Control API's descriptors and identity, forwarding the
 /// `x-mintswarm-client` and `authorization` headers, allowing the listener's origins and
 /// reading its session cookie, if any. Fails with [`ServeError::Watch`] when the transcoder cannot be
 /// built or the listener fails.
@@ -2236,14 +2274,8 @@ async fn serve_api<S: WatchLog + 'static>(
             () = &mut stop => return Ok(()),
         };
         let check = services.auth.session_check();
-        let (watch, facts) = if check.serves_providers() {
-            (
-                watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL),
-                services.facts.with_sessions(check.clone()),
-            )
-        } else {
-            (watch, services.facts)
-        };
+        let watch = watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL);
+        let facts = services.facts.with_sessions(check.clone());
         Routes::new(WatchServiceServer::new(watch))
             .add_service(FactsServiceServer::new(facts))
             .add_service(ObserveServiceServer::new(services.observe))
@@ -3941,7 +3973,12 @@ async fn serve_plane(
             services.auth = services.auth.with_accepted_states(
                 availability.accepted_states(reads_queue.pool().clone(), &oidc_config),
             );
-            let availability = Arc::new(availability.on(&reads_queue, &services.auth));
+            let availability = Arc::new(availability.on(
+                &reads_queue,
+                &services.auth,
+                &oidc_config,
+                &secret_store,
+            ));
             services.observe = services
                 .observe
                 .with_availability(Arc::clone(&availability));

@@ -9,6 +9,12 @@
 //! A stream opened with a session ([`StreamSession`]) checks it again with
 //! [`SessionCheck::keep_alive`] at the interval [`recheck_after`] gives, which writes its
 //! `last_seen`, and ends with the check's status when the check refuses it or fails.
+//!
+//! A stream opened without a session by a service that holds a check, while no login provider
+//! was served, holds the served watch instead ([`StreamAuth::Sessionless`]) and ends with
+//! UNAUTHENTICATED as soon as one is served: at the head of each pass over the log, so a stream
+//! catching up with room on its channel ends within one batch, in the wait once caught up, and
+//! while a send waits on a client that is not reading.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -121,6 +127,31 @@ impl StreamSession {
     }
 }
 
+/// How a stream opened by a service that holds a session check is guarded while it is open.
+pub(super) enum StreamAuth {
+    /// It was opened with a session, which it checks again at its interval.
+    Session(StreamSession),
+    /// It was opened without a session while no login provider was served; this receiver of
+    /// the served watch ends it once one is.
+    Sessionless(watch::Receiver<bool>),
+}
+
+/// The status a sessionless stream ends with once a login provider is served.
+fn session_needed() -> Status {
+    Status::unauthenticated("the plane serves a login provider now, so the stream needs a session")
+}
+
+/// Waits until `served` says a login provider is served; never when there is no receiver or
+/// its sender is gone.
+async fn until_served(served: Option<&mut watch::Receiver<bool>>) {
+    if let Some(served) = served
+        && served.wait_for(|serves| *serves).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 /// Where a stream starts.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Start {
@@ -142,9 +173,9 @@ pub(super) struct Subscription<S> {
     pub(super) period: Duration,
     /// The head watch, advanced by ingest after each committed append.
     pub(super) head: watch::Receiver<Option<Cursor>>,
-    /// The session the stream was opened with, which it checks again; `None` when the service
-    /// checks no session.
-    pub(super) session: Option<StreamSession>,
+    /// The session the stream was opened with, which it checks again, or the served watch of a
+    /// stream opened without one; `None` when the service checks no session.
+    pub(super) auth: Option<StreamAuth>,
 }
 
 /// Why a stream's task ended.
@@ -194,12 +225,15 @@ fn message(message: subscribe_response::Message) -> SubscribeResponse {
 ///
 /// While the send waits on a client that is not reading, the stream's `session`, if any, is
 /// still checked again whenever `recheck` fires: a refusal ends the stream, and otherwise the
-/// send keeps waiting within the same unread timeout.
+/// send keeps waiting within the same unread timeout. A sessionless stream's `served` watch ends
+/// it with UNAUTHENTICATED once a login provider is served, but only while the send is pending:
+/// a send that completes on its first poll never looks at it.
 async fn send(
     tx: &mpsc::Sender<SubscribeResponse>,
     sleep: Pin<&mut Sleep>,
     mut recheck: Pin<&mut Sleep>,
     mut session: Option<&mut StreamSession>,
+    mut served: Option<&mut watch::Receiver<bool>>,
     period: Duration,
     message: SubscribeResponse,
 ) -> Result<(), End> {
@@ -220,6 +254,9 @@ async fn send(
                         SUBSCRIBE_UNREAD_TIMEOUT.as_secs()
                     )))),
                 };
+            }
+            () = until_served(served.as_deref_mut()), if served.is_some() => {
+                return Err(End::Failed(session_needed()));
             }
             () = &mut recheck, if session.is_some() => {
                 if let Some(session) = session.as_deref_mut() {
@@ -242,8 +279,13 @@ async fn serve<S: WatchLog>(
         include_payload,
         period,
         mut head,
-        mut session,
+        auth,
     } = subscription;
+    let (mut session, mut served) = match auth {
+        Some(StreamAuth::Session(session)) => (Some(session), None),
+        Some(StreamAuth::Sessionless(served)) => (None, Some(served)),
+        None => (None, None),
+    };
     let failed = |error| End::Failed(unavailable(error));
 
     let sleep = tokio::time::sleep(period);
@@ -267,6 +309,7 @@ async fn serve<S: WatchLog>(
                 sleep.as_mut(),
                 recheck.as_mut(),
                 session.as_mut(),
+                served.as_mut(),
                 period,
                 position_mark(MarkKind::CaughtUp, now),
             )
@@ -277,11 +320,17 @@ async fn serve<S: WatchLog>(
     };
 
     loop {
-        // A stream busy catching up is checked here, between batches.
+        // A stream busy catching up is checked here, between batches: its session when its
+        // recheck is due, and a sessionless stream's served watch, whose last value counts even
+        // once its sender is gone. A full batch comes back here, so a sessionless stream whose
+        // sends find room on its channel ends within one batch of a login provider being served.
         if let Some(session) = session.as_mut()
             && recheck.is_elapsed()
         {
             session.recheck(recheck.as_mut()).await?;
+        }
+        if served.as_ref().is_some_and(|served| *served.borrow()) {
+            return Err(End::Failed(session_needed()));
         }
         // Marked seen before the head and the batch are read, so an append that lands after
         // these reads wakes the wait below.
@@ -300,6 +349,7 @@ async fn serve<S: WatchLog>(
                 sleep.as_mut(),
                 recheck.as_mut(),
                 session.as_mut(),
+                served.as_mut(),
                 period,
                 message(mark),
             )
@@ -319,6 +369,7 @@ async fn serve<S: WatchLog>(
                 sleep.as_mut(),
                 recheck.as_mut(),
                 session.as_mut(),
+                served.as_mut(),
                 period,
                 message(event),
             )
@@ -342,6 +393,7 @@ async fn serve<S: WatchLog>(
                 sleep.as_mut(),
                 recheck.as_mut(),
                 session.as_mut(),
+                served.as_mut(),
                 period,
                 mark,
             )
@@ -353,6 +405,9 @@ async fn serve<S: WatchLog>(
             tokio::select! {
                 biased;
                 () = tx.closed() => return Err(End::Closed),
+                () = until_served(served.as_mut()), if served.is_some() => {
+                    return Err(End::Failed(session_needed()));
+                }
                 changed = head.changed() => match changed {
                     Ok(()) => break,
                     Err(_) => {
@@ -363,7 +418,16 @@ async fn serve<S: WatchLog>(
                 },
                 () = &mut sleep => {
                     let mark = position_mark(MarkKind::Heartbeat, position);
-                    send(tx, sleep.as_mut(), recheck.as_mut(), session.as_mut(), period, mark).await?;
+                    send(
+                        tx,
+                        sleep.as_mut(),
+                        recheck.as_mut(),
+                        session.as_mut(),
+                        served.as_mut(),
+                        period,
+                        mark,
+                    )
+                    .await?;
                 }
                 () = &mut recheck, if session.is_some() => {
                     if let Some(session) = session.as_mut() {
@@ -436,6 +500,9 @@ impl Stream for Outbound {
         }
     }
 }
+
+#[cfg(test)]
+mod served_test;
 
 #[cfg(test)]
 mod tests {

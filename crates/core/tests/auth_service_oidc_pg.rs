@@ -8,7 +8,9 @@
 //! GitHub, and the fresh sign-in of an oidc session: `UNIMPLEMENTED` through its own provider,
 //! `INVALID_ARGUMENT` through github without a link, the window opened through the github
 //! provider of an active link, and `FAILED_PRECONDITION` for a link deleted, broken or revoked
-//! meanwhile, creating and repairing no link. No real issuer, credential or network is used.
+//! meanwhile, creating and repairing no link, the link and the github fresh sign-in still going
+//! through the server config's github provider beside a github provider of the installation
+//! document. No real issuer, credential or network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres.
 
@@ -39,7 +41,7 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
     DEFAULT_ADMIN_WINDOW, PreSession, PreSessionPurpose, SecretRef, SessionLimits, TokenHash,
 };
-use mintswarm_domain::ids::{GitHubUserId, ProviderId};
+use mintswarm_domain::ids::{GitHubUserId, ProviderId, RevId};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
@@ -1378,4 +1380,58 @@ async fn begin_fresh_sign_in_on_a_revoked_link_is_failed_precondition() {
         "no pre-session is stored"
     );
     assert_eq!(world.github.requests().len(), sent);
+}
+
+#[tokio::test]
+async fn an_oidc_session_links_through_the_file_github_provider_beside_a_settings_one() {
+    let world = setup(false, true).await;
+    let settings = BTreeMap::from([(
+        ProviderId("gh-settings".to_owned()),
+        ProviderSettings {
+            kind: ProviderKind::GitHub(GitHubAdmission {
+                organisations: Vec::new(),
+                logins: vec!["octocat".to_owned()],
+                role: None,
+            }),
+            session_limits: SessionLimits::default(),
+        },
+    )]);
+    let refused = world.service.login_providers().serve_settings(
+        &settings,
+        None,
+        &BTreeMap::new(),
+        &RevId(format!("{:040x}", 1)),
+    );
+    assert!(refused.is_empty(), "{refused:?}");
+    let listed: Vec<(String, i32)> = world
+        .service
+        .list_providers(Request::new(ListProvidersRequest {}))
+        .await
+        .expect("the providers list")
+        .into_inner()
+        .providers
+        .into_iter()
+        .map(|provider| (provider.id, provider.kind))
+        .collect();
+    assert!(
+        listed.contains(&("gh-settings".to_owned(), WireKind::Github as i32)),
+        "{listed:?}"
+    );
+    let (token, identity) = oidc_session(&world).await;
+    world.link_octocat(&token).await;
+    let handle = world.begin_github_fresh(&token).await;
+    world.grant_octocat(user_token::REFRESHED_TOKEN);
+    let now = world.clock.now();
+    world
+        .poll_fresh(&token, &handle)
+        .await
+        .expect("the file's github provider opens the window");
+    assert_eq!(
+        world.link_row(&identity).await,
+        Some((OCTOCAT_ID, "LINK_STATE_ACTIVE".to_owned(), now))
+    );
+    assert_code(
+        world.begin_fresh(&token, "gh-settings").await,
+        Code::InvalidArgument,
+    );
 }
