@@ -10,9 +10,11 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cla::PrCommit;
 use crate::field::{FieldChange, FieldError, FieldRead, FieldRef};
 use crate::hosting::CodeOwnersFile;
 use crate::ids::{IssueNumber, PrNumber, RevId, TrackerKey};
+use crate::source_ref::{Neutralised, Surface};
 use crate::vcs::BranchName;
 
 /// A login on the tracker or code host.
@@ -1187,19 +1189,48 @@ pub trait CodeOwners: TrackerBase {
 ///     merges::<T>();
 /// }
 /// ```
+///
+/// A merge takes its title and message only as the neutraliser wrote them, so a plain text is
+/// refused:
+///
+/// ```compile_fail
+/// use mintswarm_domain::ids::{PrNumber, RevId};
+/// use mintswarm_domain::source_ref::Surface;
+/// use mintswarm_domain::tracker::Merges;
+///
+/// async fn merge<M: Merges>(tracker: &M, token: &M::MergeToken) {
+///     let message = tracker.neutralise("", Surface::SquashMessage);
+///     let _ = tracker
+///         .merge(token, PrNumber(1), RevId("0".repeat(40)), String::new(), message)
+///         .await;
+/// }
+/// ```
 pub trait Merges: TrackerBase {
     /// The credential a merge is made with, which its caller mints and passes in.
     type MergeToken: Send + Sync;
 
-    /// Squash-merges `pr` if its head is still `sha`, with `title` as the commit title. The
-    /// call uses `token` and mints nothing. A host refusal is an [`MergeOutcome`]; an error
-    /// may leave the merge's fate unknown, which [`Merges::may_have_landed`] tells.
+    /// `text` as this tracker writes it on `surface`: neutralised for the repository it lands
+    /// on and the sources it reads from.
+    fn neutralise(&self, text: &str, surface: Surface) -> Neutralised;
+
+    /// The commits of pull request `pr`, oldest first.
+    fn read_pull_commits(
+        &self,
+        pr: PrNumber,
+    ) -> impl Future<Output = Result<Vec<PrCommit>, Self::Error>> + Send;
+
+    /// Squash-merges `pr` if its head is still `sha`, with `title` as the squash commit's title
+    /// and `message` as its message, both sent as they are, so the host's default message is
+    /// never used. The call uses `token` and mints nothing. A host refusal is an
+    /// [`MergeOutcome`]; an error may leave the merge's fate unknown, which
+    /// [`Merges::may_have_landed`] tells.
     fn merge(
         &self,
         token: &Self::MergeToken,
         pr: PrNumber,
         sha: RevId,
-        title: String,
+        title: Neutralised,
+        message: Neutralised,
     ) -> impl Future<Output = Result<MergeOutcome, Self::Error>> + Send;
 
     /// Whether a merge that failed with `error` may have landed all the same, so the caller
