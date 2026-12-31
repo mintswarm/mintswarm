@@ -11,12 +11,39 @@ import { returnTo } from "./return-to";
 /** The host command that confirms a host confirmation code. */
 const HOST_COMMAND = "mintswarm-server confirm";
 
+/**
+ * The endpoint admin rows: the actions a window opens only after a GitHub fresh sign-in. Kept by
+ * hand with the plane's `ENDPOINT_ADMIN_ROWS` in `crates/core/src/admin_window.rs`.
+ */
+const ENDPOINT_ADMIN_ROWS: ReadonlySet<ActionKindJson> = new Set<ActionKindJson>([
+  "ACTION_KIND_BRANCH_PROTECTION",
+  "ACTION_KIND_RULESETS",
+  "ACTION_KIND_REPOSITORY_SETTINGS",
+  "ACTION_KIND_ISSUE_TYPES",
+  "ACTION_KIND_ISSUE_FIELDS",
+]);
+
+/** What `ListProviders` says for the prompt: the session's provider's kind and a github provider. */
+export interface ProviderFacts {
+  /** The kind of the session's provider; `undefined` when it is unlisted or unread. */
+  readonly kind: ProviderKindJson | undefined;
+  /** The id of the first listed github provider; `undefined` when none is listed or unread. */
+  readonly github: string | undefined;
+}
+
 /** What opens the admin window of the current session: a fresh sign-in or a host confirmation. */
 export interface Confirm {
-  /** The kind of the session's provider, read once; `undefined` when it is unlisted or unread. */
-  readonly providerKind: () => Promise<ProviderKindJson | undefined>;
-  /** Sends the browser to the start route for a fresh sign-in with the session's provider. */
-  readonly startFreshSignIn: () => void;
+  /** What `ListProviders` says, read once. */
+  readonly providers: () => Promise<ProviderFacts>;
+  /** Whether the session's GitHub link is active, from one `GetLink` read; false when it fails. */
+  readonly linked: () => Promise<boolean>;
+  /**
+   * Sends the browser to the github start route for a fresh sign-in with `providerId`, the
+   * session's own provider when unset.
+   */
+  readonly startFreshSignIn: (providerId?: string) => void;
+  /** Sends the browser to the oidc start route for a fresh sign-in with the session's provider. */
+  readonly startOidcFreshSignIn: () => void;
   /** Asks the plane for a host confirmation code for `purpose`. */
   readonly beginHostConfirm: (purpose: ActionKindJson) => Promise<BeginHostConfirmResponseJson>;
   /** Reads the session again, after the host command ran. */
@@ -32,10 +59,11 @@ export function useConfirm(): Confirm | undefined {
 }
 
 /**
- * The confirm context of a session signed in with `providerId`. Its provider kind is read from
- * `ListProviders` on the first ask only, and a failed read is passed to `report` and gives
- * `undefined`; a failed `BeginHostConfirm` is passed to `report` and still rejects. Its fresh
- * sign-in returns to the location at the time of the click.
+ * The confirm context of a session signed in with `providerId`. The providers are read from
+ * `ListProviders` on the first ask only, and a failed read is passed to `report` and gives no
+ * kind and no github provider; a failed `GetLink` is passed to `report` and gives no link, and a
+ * failed `BeginHostConfirm` is passed to `report` and still rejects. Its fresh sign-ins return to
+ * the location at the time of the click.
  */
 export function confirmer(
   auth: AuthClient,
@@ -44,21 +72,39 @@ export function confirmer(
   recheck: () => void,
   report: (error: unknown) => void,
 ): Confirm {
-  let kind: Promise<ProviderKindJson | undefined> | undefined;
+  let facts: Promise<ProviderFacts> | undefined;
   return {
-    providerKind: () => {
-      kind ??= auth.listProviders().then(
-        (response) =>
-          (response.providers ?? []).find((provider) => provider.id === providerId)?.kind,
+    providers: () => {
+      facts ??= auth.listProviders().then(
+        (response) => {
+          const providers = response.providers ?? [];
+          return {
+            kind: providers.find((provider) => provider.id === providerId)?.kind,
+            github: providers.find((provider) => provider.kind === "PROVIDER_KIND_GITHUB")?.id,
+          };
+        },
         (error: unknown) => {
           report(error);
-          return undefined;
+          return { kind: undefined, github: undefined };
         },
       );
-      return kind;
+      return facts;
     },
-    startFreshSignIn: () => {
-      navigate(auth.startUrl(providerId ?? "", returnTo(window.location), "fresh_sign_in"));
+    linked: () =>
+      auth.getLink().then(
+        (response) => response.link?.state === "LINK_STATE_ACTIVE",
+        (error: unknown) => {
+          report(error);
+          return false;
+        },
+      ),
+    startFreshSignIn: (named) => {
+      navigate(
+        auth.startUrl(named ?? providerId ?? "", returnTo(window.location), "fresh_sign_in"),
+      );
+    },
+    startOidcFreshSignIn: () => {
+      navigate(auth.oidcStartUrl(providerId ?? "", returnTo(window.location), "fresh_sign_in"));
     },
     beginHostConfirm: (purpose) =>
       auth.beginHostConfirm(purpose).catch((error: unknown) => {
@@ -78,10 +124,35 @@ export function Time({ value }: { readonly value: string }) {
   return <time dateTime={value}>{shown}</time>;
 }
 
-/** What the prompt knows of the provider kind: still reading, or read. */
-type Kind =
+/**
+ * Where the prompt's 'Sign in again' goes, or the host arm: still reading, the github start route
+ * with a provider, the oidc start route, the host arm, or nothing.
+ */
+type Target =
   | { readonly state: "reading" }
-  | { readonly state: "read"; readonly kind: ProviderKindJson | undefined };
+  | { readonly state: "github"; readonly providerId: string | undefined }
+  | { readonly state: "oidc" }
+  | { readonly state: "host" }
+  | { readonly state: "none" };
+
+/**
+ * The prompt's target for `purpose`, in this order: a github session's own fresh sign-in; for an
+ * endpoint admin row on any other session, the GitHub fresh sign-in through the first listed
+ * github provider when the link is active, else nothing; an oidc session's own fresh sign-in;
+ * and else the host arm.
+ */
+async function target(confirm: Confirm, purpose: ActionKindJson | undefined): Promise<Target> {
+  const facts = await confirm.providers();
+  if (facts.kind === "PROVIDER_KIND_GITHUB") {
+    return { state: "github", providerId: undefined };
+  }
+  if (purpose !== undefined && ENDPOINT_ADMIN_ROWS.has(purpose)) {
+    return facts.github !== undefined && (await confirm.linked())
+      ? { state: "github", providerId: facts.github }
+      : { state: "none" };
+  }
+  return facts.kind === "PROVIDER_KIND_OIDC" ? { state: "oidc" } : { state: "host" };
+}
 
 /** What the host arm shows: the button, a code to confirm, or a refusal. */
 type HostStep =
@@ -140,38 +211,61 @@ function HostConfirm({ confirm, purpose }: { confirm: Confirm; purpose: ActionKi
 }
 
 /**
- * The prompt that opens the admin window for an action whose availability is `confirm`. On a
- * session whose provider is a github one, a 'Sign in again' button that starts a fresh sign-in;
- * on any other kind, an unlisted one included, a host confirmation for `purpose` with the code
- * and the host command. Nothing outside a signed-in session, while the kind is being read, or on
- * the host arm without a `purpose`.
+ * The prompt that opens the admin window for an action whose availability is `confirm`, chosen
+ * by the session's provider, its GitHub link and `purpose`:
+ *
+ * - a github session gets a 'Sign in again' button that starts its own fresh sign-in;
+ * - any other session, for an endpoint admin row such as `ACTION_KIND_BRANCH_PROTECTION`, reads
+ *   its link once: with an active link, 'Sign in again' starts a fresh sign-in at the github start
+ *   route with the first listed github provider, and without one nothing shows, since the control
+ *   already shows the plane's fallback URL;
+ * - an oidc session gets 'Sign in again' at the oidc start route with its own provider;
+ * - any other kind, an unlisted one included, gets a host confirmation for `purpose` with the
+ *   code and the host command.
+ *
+ * Nothing outside a signed-in session, while it reads, or on the host arm without a `purpose`.
  */
 export function ConfirmPrompt({ purpose }: ConfirmPromptProps) {
   const confirm = useConfirm();
-  const [kind, setKind] = useState<Kind>({ state: "reading" });
+  const [chosen, setChosen] = useState<Target>({ state: "reading" });
   useEffect(() => {
     if (confirm === undefined) {
       return;
     }
     let live = true;
-    void confirm.providerKind().then((read) => {
+    void target(confirm, purpose).then((read) => {
       if (live) {
-        setKind({ state: "read", kind: read });
+        setChosen(read);
       }
     });
     return () => {
       live = false;
     };
-  }, [confirm]);
-  if (confirm === undefined || kind.state === "reading") {
+  }, [confirm, purpose]);
+  if (confirm === undefined) {
     return null;
   }
-  if (kind.kind === "PROVIDER_KIND_GITHUB") {
-    return (
-      <button type="button" onClick={confirm.startFreshSignIn}>
-        Sign in again
-      </button>
-    );
+  switch (chosen.state) {
+    case "github":
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            confirm.startFreshSignIn(chosen.providerId);
+          }}
+        >
+          Sign in again
+        </button>
+      );
+    case "oidc":
+      return (
+        <button type="button" onClick={confirm.startOidcFreshSignIn}>
+          Sign in again
+        </button>
+      );
+    case "host":
+      return purpose === undefined ? null : <HostConfirm confirm={confirm} purpose={purpose} />;
+    default:
+      return null;
   }
-  return purpose === undefined ? null : <HostConfirm confirm={confirm} purpose={purpose} />;
 }
