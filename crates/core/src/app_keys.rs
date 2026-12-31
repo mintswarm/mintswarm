@@ -27,7 +27,7 @@ use mintswarm_config::AppSettings;
 use mintswarm_domain::auth::SecretRef;
 use mintswarm_domain::project::AppRole;
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{Clock, JwtError, TokenClient, TokenError, app_id_jwt};
+use mintswarm_github::{Clock, JwtError, Sources, TokenClient, TokenError, app_id_jwt};
 
 use crate::ext::{PgSecretStore, PgTx, PgTxError, SecretEntry, SecretStore, SecretStoreError};
 use crate::limited::SessionFailure;
@@ -164,7 +164,8 @@ async fn read_once(
 
 /// The token client of the App `apps.<role>` that `app` gives, on the API at `api_base`, minting
 /// as the App id `app.id` from the bytes of `entry` held in memory, on `clock`. The bytes are
-/// first checked to sign an App JWT at `clock`'s time. It sends no request.
+/// first checked to sign an App JWT at `clock`'s time. The client carries `sources`, the token
+/// sources of the caller's project records. It sends no request.
 ///
 /// # Errors
 ///
@@ -176,6 +177,7 @@ pub fn app_token_client(
     app: &AppSettings,
     entry: &SecretEntry,
     clock: Clock,
+    sources: Sources,
 ) -> Result<TokenClient, AppKeyError> {
     app_id_jwt(app.id, &entry.value, clock.now()).map_err(|source| AppKeyError::KeyCheck {
         role,
@@ -185,7 +187,7 @@ pub fn app_token_client(
             .unwrap_or_else(|| SecretRef(String::new())),
         source,
     })?;
-    TokenClient::with_app_key(api_base, app.id, entry.value.clone(), clock)
+    TokenClient::with_app_key(api_base, app.id, entry.value.clone(), clock, sources)
         .map_err(|source| AppKeyError::Client { role, source })
 }
 

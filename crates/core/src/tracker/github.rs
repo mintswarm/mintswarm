@@ -330,7 +330,9 @@ fn token_may_clear(error: &TokenError) -> bool {
     match error {
         TokenError::NoPermissions
         | TokenError::InvalidName { .. }
-        | TokenError::OutsideLimit { .. } => false,
+        | TokenError::OutsideLimit { .. }
+        | TokenError::SourceRead { .. }
+        | TokenError::ReadOnly { .. } => false,
         TokenError::Exhausted(exhausted) => exhausted.may_clear(),
         _ => true,
     }
@@ -349,6 +351,10 @@ pub struct GitHubTracker<T: InstallationTokens> {
     field_ids: Mutex<HashMap<String, u64>>,
     /// The tracker's repository with the project's sources, which every text it writes passes.
     landing: LandingRefs,
+    /// The repository its issue-read tokens are minted for, as `(owner, repo)`, when not its
+    /// own: a public source with no installation of its own is read with a token for its target
+    /// tracker's repository.
+    issue_read_repository: Option<(String, String)>,
 }
 
 impl<T: InstallationTokens> GitHubTracker<T> {
@@ -372,7 +378,19 @@ impl<T: InstallationTokens> GitHubTracker<T> {
             own_logins: Vec::new(),
             field_ids: Mutex::new(HashMap::new()),
             landing,
+            issue_read_repository: None,
         }
+    }
+
+    /// The tracker reading a public source's issues, comments and histories with tokens minted
+    /// for `owner/repo`, its target tracker's repository, with
+    /// [`issue_read_permissions`](Self::issue_read_permissions) only: the source's account has no
+    /// installation, and GitHub scopes an installation token only to the installation's own
+    /// repositories. The reads still go to the source's own paths.
+    #[must_use]
+    pub fn with_public_source_reads(mut self, owner: &str, repo: &str) -> Self {
+        self.issue_read_repository = Some((owner.to_owned(), repo.to_owned()));
+        self
     }
 
     /// The tracker trusting `logins` as the plane's own: [`Assignments::release`] releases the
@@ -447,6 +465,19 @@ impl<T: InstallationTokens> GitHubTracker<T> {
     async fn token(&self) -> Result<Token, TokenError> {
         self.tokens
             .token(&self.owner, &self.repo, &Self::permissions())
+            .await
+    }
+
+    /// The token every issue, comment, artefact and history read asks for:
+    /// [`issue_read_permissions`](Self::issue_read_permissions) only, for the repository
+    /// [`with_public_source_reads`](Self::with_public_source_reads) set, or for the tracker's own.
+    async fn issue_read_token(&self) -> Result<Token, TokenError> {
+        let (owner, repo) = self.issue_read_repository.as_ref().map_or(
+            (self.owner.as_str(), self.repo.as_str()),
+            |(owner, repo)| (owner.as_str(), repo.as_str()),
+        );
+        self.tokens
+            .token(owner, repo, &Self::issue_read_permissions())
             .await
     }
 
@@ -579,10 +610,7 @@ impl<T: InstallationTokens> LabelHistory for GitHubTracker<T> {
         issue: IssueNumber,
         labels: &[String],
     ) -> Result<LabelSetters, Self::Error> {
-        let token = self
-            .tokens
-            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
-            .await?;
+        let token = self.issue_read_token().await?;
         Ok(self
             .clients
             .reads
@@ -603,10 +631,7 @@ impl<T: InstallationTokens> Issues for GitHubTracker<T> {
         issue: IssueNumber,
         since: Option<Cursor>,
     ) -> Result<IssueRead, Self::Error> {
-        let token = self
-            .tokens
-            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
-            .await?;
+        let token = self.issue_read_token().await?;
         Ok(self.clients.reads.read_issue(&token, issue, since).await?)
     }
 
@@ -885,10 +910,7 @@ impl<T: InstallationTokens> ArtifactReads for GitHubTracker<T> {
         issue: IssueNumber,
         number: u64,
     ) -> Result<Artifact, Self::Error> {
-        let token = self
-            .tokens
-            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
-            .await?;
+        let token = self.issue_read_token().await?;
         Ok(self
             .clients
             .reads
@@ -1070,10 +1092,7 @@ impl<T: InstallationTokens> RepoReads for GitHubTracker<T> {
 
 impl<T: InstallationTokens> CommentReads for GitHubTracker<T> {
     async fn read_comment(&self, id: u64) -> Result<Option<Comment>, Self::Error> {
-        let token = self
-            .tokens
-            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
-            .await?;
+        let token = self.issue_read_token().await?;
         Ok(self.clients.reads.read_issue_comment(&token, id).await?)
     }
 }
@@ -1086,10 +1105,7 @@ impl<T: InstallationTokens> FieldHistory for GitHubTracker<T> {
         issue: IssueNumber,
         field: &FieldRef,
     ) -> Result<Vec<FieldChange>, Self::Error> {
-        let token = self
-            .tokens
-            .token(&self.owner, &self.repo, &Self::issue_read_permissions())
-            .await?;
+        let token = self.issue_read_token().await?;
         let reads = &self.clients.reads;
         Ok(match &field.source {
             FieldSource::Labels { label } => reads.read_label_history(&token, issue, label).await?,
@@ -1478,7 +1494,7 @@ mod tests {
             assert!(error.may_clear(), "{error:?}");
         }
         let name = || "issues".to_owned();
-        let lasting: [GitHubTrackerError; 18] = [
+        let lasting: [GitHubTrackerError; 20] = [
             read_errors(&["NOT_FOUND"]).into(),
             read_errors(&["INSUFFICIENT_SCOPES"]).into(),
             status_errors(&["FORBIDDEN"]).into(),
@@ -1521,6 +1537,16 @@ mod tests {
             .into(),
             StatusError::UnknownStatus { name: name() }.into(),
             TokenError::OutsideLimit { name: name() }.into(),
+            TokenError::SourceRead {
+                repository: "up/widgets".to_owned(),
+                name: name(),
+            }
+            .into(),
+            TokenError::ReadOnly {
+                name: name(),
+                reason: "no records",
+            }
+            .into(),
             RepoReadError::Inaccessible.into(),
             GitHubTrackerError::AssigneesUnchanged { logins: Vec::new() },
             GitHubTrackerError::Unsupported {

@@ -27,7 +27,9 @@ use mintswarm_domain::source_ref::{
     LocatorError, RepoLocator, SourceRefs, SourceRepo, Surface, neutralise,
 };
 use mintswarm_domain::tracker::Login;
-use mintswarm_github::{ClientError, GitHubReads, Kinds, ReadError, RetryPolicy, TokenError};
+use mintswarm_github::{
+    ClientError, GitHubReads, Kinds, ReadError, RetryPolicy, SourceRepository, Sources, TokenError,
+};
 
 use crate::tracker::github::InstallationTokens;
 
@@ -93,6 +95,40 @@ impl RecordSources {
     pub fn code(&self) -> &[String] {
         &self.code
     }
+
+    /// Each source locator as a token source, marked `also_code` when these records also name it
+    /// as a code repository, compared ASCII case-insensitively.
+    pub fn source_repositories(&self) -> Vec<SourceRepository> {
+        self.sources
+            .iter()
+            .map(|source| SourceRepository {
+                repository: source.clone(),
+                also_code: self
+                    .code
+                    .iter()
+                    .any(|code| code.eq_ignore_ascii_case(source)),
+            })
+            .collect()
+    }
+
+    /// The token sources of these records, for a [`TokenClient`](mintswarm_github::TokenClient)
+    /// that serves them: a token for a source may ask only for `issues: read` and
+    /// `metadata: read`, or anything but `issues: write` on a source that is also a code
+    /// repository.
+    pub fn token_sources(&self) -> Sources {
+        Sources::from_records(self.source_repositories())
+    }
+}
+
+/// The token sources of every record in `records`, for a client that serves them all: the union
+/// of their [`RecordSources::source_repositories`], a repository kept as a code repository only
+/// when every record naming it as a source also names it as code.
+pub fn token_sources_of(records: &[ProjectRecord]) -> Sources {
+    Sources::from_records(
+        records
+            .iter()
+            .flat_map(|record| RecordSources::of_record(record).source_repositories()),
+    )
 }
 
 /// Why a project's sources could not be resolved. Nothing was written with them.

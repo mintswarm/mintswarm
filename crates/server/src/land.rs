@@ -226,6 +226,8 @@ pub(crate) fn token_before_request(error: &TokenError) -> bool {
         TokenError::NoPermissions
             | TokenError::InvalidName { .. }
             | TokenError::OutsideLimit { .. }
+            | TokenError::SourceRead { .. }
+            | TokenError::ReadOnly { .. }
             | TokenError::Config(_)
             | TokenError::KeyStore(_)
             | TokenError::Jwt(_)

@@ -680,6 +680,8 @@ pub fn token_error(error: &TokenError) -> TrustError {
         TokenError::NoPermissions => permanent("token_no_permissions", error),
         TokenError::InvalidName { .. } => permanent("token_invalid_name", error),
         TokenError::OutsideLimit { .. } => permanent("token_outside_limit", error),
+        TokenError::SourceRead { .. } => permanent("token_source_read", error),
+        TokenError::ReadOnly { .. } => permanent("token_read_only", error),
         TokenError::Config(_) => permanent("token_config", error),
         TokenError::KeyStore(_) => permanent("token_key_store", error),
         TokenError::Jwt(_) => permanent("token_jwt", error),
@@ -1530,6 +1532,20 @@ mod tests {
             (
                 TokenError::OutsideLimit {
                     name: "administration".to_owned(),
+                },
+                false,
+            ),
+            (
+                TokenError::SourceRead {
+                    repository: "up/widgets".to_owned(),
+                    name: "issues".to_owned(),
+                },
+                false,
+            ),
+            (
+                TokenError::ReadOnly {
+                    name: "issues".to_owned(),
+                    reason: "no records",
                 },
                 false,
             ),

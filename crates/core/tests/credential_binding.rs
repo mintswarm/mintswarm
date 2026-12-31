@@ -250,6 +250,7 @@ fn app_client(base: &str, app_id: u64) -> TokenClient {
         app_id,
         SecretBytes::new(key_pair().0.clone()),
         Clock::system(),
+        mintswarm_github::Sources::from_records([]),
     )
     .unwrap()
     .with_retry(one_attempt())

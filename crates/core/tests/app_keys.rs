@@ -90,6 +90,7 @@ async fn the_client_mints_as_the_app_id_and_sends_nothing_when_built() {
         &bee(),
         &entry(private_key()),
         Clock::from_fn(|| NOW),
+        mintswarm_github::Sources::from_records([]),
     )
     .unwrap();
     assert!(github.requests().is_empty());
@@ -120,6 +121,7 @@ fn bytes_that_do_not_sign_are_refused_naming_the_entry_and_not_shown() {
         &bee(),
         &entry(MARKER),
         Clock::from_fn(|| NOW),
+        mintswarm_github::Sources::from_records([]),
     )
     .expect_err("refused");
     assert!(

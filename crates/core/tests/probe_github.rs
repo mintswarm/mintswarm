@@ -74,6 +74,7 @@ fn keeper_client(github: &Responder) -> Arc<TokenClient> {
             APP_ID,
             SecretBytes::new(private_key().to_vec()),
             Clock::from_fn(|| NOW),
+            mintswarm_github::Sources::from_records([]),
         )
         .unwrap()
         .with_retry(single_attempt()),

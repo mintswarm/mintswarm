@@ -304,7 +304,8 @@ impl KeeperClient {
     ) -> Result<Self, KeeperError> {
         let env = key_env.map_err(MintError::from)?;
         let home = env.home.clone();
-        let (tokens, config) = keeper_token_client(source, &lookup, Ok(env))?;
+        let (tokens, config) =
+            keeper_token_client(source, &lookup, Ok(env), record.token_sources())?;
         let bot = config.bot_login();
         let bees = bee_configs(&lookup, &home);
         let own_logins: Vec<Login> = std::iter::once(bot.clone())

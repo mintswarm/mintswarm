@@ -984,7 +984,7 @@ pub async fn keeper_tracker(
 ) -> Result<KeeperTracker, KeeperTrackerError> {
     let env = key_env.map_err(MintError::from)?;
     let home = env.home.clone();
-    let (tokens, config) = keeper_token_client(source, &lookup, Ok(env))?;
+    let (tokens, config) = keeper_token_client(source, &lookup, Ok(env), record.token_sources())?;
     // A bee config named by the environment must load; only without one is the default used.
     let named = lookup(BEE_CONFIG_VAR)
         .filter(|value| !value.is_empty())
@@ -1041,7 +1041,7 @@ pub async fn keeper_issue_tracker(
     key_env: Result<KeyStoreEnv, KeyStoreError>,
     record: &RecordSources,
 ) -> Result<KeeperIssueTracker, KeeperTrackerError> {
-    let (tokens, config) = keeper_token_client(source, &lookup, key_env)?;
+    let (tokens, config) = keeper_token_client(source, &lookup, key_env, record.token_sources())?;
     let keeper = config.bot_login();
     Ok(KeeperIssueTracker {
         tracker: github_tracker(owner, repo, source, tokens, &config, &keeper, record).await?,
