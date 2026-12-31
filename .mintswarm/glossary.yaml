@@ -5172,3 +5172,13 @@ terms:
     see: ["login provider", "installation document", "accepted state"]
     refs: ["docs/architecture/authentication.md"]
     symbols: ["ProviderConflict"]
+
+  - term: "resolved sources"
+    definition: >-
+      A project's source repositories, each with the project's code repositories whose GitHub
+      parent is that source, as the resolver reads them from the project record. They are what
+      the neutraliser takes and what a dispatched stage or step job carries as its sources.
+    kind: "project"
+    see: ["source tracker", "neutraliser", "project record", "assignment"]
+    refs: ["crates/core/src/tracker/sources.rs"]
+    symbols: ["ResolvedSources", "ResolvedProjectSources", "SourceRefs"]
