@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use mintswarm_config::load_project_setup;
 use mintswarm_core::mint::{MintError, MintSource, bee_token_client};
+use mintswarm_core::tracker::sources::RecordSources;
 use mintswarm_core::watch::{KeeperConfigError, keeper_config};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::vcs::BranchName;
@@ -437,6 +438,21 @@ fn store(path: &Path) -> Result<(String, BranchName), StepError> {
     Ok((memories.repository.clone(), memories.branch.clone()))
 }
 
+/// The token sources the project setup file at `path` names: its source trackers, each marked
+/// as a code repository where the file also names it as one. The file is read as a draft, as a
+/// setup step's project may have no settings location yet.
+fn setup_sources(path: &std::path::Path) -> Result<mintswarm_github::Sources, StepError> {
+    let text = std::fs::read_to_string(path).map_err(|source| StepError::ReadSetup {
+        path: path.to_owned(),
+        source,
+    })?;
+    let draft = load_project_setup(&text).map_err(|source| StepError::LoadSetup {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(RecordSources::of_draft(&draft).token_sources())
+}
+
 async fn settle(
     request: &Request,
     source: &MintSource,
@@ -459,8 +475,11 @@ async fn settle(
     let (_, keeper) = keeper_config(&lookup, &env.home)?;
     let envoy = EnvoyConfig::resolve(&lookup, &env.home)?;
 
-    // The bee: its installation, its token and the store branch's ref.
-    let bee_client = bee_token_client(source, &lookup, Ok(env)).map_err(StepError::Mint)?;
+    // The bee: its installation, its token and the store branch's ref, minted with the setup
+    // record's token sources.
+    let sources = setup_sources(&request.setup)?;
+    let bee_client =
+        bee_token_client(source, &lookup, Ok(env), sources).map_err(StepError::Mint)?;
     let mint = |error| StepError::Mint(MintError::Token(error));
     let installation = bee_client.installation(owner, repo).await.map_err(mint)?;
     let bee_token = bee_client

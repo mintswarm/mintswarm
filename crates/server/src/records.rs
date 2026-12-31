@@ -8,6 +8,9 @@
 //! - `--project-setup PATH` reads one project setup file and its record.
 //! - With neither, every request is refused.
 //!
+//! `mintswarm-server token` takes the same options, and mints with the records' token sources,
+//! [`Records::token_sources`].
+//!
 //! [`Records::keeper_handle`] matches `--repo` to a tracker's locator, ignoring ASCII case, and
 //! takes the write handle from that project's [`TrackerHandles`] by the tracker's key, so a
 //! source tracker is refused with [`SourceWriteRefused`] naming the key. When the config and the
@@ -38,7 +41,7 @@ use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{ProjectId, TrackerKey};
 use mintswarm_domain::project::{ProjectRecord, ProjectRecordError, TrackerRole};
 use mintswarm_domain::tracker::SourceWriteRefused;
-use mintswarm_github::{KeyStoreEnv, KeyStoreError};
+use mintswarm_github::{KeyStoreEnv, KeyStoreError, SourceRepository, Sources};
 
 /// The record options: where the project records come from.
 #[derive(Clone, Debug, Default, Args)]
@@ -429,6 +432,21 @@ impl Records {
             .map(|code| code.repository.clone())
             .collect();
         RecordSources::new(Vec::new(), code).with_sources(sources)
+    }
+
+    /// The token sources of the records: every GitHub tracker they read as a source, the
+    /// trackers the store holds among them whatever their project, each kept as a code
+    /// repository only when its own project names it as one, and when every entry for it does.
+    pub fn token_sources(&self) -> Sources {
+        Sources::from_records(
+            self.trackers
+                .iter()
+                .filter(|named| named.kind == Host::Github && self.is_source(named))
+                .map(|named| SourceRepository {
+                    repository: named.locator.clone(),
+                    also_code: self.names_code_repository(&named.project, &named.locator),
+                }),
+        )
     }
 
     /// The first project whose record names `repo` among its GitHub code repositories, in any

@@ -22,7 +22,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use mintswarm_domain::hosting::Host;
-use mintswarm_domain::project::{ProjectRecord, TrackerRole};
+use mintswarm_domain::project::{
+    CodeRepository, ProjectDraft, ProjectRecord, Tracker, TrackerRole,
+};
 use mintswarm_domain::source_ref::{
     LocatorError, RepoLocator, SourceRefs, SourceRepo, Surface, neutralise,
 };
@@ -52,17 +54,27 @@ impl RecordSources {
     /// [`TrackerRole::Source`], and the repository of each code repository on GitHub, in the
     /// record's order.
     pub fn of_record(record: &ProjectRecord) -> Self {
+        Self::of_parts(record.trackers(), record.repositories())
+    }
+
+    /// What a project draft names, as [`RecordSources::of_record`] reads a record: for a setup
+    /// step, whose project may have no settings location yet.
+    pub fn of_draft(draft: &ProjectDraft) -> Self {
+        Self::of_parts(draft.trackers(), draft.repositories())
+    }
+
+    /// The GitHub source trackers among `trackers` and the GitHub code repositories among
+    /// `repositories`, in their order.
+    fn of_parts(trackers: &[Tracker], repositories: &[CodeRepository]) -> Self {
         Self::new(
-            record
-                .trackers()
+            trackers
                 .iter()
                 .filter(|tracker| {
                     tracker.kind == Host::Github && tracker.role == TrackerRole::Source
                 })
                 .map(|tracker| tracker.locator.clone())
                 .collect(),
-            record
-                .repositories()
+            repositories
                 .iter()
                 .filter(|code| code.host == Host::Github)
                 .map(|code| code.repository.clone())

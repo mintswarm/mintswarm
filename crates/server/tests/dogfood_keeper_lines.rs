@@ -13,6 +13,11 @@
 //!   `comment … --issue <PR> --body-file D/state.md --key cla --external`.
 //!
 //! Each runs in process with the request the line gives; the binary takes the same options.
+//!
+//! The bee's `token` line of `msw_mint` in `.claude/skills/msw-new-job/common.sh` and of the
+//! README, with `--project-setup` naming the same copy, still mints each permission set the
+//! dogfood asks for: `new-job.sh`'s issues read, `landing-pre.sh`'s read set, the ship and
+//! address set with and without workflows, and `publish.sh`'s issues write.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
 
@@ -21,13 +26,14 @@ mod support;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use mintswarm_core::mint::MintSource;
+use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_domain::tracker::AssignmentReason;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::{RetryPolicy, STEER_MARKER};
 use mintswarm_server::assign::{self, Action};
 use mintswarm_server::comment::{self, Marker};
 use mintswarm_server::records::RecordArgs;
+use mintswarm_server::token;
 use support::{Home, KEEPER_SLUG, script_mint};
 
 const KEEPER_TOKEN: &str = "ghs_KeeperMintedT0ken0123456789abcdef";
@@ -317,4 +323,47 @@ async fn the_cla_comment_lines_post_the_evidence_and_the_keyed_state() {
     let posted = writes(&requests, "POST", COMMENTS_PATH);
     assert_eq!(posted.len(), 1, "{requests:?}");
     assert_eq!(json(&posted[0].body), serde_json::json!({ "body": keyed }));
+}
+
+#[tokio::test]
+async fn the_bee_token_line_mints_every_set_the_dogfood_asks_for() {
+    let world = World::new();
+    for permissions in [
+        r#"{"issues":"read"}"#,
+        r#"{"pull_requests":"read","issues":"read","checks":"read","statuses":"read","metadata":"read"}"#,
+        r#"{"contents":"write","pull_requests":"write","issues":"write"}"#,
+        r#"{"contents":"write","pull_requests":"write","issues":"write","workflows":"write"}"#,
+        r#"{"issues":"write"}"#,
+    ] {
+        let server = Responder::start().await;
+        script_mint(&server, KEEPER_TOKEN);
+        let request = token::Request {
+            role: Role::Bee,
+            repo: REPO.to_owned(),
+            permissions: permissions.to_owned(),
+            records: world.records(),
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = token::run(
+            &request,
+            &world.source(&server),
+            |_: &str| None,
+            world.home.key_env(),
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "{permissions}: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&stdout),
+            format!("{KEEPER_TOKEN}\n")
+        );
+        let body = json(&server.requests()[1].body);
+        assert_eq!(body["permissions"], json(permissions), "{permissions}");
+    }
 }

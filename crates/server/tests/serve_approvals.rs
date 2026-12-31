@@ -424,6 +424,16 @@ impl ProjectBuilder for FakeBuilder {
             bees: vec![login(BEE)],
         })
     }
+
+    fn build_source(
+        &self,
+        repository: &str,
+        _: &str,
+        settings: &AdmissionSettings,
+        sources: &ResolvedSources,
+    ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
+        self.build(repository, settings, sources)
+    }
 }
 
 struct World {

@@ -44,6 +44,7 @@ use mintswarm_config::load_project_setup;
 use mintswarm_core::keeper::checks::ACTIONS_APP;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::mint::{MintError, MintSource, Role, mint_token};
+use mintswarm_core::tracker::sources::RecordSources;
 use mintswarm_core::watch::{KeeperConfigError, keeper_config};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::time::parse_utc_seconds;
@@ -371,6 +372,21 @@ fn entry(path: &Path, repo: &str) -> Result<(String, BranchName, Vec<String>), S
     ))
 }
 
+/// The token sources the project setup file at `path` names: its source trackers, each marked
+/// as a code repository where the file also names it as one. The file is read as a draft, as a
+/// setup step's project may have no settings location yet.
+fn setup_sources(path: &std::path::Path) -> Result<mintswarm_github::Sources, StepError> {
+    let text = std::fs::read_to_string(path).map_err(|source| StepError::ReadSetup {
+        path: path.to_owned(),
+        source,
+    })?;
+    let draft = load_project_setup(&text).map_err(|source| StepError::LoadSetup {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(RecordSources::of_draft(&draft).token_sources())
+}
+
 async fn settle(
     request: &Request,
     source: &MintSource,
@@ -389,7 +405,8 @@ async fn settle(
     let (_, keeper) = keeper_config(&lookup, &env.home)?;
     let envoy = EnvoyConfig::resolve(&lookup, &env.home)?;
 
-    // The bootstrap check, as the keeper.
+    // The bootstrap check, as the keeper, minted with the setup record's token sources.
+    let sources = setup_sources(&request.setup)?;
     let keeper_token = mint_token(
         Role::Keeper,
         owner,
@@ -398,6 +415,7 @@ async fn settle(
         source,
         &lookup,
         Ok(env),
+        sources,
     )
     .await
     .map_err(StepError::Mint)?;

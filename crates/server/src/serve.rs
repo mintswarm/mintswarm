@@ -206,7 +206,9 @@ use mintswarm_core::totals::{
     FLUSH_INTERVAL, PgTotals, Polls, Totals, TotalsObserver, flush_periodically,
 };
 use mintswarm_core::tracker::github::InstallationTokens;
-use mintswarm_core::tracker::sources::{RecordSources, RepositoryParents, TokenParents, resolve};
+use mintswarm_core::tracker::sources::{
+    RecordSources, RepositoryParents, TokenParents, resolve, token_sources_of,
+};
 use mintswarm_core::trust_permissions::{InstallationPermissionReader, TrustPermissionCache};
 use mintswarm_core::watch::{
     AuthorisationRevoked, EchoLinks as EchoLinksHook, HandOff, Ingest, IngestError,
@@ -222,6 +224,7 @@ use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::time::format_rfc3339_utc;
 use mintswarm_domain::tracker::Login;
+use mintswarm_github::Sources;
 use mintswarm_github::observe;
 use mintswarm_github::status_page::StatusPageClient;
 use mintswarm_github::{
@@ -2639,8 +2642,10 @@ pub struct Keeper {
 /// `apps.keeper.id`, limited with [`TokenClient::with_limit`] to
 /// [`plane_installation_permissions`], so that a mint outside the plane permission set is refused
 /// before any request. The keeper's bot login is `apps.keeper.slug` and `[bot]`, and the bees' are
-/// [`Keeper::bees`]. It sends no request. A key rotated in the SecretStore, or a slug changed, is
-/// used from the next start.
+/// [`Keeper::bees`]. The client carries `sources`, the token sources of the project records it
+/// serves, so a token for a source tracker's repository beyond issues and metadata read is
+/// refused before any request. It sends no request. A key rotated in the SecretStore, or a slug
+/// changed, is used from the next start.
 ///
 /// # Errors
 ///
@@ -2649,13 +2654,21 @@ pub fn load_keeper(
     api_base: &str,
     apps: &BTreeMap<AppRole, AppSettings>,
     read: Result<SecretEntry, AppKeyError>,
+    sources: Sources,
 ) -> Result<Keeper, AppKeyError> {
     let app = apps.get(&AppRole::Keeper).ok_or(AppKeyError::Absent {
         role: AppRole::Keeper,
     })?;
     let entry = read?;
-    let tokens = app_token_client(api_base, AppRole::Keeper, app, &entry, Clock::system())?
-        .with_limit(plane_installation_permissions());
+    let tokens = app_token_client(
+        api_base,
+        AppRole::Keeper,
+        app,
+        &entry,
+        Clock::system(),
+        sources,
+    )?
+    .with_limit(plane_installation_permissions());
     let bees = apps.get(&AppRole::Bee).map(bot_login).into_iter().collect();
     Ok(Keeper {
         tokens: Arc::new(tokens),
@@ -2806,6 +2819,7 @@ async fn read_webhook_secrets(
 /// read it, or `None` when it was not read. When [`needs_keeper`] holds, a keeper that cannot be
 /// built with [`load_keeper`] is refused; otherwise `serve` starts without it, as no project
 /// needs it, though a project's tracked repository, pins and state-sync use it when it builds.
+/// Its client carries the token sources of `config.projects`.
 ///
 /// # Errors
 ///
@@ -2817,7 +2831,12 @@ pub fn build_keeper(
     let Some(read) = read else {
         return Ok(None);
     };
-    match load_keeper(&config.github.api, &config.apps, read) {
+    match load_keeper(
+        &config.github.api,
+        &config.apps,
+        read,
+        token_sources_of(&config.projects),
+    ) {
         Ok(keeper) => Ok(Some(keeper)),
         Err(error) if needs_keeper(&config.projects) => Err(ServeError::Keeper(error)),
         // No project has a code repository, so nothing needs the keeper.
@@ -3491,6 +3510,9 @@ async fn serve_plane(
         () = &mut stop => return Ok(()),
     };
     let keeper = build_keeper(&config, keys.remove(&AppRole::Keeper))?;
+    // Every bee client carries the token sources of the projects the plane serves, as the
+    // keeper's does.
+    let sources = token_sources_of(&config.projects);
     let bee_read = keys.remove(&AppRole::Bee);
     // The probe reads a bee installation with the bee's key when that key was read and its client
     // builds.
@@ -3503,6 +3525,7 @@ async fn serve_plane(
             app,
             entry,
             Clock::system(),
+            sources.clone(),
         )
         .ok()
         .map(|client| Arc::new(client.with_limit(plane_installation_permissions())))
@@ -3519,6 +3542,7 @@ async fn serve_plane(
                 app,
                 &entry,
                 Clock::system(),
+                sources,
             )
         });
         BeeTokens::from(built.map_err(MintError::AppKey))

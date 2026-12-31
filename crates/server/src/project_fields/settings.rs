@@ -34,6 +34,7 @@ use mintswarm_core::pins::{HostedRepo, PinHost};
 use mintswarm_core::plane;
 use mintswarm_core::probe::github::GitHubProbeHost;
 use mintswarm_core::probe::{ProbeFailure, probe_project};
+use mintswarm_core::tracker::sources::token_sources_of;
 use mintswarm_domain::codeowners;
 use mintswarm_domain::hosting::CODEOWNERS_PATHS;
 use mintswarm_domain::project::{AppRole, ProjectRecord};
@@ -348,9 +349,11 @@ async fn roles_check(inputs: Inputs<'_>, out: &mut impl Write) -> bool {
             "the App keys cannot be read from the SecretStore",
         );
     };
+    // The keeper's and the bee's clients carry the token sources of the config's projects.
+    let sources = token_sources_of(&config.projects);
     let Some(Ok(keeper)) = keys
         .remove(&AppRole::Keeper)
-        .map(|read| load_keeper(inputs.api, &config.apps, read))
+        .map(|read| load_keeper(inputs.api, &config.apps, read, sources.clone()))
     else {
         return error(
             out,
@@ -361,7 +364,14 @@ async fn roles_check(inputs: Inputs<'_>, out: &mut impl Write) -> bool {
     let mut apps = vec![(AppRole::Keeper, Arc::clone(&keeper.tokens))];
     if let (Some(Ok(entry)), Some(app)) =
         (keys.remove(&AppRole::Bee), config.apps.get(&AppRole::Bee))
-        && let Ok(client) = app_token_client(inputs.api, AppRole::Bee, app, &entry, Clock::system())
+        && let Ok(client) = app_token_client(
+            inputs.api,
+            AppRole::Bee,
+            app,
+            &entry,
+            Clock::system(),
+            sources,
+        )
     {
         apps.push((
             AppRole::Bee,
