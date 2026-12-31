@@ -14,6 +14,7 @@ use mintswarm_core::runner_link::{ClaimAnswer, LinkSettings, RunnerLink};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::policy::{pin_policy, policy};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_domain::ids::{IssueNumber, JobId, ProjectId, RunnerId};
 use mintswarm_domain::projection::ESCALATED;
 use mintswarm_proto::check::question_set_violations;
@@ -138,6 +139,11 @@ async fn setup() -> Plane {
         },
         RetrySettings::default(),
         |_: &mintswarm_core::runner_link::LinkReport<'_>| {},
+    )
+    .with_sources(
+        [(ProjectId(PROJECT.into()), Ok(ResolvedSources::default()))]
+            .into_iter()
+            .collect(),
     );
     Plane {
         _db: db,

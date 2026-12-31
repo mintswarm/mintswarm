@@ -1,6 +1,6 @@
 //! The plane's side of permission requests and item rules, end to end through the runner link
 //! and the item rules store: answers that become item rules, requests answered at once, the
-//! stage jobs' policy and rules, the policy blob download, revocation and the rules' end; and the
+//! stage jobs' policy, rules and sources, the policy blob download, revocation and the rules' end; and the
 //! answer's project and subject digest checks, through `AttentionService`'s `AnswerPermission`,
 //! the surface that names them.
 //!
@@ -25,6 +25,7 @@ use mintswarm_core::runner_link::{
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::policy::{pin_policy, policy};
 use mintswarm_core::testing::registry::register_runner;
+use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::ProjectAdmission;
 use mintswarm_domain::digest::sha256_hex;
 use mintswarm_domain::ids::{InteractionId, IssueNumber, JobId, ProjectId, RunnerId, WorkItemId};
@@ -34,6 +35,7 @@ use mintswarm_domain::ownership::Client as PersonClient;
 use mintswarm_domain::permissions::{
     AnswerRefusal, Effect, ItemRuleTarget, NarrowRefusal, PersonAnswer, ShellMatcher,
 };
+use mintswarm_domain::source_ref::{self as domain, RepoLocator, SourceRepo};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{JobQueue, NewJob, NewJobScope, NewWorkItem, RetrySettings};
 use mintswarm_proto::job::v1::{
@@ -43,7 +45,8 @@ use mintswarm_proto::job::v1::{
 };
 use mintswarm_proto::runner::v1::assignment::Work;
 use mintswarm_proto::runner::v1::{
-    BlobPurpose, GetBlobRequest, Harness, Heartbeat, Hello, RunnerMode, RunnerState, StageJob,
+    BlobPurpose, GetBlobRequest, Harness, Heartbeat, Hello, RunnerMode, RunnerState, SourceRefs,
+    StageJob,
 };
 use serde_json::json;
 use tokio_postgres::{Client, NoTls};
@@ -72,6 +75,15 @@ fn project() -> ProjectId {
 
 fn runner() -> RunnerId {
     RunnerId(RUNNER.to_owned())
+}
+
+/// The project's sources: `up/stream` with its fork `Owner/Fork`.
+fn upstream() -> domain::SourceRefs {
+    let locator = |text: &str| RepoLocator::parse(text).expect("the locator is owner/name");
+    domain::SourceRefs::new(vec![SourceRepo {
+        locator: locator("up/stream"),
+        forks: vec![locator("Owner/Fork")],
+    }])
 }
 
 fn ann() -> Answerer {
@@ -162,6 +174,11 @@ async fn setup() -> Plane {
                 reports.lock().expect("unpoisoned").push(line);
             }
         },
+    )
+    .with_sources(
+        [(project(), Ok(ResolvedSources::fixture(upstream())))]
+            .into_iter()
+            .collect(),
     );
     let rules = PgItemRules::new(queue.clone());
     Plane {
@@ -732,6 +749,22 @@ async fn stage_jobs_carry_the_policy_and_the_agents_rules() {
                 ItemRuleEffect::Deny
             ),
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_claimed_stage_job_carries_its_projects_sources() {
+    let plane = setup().await;
+    let (_, item) = plane.stage_job(1, PLAN).await;
+    let sha256 = pin_policy(&plane.admin, item, &policy(&[PLAN], &[])).await;
+    let stage = plane.claim_one().await;
+    assert_eq!(stage.policy_sha256, sha256);
+    assert_eq!(stage.sources, Some(SourceRefs::from(&upstream())));
+    assert_eq!(
+        stage
+            .source_refs()
+            .expect("the sources pass the receive check"),
+        upstream()
     );
 }
 
