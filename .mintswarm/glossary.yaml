@@ -4768,7 +4768,7 @@ terms:
     definition: >-
       A redirect sign-in of a native client in which the browser returns the authorisation code
       to a listener the client opened on 127.0.0.1; the CLI and the console MCP pass the code to
-      the plane with CompleteLogin.
+      the plane with CompleteLogin for a login, or with CompleteFreshSignIn for a fresh sign-in.
     kind: "domain"
     see: ["device flow", "login provider", "pre-session"]
     refs: ["https://www.rfc-editor.org/rfc/rfc8252#section-7.3", "docs/architecture/authentication.md#messages"]
@@ -5265,3 +5265,11 @@ terms:
     see: ["migration ledger"]
     not: ["floor"]
     refs: ["crates/core/src/migrations/ledger.rs"]
+
+  - term: "auth_time"
+    definition: >-
+      The ID token claim that states when the issuer last authenticated the person, in seconds
+      since the Unix epoch; an issuer must include it when the request asked for max_age.
+    kind: "domain"
+    see: ["ID token", "fresh sign-in"]
+    refs: ["https://openid.net/specs/openid-connect-core-1_0.html#IDToken"]
