@@ -252,8 +252,8 @@ export function SessionGate({ options, navigate, children }: SessionGateProps) {
     () =>
       providerId === undefined
         ? undefined
-        : confirmer(auth, providerId, navigate ?? assignLocation, recheck),
-    [auth, providerId, navigate, recheck],
+        : confirmer(auth, providerId, navigate ?? assignLocation, recheck, context.report),
+    [auth, providerId, navigate, recheck, context],
   );
   const onLinkChanged = useCallback(() => {
     if (session === undefined) {

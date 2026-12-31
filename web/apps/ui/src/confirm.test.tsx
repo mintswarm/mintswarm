@@ -163,3 +163,45 @@ test("an oidc session gets the host arm, and a refused BeginHostConfirm shows an
   expect((await screen.findByRole("alert")).textContent).toBe("refused here");
   expect(screen.queryByText(/^mintswarm-server confirm/)).toBeNull();
 });
+
+test.each([
+  ["a provider ListProviders does not list", "gone", [PROVIDERS]],
+  ["a failed ListProviders read", "github", [[500, { code: 13, message: "broken" }]]],
+] satisfies [string, string, Reply[]][])(
+  "%s gives the host arm",
+  async (_, provider, providers) => {
+    const { fetch } = stubFetch({
+      "GET /v1/auth/session": [[200, { session: { id: "s", provider, interactive: true } }]],
+      "GET /v1/auth/link": [LINKED],
+      "GET /v1/auth/providers": providers,
+    });
+
+    render(
+      <SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()}>
+        <Confirmable />
+      </SessionGate>,
+    );
+
+    expect(await screen.findByRole("button", { name: "Confirm on the host" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
+  },
+);
+
+test("an UNAUTHENTICATED BeginHostConfirm leads to the login page", async () => {
+  const { fetch } = stubFetch({
+    "GET /v1/auth/session": [[200, { session: { id: "s", provider: "ci" } }]],
+    "GET /v1/auth/link": [UNLINKED],
+    "GET /v1/auth/providers": [PROVIDERS],
+    "POST /v1/auth/host-confirmations": [[401, { code: 16, message: "no session" }]],
+  });
+
+  render(
+    <SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()}>
+      <Confirmable />
+    </SessionGate>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm on the host" }));
+
+  expect(await screen.findByRole("button", { name: "GitHub" })).toBeDefined();
+  expect(screen.queryByRole("button", { name: "Confirm on the host" })).toBeNull();
+});

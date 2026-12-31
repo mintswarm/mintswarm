@@ -33,14 +33,16 @@ export function useConfirm(): Confirm | undefined {
 
 /**
  * The confirm context of a session signed in with `providerId`. Its provider kind is read from
- * `ListProviders` on the first ask only, and a failed read gives `undefined`; its fresh sign-in
- * returns to the location at the time of the click.
+ * `ListProviders` on the first ask only, and a failed read is passed to `report` and gives
+ * `undefined`; a failed `BeginHostConfirm` is passed to `report` and still rejects. Its fresh
+ * sign-in returns to the location at the time of the click.
  */
 export function confirmer(
   auth: AuthClient,
   providerId: string | undefined,
   navigate: Navigate,
   recheck: () => void,
+  report: (error: unknown) => void,
 ): Confirm {
   let kind: Promise<ProviderKindJson | undefined> | undefined;
   return {
@@ -48,14 +50,21 @@ export function confirmer(
       kind ??= auth.listProviders().then(
         (response) =>
           (response.providers ?? []).find((provider) => provider.id === providerId)?.kind,
-        () => undefined,
+        (error: unknown) => {
+          report(error);
+          return undefined;
+        },
       );
       return kind;
     },
     startFreshSignIn: () => {
       navigate(auth.startUrl(providerId ?? "", returnTo(window.location), "fresh_sign_in"));
     },
-    beginHostConfirm: (purpose) => auth.beginHostConfirm(purpose),
+    beginHostConfirm: (purpose) =>
+      auth.beginHostConfirm(purpose).catch((error: unknown) => {
+        report(error);
+        throw error;
+      }),
     recheck,
   };
 }
