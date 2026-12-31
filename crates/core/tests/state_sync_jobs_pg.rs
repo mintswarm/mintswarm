@@ -5,7 +5,10 @@
 //! instance's evaluation retried, a project an instance does not serve, and the sweep's lower
 //! priority, which a triggered hand-off raises; the pair each delivery plans, a `reconcile`
 //! and the `evaluate` it blocks, and the `reconcile_pull` of a pull request in a code
-//! repository, read from the queue before any executor runs.
+//! repository, read from the queue before any executor runs; and the facts of the keeper's
+//! merges on the pull request's cause, appended in the evaluate job's completion after its row
+//! locks and before the job log's head, beside other writers without deadlock, and in the
+//! failure of an evaluation that merged and then asked for a retry, once.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -22,6 +25,7 @@ use mintswarm_config::{
     BLOCKED, DONE, PLANNING, QUEUED, REQUIRED_OPTIONS, StateOption, StateSettings, StatusMode,
     Trust, TrustPermission,
 };
+use mintswarm_core::approvals::trigger::ApprovalCause;
 use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::reconcile::pull::reconcile_pull_job;
 use mintswarm_core::executor::reconcile::{NamedFieldReads, Reconcile, TrackerReads};
@@ -63,10 +67,11 @@ use mintswarm_domain::item_dag::{ItemKey, ItemState, reconcile_key};
 use mintswarm_domain::project::{Tracker, TrackerRole};
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_domain::tracker::{
-    Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
-    Comment, CommentEdits, Comments, Cursor, Dependency, Direction, FieldHistory, Fields, Issue,
-    IssueRead, IssueState, IssueType, Issues, Kinds, LabelHistory, LabelSetters, Link, Links,
-    Login, ParentIssue, PullDetail, Reactions, RepoRole, Statuses, SubIssue, SubItem, TrackerBase,
+    Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
+    CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
+    Direction, FieldHistory, Fields, Issue, IssueRead, IssueState, IssueType, Issues, Kinds,
+    LabelHistory, LabelSetters, Link, Links, Login, ParentIssue, PullDetail, Reactions, RepoRole,
+    RequestedReviewers, Review, Statuses, SubIssue, SubItem, TrackerBase,
 };
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary};
@@ -2761,6 +2766,380 @@ async fn a_write_then_an_approvals_retry_stores_its_state_changed_in_the_failure
         (BLOCKED, QUEUED)
     );
     assert_eq!(facts[0].cause, Some(StateCause::Sweep));
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await,
+        1
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The keeper's merge facts on the pull request's cause.
+
+/// The settings of the keeper's evaluations: code owners approve, the keeper's App merges.
+fn keeper_settings() -> Settings {
+    use mintswarm_config::{Action, ActionTable, ActionTrust, People};
+    Settings {
+        actions: ActionTable::default()
+            .with(
+                Action::ApprovePr,
+                ActionTrust {
+                    people: People::Codeowners,
+                    apps: Vec::new(),
+                    required_checks: Vec::new(),
+                },
+            )
+            .with(
+                Action::Merge,
+                ActionTrust {
+                    people: People::None,
+                    apps: vec!["bee".to_owned()],
+                    required_checks: Vec::new(),
+                },
+            ),
+        ..settings(REPO)
+    }
+}
+
+/// Seeds pull request `pr` on `mintswarm/<issue>-a-change`, ready to merge, approved by its
+/// code owner and closing `issue`, an implementation issue in `awaiting merge`.
+fn seed_ready_pull(fake: &FakeTracker, pr: u64, issue: u64) {
+    let head = RevId("a".repeat(40));
+    let base = RevId("f".repeat(40));
+    let number = PrNumber(pr);
+    seed(fake, issue, true, mintswarm_config::AWAITING_MERGE, &[]);
+    fake.set_created_at(&IssueNumber(issue), "2026-11-20T09:00:00Z");
+    fake.add_issue(Issue {
+        number: IssueNumber(pr),
+        title: "feat(core): a change".to_owned(),
+        body: String::new(),
+        state: "open".to_owned(),
+        labels: Vec::new(),
+        issue_type: None,
+        type_name: None,
+        author: Login(BOT.to_owned()),
+        author_is_bot: true,
+        url: format!("https://github.com/{REPO}/pull/{pr}"),
+        state_reason: None,
+        sub_issues: 0,
+        blocked_by: 0,
+        assignees: Vec::new(),
+        updated_at: None,
+        closed_at: None,
+    });
+    fake.add_pull(PullDetail {
+        number: number.clone(),
+        url: format!("https://github.com/{REPO}/pull/{pr}"),
+        title: "feat(core): a change".to_owned(),
+        state: "open".to_owned(),
+        draft: false,
+        base: BranchName("master".to_owned()),
+        branch: BranchName(format!("mintswarm/{issue}-a-change")),
+        head: head.clone(),
+        head_repo: Some(REPO.to_owned()),
+        labels: Vec::new(),
+        mergeable: Some(true),
+        mergeable_state: Some("clean".to_owned()),
+        merged: false,
+        merge_commit: None,
+        changed_files: 1,
+        author: None,
+        body: format!("A change.\n\nCloses #{issue}\n"),
+        created_at: "2026-11-24T09:00:00Z".to_owned(),
+        merged_at: None,
+        merged_by: None,
+        updated_at: None,
+        closed_at: None,
+    });
+    fake.set_role(Login(MAINTAINER.to_owned()), RepoRole::Write);
+    fake.put_file(&base, ".github/CODEOWNERS", &format!("* @{MAINTAINER}\n"));
+    fake.set_branch_head(&BranchName("master".to_owned()), base);
+    fake.set_changed_files(
+        &number,
+        vec![ChangedFile {
+            path: "file.rs".to_owned(),
+            previous_path: None,
+            status: "modified".to_owned(),
+        }],
+    );
+    fake.set_reviews(
+        &number,
+        vec![Review {
+            id: 1,
+            author: Login(MAINTAINER.to_owned()),
+            state: "APPROVED".to_owned(),
+            submitted_at: Some("2026-11-29T09:00:00Z".to_owned()),
+            commit: Some(head.clone()),
+            url: format!("https://github.com/{REPO}/pull/{pr}#pullrequestreview-1"),
+            author_is_bot: false,
+            body: String::new(),
+        }],
+    );
+    fake.set_review_threads(&number, Vec::new());
+    fake.set_requested_reviewers(&number, RequestedReviewers::default());
+    fake.set_check_runs(
+        &head,
+        vec![CheckRun {
+            id: 1,
+            name: "gates".to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            app: Some("github-actions".to_owned()),
+            suite: Some(7),
+        }],
+    );
+    fake.set_check_suites(
+        &head,
+        vec![CheckSuite {
+            id: 7,
+            app: Some("github-actions".to_owned()),
+            status: Some("completed".to_owned()),
+            conclusion: Some("success".to_owned()),
+            latest_check_runs_count: 1,
+        }],
+    );
+    fake.set_statuses(
+        &head,
+        CombinedStatus {
+            state: "success".to_owned(),
+            total_count: 0,
+            statuses: Vec::new(),
+        },
+    );
+}
+
+impl World {
+    /// The keeper's evaluators over `fake`, approvals on, writing the merges' facts and reading
+    /// the item's facts from the facts table, their lines in the world's.
+    fn keeper_evaluator(&self, fake: &Arc<FakeTracker>) -> Evaluator<FakeTracker, MemoryBlobs> {
+        let lines = Arc::clone(&self.lines);
+        Evaluator::new(
+            tracking_handles(Arc::clone(fake)),
+            tracker_key(),
+            Arc::new(MemoryBlobs::new()),
+            keeper_settings(),
+        )
+        .with_approvals()
+        .with_keeper(
+            BranchName("master".to_owned()),
+            vec!["gates".to_owned()],
+            Vec::new(),
+        )
+        .with_facts(fact_writer(REPO))
+        .with_item_facts(Arc::new(self.facts()))
+        .with_sink(Arc::new(move |line: &str| {
+            let line: Value = serde_json::from_str(line).expect("a line is JSON");
+            lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((Instant::now(), line));
+        }))
+    }
+
+    /// An executor running the `evaluate` jobs of the world's first project with the keeper's
+    /// evaluators over `fake`, on a queue of its own.
+    fn keeper_executor(&self, fake: &Arc<FakeTracker>) -> PlaneExecutor {
+        let queue = PgJobQueue::new(pool_on(&self.db));
+        let evaluate = EvaluateHandler::new(
+            queue.clone(),
+            [(self.p.project.clone(), self.keeper_evaluator(fake))],
+        )
+        .with_settle(SETTLE);
+        let mut handlers = Handlers::new();
+        handlers.insert(
+            Kind::Job(JobKind::Evaluate),
+            Arc::new(evaluate) as Arc<dyn PlaneJobHandler>,
+        );
+        PlaneExecutor::start(
+            queue,
+            self.db.config().clone(),
+            handlers,
+            Vec::new(),
+            retries(),
+            TIMINGS,
+            |_: &ExecutorReport<'_>| {},
+        )
+    }
+
+    /// The keeper's lines of pull request `pr`, in order.
+    fn keeper_lines_of(&self, pr: u64) -> Vec<Value> {
+        self.lines_where(|line| line["evaluator"] == "keeper-merge" && line["pr"] == pr)
+    }
+
+    /// Every stored fact whose item is issue `number`, in feed order.
+    async fn facts_of(&self, number: u64) -> Vec<Fact> {
+        self.facts()
+            .every(100)
+            .await
+            .expect("the facts store answers")
+            .iter()
+            .filter_map(|row| otlp::decode_bytes(row.signal, &row.bytes).ok())
+            .filter(|fact| fact.item().key().number() == number)
+            .collect()
+    }
+
+    /// The stored `pr_merged` facts of issue `number`.
+    async fn merged_of(&self, number: u64) -> usize {
+        self.facts_of(number)
+            .await
+            .iter()
+            .filter(|fact| matches!(fact, Fact::PrMerged(_)))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn a_merges_facts_follow_the_row_locks_and_precede_the_job_log_head() {
+    // With `facts_head` held, the completion waits on it holding the job's row and not the job
+    // log's head.
+    let world = world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    seed_ready_pull(&fake, 40, 4);
+    let holder = hold(&world, FACTS_HEAD_ROW).await;
+    let _executor = world.keeper_executor(&fake);
+    plan_at(&world, 40, &Entry::pull(), TRIGGERED_PRIORITY).await;
+    until("the merge", async || world.keeper_lines_of(40).len() == 1).await;
+    let line = &world.keeper_lines_of(40)[0];
+    assert_eq!(line["outcome"], "merged", "{line}");
+    assert_eq!(line["merge_facts"]["pr_merged"], "built", "{line}");
+    until_waiting(&world).await;
+    assert!(
+        held(&world.admin, EVALUATE_ROWS).await,
+        "the job's row is locked"
+    );
+    assert!(
+        !held(&world.admin, JOB_LOG_HEAD_ROW).await,
+        "the job log's head is not taken yet"
+    );
+    assert!(world.facts_of(4).await.is_empty());
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+    until("the merge's facts", async || world.merged_of(4).await == 1).await;
+    assert!(
+        world.facts_of(40).await.is_empty(),
+        "no fact on the PR's number"
+    );
+
+    // With the job log's head held, the completion still commits its facts: nothing before the
+    // append takes the head.
+    let world = self::world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    seed_ready_pull(&fake, 40, 4);
+    let holder = hold(&world, JOB_LOG_HEAD_ROW).await;
+    let _executor = world.keeper_executor(&fake);
+    plan_at(&world, 40, &Entry::pull(), TRIGGERED_PRIORITY).await;
+    until("the facts while the head is held", async || {
+        world.merged_of(4).await == 1
+    })
+    .await;
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+}
+
+#[tokio::test]
+async fn merges_recording_facts_beside_job_log_appends_finish_without_deadlock() {
+    const PULLS: u64 = 8;
+    const ROUNDS: usize = 20;
+    let world = world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    for issue in 1..=PULLS {
+        seed_ready_pull(&fake, 40 + issue, issue);
+    }
+    let _first = world.keeper_executor(&fake);
+    let _second = world.keeper_executor(&fake);
+    for issue in 1..=PULLS {
+        plan_at(&world, 40 + issue, &Entry::pull(), TRIGGERED_PRIORITY).await;
+    }
+    let log = PgJobLog::new(pool_on(&world.db));
+    let facts = world.facts();
+    let logs = async {
+        for _ in 0..ROUNDS {
+            log.append(other_event())
+                .await
+                .expect("the job log appends");
+        }
+    };
+    let appends = async {
+        for round in 0..ROUNDS {
+            let appended = facts
+                .append(&[other_fact(100, round)])
+                .await
+                .expect("the facts append");
+            assert_eq!(appended.stored, 1);
+        }
+    };
+    let merges = until("every merge", async || {
+        world.jobs("JOB_KIND_EVALUATE").await == 0
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(logs, appends, merges)
+    })
+    .await
+    .expect("every writer ends");
+    for issue in 1..=PULLS {
+        assert_eq!(world.merged_of(issue).await, 1, "#{issue}");
+        assert_eq!(
+            world.keeper_lines_of(40 + issue)[0]["outcome"],
+            "merged",
+            "#{issue}"
+        );
+    }
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await,
+        0,
+        "no attempt failed, on a deadlock or otherwise"
+    );
+    assert_eq!(world.state_changed_of(100).await.len(), ROUNDS);
+}
+
+#[tokio::test]
+async fn a_merge_whose_evaluation_then_fails_stores_its_facts_once() {
+    let world = world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    seed_ready_pull(&fake, 40, 4);
+    // The approvals cause's issue read fails in a way that may clear, before the keeper merges.
+    fake.fail_next_call(FakeCall::ReadIssue);
+    let holder = hold(&world, FACTS_HEAD_ROW).await;
+    let _executor = world.keeper_executor(&fake);
+    let mut entry = Entry::pull();
+    entry.merge(Entry::approvals(ApprovalCause::Triggered));
+    plan_at(&world, 40, &entry, TRIGGERED_PRIORITY).await;
+    until("the merge", async || world.keeper_lines_of(40).len() == 1).await;
+    let approvals = world.approvals_lines_of(40);
+    assert_eq!(approvals[0]["retry"], true, "{approvals:?}");
+    assert_eq!(world.keeper_lines_of(40)[0]["outcome"], "merged");
+    until_waiting(&world).await;
+    assert!(
+        held(&world.admin, EVALUATE_ROWS).await,
+        "the failing attempt holds the job's row"
+    );
+    assert!(world.facts_of(4).await.is_empty());
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+    until("the failure's facts", async || {
+        world.merged_of(4).await == 1
+    })
+    .await;
+    until("the retried evaluation", async || {
+        world.keeper_lines_of(40).len() == 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    let second = &world.keeper_lines_of(40)[1];
+    assert_eq!(second["outcome"], "merged", "the completion pass: {second}");
+    assert!(second["merge_facts"].is_null(), "{second}");
+    let facts = world.facts_of(4).await;
+    let count = |pick: fn(&Fact) -> bool| facts.iter().filter(|fact| pick(fact)).count();
+    assert_eq!(
+        count(|fact| matches!(fact, Fact::PrMerged(_))),
+        1,
+        "{facts:?}"
+    );
+    assert_eq!(count(|fact| matches!(fact, Fact::DecisionTaken(_))), 1);
+    assert_eq!(count(|fact| matches!(fact, Fact::ItemRoot(_))), 1);
+    assert!(
+        world.facts_of(40).await.is_empty(),
+        "no fact on the PR's number"
+    );
     assert_eq!(
         world
             .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
