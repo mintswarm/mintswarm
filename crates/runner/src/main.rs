@@ -382,7 +382,7 @@ enum Tool {
     #[command(
         name = "approval-record",
         disable_help_flag = true,
-        override_usage = "mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT] [--definitions DIR]\n       mintswarm-runner tool approval-record --policy judged-80 --data PATH [--definitions DIR]"
+        override_usage = "mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|changes_requested|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT] [--definitions DIR]\n       mintswarm-runner tool approval-record --policy judged-80 --data PATH [--definitions DIR]"
     )]
     ApprovalRecord {
         /// The tool's arguments, checked by the tool itself

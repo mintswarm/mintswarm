@@ -1,5 +1,5 @@
-//! `mintswarm-runner tool approval-record`: the keeper's record of an approval or rejection for
-//! the session to post, rendered by [`mintswarm_rules::render::decision::record`] and
+//! `mintswarm-runner tool approval-record`: the keeper's record of an approval, a changes request
+//! or a rejection for the session to post, rendered by [`mintswarm_rules::render::decision::record`] and
 //! [`mintswarm_rules::render::decision::judged_record`], the functions the plane renders its
 //! records with, so the same facts and template give the same bytes. Its contract is in
 //! `.mintswarm/dogfood/README.md`.
@@ -9,19 +9,21 @@
 //! - `--package PATH` holds the approval package's body, `--package-url URL` its comment's URL;
 //!   the package must have a well-formed digest line. Its binding list, as
 //!   [`mintswarm_rules::command::bindings`] reads it, is repeated in the record.
-//! - `--ruling approved|rejected`, `--approver LOGIN` and `--time TIME` are the decision's facts.
+//! - `--ruling approved|changes_requested|rejected`, `--approver LOGIN` and `--time TIME` are the
+//!   decision's facts.
 //! - `--answer ID` is the command comment the record answers; without it the record answers no
 //!   command, as one for an approval given in the session.
 //! - `--command PATH` holds the command comment's body: the note is the one
 //!   [`mintswarm_rules::command::read`] gives, blank for a bare `approve`, and the command must
-//!   be the ruling's (`approve` for `approved`, a `reject` naming no target for `rejected`).
+//!   be the ruling's (`approve` for `approved`, `changes` for `changes_requested`, a `reject`
+//!   naming no target for `rejected`).
 //!   `--note TEXT` gives the note as is instead. With neither, the note is blank.
 //!
 //! For `approved`, the package must have a binding list that reads (check 11), and each entry is
 //! read by its number from the issue with `MSW_TOKEN` and its canonical sha256 compared with the
 //! entry's (check 12), as the plane checks it; the tool stores nothing. A mismatch, or a listed
 //! number with no artefact on the issue, exits 1 with one `approval-record: ` line on stderr and
-//! nothing on stdout. A `rejected` ruling reads nothing and needs no token.
+//! nothing on stdout. A `changes_requested` or `rejected` ruling reads nothing and needs no token.
 //!
 //! A judged-80 record, `--policy judged-80 --data PATH`, `--policy` first, since the first
 //! argument chooses the form: the JSON object at PATH gives `kind`
@@ -67,7 +69,7 @@ use super::run_gates::Env;
 use super::tracker::{read_token, reads, runtime, split_repo};
 
 /// The usage lines: a person's record, then a judged-80 record.
-pub const USAGE: &str = "usage: mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT] [--definitions DIR]\n       mintswarm-runner tool approval-record --policy judged-80 --data PATH [--definitions DIR]";
+pub const USAGE: &str = "usage: mintswarm-runner tool approval-record --repo OWNER/NAME --issue N --package PATH --package-url URL --ruling approved|changes_requested|rejected --approver LOGIN --time TIME [--answer ID] [--command PATH | --note TEXT] [--definitions DIR]\n       mintswarm-runner tool approval-record --policy judged-80 --data PATH [--definitions DIR]";
 
 /// The flags a person's record takes.
 const SPEC: Spec = Spec {
@@ -171,10 +173,11 @@ fn command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<Printed, F
     })?;
     let ruling = match args.required("--ruling") {
         "approved" => Ruling::Approved,
+        "changes_requested" => Ruling::ChangesRequested,
         "rejected" => Ruling::Rejected,
         _ => {
             return Err(unusable(format!(
-                "--ruling must be approved or rejected; {USAGE}"
+                "--ruling must be approved, changes_requested or rejected; {USAGE}"
             )));
         }
     };
@@ -218,7 +221,7 @@ fn command(argv: &[OsString], env: Env<'_>, api_base: &str) -> Result<Printed, F
             )));
         }
         (Ok(entries), _) => entries,
-        (Err(_), Ruling::Rejected) => Vec::new(),
+        (Err(_), Ruling::ChangesRequested | Ruling::Rejected) => Vec::new(),
     };
     if ruling == Ruling::Approved {
         let token = read_token(env).map_err(unusable)?;
@@ -388,6 +391,7 @@ fn render(messages: &Messages, facts: &Facts<'_>) -> Result<Rendered, RenderFaul
 fn command_note(body: &str, ruling: Ruling) -> Result<String, String> {
     let wanted = match ruling {
         Ruling::Approved => Command::Approve,
+        Ruling::ChangesRequested => Command::Changes,
         Ruling::Rejected => Command::Reject,
     };
     match command::read(body) {
@@ -454,6 +458,12 @@ mod tests {
         );
         assert_eq!(command_note("approve", Ruling::Approved), Ok(String::new()));
         assert!(command_note("approve", Ruling::Rejected).is_err());
+        assert_eq!(
+            command_note("changes\nSplit it.", Ruling::ChangesRequested),
+            Ok("Split it.".to_owned())
+        );
+        assert!(command_note("reject", Ruling::ChangesRequested).is_err());
+        assert!(command_note("changes", Ruling::Rejected).is_err());
         assert!(command_note("looks fine", Ruling::Approved).is_err());
     }
 }
