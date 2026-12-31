@@ -54,12 +54,15 @@
 //!    no plan steps outside that window.
 //!
 //! With a [`FactWriter`] and a reader of the item's stored facts ([`evaluate_with_facts`]), the
-//! item's facts are read once, for a fresh decision only, after its check 12 and before its first
-//! write on the tracker (the reaction, or a label's record): a read that fails fails the
-//! evaluation with nothing written, and its job tries again. Once the steps end, however they
-//! end, the decision, its wait, a decomposed root and the `state_changed` of each value written
-//! are built (`facts::build`), so a record posted before a later failure
-//! keeps its facts.
+//! item's facts and, for an approved decomposition, the issue's parent are read once, for a
+//! decision only: a fresh one after its check 12 and before its first write on the tracker (the
+//! reaction, or a label's record), and a recorded one before the completion pass's steps. A read
+//! that fails fails the evaluation with nothing written, and its job tries again. Once the steps
+//! end, however they end, the decision, its wait, a decomposed root and the `state_changed` of
+//! each value written are built (`facts::build`), so a record posted before a later failure
+//! keeps its facts. The completion pass takes a record's decision again, so a record whose facts
+//! a crash or a lapsed lease lost gets them; they are built only when the item's stored facts do
+//! not hold the decision already.
 //!
 //! Each evaluation gives one JSON line. The number's `evaluate` job runs it after state-sync, so
 //! the value it reads is the one state-sync left.
@@ -80,7 +83,7 @@ use mintswarm_domain::vcs::BranchName;
 use mintswarm_proto::otlp::Export;
 use mintswarm_rules::approver::IssueOwner;
 use mintswarm_rules::command::PackageKind;
-use mintswarm_rules::render::decision::Ruling;
+use mintswarm_rules::render::decision::{self, Ruling};
 use mintswarm_rules::render::message::Reason;
 use serde_json::{Value, json};
 
@@ -250,6 +253,7 @@ where
         reader: item_facts,
         subject: None,
         read: None,
+        parent: None,
     };
     let result = run(
         tracker,
@@ -272,7 +276,7 @@ where
     }
     let mut exports = Vec::new();
     if let Some(writer) = writer {
-        let built = stored.build(tracker, writer, &issue, &effects).await;
+        let built = stored.build(writer, &issue, &effects);
         line["facts"] = built.summary;
         exports = built.exports;
     }
@@ -307,6 +311,8 @@ struct Stored<'a> {
     /// The item's facts as read; `None` until read, and never read without a writer, a reader
     /// and an item.
     read: Option<Vec<Fact>>,
+    /// The issue's parent as read, for an approved decomposition's root; `None` until read.
+    parent: Option<Option<IssueNumber>>,
 }
 
 impl Stored<'_> {
@@ -320,42 +326,59 @@ impl Stored<'_> {
         }
     }
 
-    /// Reads the item's stored facts for a fresh decision on `issue`, once: only with a writer,
-    /// a reader and an item to key them by. A read that fails is a failure tried again, with
-    /// nothing written on the tracker yet.
-    async fn ensure(&mut self, issue: &IssueNumber) -> Result<(), Failed> {
-        let (Some(writer), Some(reader), Some(subject), None) =
-            (self.writer, self.reader, &self.subject, &self.read)
-        else {
+    /// Reads what the facts of a decision of `kind` and `ruling` on `issue` need, each once:
+    /// the item's stored facts, with a reader, and, for an approved decomposition, the issue's
+    /// parent; only with a writer and an item to key them by. A read that fails is a failure
+    /// tried again, with nothing written on the tracker yet.
+    async fn ensure<T>(
+        &mut self,
+        tracker: &T,
+        issue: &IssueNumber,
+        kind: PackageKind,
+        ruling: Ruling,
+    ) -> Result<(), Failed>
+    where
+        T: Collaborators,
+        T::Error: ReadFailure,
+    {
+        let (Some(writer), Some(subject)) = (self.writer, &self.subject) else {
             return Ok(());
         };
         let Ok(item) = facts::item(writer, &Self::subject(subject, issue)) else {
             return Ok(());
         };
-        let read = reader
-            .item_facts(item.key())
-            .await
-            .map_err(|error| Failed {
-                detail: format!("item facts read: {error}"),
-                retry: true,
-            })?;
-        self.read = Some(read);
+        if let (Some(reader), None) = (self.reader, &self.read) {
+            let read = reader
+                .item_facts(item.key())
+                .await
+                .map_err(|error| Failed {
+                    detail: format!("item facts read: {error}"),
+                    retry: true,
+                })?;
+            self.read = Some(read);
+        }
+        if (kind, ruling) == (PackageKind::Decomposition, Ruling::Approved) && self.parent.is_none()
+        {
+            let parent = tracker
+                .read_parent(issue.clone())
+                .await
+                .map_err(|error| Failed {
+                    detail: format!("parent read: {error}"),
+                    retry: true,
+                })?;
+            self.parent = Some(parent.map(|parent| parent.number));
+        }
         Ok(())
     }
 
-    /// The facts of `effects` on `issue`, written by `writer`; the issue's parent is read only
-    /// for an approved decomposition.
-    async fn build<T>(
+    /// The facts of `effects` on `issue`, written by `writer`, over what [`Stored::ensure`]
+    /// read.
+    fn build(
         &self,
-        tracker: &T,
         writer: &FactWriter,
         issue: &IssueNumber,
         effects: &Effects,
-    ) -> facts::ApprovalFacts
-    where
-        T: Collaborators,
-        T::Error: ReadFailure,
-    {
+    ) -> facts::ApprovalFacts {
         let unread = Read {
             kind: None,
             labels: Vec::new(),
@@ -364,11 +387,9 @@ impl Stored<'_> {
         let subject = Self::subject(self.subject.as_ref().unwrap_or(&unread), issue);
         let fresh = effects.fresh.as_ref();
         let parent = if fresh.is_some_and(facts::wants_root) {
-            tracker
-                .read_parent(issue.clone())
-                .await
-                .map(|parent| parent.map(|parent| parent.number))
-                .map_err(|error| error.to_string())
+            self.parent
+                .clone()
+                .ok_or_else(|| "the parent was not read".to_owned())
         } else {
             Ok(None)
         };
@@ -707,7 +728,9 @@ where
                                     .ok_or_else(|| {
                                         format!("package comment {} not found", binding.package_id)
                                     })?;
-                                stored.ensure(&issue).await?;
+                                stored
+                                    .ensure(tracker, &issue, binding.kind, Ruling::Approved)
+                                    .await?;
                                 let record = write::post_record(
                                     tracker,
                                     &issue,
@@ -727,6 +750,7 @@ where
                                     time: record.created_at.clone(),
                                     actor: sender.login.clone(),
                                     package_url: binding.package_url.clone(),
+                                    recovered: false,
                                 });
                                 let decided = Decided {
                                     kind: binding.kind,
@@ -878,7 +902,7 @@ where
                 Checked::Failed(failed) => return Err(failed),
             }
         }
-        stored.ensure(&issue).await?;
+        stored.ensure(tracker, &issue, binding.kind, ruling).await?;
         write::react(tracker, command.id, effects).await?;
         let record = write::post_record(
             tracker,
@@ -899,6 +923,7 @@ where
             time: command.created_at.clone(),
             actor: command.author.clone(),
             package_url: binding.package_url.clone(),
+            recovered: false,
         });
         let decided = Decided {
             kind: binding.kind,
@@ -927,12 +952,49 @@ where
         }
     }
     if !fresh && let Some(decided) = write::recorded(comments, &self_logins) {
+        // A record a crash or a lapsed lease left without its facts gets them now, unless the
+        // item's stored facts hold its decision already.
+        if let Some(again) = recovered(comments, &decided) {
+            stored
+                .ensure(tracker, &issue, again.kind, again.ruling)
+                .await?;
+            effects.fresh = Some(again);
+        }
         write::complete(
             tracker, settings, &issue, comments, &state, &decided, effects,
         )
         .await?;
     }
     Ok(())
+}
+
+/// The decision of the record `decided` names, taken again for its facts: the command's URL
+/// and `created_at`, or, for a label record, the record's own; the stable line's approver,
+/// else the command's author. `None` for a record under a policy, or one whose command, record
+/// or approver is not among `comments`.
+fn recovered(comments: &[Comment], decided: &Decided<'_>) -> Option<Fresh> {
+    if decided.delegated {
+        return None;
+    }
+    let record = comments
+        .iter()
+        .find(|comment| comment.url == decided.record_url)?;
+    let at = match decided.command_id {
+        Some(id) => comments.iter().find(|comment| comment.id == id)?,
+        None => record,
+    };
+    let actor = decision::decided_by(&record.body)
+        .map(|(login, _)| login)
+        .or_else(|| decided.approver.as_ref().map(|(login, _)| login.clone()))?;
+    Some(Fresh {
+        kind: decided.kind,
+        ruling: decided.ruling,
+        url: at.url.clone(),
+        time: at.created_at.clone(),
+        actor,
+        package_url: decided.package.url.clone(),
+        recovered: true,
+    })
 }
 
 /// One judged comment in the line.

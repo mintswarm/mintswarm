@@ -18,6 +18,11 @@
 //!   `decomposed`, from the issue's `created_at` to the decision's time, with no `landed_by`, and
 //!   a `parent` link to the parent item's root when the issue has a parent; any other decision's
 //!   root is skipped.
+//! - **A recovered decision.** The completion pass takes a record posted earlier again, with
+//!   the command's URL and `created_at`, or a label record's own, and the stable line's
+//!   approver. Its decision, wait and root are built only when the item's stored facts hold no
+//!   `decision_taken` with the decision's id, which is deterministic, or with its kind and URL;
+//!   otherwise the summary names them `stored`.
 //! - **`state_changed`.** One per `msw-state` write of the approvals that changed the value, cause
 //!   `approval` and no delivery, from the value read again to the value written, at the plane's
 //!   clock after the write. A write for a record decided under a policy gets none.
@@ -60,6 +65,10 @@ pub(crate) struct Fresh {
     pub(crate) actor: Login,
     /// The package comment's URL, the request the decision answers.
     pub(crate) package_url: String,
+    /// Whether the completion pass took the decision again from a record posted earlier, which
+    /// a crash or a lapsed lease may have left without its facts: they are built only when the
+    /// item's stored facts hold no `decision_taken` with the decision's id.
+    pub(crate) recovered: bool,
 }
 
 /// The issue the facts go on, as the evaluation read it.
@@ -144,9 +153,11 @@ fn nanos(text: Option<&str>) -> Option<u64> {
 ///   read for an approved decomposition);
 /// - `transitions`, the `msw-state` writes that changed the value.
 ///
-/// The summary has `decision` (`built`, `unrecorded` with `decision_error`, or `null` with no
-/// fresh decision), `wait` (`built` or `null`), `root` (`built`, `unrecorded` with `root_error`,
-/// `skipped` for any decision but an approved decomposition, or `null` with no fresh decision),
+/// The summary has `decision` (`built`, `unrecorded` with `decision_error`, `stored` for a
+/// recovered decision already in the item's facts, or `null` with no fresh decision), `wait`
+/// (`built` or `null`), `root` (`built`, `unrecorded` with `root_error`, `skipped` for any
+/// decision but an approved decomposition, `stored` beside its stored decision, or `null` with no
+/// fresh decision),
 /// `state_changed`, the number built, and `state_changed_errors` when any could not be built.
 pub(crate) fn build(
     writer: &FactWriter,
@@ -197,7 +208,19 @@ pub(crate) fn build(
                     }
                 }
             };
-            let decided = record("decision", decision(item, fresh, facts));
+            let built = decision(item, fresh, facts.clone());
+            if fresh.recovered && already_stored(&built, facts.as_ref()) {
+                let root = if wants_root(fresh) {
+                    "stored"
+                } else {
+                    "skipped"
+                };
+                summary.insert("decision".to_owned(), "stored".into());
+                summary.insert("root".to_owned(), root.into());
+                summary.insert("wait".to_owned(), Value::Null);
+                return state_changes(writer, subject, transitions, summary, exports);
+            }
+            let decided = record("decision", built);
             let wait = if decided > 1 {
                 "built".into()
             } else {
@@ -211,6 +234,42 @@ pub(crate) fn build(
             summary.insert("wait".to_owned(), wait);
         }
     }
+    state_changes(writer, subject, transitions, summary, exports)
+}
+
+/// Whether the `decision_taken` among `built` is in the item's stored `facts` already: one with
+/// its fact id, or, so that a decision attributed to another run when it was recorded still
+/// counts, one with its decision kind and URL.
+fn already_stored(
+    built: &Result<Vec<Fact>, String>,
+    facts: Option<&Result<Vec<Fact>, String>>,
+) -> bool {
+    let (Ok(built), Some(Ok(stored))) = (built, facts) else {
+        return false;
+    };
+    built.iter().any(|fact| {
+        let Fact::DecisionTaken(taken) = fact else {
+            return false;
+        };
+        let decision = &taken.attributes.decision;
+        stored.iter().any(|other| {
+            other.fact_id().is_some() && other.fact_id() == fact.fact_id()
+                || matches!(other, Fact::DecisionTaken(stored)
+                    if stored.attributes.decision.kind == decision.kind
+                        && stored.attributes.decision.url.is_some()
+                        && stored.attributes.decision.url == decision.url)
+        })
+    })
+}
+
+/// `summary` and `exports` with the `state_changed` of each of `transitions` not delegated.
+fn state_changes(
+    writer: &FactWriter,
+    subject: &Subject<'_>,
+    transitions: &[StateWrite],
+    mut summary: Map<String, Value>,
+    mut exports: Vec<Export>,
+) -> ApprovalFacts {
     let mut built = 0_u64;
     let mut errors = Vec::new();
     for transition in transitions.iter().filter(|write| !write.delegated) {

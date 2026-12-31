@@ -3588,7 +3588,8 @@ async fn an_approval_whose_release_then_fails_stores_its_facts_in_the_failure_on
     let lines = world.approvals_lines_of(7);
     assert_eq!(lines[0]["retry"], true, "{lines:?}");
     assert_eq!(lines[0]["facts"]["decision"], "built", "{lines:?}");
-    assert!(lines[1]["facts"]["decision"].is_null(), "{lines:?}");
+    // The retry's completion pass finds the decision stored by the failure and adds none.
+    assert_eq!(lines[1]["facts"]["decision"], "stored", "{lines:?}");
     assert_eq!(records_on(&fake, 7), 1);
     assert_eq!(world.decisions_of(7).await, 1);
     assert_eq!(world.approval_changes_of(7).await.len(), 1);

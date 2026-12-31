@@ -27,7 +27,7 @@ use mintswarm_core::facts::plane::plane_origin;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::queue::{Entry, Evaluated, Evaluator, FactWriter};
 use mintswarm_core::testing::handles::{tracker_key, tracking_handles};
-use mintswarm_core::testing::tracker::{FakeTracker, FakeWrite};
+use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeWrite};
 use mintswarm_domain::artefact::ArtefactKind;
 use mintswarm_domain::facts::catalogue::{
     ActorKind, Band, Decision, DecisionKind, DecisionVerdict, DecisionWhere, Harness, ItemOutcome,
@@ -1057,6 +1057,109 @@ async fn a_failed_facts_read_writes_nothing_and_asks_for_a_retry() {
         assert_eq!(line["retry"], true, "{line}");
         assert!(evaluated.retry);
         assert!(evaluated.facts.is_empty(), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_parent_read_of_an_approved_decomposition_writes_nothing_and_asks_for_a_retry() {
+    let number = 17;
+    let fake = issue(number, AWAITING_APPROVAL, PackageKind::Decomposition);
+    with_parent(&fake, number);
+    command(&fake, number, "approve");
+    fake.fail_next_call(FakeCall::ReadParent);
+    let journal = journal(number, PackageKind::Decomposition);
+    let (evaluated, line) = evaluate(
+        &fake,
+        number,
+        &triggered(),
+        Some(Stored(Some(journal.clone()))),
+    )
+    .await;
+    assert!(fake.writes().is_empty(), "{line}");
+    assert_eq!(line["outcome"], "failed", "{line}");
+    assert_eq!(line["retry"], true, "{line}");
+    assert!(
+        line["detail"].as_str().unwrap().contains("parent read"),
+        "{line}"
+    );
+    assert!(evaluated.retry);
+    assert!(evaluated.facts.is_empty(), "{line}");
+    // The retry reads the parent and records the root with its link.
+    let (evaluated, line) =
+        evaluate(&fake, number, &triggered(), Some(Stored(Some(journal)))).await;
+    assert_eq!(line["facts"]["root"], "built", "{line}");
+    let facts = decoded(&evaluated);
+    let roots = roots(&facts);
+    let Fact::ItemRoot(root) = roots[0] else {
+        unreachable!()
+    };
+    assert_eq!(root.links.len(), 1, "{line}");
+}
+
+#[tokio::test]
+async fn a_record_whose_facts_were_lost_gets_them_from_the_next_evaluation_once() {
+    let number = 18;
+    for kind in PackageKind::ALL {
+        let fake = issue(number, AWAITING_APPROVAL, kind);
+        command(&fake, number, "approve");
+        let journal = journal(number, kind);
+        let (first, line) = evaluate(
+            &fake,
+            number,
+            &triggered(),
+            Some(Stored(Some(journal.clone()))),
+        )
+        .await;
+        assert_eq!(line["facts"]["decision"], "built", "{kind:?}: {line}");
+        let lost = decoded(&first);
+        // The first evaluation's facts never reach the table, as after a crash or a lapsed lease:
+        // the next evaluation finds the record and builds them again, with the same ids.
+        let (again, line) = evaluate(
+            &fake,
+            number,
+            &triggered(),
+            Some(Stored(Some(journal.clone()))),
+        )
+        .await;
+        assert_eq!(line["outcome"], "judged", "{kind:?}: {line}");
+        assert_eq!(line["facts"]["decision"], "built", "{kind:?}: {line}");
+        let rebuilt = decoded(&again);
+        let ids = |facts: &[Fact]| -> Vec<Option<FactId>> {
+            facts
+                .iter()
+                .filter(|fact| matches!(fact, Fact::DecisionTaken(_)))
+                .map(Fact::fact_id)
+                .collect()
+        };
+        assert_eq!(ids(&rebuilt), ids(&lost), "{kind:?}: {line}");
+        assert_eq!(taken(&rebuilt).len(), 1, "{kind:?}: {line}");
+        assert_eq!(
+            waits(&rebuilt).len(),
+            waits(&lost).len(),
+            "{kind:?}: {line}"
+        );
+        assert_eq!(
+            roots(&rebuilt)
+                .iter()
+                .map(|root| root.span_id())
+                .collect::<Vec<_>>(),
+            roots(&lost)
+                .iter()
+                .map(|root| root.span_id())
+                .collect::<Vec<_>>(),
+            "{kind:?}: {line}"
+        );
+        // Once they are stored, a further evaluation adds nothing.
+        let mut stored = journal;
+        stored.extend(rebuilt);
+        let (third, line) = evaluate(&fake, number, &triggered(), Some(Stored(Some(stored)))).await;
+        assert_eq!(line["facts"]["decision"], "stored", "{kind:?}: {line}");
+        let third = decoded(&third);
+        assert!(taken(&third).is_empty(), "{kind:?}: {line}");
+        assert!(
+            waits(&third).is_empty() && roots(&third).is_empty(),
+            "{kind:?}: {line}"
+        );
     }
 }
 
