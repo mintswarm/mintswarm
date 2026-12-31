@@ -23,6 +23,8 @@ export interface StatusFields {
   readonly message: string | undefined;
   /** The `reason` of the `ErrorInfo` detail, such as `ITEM_NOT_FOUND`. */
   readonly reason: string | undefined;
+  /** The `state` key of the `ErrorInfo` detail's `metadata`, such as `confirm`. */
+  readonly state?: string | undefined;
 }
 
 /** An answer outside `2xx`. */
@@ -34,12 +36,15 @@ export class ControlApiError extends Error {
   readonly code: number | undefined;
   /** The stable upper-case name of the error, when the body carries one. */
   readonly reason: string | undefined;
+  /** The refusal's state, the `state` key of the `ErrorInfo` metadata, when the body carries one. */
+  readonly state: string | undefined;
 
   constructor(status: number, fields: StatusFields) {
     super(fields.message ?? `HTTP status ${String(status)}`);
     this.status = status;
     this.code = fields.code;
     this.reason = fields.reason;
+    this.state = fields.state;
   }
 }
 
@@ -56,10 +61,13 @@ export function readStatus(value: unknown): StatusFields {
     ? details.find((detail: unknown) => isRecord(detail) && detail["@type"] === ERROR_INFO_TYPE)
     : undefined;
   const reason = isRecord(info) ? info["reason"] : undefined;
+  const metadata = isRecord(info) ? info["metadata"] : undefined;
+  const state = isRecord(metadata) ? metadata["state"] : undefined;
   return {
     code: typeof code === "number" ? code : undefined,
     message: typeof message === "string" ? message : undefined,
     reason: typeof reason === "string" ? reason : undefined,
+    state: typeof state === "string" ? state : undefined,
   };
 }
 
@@ -79,6 +87,8 @@ export interface RequestSpec {
   readonly query?: Readonly<Record<string, QueryValue>>;
   /** The media type to accept. */
   readonly accept: string;
+  /** The request body, sent as JSON; none when undefined. */
+  readonly body?: unknown;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -86,12 +96,13 @@ export interface RequestSpec {
  * Sends `spec` and gives the `2xx` answer; any other answer throws a {@link ControlApiError}.
  *
  * Every request is sent with `credentials: "include"`, so the browser adds the edge's session
- * cookie, and every method that changes state carries {@link CSRF_HEADER}. No request carries an
- * `authorization` header: web code never holds a session token.
+ * cookie, and every method that changes state carries {@link CSRF_HEADER}. A request with a `body`
+ * sends it as JSON with `content-type: application/json`. No request carries an `authorization`
+ * header: web code never holds a session token.
  */
 export async function openRequest(
   { baseUrl, fetch = globalThis.fetch, clientName }: ClientOptions,
-  { method, path, query = {}, accept, signal }: RequestSpec,
+  { method, path, query = {}, accept, body, signal }: RequestSpec,
 ): Promise<Response> {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
@@ -110,16 +121,20 @@ export async function openRequest(
   if (clientName !== undefined) {
     headers["x-mintswarm-client"] = clientName;
   }
+  if (body !== undefined) {
+    headers["content-type"] = "application/json";
+  }
   const response = await fetch(`${baseUrl}${path}${suffix}`, {
     method,
     headers,
     credentials: "include",
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     ...(signal === undefined ? {} : { signal }),
   });
   if (!response.ok) {
     // A proxy in between may answer with a body that is not JSON.
-    const body: unknown = await response.json().catch(() => undefined);
-    throw new ControlApiError(response.status, readStatus(body));
+    const answer: unknown = await response.json().catch(() => undefined);
+    throw new ControlApiError(response.status, readStatus(answer));
   }
   return response;
 }
