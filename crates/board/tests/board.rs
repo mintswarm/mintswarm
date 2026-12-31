@@ -297,11 +297,24 @@ async fn only_gets_except_the_token_mint() {
     board.reconcile(&world, NOW + 10).await;
 
     let requests = board.github.requests();
-    assert!(
-        requests
-            .iter()
-            .any(|request| request.line() == format!("POST {MINT}"))
-    );
+    let mints: Vec<_> = requests
+        .iter()
+        .filter(|request| request.line() == format!("POST {MINT}"))
+        .collect();
+    assert!(!mints.is_empty());
+    // The read-only reader mints exactly its read set.
+    for mint in mints {
+        let body: Value = serde_json::from_str(&mint.body).expect("the mint body is JSON");
+        assert_eq!(
+            body["permissions"],
+            serde_json::json!({
+                "contents": "read",
+                "issues": "read",
+                "pull_requests": "read",
+                "metadata": "read",
+            })
+        );
+    }
     assert!(
         requests
             .iter()

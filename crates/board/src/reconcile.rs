@@ -29,7 +29,8 @@ use mintswarm_domain::time::format_utc_seconds;
 use mintswarm_domain::tracker::{CheckRun, Dependency, Direction, Login, skips_keeper_check};
 use mintswarm_github::{
     ClientError, Clock, FieldClient, GitHubReads, IssueQuery, IssueState, IssueSummary, Kinds,
-    MAX_PAGES, Permissions, PullState, PullSummary, ReadError, Token, TokenClient, TokenError,
+    MAX_PAGES, Permissions, PullState, PullSummary, ReadError, Sources, Token, TokenClient,
+    TokenError,
 };
 
 use crate::config::Config;
@@ -37,6 +38,11 @@ use crate::view::{Checks, ItemComponents};
 
 /// The label every work item carries.
 pub const ITEM_LABEL: &str = "mintswarm";
+
+/// Why the board's token client takes the read-only exemption,
+/// [`Sources::read_only_without_records`].
+pub const NO_RECORDS: &str =
+    "the board reads one configured repository and holds no project records";
 
 /// The field holding an item's state.
 pub const STATE_FIELD: &str = "msw-state";
@@ -236,10 +242,16 @@ pub enum ReaderError {
 }
 
 impl Reader {
-    /// The clients for `config`'s repository on the API at `api_base`, acting as its App.
+    /// The clients for `config`'s repository on the API at `api_base`, acting as its App. Its
+    /// token client takes the read-only exemption, [`NO_RECORDS`]: every write is refused.
     pub fn new(config: &Config, api_base: &str, clock: Clock) -> Result<Self, ReaderError> {
-        let tokens =
-            TokenClient::with_app_key(api_base, config.app_id, config.app_key.clone(), clock)?;
+        let tokens = TokenClient::with_app_key(
+            api_base,
+            config.app_id,
+            config.app_key.clone(),
+            clock,
+            Sources::read_only_without_records(NO_RECORDS),
+        )?;
         let reads = GitHubReads::new(
             api_base,
             &config.owner,
@@ -558,6 +570,33 @@ pub fn parse_utc(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_reader_is_read_only_and_refuses_issues_write_before_any_request() {
+        let config = Config {
+            owner: "acme".to_owned(),
+            repo: "widgets".to_owned(),
+            app_id: 1,
+            app_key: mintswarm_github::SecretBytes::new(b"never parsed".to_vec()),
+            webhook_secret: None,
+            listen: "127.0.0.1:0".parse().expect("an address"),
+            poll_secs: 1,
+            full_secs: 1,
+        };
+        // Nothing listens on the API, so a request would end as `Exhausted`.
+        let reader =
+            Reader::new(&config, "http://127.0.0.1:9", Clock::system()).expect("the reader builds");
+        let error = reader
+            .tokens
+            .token("acme", "widgets", &Permissions::write(["issues"]))
+            .await
+            .expect_err("issues write is refused");
+        assert!(
+            matches!(&error, TokenError::ReadOnly { name, reason }
+                if name == "issues" && *reason == NO_RECORDS),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn times_round_trip() {
