@@ -407,16 +407,17 @@ impl FileReads for FakeOwnership {
         Box::pin(async move { result })
     }
 
-    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str) -> OwnershipRead<'a, Vec<String>> {
+    fn files_under<'a>(
+        &'a self,
+        commit: &'a RevId,
+        dir: &'a str,
+    ) -> OwnershipRead<'a, Vec<String>> {
         let result = self
             .read("file_list", format!("file_list {} {dir}", commit.0))
             .map(|()| {
                 let state = self.state();
-                let mut paths: BTreeSet<String> = state
-                    .files
-                    .keys()
-                    .map(|(_, path)| path.clone())
-                    .collect();
+                let mut paths: BTreeSet<String> =
+                    state.files.keys().map(|(_, path)| path.clone()).collect();
                 if Self::file_at(&state, commit, CODEOWNERS).is_some() {
                     paths.insert(CODEOWNERS.to_owned());
                 }

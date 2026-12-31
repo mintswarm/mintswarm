@@ -249,10 +249,16 @@ pub async fn pending_diff(
     settings_dir: Option<&str>,
 ) -> Result<UntrustedText, Unavailable> {
     let paths: Vec<String> = match settings_dir {
-        None => CODEOWNERS_PATHS.iter().map(|path| (*path).to_owned()).collect(),
+        None => CODEOWNERS_PATHS
+            .iter()
+            .map(|path| (*path).to_owned())
+            .collect(),
         Some(dir) => {
-            let mut union: BTreeSet<String> =
-                files.files_under(accepted, dir).await?.into_iter().collect();
+            let mut union: BTreeSet<String> = files
+                .files_under(accepted, dir)
+                .await?
+                .into_iter()
+                .collect();
             union.extend(files.files_under(head, dir).await?);
             union.into_iter().collect()
         }

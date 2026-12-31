@@ -268,7 +268,11 @@ impl FileReads for KeeperOwnershipReads {
         })
     }
 
-    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str) -> OwnershipRead<'a, Vec<String>> {
+    fn files_under<'a>(
+        &'a self,
+        commit: &'a RevId,
+        dir: &'a str,
+    ) -> OwnershipRead<'a, Vec<String>> {
         Box::pin(async move {
             const READ: &str = "file_list";
             let token = self.token(READ).await?;

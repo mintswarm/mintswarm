@@ -48,8 +48,14 @@ fn distant_changes_are_separate_hunks() {
         .collect();
     let diff = line_diff("f", Some(&text(&old)), Some(&text(&new)));
     assert_eq!(diff.matches("\n@@ ").count(), 2, "{diff}");
-    assert!(diff.contains("@@ -1,5 +1,5 @@\n 1\n-2\n+two\n 3\n"), "{diff}");
-    assert!(diff.contains("@@ -16,5 +16,5 @@\n 16\n 17\n 18\n-19\n+nineteen\n 20\n"), "{diff}");
+    assert!(
+        diff.contains("@@ -1,5 +1,5 @@\n 1\n-2\n+two\n 3\n"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("@@ -16,5 +16,5 @@\n 16\n 17\n 18\n-19\n+nineteen\n 20\n"),
+        "{diff}"
+    );
 }
 
 #[test]
@@ -92,7 +98,10 @@ fn a_side_over_the_line_cap_is_wholly_removed_and_added() {
     // Each count includes its header line.
     assert_eq!(removed, MAX_DIFF_LINES + 2, "every old line is removed");
     assert_eq!(added, MAX_DIFF_LINES + 2, "every new line is added");
-    assert!(!diff.lines().any(|line| line.starts_with(' ')), "no context");
+    assert!(
+        !diff.lines().any(|line| line.starts_with(' ')),
+        "no context"
+    );
 }
 
 #[test]
@@ -121,7 +130,11 @@ async fn codeowners_files_added_changed_and_removed_are_shown_in_path_order() {
     let removed = shown.text.find("--- a/docs/CODEOWNERS").expect("removed");
     assert!(added < changed && changed < removed, "{}", shown.text);
     assert!(shown.text.contains("-* @alice\n+* @alice @bob\n"));
-    assert!(shown.text.contains("+++ /dev/null\n@@ -1 +0,0 @@\n-* @dave\n"));
+    assert!(
+        shown
+            .text
+            .contains("+++ /dev/null\n@@ -1 +0,0 @@\n-* @dave\n")
+    );
 }
 
 #[tokio::test]
@@ -187,8 +200,14 @@ async fn the_file_cap_reads_fifty_paths_and_names_the_rest() {
         .expect("the reads succeed");
     assert_eq!(shown.text.matches("\n+++ b/").count(), MAX_DIFF_FILES);
     let calls = repo.calls();
-    let lists = calls.iter().filter(|call| call.starts_with("file_list")).count();
-    let texts = calls.iter().filter(|call| call.starts_with("file_text")).count();
+    let lists = calls
+        .iter()
+        .filter(|call| call.starts_with("file_list"))
+        .count();
+    let texts = calls
+        .iter()
+        .filter(|call| call.starts_with("file_text"))
+        .count();
     assert_eq!(lists, 2);
     assert_eq!(texts, 2 * MAX_DIFF_FILES);
     let note = shown.text.lines().next().expect("a note opens the text");
@@ -201,9 +220,7 @@ async fn the_file_cap_reads_fifty_paths_and_names_the_rest() {
 #[tokio::test]
 async fn the_byte_stop_reads_nothing_after_64_kib_and_names_what_is_left() {
     let repo = repo();
-    let big: String = (0..MAX_DIFF_LINES)
-        .map(|n| format!("{n:0>40}\n"))
-        .collect();
+    let big: String = (0..MAX_DIFF_LINES).map(|n| format!("{n:0>40}\n")).collect();
     assert!(big.len() > BODY_LIMIT);
     repo.file(&c(2), ".mintswarm/a-big.yaml", &big)
         .file(&c(1), ".mintswarm/b.yaml", "old\n")
@@ -214,7 +231,9 @@ async fn the_byte_stop_reads_nothing_after_64_kib_and_names_what_is_left() {
         .expect("the reads succeed");
     let calls = repo.calls();
     assert!(
-        !calls.iter().any(|call| call.contains("b.yaml") || call.contains("c.yaml")),
+        !calls
+            .iter()
+            .any(|call| call.contains("b.yaml") || call.contains("c.yaml")),
         "{calls:?}"
     );
     let note = shown.text.lines().next().expect("a note opens the text");

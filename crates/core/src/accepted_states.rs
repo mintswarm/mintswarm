@@ -165,12 +165,16 @@ pub enum FileText {
 /// [`Unavailable`].
 pub trait FileReads: Send + Sync {
     /// The content of the file at `path` in `commit`, or `None` when there is no file.
-    fn text_at<'a>(&'a self, commit: &'a RevId, path: &'a str)
-    -> OwnershipRead<'a, Option<FileText>>;
+    fn text_at<'a>(
+        &'a self,
+        commit: &'a RevId,
+        path: &'a str,
+    ) -> OwnershipRead<'a, Option<FileText>>;
 
     /// The paths of the regular files below `dir` in `commit`, from the repository's root,
     /// sorted: the whole commit for an empty `dir`, and nothing when `dir` is not there.
-    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str) -> OwnershipRead<'a, Vec<String>>;
+    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str)
+    -> OwnershipRead<'a, Vec<String>>;
 }
 
 /// The file reads of a placement's two repositories; the same reads when the settings location
