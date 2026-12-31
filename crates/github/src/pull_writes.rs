@@ -353,6 +353,7 @@ impl PullWrites {
                 rate_limited: false,
                 retry_after: None,
                 reset_wait: None,
+                resource: crate::observe::RateResource::Graphql,
                 next_page: None,
                 date: None,
                 body: br#"{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}"#
