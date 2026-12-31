@@ -21,6 +21,7 @@ use mintswarm_core::plane::Readiness;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::project::record;
+use mintswarm_core::totals::{Polls, Totals};
 use mintswarm_core::tracker::github::GitHubTracker;
 use mintswarm_core::watch::{
     AppendOutcome, Cursor, Filter, MemoryWatchLog, Page, ProjectAdmission, ProjectSenders, Pruned,
@@ -862,6 +863,7 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
             tokio::sync::mpsc::unbounded_channel().0,
             ProjectAdmission::default(),
         ),
+        &Polls::new(Arc::new(Totals::new())),
         &keeper.tokens,
         &keeper.bot,
         &keeper.bees,
