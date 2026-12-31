@@ -7,7 +7,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import manifest from "../package.json" with { type: "json" };
 import { adminTools, findAdminTool, type AdminTool } from "./admin.js";
-import { ConfirmPrompter } from "./confirm.js";
+import { ConfirmPrompter, FRESH_SIGN_IN } from "./confirm.js";
 import { DIRECTIVE_TOOLS, findDirectiveTool, type DirectiveContext } from "./directives.js";
 import { errorLine, failedResult } from "./errors.js";
 import { FreshSignInTool } from "./fresh-sign-in.js";
@@ -38,9 +38,6 @@ const LOGIN = "login";
 
 /** The name of the link tool. */
 const LINK = "link";
-
-/** The name of the fresh sign-in tool. */
-const FRESH_SIGN_IN = "fresh_sign_in";
 
 /**
  * The login, link and fresh sign-in tools, which hold their device flows for the process, and the
