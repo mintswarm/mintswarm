@@ -1,16 +1,19 @@
 //! The Postgres migration tree under `crates/core/migrations/`: its check, the list the build
 //! embeds, minting a new migration's version, the lexical reading of its SQL, the interim
-//! narrowing rule, the read-only plan of what is pending, and applying it to a database through
-//! a ledger under a session advisory lock.
+//! narrowing rule, the read-only plan of what is pending, applying it to a database through a
+//! ledger under a session advisory lock, and reverting a database to a named version.
 //!
 //! The directory is the only source of the tree. The build script checks it with [`validate`]
 //! and embeds each file's path and bytes, and [`embedded_tree`] runs the same check on them.
 //! [`apply`] takes a tree as a parameter, so tests apply trees of their own through the same
 //! path. [`plan`] gives the pending files from a set of applied rows, and [`plan_database`] from
 //! a database's ledger, without writing. A file with the no-transaction header runs outside a
-//! transaction.
+//! transaction. [`down`] reverts the migrations above a named version, newest first, under the
+//! same lock, after [`down_plan`] has refused a missing target, a code floor or baseline it
+//! would cross, or a drift, before anything runs.
 
 mod apply;
+mod down;
 mod ledger;
 pub mod narrowing;
 pub mod sql;
@@ -28,6 +31,7 @@ pub(crate) use apply::commit_rolled_back;
 pub use apply::{
     Applied, ApplyError, ApplyWarning, MIGRATION_LOCK_KEY, Outcome, OutsideFailure, apply,
 };
+pub use down::{DownError, DownEvent, DownOutcome, DownPlan, DownWarning, down, down_plan};
 pub(crate) use ledger::plan_on;
 pub use ledger::{
     Drift, LEDGER_SCHEMA, LEDGER_TABLE, LedgerRow, Plan, PlanError, plan, plan_database, recorded,
