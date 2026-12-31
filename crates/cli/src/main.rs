@@ -1,10 +1,12 @@
 //! `mintswarm`, the client people run to sign in to the plane, read the factory and file
 //! tickets through the Control API.
 //!
-//! Each command makes one `mintswarm.control.v1.ObserveService` or
-//! `mintswarm.control.v1.IntakeService` call over gRPC to the plane's API listener, whose
-//! address comes from the CLI's own config (see [`config`]), and prints the answer on stdout as
-//! ProtoJSON with default values written. A failure prints one line on stderr and exits with
+//! Each command makes one `mintswarm.control.v1.ObserveService`,
+//! `mintswarm.control.v1.IntakeService` or `mintswarm.facts.v1.FactsService` call over gRPC to
+//! the plane's API listener, whose address comes from the CLI's own config (see [`config`]), and
+//! prints the answer on stdout as ProtoJSON with default values written, except `facts report`,
+//! which writes the answer's `text` as it is, with no newline added, not as ProtoJSON (see
+//! [`facts`]). A failure prints one line on stderr and exits with
 //! its class's code (see [`error`]). The `tickets` commands draft, check, search for and file
 //! tickets (see [`tickets`]). `login` and `logout` sign in and out, and `link` and `unlink`
 //! link GitHub and drop the link, through `mintswarm.auth.v1.AuthService` (see [`auth`]); the
@@ -17,6 +19,7 @@ mod availability;
 mod commands;
 mod config;
 mod error;
+mod facts;
 mod loopback;
 mod store;
 mod tickets;
@@ -62,6 +65,9 @@ enum Command {
     /// Draft, check, search for and file tickets
     #[command(subcommand)]
     Tickets(Box<Tickets>),
+    /// The facts the plane holds
+    #[command(subcommand)]
+    Facts(Facts),
     /// Sign in to the plane and store the session (ListProviders, BeginLogin, PollDeviceLogin,
     /// CompleteLogin); a login token is read from stdin, never from the command line
     Login {
@@ -203,6 +209,45 @@ enum Tickets {
         #[command(flatten)]
         identity: Identity,
     },
+}
+
+/// `facts` verbs.
+#[derive(Debug, Subcommand)]
+enum Facts {
+    /// Print the metrics report of a window of the facts table, as it is (GetReport)
+    Report {
+        /// The window, as `tool metrics report --window` takes it
+        #[arg(long, value_name = "FROM..TO")]
+        window: String,
+        /// How the report groups the window's figures
+        #[arg(long, value_name = "GROUPING", value_enum)]
+        by: Grouping,
+        /// How the report is written
+        #[arg(long, value_name = "FORMAT", value_enum)]
+        format: ReportFormat,
+        /// The RFC 3339 time the report's ages count to: the plane's clock when unset
+        #[arg(long, value_name = "TIME", value_parser = facts::parse_at)]
+        at: Option<mintswarm_proto::prost_types::Timestamp>,
+    },
+}
+
+/// A report's grouping, as `facts report --by` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Grouping {
+    Item,
+    Stage,
+    Week,
+}
+
+/// A report's format, as `facts report --format` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ReportFormat {
+    /// Markdown
+    Md,
+    /// JSON Lines
+    Jsonl,
+    /// CSV
+    Csv,
 }
 
 /// A ticket's kind, as `tickets search --kind` takes it.

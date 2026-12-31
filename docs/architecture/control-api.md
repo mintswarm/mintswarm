@@ -16,7 +16,7 @@ The Control API, `mintswarm.control.v1`, is the one surface the [console MCP](co
 - [`crates/transcode/`](../../crates/transcode/): `mintswarm-transcode`, which serves a tonic `Routes` as gRPC and as HTTP JSON on one port, and builds the OpenAPI document.
 - [`crates/server/src/serve.rs`](../../crates/server/src/serve.rs): `ApiListener`, `api_services` and `serve_api`, which build the services and the routes and serve them through the transcoder.
 - [`crates/server/src/control_api.rs`](../../crates/server/src/control_api.rs): the API's title and version, and the OpenAPI document that `mintswarm-server check --openapi` writes and checks.
-- [`crates/cli/`](../../crates/cli/): the `mintswarm` CLI, a client of `ObserveService`, `IntakeService` and `AuthService` that links only `mintswarm-proto`; see [The CLI](#the-cli).
+- [`crates/cli/`](../../crates/cli/): the `mintswarm` CLI, a client of `ObserveService`, `IntakeService`, `AuthService` and `FactsService` that links only `mintswarm-proto`; see [The CLI](#the-cli).
 - [`web/packages/api/`](../../web/packages/api/): `@mintswarm/api`, the TypeScript client. `createClient` has one function for each `ObserveService` route, generated from the OpenAPI document by [`web/scripts/generate.mjs`](../../web/scripts/generate.mjs), and `subscribe` reads the watch route; see [The watch stream](#the-watch-stream). `createAuthClient` holds the web UI's auth calls: `ListProviders`, `GetSession` and `GetLink` over HTTP JSON, and the [HTTP edge](authentication.md#the-http-edge)'s device poll and logout. One request helper sends every call with `credentials: "include"`, and every call other than `GET`, `HEAD` or `OPTIONS` with the `x-mintswarm-csrf` header.
 
 ## The services
@@ -425,7 +425,7 @@ While a login provider is served, the watch needs a session. The browser present
 
 ## Facts
 
-`FactsService`, `mintswarm.facts.v1`, is the plane's pull feed of facts and its reports over them; the plane pushes facts to no one. It is declared outside the `mintswarm.control.v1` services of [The services](#the-services), and is served on the API listener under the watch's session rule: `ListFacts` reads the facts table, `GetReport` serves the report over every row of it ([plane reports](metrics.md#reports)), and `GetTotals` serves the totals snapshot ([totals](metrics.md#totals)).
+`FactsService`, `mintswarm.facts.v1`, is the plane's pull feed of facts and its reports over them; the plane pushes facts to no one. It is declared outside the `mintswarm.control.v1` services of [The services](#the-services), and is served on the API listener under the watch's session rule: `ListFacts` reads the facts table, `GetReport` serves the report over every row of it ([plane reports](metrics.md#reports)), which `mintswarm facts report` prints ([the CLI](#the-cli)), and `GetTotals` serves the totals snapshot ([totals](metrics.md#totals)).
 
 - **The RPCs.** `ListFacts`, `GET /v1/facts`, returns a page of `FactRecord`s after the opaque `after` cursor, oldest first in feed order, with `next`, the cursor of the next page, which equals `after` on an empty page. `limit` is the most records a page holds: zero is the server's default, a larger value is capped, and a negative one is `INVALID_ARGUMENT`. `GetReport`, `GET /v1/facts/report`, returns the text `mintswarm-runner tool metrics report` prints for `window` (`FROM..TO`), `by`, `format` and `at`, which is the plane's clock when unset. `GetTotals`, `GET /v1/facts/totals`, takes an empty request and answers with one `opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest`, the totals snapshot. The request fields travel in the query. The control.v1 paging of [Rules](#rules) does not apply: the feed pages by `after`, `limit` and `next`.
 - **Totals scope.** The totals snapshot holds one `ResourceMetrics` per live plane instance, by its id, keyed by its `service.instance.id` with `service.name` set, then the resources of every runner sample the telemetry sink holds, newest first, each passed through as the runner sent it. Its cumulative counters and histograms carry their instance's start as `start_time_unix_nano` and its last flush as `time_unix_nano`. Every value comes from the database, so it is the same whichever instance answers.
@@ -453,7 +453,7 @@ While a login provider is served, the watch needs a session. The browser present
 
 ## The CLI
 
-`mintswarm`, built from `crates/cli`, is the client people run to sign in to the plane, to link GitHub, to read the factory and to draft, check, search for and file tickets. It is neither `mintswarm-server` nor `mintswarm-runner`, and links no workspace crate but `mintswarm-proto`. Each command makes its `ObserveService`, `IntakeService` or `AuthService` calls over gRPC. The `tickets` commands send `x-mintswarm-client: cli`.
+`mintswarm`, built from `crates/cli`, is the client people run to sign in to the plane, to link GitHub, to read the factory, to draft, check, search for and file tickets, and to print the metrics report of the facts table. It is neither `mintswarm-server` nor `mintswarm-runner`, and links no workspace crate but `mintswarm-proto`. Each command makes its `ObserveService`, `IntakeService`, `AuthService` or `FactsService` calls over gRPC. The `tickets` commands send `x-mintswarm-client: cli`.
 
 - **Config.** A TOML file at `--config PATH`, else `$XDG_CONFIG_HOME/mintswarm/cli.toml`, else `$HOME/.config/mintswarm/cli.toml`. A default path that does not exist reads as empty; a `--config` file that does not exist is an error. Unknown keys are refused. Its keys:
   - `address`: the API listener, an `http` URI, `http://127.0.0.1:8788` by default. Any other scheme, `https` included, and a bare `host:port` are refused.
@@ -479,6 +479,9 @@ While a login provider is served, the watch needs a session. The browser present
 | `logout` | `Logout` | none; the stored session as its bearer |
 | `link` | `BeginLink`, `PollDeviceLink` | `client_kind` `CLIENT_KIND_CLI`, `host`, the handle |
 | `unlink` | `Unlink` | none; the stored session as its bearer |
+| `facts report --window FROM..TO --by item\|stage\|week --format md\|jsonl\|csv [--at TIME]` | `GetReport` | `window`, `by`, `format`, `at` (unset without `--at`) |
+
+`facts report` sends `--window` as given, so the plane alone parses it, and `--at` is an RFC 3339 time; a `--by`, `--format` or `--at` value it does not take is a usage error before any call.
 
 Every list, `tickets search` included, also takes `--page-size N` and `--page-token T`. `--waiting`, `--linked` and `--open` alone mean `true`, `=false` means `false`, and leaving them out leaves the filter unset.
 
@@ -502,7 +505,7 @@ NAME is the draft's full resource name, `projects/{project}/ticketDrafts/{draft}
 
 Every command, read or write, shares the same output and error form:
 
-- **Output.** The answer goes to stdout as ProtoJSON, as the HTTP route writes it, with default values written, pretty-printed. One call gives one page: the next page is asked for with the answer's `nextPageToken`. The `items` and `pulls` reads leave every `hidden` entry out of each record's `availability`, so an empty list means either that availability was not evaluated or that nothing is offered. When an entry left has the reason `link_broken`, one stderr line follows, `mintswarm: the GitHub link is broken (refresh failed or revoked), so run mintswarm link to link GitHub again`.
+- **Output.** The answer goes to stdout as ProtoJSON, as the HTTP route writes it, with default values written, pretty-printed. One call gives one page: the next page is asked for with the answer's `nextPageToken`. `facts report` is the exception: it writes the answer's `text` as it is, with no newline added, and not as ProtoJSON. The `items` and `pulls` reads leave every `hidden` entry out of each record's `availability`, so an empty list means either that availability was not evaluated or that nothing is offered. When an entry left has the reason `link_broken`, one stderr line follows, `mintswarm: the GitHub link is broken (refresh failed or revoked), so run mintswarm link to link GitHub again`.
 - **Errors.** A failure writes nothing on stdout and one error line on stderr, `mintswarm: CLASS: message`, and exits with its class's code. The error line is the last stderr line, after any challenge or `mintswarm: warning:` lines a login, a link or a store write wrote. A write refused for its availability, `PERMISSION_DENIED ACTION_REFUSED` with an `ActionRefusal` that names a fallback URL, ends its message with `; reason R, fallback URL U`, `R` such as `link_broken` and left out when the refusal has no reason, and for `link_broken` with `; run mintswarm link to link GitHub again`, before any ids. A failed `tickets draft` or `tickets submit` ends its line with ` [session S request_id R]`, the ids it sent, on every failure after the command line and config are read: `UNREACHABLE`, an RPC refusal and `INTERNAL`. It never does on `USAGE` or `CONFIG`.
 
 | Class | Exit | When |
