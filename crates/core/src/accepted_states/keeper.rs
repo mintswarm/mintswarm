@@ -1,24 +1,25 @@
 //! The keeper's ownership reads of one repository, over `GitHubReads` and its repository reads,
-//! with a `RulesetClient` for the branch rules read, each with a keeper installation token for
-//! that repository.
+//! with a `RulesetClient` for the branch rules read, and the file reads of the pending change,
+//! each with a keeper installation token for that repository.
 
 use std::fmt;
 use std::sync::Arc;
 
 use mintswarm_domain::auth::MergedChange;
-use mintswarm_domain::hosting::{CodeOwnersFile, RepoReads};
+use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::tracker::{Kinds, Login, RepoRole};
-use mintswarm_domain::vcs::BranchName;
+use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{
     BranchRule, ClientError, Clock, CommitRange, ContentLimiter, EMPTY_TREE, GitHubReads,
     GitHubRepoReads, Permissions, RangeCommit, RulesetClient, Token, TokenClient,
 };
 
 use super::rules::BranchRulesReads;
-use super::{CommitFacts, OwnershipRead, OwnershipReads, Unavailable};
+use super::{CommitFacts, FileReads, FileText, OwnershipRead, OwnershipReads, Unavailable};
 
-/// The keeper's [`OwnershipReads`] and [`BranchRulesReads`] of one repository: each read mints
+/// The keeper's [`OwnershipReads`], [`BranchRulesReads`] and [`FileReads`] of one repository:
+/// each read mints
 /// a keeper token for that repository alone with [`KeeperOwnershipReads::permissions`], through
 /// the plane's limited token client, except the branch rules read, whose token asks only for
 /// [`RulesetClient::read_permissions`], metadata read. An error reaches its caller as
@@ -241,6 +242,52 @@ impl BranchRulesReads for KeeperOwnershipReads {
                 .branch_rules(&token, branch)
                 .await
                 .map_err(|error| unavailable(READ, &error))
+        })
+    }
+}
+
+impl FileReads for KeeperOwnershipReads {
+    fn text_at<'a>(
+        &'a self,
+        commit: &'a RevId,
+        path: &'a str,
+    ) -> OwnershipRead<'a, Option<FileText>> {
+        Box::pin(async move {
+            const READ: &str = "file_text";
+            let token = self.token(READ).await?;
+            match self
+                .reads
+                .repo_reads(&token)
+                .read_text(commit, &RepoPath(path.as_bytes().to_vec()))
+                .await
+            {
+                Ok(text) => Ok(text.map(FileText::Text)),
+                Err(RepoReadError::NotText) => Ok(Some(FileText::NotText)),
+                Err(error) => Err(unavailable(READ, &error)),
+            }
+        })
+    }
+
+    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str) -> OwnershipRead<'a, Vec<String>> {
+        Box::pin(async move {
+            const READ: &str = "file_list";
+            let token = self.token(READ).await?;
+            let listing = self
+                .reads
+                .repo_reads(&token)
+                .list_files(commit, dir)
+                .await
+                .map_err(|error| unavailable(READ, &error))?;
+            listing
+                .files
+                .into_iter()
+                .map(|path| {
+                    String::from_utf8(path.0).map_err(|_| Unavailable {
+                        read: READ,
+                        error: "a listed path is not UTF-8".to_owned(),
+                    })
+                })
+                .collect()
         })
     }
 }
