@@ -85,7 +85,6 @@ test.each<[string, ActionAvailabilityJson | undefined]>([
     "hidden",
     { state: "AVAILABILITY_STATE_HIDDEN", reason: "AVAILABILITY_REASON_INSUFFICIENT_ROLE" },
   ],
-  ["confirm", { state: "AVAILABILITY_STATE_CONFIRM" }],
   ["unspecified", { state: "AVAILABILITY_STATE_UNSPECIFIED" }],
   ["an absent state", {}],
   ["an unknown state", { state: "AVAILABILITY_STATE_LATER" as AvailabilityStateJson }],
@@ -136,4 +135,16 @@ test("a link_broken reason shows a prompt that navigates to the edge start route
   const target = new URL(String(navigate.mock.calls[0]?.[0]), "http://ui.test");
   expect(target.pathname).toBe("/auth/github/start");
   expect(target.searchParams.get("purpose")).toBe("link");
+});
+
+test("confirm renders nothing outside a confirm context", () => {
+  const { container } = render(
+    <ActionControl
+      availability={{ action: "ACTION_KIND_ACCEPT_OWNERS", state: "AVAILABILITY_STATE_CONFIRM" }}
+      label="Accept owners"
+      onAct={vi.fn()}
+    />,
+  );
+
+  expect(container.innerHTML).toBe("");
 });

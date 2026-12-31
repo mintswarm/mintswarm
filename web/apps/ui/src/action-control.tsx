@@ -1,4 +1,5 @@
 import type { ActionAvailabilityJson } from "@mintswarm/api";
+import { ConfirmPrompt } from "./confirm";
 import { LinkAgainPrompt } from "./link";
 
 /** The schemes a fallback URL may have to become a link target. */
@@ -23,7 +24,7 @@ export interface ActionControlProps {
   readonly sent?: boolean;
 }
 
-/** The control for `state`: the action, a link to `url`, or nothing. */
+/** The control for `state`: the action, a link to `url`, the confirm prompt, or nothing. */
 function Control({ availability, label, onAct }: ActionControlProps) {
   switch (availability?.state) {
     case "AVAILABILITY_STATE_ACT":
@@ -36,17 +37,19 @@ function Control({ availability, label, onAct }: ActionControlProps) {
       const href = linkTarget(availability.url);
       return href === undefined ? null : <a href={href}>Open on GitHub</a>;
     }
+    case "AVAILABILITY_STATE_CONFIRM":
+      return <ConfirmPrompt purpose={availability.action} />;
     default:
-      // hidden, confirm, unspecified, absent or unknown: nothing.
+      // hidden, unspecified, absent or unknown: nothing.
       return null;
   }
 }
 
 /**
  * One action as its availability allows: `act` as the action, `open_on_github` as a link to its
- * URL when that is an `https` or `http` one, and anything else as nothing. With `sent` it shows a
- * Sent status in place of the action or link. A `link_broken` reason still adds the prompt to link
- * GitHub again.
+ * URL when that is an `https` or `http` one, `confirm` as the {@link ConfirmPrompt} that opens the
+ * admin window, and anything else as nothing. With `sent` it shows a Sent status in place of the
+ * control. A `link_broken` reason still adds the prompt to link GitHub again.
  */
 export function ActionControl(props: ActionControlProps) {
   return (
