@@ -22,7 +22,13 @@ export type Method =
   | "pollDeviceLogin"
   | "completeLogin"
   | "beginLink"
-  | "pollDeviceLink";
+  | "pollDeviceLink"
+  | "getSession"
+  | "beginFreshSignIn"
+  | "pollFreshSignIn"
+  | "beginHostConfirm"
+  | "getAcceptedState"
+  | "acceptOwners";
 
 /** A scripted answer to one method: a value, or an error the fake answers with. */
 export type Answer = { readonly value: Message } | { readonly error: ConnectError };
@@ -64,10 +70,27 @@ export function actionRefused(
 }
 
 /**
- * A scripted plane, `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and the
- * login and link RPCs of `AuthService` (`ListProviders`, `BeginLogin`, `PollDeviceLogin`,
- * `CompleteLogin`, `BeginLink` and `PollDeviceLink`) on one loopback port, served with `connectNodeAdapter` (gRPC)
- * over `node:http2`. It answers each method with the next answer queued for it, else its standing
+ * The `confirm` refusal of `AcceptOwners` as the plane sends it: `PERMISSION_DENIED` with an
+ * `ErrorInfo` whose reason is `ACTION_REFUSED` and whose metadata `state` is `confirm`, and an
+ * `ActionRefusal` of `ACTION_KIND_ACCEPT_OWNERS` with no URL.
+ */
+export function confirmRefused(message: string): ConnectError {
+  return new ConnectError(message, Code.PermissionDenied, undefined, [
+    {
+      desc: ErrorInfoSchema,
+      value: { reason: "ACTION_REFUSED", domain: "mintswarm.dev", metadata: { state: "confirm" } },
+    },
+    { desc: ActionRefusalSchema, value: { action: ActionKind.ACCEPT_OWNERS } },
+  ]);
+}
+
+/**
+ * A scripted plane, `ObserveService`, `ControlService`, `IntakeService`, `WatchService` and these
+ * RPCs of `AuthService`: the login and link ones (`ListProviders`, `BeginLogin`,
+ * `PollDeviceLogin`, `CompleteLogin`, `BeginLink` and `PollDeviceLink`) and the administration
+ * ones (`GetSession`, `BeginFreshSignIn`, `PollFreshSignIn`, `BeginHostConfirm`,
+ * `GetAcceptedState` and `AcceptOwners`), on one loopback port, served with `connectNodeAdapter`
+ * (gRPC) over `node:http2`. It answers each method with the next answer queued for it, else its standing
  * answer, else an empty response, and records every call with its request, client header and
  * authorization header.
  */
@@ -245,6 +268,33 @@ export class FakeObserve {
         this.answer("beginLink", request, context.requestHeader, auth.beginLink.output),
       pollDeviceLink: (request, context) =>
         this.answer("pollDeviceLink", request, context.requestHeader, auth.pollDeviceLink.output),
+      getSession: (request, context) =>
+        this.answer("getSession", request, context.requestHeader, auth.getSession.output),
+      beginFreshSignIn: (request, context) =>
+        this.answer(
+          "beginFreshSignIn",
+          request,
+          context.requestHeader,
+          auth.beginFreshSignIn.output,
+        ),
+      pollFreshSignIn: (request, context) =>
+        this.answer("pollFreshSignIn", request, context.requestHeader, auth.pollFreshSignIn.output),
+      beginHostConfirm: (request, context) =>
+        this.answer(
+          "beginHostConfirm",
+          request,
+          context.requestHeader,
+          auth.beginHostConfirm.output,
+        ),
+      getAcceptedState: (request, context) =>
+        this.answer(
+          "getAcceptedState",
+          request,
+          context.requestHeader,
+          auth.getAcceptedState.output,
+        ),
+      acceptOwners: (request, context) =>
+        this.answer("acceptOwners", request, context.requestHeader, auth.acceptOwners.output),
     });
     const intake = IntakeService.method;
     router.service(IntakeService, {

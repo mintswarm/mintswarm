@@ -2,9 +2,10 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { ErrorInfoSchema } from "@gen/google/rpc/error_details_pb";
 import { ActionRefusalSchema } from "@gen/mintswarm/auth/v1/availability_pb";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { codeName } from "../src/errors.js";
-import { actionRefused, FakeObserve } from "./fake-observe.js";
-import { startSession, temporaryRoot, type Session } from "./harness.js";
+import { codeName, isConfirmRefusal } from "../src/errors.js";
+import { createClients, SignIn } from "../src/plane.js";
+import { actionRefused, confirmRefused, FakeObserve } from "./fake-observe.js";
+import { fileStore, startSession, temporaryRoot, warnLine, type Session } from "./harness.js";
 
 describe("codeName", () => {
   it.each([
@@ -90,5 +91,63 @@ describe("the refusal line", { timeout: 30_000 }, () => {
       isError: true,
       text: "FAILED_PRECONDITION: ACTION_REFUSED: not now",
     });
+  });
+});
+
+describe("isConfirmRefusal", { timeout: 30_000 }, () => {
+  const fake = new FakeObserve();
+
+  /** What `AcceptOwners` throws on the client side when the fake answers `error`. */
+  async function received(error: ConnectError): Promise<unknown> {
+    fake.queue("acceptOwners", { error });
+    const signIn = new SignIn({
+      store: fileStore(temporaryRoot()),
+      origin: fake.url.origin,
+      warn: warnLine,
+    });
+    try {
+      await createClients(fake.url, signIn).auth.acceptOwners({});
+    } catch (thrown) {
+      return thrown;
+    }
+    throw new Error("the call did not fail");
+  }
+
+  beforeAll(async () => {
+    await fake.start();
+  });
+
+  afterAll(async () => {
+    await fake.close();
+  });
+
+  beforeEach(() => {
+    fake.reset();
+  });
+
+  it("is true for the plane's confirm refusal", async () => {
+    expect(isConfirmRefusal(await received(confirmRefused("the window is closed")))).toBe(true);
+  });
+
+  it("is false for a refusal without the state metadata", async () => {
+    expect(isConfirmRefusal(await received(actionRefused("", "not allowed")))).toBe(false);
+  });
+
+  it("is false for the confirm details under another code", async () => {
+    const error = new ConnectError("the window is closed", Code.FailedPrecondition, undefined, [
+      {
+        desc: ErrorInfoSchema,
+        value: {
+          reason: "ACTION_REFUSED",
+          domain: "mintswarm.dev",
+          metadata: { state: "confirm" },
+        },
+      },
+    ]);
+    expect(isConfirmRefusal(await received(error))).toBe(false);
+  });
+
+  it("is false for an error the plane did not send", () => {
+    expect(isConfirmRefusal(confirmRefused("the window is closed"))).toBe(false);
   });
 });
