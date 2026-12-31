@@ -1,11 +1,14 @@
 //! The routine counters (#2602): the plane's polls by source and result, and the latency of its
 //! GitHub requests in a fixed-bucket histogram by operation class and outcome. Every label value
-//! is one of a fixed enum's names, and neither series has a project label.
+//! is one of a fixed enum's names, and neither series has a project label. Inside the item-less
+//! scope the observer also counts each rate-limited request in [`super::OPERATIONAL`], under its
+//! resource.
 
 use std::sync::Arc;
 
-use mintswarm_github::observe::{Observed, RequestObserver};
+use mintswarm_github::observe::{Observed, Outcome, RequestObserver};
 
+use super::operational::{Operational, OperationalClass, itemless_source};
 use super::{Counter, Histogram, Labels, Totals};
 
 /// The latency of each GitHub request attempt, in seconds, labelled `operation` and `outcome`.
@@ -72,7 +75,9 @@ impl PollResult {
 }
 
 /// The request observer over an instance's totals: each attempt is one observation of
-/// [`REQUEST_DURATION`].
+/// [`REQUEST_DURATION`], and a rate-limited attempt with its resource, made inside the item-less
+/// scope ([`super::itemless`]), also counts one `rate_limited` in [`super::OPERATIONAL`] under
+/// that resource and the scope's source.
 #[derive(Clone, Debug)]
 pub struct TotalsObserver(Arc<Totals>);
 
@@ -93,6 +98,13 @@ impl RequestObserver for TotalsObserver {
             ]),
             observed.elapsed.as_secs_f64(),
         );
+        if observed.outcome == Outcome::RateLimited
+            && let Some(resource) = observed.resource
+            && let Some(source) = itemless_source()
+        {
+            Operational::new(Arc::clone(&self.0))
+                .rate_limited(source, OperationalClass::of_resource(resource));
+        }
     }
 }
 
@@ -113,5 +125,10 @@ impl Polls {
             Labels::new([("source", source.as_str()), ("result", result.as_str())]),
             1,
         );
+    }
+
+    /// The item-less counts' recorder over the same totals.
+    pub fn operational(&self) -> Operational {
+        Operational::new(Arc::clone(&self.0))
     }
 }
