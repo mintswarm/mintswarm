@@ -8,6 +8,9 @@
 //!   first use and keeps it. The metadata's `issuer` must equal the configured one byte for byte,
 //!   and every endpoint it names must be `https`, or `http` on a loopback host; otherwise the
 //!   login is [`AuthError::Misconfigured`], naming the metadata key and `providers.<id>.issuer`.
+//! - **A fresh sign-in.** With `fresh`, [`Issuer::authorise_url`] and [`Issuer::start_device`]
+//!   also send `prompt=login` and `max_age=0`, so the issuer authenticates the person again and
+//!   states when in the ID token's `auth_time`; a login sends neither.
 //! - **The JWKS.** Kept after its first read, and read again once when an ID token names a key
 //!   it does not hold. A key of a kind the plane cannot verify with, or one for encryption only,
 //!   is left out.
@@ -43,6 +46,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_MAX_BODY: usize = 256 * 1024;
 /// The leeway on `exp` and `nbf`.
 pub const LEEWAY: Duration = Duration::from_secs(60);
+/// What a fresh sign-in adds to the authorise request and the device authorisation request: the
+/// person signs in again, and the ID token states when in `auth_time` (OpenID Connect Core 1.0,
+/// section 3.1.2.1).
+const FRESH_PARAMETERS: [(&str, &str); 2] = [("prompt", "login"), ("max_age", "0")];
 /// What a `slow_down` adds to the interval (RFC 8628, section 3.5).
 const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
 /// The interval of a device grant that names none (RFC 8628, section 3.2).
@@ -383,7 +390,7 @@ impl Issuer {
     }
 
     /// The authorise URL of a code flow returning to `redirect_uri`, with `state`, `nonce` and
-    /// the S256 PKCE `challenge`.
+    /// the S256 PKCE `challenge`; with `fresh`, also `prompt=login` and `max_age=0`.
     ///
     /// # Errors
     ///
@@ -395,6 +402,7 @@ impl Issuer {
         state: &str,
         nonce: &str,
         challenge: &str,
+        fresh: bool,
     ) -> Result<String, AuthError> {
         let metadata = self.metadata().await?;
         let mut url = Url::parse(&metadata.authorization_endpoint).map_err(|_| {
@@ -412,6 +420,10 @@ impl Issuer {
             .append_pair("nonce", nonce)
             .append_pair("code_challenge", challenge)
             .append_pair("code_challenge_method", "S256");
+        if fresh {
+            url.query_pairs_mut()
+                .extend_pairs(FRESH_PARAMETERS.iter().copied());
+        }
         Ok(url.into())
     }
 
@@ -482,14 +494,15 @@ impl Issuer {
         }
     }
 
-    /// Starts the device grant at the metadata's `device_authorization_endpoint`.
+    /// Starts the device grant at the metadata's `device_authorization_endpoint`; with `fresh`,
+    /// the form also carries `prompt=login` and `max_age=0`.
     ///
     /// # Errors
     ///
     /// [`AuthError::Misconfigured`] when the issuer offers no device grant or refuses the
     /// plane's client, and [`AuthError::Unavailable`] when it cannot be reached or its answer
     /// lacks a field.
-    pub async fn start_device(&self) -> Result<DeviceGrant, AuthError> {
+    pub async fn start_device(&self, fresh: bool) -> Result<DeviceGrant, AuthError> {
         let metadata = self.metadata().await?;
         let Some(endpoint) = &metadata.device_authorization_endpoint else {
             return Err(AuthError::Misconfigured(format!(
@@ -498,7 +511,11 @@ impl Issuer {
             )));
         };
         let scope = self.scope();
-        let (form, basic) = self.authenticated(&metadata, vec![("scope", scope.as_str())]);
+        let mut form = vec![("scope", scope.as_str())];
+        if fresh {
+            form.extend(FRESH_PARAMETERS.iter().copied());
+        }
+        let (form, basic) = self.authenticated(&metadata, form);
         let answer = match self.http.post(endpoint, &form, basic.as_deref()).await {
             Ok(answer) => answer,
             Err(Fetch::Status(_, answer)) => return Err(self.token_refused(&answer)),

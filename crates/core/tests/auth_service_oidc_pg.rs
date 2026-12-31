@@ -4,9 +4,14 @@
 //! `<iss>#<sub>` from both flows, an ID token with a wrong nonce, issuer or audience refused with
 //! nothing written, the claim rule refusing and admitting on the loopback, device and web flows,
 //! the loopback `BeginLogin` and the oidc start route sweeping expired pre-sessions, the start
-//! route taking only the login purpose, an oidc session having no GitHub link until Link
-//! GitHub, and the fresh sign-in of an oidc session: `UNIMPLEMENTED` through its own provider,
-//! `INVALID_ARGUMENT` through github without a link, the window opened through the github
+//! route taking the login and fresh_sign_in purposes and refusing the others, an oidc session
+//! having no GitHub link until Link GitHub, and the fresh sign-in of an oidc session. Through its
+//! own provider, by the device grant, the loopback redirect and the start route, it asks for
+//! `prompt=login` and `max_age=0`, refuses a missing, early or far-future `auth_time`, another
+//! subject and a claim-rule miss with the window closed and the session live, refuses a session
+//! ended meanwhile and a crossed flow, and opens the window at `auth_time` as
+//! `oidc_fresh_sign_in`, which holds `accept_owners` but never `branch_protection`. Through
+//! github it is `INVALID_ARGUMENT` without a link, the window opened through the github
 //! provider of an active link, and `FAILED_PRECONDITION` for a link deleted, broken or revoked
 //! meanwhile, creating and repairing no link, the link and the github fresh sign-in still going
 //! through the server config's github provider beside a github provider of the installation
@@ -24,14 +29,19 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{
     ClaimRule, GitHubAdmission, InstallationSettings, OidcSettings, ProviderKind, ProviderSettings,
 };
+use mintswarm_core::admin_check::{self, AdminAnswer, AdminFacts, Via};
+use mintswarm_core::admin_window::{self, WindowStep};
 use mintswarm_core::auth_service::repo_roles::{
     RepoRoleCache, RoleRead, RoleReadError, RoleReader,
 };
-use mintswarm_core::auth_service::web::{CallbackRequest, StartRequest, WebSignIn};
+use mintswarm_core::auth_service::web::{
+    CallbackOutcome, CallbackRequest, StartRequest, WebSignIn,
+};
 use mintswarm_core::auth_service::{
     AuthServiceImpl, ClientSecret, Clock, GitHubLinks, GitHubLogin, IssuerHttp, OidcLogin,
 };
 use mintswarm_core::auth_store::{pre_sessions, sessions};
+use mintswarm_core::availability::Facts;
 use mintswarm_core::ext::{PgSecretStore, PgTx};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::oidc_issuer::{
@@ -39,9 +49,11 @@ use mintswarm_core::testing::oidc_issuer::{
 };
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_domain::auth::{
-    DEFAULT_ADMIN_WINDOW, PreSession, PreSessionPurpose, SecretRef, SessionLimits, TokenHash,
+    AdminScope, DEFAULT_ADMIN_WINDOW, PreSession, PreSessionPurpose, SecretRef, SessionLimits,
+    TokenHash,
 };
-use mintswarm_domain::ids::{GitHubUserId, ProviderId, RevId};
+use mintswarm_domain::hosting::GitHost;
+use mintswarm_domain::ids::{GitHubUserId, ProjectId, ProviderId, RevId};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::test_fixtures::user_token;
@@ -55,10 +67,11 @@ use mintswarm_proto::auth::v1::poll_device_link_response::Result as LinkPoll;
 use mintswarm_proto::auth::v1::poll_device_login_response::Result as LoginPoll;
 use mintswarm_proto::auth::v1::poll_fresh_sign_in_response::Result as FreshPoll;
 use mintswarm_proto::auth::v1::{
-    BeginFreshSignInRequest, BeginFreshSignInResponse, BeginLinkRequest, BeginLoginRequest,
-    ClientKind, CompleteFreshSignInRequest, CompleteLoginRequest, GetLinkRequest, LinkState,
-    ListProvidersRequest, LoopbackRedirect, PollDeviceLinkRequest, PollDeviceLoginRequest,
-    PollFreshSignInRequest, ProviderKind as WireKind, Session as FreshSession, SessionGrant,
+    ActionKind, BeginFreshSignInRequest, BeginFreshSignInResponse, BeginLinkRequest,
+    BeginLoginRequest, ClientKind, CompleteFreshSignInRequest, CompleteLoginRequest,
+    GetLinkRequest, LinkState, ListProvidersRequest, LoopbackRedirect, PollDeviceLinkRequest,
+    PollDeviceLoginRequest, PollFreshSignInRequest, ProviderKind as WireKind,
+    Session as FreshSession, SessionGrant,
 };
 use mintswarm_proto::common::v1::Secret;
 use serde_json::json;
@@ -850,25 +863,57 @@ async fn any_listed_claim_admits() {
         })
         .await
         .expect("the web sign-in is admitted");
-    assert_eq!(signed.location, format!("{ORIGIN}/jobs"));
+    match signed {
+        CallbackOutcome::SignedIn(signed) => assert_eq!(signed.location, format!("{ORIGIN}/jobs")),
+        other => panic!("a login signs in, not {other:?}"),
+    }
 }
 
 #[tokio::test]
-async fn start_oidc_refuses_link_and_fresh_sign_in() {
-    let world = setup(false, false).await;
+async fn start_oidc_purposes_and_their_refusals() {
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    let unused = world.unused_pre_sessions().await;
     let web = world.web();
-    for purpose in ["link", "fresh_sign_in", "device_fallback"] {
+    for purpose in ["link", "device_fallback"] {
         let refused = web
             .start_oidc(StartRequest {
                 provider: Some(SSO),
                 purpose: Some(purpose),
+                session: Some(&token),
                 ..StartRequest::default()
             })
             .await
-            .expect_err("only login starts");
+            .expect_err("only login and fresh_sign_in start");
         assert_eq!(refused.code, Code::InvalidArgument);
         assert_eq!(refused.reason, "PURPOSE_INVALID");
     }
+    let refused = web
+        .start_oidc(StartRequest {
+            provider: Some(SSO),
+            purpose: Some("fresh_sign_in"),
+            ..StartRequest::default()
+        })
+        .await
+        .expect_err("a fresh sign-in needs a session");
+    assert_eq!(
+        (refused.code, refused.reason),
+        (Code::Unauthenticated, "SESSION_REQUIRED")
+    );
+    let refused = web
+        .start_oidc(StartRequest {
+            provider: Some("other"),
+            purpose: Some("fresh_sign_in"),
+            session: Some(&token),
+            ..StartRequest::default()
+        })
+        .await
+        .expect_err("another oidc provider is not the session's own");
+    assert_eq!(
+        (refused.code, refused.reason),
+        (Code::InvalidArgument, "PROVIDER_INVALID")
+    );
+    assert_eq!(world.unused_pre_sessions().await, unused);
     let refused = web
         .start_oidc(StartRequest {
             provider: Some("unknown"),
@@ -904,7 +949,7 @@ async fn start_oidc_refuses_link_and_fresh_sign_in() {
         .await
         .expect_err("an insecure origin is refused");
     assert_eq!(refused.reason, "INSECURE_PUBLIC_ORIGIN");
-    assert_eq!(world.count("pre_sessions").await, 0);
+    assert_eq!(world.unused_pre_sessions().await, unused);
 }
 
 #[tokio::test]
@@ -1113,16 +1158,27 @@ impl World {
         assert!(matches!(linked, Some(LinkPoll::Link(_))), "{linked:?}");
     }
 
-    /// `BeginFreshSignIn` of the session `token` through `provider`.
+    /// `BeginFreshSignIn` of the session `token` through `provider`, with no listener.
     async fn begin_fresh(
         &self,
         token: &str,
         provider: &str,
     ) -> Result<BeginFreshSignInResponse, Status> {
+        self.begin_fresh_to(token, provider, "").await
+    }
+
+    /// `BeginFreshSignIn` of the session `token` through `provider`, naming `listener`.
+    async fn begin_fresh_to(
+        &self,
+        token: &str,
+        provider: &str,
+        listener: &str,
+    ) -> Result<BeginFreshSignInResponse, Status> {
         self.service
             .begin_fresh_sign_in(with_bearer(
                 BeginFreshSignInRequest {
                     provider: provider.to_owned(),
+                    loopback_redirect_uri: listener.to_owned(),
                 },
                 token,
             ))
@@ -1233,27 +1289,554 @@ impl World {
 /// A closed window: every column NULL.
 const CLOSED: (Option<SystemTime>, Option<String>, Option<String>) = (None, None, None);
 
-#[tokio::test]
-async fn an_oidc_sessions_own_provider_fresh_sign_in_is_unimplemented() {
-    let world = setup(false, true).await;
-    let (token, _) = oidc_session(&world).await;
-    let pre_sessions = world.count("pre_sessions").await;
-    assert_code(world.begin_fresh(&token, SSO).await, Code::Unimplemented);
-    assert_code(
-        world
-            .service
+/// An engineer of `sub` whose ID token states `auth_time`, when given.
+fn fresh_engineer(sub: &str, auth_time: Option<u64>) -> TokenSpec {
+    let mut spec = engineer(sub);
+    if let Some(auth_time) = auth_time {
+        spec.claims.insert("auth_time".to_owned(), json!(auth_time));
+    }
+    spec
+}
+
+/// `at` in whole seconds since the Unix epoch.
+fn secs(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// `prompt` and `max_age` of a recorded request.
+fn fresh_parameters(
+    request: &std::collections::HashMap<String, String>,
+) -> (Option<&str>, Option<&str>) {
+    (
+        request.get("prompt").map(String::as_str),
+        request.get("max_age").map(String::as_str),
+    )
+}
+
+/// What a fresh sign-in asks the issuer for: a new login, stating `auth_time`.
+const FRESH: (Option<&str>, Option<&str>) = (Some("login"), Some("0"));
+
+/// The ID token of a fresh sign-in, given the second its flow began in.
+type SpecAt = fn(u64) -> TokenSpec;
+
+/// An oidc session of `u-1` at the `sso` provider by the device grant, in a world whose issuer
+/// offers it: its token and identity.
+async fn oidc_device_session(world: &World) -> (String, String) {
+    let grant = world
+        .device_login(engineer("u-1"))
+        .await
+        .expect("the oidc device login opens a session");
+    let token = session_token(&grant);
+    let identity = world.identity_of(&token).await;
+    (token, identity)
+}
+
+impl World {
+    /// The identity of the session `token`.
+    async fn identity_of(&self, token: &str) -> String {
+        self.admin
+            .query_one(
+                "SELECT identity FROM mintswarm.sessions WHERE token_hash = $1",
+                &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+            )
+            .await
+            .expect("the session is stored")
+            .get(0)
+    }
+
+    /// Whether the session `token` is revoked.
+    async fn revoked(&self, token: &str) -> bool {
+        self.admin
+            .query_one(
+                "SELECT revoked_at IS NOT NULL FROM mintswarm.sessions WHERE token_hash = $1",
+                &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+            )
+            .await
+            .expect("the session is stored")
+            .get(0)
+    }
+
+    /// Revokes the session `token`.
+    async fn revoke(&self, token: &str) {
+        self.admin
+            .execute(
+                "UPDATE mintswarm.sessions SET revoked_at = now() WHERE token_hash = $1",
+                &[&TokenHash::of(token.as_bytes()).0.as_slice()],
+            )
+            .await
+            .expect("the session is revoked");
+    }
+
+    /// `CompleteFreshSignIn` of the session `token` through `sso` with `code` and `state`.
+    async fn complete_fresh(
+        &self,
+        token: &str,
+        code: &str,
+        state: &str,
+    ) -> Result<FreshSession, Status> {
+        self.service
             .complete_fresh_sign_in(with_bearer(
                 CompleteFreshSignInRequest {
                     provider: SSO.to_owned(),
-                    redirect: None,
+                    redirect: Some(LoopbackRedirect {
+                        code: Some(Secret {
+                            value: code.to_owned(),
+                        }),
+                        state: state.to_owned(),
+                    }),
                 },
-                &token,
+                token,
             ))
-            .await,
-        Code::Unimplemented,
+            .await
+            .map(|response| response.into_inner().session.expect("a session"))
+    }
+
+    /// Begins a loopback fresh sign-in of the session `token` through `sso` and signs in at the
+    /// issuer, which issues `spec` of the second the flow began in: the code and state.
+    async fn browse_oidc_fresh(&self, token: &str, spec: SpecAt) -> (String, String) {
+        let began = secs(self.clock.now());
+        let url = match self.begin_fresh_to(token, SSO, LISTENER).await {
+            Ok(BeginFreshSignInResponse {
+                start: Some(FreshStart::Redirect(redirect)),
+            }) => redirect.url,
+            other => panic!("expected a redirect, got {other:?}"),
+        };
+        self.issuer.set_token(spec(began));
+        let (code, state, back) = Self::browse(&url).await;
+        assert_eq!(back, LISTENER, "the issuer returns to the listener");
+        (code, state)
+    }
+
+    /// A loopback fresh sign-in of the session `token` through `sso`, its ID token `spec`.
+    async fn oidc_loopback_fresh(&self, token: &str, spec: SpecAt) -> Result<FreshSession, Status> {
+        let (code, state) = self.browse_oidc_fresh(token, spec).await;
+        self.complete_fresh(token, &code, &state).await
+    }
+
+    /// Begins a device fresh sign-in of the session `token` through `sso`: its handle and the
+    /// second it began in.
+    async fn begin_oidc_device_fresh(&self, token: &str) -> (String, u64) {
+        let began = secs(self.clock.now());
+        match self.begin_fresh(token, SSO).await {
+            Ok(BeginFreshSignInResponse {
+                start: Some(FreshStart::Device(challenge)),
+            }) => (challenge.handle.expect("a handle").value, began),
+            other => panic!("expected a device challenge, got {other:?}"),
+        }
+    }
+
+    /// A device fresh sign-in of the session `token` through `sso`, its ID token `spec`:
+    /// pending, then granted.
+    async fn oidc_device_fresh(&self, token: &str, spec: SpecAt) -> Result<FreshSession, Status> {
+        let (handle, began) = self.begin_oidc_device_fresh(token).await;
+        self.issuer.set_token(spec(began));
+        self.clock.advance(INTERVAL);
+        let pending = self
+            .service
+            .poll_fresh_sign_in(with_bearer(
+                PollFreshSignInRequest {
+                    handle: Some(Secret {
+                        value: handle.clone(),
+                    }),
+                },
+                token,
+            ))
+            .await?
+            .into_inner()
+            .result;
+        assert!(
+            matches!(pending, Some(FreshPoll::Pending(_))),
+            "{pending:?}"
+        );
+        self.issuer.approve_devices();
+        self.clock.advance(INTERVAL);
+        let polled = self.poll_fresh(token, &handle).await;
+        if polled.is_err() {
+            assert!(
+                !self.flow_left(&handle).await,
+                "a refused flow is forgotten"
+            );
+        }
+        polled
+    }
+
+    /// The window rules on the session `token`'s window at the clock's time: whether the
+    /// confirm hook confirms `branch_protection`, what the window step answers for it, and the
+    /// admin check's answer for `accept_owners` to a bootstrap operator under the fallback.
+    async fn window_rules(&self, token: &str) -> (bool, WindowStep, AdminAnswer) {
+        let tx = PgTx::begin(&self.pool).await.expect("a transaction begins");
+        let session = sessions::find_by_token_hash(&tx, &TokenHash::of(token.as_bytes()))
+            .await
+            .expect("the session reads")
+            .expect("the session is stored");
+        let now = self.clock.now();
+        let mut facts = Facts::new(true, session.client_kind.clone(), true, GitHost::default());
+        facts.admin_window = session.admin_window();
+        facts.admin_window_length = DEFAULT_ADMIN_WINDOW;
+        facts.now = now;
+        let hook = admin_window::confirm_hook()(&facts, ActionKind::BranchProtection);
+        let step = admin_window::perform(
+            &tx,
+            &session.id,
+            &admin_window::purpose(ActionKind::BranchProtection),
+            AdminScope::GitHub,
+            DEFAULT_ADMIN_WINDOW,
+            now,
+        )
+        .await
+        .expect("the window step runs");
+        let project = ProjectId("widgets".to_owned());
+        let answer = admin_check::decide(
+            &AdminFacts {
+                session: &session,
+                window_length: DEFAULT_ADMIN_WINDOW,
+                now,
+                act_as_user: true,
+                action_project: Some(project.clone()),
+                config_project: Some(project),
+                config_owners: Vec::new(),
+                project_owners: Vec::new(),
+                link: None,
+                bootstrap_operator: true,
+            },
+            ActionKind::AcceptOwners,
+            Via::PlaneRecord,
+        );
+        // Nothing the step wrote is kept.
+        let _ = tx.rollback().await;
+        (hook, step, answer)
+    }
+}
+
+/// The opened window of `auth_time`: every purpose, opened by `oidc_fresh_sign_in`.
+fn oidc_window(auth_time: u64) -> (Option<SystemTime>, Option<String>, Option<String>) {
+    (
+        Some(at(auth_time)),
+        Some("oidc_fresh_sign_in".to_owned()),
+        None,
+    )
+}
+
+/// The ID tokens a fresh sign-in refuses for `u-1`, given the second its flow began in: an
+/// early, a missing and a far-future `auth_time`, another subject, and a claim-rule miss.
+const REFUSED: [(&str, SpecAt); 5] = [
+    ("an early auth_time", |began| {
+        fresh_engineer("u-1", Some(began - 1))
+    }),
+    ("no auth_time", |_| fresh_engineer("u-1", None)),
+    ("a far-future auth_time", |began| {
+        fresh_engineer("u-1", Some(began + 3_600))
+    }),
+    ("another subject", |began| {
+        fresh_engineer("u-2", Some(began))
+    }),
+    ("a claim-rule miss", |began| {
+        TokenSpec::of("u-1", json!({"groups": ["staff"], "auth_time": began}))
+    }),
+];
+
+#[tokio::test]
+async fn an_oidc_loopback_fresh_sign_in_asks_for_a_new_login_and_opens_at_auth_time() {
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    let sessions = world.count("sessions").await;
+    let began = secs(world.clock.now());
+    let session = world
+        .oidc_loopback_fresh(&token, |began| fresh_engineer("u-1", Some(began)))
+        .await
+        .expect("an auth_time of the flow's second opens the window");
+    assert!(session.admin_window.expect("the window is shown").open);
+    assert_eq!(
+        fresh_parameters(world.issuer.authorise_requests().last().expect("a request")),
+        FRESH
     );
+    assert_eq!(world.window(&token).await, oidc_window(began));
+    assert_eq!(world.count("sessions").await, sessions, "no session opens");
+    world.clock.advance(Duration::from_secs(10));
+    let later = secs(world.clock.now()) + 5;
+    world
+        .oidc_loopback_fresh(&token, |began| fresh_engineer("u-1", Some(began + 5)))
+        .await
+        .expect("a later auth_time opens the window");
+    assert_eq!(world.window(&token).await, oidc_window(later));
+}
+
+#[tokio::test]
+async fn an_oidc_device_fresh_sign_in_asks_for_a_new_login_and_opens_at_auth_time() {
+    let world = setup(true, true).await;
+    let (token, _) = oidc_device_session(&world).await;
+    assert_eq!(
+        fresh_parameters(world.issuer.device_requests().last().expect("a request")),
+        (None, None),
+        "a login asks for no new login"
+    );
+    let began = secs(world.clock.now());
+    world
+        .oidc_device_fresh(&token, |began| fresh_engineer("u-1", Some(began)))
+        .await
+        .expect("an auth_time of the flow's second opens the window");
+    assert_eq!(
+        fresh_parameters(world.issuer.device_requests().last().expect("a request")),
+        FRESH
+    );
+    assert_eq!(world.window(&token).await, oidc_window(began));
+    let later = secs(world.clock.now()) + 7;
+    world
+        .oidc_device_fresh(&token, |began| fresh_engineer("u-1", Some(began + 7)))
+        .await
+        .expect("a later auth_time opens the window");
+    assert_eq!(world.window(&token).await, oidc_window(later));
+}
+
+#[tokio::test]
+async fn an_oidc_loopback_fresh_sign_in_refuses_what_shows_no_new_login_of_the_subject() {
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    for (case, spec) in REFUSED {
+        assert_code(
+            world.oidc_loopback_fresh(&token, spec).await,
+            Code::PermissionDenied,
+        );
+        assert_eq!(world.window(&token).await, CLOSED, "{case}");
+        assert!(
+            !world.revoked(&token).await,
+            "{case}: the session stays live"
+        );
+    }
+    assert_eq!(world.unused_pre_sessions().await, 0, "each flow is spent");
+}
+
+#[tokio::test]
+async fn an_oidc_device_fresh_sign_in_refuses_what_shows_no_new_login_of_the_subject() {
+    let world = setup(true, true).await;
+    let (token, _) = oidc_device_session(&world).await;
+    for (case, spec) in REFUSED {
+        assert_code(
+            world.oidc_device_fresh(&token, spec).await,
+            Code::PermissionDenied,
+        );
+        assert_eq!(world.window(&token).await, CLOSED, "{case}");
+        assert!(
+            !world.revoked(&token).await,
+            "{case}: the session stays live"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_oidc_fresh_sign_in_of_a_session_ended_meanwhile_is_refused() {
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    let (code, state) = world
+        .browse_oidc_fresh(&token, |began| fresh_engineer("u-1", Some(began)))
+        .await;
+    world.revoke(&token).await;
+    assert_code(
+        world.complete_fresh(&token, &code, &state).await,
+        Code::Unauthenticated,
+    );
+    assert_eq!(world.window(&token).await, CLOSED);
+    let world = setup(true, true).await;
+    let (token, _) = oidc_device_session(&world).await;
+    let (handle, began) = world.begin_oidc_device_fresh(&token).await;
+    world.issuer.set_token(fresh_engineer("u-1", Some(began)));
+    world.issuer.approve_devices();
+    world.revoke(&token).await;
+    world.clock.advance(INTERVAL);
+    assert_code(
+        world.poll_fresh(&token, &handle).await,
+        Code::Unauthenticated,
+    );
+    assert_eq!(world.window(&token).await, CLOSED);
+}
+
+#[tokio::test]
+async fn an_oidc_fresh_sign_in_without_a_device_grant_needs_a_loopback_listener() {
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    let pre_sessions = world.count("pre_sessions").await;
+    for listener in ["", "http://localhost:49152/callback"] {
+        assert_code(
+            world.begin_fresh_to(&token, SSO, listener).await,
+            Code::InvalidArgument,
+        );
+    }
     assert_eq!(world.count("pre_sessions").await, pre_sessions);
     assert_eq!(world.window(&token).await, CLOSED);
+}
+
+#[tokio::test]
+async fn an_oidc_fresh_sign_in_and_a_login_never_complete_each_other() {
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    // A login's pre-session at CompleteFreshSignIn: refused, and left for its login.
+    world
+        .issuer
+        .set_token(fresh_engineer("u-1", Some(secs(world.clock.now()))));
+    let url = world.begin_redirect(SSO).await;
+    let (code, state, _) = World::browse(&url).await;
+    assert_code(
+        world.complete_fresh(&token, &code, &state).await,
+        Code::PermissionDenied,
+    );
+    assert_eq!(world.window(&token).await, CLOSED);
+    world
+        .service
+        .complete_login(Request::new(complete_request(SSO, &code, &state)))
+        .await
+        .expect("the login's pre-session still completes its login");
+    // A fresh sign-in's pre-session at CompleteLogin: refused, and left for its fresh sign-in.
+    let (code, state) = world
+        .browse_oidc_fresh(&token, |began| fresh_engineer("u-1", Some(began)))
+        .await;
+    let sessions = world.count("sessions").await;
+    assert_code(
+        world
+            .service
+            .complete_login(Request::new(complete_request(SSO, &code, &state)))
+            .await,
+        Code::Unauthenticated,
+    );
+    assert_eq!(world.count("sessions").await, sessions);
+    world
+        .complete_fresh(&token, &code, &state)
+        .await
+        .expect("the fresh sign-in's pre-session still completes it");
+    // A device fresh sign-in's handle at PollDeviceLogin.
+    let world = setup(true, true).await;
+    let (token, _) = oidc_device_session(&world).await;
+    let (handle, began) = world.begin_oidc_device_fresh(&token).await;
+    world.issuer.set_token(fresh_engineer("u-1", Some(began)));
+    world.issuer.approve_devices();
+    world.clock.advance(INTERVAL);
+    let sessions = world.count("sessions").await;
+    assert_code(
+        world
+            .service
+            .poll_device_login(Request::new(PollDeviceLoginRequest {
+                handle: Some(Secret {
+                    value: handle.clone(),
+                }),
+            }))
+            .await,
+        Code::NotFound,
+    );
+    assert_eq!(world.count("sessions").await, sessions);
+    world
+        .poll_fresh(&token, &handle)
+        .await
+        .expect("the handle still completes its fresh sign-in");
+}
+
+#[tokio::test]
+async fn an_oidc_fresh_sign_in_window_holds_accept_owners_but_not_branch_protection() {
+    for device_grant in [false, true] {
+        let world = setup(device_grant, true).await;
+        let token = if device_grant {
+            let (token, _) = oidc_device_session(&world).await;
+            world
+                .oidc_device_fresh(&token, |began| fresh_engineer("u-1", Some(began)))
+                .await
+                .expect("the window opens");
+            token
+        } else {
+            let (token, _) = oidc_session(&world).await;
+            world
+                .oidc_loopback_fresh(&token, |began| fresh_engineer("u-1", Some(began)))
+                .await
+                .expect("the window opens");
+            token
+        };
+        assert_eq!(
+            world.window_rules(&token).await,
+            (true, WindowStep::Confirm, AdminAnswer::Allowed),
+            "device grant {device_grant}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_oidc_fresh_sign_in_through_the_start_route_asks_for_a_new_login_and_opens_at_auth_time()
+{
+    let world = setup(false, true).await;
+    let (token, _) = oidc_session(&world).await;
+    let web = world.web();
+    let web = &web;
+    let start = || {
+        web.start_oidc(StartRequest {
+            provider: Some(SSO),
+            purpose: Some("fresh_sign_in"),
+            return_to: Some("/settings"),
+            session: Some(&token),
+        })
+    };
+    let complete = |pre_session: String, code: String, state: String| async move {
+        web.oidc_callback(CallbackRequest {
+            pre_session: Some(&pre_session),
+            state: Some(&state),
+            code: Some(&code),
+            error: None,
+        })
+        .await
+    };
+    // An early auth_time is refused.
+    let began = secs(world.clock.now());
+    let started = start().await.expect("the fresh sign-in starts");
+    assert_eq!(
+        (
+            query_value(&started.location, "prompt").as_deref(),
+            query_value(&started.location, "max_age").as_deref()
+        ),
+        FRESH
+    );
+    world
+        .issuer
+        .set_token(fresh_engineer("u-1", Some(began - 1)));
+    let (code, state, _) = World::browse(&started.location).await;
+    assert_eq!(
+        fresh_parameters(world.issuer.authorise_requests().last().expect("a request")),
+        FRESH
+    );
+    let refused = complete(started.pre_session.expose().to_owned(), code, state)
+        .await
+        .expect_err("an early auth_time is refused");
+    assert_eq!(
+        (refused.code, refused.reason),
+        (Code::PermissionDenied, "NOT_REAUTHENTICATED")
+    );
+    assert_eq!(world.window(&token).await, CLOSED);
+    assert!(!world.revoked(&token).await);
+    // An auth_time of the flow's second opens the window.
+    let began = secs(world.clock.now());
+    let started = start().await.expect("the fresh sign-in starts");
+    world.issuer.set_token(fresh_engineer("u-1", Some(began)));
+    let (code, state, _) = World::browse(&started.location).await;
+    let sessions = world.count("sessions").await;
+    match complete(started.pre_session.expose().to_owned(), code, state).await {
+        Ok(CallbackOutcome::WindowOpened { location }) => {
+            assert_eq!(location, format!("{ORIGIN}/settings"));
+        }
+        other => panic!("the window opens, not {other:?}"),
+    }
+    assert_eq!(world.window(&token).await, oidc_window(began));
+    assert_eq!(world.count("sessions").await, sessions, "no session opens");
+    assert_eq!(
+        world.window_rules(&token).await,
+        (true, WindowStep::Confirm, AdminAnswer::Allowed)
+    );
+    // A session ended before the callback is refused.
+    let started = start().await.expect("the fresh sign-in starts");
+    world.issuer.set_token(fresh_engineer("u-1", Some(began)));
+    let (code, state, _) = World::browse(&started.location).await;
+    world.revoke(&token).await;
+    let refused = complete(started.pre_session.expose().to_owned(), code, state)
+        .await
+        .expect_err("an ended session is refused");
+    assert_eq!(
+        (refused.code, refused.reason),
+        (Code::Unauthenticated, "SESSION_REQUIRED")
+    );
 }
 
 #[tokio::test]
@@ -1295,6 +1878,9 @@ async fn a_linked_oidc_sessions_github_fresh_sign_in_opens_its_window() {
     );
     assert_eq!(world.link_writes().await, (versions + 1, events + 1));
     assert_eq!(world.count("sessions").await, sessions);
+    let (hook, step, _) = world.window_rules(&token).await;
+    assert!(!hook, "the hook does not confirm branch_protection");
+    assert_eq!(step, WindowStep::Reset, "the window step holds it");
 }
 
 #[tokio::test]

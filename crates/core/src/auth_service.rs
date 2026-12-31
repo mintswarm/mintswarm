@@ -68,12 +68,17 @@
 //!   `auth_service/fresh_sign_in.rs`.
 //!   - `BeginFreshSignIn` refuses a non-interactive session with `PERMISSION_DENIED`, a
 //!     provider neither the session's own nor the github provider of its GitHub link with
-//!     `INVALID_ARGUMENT`, a linked session of another kind on a plane that serves no links or
-//!     whose link is not active with `FAILED_PRECONDITION`, and the session's own oidc provider
-//!     with `UNIMPLEMENTED`. It sweeps the used and expired pre-sessions, stores a pre-session of
-//!     purpose `fresh_sign_in` bound to the caller's session, keyed by the hash of a fresh
-//!     handle, and starts the device flow with that handle and the session's own client kind and
-//!     host, answering the `device` case with no description.
+//!     `INVALID_ARGUMENT`, and a linked session of another kind on a plane that serves no links
+//!     or whose link is not active with `FAILED_PRECONDITION`. Through a github provider, and
+//!     through the session's own oidc provider whose issuer offers the device grant, it sweeps
+//!     the used and expired pre-sessions, stores a pre-session of purpose `fresh_sign_in` bound
+//!     to the caller's session, keyed by the hash of a fresh handle, and starts the device flow
+//!     with that handle and the session's own client kind and host, answering the `device` case
+//!     with no description. Through an oidc provider whose issuer offers no device grant it
+//!     answers a `redirect` to the request's `loopback_redirect_uri`, `INVALID_ARGUMENT` when
+//!     that is missing or not `http://127.0.0.1:<port>/<path>`, its `fresh_sign_in` pre-session
+//!     keyed by the hash of `state`. Every oidc request asks the issuer for a new login
+//!     (`prompt=login`, `max_age=0`).
 //!   - `PollFreshSignIn` is `NOT_FOUND` for a handle without a live fresh sign-in pre-session of
 //!     the caller's session, before any GitHub call, and pending while GitHub is. Once GitHub
 //!     grants, the shared core checks the account and the admitting organisation, then in one
@@ -84,10 +89,17 @@
 //!     `PERMISSION_DENIED` for another GitHub account or a removal from the admitting
 //!     organisation, which ends the sessions it admitted, `FAILED_PRECONDITION` for a session of
 //!     another kind whose link is gone or not active, `UNAVAILABLE` when GitHub or the database
-//!     fails.
+//!     fails. Through the session's own oidc provider it polls the issuer's device grant, and
+//!     once it grants runs the OIDC core with the pre-session's creation time: the claim rule,
+//!     the session's own subject and `auth_time`, each refusal `PERMISSION_DENIED`, ending no
+//!     session, and the window opened at `auth_time` by `oidc_fresh_sign_in`; a refusal after
+//!     the grant deletes the device login and the pre-session.
 //!   - `CompleteFreshSignIn` is `FAILED_PRECONDITION` for a github provider: a GitHub fresh
-//!     sign-in completes by device flow or through the HTTP edge. The session's own oidc
-//!     provider is `UNIMPLEMENTED` on all three fresh sign-in RPCs.
+//!     sign-in completes by device flow or through the HTTP edge. Through the session's own
+//!     oidc provider it takes the loopback redirect's `code` and `state`, which must be those of
+//!     a live `fresh_sign_in` pre-session of that provider and the caller's session
+//!     (`PERMISSION_DENIED` otherwise, changing nothing), and runs the OIDC core as
+//!     `PollFreshSignIn` does.
 //!   - `BeginHostConfirm` refuses with `INVALID_ARGUMENT` a purpose that is not a plane
 //!     administration action ([`admin_window::is_plane_administration`]): unspecified, unknown,
 //!     or a GitHub action, which needs a fresh GitHub sign-in. It mints a code of 256 random
@@ -125,7 +137,7 @@
 //! `auth_service/github.rs`, the oidc login provider and its issuer client in
 //! `auth_service/oidc.rs` and `auth_service/oidc/issuer.rs`, the device-login bookkeeping both
 //! share in `auth_service/device.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
-//! and the broken-link transition in `auth_service/link_refresh.rs`, the GitHub fresh sign-in in
+//! and the broken-link transition in `auth_service/link_refresh.rs`, the GitHub and OIDC fresh sign-ins in
 //! `auth_service/fresh_sign_in.rs`, `GetAcceptedState` and `AcceptOwners` in
 //! `auth_service/accepted.rs` ([`AcceptedStates`]), the RepoRole cache in
 //! `auth_service/repo_roles.rs`, the membership hook, which ends the sessions an organisation
@@ -1183,47 +1195,43 @@ impl AuthService for AuthServiceImpl {
         request: Request<BeginFreshSignInRequest>,
     ) -> Result<Response<BeginFreshSignInResponse>, Status> {
         let caller = self.check.authenticate(request.metadata()).await?;
-        let provider = ProviderId(request.into_inner().provider);
-        let github = match self
+        let request = request.into_inner();
+        let provider = ProviderId(request.provider);
+        let fresh = self
             .fresh_provider(&caller, &provider)
             .await
-            .map_err(|refusal| refusal.status())?
-        {
-            FreshProvider::GitHub(github) => github,
-            FreshProvider::Oidc => return Err(fresh_sign_in::oidc_not_built()),
-        };
-        let now = (self.clock)();
-        let handle = mint_token(&self.random)
-            .map_err(|_| Status::internal("no random handle could be made"))?;
-        let pre_session = mintswarm_domain::auth::PreSession {
-            cookie_hash: TokenHash::of(handle.as_bytes()),
-            provider: github.id().clone(),
-            purpose: PreSessionPurpose::FreshSignIn,
-            state: None,
-            pkce_verifier: None,
-            nonce: None,
-            return_to: None,
-            session: Some(caller.session.id.clone()),
-            created_at: now,
-            used_at: None,
-            redirect_uri: None,
-        };
-        let tx = PgTx::begin(&self.pool)
-            .await
-            .map_err(|_| database_unavailable())?;
-        let stored = async {
-            pre_sessions::delete_expired(&tx, now).await?;
-            pre_sessions::insert(&tx, &pre_session).await
-        }
-        .await;
-        if let Err(error) = stored {
-            let _ = tx.rollback().await;
-            return Err(store_status(&error));
-        }
-        tx.commit().await.map_err(|_| database_unavailable())?;
-        // The device login is the calling session's own client kind and host.
+            .map_err(|refusal| refusal.status())?;
+        // A device login is the calling session's own client kind and host.
         let client_kind =
             ClientKind::from_str_name(&caller.session.client_kind.0).unwrap_or(ClientKind::Cli);
+        let github = match fresh {
+            FreshProvider::GitHub(github) => github,
+            FreshProvider::Oidc(oidc) => {
+                let metadata = oidc
+                    .issuer()
+                    .metadata()
+                    .await
+                    .map_err(|error| login_refused(&error))?;
+                let start = if metadata.device_authorization_endpoint.is_some() {
+                    let handle = self.fresh_pre_session(oidc.id(), &caller).await?;
+                    let challenge = oidc
+                        .begin_fresh_device(&handle, client_kind, caller.session.host.clone())
+                        .await
+                        .map_err(|error| login_refused(&error))?;
+                    begin_fresh_sign_in_response::Start::Device(challenge)
+                } else {
+                    let redirect = oidc
+                        .begin_fresh_loopback(&caller.session.id, &request.loopback_redirect_uri)
+                        .await
+                        .map_err(|error| login_refused(&error))?;
+                    begin_fresh_sign_in_response::Start::Redirect(redirect)
+                };
+                return Ok(Response::new(BeginFreshSignInResponse {
+                    start: Some(start),
+                }));
+            }
+        };
+        let handle = self.fresh_pre_session(github.id(), &caller).await?;
         let started = github
             .begin_link_device(&handle, client_kind, caller.session.host.clone())
             .await
@@ -1282,8 +1290,14 @@ impl AuthService for AuthServiceImpl {
         {
             return Err(device_not_found());
         }
-        let Some(ServedProvider::GitHub(github)) = self.providers.get(&device.provider) else {
-            return Err(device_not_found());
+        let github = match self.providers.get(&device.provider) {
+            Some(ServedProvider::GitHub(github)) => github,
+            Some(ServedProvider::Oidc(oidc)) => {
+                return self
+                    .poll_oidc_fresh(&oidc, &caller, &paired, &device, &handle)
+                    .await;
+            }
+            _ => return Err(device_not_found()),
         };
         let (tokens, handle_hash) = match github.poll_tokens(&device, &handle).await {
             Ok(DeviceTokens::Pending) => {
@@ -1336,18 +1350,44 @@ impl AuthService for AuthServiceImpl {
         request: Request<CompleteFreshSignInRequest>,
     ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
         let caller = self.check.authenticate(request.metadata()).await?;
-        let provider = ProviderId(request.into_inner().provider);
-        match self
+        let request = request.into_inner();
+        let provider = ProviderId(request.provider);
+        let oidc = match self
             .fresh_provider(&caller, &provider)
             .await
             .map_err(|refusal| refusal.status())?
         {
-            FreshProvider::GitHub(_) => Err(Status::failed_precondition(
-                "a GitHub fresh sign-in completes by device flow or through the HTTP edge, not \
-                 with a loopback redirect",
-            )),
-            FreshProvider::Oidc => Err(fresh_sign_in::oidc_not_built()),
-        }
+            FreshProvider::GitHub(_) => {
+                return Err(Status::failed_precondition(
+                    "a GitHub fresh sign-in completes by device flow or through the HTTP edge, \
+                     not with a loopback redirect",
+                ));
+            }
+            FreshProvider::Oidc(oidc) => oidc,
+        };
+        let redirect = request.redirect.unwrap_or_default();
+        let code = redirect
+            .code
+            .as_ref()
+            .map(|code| code.value.as_str())
+            .unwrap_or_default();
+        let (claims, created_at) = oidc
+            .take_fresh_loopback(&caller.session.id, code, &redirect.state)
+            .await
+            .map_err(|error| match error {
+                AuthError::WrongCredentials => {
+                    Status::permission_denied("the fresh sign-in's credentials are not valid")
+                }
+                other => login_refused(&other),
+            })?;
+        let session = self
+            .oidc_granted(&oidc, &caller.session.id, created_at, None, &claims)
+            .await
+            .map_err(|refusal| refusal.status())?;
+        let now = (self.clock)();
+        Ok(Response::new(CompleteFreshSignInResponse {
+            session: Some(proto_session(&session, true, self.admin_window, now)),
+        }))
     }
 
     async fn begin_host_confirm(
@@ -1522,6 +1562,104 @@ impl AuthServiceImpl {
             }
         }
         Err(links::link_changed())
+    }
+
+    /// Sweeps the used and expired pre-sessions and stores a pre-session of purpose
+    /// `fresh_sign_in` for `provider`, bound to `caller`'s session and keyed by the hash of a
+    /// fresh handle, which it gives.
+    async fn fresh_pre_session(
+        &self,
+        provider: &ProviderId,
+        caller: &Caller,
+    ) -> Result<String, Status> {
+        let now = (self.clock)();
+        let handle = mint_token(&self.random)
+            .map_err(|_| Status::internal("no random handle could be made"))?;
+        let pre_session = mintswarm_domain::auth::PreSession {
+            cookie_hash: TokenHash::of(handle.as_bytes()),
+            provider: provider.clone(),
+            purpose: PreSessionPurpose::FreshSignIn,
+            state: None,
+            pkce_verifier: None,
+            nonce: None,
+            return_to: None,
+            session: Some(caller.session.id.clone()),
+            created_at: now,
+            used_at: None,
+            redirect_uri: None,
+        };
+        let tx = PgTx::begin(&self.pool)
+            .await
+            .map_err(|_| database_unavailable())?;
+        let stored = async {
+            pre_sessions::delete_expired(&tx, now).await?;
+            pre_sessions::insert(&tx, &pre_session).await
+        }
+        .await;
+        if let Err(error) = stored {
+            let _ = tx.rollback().await;
+            return Err(store_status(&error));
+        }
+        tx.commit().await.map_err(|_| database_unavailable())?;
+        Ok(handle)
+    }
+
+    /// Polls the device fresh sign-in of `handle` through `caller`'s own `oidc` provider, its
+    /// pre-session `paired` and device login `device` already checked: pending while the
+    /// issuer is, and once it grants, the OIDC core with the pre-session's creation time. A
+    /// refusal after the grant deletes the device login and the pre-session.
+    async fn poll_oidc_fresh(
+        &self,
+        oidc: &OidcProvider,
+        caller: &Caller,
+        paired: &mintswarm_domain::auth::PreSession,
+        device: &device_logins::DeviceLogin,
+        handle: &str,
+    ) -> Result<Response<PollFreshSignInResponse>, Status> {
+        let hash = TokenHash::of(handle.as_bytes());
+        let (claims, handle_hash) = match oidc.poll_claims(device, handle).await {
+            Ok(oidc::OidcClaimsPoll::Pending) => {
+                return Ok(Response::new(PollFreshSignInResponse {
+                    result: Some(poll_fresh_sign_in_response::Result::Pending(
+                        DevicePending {},
+                    )),
+                }));
+            }
+            Ok(oidc::OidcClaimsPoll::Granted {
+                claims,
+                handle_hash,
+            }) => (claims, handle_hash),
+            Err(DevicePollError::NotFound) => return Err(device_not_found()),
+            Err(DevicePollError::Login(error)) => return Err(poll_refused(&error)),
+        };
+        let opened = self
+            .oidc_granted(
+                oidc,
+                &caller.session.id,
+                paired.created_at,
+                Some((&hash, &handle_hash)),
+                &claims,
+            )
+            .await;
+        match opened {
+            Ok(session) => {
+                let now = (self.clock)();
+                Ok(Response::new(PollFreshSignInResponse {
+                    result: Some(poll_fresh_sign_in_response::Result::Session(proto_session(
+                        &session,
+                        true,
+                        self.admin_window,
+                        now,
+                    ))),
+                }))
+            }
+            Err(refusal) => {
+                // The issuer has spent the device code, so the device login and its pre-session
+                // go whatever happened.
+                self.forget_link_flow(&hash, &handle_hash).await;
+                Err(refusal.status())
+            }
+        }
     }
 
     /// Deletes the device login of `handle_hash` and the pre-session of `hash`, as far as the

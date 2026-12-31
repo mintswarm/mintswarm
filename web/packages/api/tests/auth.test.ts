@@ -129,6 +129,12 @@ describe("createAuthClient", () => {
     expect(auth.startUrl("github", "/", "fresh_sign_in")).toBe(
       `${baseUrl}/auth/github/start?provider=github&return_to=%2F&purpose=fresh_sign_in`,
     );
+    expect(auth.oidcStartUrl("sso", "/items?x=1", "fresh_sign_in")).toBe(
+      `${baseUrl}/auth/oidc/start?provider=sso&return_to=%2Fitems%3Fx%3D1&purpose=fresh_sign_in`,
+    );
+    expect(auth.oidcStartUrl("sso", "/", "login")).toBe(
+      `${baseUrl}/auth/oidc/start?provider=sso&return_to=%2F&purpose=login`,
+    );
   });
 
   it("begins a host confirmation with a JSON POST to the API listener", async () => {

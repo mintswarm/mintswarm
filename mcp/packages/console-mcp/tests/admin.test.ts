@@ -7,7 +7,9 @@ import {
   BeginHostConfirmResponseSchema,
   BranchRuleKind,
   GetAcceptedStateResponseSchema,
+  GetLinkResponseSchema,
   GetSessionResponseSchema,
+  LinkState,
   ListProvidersResponseSchema,
   OwnershipChanges,
   ProviderKind,
@@ -19,6 +21,8 @@ import {
 } from "@gen/mintswarm/auth/v1/auth_pb";
 import { ActionKind, AvailabilityState } from "@gen/mintswarm/auth/v1/availability_pb";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { ConfirmPrompter } from "../src/confirm.js";
+import { createClients } from "../src/plane.js";
 import { confirmRefused, FakeObserve, type Answer } from "./fake-observe.js";
 import { startSession, temporaryRoot, type Session } from "./harness.js";
 
@@ -60,15 +64,25 @@ function sessionOf(id: string, provider: string, window: Window = { open: false 
   };
 }
 
-/** The plane's providers: `github` of kind github and `token` of kind token. */
+/** The plane's providers: `github` of kind github, `token` of kind token and `sso` of kind oidc. */
 const PROVIDERS: Answer = {
   value: create(ListProvidersResponseSchema, {
     providers: [
       { id: "github", displayName: "GitHub", kind: ProviderKind.GITHUB },
       { id: "token", displayName: "Token", kind: ProviderKind.TOKEN },
+      { id: "sso", displayName: "SSO", kind: ProviderKind.OIDC },
     ],
   }),
 };
+
+/** A `GetLink` answer of a link in `state`, or of no link when undefined. */
+function linkOf(state: LinkState | undefined): Answer {
+  return {
+    value: create(GetLinkResponseSchema, {
+      ...(state === undefined ? {} : { link: { state, login: "octocat", githubUserId: 583231n } }),
+    }),
+  };
+}
 
 /** A host confirmation's code, expiring at `expiresAtMs`. */
 function hostCode(code: string, expiresAtMs: number): Answer {
@@ -295,6 +309,18 @@ describe("the administration tools", { timeout: 30_000 }, () => {
       expect(fake.callsOf("beginHostConfirm")).toHaveLength(0);
     });
 
+    it("carries the fresh_sign_in prompt with the session's provider on an oidc session", async () => {
+      const on = await server();
+      fake.answers.set("getSession", sessionOf("session-1", "sso"));
+      fake.queue("getAcceptedState", acceptedState(defaultBranch(AvailabilityState.CONFIRM)));
+      const answer = await json(on, "accepted_state", { repository: REPOSITORY });
+      expect(confirms(answer)).toEqual([
+        { kind: "fresh_sign_in", tool: "fresh_sign_in", provider: "sso" },
+      ]);
+      expect(fake.callsOf("getLink")).toHaveLength(0);
+      expect(fake.callsOf("beginHostConfirm")).toHaveLength(0);
+    });
+
     it("carries one held host code and command on a token session over two reads", async () => {
       const on = await server();
       fake.answers.set("getSession", sessionOf("session-1", "token"));
@@ -432,6 +458,78 @@ describe("the administration tools", { timeout: 30_000 }, () => {
       expect(answer.branches[0]?.branch_name).toBe("master");
       expect(answer.branches[0]?.confirm.kind).toBe("unavailable");
       expect(answer.branches[0]?.confirm.error.startsWith("UNAVAILABLE: ")).toBe(true);
+    });
+  });
+
+  describe("the prompt for an endpoint admin row", () => {
+    /** The prompt for `BRANCH_PROTECTION` from a prompter over the fake. */
+    async function prompt(on: Session): Promise<unknown> {
+      const prompter = new ConfirmPrompter({
+        auth: createClients(fake.url, on.signIn).auth,
+        now: () => on.scheduler.time,
+      });
+      return prompter.prompt(ActionKind.BRANCH_PROTECTION);
+    }
+
+    it("is a github session's own fresh sign-in, with no GetLink", async () => {
+      const on = await server();
+      fake.answers.set("getSession", sessionOf("session-1", "github"));
+      expect(await prompt(on)).toEqual({
+        kind: "fresh_sign_in",
+        tool: "fresh_sign_in",
+        provider: "github",
+      });
+      expect(fake.callsOf("getLink")).toHaveLength(0);
+    });
+
+    it.each(["sso", "token"])(
+      "is the GitHub fresh sign-in on a linked %s session, after one GetLink",
+      async (provider) => {
+        const on = await server();
+        fake.answers.set("getSession", sessionOf("session-1", provider));
+        fake.queue("getLink", linkOf(LinkState.ACTIVE));
+        expect(await prompt(on)).toEqual({
+          kind: "fresh_sign_in",
+          tool: "fresh_sign_in",
+          provider: "github",
+        });
+        expect(fake.callsOf("getLink")).toHaveLength(1);
+        expect(fake.callsOf("beginHostConfirm")).toHaveLength(0);
+      },
+    );
+
+    it.each([
+      ["sso", undefined],
+      ["sso", LinkState.REFRESH_FAILED],
+      ["token", LinkState.REVOKED],
+    ])(
+      "is unavailable naming the link tool on a %s session with link %s",
+      async (provider, state) => {
+        const on = await server();
+        fake.answers.set("getSession", sessionOf("session-1", provider));
+        fake.queue("getLink", linkOf(state));
+        const answered = (await prompt(on)) as { kind: string; error: string };
+        expect(answered.kind).toBe("unavailable");
+        expect(answered.error).toContain("ACTION_KIND_BRANCH_PROTECTION");
+        expect(answered.error).toContain("with the link tool");
+        expect(fake.callsOf("getLink")).toHaveLength(1);
+        expect(fake.callsOf("beginHostConfirm")).toHaveLength(0);
+      },
+    );
+
+    it("is unavailable when the plane lists no github provider", async () => {
+      const on = await server();
+      fake.answers.set("getSession", sessionOf("session-1", "sso"));
+      fake.answers.set("listProviders", {
+        value: create(ListProvidersResponseSchema, {
+          providers: [{ id: "sso", displayName: "SSO", kind: ProviderKind.OIDC }],
+        }),
+      });
+      fake.queue("getLink", linkOf(LinkState.ACTIVE));
+      const answered = (await prompt(on)) as { kind: string; error: string };
+      expect(answered.kind).toBe("unavailable");
+      expect(answered.error).toContain("lists no github provider");
+      expect(fake.callsOf("beginHostConfirm")).toHaveLength(0);
     });
   });
 

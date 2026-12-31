@@ -1,4 +1,4 @@
-import { CSRF_HEADER } from "@mintswarm/api";
+import { CSRF_HEADER, type ActionKindJson } from "@mintswarm/api";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ActionControl } from "./action-control";
@@ -48,12 +48,12 @@ const LINKED: Reply = [200, { link: { state: "LINK_STATE_ACTIVE", login: "octoca
 const UNLINKED: Reply = [200, {}];
 const CODE: Reply = [200, { code: "XKCD-1234", expiresAt: "2026-12-31T12:05:00Z" }];
 
-/** The confirm availability of `accept_owners`. */
-function Confirmable() {
+/** The confirm availability of `action`, `accept_owners` unless set. */
+function Confirmable({ action = "ACTION_KIND_ACCEPT_OWNERS" }: { action?: ActionKindJson }) {
   return (
     <ActionControl
-      availability={{ action: "ACTION_KIND_ACCEPT_OWNERS", state: "AVAILABILITY_STATE_CONFIRM" }}
-      label="Accept owners"
+      availability={{ action, state: "AVAILABILITY_STATE_CONFIRM" }}
+      label="Act"
       onAct={vi.fn()}
     />
   );
@@ -145,10 +145,119 @@ test("the providers are read once, for the first confirm prompt only", async () 
   ]);
 });
 
-test("an oidc session gets the host arm, and a refused BeginHostConfirm shows an alert", async () => {
-  const { fetch } = stubFetch({
+test("an oidc session gets 'Sign in again' at the oidc start route, with no host arm", async () => {
+  history.replaceState(null, "", "/admin?repo=a%2Fb");
+  const { fetch, requests } = stubFetch({
     "GET /v1/auth/session": [[200, { session: { id: "s", provider: "sso", interactive: true } }]],
     "GET /v1/auth/link": [LINKED],
+    "GET /v1/auth/providers": [PROVIDERS],
+  });
+  const navigate = vi.fn();
+
+  render(
+    <SessionGate options={{ baseUrl: "", fetch }} navigate={navigate}>
+      <Confirmable />
+    </SessionGate>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
+
+  expect(navigate).toHaveBeenCalledExactlyOnceWith(
+    "/auth/oidc/start?provider=sso&return_to=%2Fadmin%3Frepo%3Da%252Fb&purpose=fresh_sign_in",
+  );
+  expect(screen.queryByRole("button", { name: "Confirm on the host" })).toBeNull();
+  expect(routesOf(requests)).toEqual([
+    "GET /v1/auth/session",
+    "GET /v1/auth/link",
+    "GET /v1/auth/providers",
+  ]);
+});
+
+test("a github session's endpoint row starts its own fresh sign-in, with no link read", async () => {
+  const { fetch, requests } = stubFetch({
+    "GET /v1/auth/session": [
+      [200, { session: { id: "s", provider: "github", interactive: true } }],
+    ],
+    "GET /v1/auth/link": [LINKED],
+    "GET /v1/auth/providers": [PROVIDERS],
+  });
+  const navigate = vi.fn();
+
+  render(
+    <SessionGate options={{ baseUrl: "", fetch }} navigate={navigate}>
+      <Confirmable action="ACTION_KIND_BRANCH_PROTECTION" />
+    </SessionGate>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
+
+  expect(navigate).toHaveBeenCalledExactlyOnceWith(
+    "/auth/github/start?provider=github&return_to=%2F&purpose=fresh_sign_in",
+  );
+  expect(routesOf(requests).filter((route) => route === "GET /v1/auth/link")).toHaveLength(1);
+});
+
+test.each(["sso", "ci"])(
+  "a linked %s session's endpoint row starts the GitHub fresh sign-in after one link read",
+  async (provider) => {
+    const { fetch, requests } = stubFetch({
+      "GET /v1/auth/session": [[200, { session: { id: "s", provider, interactive: true } }]],
+      "GET /v1/auth/link": [LINKED],
+      "GET /v1/auth/providers": [PROVIDERS],
+    });
+    const navigate = vi.fn();
+
+    render(
+      <SessionGate options={{ baseUrl: "", fetch }} navigate={navigate}>
+        <Confirmable action="ACTION_KIND_BRANCH_PROTECTION" />
+      </SessionGate>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
+
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(
+      "/auth/github/start?provider=github&return_to=%2F&purpose=fresh_sign_in",
+    );
+    expect(screen.queryByRole("button", { name: "Confirm on the host" })).toBeNull();
+    expect(routesOf(requests)).toEqual([
+      "GET /v1/auth/session",
+      "GET /v1/auth/link",
+      "GET /v1/auth/providers",
+      "GET /v1/auth/link",
+    ]);
+  },
+);
+
+test.each([
+  ["an unlinked oidc", "sso", [UNLINKED]],
+  ["a token", "ci", [[200, { link: { state: "LINK_STATE_REFRESH_FAILED", login: "octocat" } }]]],
+  ["an oidc", "sso", [LINKED, [500, { code: 13, message: "broken" }]]],
+] satisfies [string, string, Reply[]][])(
+  "%s session's endpoint row without an active link shows no prompt",
+  async (_, provider, links) => {
+    const { fetch, requests } = stubFetch({
+      "GET /v1/auth/session": [[200, { session: { id: "s", provider, interactive: true } }]],
+      "GET /v1/auth/link": links,
+      "GET /v1/auth/providers": [PROVIDERS],
+    });
+
+    render(
+      <SessionGate options={{ baseUrl: "", fetch }} navigate={vi.fn()}>
+        <Confirmable action="ACTION_KIND_BRANCH_PROTECTION" />
+      </SessionGate>,
+    );
+
+    await waitFor(() => {
+      expect(routesOf(requests).filter((route) => route === "GET /v1/auth/link")).toHaveLength(2);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole("button", { name: "Sign in again" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Confirm on the host" })).toBeNull();
+    expect(requests.filter((request) => request.method === "POST")).toHaveLength(0);
+  },
+);
+
+test("a refused BeginHostConfirm shows an alert", async () => {
+  const { fetch } = stubFetch({
+    "GET /v1/auth/session": [[200, { session: { id: "s", provider: "ci" } }]],
+    "GET /v1/auth/link": [UNLINKED],
     "GET /v1/auth/providers": [PROVIDERS],
     "POST /v1/auth/host-confirmations": [[403, { code: 7, message: "refused here" }]],
   });

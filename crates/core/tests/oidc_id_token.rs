@@ -1,7 +1,8 @@
 //! The oidc login provider's issuer client against the fake issuer: the ID token's checks
 //! (signature and key, the algorithm fixed by the key, issuer, audience, `azp`, expiry, nonce),
-//! the JWKS refetch on a key rotation, the metadata checks, and the HTTP client's timeout and
-//! size cap.
+//! the JWKS refetch on a key rotation, the metadata checks, the HTTP client's timeout and size
+//! cap, and a fresh sign-in's `prompt=login` and `max_age=0` on the authorise and device
+//! authorisation requests.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
@@ -301,4 +302,72 @@ async fn the_http_client_refuses_an_oversized_answer() {
         .metadata()
         .await
         .expect("a failed discovery is not kept, and a small answer is read");
+}
+
+/// `prompt` and `max_age` of a recorded request.
+fn fresh_parameters(
+    request: &std::collections::HashMap<String, String>,
+) -> (Option<&str>, Option<&str>) {
+    (
+        request.get("prompt").map(String::as_str),
+        request.get("max_age").map(String::as_str),
+    )
+}
+
+#[tokio::test]
+async fn a_fresh_authorise_url_asks_for_a_new_login_and_a_login_does_not() {
+    let fake = fake();
+    let issuer = issuer_of(&fake);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("the client builds");
+    for fresh in [true, false] {
+        let url = issuer
+            .authorise_url(
+                "http://127.0.0.1:49152/callback",
+                "state",
+                NONCE,
+                "challenge",
+                fresh,
+            )
+            .await
+            .expect("the URL is built");
+        let query: std::collections::HashMap<String, String> = reqwest::Url::parse(&url)
+            .expect("a URL")
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        let expected = if fresh {
+            (Some("login"), Some("0"))
+        } else {
+            (None, None)
+        };
+        assert_eq!(fresh_parameters(&query), expected, "fresh {fresh}");
+        client.get(&url).send().await.expect("the fake answers");
+    }
+    let recorded = fake.authorise_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(fresh_parameters(&recorded[0]), (Some("login"), Some("0")));
+    assert_eq!(fresh_parameters(&recorded[1]), (None, None));
+}
+
+#[tokio::test]
+async fn a_fresh_device_authorisation_asks_for_a_new_login_and_a_login_does_not() {
+    let fake = FakeIssuer::start(true, ClientAuth::Basic);
+    fake.set_now(now());
+    let issuer = issuer_of(&fake);
+    issuer
+        .start_device(true)
+        .await
+        .expect("the fresh grant starts");
+    issuer
+        .start_device(false)
+        .await
+        .expect("the login grant starts");
+    let recorded = fake.device_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(fresh_parameters(&recorded[0]), (Some("login"), Some("0")));
+    assert_eq!(fresh_parameters(&recorded[1]), (None, None));
+    assert!(recorded.iter().all(|form| form.contains_key("scope")));
 }

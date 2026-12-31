@@ -16,9 +16,9 @@ import type { Clients } from "./plane.js";
 
 /**
  * The only timers the console MCP runs: the lease renewal, the hold limit, and the lifetime of a
- * login's loopback listener.
+ * login's and of a fresh sign-in's loopback listener.
  */
-export type Slot = "renewal" | "hold-limit" | "login-redirect";
+export type Slot = "renewal" | "hold-limit" | "login-redirect" | "fresh-sign-in-redirect";
 
 /**
  * The clock and the timers. Arming a slot replaces what it held; disarming an empty slot is
