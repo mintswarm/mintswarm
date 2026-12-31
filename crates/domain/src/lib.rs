@@ -63,6 +63,7 @@ pub mod scrub;
 pub mod setup;
 pub mod short_title;
 pub mod source_ref;
+pub mod squash;
 pub mod tenets;
 pub mod time;
 pub mod tracker;
