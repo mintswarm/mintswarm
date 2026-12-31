@@ -505,22 +505,32 @@ fn branch_name(branch: Branch) -> &'static str {
 }
 
 /// `text` safe to write on a terminal: newline and tab kept, and every other control character
-/// (C0, DEL and C1), every bidi control (U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to
-/// U+2069) and every other invisible format character (U+200B to U+200D, U+2028, U+2029 and
-/// U+FEFF) written as `\u{..}`.
+/// (C0, DEL and C1), every format character of Unicode category Cf (U+00AD, U+0600 to U+0605,
+/// U+061C, U+06DD, U+070F, U+180E, U+200B to U+200F, U+202A to U+202E, U+2060 to U+2064, U+2066
+/// to U+206F, U+FEFF, U+FFF9 to U+FFFB, U+E0001 and U+E0020 to U+E007F, the bidi controls among
+/// them) and the separators U+2028 and U+2029 written as `\u{..}`.
 pub(crate) fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let escaped = match c {
             '\n' | '\t' => false,
             c if c.is_control() => true,
-            '\u{061C}'
+            '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'
             | '\u{2029}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}' => true,
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}' => true,
             _ => false,
         };
         if escaped {
@@ -551,6 +561,11 @@ mod tests {
     fn invisible_format_characters_are_escaped() {
         assert_eq!(shown("@octo\u{200b}cat"), "@octo\\u{200b}cat");
         assert_eq!(shown("\u{feff}a\u{2028}b"), "\\u{feff}a\\u{2028}b");
+        assert_eq!(shown("@octo\u{2060}cat"), "@octo\\u{2060}cat");
+        assert_eq!(
+            shown("a\u{e0001}b\u{e0041}c\u{e007f}d\u{ad}e"),
+            "a\\u{e0001}b\\u{e0041}c\\u{e007f}d\\u{ad}e"
+        );
     }
 
     #[test]
