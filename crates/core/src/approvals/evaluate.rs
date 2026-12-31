@@ -56,13 +56,15 @@
 //! With a [`FactWriter`] and a reader of the item's stored facts ([`evaluate_with_facts`]), the
 //! item's facts and, for an approved decomposition, the issue's parent are read once, for a
 //! decision only: a fresh one after its check 12 and before its first write on the tracker (the
-//! reaction, or a label's record), and a recorded one before the completion pass's steps. A read
-//! that fails fails the evaluation with nothing written, and its job tries again. Once the steps
+//! reaction, or a label's record), and a recorded one before the completion pass's steps. For a
+//! fresh decision a read that fails fails the evaluation with nothing written, and its job tries
+//! again. Once the steps
 //! end, however they end, the decision, its wait, a decomposed root and the `state_changed` of
 //! each value written are built (`facts::build`), so a record posted before a later failure
 //! keeps its facts. The completion pass takes a record's decision again, so a record whose facts
 //! a crash or a lapsed lease lost gets them; they are built only when the item's stored facts do
-//! not hold the decision already.
+//! not hold the decision already. There a failed read fails nothing: the facts are unrecorded,
+//! the steps run, and the next evaluation finds the record again.
 //!
 //! Each evaluation gives one JSON line. The number's `evaluate` job runs it after state-sync, so
 //! the value it reads is the one state-sync left.
@@ -308,11 +310,12 @@ struct Stored<'a> {
     writer: Option<&'a FactWriter>,
     reader: Option<&'a dyn ItemFacts>,
     subject: Option<Read>,
-    /// The item's facts as read; `None` until read, and never read without a writer, a reader
-    /// and an item.
-    read: Option<Vec<Fact>>,
-    /// The issue's parent as read, for an approved decomposition's root; `None` until read.
-    parent: Option<Option<IssueNumber>>,
+    /// The item's facts as read, or why the read failed; `None` until read, and never read
+    /// without a writer, a reader and an item.
+    read: Option<Result<Vec<Fact>, String>>,
+    /// The issue's parent as read, or why the read failed, for an approved decomposition's
+    /// root; `None` until read.
+    parent: Option<Result<Option<IssueNumber>, String>>,
 }
 
 impl Stored<'_> {
@@ -326,10 +329,9 @@ impl Stored<'_> {
         }
     }
 
-    /// Reads what the facts of a decision of `kind` and `ruling` on `issue` need, each once:
-    /// the item's stored facts, with a reader, and, for an approved decomposition, the issue's
-    /// parent; only with a writer and an item to key them by. A read that fails is a failure
-    /// tried again, with nothing written on the tracker yet.
+    /// Reads what the facts of a fresh decision of `kind` and `ruling` on `issue` need, as
+    /// [`Stored::gather`] does. A read that fails is a failure tried again, with nothing written on
+    /// the tracker yet.
     async fn ensure<T>(
         &mut self,
         tracker: &T,
@@ -341,34 +343,64 @@ impl Stored<'_> {
         T: Collaborators,
         T::Error: ReadFailure,
     {
+        self.gather(tracker, issue, kind, ruling).await;
+        for (step, read) in [
+            (
+                "item facts read",
+                self.read.as_ref().map(|read| read.as_ref().err()),
+            ),
+            (
+                "parent read",
+                self.parent.as_ref().map(|read| read.as_ref().err()),
+            ),
+        ] {
+            if let Some(Some(error)) = read {
+                return Err(Failed {
+                    detail: format!("{step}: {error}"),
+                    retry: true,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads what the facts of a decision of `kind` and `ruling` on `issue` need, each once and
+    /// only with a writer and an item to key them by: the item's stored facts, with a reader,
+    /// and, for an approved decomposition, the issue's parent, unless the facts read failed. A
+    /// failed read is kept, for [`Stored::ensure`] to fail on or, for a recorded decision, for
+    /// its facts to be unrecorded with.
+    async fn gather<T>(
+        &mut self,
+        tracker: &T,
+        issue: &IssueNumber,
+        kind: PackageKind,
+        ruling: Ruling,
+    ) where
+        T: Collaborators,
+        T::Error: ReadFailure,
+    {
         let (Some(writer), Some(subject)) = (self.writer, &self.subject) else {
-            return Ok(());
+            return;
         };
         let Ok(item) = facts::item(writer, &Self::subject(subject, issue)) else {
-            return Ok(());
+            return;
         };
         if let (Some(reader), None) = (self.reader, &self.read) {
-            let read = reader
-                .item_facts(item.key())
-                .await
-                .map_err(|error| Failed {
-                    detail: format!("item facts read: {error}"),
-                    retry: true,
-                })?;
-            self.read = Some(read);
+            self.read = Some(reader.item_facts(item.key()).await);
+        }
+        if matches!(self.read, Some(Err(_))) {
+            return;
         }
         if (kind, ruling) == (PackageKind::Decomposition, Ruling::Approved) && self.parent.is_none()
         {
-            let parent = tracker
-                .read_parent(issue.clone())
-                .await
-                .map_err(|error| Failed {
-                    detail: format!("parent read: {error}"),
-                    retry: true,
-                })?;
-            self.parent = Some(parent.map(|parent| parent.number));
+            self.parent = Some(
+                tracker
+                    .read_parent(issue.clone())
+                    .await
+                    .map(|parent| parent.map(|parent| parent.number))
+                    .map_err(|error| error.to_string()),
+            );
         }
-        Ok(())
     }
 
     /// The facts of `effects` on `issue`, written by `writer`, over what [`Stored::ensure`]
@@ -389,13 +421,13 @@ impl Stored<'_> {
         let parent = if fresh.is_some_and(facts::wants_root) {
             self.parent
                 .clone()
-                .ok_or_else(|| "the parent was not read".to_owned())
+                .unwrap_or_else(|| Err("the parent was not read".to_owned()))
         } else {
             Ok(None)
         };
         let stored = match (self.reader, &self.read) {
             (None, _) => None,
-            (Some(_), Some(read)) => Some(Ok(read.clone())),
+            (Some(_), Some(read)) => Some(read.clone()),
             (Some(_), None) => Some(Err("the item's facts were not read".to_owned())),
         };
         facts::build(
@@ -953,11 +985,12 @@ where
     }
     if !fresh && let Some(decided) = write::recorded(comments, &self_logins) {
         // A record a crash or a lapsed lease left without its facts gets them now, unless the
-        // item's stored facts hold its decision already.
+        // item's stored facts hold its decision already. A failed read fails nothing: the
+        // facts are unrecorded, and the next evaluation finds the record again.
         if let Some(again) = recovered(comments, &decided) {
             stored
-                .ensure(tracker, &issue, again.kind, again.ruling)
-                .await?;
+                .gather(tracker, &issue, again.kind, again.ruling)
+                .await;
             effects.fresh = Some(again);
         }
         write::complete(

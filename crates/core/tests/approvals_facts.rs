@@ -1164,6 +1164,40 @@ async fn a_record_whose_facts_were_lost_gets_them_from_the_next_evaluation_once(
 }
 
 #[tokio::test]
+async fn a_failed_facts_read_beside_a_completed_record_fails_nothing() {
+    let number = 19;
+    for kind in PackageKind::ALL {
+        let fake = issue(number, AWAITING_APPROVAL, kind);
+        command(&fake, number, "approve");
+        let journal = journal(number, kind);
+        let (_, line) = evaluate(&fake, number, &triggered(), Some(Stored(Some(journal)))).await;
+        assert_eq!(line["facts"]["decision"], "built", "{kind:?}: {line}");
+        // The facts table is down when the next evaluation finds the completed record: the
+        // evaluation finishes as before, and only the recovery waits for a later one.
+        let (evaluated, line) = evaluate(&fake, number, &triggered(), Some(Stored(None))).await;
+        assert_eq!(line["outcome"], "judged", "{kind:?}: {line}");
+        assert_eq!(line["retry"], false, "{kind:?}: {line}");
+        assert!(!evaluated.retry, "{kind:?}: {line}");
+        assert_eq!(line["facts"]["decision"], "unrecorded", "{kind:?}: {line}");
+        assert!(
+            line["facts"]["decision_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("the facts table is down")),
+            "{kind:?}: {line}"
+        );
+        let root = if kind == PackageKind::Decomposition {
+            "unrecorded"
+        } else {
+            "skipped"
+        };
+        assert_eq!(line["facts"]["root"], root, "{kind:?}: {line}");
+        let facts = decoded(&evaluated);
+        assert!(taken(&facts).is_empty(), "{kind:?}: {line}");
+        assert!(roots(&facts).is_empty(), "{kind:?}: {line}");
+    }
+}
+
+#[tokio::test]
 async fn without_a_reader_the_decision_is_unrecorded() {
     let number = 13;
     let fake = issue(number, AWAITING_APPROVAL, PackageKind::Plan);

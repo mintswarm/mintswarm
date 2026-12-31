@@ -22,7 +22,8 @@
 //!   the command's URL and `created_at`, or a label record's own, and the stable line's
 //!   approver. Its decision, wait and root are built only when the item's stored facts hold no
 //!   `decision_taken` with the decision's id, which is deterministic, or with its kind and URL;
-//!   otherwise the summary names them `stored`.
+//!   otherwise the summary names them `stored`. When the item's facts cannot be read, nothing is
+//!   built and both are `unrecorded` with the read's error, for the next evaluation to try.
 //! - **`state_changed`.** One per `msw-state` write of the approvals that changed the value, cause
 //!   `approval` and no delivery, from the value read again to the value written, at the plane's
 //!   clock after the write. A write for a record decided under a policy gets none.
@@ -208,6 +209,25 @@ pub(crate) fn build(
                     }
                 }
             };
+            if fresh.recovered
+                && let Err(error) = facts
+                    .clone()
+                    .unwrap_or_else(|| Err("no item facts reader".to_owned()))
+            {
+                // Without the item's facts a recovered decision cannot be told from one stored
+                // already: nothing is built, and the next evaluation tries again.
+                let error = format!("the item's facts cannot be read: {error}");
+                summary.insert("decision".to_owned(), "unrecorded".into());
+                summary.insert("decision_error".to_owned(), error.clone().into());
+                if wants_root(fresh) {
+                    summary.insert("root".to_owned(), "unrecorded".into());
+                    summary.insert("root_error".to_owned(), error.into());
+                } else {
+                    summary.insert("root".to_owned(), "skipped".into());
+                }
+                summary.insert("wait".to_owned(), Value::Null);
+                return state_changes(writer, subject, transitions, summary, exports);
+            }
             let built = decision(item, fresh, facts.clone());
             if fresh.recovered && already_stored(&built, facts.as_ref()) {
                 let root = if wants_root(fresh) {
