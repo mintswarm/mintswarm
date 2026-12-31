@@ -1,5 +1,6 @@
-//! `mintswarm_runner::journal`: the directory, the UTC day files and the append protocol of the
-//! fact journal. The reader's tests are in `crates/proto/tests/journal.rs`; the day-file names
+//! `mintswarm_runner::journal`: the directory's refusal, the UTC day files and the append protocol
+//! of the fact journal. The reader's and the directory rule's tests are in
+//! `crates/proto/tests/journal.rs`; the day-file names
 //! and the metrics fixture lines are checked here against that reader.
 
 use std::collections::BTreeSet;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_proto::otlp;
-use mintswarm_runner::journal::{self, DEFAULT_UNDER_HOME, JournalError, LOCK_FILE};
+use mintswarm_runner::journal::{self, JournalError, LOCK_FILE};
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
 
@@ -148,24 +149,6 @@ fn line_with_newline_refused() {
     let error = journal::append(&dir, "{}\n{}", || at(DAY * 86_400, 0)).unwrap_err();
     assert!(matches!(error, JournalError::Newline), "{error:?}");
     assert!(!dir.exists());
-}
-
-#[test]
-fn directory_prefers_the_env_over_home() {
-    let env = OsStr::new("/data/journal");
-    let home = OsStr::new("/home/bee");
-    assert_eq!(
-        journal::directory(Some(env), Some(home)).unwrap(),
-        Path::new("/data/journal")
-    );
-    assert_eq!(
-        journal::directory(None, Some(home)).unwrap(),
-        Path::new("/home/bee").join(DEFAULT_UNDER_HOME)
-    );
-    assert_eq!(
-        journal::directory(Some(OsStr::new("")), Some(home)).unwrap(),
-        Path::new("/home/bee/mintswarm-data/journal")
-    );
 }
 
 #[test]

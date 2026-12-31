@@ -6,15 +6,19 @@
 //! order while nothing else appends meanwhile. The store drops exact copies, so a second import
 //! stores nothing and reports every record as already there.
 //!
+//! The journal is `--journal` when given, else [`journal_dir`] resolves it from the environment
+//! by the runner's rule, [`journal::directory`]; neither naming one is a refusal.
+//!
 //! The import decodes nothing itself: the reader decodes each line, and the store splits and
 //! encodes each record.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use mintswarm_core::facts::{FactsAppended, PgFacts, PgFactsError};
 use mintswarm_core::plane::{self, Config};
-use mintswarm_proto::otlp::journal::{self, Day, ReadError};
+use mintswarm_proto::otlp::journal::{self, Day, NoDirectory, ReadError};
 
 use crate::token::error_line;
 
@@ -22,6 +26,20 @@ use crate::token::error_line;
 pub const REFUSED: u8 = 2;
 /// The exit code of a failure reading the journal or in the database.
 pub const FAILED: u8 = 1;
+
+/// The journal to import: `flag`, `--journal`, when given, else [`journal::directory`] of
+/// `journal_env`, the value of `MINTSWARM_JOURNAL`, and `home`, the value of `HOME`, the
+/// directory the runner writes.
+pub fn journal_dir(
+    flag: Option<&Path>,
+    journal_env: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, NoDirectory> {
+    match flag {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => journal::directory(journal_env, home),
+    }
+}
 
 /// The command's name, as the error line spells it.
 const NAME: &str = "facts import";

@@ -594,27 +594,23 @@ msw_facts_done() {
 }
 
 # msw_facts_import: loads the fact journal into the plane's facts table with `mintswarm-server facts
-# import --journal <journal> --config <settings>`, through msw_server, so the plane's keeper merge
-# finds the landing's request, its run and the landing judge's confidence_scored there. The settings
-# are MSW_PLANE_SETTINGS, else $HOME/.config/mintswarm/mintswarm.yaml; the journal is
-# MINTSWARM_JOURNAL when set and not empty, else the runner's default journal directory under
-# $HOME (journal::DEFAULT_UNDER_HOME in crates/runner), as the runner resolves it; the default is
-# spelt in two parts so that the personal-path scan, which flags the data directory's name, passes. A settings file that does not exist prints `fact not recorded: facts import: no plane
-# settings at <path>` and sets MSW_FACT_FAILED=1 without calling the import; an import that exits
-# non-zero prints `fact not recorded: facts import ... (exit N)` and sets it too. Returns 0, as
-# msw_fact does; msw_facts_done ends the script.
+# import --config <settings>`, through msw_server, so the plane's keeper merge finds the landing's
+# request, its run and the landing judge's confidence_scored there. The settings are
+# MSW_PLANE_SETTINGS, else $HOME/.config/mintswarm/mintswarm.yaml; no --journal is passed, so the
+# import resolves the journal as the runner does. A settings file that does not exist prints
+# `fact not recorded: facts import: no plane settings at <path>` and sets MSW_FACT_FAILED=1 without
+# calling the import; an import that exits non-zero prints `fact not recorded: facts import ...
+# (exit N)` and sets it too. Returns 0, as msw_fact does; msw_facts_done ends the script.
 msw_facts_import() {
-    local settings="${MSW_PLANE_SETTINGS:-$HOME/.config/mintswarm/mintswarm.yaml}" journal status=0
-    journal="${MINTSWARM_JOURNAL:-}"
-    [ -n "$journal" ] || journal="$HOME/mintswarm-"'data/journal'
+    local settings="${MSW_PLANE_SETTINGS:-$HOME/.config/mintswarm/mintswarm.yaml}" status=0
     if [ ! -f "$settings" ]; then
         printf 'fact not recorded: facts import: no plane settings at %s\n' "$settings" >&2
         MSW_FACT_FAILED=1
         return 0
     fi
-    msw_server facts import --journal "$journal" --config "$settings" >/dev/null || status=$?
+    msw_server facts import --config "$settings" >/dev/null || status=$?
     if [ "$status" -ne 0 ]; then
-        printf 'fact not recorded: facts import --journal %s --config %s (exit %s)\n' "$journal" "$settings" "$status" >&2
+        printf 'fact not recorded: facts import --config %s (exit %s)\n' "$settings" "$status" >&2
         MSW_FACT_FAILED=1
     fi
     return 0

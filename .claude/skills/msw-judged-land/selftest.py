@@ -2335,8 +2335,8 @@ def stubbed(tmp: Path) -> tuple:
 
 def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
     """Runs `script` in the stub world of `stub`, with `env` over it. The plane settings
-    (MSW_PLANE_SETTINGS) are a stub file and the journal (MINTSWARM_JOURNAL) a stub directory, both
-    under `stub`, unless `env` names them, so no case depends on the runner's HOME."""
+    (MSW_PLANE_SETTINGS) are a stub file under `stub`, unless `env` names them, so no case depends
+    on the runner's HOME."""
     log = stub / "log"
     log.write_text("")
     (stub / "facts.jsonl").write_text("")
@@ -2345,16 +2345,16 @@ def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
     (stub / "sessions.jsonl").write_text("")
     (stub / "packages.jsonl").write_text("")
     (stub / "plane.yaml").write_text("{}\n")
-    (stub / "journal").mkdir(exist_ok=True)
-    plane = {"MSW_PLANE_SETTINGS": str(stub / "plane.yaml"), "MINTSWARM_JOURNAL": str(stub / "journal")}
+    plane = {"MSW_PLANE_SETTINGS": str(stub / "plane.yaml")}
     done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
                           env={**HERMETIC, "MSW_STUB": str(stub), **plane, **REAL, **env})  # fmt: skip
     return done, log.read_text()
 
 
-def import_line(stub: Path, journal: Path = None) -> str:
-    """The stub log's line of `msw_facts_import` in the stub world of `stub`, on `journal` when given."""
-    return f"server facts import --journal {journal or stub / 'journal'} --config {stub / 'plane.yaml'}\n"
+def import_line(stub: Path) -> str:
+    """The stub log's line of `msw_facts_import` in the stub world of `stub`: no `--journal`, which
+    the import resolves as the runner does."""
+    return f"server facts import --config {stub / 'plane.yaml'}\n"
 
 
 def finished(log: str) -> bool:
