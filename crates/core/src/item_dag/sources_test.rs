@@ -1,14 +1,18 @@
 //! The rule of the source items a tracking item's body names: [`named_sources`] and
-//! [`ProjectSources::of`].
+//! [`ProjectSources::of`]; and the body rewrite, [`rewritten_body`].
 
 use std::collections::BTreeSet;
 
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{IssueNumber, MappingName, TrackerKey};
+use mintswarm_domain::markup::Class;
 use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
-use mintswarm_domain::source_ref::RepoLocator;
+use mintswarm_domain::source_ref::{
+    DROP_MARKER, Finding, NeutraliserMode, RepoLocator, SourceRefs, SourceRepo, Surface,
+    find_in_mode,
+};
 
-use super::sources::{ProjectSources, SourceItem, named_sources};
+use super::sources::{ProjectSources, SourceItem, named_sources, rewritten_body};
 use crate::testing::project::parts;
 
 /// The tracking tracker the bodies are on.
@@ -220,4 +224,117 @@ fn project_sources_keep_the_targets_of_the_record() {
     assert!(named_sources("Follows up/stream#4 and else/where#5.", &landing, &sources).is_empty());
     // The tracking trackers are no sources.
     assert!(named_sources("Follows o/other#4.", &landing, &sources).is_empty());
+}
+
+/// Both neutraliser modes.
+const MODES: [NeutraliserMode; 2] = [NeutraliserMode::Drop, NeutraliserMode::Span];
+
+/// `body` rewritten on [`LANDING`] with [`sources`] under `mode`.
+fn rewritten(body: &str, mode: NeutraliserMode) -> Option<String> {
+    rewritten_body(body, &locator(LANDING), &sources(), mode)
+}
+
+/// The findings of `text` on the issue surface of [`LANDING`] under `mode`.
+fn findings(text: &str, mode: NeutraliserMode) -> Vec<Finding> {
+    let refs = SourceRefs::new(
+        [UPSTREAM, ELSEWHERE]
+            .into_iter()
+            .map(|source| SourceRepo {
+                locator: locator(source),
+                forks: Vec::new(),
+            })
+            .collect(),
+    );
+    find_in_mode(mode, text, Surface::IssueText, &locator(LANDING), &refs)
+}
+
+#[test]
+fn a_raw_reference_is_rewritten_in_both_modes() {
+    for body in [
+        "Follows up/stream#5 closely.",
+        "See https://github.com/up/stream/issues/5 and else/where#2.\n",
+    ] {
+        let drop = rewritten(body, NeutraliserMode::Drop).expect("a Drop rewrite");
+        assert!(
+            findings(&drop, NeutraliserMode::Drop).is_empty(),
+            "{drop:?}"
+        );
+        assert!(drop.contains(DROP_MARKER), "{drop:?}");
+        assert_eq!(rewritten(&drop, NeutraliserMode::Drop), None);
+
+        let span = rewritten(body, NeutraliserMode::Span).expect("a Span rewrite");
+        let found = findings(&span, NeutraliserMode::Span);
+        assert!(!found.is_empty(), "{span:?}");
+        assert!(found.iter().all(|found| !found.forbidden), "{span:?}");
+        assert!(
+            found.iter().all(|found| found.class == Class::Code),
+            "{span:?}"
+        );
+        assert_eq!(rewritten(&span, NeutraliserMode::Span), None);
+    }
+}
+
+#[test]
+fn a_sole_reference_ends_with_a_source_line_in_span_mode() {
+    for body in [
+        "Follows up/stream#5 closely.",
+        "Follows up/stream#5 closely.\n",
+    ] {
+        let span = rewritten(body, NeutraliserMode::Span).expect("a Span rewrite");
+        assert!(span.ends_with("\n\nSource: `up/stream#5`\n"), "{span:?}");
+        assert_eq!(named(&span), one(UPSTREAM, 5), "{span:?}");
+        assert_eq!(named(&span), named(body));
+
+        let drop = rewritten(body, NeutraliserMode::Drop).expect("a Drop rewrite");
+        assert!(
+            !drop.lines().any(|line| line.contains("Source:")),
+            "{drop:?}"
+        );
+    }
+}
+
+#[test]
+fn a_sole_reference_of_another_target_gets_no_source_line() {
+    let span = rewritten("Follows else/where#5.", NeutraliserMode::Span).expect("a rewrite");
+    assert!(!span.contains("Source:"), "{span:?}");
+}
+
+#[test]
+fn two_references_get_no_source_line() {
+    let body = "Follows up/stream#5, and up/stream#6 too.";
+    assert!(named(body).is_empty());
+    for mode in MODES {
+        let out = rewritten(body, mode).expect("a rewrite");
+        assert!(!out.contains("Source:"), "{mode:?}: {out:?}");
+        assert!(named(&out).is_empty(), "{mode:?}: {out:?}");
+    }
+}
+
+#[test]
+fn a_neutralised_body_needs_no_rewrite() {
+    for mode in MODES {
+        assert_eq!(rewritten(&format!("Follows {DROP_MARKER}."), mode), None);
+        assert_eq!(
+            rewritten("Nothing to see, o/r#4 and some/repo#5.", mode),
+            None
+        );
+        assert_eq!(rewritten("", mode), None);
+    }
+    // A reference in a code span is neutral in Span mode alone.
+    assert_eq!(
+        rewritten("Follows `up/stream#5`.", NeutraliserMode::Span),
+        None
+    );
+    assert!(rewritten("Follows `up/stream#5`.", NeutraliserMode::Drop).is_some());
+}
+
+#[test]
+fn no_sources_need_no_rewrite() {
+    let none = ProjectSources::new(Vec::new());
+    for mode in MODES {
+        assert_eq!(
+            rewritten_body("Follows up/stream#5.", &locator(LANDING), &none, mode),
+            None
+        );
+    }
 }
