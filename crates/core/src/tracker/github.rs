@@ -75,8 +75,8 @@ use mintswarm_domain::source_ref::{Neutralised, Surface};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
     CodeOwners, Collaborators, CombinedStatus, Comment, CommentEdits, Comments, Cursor, Dependency,
-    Direction, Fields, Issue, IssueRead, IssueState, IssueType, Issues, KindSource, Kinds, Link,
-    Links, Login, MergeOutcome, Merges, ParentIssue, PullDetail, Reactions, RepoRole,
+    Direction, Fields, Issue, IssueBodies, IssueRead, IssueState, IssueType, Issues, KindSource,
+    Kinds, Link, Links, Login, MergeOutcome, Merges, ParentIssue, PullDetail, Reactions, RepoRole,
     RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, Statuses, SubIssue, SubItem,
     TrackerBase,
 };
@@ -206,6 +206,11 @@ pub enum GitHubTrackerError {
     /// installation may not change the item.
     #[error(transparent)]
     Write(#[from] WriteError),
+    /// An issue body rewrite failed. Kept apart from [`GitHubTrackerError::Write`] so that its
+    /// [`WriteError::NotFound`] reads as [`ReadFailureKind::NotFound`] and its rate limit keeps
+    /// GitHub's wait, without changing how any other write is classed.
+    #[error(transparent)]
+    BodyWrite(WriteError),
     /// A CODEOWNERS read failed; [`RepoReadError::InvalidRev`] when the revision is not a full
     /// commit id and nothing was sent.
     #[error(transparent)]
@@ -280,12 +285,18 @@ pub enum GitHubTrackerError {
 }
 
 impl ReadFailure for GitHubTrackerError {
-    /// [`ReadError::NotFound`] is `NotFound`, a read whose retries ran out on a rate limit is
-    /// `RateLimited` with the wait GitHub named, and anything else is `Other`.
+    /// [`ReadError::NotFound`], and [`WriteError::NotFound`] of an issue body rewrite, are
+    /// `NotFound`; a read or an issue body rewrite whose retries ran out on a rate limit is
+    /// `RateLimited` with the wait GitHub named; and anything else is `Other`.
     fn read_failure(&self) -> ReadFailureKind {
         match self {
-            Self::Read(ReadError::NotFound { .. }) => ReadFailureKind::NotFound,
+            Self::Read(ReadError::NotFound { .. })
+            | Self::BodyWrite(WriteError::NotFound { .. }) => ReadFailureKind::NotFound,
             Self::Read(ReadError::Exhausted(Exhausted {
+                last: Failure::RateLimited { wait },
+                ..
+            }))
+            | Self::BodyWrite(WriteError::Exhausted(Exhausted {
                 last: Failure::RateLimited { wait },
                 ..
             })) => ReadFailureKind::RateLimited { retry_after: *wait },
@@ -307,6 +318,7 @@ impl ReadFailure for GitHubTrackerError {
             | Self::Status(StatusError::Exhausted(exhausted))
             | Self::Comment(CommentError::Exhausted(exhausted))
             | Self::Write(WriteError::Exhausted(exhausted))
+            | Self::BodyWrite(WriteError::Exhausted(exhausted))
             | Self::PullWrite(PullWriteError::Exhausted(exhausted))
             | Self::Merge(MergeError::Exhausted(exhausted))
             | Self::CheckRun(CheckRunError::Write(PullWriteError::Exhausted(exhausted))) => {
@@ -316,6 +328,7 @@ impl ReadFailure for GitHubTrackerError {
             | Self::Status(_)
             | Self::Comment(_)
             | Self::Write(_)
+            | Self::BodyWrite(_)
             | Self::PullWrite(_)
             | Self::Merge(_)
             | Self::CheckRun(_)
@@ -981,6 +994,39 @@ impl<T: InstallationTokens> CommentEdits for GitHubTracker<T> {
             .writes
             .update_artifact(&token, issue, number, &body)
             .await?)
+    }
+}
+
+impl<T: InstallationTokens> IssueBodies for GitHubTracker<T> {
+    /// The body from one GET of the issue, without its comments.
+    async fn read_issue_body(&self, issue: IssueNumber) -> Result<String, Self::Error> {
+        let token = self.issue_read_token().await?;
+        Ok(self
+            .clients
+            .reads
+            .read_issue_alone(&token, issue)
+            .await?
+            .body)
+    }
+
+    /// Writes the body neutralised for [`Surface::IssueText`] with one PATCH that leaves the
+    /// title as it is, and gives the body GitHub then holds. A failed PATCH is
+    /// [`GitHubTrackerError::BodyWrite`], so a 404 reads as not found and a rate limit keeps
+    /// GitHub's wait.
+    async fn rewrite_issue_body(
+        &self,
+        issue: IssueNumber,
+        body: String,
+    ) -> Result<String, Self::Error> {
+        let body = self.landing.text(&body, Surface::IssueText);
+        let token = self.token().await?;
+        Ok(self
+            .clients
+            .writes
+            .update_issue_text(&token, issue, None, &body)
+            .await
+            .map_err(GitHubTrackerError::BodyWrite)?
+            .body)
     }
 }
 

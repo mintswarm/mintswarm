@@ -44,7 +44,7 @@ const ASSIGNING: [InteractionKind; 4] = [
 ];
 
 /// The payload key that says what an `effect` job does.
-const ACTION: &str = "action";
+pub(super) const ACTION: &str = "action";
 /// The assignment job's [`ACTION`].
 pub(crate) const SYNC_ASSIGNMENT: &str = "sync_assignment";
 /// The prefix of the payload key of an interaction the job acts for.

@@ -1,7 +1,8 @@
 //! The `reconcile` handler against Postgres: the work-item DAG row, edges and stubs it writes from
 //! a [`FakeTracker`], the `replan` jobs it coalesces in the same transaction, the pull rows its
 //! writes link and unlink, the `plane.item_changed` and `plane.pull_changed` events it appends
-//! in that transaction, and the `replan` stub handler.
+//! in that transaction, the body rewrite jobs it plans there and what they write when the
+//! `effect` handler runs them, and the `replan` stub handler.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -13,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_config::{StateOption, StateSettings, StatusMode, Trust, TrustPermission};
+use mintswarm_core::executor::effect::{EffectHandler, EffectProject};
 use mintswarm_core::executor::priority_read::plan_priority_read;
 use mintswarm_core::executor::reconcile::{Reconcile, TrackerReads};
 use mintswarm_core::executor::replan::Replan;
@@ -26,11 +28,13 @@ use mintswarm_core::migrations;
 use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
+use mintswarm_core::state_sync::Served;
 use mintswarm_core::state_sync::queue::PENDING_RETRY;
 use mintswarm_core::testing::permissions::FakePermissions;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::record;
-use mintswarm_core::testing::tracker::{FakeCall, FakeTracker};
+use mintswarm_core::testing::tracker::{FakeCall, FakeTracker, FakeWrite};
+use mintswarm_core::tracker::handles::TrackerHandles;
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, ITEM_CHANGED_KIND, ItemKinds, PULL_CHANGED_KIND,
     ProjectActions, ProjectAdmission, ProjectSenders, Senders, TRANSIENT_RETRY_MIN, TrackerKinds,
@@ -38,14 +42,15 @@ use mintswarm_core::watch::{
 use mintswarm_domain::engine::DeletionReason;
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldSource};
 use mintswarm_domain::hosting::Host;
-use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId};
+use mintswarm_domain::ids::{IssueNumber, JobId, PrNumber, ProjectId, RevId, TrackerKey};
 use mintswarm_domain::interaction::{EndingRule, Extent};
 use mintswarm_domain::item_dag::pull::{PullFacts, PullKey, PullRow, PullRowWrite, PullState};
 use mintswarm_domain::item_dag::{
     self, Depth, ItemKey, ItemState, NodeKind, ReplanCause, Surface, TrackerFields,
 };
+use mintswarm_domain::project::TrackerRole;
 use mintswarm_domain::retry::{Exhausted, Failure};
-use mintswarm_domain::source_ref::{DROP_MARKER, RepoLocator};
+use mintswarm_domain::source_ref::{self, DROP_MARKER, RepoLocator, SourceRefs, SourceRepo};
 use mintswarm_domain::tracker::{
     Assignee, Dependency, Direction, Issue, IssueType, Kinds, LabelSetter, Link, LinkKind, Login,
     RepoRole, SetBy,
@@ -2269,6 +2274,160 @@ async fn an_untrusted_body_records_nothing() {
     fx.run_with(&fx.sourced_handler(), &key(1)).await.unwrap();
     assert_eq!(fx.row(&key(1)).await, None);
     assert!(fx.sources().await.is_empty());
+}
+
+impl Fixture {
+    /// How many body rewrite jobs the queue holds.
+    async fn rewrite_jobs(&self) -> i64 {
+        self.admin
+            .query_one(
+                "SELECT count(*) FROM mintswarm.jobs WHERE kind = 'JOB_KIND_EFFECT' \
+                 AND payload->>'action' = 'neutralise_body'",
+                &[],
+            )
+            .await
+            .expect("the test store answers")
+            .get(0)
+    }
+
+    /// Runs every ready `effect` job with the `effect` handler over the fake tracker, as the
+    /// project's tracking tracker, and completes each; gives how many ran.
+    async fn run_effects(&self) -> usize {
+        let key = TrackerKey::new("o--r").expect("a tracker key");
+        let projects = Served::default();
+        projects.set(
+            &project(),
+            EffectProject {
+                trackers: Arc::new(TrackerHandles::new([(
+                    key.clone(),
+                    TrackerRole::Tracking,
+                    Some(Arc::clone(&self.tracker)),
+                )])),
+                tracker_key: key,
+                state: None,
+            },
+        );
+        let handler = EffectHandler::shared(self.queue.clone(), projects);
+        let mut ran = 0;
+        while self.rewrite_jobs().await > 0 {
+            let taken = self.take(JobKind::Effect).await;
+            let done = handler
+                .run(taken.job)
+                .await
+                .map_err(|failed| failed.failure)
+                .expect("the effect job succeeds");
+            self.complete(taken.fence, done).await;
+            ran += 1;
+            assert!(ran < 5, "the effect jobs never end");
+        }
+        ran
+    }
+
+    /// The body rewrites the fake recorded.
+    fn rewrites(&self) -> Vec<String> {
+        self.tracker
+            .writes()
+            .into_iter()
+            .filter_map(|write| match write {
+                FakeWrite::RewriteIssueBody { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The findings of `text` on the issue surface of [`REPO`] with [`UPSTREAM`] and [`ELSEWHERE`]
+/// as sources.
+fn source_findings(text: &str) -> Vec<source_ref::Finding> {
+    let locator = |text: &str| RepoLocator::parse(text).expect("a locator");
+    let refs = SourceRefs::new(
+        [UPSTREAM, ELSEWHERE]
+            .into_iter()
+            .map(|source| SourceRepo {
+                locator: locator(source),
+                forks: Vec::new(),
+            })
+            .collect(),
+    );
+    source_ref::find(text, source_ref::Surface::IssueText, &locator(REPO), &refs)
+}
+
+#[tokio::test]
+async fn a_raw_reference_is_rewritten_once() {
+    let fx = Fixture::new().await;
+    fx.tracker
+        .add_issue(with_body(trusted(1), "Follows up/stream#5 closely."));
+    let handler = fx.sourced_handler();
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    assert_eq!(fx.rewrite_jobs().await, 1);
+    assert_eq!(fx.run_effects().await, 1);
+    let rewrites = fx.rewrites();
+    assert_eq!(rewrites.len(), 1, "{rewrites:?}");
+    let body = &rewrites[0];
+    assert!(body.contains(DROP_MARKER), "{body:?}");
+    assert!(source_findings(body).is_empty(), "{body:?}");
+    assert!(!body.contains("Source:"), "{body:?}");
+
+    // The write raises another reconcile, which finds nothing to rewrite.
+    fx.run_with(&handler, &key(1)).await.unwrap();
+    assert_eq!(fx.rewrite_jobs().await, 0);
+    assert_eq!(fx.rewrites().len(), 1);
+    assert_eq!(fx.sources().await, [(1, UPSTREAM.to_owned(), 5)]);
+}
+
+#[tokio::test]
+async fn two_references_are_rewritten_and_record_no_pair() {
+    let fx = Fixture::new().await;
+    fx.tracker.add_issue(with_body(
+        trusted(2),
+        "Follows up/stream#5, and up/stream#6 too.",
+    ));
+    let handler = fx.sourced_handler();
+    fx.run_with(&handler, &key(2)).await.unwrap();
+    assert_eq!(fx.run_effects().await, 1);
+    let rewrites = fx.rewrites();
+    assert_eq!(rewrites.len(), 1, "{rewrites:?}");
+    assert!(!rewrites[0].contains("Source:"), "{rewrites:?}");
+    assert!(source_findings(&rewrites[0]).is_empty(), "{rewrites:?}");
+    fx.run_with(&handler, &key(2)).await.unwrap();
+    assert_eq!(fx.rewrite_jobs().await, 0);
+    assert!(fx.sources().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_already_neutralised_body_gets_no_write() {
+    let fx = Fixture::new().await;
+    fx.tracker
+        .add_issue(with_body(trusted(1), &format!("Follows {DROP_MARKER}.")));
+    fx.tracker
+        .add_issue(with_body(trusted(2), "No source here, only o/r#4."));
+    let handler = fx.sourced_handler();
+    for issue in [1, 2] {
+        fx.run_with(&handler, &key(issue)).await.unwrap();
+    }
+    assert_eq!(fx.rewrite_jobs().await, 0);
+    assert_eq!(fx.rewrites(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_handler_without_sources_plans_no_rewrite() {
+    let fx = Fixture::new().await;
+    fx.tracker
+        .add_issue(with_body(trusted(1), "Follows up/stream#5 closely."));
+    fx.run(1).await.unwrap();
+    assert!(fx.row(&key(1)).await.is_some());
+    assert_eq!(fx.rewrite_jobs().await, 0);
+}
+
+#[tokio::test]
+async fn an_oversized_rewrite_is_not_planned() {
+    let fx = Fixture::new().await;
+    let body = vec!["up/stream#5"; 5_000].join(" ");
+    assert!(body.chars().count() < 65_536);
+    fx.tracker.add_issue(with_body(trusted(1), &body));
+    fx.run_with(&fx.sourced_handler(), &key(1)).await.unwrap();
+    assert_eq!(fx.row(&key(1)).await.unwrap().item.row.depth, Depth::Full);
+    assert_eq!(fx.rewrite_jobs().await, 0);
 }
 
 /// The settings whose shared kinds map `Task`, classifying by tracker: [`REPO`]'s mapping maps

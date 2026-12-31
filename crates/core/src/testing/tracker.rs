@@ -131,11 +131,11 @@ use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::source_ref::{Neutralised, RepoLocator, SourceRefs, Surface, neutralise};
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
-    Comment, CommentEdits, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead,
-    IssueState, IssueType, Issues, LabelSetter, LabelSetters, Link, LinkKind, Links, Login,
-    MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions, RepoRole, RequestedReviewers,
-    Review, ReviewComment, ReviewThread, Reviews, SetBy, Statuses, SubIssue, SubItem, TrackerBase,
-    is_bot,
+    Comment, CommentEdits, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueBodies,
+    IssueRead, IssueState, IssueType, Issues, LabelSetter, LabelSetters, Link, LinkKind, Links,
+    Login, MergeOutcome, Merged, Merges, ParentIssue, PullDetail, Reactions, RepoRole,
+    RequestedReviewers, Review, ReviewComment, ReviewThread, Reviews, SetBy, Statuses, SubIssue,
+    SubItem, TrackerBase, is_bot,
 };
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignee, AssignmentReason, Assignments, CloseReason,
@@ -246,6 +246,8 @@ pub enum FakeWrite {
         issue: IssueNumber,
         state: IssueState,
     },
+    /// [`IssueBodies::rewrite_issue_body`], with the body as the fake then holds it.
+    RewriteIssueBody { issue: IssueNumber, body: String },
     /// [`Links::link_dependency`]: `issue` is blocked by `blocker`.
     LinkBlockedBy {
         issue: IssueNumber,
@@ -382,6 +384,10 @@ pub enum FakeCall {
     EditComment,
     /// [`CommentEdits::update_artifact`].
     UpdateArtifact,
+    /// [`IssueBodies::read_issue_body`].
+    ReadIssueBody,
+    /// [`IssueBodies::rewrite_issue_body`].
+    RewriteIssueBody,
     /// [`ReviewRequests::request_reviewers`].
     RequestReviewers,
     /// [`ReviewTimeline::read_review_timeline`].
@@ -2566,6 +2572,40 @@ impl CommentEdits for FakeTracker {
             body,
         });
         Ok(updated)
+    }
+}
+
+impl IssueBodies for FakeTracker {
+    /// The held issue's body; an issue the fake does not hold is
+    /// [`FakeTrackerError::NoSuchIssue`].
+    async fn read_issue_body(&self, issue: IssueNumber) -> Result<String, Self::Error> {
+        let mut state = self.state();
+        state.call(FakeCall::ReadIssueBody)?;
+        Ok(state.issue(&issue)?.0.body.clone())
+    }
+
+    /// Sets the held issue's body to `body` as [`Merges::neutralise`] gives it for
+    /// [`Surface::IssueText`], the identity since the fake reads from no source, dates its last
+    /// update at the fake's current time, and records the write.
+    async fn rewrite_issue_body(
+        &self,
+        issue: IssueNumber,
+        body: String,
+    ) -> Result<String, Self::Error> {
+        let body = self.neutralise(&body, Surface::IssueText).into_string();
+        let mut state = self.state();
+        state.call(FakeCall::RewriteIssueBody)?;
+        state.issue(&issue)?;
+        if let Some((held, _)) = state.issues.get_mut(&issue) {
+            held.body.clone_from(&body);
+        }
+        let now = state.now.clone();
+        state.updated.insert(issue.clone(), now);
+        state.writes.push(FakeWrite::RewriteIssueBody {
+            issue,
+            body: body.clone(),
+        });
+        Ok(body)
     }
 }
 

@@ -383,6 +383,35 @@ pub fn neutralise(
     neutralise_in(mode_for(surface), text, surface, landing, refs)
 }
 
+/// Every finding [`find`] would report for `text` on `surface`, but under `mode` instead of
+/// [`mode_for`] the surface: each says whether `mode` forbids it.
+pub fn find_in_mode(
+    mode: NeutraliserMode,
+    text: &str,
+    surface: Surface,
+    landing: &RepoLocator,
+    refs: &SourceRefs,
+) -> Vec<Finding> {
+    find_in(mode, text, surface, landing, refs)
+}
+
+/// `text` rewritten as [`neutralise`] would rewrite it for `surface`, but under `mode` instead
+/// of [`mode_for`] the surface.
+///
+/// It gives a plain `String`, never a [`Neutralised`], so no write that takes only a
+/// [`Neutralised`] can take a text rewritten in a mode its surface does not have. Like
+/// [`neutralise`], it is idempotent, and [`find_in_mode`] in the same mode reports nothing
+/// forbidden in its output.
+pub fn neutralise_in_mode(
+    mode: NeutraliserMode,
+    text: &str,
+    surface: Surface,
+    landing: &RepoLocator,
+    refs: &SourceRefs,
+) -> String {
+    neutralise_in(mode, text, surface, landing, refs).into_string()
+}
+
 fn find_in(
     mode: NeutraliserMode,
     text: &str,

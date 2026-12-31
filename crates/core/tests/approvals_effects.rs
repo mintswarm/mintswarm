@@ -357,6 +357,7 @@ fn kinds(writes: &[FakeWrite]) -> Vec<&'static str> {
             FakeWrite::LinkSubItem { .. } => "LinkSubItem",
             FakeWrite::LinkBlockedBy { .. } => "LinkBlockedBy",
             FakeWrite::SetIssueState { .. } => "SetIssueState",
+            FakeWrite::RewriteIssueBody { .. } => "RewriteIssueBody",
         })
         .collect()
 }
