@@ -1,7 +1,8 @@
 //! The keeper merge's facts through `Evaluator::run` over the fake tracker, with an in-memory
 //! reader of the item's stored facts: `pr_merged`, the landing decision with its human wait and
 //! the merged root, all on the issue the head branch names and none on the pull request's
-//! number; nothing for a refused merge, a completion pass or a merge at another head; and the
+//! number; nothing for a refused merge, a completion pass or a merge at another head; the facts
+//! kept when the release fails after the merge, with a retry whose completion pass adds none; and the
 //! decision's and the root's ids equal to the ones `tool fact decision` and `tool fact root`
 //! derive over the journal's facts of the same issue.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -22,7 +23,7 @@ use mintswarm_core::facts::plane::plane_origin;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::queue::{Entry, Evaluated, Evaluator, FactWriter};
 use mintswarm_core::testing::handles::{tracker_key, tracking_handles};
-use mintswarm_core::testing::tracker::{FakeChange, FakeMerge, FakeTracker};
+use mintswarm_core::testing::tracker::{FakeCall, FakeChange, FakeMerge, FakeTracker};
 use mintswarm_domain::facts::catalogue::{
     ActorKind, Band, Decision, DecisionKind, DecisionVerdict, DecisionWhere, Harness, ItemOutcome,
     Judge, LinkKind, PrAuthor, ProvenanceSource, Run, Stage, Trigger, WaitKind,
@@ -831,6 +832,39 @@ async fn a_completion_pass_or_a_merge_at_another_head_stores_no_fact() {
     let (evaluated, line) = evaluate(&fake, Some(Stored(Some(journal())))).await;
     assert_eq!(line["outcome"], "merged_at_other_head", "{line}");
     assert!(evaluated.facts.is_empty());
+}
+
+#[tokio::test]
+async fn a_release_that_fails_after_the_merge_keeps_the_facts_and_asks_for_a_retry() {
+    let fake = Arc::new(ready());
+    fake.fail_next_call(FakeCall::Release);
+    let (evaluated, line) = evaluate(&fake, Some(Stored(Some(journal())))).await;
+    assert_eq!(line["outcome"], "merged", "{line}");
+    assert_eq!(line["release"], "failed", "{line}");
+    assert!(line["release_error"].is_string(), "{line}");
+    assert!(evaluated.retry, "the release is tried again");
+    assert_eq!(line["merge_facts"]["pr_merged"], "built", "{line}");
+    assert_eq!(line["merge_facts"]["decision"], "built", "{line}");
+    assert_eq!(line["merge_facts"]["root"], "built", "{line}");
+    let facts = decoded(&evaluated);
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|fact| matches!(fact, Fact::PrMerged(_)))
+            .count(),
+        1,
+        "{facts:?}"
+    );
+    assert_eq!(taken(&facts).item.key().number(), ISSUE);
+    assert_eq!(waits(&facts).len(), 1, "{facts:?}");
+    assert_eq!(roots(&facts).len(), 1, "{facts:?}");
+
+    // The retry is the completion pass: it releases and adds no fact.
+    let (again, line) = evaluate(&fake, Some(Stored(Some(journal())))).await;
+    assert_eq!(line["outcome"], "merged", "{line}");
+    assert!(line.get("release").is_none(), "{line}");
+    assert!(!again.retry);
+    assert!(again.facts.is_empty());
 }
 
 #[tokio::test]

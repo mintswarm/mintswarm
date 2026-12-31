@@ -61,7 +61,9 @@ pub const RETRY_DELAY: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evaluation {
     /// Whether the evaluation is tried again: a read, a write or the merge failed in a way that
-    /// may clear. Nothing landed, and the next attempt reads every fact again. A failed read or
+    /// may clear, and the next attempt reads every fact again. Nothing landed, except when the
+    /// release failed after the keeper's merge ([`merge::Report::retry`]), with
+    /// [`Evaluation::landed`] set. A failed read or
     /// write of the repeated review request ([`rerequest`]) does not set it.
     pub retry: bool,
     /// The evaluation's JSON line.
@@ -181,7 +183,7 @@ where
     };
     let evaluation = match merge::merge(tracker, tracker, &request).await {
         Ok(report) => Evaluation {
-            retry: false,
+            retry: report.retry,
             line: report.line,
             refusal: report.refusal,
             landed: report.landed,

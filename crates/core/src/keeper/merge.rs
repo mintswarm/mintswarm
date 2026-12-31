@@ -57,7 +57,10 @@
 //!    second merge.
 //! 8. The read-back: merged at the recorded head is [`Outcome::Merged`], and the pull request's
 //!    assignees are released; merged at another head is [`Outcome::MergedAtOtherHead`], and they
-//!    are not.
+//!    are not. A release that fails after this run's merge is no error, so what the merge landed
+//!    ([`Report::landed`]) is kept: the outcome stays [`Outcome::Merged`], the line gets
+//!    `release: failed` and `release_error`, and [`Report::retry`] asks for another attempt,
+//!    whose completion pass (step 2) releases them.
 //! 9. Both merged outcomes carry what became of the head branch ([`HeadBranch`]), read as the
 //!    land operation's squash reads it: deleted, kept at a commit, or unknown for a read that
 //!    failed. The merge stands whatever is found.
@@ -200,7 +203,8 @@ impl<T> MergeTracker for T where
 /// How a merge ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The pull request is merged at the recorded head, and its assignees were released.
+    /// The pull request is merged at the recorded head, and its assignees were released, or their
+    /// release failed after this run's merge ([`Report::retry`]).
     Merged {
         /// The head.
         head: RevId,
@@ -367,6 +371,9 @@ pub fn latest_approval(reviews: &[Review]) -> Option<&Review> {
 pub struct Report {
     /// How it ended.
     pub outcome: Outcome,
+    /// Whether the evaluation is tried again: the release failed after this run's merge, which
+    /// landed ([`Report::landed`] is kept); the next attempt's completion pass releases.
+    pub retry: bool,
     /// What the merge landed: set only for a merge at the recorded head made by this run.
     pub landed: Option<Landed>,
     /// The comments it posted, in order.
@@ -493,6 +500,8 @@ struct Writer<'t, T> {
     linked: Option<IssueNumber>,
     posted: Vec<Posted>,
     refusal: Option<Refusal>,
+    /// The release's error, when it failed after this run's merge.
+    release_error: Option<String>,
 }
 
 impl<T: MergeTracker> Writer<'_, T> {
@@ -787,7 +796,8 @@ async fn reread<T: MergeTracker>(
 ///
 /// # Errors
 ///
-/// [`MergeError::Tracker`] when a read, a comment, the release or the merge token fails,
+/// [`MergeError::Tracker`] when a read, a comment, the completion pass's release or the merge
+/// token fails (a release after this run's merge is [`Report::retry`] instead),
 /// [`MergeError::Merge`] when the merge fails and cannot have landed, [`MergeError::NotMerged`]
 /// when the pull request does not read merged after a merge that answered or may have landed,
 /// and [`MergeError::UnrecordableHead`] for a head no record can name. A refusal is no error.
@@ -815,6 +825,7 @@ where
         linked: facts.linked.map(|linked| linked.issue.number.clone()),
         posted: Vec::new(),
         refusal: None,
+        release_error: None,
     };
     let mut hints = Vec::new();
     for hint in &first.hints {
@@ -846,7 +857,7 @@ where
         &mut landed,
     )
     .await?;
-    let line = json!({
+    let mut line = json!({
         "evaluator": "keeper-merge",
         "pr": pull.number.0,
         "head": first.head.0,
@@ -859,8 +870,14 @@ where
         "head_branch": outcome.head_branch().map(HeadBranch::name),
         "landing_check": landing,
     });
+    let retry = writer.release_error.is_some();
+    if let Some(error) = writer.release_error.take() {
+        line["release"] = "failed".into();
+        line["release_error"] = error.into();
+    }
     Ok(Report {
         outcome,
+        retry,
         landed,
         posted: writer.posted,
         refusal: writer.refusal,
@@ -1105,10 +1122,9 @@ where
                 created_at: linked.created_at.clone(),
                 review: latest_approval(&fresh.reviews).cloned(),
             });
-            tracker
-                .release(writer.issue.clone())
-                .await
-                .map_err(MergeError::Tracker)?;
+            if let Err(error) = tracker.release(writer.issue.clone()).await {
+                writer.release_error = Some(error.to_string());
+            }
             Ok(Outcome::Merged {
                 head: head.clone(),
                 merge_commit: pull.merge_commit,
