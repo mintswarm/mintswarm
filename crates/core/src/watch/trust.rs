@@ -81,7 +81,9 @@ use tokio::time::Instant;
 use super::{Normalised, ProjectSenders, chain};
 use crate::pins::{HostedLocations, HostedRepo, PinHost};
 use crate::probe::{ProbeVerdict, ProbeVerdicts};
-use crate::totals::{PollResult, PollSource, Polls};
+use crate::totals::{
+    Operational, OperationalClass, OperationalSource, PollResult, PollSource, Polls, itemless,
+};
 use crate::trust_permissions::{TrackerRoles, TrustRule};
 
 /// The least wait after a transient error: 30 s, or the host's `retry_after` when longer.
@@ -1035,8 +1037,39 @@ async fn sleep_until(at: Option<Instant>) {
 ///
 /// Each check of the head counts as one poll of the trust loop on `polls`: `changed` when it read
 /// a new settings commit, `unchanged` when the head was the one it holds, and `failed` when the
-/// check failed, on every try. Reads of the component names count nothing.
+/// check failed, on every try. Each transient failure of the head check or of the component
+/// names' read also counts one `retry` under its class and source `trust_loop`, through
+/// [`Polls::operational`]; a permanent failure counts none. The loop runs inside the item-less
+/// scope of `trust_loop` ([`itemless`]), so a rate-limited request it makes is counted under its
+/// resource.
 pub async fn trust_loop(
+    source: impl TrustSource,
+    project: &ProjectId,
+    senders: &ProjectSenders,
+    admission: &ProjectAdmission,
+    wake: &Notify,
+    polls: &Polls,
+    report: impl FnMut(TrustReport),
+) {
+    itemless(
+        OperationalSource::TrustLoop,
+        trust_checks(source, project, senders, admission, wake, polls, report),
+    )
+    .await;
+}
+
+/// Counts one `retry` of the trust loop for `error` when it is transient.
+fn count_retry(counts: &Operational, error: &TrustError) {
+    if let TrustError::Transient { class, .. } = error {
+        counts.retry(
+            OperationalSource::TrustLoop,
+            OperationalClass::of_read(class),
+        );
+    }
+}
+
+/// The checks of [`trust_loop`], inside its item-less scope.
+async fn trust_checks(
     source: impl TrustSource,
     project: &ProjectId,
     senders: &ProjectSenders,
@@ -1045,6 +1078,7 @@ pub async fn trust_loop(
     polls: &Polls,
     mut report: impl FnMut(TrustReport),
 ) {
+    let counts = polls.operational();
     let mut settings: Option<SettingsAdmission> = None;
     let mut names: Option<ComponentNames> = None;
     let mut settings_failures = Failures::default();
@@ -1079,6 +1113,7 @@ pub async fn trust_loop(
                     }
                 }
                 Err(error) => {
+                    count_retry(&counts, &error);
                     settings_failures.failed(&error, &mut report);
                     check_at = Instant::now() + error.wait();
                 }
@@ -1092,6 +1127,7 @@ pub async fn trust_loop(
                     changed = true;
                 }
                 Err(error) => {
+                    count_retry(&counts, &error);
                     names_failures.failed(&error, &mut report);
                     names_at = Instant::now() + error.wait();
                 }
