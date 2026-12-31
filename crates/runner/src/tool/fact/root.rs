@@ -29,13 +29,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use mintswarm_domain::facts::catalogue::{
-    ItemOutcome, LinkKind, Linked, Provenance, ProvenanceKind, ProvenanceSource,
-};
-use mintswarm_domain::facts::{Fact, Link, LinkTarget, RootFact, kinds};
+use mintswarm_domain::facts::catalogue::{ItemOutcome, ProvenanceSource};
 use mintswarm_domain::tracker::IssueType;
 use mintswarm_proto::otlp::Origin;
+use mintswarm_rules::decision_facts::provenance;
 use mintswarm_rules::exit::{Outcome, Unusable};
+use mintswarm_rules::root_fact::item_root;
 use serde_json::Value;
 
 use super::item::{self, Resolved};
@@ -147,38 +146,22 @@ fn write_root(
             .unwrap_or_default();
         return Ok(vec![format!("root: skipped ({name})")]);
     }
-    let links = match parent {
-        None => Vec::new(),
+    let parent = match parent {
+        None => None,
         Some(number) => {
             let key = resolved.item.key();
-            vec![Link {
-                linked: Linked {
-                    kind: LinkKind::Parent,
-                },
-                target: LinkTarget {
-                    item: item::key(key.owner(), key.repository(), number)
-                        .map_err(Unusable::new)?,
-                    concerns: None,
-                },
-                fact: None,
-            }]
+            Some(item::key(key.owner(), key.repository(), number).map_err(Unusable::new)?)
         }
     };
-    let fact = Fact::ItemRoot(RootFact {
-        item: resolved.item,
-        start: resolved.created_at,
+    let fact = item_root(
+        resolved.item,
+        resolved.created_at,
         end,
-        links,
-        attributes: kinds::ItemRoot {
-            provenance: Provenance {
-                kind: ProvenanceKind::Live,
-                source: ProvenanceSource::Tool,
-                gaps: None,
-            },
-            outcome,
-            landed_by,
-        },
-    });
+        outcome,
+        landed_by,
+        parent,
+        provenance(ProvenanceSource::Tool, Vec::new()),
+    );
     write_all(&[fact], dir, origin, clock)
 }
 
