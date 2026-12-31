@@ -1,6 +1,7 @@
 //! The `effect` handler on a real queue and [`FakeTracker`]: what the assignment job writes after
 //! each opening and ending, what it keeps while an approval is awaited, and what it does when the
-//! issue changes, a call fails or its lease lapses in the middle of a run. A [`Scripted`] tracker
+//! issue changes, a call fails or its lease lapses in the middle of a run; and when the body
+//! rewrite job writes a body, and when it writes nothing. A [`Scripted`] tracker
 //! makes each of these happen inside a call, so no test waits for a race.
 
 use std::collections::{HashMap, VecDeque};
@@ -20,7 +21,7 @@ use mintswarm_domain::interaction::InteractionEnding;
 use mintswarm_domain::project::TrackerRole;
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_domain::tracker::{
-    AssignmentReason, Assignments, Fields, Issue, IssueType, Login, TrackerBase,
+    AssignmentReason, Assignments, Fields, Issue, IssueBodies, IssueType, Login, TrackerBase,
 };
 use mintswarm_github::AssignedEvent;
 use mintswarm_proto::job::interaction::{NewInteraction, RecordedJob};
@@ -38,7 +39,9 @@ use tokio_postgres::{Client, Config, NoTls};
 use super::effect::{EffectHandler, EffectProject};
 use super::{ExecutorReport, Handlers, PlaneExecutor, PlaneJobHandler, Timings};
 use crate::migrations;
-use crate::queue::{InteractionOutcome, PgJobQueue, PgJobQueueError};
+use crate::queue::{
+    InteractionOutcome, PgJobQueue, PgJobQueueError, body_digest, body_rewrite_job,
+};
 use crate::state_sync::Served;
 use crate::state_sync::queue::PENDING_RETRY;
 use crate::testing::pg::silent::{Last, Relay, bounded, pool};
@@ -217,6 +220,22 @@ impl Assignments for Scripted {
         self.reach(At::Release).await?;
         self.inner.release_named(issue, who).await?;
         self.reach(At::Released).await
+    }
+}
+
+impl IssueBodies for Scripted {
+    async fn read_issue_body(&self, issue: IssueNumber) -> Result<String, Self::Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_issue_body(issue).await
+    }
+
+    async fn rewrite_issue_body(
+        &self,
+        issue: IssueNumber,
+        body: String,
+    ) -> Result<String, Self::Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.rewrite_issue_body(issue, body).await
     }
 }
 
@@ -1056,5 +1075,147 @@ async fn a_project_the_plane_does_not_serve_fails_the_attempt() {
     let nobody: Served<EffectProject<Scripted>> = Served::default();
     let handler = EffectHandler::shared(world.queue.clone(), nobody);
     assert!(handler.run(world.take().await.job).await.is_err());
+    assert_eq!(world.tracker.calls.load(Ordering::SeqCst), 0);
+}
+
+/// The body the tracker holds for [`ISSUE`] before a rewrite.
+const RAW_BODY: &str = "Follows up/stream#5 closely.";
+/// The body a body rewrite job asks for.
+const NEUTRAL_BODY: &str = "Follows (source reference removed) closely.";
+
+impl World {
+    /// Seeds [`ISSUE`] with `body`.
+    fn seed_body(&self, body: &str) {
+        self.tracker.inner.add_issue(Issue {
+            body: body.to_owned(),
+            ..issue(ISSUE.0)
+        });
+    }
+
+    /// Plans the body rewrite job of `issue` that writes [`NEUTRAL_BODY`] over a body read as
+    /// `seen`.
+    async fn plan_rewrite(&self, issue: IssueNumber, seen: &str) {
+        self.queue
+            .coalesce(body_rewrite_job(
+                &ProjectId(PROJECT.to_owned()),
+                &issue,
+                body_digest(seen),
+                NEUTRAL_BODY.to_owned(),
+            ))
+            .await
+            .expect("the job is planned");
+    }
+
+    /// The body rewrites the tracker recorded.
+    fn rewrites(&self) -> Vec<FakeWrite> {
+        self.tracker
+            .inner
+            .writes()
+            .into_iter()
+            .filter(|write| matches!(write, FakeWrite::RewriteIssueBody { .. }))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_body_rewrite_writes_the_planned_body() {
+    let world = World::new(false).await;
+    world.seed_body(RAW_BODY);
+    world.plan_rewrite(ISSUE, RAW_BODY).await;
+    assert_eq!(world.settle().await, [true]);
+    assert_eq!(
+        world.rewrites(),
+        [FakeWrite::RewriteIssueBody {
+            issue: ISSUE,
+            body: NEUTRAL_BODY.to_owned(),
+        }]
+    );
+    let held = world
+        .tracker
+        .inner
+        .read_issue_body(ISSUE)
+        .await
+        .expect("the issue is held");
+    assert_eq!(held, NEUTRAL_BODY);
+}
+
+#[tokio::test]
+async fn a_body_changed_since_the_plan_is_not_written() {
+    let world = World::new(false).await;
+    world.seed_body("A person rewrote it, up/stream#6 now.");
+    world.plan_rewrite(ISSUE, RAW_BODY).await;
+    assert_eq!(world.settle().await, [true]);
+    assert_eq!(world.rewrites(), []);
+}
+
+#[tokio::test]
+async fn a_body_rewrite_of_a_missing_issue_completes_with_no_write() {
+    let world = World::new(false).await;
+    world.plan_rewrite(IssueNumber(99), RAW_BODY).await;
+    assert_eq!(world.settle().await, [true], "one attempt, no retry");
+    assert_eq!(world.rewrites(), []);
+}
+
+#[tokio::test]
+async fn a_failed_body_read_is_tried_again() {
+    let world = World::new(false).await;
+    world.seed_body(RAW_BODY);
+    world.plan_rewrite(ISSUE, RAW_BODY).await;
+    world.tracker.inner.fail_next_call(FakeCall::ReadIssueBody);
+    assert_eq!(world.settle().await, [false, true]);
+    assert_eq!(world.rewrites().len(), 1);
+}
+
+#[tokio::test]
+async fn a_body_rewrite_on_a_source_key_is_refused_for_good() {
+    let world = World::with_role(false, TrackerRole::Source).await;
+    world.seed_body(RAW_BODY);
+    world.plan_rewrite(ISSUE, RAW_BODY).await;
+    let taken = world.take().await;
+    let id = taken.job.id.clone();
+    let failure = world
+        .handler()
+        .run(taken.job)
+        .await
+        .expect_err("a source write is refused")
+        .failure;
+    assert_eq!(failure.class, RetryClass::Never);
+    let decision = world
+        .queue
+        .fail(taken.fence, failure, Value::Null, RETRIES)
+        .await
+        .expect("the job fails");
+    assert_eq!(decision, Fenced::Accepted(RetryDecision::Refuse));
+    let job = id.0.parse::<i64>().expect("a decimal id");
+    let refused =
+        format!("SELECT count(*) FROM mintswarm.jobs WHERE id = {job} AND refused_at IS NOT NULL");
+    assert_eq!(world.count(&refused).await, 1, "refused_at is set");
+    world.make_due().await;
+    assert!(take(&world.queue, "b").await.is_none(), "never taken again");
+    assert_eq!(world.tracker.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(world.tracker.inner.writes(), []);
+}
+
+#[tokio::test]
+async fn a_body_rewrite_without_its_body_fails_before_any_read() {
+    let world = World::new(false).await;
+    world
+        .queue
+        .insert(
+            vec![NewJob {
+                scope: NewJobScope::Service(ServiceScope {
+                    project: ProjectId(PROJECT.to_owned()),
+                    issue: Some(ISSUE),
+                }),
+                kind: Kind::Job(JobKind::Effect),
+                executor: Executor::Plane,
+                payload: json!({ "action": "neutralise_body", "seen": "ab" }),
+                ..question(ISSUE.0, &[]).job
+            }],
+            Vec::new(),
+        )
+        .await
+        .expect("the job is stored");
+    assert!(world.handler().run(world.take().await.job).await.is_err());
     assert_eq!(world.tracker.calls.load(Ordering::SeqCst), 0);
 }

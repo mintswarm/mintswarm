@@ -111,7 +111,7 @@ use mintswarm_domain::item_dag::{ItemKey, reconcile_key};
 use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::tracker::{
     ArtifactReads, Assignments, CodeOwners, Collaborators, CommentEdits, Comments, FieldHistory,
-    Fields, Issues, LabelHistory, Links, Login, Reactions, Statuses, TrackerBase,
+    Fields, IssueBodies, Issues, LabelHistory, Links, Login, Reactions, Statuses, TrackerBase,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{
@@ -200,6 +200,7 @@ where
         + Assignments
         + Reactions
         + CommentEdits
+        + IssueBodies
         + ArtifactReads
         + FieldHistory
         + LabelHistory
