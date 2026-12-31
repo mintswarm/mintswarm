@@ -2091,9 +2091,10 @@ impl ApiListener {
 }
 
 /// Serves `api` with `watch` until `stop` resolves: it waits for the Control API's services, if
-/// any, while racing `stop`, gives the watch and the fact feed the auth service's session check
-/// when at least one login provider is served, then builds the routes once and serves them through the
-/// transcoder, with the Control API's descriptors and identity, forwarding the
+/// any, while racing `stop`, always gives the watch and the fact feed the auth service's session
+/// check, which they call while at least one login provider is served at the time of the call,
+/// a sessionless `Subscribe` stream ending when one is first served, then builds the routes once
+/// and serves them through the transcoder, with the Control API's descriptors and identity, forwarding the
 /// `x-mintswarm-client` and `authorization` headers, allowing the listener's origins and
 /// reading its session cookie, if any. Fails with [`ServeError::Watch`] when the transcoder cannot be
 /// built or the listener fails.
@@ -2113,14 +2114,8 @@ async fn serve_api<S: WatchLog + 'static>(
             () = &mut stop => return Ok(()),
         };
         let check = services.auth.session_check();
-        let (watch, facts) = if check.serves_providers() {
-            (
-                watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL),
-                services.facts.with_sessions(check.clone()),
-            )
-        } else {
-            (watch, services.facts)
-        };
+        let watch = watch.with_sessions(check.clone(), SESSION_RECHECK_INTERVAL);
+        let facts = services.facts.with_sessions(check.clone());
         Routes::new(WatchServiceServer::new(watch))
             .add_service(FactsServiceServer::new(facts))
             .add_service(ObserveServiceServer::new(services.observe))

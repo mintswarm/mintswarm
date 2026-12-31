@@ -61,9 +61,11 @@
 //!
 //! [`WatchService`] serves `Subscribe`, `ListWatchEvents`, `GetWatchEvent` and `GetServerInfo`
 //! over a store. `GetWatchEvent` reads one event by its id, as the event after the cursor just
-//! before it. [`WatchService::with_sessions`] makes every RPC call the session check first, and
-//! an open `Subscribe` stream checks its session again at most every
-//! [`SESSION_RECHECK_INTERVAL`], ending with `UNAUTHENTICATED` when the check refuses it.
+//! before it. [`WatchService::with_sessions`] makes every RPC call the session check first while
+//! at least one login provider is served at the time of the call, and a `Subscribe` stream
+//! opened with a session checks it again at most every [`SESSION_RECHECK_INTERVAL`], ending with
+//! `UNAUTHENTICATED` when the check refuses it. A stream opened without a session ends with
+//! `UNAUTHENTICATED` when a login provider is first served.
 //! `Subscribe` streams wake on a head watch, a `tokio::sync::watch` of the newest stored
 //! event's cursor. The head moves only forward: [`Ingest`] advances it after each committed
 //! append, and [`follow_head`] after each poll of the store, which picks up what other instances
