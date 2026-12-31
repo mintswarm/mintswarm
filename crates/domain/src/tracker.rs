@@ -1213,7 +1213,9 @@ pub trait Merges: TrackerBase {
     /// on and the sources it reads from.
     fn neutralise(&self, text: &str, surface: Surface) -> Neutralised;
 
-    /// The commits of pull request `pr`, oldest first.
+    /// The commits of pull request `pr`, oldest first. A host that lists only so many commits
+    /// of a pull request (GitHub: 250) fails the read of a longer one rather than give part of
+    /// its list.
     fn read_pull_commits(
         &self,
         pr: PrNumber,
