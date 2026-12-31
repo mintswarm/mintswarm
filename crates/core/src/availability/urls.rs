@@ -6,6 +6,7 @@
 //! - labels, fields, approvals, artefact updates and comments: the issue, or the pull request
 //!   for a pull request target ("the issue or PR", §12);
 //! - merge: the pull request;
+//! - any of these on a repository target: the repository's page;
 //! - branch protection, rulesets and repository settings: the repository's settings pages;
 //! - issue types and issue fields: the organisation's settings page;
 //! - a settings-branch write: the repository's branches, where its settings branch is;
@@ -20,11 +21,16 @@ use super::Target;
 /// The fallback URL of `action` on `target`, on the git host `git`.
 pub fn fallback_url(git: &GitHost, action: ActionKind, target: &Target) -> String {
     let repository = target.repository();
-    let number = target.number();
     let base = format!("https://{git}/{repository}");
     match action {
-        ActionKind::Review => format!("{base}/pull/{number}/files"),
-        ActionKind::Merge => format!("{base}/pull/{number}"),
+        ActionKind::Review => match target.number() {
+            Some(number) => format!("{base}/pull/{number}/files"),
+            None => base,
+        },
+        ActionKind::Merge => match target.number() {
+            Some(number) => format!("{base}/pull/{number}"),
+            None => base,
+        },
         ActionKind::BranchProtection => format!("{base}/settings/branches"),
         ActionKind::Rulesets => format!("{base}/settings/rules"),
         ActionKind::RepositorySettings => format!("{base}/settings"),
@@ -51,11 +57,14 @@ pub fn fallback_url(git: &GitHost, action: ActionKind, target: &Target) -> Strin
         | ActionKind::ApproveDesign
         | ActionKind::ApprovePlan
         | ActionKind::ApproveDecomposition => match target {
-            Target::Item { .. } => format!("{base}/issues/{number}"),
-            Target::Pull { .. } => format!("{base}/pull/{number}"),
-            Target::Comment { comment, .. } => {
+            Target::Item { number, .. } => format!("{base}/issues/{number}"),
+            Target::Pull { number, .. } => format!("{base}/pull/{number}"),
+            Target::Comment {
+                number, comment, ..
+            } => {
                 format!("{base}/issues/{number}#issuecomment-{comment}")
             }
+            Target::Repository { .. } => base,
         },
     }
 }

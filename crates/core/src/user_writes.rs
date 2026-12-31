@@ -391,12 +391,18 @@ impl UserWritePath {
     }
 }
 
-/// The record's target: `owner/name#N`, or `owner/name#N/comments/ID` for a comment.
+/// The record's target: `owner/name#N`, `owner/name#N/comments/ID` for a comment, or
+/// `owner/name` for a repository.
 fn target_name(target: &Target) -> String {
-    let base = format!("{}#{}", target.repository(), target.number());
+    let repository = target.repository();
     match target {
-        Target::Comment { comment, .. } => format!("{base}/comments/{comment}"),
-        Target::Item { .. } | Target::Pull { .. } => base,
+        Target::Comment {
+            number, comment, ..
+        } => format!("{repository}#{number}/comments/{comment}"),
+        Target::Item { number, .. } | Target::Pull { number, .. } => {
+            format!("{repository}#{number}")
+        }
+        Target::Repository { .. } => repository.to_owned(),
     }
 }
 

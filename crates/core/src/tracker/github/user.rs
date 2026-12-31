@@ -175,7 +175,7 @@ impl UserWrite {
 
     /// Whether `target` fits the write, with no call: an edit and a reaction need a comment, a
     /// review a pull request, an artefact update, a field and the three approvals an issue, and a
-    /// comment and the labels take an issue or a pull request.
+    /// comment and the labels take an issue or a pull request. No item write takes a repository.
     ///
     /// # Errors
     ///
@@ -279,7 +279,11 @@ impl UserWrites {
                 value: target.repository().to_owned(),
             })
         })?;
-        let issue = IssueNumber(target.number());
+        let issue = IssueNumber(
+            target
+                .number()
+                .ok_or(InvalidTarget { kind: write.kind() })?,
+        );
         match write {
             UserWrite::Comment { body }
             | UserWrite::ApproveDesign { body }
@@ -416,7 +420,9 @@ async fn set_field(
 fn comment_of(target: &Target, kind: ActionKind) -> Result<u64, UserWriteError> {
     match target {
         Target::Comment { comment, .. } => Ok(*comment),
-        Target::Item { .. } | Target::Pull { .. } => Err(InvalidTarget { kind }.into()),
+        Target::Item { .. } | Target::Pull { .. } | Target::Repository { .. } => {
+            Err(InvalidTarget { kind }.into())
+        }
     }
 }
 
