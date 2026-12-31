@@ -375,6 +375,42 @@ describe("the administration tools", { timeout: 30_000 }, () => {
       expect(fake.callsOf("beginHostConfirm")).toHaveLength(2);
     });
 
+    it("drops every held code when a session read shows the window open with no purpose", async () => {
+      const on = await server();
+      fake.answers.set("getSession", sessionOf("session-1", "token"));
+      fake.answers.set("getAcceptedState", acceptedState(defaultBranch(AvailabilityState.CONFIRM)));
+      fake.queue("beginHostConfirm", hostCode("HELD", on.scheduler.time + 600_000));
+      expect(confirms(await json(on, "accepted_state", { repository: REPOSITORY }))).toMatchObject([
+        { code: "HELD" },
+      ]);
+
+      fake.queue(
+        "getSession",
+        sessionOf("session-1", "token", {
+          open: true,
+          closesAtMs: on.scheduler.time + 600_000,
+        }),
+      );
+      expect(await json(on, "session")).toMatchObject({ admin_window: { open: true } });
+      fake.queue("beginHostConfirm", hostCode("FRESH", on.scheduler.time + 600_000));
+      expect(confirms(await json(on, "accepted_state", { repository: REPOSITORY }))).toMatchObject([
+        { code: "FRESH" },
+      ]);
+      expect(fake.callsOf("beginHostConfirm")).toHaveLength(2);
+    });
+
+    it("never holds a code whose BeginHostConfirm answer has no expires_at", async () => {
+      const on = await server();
+      fake.answers.set("getSession", sessionOf("session-1", "token"));
+      fake.answers.set("getAcceptedState", acceptedState(defaultBranch(AvailabilityState.CONFIRM)));
+      fake.answers.set("beginHostConfirm", {
+        value: create(BeginHostConfirmResponseSchema, { code: "UNTIMED" }),
+      });
+      await json(on, "accepted_state", { repository: REPOSITORY });
+      await json(on, "accepted_state", { repository: REPOSITORY });
+      expect(fake.callsOf("beginHostConfirm")).toHaveLength(2);
+    });
+
     it("takes the host arm for a provider the plane does not list", async () => {
       const on = await server();
       fake.answers.set("getSession", sessionOf("session-1", "retired"));
