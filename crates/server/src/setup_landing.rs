@@ -54,7 +54,7 @@ use mintswarm_github::{
     ActorType, BypassActor, BypassMode, ClientError, Clock, Conditions, ContentLimiter,
     Enforcement, EnvoyConfig, EnvoyConfigError, GitHubReads, KeyStoreEnv, KeyStoreError, Kinds,
     Permissions, ReadError, RefNameCondition, RequiredStatusChecksRule, Rule, Ruleset,
-    RulesetClient, RulesetError, RulesetTarget, StatusCheck, TimedCheckRun, Token,
+    RulesetClient, RulesetError, RulesetTarget, Sources, StatusCheck, TimedCheckRun, Token,
 };
 
 use crate::setup_envoy::{EnvoyError, present, say, sign_in, state};
@@ -347,8 +347,10 @@ pub async fn run(
 }
 
 /// The repository's locator as its entry names it, its work branch and its required CI
-/// checks, from the setup file at `path`.
-fn entry(path: &Path, repo: &str) -> Result<(String, BranchName, Vec<String>), StepError> {
+/// checks, from the setup file at `path`, and the token sources the file names: its source
+/// trackers, each marked as a code repository where the file also names it as one. The file is
+/// read as a draft, as a setup step's project may have no settings location yet.
+fn entry(path: &Path, repo: &str) -> Result<(String, BranchName, Vec<String>, Sources), StepError> {
     let text = std::fs::read_to_string(path).map_err(|source| StepError::ReadSetup {
         path: path.to_owned(),
         source,
@@ -369,22 +371,8 @@ fn entry(path: &Path, repo: &str) -> Result<(String, BranchName, Vec<String>), S
         found.repository.clone(),
         found.setup.work_branch.clone(),
         found.setup.required_ci(),
+        RecordSources::of_draft(&draft).token_sources(),
     ))
-}
-
-/// The token sources the project setup file at `path` names: its source trackers, each marked
-/// as a code repository where the file also names it as one. The file is read as a draft, as a
-/// setup step's project may have no settings location yet.
-fn setup_sources(path: &std::path::Path) -> Result<mintswarm_github::Sources, StepError> {
-    let text = std::fs::read_to_string(path).map_err(|source| StepError::ReadSetup {
-        path: path.to_owned(),
-        source,
-    })?;
-    let draft = load_project_setup(&text).map_err(|source| StepError::LoadSetup {
-        path: path.to_owned(),
-        source,
-    })?;
-    Ok(RecordSources::of_draft(&draft).token_sources())
 }
 
 async fn settle(
@@ -396,7 +384,7 @@ async fn settle(
     stdout: &mut impl Write,
 ) -> Result<(), StepError> {
     let api = source.api_base.as_str();
-    let (repository, branch, required_ci) = entry(&request.setup, &request.repo)?;
+    let (repository, branch, required_ci, sources) = entry(&request.setup, &request.repo)?;
     let (owner, repo) =
         split_repo(&repository).ok_or_else(|| StepError::Repository(repository.clone()))?;
 
@@ -406,7 +394,6 @@ async fn settle(
     let envoy = EnvoyConfig::resolve(&lookup, &env.home)?;
 
     // The bootstrap check, as the keeper, minted with the setup record's token sources.
-    let sources = setup_sources(&request.setup)?;
     let keeper_token = mint_token(
         Role::Keeper,
         owner,

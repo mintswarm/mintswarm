@@ -45,7 +45,7 @@ use mintswarm_github::{
     ActorType, AppConfig, BotIdentity, BypassActor, BypassMode, ClientError, Clock, Conditions,
     ConfigError, ContentLimiter, Enforcement, EnvoyConfig, EnvoyConfigError, GitDataError,
     GitDataWrites, KeyStoreEnv, KeyStoreError, PullRequestRule, RefNameCondition,
-    RequiredStatusChecksRule, Rule, Ruleset, RulesetClient, RulesetError, RulesetTarget,
+    RequiredStatusChecksRule, Rule, Ruleset, RulesetClient, RulesetError, RulesetTarget, Sources,
     StatusCheck, Token,
 };
 use serde::Serialize;
@@ -424,8 +424,10 @@ pub async fn run(
     }
 }
 
-/// The store's repository and branch, from the setup file at `path`.
-fn store(path: &Path) -> Result<(String, BranchName), StepError> {
+/// The store's repository and branch, from the setup file at `path`, and the token sources it
+/// names: its source trackers, each marked as a code repository where the file also names it as
+/// one. The file is read as a draft, as a setup step's project may have no settings location yet.
+fn store(path: &Path) -> Result<(String, BranchName, Sources), StepError> {
     let text = std::fs::read_to_string(path).map_err(|source| StepError::ReadSetup {
         path: path.to_owned(),
         source,
@@ -435,22 +437,11 @@ fn store(path: &Path) -> Result<(String, BranchName), StepError> {
         source,
     })?;
     let memories = draft.memories();
-    Ok((memories.repository.clone(), memories.branch.clone()))
-}
-
-/// The token sources the project setup file at `path` names: its source trackers, each marked
-/// as a code repository where the file also names it as one. The file is read as a draft, as a
-/// setup step's project may have no settings location yet.
-fn setup_sources(path: &std::path::Path) -> Result<mintswarm_github::Sources, StepError> {
-    let text = std::fs::read_to_string(path).map_err(|source| StepError::ReadSetup {
-        path: path.to_owned(),
-        source,
-    })?;
-    let draft = load_project_setup(&text).map_err(|source| StepError::LoadSetup {
-        path: path.to_owned(),
-        source,
-    })?;
-    Ok(RecordSources::of_draft(&draft).token_sources())
+    Ok((
+        memories.repository.clone(),
+        memories.branch.clone(),
+        RecordSources::of_draft(&draft).token_sources(),
+    ))
 }
 
 async fn settle(
@@ -461,7 +452,7 @@ async fn settle(
     stdout: &mut impl Write,
 ) -> Result<(), StepError> {
     let api = source.api_base.as_str();
-    let (repository, branch) = store(&request.setup)?;
+    let (repository, branch, sources) = store(&request.setup)?;
     let (owner, repo) =
         split_repo(&repository).ok_or_else(|| StepError::Repository(repository.clone()))?;
 
@@ -477,7 +468,6 @@ async fn settle(
 
     // The bee: its installation, its token and the store branch's ref, minted with the setup
     // record's token sources.
-    let sources = setup_sources(&request.setup)?;
     let bee_client =
         bee_token_client(source, &lookup, Ok(env), sources).map_err(StepError::Mint)?;
     let mint = |error| StepError::Mint(MintError::Token(error));
