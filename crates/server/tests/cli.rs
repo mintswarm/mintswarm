@@ -1039,7 +1039,10 @@ fn approvals_commands_reads_an_edited_template_at_each_call() {
     )
     .expect("written");
     let (stdout, stderr) = commands_with(dir.path());
-    assert_eq!(stdout, "* approve (plan)\n* reject (plan)\n* help (plan)\n");
+    assert_eq!(
+        stdout,
+        "* approve (plan)\n* changes (plan)\n* reject (plan)\n* help (plan)\n"
+    );
     assert!(stderr.is_empty(), "{stderr}");
     // A template that does not parse, and one that does not render: the default, named.
     for broken in ["{% for %}", "{{ missing.value }}"] {
