@@ -382,8 +382,8 @@ terms:
   - term: "command"
     definition: >-
       A line of a tracker comment, standing alone outside quotes and code, that gives one of the
-      command words the plane acts on: approve, reject or help; a reject may name a target
-      stage, and the comment's other lines are its note.
+      command words the plane acts on: approve, changes, reject or help; a reject may name a
+      target stage, and the comment's other lines are its note.
     kind: "project"
     see: ["partial reading", "stage"]
     refs: ["crates/rules/src/command.rs"]
@@ -1089,11 +1089,11 @@ terms:
 
   - term: "approval record"
     definition: >-
-      The comment posted when a plan, a design or a decomposition is approved or rejected, by a
-      person or under a delegated policy: its decision marker and steer line, the answer marker
-      of the command it answers, the stable line with who decided and when, the same in a
-      sentence, the package's URL and digest line, the binding list, and the note. It is the
-      commit point of the decision.
+      The comment posted when a plan, a design or a decomposition is approved, sent back with
+      changes requested or rejected, by a person or under a delegated policy: its decision
+      marker and steer line, the answer marker of the command it answers, the stable line with
+      who decided and when, the same in a sentence, the package's URL and digest line, the
+      binding list, and the note. It is the commit point of the decision.
     kind: "project"
     see: ["approval package", "binding list", "keeper", "stable line"]
     not: ["decision record"]
@@ -5273,3 +5273,21 @@ terms:
     kind: "domain"
     see: ["ID token", "fresh sign-in"]
     refs: ["https://openid.net/specs/openid-connect-core-1_0.html#IDToken"]
+
+  - term: "plane-facts pass"
+    definition: >-
+      The session's pass over the tracker, Session procedure step 14, that finds the keeper's
+      approval and merge-ready records the plane posted and runs, once per record, the skills
+      that do the writes the plane leaves to the session.
+    kind: "project"
+    see: ["plane fact", "approval record", "merge-ready record"]
+    refs: [".mintswarm/dogfood/github/README.md"]
+
+  - term: "placeholder run"
+    definition: >-
+      The stage run a fact attaches to when the item's run of that stage was never recorded as
+      started, named unrecorded-<stage> and marked with the gap run_unrecorded.
+    kind: "project"
+    see: ["stage run", "fact"]
+    refs: ["crates/rules/src/decision_facts.rs"]
+    symbols: ["placeholder", "PLACEHOLDER_PREFIX", "RUN_UNRECORDED"]
