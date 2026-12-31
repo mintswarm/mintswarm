@@ -226,8 +226,32 @@ test("the dialog shows the diff as text, with no link, and its truncation note",
   expect(dialog.querySelector("pre")?.textContent).toBe(LINK_LIKE);
   expect(within(dialog).queryByRole("link")).toBeNull();
   expect(dialog.querySelector("a")).toBeNull();
-  expect(within(dialog).getByText(/cut short/).textContent).toContain("9000");
+  expect(within(dialog).getByText(/cut short/).textContent).toContain("9000 bytes");
 });
+
+test.each([
+  ["act", ACT],
+  ["confirm", CONFIRM],
+])(
+  "a branch with nothing pending and %s shows no accept-owners control",
+  async (_, acceptOwners) => {
+    const inSync: AcceptedBranchStateJson = {
+      branch: "ACCEPTED_BRANCH_DEFAULT",
+      branchName: "master",
+      acceptedCommit: "aaa111",
+      owners: { logins: ["octocat"] },
+      acceptOwners,
+    };
+    renderPage({ [ACCEPTED_STATE]: [[200, { branches: [inSync, SETTINGS] }]] });
+
+    const master = await branchSection("master");
+    expect(within(master).getByText("Nothing is pending.")).toBeDefined();
+    expect(within(master).queryByRole("button")).toBeNull();
+    const settings = await branchSection("mintswarm-settings");
+    expect(within(settings).queryByText("Nothing is pending.")).toBeNull();
+    expect(within(settings).getByRole("button", { name: "Accept owners" })).toBeDefined();
+  },
+);
 
 test("the dialog shows the resulting owners for a branch with no accepted state", async () => {
   renderPage({});

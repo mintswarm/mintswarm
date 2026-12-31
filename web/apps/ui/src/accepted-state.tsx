@@ -87,8 +87,7 @@ function PendingView({ pending }: { readonly pending: PendingChangeJson }) {
         <pre>{pending.diff.text ?? ""}</pre>
         {pending.diff.truncated === true && (
           <p>
-            The diff is cut short; the whole is {String(pending.diff.originalLength ?? 0)}{" "}
-            characters.
+            The diff is cut short; the whole is {String(pending.diff.originalLength ?? 0)} bytes.
           </p>
         )}
       </>
@@ -217,7 +216,11 @@ function BranchView({
       {branch.codeOwnerReviewWarning === true && (
         <p>Warning: this branch does not require a Code Owners review.</p>
       )}
-      <ActionControl availability={branch.acceptOwners} label="Accept owners" onAct={onAccept} />
+      {branch.pending === undefined ? (
+        <p>Nothing is pending.</p>
+      ) : (
+        <ActionControl availability={branch.acceptOwners} label="Accept owners" onAct={onAccept} />
+      )}
     </section>
   );
 }
