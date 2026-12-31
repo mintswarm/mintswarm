@@ -621,7 +621,10 @@ fn the_approver_is_the_latest_approved_review_the_first_of_equals() {
         latest_approval(&[pending.clone(), early.clone()]),
         Some(&early)
     );
-    assert_eq!(latest_approval(&[pending.clone()]), Some(&pending));
+    assert_eq!(
+        latest_approval(std::slice::from_ref(&pending)),
+        Some(&pending)
+    );
 }
 
 #[tokio::test]
