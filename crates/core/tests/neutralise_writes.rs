@@ -6,6 +6,8 @@
 //!   another set of source blockers posts again;
 //! - each text write of the tracker and the keeper's client sends what `neutralise` gives for
 //!   its surface when the text names the source;
+//! - a squash merge sends its title and message as the tracker's `neutralise` gives them on the
+//!   squash surfaces;
 //! - on a fork of the source, a bare `#N` reaches the tracker unchanged;
 //! - a text with no source reference reaches the tracker byte-identical.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
@@ -24,9 +26,10 @@ use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::source_ref::{RepoLocator, SourceRefs, SourceRepo, Surface, neutralise};
 use mintswarm_domain::tracker::{
-    Comment, CommentEdits, Comments, Dependency, IssueType, Issues, Login, ReviewApprovals,
-    SubItem, ThreadWrites,
+    Comment, CommentEdits, Comments, Dependency, IssueType, Issues, Login, Merges,
+    ReviewApprovals, SubItem, ThreadWrites,
 };
+use mintswarm_github::test_fixtures::pulls::PR_400;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_github::test_fixtures::writes::{ARTIFACT_UPDATED, COMMENT_EDITED};
 use mintswarm_github::{
@@ -596,4 +599,50 @@ async fn a_text_with_no_source_reference_is_sent_byte_identical() {
     for (what, _, raw, sent) in writes {
         assert_eq!(sent.as_bytes(), raw.as_bytes(), "{what}");
     }
+}
+
+/// Squash-merges pull request 400 through the tracker on `landing`, with `title` and `message`
+/// neutralised by the tracker, and gives the `commit_title` and `commit_message` the PUT sent.
+async fn squash_merge(landing: &str, title: &str, message: &str) -> (String, String) {
+    let github = Responder::start().await;
+    let tracker = tracker(&github, landing);
+    let pr_400: Value = serde_json::from_str(PR_400).unwrap();
+    github.reply(200, pr_400["merge_ok"].to_string());
+    tracker
+        .merge(
+            &Token::new("ghs_m3rgeT0kenV4lue".to_owned(), u64::MAX),
+            PrNumber(400),
+            RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            tracker.neutralise(title, Surface::SquashTitle),
+            tracker.neutralise(message, Surface::SquashMessage),
+        )
+        .await
+        .unwrap();
+    let request = github.requests().pop().unwrap();
+    assert_eq!(request.method, "PUT", "{}", request.path);
+    (
+        field(&request, "commit_title"),
+        field(&request, "commit_message"),
+    )
+}
+
+#[tokio::test]
+async fn a_squash_merge_sends_its_title_and_message_neutralised() {
+    let title = format!("feat(core): {SOURCED} (#400)");
+    let (sent_title, sent_message) = squash_merge(LANDING, &title, SOURCED).await;
+    assert_ne!(sent_title, title, "the source references went out");
+    assert_eq!(
+        sent_title,
+        neutralised(&title, Surface::SquashTitle, LANDING)
+    );
+    assert_ne!(sent_message, SOURCED, "the source references went out");
+    assert_eq!(
+        sent_message,
+        neutralised(SOURCED, Surface::SquashMessage, LANDING)
+    );
+
+    let title = "feat(core): no source (#400)";
+    let (sent_title, sent_message) = squash_merge(LANDING, title, PLAIN).await;
+    assert_eq!(sent_title.as_bytes(), title.as_bytes());
+    assert_eq!(sent_message.as_bytes(), PLAIN.as_bytes());
 }
