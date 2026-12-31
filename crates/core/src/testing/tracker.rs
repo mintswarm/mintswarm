@@ -3023,7 +3023,7 @@ static FAKE_LANDING: LazyLock<RepoLocator> =
 impl Merges for FakeTracker {
     type MergeToken = Token;
 
-    /// [`neutralise`] on [`FAKE_LANDING`] with no sources, so every text comes back
+    /// [`neutralise`] on `FAKE_LANDING`, `fake/fake`, with no sources, so every text comes back
     /// byte-identical.
     fn neutralise(&self, text: &str, surface: Surface) -> Neutralised {
         neutralise(text, surface, &FAKE_LANDING, &SourceRefs::empty())

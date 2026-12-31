@@ -255,6 +255,16 @@ pub enum GitHubTrackerError {
     /// sent.
     #[error("the tracker's kinds are read from labels, and only issue types are written")]
     KindLabels,
+    /// The pull request has more commits than GitHub lists
+    /// ([`MAX_PR_COMMITS`](mintswarm_github::MAX_PR_COMMITS)), so its commit list cannot be read
+    /// in full.
+    #[error("#{} has {total} commits, more than GitHub lists", pr.0)]
+    CommitsTruncated {
+        /// The pull request.
+        pr: PrNumber,
+        /// Its commit count.
+        total: u64,
+    },
     /// The tracker does not support the operation yet; nothing was sent.
     #[error("the GitHub tracker does not support {operation}")]
     Unsupported {
@@ -309,6 +319,7 @@ impl ReadFailure for GitHubTrackerError {
             | Self::LabelsNotSet { .. }
             | Self::KindNotMapped { .. }
             | Self::KindLabels
+            | Self::CommitsTruncated { .. }
             | Self::Unsupported { .. } => false,
         }
     }
@@ -1199,25 +1210,33 @@ impl<T: InstallationTokens> MergeTokens<GitHubTracker<T>> for GitHubTracker<T> {
 impl<T: InstallationTokens> Merges for GitHubTracker<T> {
     type MergeToken = Token;
 
-    /// Merges with `token`, never asking the tracker's [`InstallationTokens`]. GitHub's 409 is
-    /// [`MergeOutcome::HeadMoved`] and its 405 [`MergeOutcome::NotMergeable`]; every other
-    /// failure is [`GitHubTrackerError::Merge`].
     /// Neutralises through the tracker's [`LandingRefs`], as every other text it writes.
     fn neutralise(&self, text: &str, surface: Surface) -> Neutralised {
         self.landing.neutralised(text, surface)
     }
 
-    /// Reads with a read-only token, [`GitHubTracker::read_permissions`].
+    /// Reads with a read-only token, [`GitHubTracker::read_permissions`]. A pull request with
+    /// more than [`MAX_PR_COMMITS`](mintswarm_github::MAX_PR_COMMITS) commits, which GitHub
+    /// does not list in full, is [`GitHubTrackerError::CommitsTruncated`].
     async fn read_pull_commits(&self, pr: PrNumber) -> Result<Vec<PrCommit>, Self::Error> {
         let token = self.read_token().await?;
-        Ok(self
+        let read = self
             .clients
             .reads
-            .read_pull_commits(&token, pr)
-            .await?
-            .commits)
+            .read_pull_commits(&token, pr.clone())
+            .await?;
+        if read.truncated {
+            return Err(GitHubTrackerError::CommitsTruncated {
+                pr,
+                total: read.total,
+            });
+        }
+        Ok(read.commits)
     }
 
+    /// Merges with `token`, never asking the tracker's [`InstallationTokens`]. GitHub's 409 is
+    /// [`MergeOutcome::HeadMoved`] and its 405 [`MergeOutcome::NotMergeable`]; every other
+    /// failure is [`GitHubTrackerError::Merge`].
     async fn merge(
         &self,
         token: &Token,

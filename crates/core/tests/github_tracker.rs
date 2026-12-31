@@ -1718,6 +1718,39 @@ fn merge_token() -> Token {
 const SQUASH_MESSAGE: &str = "* feat(domain): read issues\n\n* fix(domain): read pulls\n\n---------\n\nCo-authored-by: Ann <ann@example.com>";
 
 #[tokio::test]
+async fn a_pull_request_with_more_commits_than_github_lists_fails_the_read() {
+    let responder = Responder::start().await;
+    let commits: Value =
+        serde_json::from_str(mintswarm_github::test_fixtures::cla::PULL_COMMITS).unwrap();
+    let page = |from: usize, count: usize| {
+        let page: Vec<Value> = (from..from + count)
+            .map(|n| {
+                let mut commit = commits[0].clone();
+                commit["sha"] = format!("{n:040x}").into();
+                commit
+            })
+            .collect();
+        Value::Array(page).to_string()
+    };
+    responder.reply(200, page(0, 100));
+    responder.reply(200, page(100, 100));
+    responder.reply(200, page(200, 50));
+    let mut pull: Value =
+        serde_json::from_str(mintswarm_github::test_fixtures::cla::PULL_COMMITS_PULL).unwrap();
+    pull["commits"] = 251.into();
+    responder.reply(200, pull.to_string());
+    let error = tracker(&responder).read_pull_commits(PR).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            GitHubTrackerError::CommitsTruncated { pr: PR, total: 251 }
+        ),
+        "{error:?}"
+    );
+    assert!(!error.may_clear(), "a longer list never clears");
+}
+
+#[tokio::test]
 async fn pull_commits_are_read_with_a_read_token() {
     let responder = Responder::start().await;
     responder.reply(200, mintswarm_github::test_fixtures::cla::PULL_COMMITS);
