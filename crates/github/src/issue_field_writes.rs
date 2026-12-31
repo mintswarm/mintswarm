@@ -1,5 +1,8 @@
-//! Creating an organisation's issue fields and adding options to one, with the operator's token,
-//! for the operator's `project fields setup` (#313). It never renames or removes an option.
+//! Creating an organisation's issue fields and adding options to one, with the token its caller
+//! gives it: the operator's for the operator's `project fields setup` (#313), and a person's user
+//! token for their admin write of the action endpoint table's `issue_fields` row (design #634
+//! §10.2 and §12), whose permissions are [`IssueFieldWrites::permissions`]. It never renames or
+//! removes an option.
 //!
 //! - [`IssueFieldWrites::fields`] lists the organisation's issue fields by name and id, and
 //!   [`IssueFieldWrites::field`] reads one field's options by id.
@@ -22,10 +25,12 @@ use serde_json::{Value, json};
 
 use mintswarm_domain::retry::{Exhausted, RetryPolicy};
 
+use crate::admin::OrgAdmin;
 use crate::config::valid_name;
 use crate::rest::{ClientError, Reply, Rest};
 use crate::retry::Gate;
 use crate::secret::Token;
+use crate::token::Permissions;
 
 /// Fields are listed this many to a page.
 const PER_PAGE: usize = 100;
@@ -125,6 +130,12 @@ impl IssueFieldWrites {
     pub fn with_retry(mut self, policy: RetryPolicy) -> Self {
         self.rest = self.rest.with_policy(policy);
         self
+    }
+
+    /// The permissions a token for the writes holds: the organisation admin set,
+    /// [`OrgAdmin::permissions`].
+    pub fn permissions() -> Permissions {
+        OrgAdmin::permissions()
     }
 
     fn fields_path(&self) -> String {
