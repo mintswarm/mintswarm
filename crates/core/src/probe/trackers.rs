@@ -6,8 +6,10 @@
 //! - **tracking, from the host:** its repository has issues enabled, and its installation holds
 //!   `issues: write` and `metadata: read`;
 //! - **tracking, from the mapping:** it has `kinds` and `state`; in `issue_types` mode every type
-//!   the kinds name exists on the account; in labels mode every label a section names exists,
-//!   a missing one being a warning when the installation can create it, and a missing
+//!   the kinds name exists on the account, which is not read for a tracker whose record role is
+//!   source, its tokens asking for no more than issues and metadata read
+//!   ([`MissingCapability::IssueTypesUnchecked`]); in labels mode every label a section names
+//!   exists, a missing one being a warning when the installation can create it, and a missing
 //!   capability when it cannot. The sections are the kinds, the components over the project's
 //!   components, the state over its options, the two verdicts over the five bands of
 //!   [`BANDS`], and each field role over its options; `short_title` names no fixed label and is
@@ -191,7 +193,11 @@ async fn tracking<H: ProjectProbeHost>(
         && kinds.source() == KindSource::IssueTypes
     {
         let names = kind_names(mapping);
-        if !names.is_empty() {
+        if !names.is_empty() && tracker.role == TrackerRole::Source {
+            // A source's tokens ask for no more than `issues: read` and `metadata: read`, so its
+            // owner's issue types are not read.
+            missing.push(MissingCapability::IssueTypesUnchecked);
+        } else if !names.is_empty() {
             match reads.issue_types(&repo, &covered.credential).await {
                 Ok(types) => {
                     let absent = absent_from(&names, &types);

@@ -1,7 +1,8 @@
 //! The project probe's GitHub host against a scripted local server: the installation read as an
 //! App, none on a 404 and the id and permissions on a 200, the credentialed head and role reads
 //! minted for the credential's installation and repository, a 403 read as inaccessible, and a
-//! rate limit on a role read or the installation read classed as one. Only variants, classes and
+//! rate limit on a role read or the installation read classed as one, and a keeper client carrying
+//! a source that reads its issues but refuses its issue types unsent. Only variants, classes and
 //! requests are checked.
 // Not redundant: clippy's `allow-unwrap-in-tests` covers a `tests/` crate only under `cfg(test)`.
 #![cfg(test)]
@@ -21,7 +22,9 @@ use mintswarm_domain::project::AppRole;
 use mintswarm_domain::tracker::Login;
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::test_fixtures::responder::Responder;
-use mintswarm_github::{Clock, IssuesReadable, RetryPolicy, SecretBytes, TokenClient};
+use mintswarm_github::{
+    Clock, IssuesReadable, RetryPolicy, SecretBytes, SourceRepository, Sources, TokenClient,
+};
 use serde_json::{Value, json};
 
 /// The keeper App's id.
@@ -66,24 +69,30 @@ fn single_attempt() -> RetryPolicy {
     }
 }
 
-/// The keeper's token client on `github`, one attempt per request.
-fn keeper_client(github: &Responder) -> Arc<TokenClient> {
+/// The keeper's token client on `github`, carrying `sources`, one attempt per request.
+fn keeper_client(github: &Responder, sources: Sources) -> Arc<TokenClient> {
     Arc::new(
         TokenClient::with_app_key(
             github.base.clone(),
             APP_ID,
             SecretBytes::new(private_key().to_vec()),
             Clock::from_fn(|| NOW),
-            mintswarm_github::Sources::from_records([]),
+            sources,
         )
         .unwrap()
         .with_retry(single_attempt()),
     )
 }
 
-/// The probe host on `github`, its pin host minting as the keeper, holding the keeper's key.
+/// The probe host on `github`, its pin host minting as the keeper, holding the keeper's key,
+/// whose client names no source.
 fn host(github: &Responder) -> GitHubProbeHost<TokenClient> {
-    let keeper = keeper_client(github);
+    host_with(github, Sources::from_records([]))
+}
+
+/// [`host`], with the keeper's client carrying `sources`.
+fn host_with(github: &Responder, sources: Sources) -> GitHubProbeHost<TokenClient> {
+    let keeper = keeper_client(github, sources);
     let pins = GitHubPinHost::new(
         &github.base,
         Arc::clone(&keeper),
@@ -352,4 +361,27 @@ async fn the_repository_read_asks_for_metadata_only() {
         Some(&json!({ "metadata": "read" })),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn a_keeper_carrying_a_source_reads_its_issues_but_refuses_its_issue_types_unsent() {
+    let github = Responder::start().await;
+    let sources = Sources::from_records([SourceRepository {
+        repository: "up/source".to_owned(),
+        also_code: false,
+    }]);
+    let host = host_with(&github, sources);
+    let error = host
+        .issue_types(&repo("up/source"), &credential("up/source"))
+        .await
+        .unwrap_err();
+    assert_eq!(class_of(error), "read_unexpected");
+    assert_eq!(sent(&github), Vec::<String>::new());
+    script_mint(&github, "up/source");
+    github.reply(200, "[]");
+    let readable = host
+        .issues_readable(&repo("up/source"), &credential("up/source"))
+        .await
+        .unwrap();
+    assert_eq!(readable, IssuesReadable::Readable);
 }

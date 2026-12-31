@@ -989,9 +989,52 @@ async fn serves_report_lists_both_roles() {
     assert_eq!(source.serves, [TrackerRole::Source]);
     assert_eq!(
         source.missing,
+        [
+            Missing {
+                role: TrackerRole::Tracking,
+                capability: MissingCapability::NoIssuesWrite,
+            },
+            Missing {
+                role: TrackerRole::Tracking,
+                capability: MissingCapability::IssueTypesUnchecked,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_installed_source_in_issue_types_mode_never_reads_its_issue_types() {
+    let mut parts = base_parts(&[REPO]);
+    parts.trackers.push(Tracker {
+        tracker_key: tracker_key("source"),
+        kind: Host::Github,
+        locator: "up/source".to_owned(),
+        field_account: None,
+        installation_id: Some(InstallationId(INSTALLATION)),
+        role: TrackerRole::Source,
+        mapping: MappingName::new("default").expect("a mapping name"),
+        target: Some(tracking_key()),
+    });
+    let record = build(parts);
+    let host = serve_passing(&record);
+    let report = probe(&record, &host).await;
+    assert_eq!(report.failures, []);
+    // The source's tokens ask for issues and metadata read alone, so its owner's issue types are
+    // never read; the tracking tracker's still are.
+    let issue_types: Vec<String> = host
+        .probe_calls()
+        .into_iter()
+        .filter(|call| call.read == ProbeRead::IssueTypes)
+        .map(|call| call.repository)
+        .collect();
+    assert_eq!(issue_types, [REPO]);
+    let source = serves_of(&report, &tracker_key("source"));
+    assert_eq!(source.serves, [TrackerRole::Source]);
+    assert_eq!(
+        source.missing,
         [Missing {
             role: TrackerRole::Tracking,
-            capability: MissingCapability::NoIssuesWrite,
+            capability: MissingCapability::IssueTypesUnchecked,
         }]
     );
 }

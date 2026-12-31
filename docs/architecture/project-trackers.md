@@ -36,7 +36,7 @@ One run makes every check and never stops at a failure: coverage of every reposi
 
 Each tracker gets a serves report: the roles it can serve and each capability it misses, with the role it misses it for. A tracker that misses a capability of its record role is refused. The roles need:
 
-- **`tracking`**: issues enabled on its repository, `issues: write` and `metadata: read` on its installation, and a mapping with `kinds` and `state` whose named issue types, or labels, exist; missing labels the installation can create are a warning.
+- **`tracking`**: issues enabled on its repository, `issues: write` and `metadata: read` on its installation, and a mapping with `kinds` and `state` whose named issue types, or labels, exist; missing labels the installation can create are a warning. A source tracker's issue types are not read, as its tokens ask for no more than `issues: read` and `metadata: read`, so it misses `tracking` as unchecked in `issue_types` mode.
 - **`source`**: issues its credential can list; a public source with no installation is read with its target's credential.
 
 Each run gives `serve` report lines, one JSON line each on stderr, naming the project. When the run's failures, warnings or serves reports differ from the previous run's, there is one line per failure and per warning, with its check and its subject, and one line per tracker with the roles it serves and what it misses; every run gives one verdict line, `passed` or `held`, with the counts and the wait before a timed rerun. Without the keeper App a project gets one `off` line and no probe, and stays held. No report is stored or served by the API.
