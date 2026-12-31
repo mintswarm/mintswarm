@@ -662,6 +662,8 @@ struct State {
     blocker_listings: Vec<IssueFilter>,
     /// Whether blockers listings fail.
     fail_blockers: bool,
+    /// How many more `read_dependencies(issue, Direction::BlockedBy)` calls fail, by issue.
+    failing_blocked_by: HashMap<IssueNumber, usize>,
     /// How many blockers the blockers listing shows of an issue; `None` leaves the issue out.
     shown_blockers: HashMap<IssueNumber, Option<usize>>,
     /// Who set an issue's label, where it is not the issue's author.
@@ -1163,6 +1165,7 @@ impl FakeTracker {
                 fail_pull_listings: false,
                 blocker_listings: Vec::new(),
                 fail_blockers: false,
+                failing_blocked_by: HashMap::new(),
                 shown_blockers: HashMap::new(),
                 label_setters: HashMap::new(),
                 hidden_setters: HashSet::new(),
@@ -1741,6 +1744,13 @@ impl FakeTracker {
     /// answer again.
     pub fn fail_blockers(&self, fail: bool) {
         self.state().fail_blockers = fail;
+    }
+
+    /// Makes the next `n` reads of the issues that block `issue`
+    /// (`read_dependencies(issue, Direction::BlockedBy)`) fail with
+    /// [`FakeTrackerError::Unreadable`]; reads in the other direction are left alone.
+    pub fn fail_blocked_by_reads(&self, issue: &IssueNumber, n: usize) {
+        self.state().failing_blocked_by.insert(issue.clone(), n);
     }
 
     /// Makes every following blockers listing show only the first `shown` blockers of `issue`,
@@ -2325,6 +2335,13 @@ impl Links for FakeTracker {
         let mut state = self.state();
         state.dependency_reads += 1;
         state.issue(&issue)?;
+        if direction == Direction::BlockedBy
+            && let Some(left) = state.failing_blocked_by.get_mut(&issue)
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(FakeTrackerError::Unreadable { issue });
+        }
         Ok(state
             .dependencies(direction)
             .get(&issue)

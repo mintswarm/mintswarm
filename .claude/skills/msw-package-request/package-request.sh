@@ -3,9 +3,13 @@
 #   approval package posted on the issue as the item's decision_requested (Session procedure,
 #   step 19 and step 11, item 4); package-post.sh runs it right after it posts one. It reads the
 #   comment, then runs `tool fact request --kind design_approval|decomposition_approval --stage
-#   design|decompose` with its URL and created_at. It makes no tracker write.
+#   design|decompose` with its URL and created_at, and imports the journal into the plane's facts
+#   table (msw_facts_import), so the plane's approvals find the request, its run and the judge's
+#   confidence_scored there. It makes no tracker write: package-post.sh writes the Status line and
+#   msw-state.
 # Refuses not-a-package unless the comment is the bee's and its first line is
-#   `<!-- mintswarm: <kind> approval package -->`; fact-not-recorded when the fact was not written.
+#   `<!-- mintswarm: <kind> approval package -->`; fact-not-recorded when the fact was not written or
+#   the import failed, a missing plane settings file included.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -36,5 +40,6 @@ print(c["created_at"])
 ' "$tmp/comment.json" "$bee" "<!-- mintswarm: $kind approval package -->")" ||
     msw_refuse not-a-package "$url is not a $kind approval package posted by $bee"
 msw_fact request --issue "$issue" --kind "$fact_kind" --stage "$stage" --url "$url" --time "$at"
+msw_facts_import
 msw_facts_done
 echo "requested #$issue $kind $url"

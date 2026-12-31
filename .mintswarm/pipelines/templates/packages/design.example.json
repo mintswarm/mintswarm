@@ -98,5 +98,5 @@
       "evidence": "Its body names the draft table."
     }
   ],
-  "commands": "<details><summary>Commands</summary>\n\n- `approve`: approve the design in the latest approval package; the comment's other lines are a note.\n\n</details>"
+  "commands": "<details><summary>Commands</summary>\n\n- `approve`: approve the design in the latest approval package; the comment's other lines are a note.\n- `changes`: ask for changes to the design in the latest approval package; the comment's other lines say what to change.\n\n</details>"
 }

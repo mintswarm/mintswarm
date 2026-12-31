@@ -37,7 +37,7 @@ the blob store refused the `{{ reason.kind }}` artefact {{ reason.number }}: {{ 
 {% elif reason.name == "UnreadSender" %}
 `plan approved` was set by hand, and who set it cannot be read
 {% elif reason.name == "CommandFirst" %}
-`plan approved` was set by hand after an `approve` or `reject` that decides first
+`plan approved` was set by hand after an `approve`, `changes` or `reject` that decides first
 {% else %}
 {{ reason.name }}
 {% endif %}

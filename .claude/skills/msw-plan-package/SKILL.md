@@ -45,7 +45,7 @@ A remark may name HTML in a code span of one backtick on each side, on one line,
 
 After three answered returns, or when the rerun still lacks a verdict, the script says so and posts the package.
 
-**Facts:** last, it records the package as the plan's `decision_requested` (`tool fact request --kind plan_approval --stage plan`, the package's URL and GitHub's `created_at`). Every fact call runs; when one fails, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
+**Facts:** last, it records the package as the plan's `decision_requested` (`tool fact request --kind plan_approval --stage plan`, the package's URL and GitHub's `created_at`), then imports the journal into the plane's facts table (`mintswarm-server facts import`, `msw_facts_import`), so the plane's approvals find the request, its run and the plan judge's score there. Every fact call runs; when one or the import fails, a missing plane settings file included, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
 
 `--widened` publishes the edited plan as the next plan round and refreshes the held copy the landing stage reads.
 

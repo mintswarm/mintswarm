@@ -13,7 +13,7 @@ bash .claude/skills/msw-package-request/package-post.sh ISSUE SLUG design DATA_F
 bash .claude/skills/msw-package-request/package-post.sh ISSUE SLUG decomposition NOTE_FILE
 ```
 
-The script publishes the job's artefacts from their result records through the publish helper (`.mintswarm/dogfood/github/publish.sh`; identical bytes reuse their round): the design and the analysis, or the decomposition, its assessment and the analysis, recording the decomposition's verdict band as the keeper. Then it renders the package, has `package.py check` read it as the plane does, posts it as the bee, prints `package <URL>` and records the request with `package-request.sh`. It assigns nobody and sets no state: go on with the steps after the package in `.mintswarm/dogfood/design-approval/README.md`, or step 11, item 4, of the Session procedure in `.mintswarm/dogfood/github/README.md`.
+The script publishes the job's artefacts from their result records through the publish helper (`.mintswarm/dogfood/github/publish.sh`; identical bytes reuse their round): the design and the analysis, or the decomposition, its assessment and the analysis, recording the decomposition's verdict band as the keeper. Then it renders the package, has `package.py check` read it as the plane does, posts it as the bee, prints `package <URL>`, writes the Pipeline state Status line `Awaiting design approval` or `Awaiting decomposition approval` and `msw-state` `awaiting approval`, and records the request with `package-request.sh`. It assigns nobody: go on with the steps after the package in `.mintswarm/dogfood/design-approval/README.md`, or step 11, item 4, of the Session procedure in `.mintswarm/dogfood/github/README.md`.
 
 **DATA_FILE**, for a design, is a JSON file with these keys and no other. Each text is one line of Markdown:
 
@@ -46,13 +46,13 @@ What a text or a remark may not hold is what `msw-plan-package` lists for its re
 
 Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
 
-**When only recording failed**, do not run the command above again, since it would post a second package. Run the script's `record` form with the printed URL; it posts and publishes nothing, and running it again writes the same fact ids:
+**When only recording failed**, do not run the command above again, since it would post a second package. Run the script's `record` form with the printed URL; it posts and publishes nothing and writes no `msw-state`. It writes the same Status line only while `msw-state.py get` reads `awaiting approval`, which holds only before a decision, and otherwise prints that it leaves the Status line alone; running it again writes the same fact ids:
 
 ```
 bash .claude/skills/msw-package-request/package-post.sh record ISSUE design|decomposition PACKAGE_URL
 ```
 
-**Facts:** one `decision_requested` (`tool fact request --kind design_approval --stage design` or `--kind decomposition_approval --stage decompose`, with the comment's URL and GitHub's `created_at`) and the `wait_started` it opens. The judged decomposition path records its own request.
+**Facts:** one `decision_requested` (`tool fact request --kind design_approval --stage design` or `--kind decomposition_approval --stage decompose`, with the comment's URL and GitHub's `created_at`) and the `wait_started` it opens. Right after the request, `package-request.sh` imports the journal into the plane's facts table (`mintswarm-server facts import`, `msw_facts_import`), so the plane's approvals find the request, its run and the judge's score there; a missing plane settings file or a failed import refuses `fact-not-recorded`. The judged decomposition path records its own request.
 
 Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location.
 

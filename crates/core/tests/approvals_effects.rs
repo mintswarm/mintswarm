@@ -510,6 +510,101 @@ async fn every_reject_sets_none() {
     }
 }
 
+/// The changes record the plane would post for the command `COMMAND` at minute 5, with `note`.
+fn changes_body(number: u64, kind: PackageKind, note: &str) -> String {
+    let approver = Login(MAINTAINER.to_owned());
+    decision::record(
+        &Messages::builtin(),
+        &Record {
+            kind,
+            ruling: Ruling::ChangesRequested,
+            answer: Some(COMMAND),
+            approver: &approver,
+            time: &time(5),
+            package_url: &comment_url(number, PACKAGE),
+            sha256: SHA,
+            entries: &entries(kind),
+            note,
+        },
+    )
+    .expect("the default renders")
+    .text
+}
+
+#[tokio::test]
+async fn a_changes_request_sets_planning_and_releases_with_no_plan_steps() {
+    for kind in PackageKind::ALL {
+        let fake = issue(9, AWAITING_APPROVAL, kind);
+        command(
+            &fake,
+            9,
+            COMMAND,
+            MAINTAINER,
+            5,
+            "changes\nSplit the reader.",
+        );
+        let line = run(&fake, 9).await;
+        let writes = fake.writes();
+        assert_eq!(
+            kinds(&writes),
+            ["React", "PostComment", "SetField", "SetStatus", "Release"],
+            "{kind:?}: {line}"
+        );
+        assert_eq!(writes[0], FakeWrite::React { comment: COMMAND });
+        let FakeWrite::PostComment { body, .. } = &writes[1] else {
+            panic!("no record");
+        };
+        assert_eq!(body, &changes_body(9, kind, "Split the reader."));
+        assert_eq!(
+            decision::read(body),
+            Some(Marker::Decision {
+                kind,
+                ruling: Ruling::ChangesRequested,
+                answer: Some(COMMAND),
+            })
+        );
+        assert_eq!(writes[2], set_field(9, PLANNING));
+        assert_eq!(writes[3], set_status(9));
+        assert_eq!(writes[4], release(9));
+        assert_eq!(line["outcome"], "judged", "{line}");
+        assert_eq!(line["judged"][0]["verdict"], "changes", "{line}");
+        assert_eq!(line["event"], v1::Event::ChangesRequested.as_str_name());
+        if kind == PackageKind::Plan {
+            // The shadow line and the decision artefact stay pending for the revised plan.
+            let shadow = fake
+                .comments(&IssueNumber(9))
+                .into_iter()
+                .find(|comment| comment.id == SHADOW)
+                .unwrap();
+            assert!(shadow.body.contains(PENDING_DECISION), "{}", shadow.body);
+            assert_eq!(key(&decided_artifact(&fake, 9), "maintainer"), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_changes_record_left_by_a_crash_is_completed() {
+    let fake = issue(10, AWAITING_APPROVAL, PackageKind::Plan);
+    command(&fake, 10, COMMAND, MAINTAINER, 5, "changes");
+    command(
+        &fake,
+        10,
+        12,
+        BOT,
+        6,
+        &changes_body(10, PackageKind::Plan, ""),
+    );
+    let line = run(&fake, 10).await;
+    let writes = fake.writes();
+    assert_eq!(
+        kinds(&writes),
+        ["SetField", "SetStatus", "Release"],
+        "{line}"
+    );
+    assert_eq!(writes[0], set_field(10, PLANNING));
+    assert_eq!(line["event"], v1::Event::ChangesRequested.as_str_name());
+}
+
 #[tokio::test]
 async fn an_old_design_record_does_nothing_after_a_decomposition_package() {
     let fake = issue(7, AWAITING_APPROVAL, PackageKind::Design);

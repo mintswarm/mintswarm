@@ -355,9 +355,10 @@ fn judged(record: JudgedRecord<'static>) -> Message {
 /// The command words of the Commands section of `kind`, in code spans.
 fn words(kind: Option<PackageKind>) -> Vec<String> {
     kind.map_or_else(Vec::new, |_| {
-        ["`approve`", "`reject`", "`help`"]
-            .map(str::to_owned)
-            .to_vec()
+        Command::ALL
+            .iter()
+            .map(|command| format!("`{}`", command.word()))
+            .collect()
     })
 }
 
@@ -435,6 +436,7 @@ fn messages() -> Vec<Message> {
                 "`/approve`",
             ),
             ("approve", Hint::DidYouMean(Command::Approve), "`approve`"),
+            ("change", Hint::DidYouMean(Command::Changes), "`changes`"),
             ("reject", Hint::DidYouMean(Command::Reject), "`reject`"),
             ("help", Hint::DidYouMean(Command::Help), "`help`"),
         ] {

@@ -306,6 +306,66 @@ async fn a_reject_reads_nothing_and_needs_no_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_changes_request_reads_nothing_and_prints_the_planes_record() {
+    let responder = Responder::start().await;
+    let files = files(fixture::PACKAGE);
+    let dir = TempDir::new().unwrap();
+    let command = dir.path().join("changes.md");
+    std::fs::write(&command, "changes\nSplit the reader from the writer.\n").unwrap();
+    let ran = run(
+        args(
+            &files,
+            "changes_requested",
+            &["--answer", "71", "--command", &text(&command)],
+        ),
+        None,
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(responder.requests().is_empty());
+    let Some(command::PackageRead::Current { sha256, .. }) = command::package(fixture::PACKAGE)
+    else {
+        panic!("the fixture package is current");
+    };
+    let entries = command::bindings(fixture::PACKAGE).unwrap();
+    let approver = Login(fixture::APPROVER.to_owned());
+    let expected = decision::record(
+        &Messages::builtin(),
+        &Record {
+            kind: PackageKind::Plan,
+            ruling: Ruling::ChangesRequested,
+            answer: Some(71),
+            approver: &approver,
+            time: fixture::TIME,
+            package_url: fixture::PACKAGE_URL,
+            sha256: &sha256,
+            entries: &entries,
+            note: "Split the reader from the writer.",
+        },
+    )
+    .unwrap()
+    .text;
+    assert_eq!(ran.stdout, expected);
+    assert!(
+        ran.stdout
+            .starts_with("<!-- mintswarm: plan changes_requested -->\n"),
+        "{}",
+        ran.stdout
+    );
+    let reject = dir.path().join("reject.md");
+    std::fs::write(&reject, "reject\n").unwrap();
+    let ran = run(
+        args(&files, "changes_requested", &["--command", &text(&reject)]),
+        None,
+        &responder.base,
+    )
+    .await;
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stdout.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn usage_errors_and_a_missing_token_send_nothing() {
     let responder = Responder::start().await;
     let files = files(fixture::PACKAGE);
