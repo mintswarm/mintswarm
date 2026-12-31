@@ -46,7 +46,7 @@
 //! newline. It refuses the window [`REFUSE_INVALID`] with `INVALID_ARGUMENT` and the
 //! `ErrorInfo` reason `WINDOW_INVALID`, [`REFUSE_UNAUTHENTICATED`] with `UNAUTHENTICATED`,
 //! [`REFUSE_DENIED`] with `PERMISSION_DENIED` and [`REFUSE_UNAVAILABLE`] with `UNAVAILABLE`, each
-//! with no details but the first's. `ListFacts` answers `UNIMPLEMENTED`.
+//! with no details but the first's. `ListFacts` and `GetTotals` answer `UNIMPLEMENTED`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -87,7 +87,8 @@ use mintswarm_proto::control::v1::{
 };
 use mintswarm_proto::facts::v1::facts_service_server::{FactsService, FactsServiceServer};
 use mintswarm_proto::facts::v1::{
-    GetReportRequest, GetReportResponse, ListFactsRequest, ListFactsResponse,
+    GetReportRequest, GetReportResponse, GetTotalsRequest, GetTotalsResponse, ListFactsRequest,
+    ListFactsResponse,
 };
 use mintswarm_proto::prost_types;
 use mintswarm_proto::watch::v1::UntrustedText;
@@ -1011,6 +1012,13 @@ impl FactsService for Service {
         _request: Request<ListFactsRequest>,
     ) -> Result<Response<ListFactsResponse>, Status> {
         Err(Status::unimplemented("the CLI has no facts list command"))
+    }
+
+    async fn get_totals(
+        &self,
+        _request: Request<GetTotalsRequest>,
+    ) -> Result<Response<GetTotalsResponse>, Status> {
+        Err(Status::unimplemented("the CLI has no totals command"))
     }
 
     async fn get_report(

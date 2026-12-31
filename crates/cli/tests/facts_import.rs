@@ -18,11 +18,14 @@ mod stub;
 #[cfg(feature = "pg-tests")]
 mod pg {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use mintswarm_core::facts::{FactsServiceImpl, PgFacts};
     use mintswarm_core::migrations;
     use mintswarm_core::plane;
+    use mintswarm_core::telemetry_sink::MemoryTelemetrySink;
     use mintswarm_core::testing::pg::{self, TestDatabase};
+    use mintswarm_core::totals::PgTotals;
     use mintswarm_proto::facts::v1::facts_service_server::FactsServiceServer;
     use mintswarm_proto::otlp;
     use mintswarm_rules::metrics::render::{Format, render};
@@ -75,18 +78,23 @@ mod pg {
         db
     }
 
-    /// `FactsService` over `db`'s facts table on `127.0.0.1:0`: its address as the config's
-    /// `address`, and the sender that stops it.
+    /// `FactsService` over `db`'s facts and totals tables on `127.0.0.1:0`: its address as the
+    /// config's `address`, and the sender that stops it.
     async fn host(db: &TestDatabase) -> (String, oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port is free");
         let addr = listener.local_addr().expect("the listener has an address");
-        let store = PgFacts::new(plane::open_pool(db.config()).expect("a pool"));
+        let pool = plane::open_pool(db.config()).expect("a pool");
+        let service = FactsServiceImpl::new(
+            PgFacts::new(pool.clone()),
+            PgTotals::new(pool),
+            Arc::new(MemoryTelemetrySink::new()),
+        );
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(
             Server::builder()
-                .add_service(FactsServiceServer::new(FactsServiceImpl::new(store)))
+                .add_service(FactsServiceServer::new(service))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                     let _ = stopped.await;
                 }),
