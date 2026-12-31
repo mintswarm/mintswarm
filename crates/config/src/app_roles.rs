@@ -30,8 +30,7 @@ pub struct UnresolvedRole {
 
 /// The installation that serves `role` for `repository`: the one on the repository's host whose
 /// account is the owner part of its locator, compared in ASCII lower case as the record compares
-/// accounts, and whose role is `role`. `None` when the record holds none; an installation without
-/// a role resolves no role.
+/// accounts, and whose role is `role`. `None` when the record holds none.
 pub fn role_installation<'a>(
     record: &'a ProjectRecord,
     repository: &CodeRepository,
@@ -44,7 +43,7 @@ pub fn role_installation<'a>(
     record.installations().iter().find(|installation| {
         installation.host == repository.host
             && installation.account.0.eq_ignore_ascii_case(owner)
-            && installation.role == Some(role)
+            && installation.role == role
     })
 }
 

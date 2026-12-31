@@ -51,8 +51,8 @@ use crate::installation::{
     BootstrapOperator, InstallationSettings, ProviderSettings, Sections, installation_sections,
 };
 use crate::record::{
-    DEFAULT_MEMORY_BRANCH, field, host, location, mapping, mapping_name, memories, only_keys,
-    optional_app_role, optional_installation, optional_target, owner_and_name, positive, repo_key,
+    DEFAULT_MEMORY_BRANCH, app_role, field, host, location, mapping, mapping_name, memories,
+    only_keys, optional_installation, optional_target, owner_and_name, positive, repo_key,
     required_ci, sequence, string, tracker_key, tracker_role,
 };
 use crate::{Error, Path, parse_yaml};
@@ -1083,8 +1083,7 @@ fn priority_settings(map: &Map<String, Value>, path: &Path) -> Result<PrioritySe
 /// positive integer; optional), `weight` (a positive integer within Postgres's `integer`, 1 when
 /// absent), `installations` (a sequence of mappings of `host`, `github` when absent,
 /// `installation_id`, a positive integer, `account`, a non-empty string, and `role`, `bee`,
-/// `keeper` or `sign-in`, optional, so that an installation without one resolves no App role;
-/// none when absent),
+/// `keeper` or `sign-in`, required, the part the installation's App plays; none when absent),
 /// `repositories` (a sequence of mappings of `repo_key`, `repo` as `owner/name`, `host`,
 /// `installation_id`, optional, `work_branch`, a valid branch name, required, and `required_ci`,
 /// optional: a list of non-empty check names that github-actions posts on every pull request
@@ -1245,7 +1244,7 @@ fn installation(value: &Value, path: &Path) -> Result<Installation, Error> {
             &path.key("installation_id"),
         )?),
         account: Login(account.to_owned()),
-        role: optional_app_role(map, path)?,
+        role: app_role(map, path)?,
     })
 }
 

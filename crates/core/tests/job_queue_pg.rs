@@ -2817,6 +2817,13 @@ const USER_ACTION_ECHOES_UP: &str =
     include_str!("../migrations/mintswarm/migrations/20261229195848_user_action_echoes.up.sql");
 const USER_ACTION_ECHOES_DOWN: &str =
     include_str!("../migrations/mintswarm/migrations/20261229195848_user_action_echoes.down.sql");
+/// The migration that keeps an installation's role from being null.
+const ROLE_REQUIRED_UP: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261230104833_installation_role_required.up.sql"
+);
+const ROLE_REQUIRED_DOWN: &str = include_str!(
+    "../migrations/mintswarm/migrations/20261230104833_installation_role_required.down.sql"
+);
 
 /// The version of an embedded file: the leading 14 digits of its file name.
 fn version_of_file(path: &str) -> &str {
@@ -2918,6 +2925,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         RUNNER_TELEMETRY_DOWN,
         "the runner telemetry's down migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ROLE_REQUIRED_DOWN,
+        "the installation role's down migration",
     )
     .await;
     run_migration(
@@ -3338,6 +3351,12 @@ async fn the_plane_migration_reverts_and_applies_again() {
         &admin,
         ADMIN_WINDOW_OPENER_UP,
         "the admin window opener's up migration",
+    )
+    .await;
+    run_migration(
+        &admin,
+        ROLE_REQUIRED_UP,
+        "the installation role's up migration",
     )
     .await;
     run_migration(

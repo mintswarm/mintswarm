@@ -65,7 +65,7 @@ const CODE: &str = "acme/widgets";
 const STORE: &str = "acme/memories";
 const BEE: i64 = 4242;
 const KEEPER: i64 = 4343;
-const UNROLED: i64 = 4444;
+const SIGN_IN: i64 = 4444;
 const DEFINITIONS: &str = "acme/definitions";
 const SETTINGS: &str = "acme/settings";
 const LOCATIONS_BEE: i64 = 4646;
@@ -214,7 +214,7 @@ fn private_key() -> &'static [u8] {
     })
 }
 
-fn installation(id: i64, role: Option<AppRole>) -> Installation {
+fn installation(id: i64, role: AppRole) -> Installation {
     Installation {
         host: Host::Github,
         id: InstallationId(id),
@@ -224,13 +224,13 @@ fn installation(id: i64, role: Option<AppRole>) -> Installation {
 }
 
 /// The project's parts: one code repository, a memory store on its own repository whose
-/// installation is `store_installation`, and a bee, a keeper and an unroled installation.
+/// installation is `store_installation`, and a bee, a keeper and a sign-in installation.
 fn project_parts(store_installation: Option<i64>) -> ProjectParts {
     let mut parts = parts(PROJECT, &[(CODE, "main")], CODE);
     parts.installations = vec![
-        installation(BEE, Some(AppRole::Bee)),
-        installation(KEEPER, Some(AppRole::Keeper)),
-        installation(UNROLED, None),
+        installation(BEE, AppRole::Bee),
+        installation(KEEPER, AppRole::Keeper),
+        installation(SIGN_IN, AppRole::SignIn),
     ];
     parts.memories.repository = STORE.to_owned();
     parts.memories.installation_id = store_installation.map(InstallationId);
@@ -257,7 +257,7 @@ fn project_with_locations(location_installation: Option<i64>) -> ProjectRecord {
     let mut parts = project_parts(Some(BEE));
     parts.installations.push(Installation {
         account: Login("acme-locations".to_owned()),
-        ..installation(LOCATIONS_BEE, Some(AppRole::Bee))
+        ..installation(LOCATIONS_BEE, AppRole::Bee)
     });
     parts.definitions.repository = DEFINITIONS.to_owned();
     parts.definitions.installation_id = location_installation.map(InstallationId);
@@ -868,8 +868,8 @@ async fn a_memory_store_request_is_granted_narrowed_to_each_intention() {
 }
 
 #[tokio::test]
-async fn keeper_or_no_role_installation_is_refused_with_policy() {
-    for store_installation in [KEEPER, UNROLED] {
+async fn keeper_or_sign_in_installation_is_refused_with_policy() {
+    for store_installation in [KEEPER, SIGN_IN] {
         let github = Responder::start().await;
         let mut running = start(project(Some(store_installation)), ready(&github)).await;
         let mut stream = Stream::accepted(&mut running).await;
@@ -975,8 +975,8 @@ async fn a_fenced_push_to_a_code_repository_is_minted_contents_write_without_a_b
 }
 
 #[tokio::test]
-async fn a_repo_key_on_a_keeper_or_no_role_installation_is_refused_with_policy() {
-    for code_installation in [KEEPER, UNROLED] {
+async fn a_repo_key_on_a_keeper_or_sign_in_installation_is_refused_with_policy() {
+    for code_installation in [KEEPER, SIGN_IN] {
         let github = Responder::start().await;
         let mut running = start(project_with_code(code_installation), ready(&github)).await;
         let mut stream = Stream::accepted(&mut running).await;
@@ -1187,8 +1187,8 @@ async fn a_location_without_an_installation_gives_no_installation() {
 }
 
 #[tokio::test]
-async fn a_location_on_a_keeper_or_no_role_installation_is_refused_with_policy() {
-    for installation in [KEEPER, UNROLED] {
+async fn a_location_on_a_keeper_or_sign_in_installation_is_refused_with_policy() {
+    for installation in [KEEPER, SIGN_IN] {
         for (role, name) in LOCATIONS {
             let github = Responder::start().await;
             let record = project_with_locations(Some(installation));

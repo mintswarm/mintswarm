@@ -5,9 +5,8 @@
 //! order, each recording its outcomes and going on:
 //!
 //! - **Coverage.** Every repository the record names, its code repositories, its trackers and
-//!   both locations, is covered by its installation, read with the App key its role names, or
-//!   with each key serve holds for an installation with no role. A source tracker that names no
-//!   installation is read with its target's credential. Coverage gives each covered repository
+//!   both locations, is covered by its installation, read with the App key its role names. A
+//!   source tracker that names no installation is read with its target's credential. Coverage gives each covered repository
 //!   the [`Credential`] its other reads are made with.
 //! - **Locations.** Each location's repository is read, then its ref, with the location's
 //!   credential: a missing ref fails with the offer to create the orphan branch. Which branch
