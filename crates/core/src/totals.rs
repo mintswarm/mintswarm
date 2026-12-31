@@ -28,11 +28,19 @@
 //!   out of the series and listed as [`Unpaired`].
 //! - **Loss.** What was counted since the last flush is lost when the process dies, or when its
 //!   stop flush fails: up to one [`FLUSH_INTERVAL`] of counts.
+//! - **The routine counters.** [`POLLS`] counts the plane's polls by [`PollSource`] and
+//!   [`PollResult`], through a [`Polls`] recorder, and [`REQUEST_DURATION`] times each GitHub
+//!   request attempt by operation class and outcome, through the [`TotalsObserver`] `serve`
+//!   installs as the process's request observer.
 
 #[cfg(test)]
 mod accumulator_test;
+mod routine;
+#[cfg(test)]
+mod routine_test;
 mod store;
 
+pub use routine::{POLLS, PollResult, PollSource, Polls, REQUEST_DURATION, TotalsObserver};
 pub use store::{Flushed, PgTotals, PgTotalsError, flush_periodically};
 
 use std::collections::BTreeMap;
