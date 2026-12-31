@@ -19,6 +19,10 @@ pub static REQUEST_DURATION: Histogram = Histogram {
     ],
 };
 
+/// Every histogram in code, the bounds [`PgTotals::read`](super::PgTotals::read) pairs stored
+/// histograms with.
+pub static HISTOGRAMS: &[&Histogram] = &[&REQUEST_DURATION];
+
 /// The plane's polls, labelled `source` and `result`.
 pub static POLLS: Counter = Counter {
     name: "mintswarm.poll",

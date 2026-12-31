@@ -1,12 +1,12 @@
 //! The plane's running totals, `PgTotals`, against a real database: two instances writing only
 //! their own rows and read apart, a counter read back at its cumulative value and never counted
-//! twice, a restarted instance starting at zero beside the old one's series until they expire,
-//! an expired series left out of the read and deleted by the next flush of any instance, a
-//! histogram's counts and sum surviving a flush and a read with its bounds in code, the start
-//! stamped at plane time, the stop flush of `flush_periodically`, a histogram whose counts do
-//! not match the code's bounds left out, a refused flush writing nothing, and the routine
-//! counters' requests and polls, and the item-less counts, raising only their own instance's
-//! series.
+//! twice, each instance's last flush given by the read, a restarted instance starting at zero
+//! beside the old one's series until they expire, an expired series left out of the read and
+//! deleted by the next flush of any instance, a histogram's counts and sum surviving a flush and
+//! a read with its bounds in code, the start stamped at plane time, the stop flush of
+//! `flush_periodically`, a histogram whose counts do not match the code's bounds left out, a
+//! refused flush writing nothing, and the routine counters' requests and polls, and the
+//! item-less counts, raising only their own instance's series.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -186,6 +186,31 @@ async fn two_instances_write_only_their_own_rows_and_read_apart() {
     assert_eq!(read_b.instance, b_at);
     assert_eq!(polls(read_a), SeriesValue::Counter(5));
     assert_eq!(polls(read_b), SeriesValue::Counter(10));
+}
+
+#[tokio::test]
+async fn the_read_gives_each_instances_last_flush() {
+    let (_db, store, admin) = setup().await;
+    let a = Totals::new();
+    let b = Totals::new();
+    let a_at = instance(&a, at(1_800_000_000, 1));
+    let b_at = instance(&b, at(1_800_000_100, 2));
+    a.add(&POLLS, labels(), 1);
+    a.observe(&LATENCY, labels(), 0.01);
+    b.add(&POLLS, labels(), 2);
+    store.flush(&a_at, &a).await.expect("A flushes");
+    store.flush(&b_at, &b).await.expect("B flushes");
+
+    let read = store.read(HISTOGRAMS).await.expect("the read answers");
+    assert_eq!(read.instances.len(), 2);
+    assert_eq!(
+        of(&read.instances, a.id()).flushed,
+        stored(&admin, a.id()).await.1
+    );
+    assert_eq!(
+        of(&read.instances, b.id()).flushed,
+        stored(&admin, b.id()).await.1
+    );
 }
 
 #[tokio::test]

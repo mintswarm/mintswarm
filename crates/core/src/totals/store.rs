@@ -48,9 +48,10 @@ const FLUSH: &str = "WITH expired AS (\
          RETURNING 1) \
      SELECT (SELECT count(*) FROM written), (SELECT count(*) FROM expired)";
 
-/// Every row whose last flush is no older than `$1` milliseconds, by instance, name and labels.
+/// Every row whose last flush is no older than `$1` milliseconds, with that last flush, by
+/// instance, name and labels.
 const READ: &str = "SELECT instance_id, started_at, name, labels::text AS labels, kind, value, \
-     counts, sum FROM mintswarm.totals \
+     counts, sum, last_flush FROM mintswarm.totals \
      WHERE last_flush >= now() - $1::bigint * interval '1 millisecond' \
      ORDER BY instance_id, name, labels";
 
@@ -268,8 +269,8 @@ impl PgTotals {
         })
     }
 
-    /// Every live instance's series, by instance id, each with its own start time, the
-    /// histograms paired with the bounds of the one of `histograms` that has their name. A
+    /// Every live instance's series, by instance id, each with its own start time and the time
+    /// of its last flush, the greatest `last_flush` of its rows read, the histograms paired with the bounds of the one of `histograms` that has their name. A
     /// stored histogram whose name none of them has, or whose counts are not one more than its
     /// bounds, is left out and listed as [`Unpaired`].
     pub async fn read(
@@ -282,6 +283,7 @@ impl PgTotals {
         for row in stored {
             let id: Uuid = row.try_get("instance_id").map_err(PgTotalsError::Query)?;
             let started: SystemTime = row.try_get("started_at").map_err(PgTotalsError::Query)?;
+            let flushed: SystemTime = row.try_get("last_flush").map_err(PgTotalsError::Query)?;
             let name: String = row.try_get("name").map_err(PgTotalsError::Query)?;
             let text: String = row.try_get("labels").map_err(PgTotalsError::Query)?;
             let labels: BTreeMap<String, String> = serde_json::from_str(&text)
@@ -310,8 +312,8 @@ impl PgTotals {
             };
             push(
                 &mut read,
-                id,
-                started,
+                Instance::new(id, started),
+                flushed,
                 Series {
                     name,
                     labels,
@@ -352,13 +354,18 @@ fn pair(
     }))
 }
 
-/// Adds `series` to its instance `id`'s entry of `read`, the last one when the rows come in
-/// instance order, opening the entry with `started` when it is new.
-fn push(read: &mut TotalsRead, id: Uuid, started: SystemTime, series: Series) {
+/// Adds `series`, of a row last flushed at `flushed`, to its `instance`'s entry of `read`, the
+/// last one when the rows come in instance order, opening the entry when it is new. The entry
+/// keeps the greatest `flushed` of its rows.
+fn push(read: &mut TotalsRead, instance: Instance, flushed: SystemTime, series: Series) {
     match read.instances.last_mut() {
-        Some(last) if last.instance.id == id => last.series.push(series),
+        Some(last) if last.instance.id == instance.id => {
+            last.flushed = last.flushed.max(flushed);
+            last.series.push(series);
+        }
         _ => read.instances.push(InstanceTotals {
-            instance: Instance::new(id, started),
+            instance,
+            flushed,
             series: vec![series],
         }),
     }
