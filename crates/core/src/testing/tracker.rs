@@ -49,6 +49,11 @@
 //! and a team never seeded is not found; [`FakeTracker::fail_team_members`] makes a team's reads
 //! fail as not found or otherwise.
 //!
+//! It implements the keeper's [`PullConversations`]: each read is counted
+//! ([`FakeTracker::pull_conversation_reads`]) and then answered as [`Issues::read_issue`] answers
+//! the pull request's number from its start, so it counts as an issue read too and takes the
+//! failures a test scripts for one.
+//!
 //! It implements the keeper's [`CheckRunPosts`]: each post is recorded
 //! ([`FakeTracker::posted_check_runs`]) with the number of writes accepted before it
 //! ([`PostedCheckRun::writes_before`]), so a test can order it against a merge, and not seen by
@@ -150,7 +155,9 @@ use crate::intake::TicketFiler;
 use crate::item_dag::sweep::PullListing;
 use crate::keeper::land::MergeTokens;
 use crate::tracker::github::comment_key;
-use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{
+    BlockersListing, CheckRunPosts, Listing, PullConversations, ReadFailure, ReadFailureKind,
+};
 use crate::watch::AdmissionSettings;
 
 /// The repository the fake's dependencies name, in `owner/name` form.
@@ -632,6 +639,8 @@ struct State {
     parent_reads: usize,
     /// How many times [`Issues::read_issue`] was called.
     issue_reads: usize,
+    /// How many times [`PullConversations::read_pull_conversation`] was called.
+    pull_conversation_reads: usize,
     /// How many times [`NamedFieldReads::read_named_fields`] was called.
     named_field_reads: usize,
     /// How many times [`Fields::read_field`] was called.
@@ -1136,6 +1145,7 @@ impl FakeTracker {
                 permission_reads: 0,
                 parent_reads: 0,
                 issue_reads: 0,
+                pull_conversation_reads: 0,
                 field_reads: 0,
                 named_field_reads: 0,
                 dependency_reads: 0,
@@ -1674,6 +1684,11 @@ impl FakeTracker {
     /// How many times [`Issues::read_issue`] was called.
     pub fn issue_reads(&self) -> usize {
         self.state().issue_reads
+    }
+
+    /// How many times [`PullConversations::read_pull_conversation`] was called.
+    pub fn pull_conversation_reads(&self) -> usize {
+        self.state().pull_conversation_reads
     }
 
     /// How many times [`Fields::read_field`] was called, failed calls included.
@@ -3070,6 +3085,15 @@ impl Merges for FakeTracker {
 
     fn may_have_landed(error: &FakeTrackerError) -> bool {
         matches!(error, FakeTrackerError::MergeLost { landed: true })
+    }
+}
+
+impl PullConversations for FakeTracker {
+    /// Counts the read, then answers as [`Issues::read_issue`] does for the pull request's number
+    /// from its start.
+    async fn read_pull_conversation(&self, pr: PrNumber) -> Result<IssueRead, Self::Error> {
+        self.state().pull_conversation_reads += 1;
+        Issues::read_issue(self, IssueNumber(pr.0), None).await
     }
 }
 

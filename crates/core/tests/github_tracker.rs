@@ -29,7 +29,7 @@ use mintswarm_core::tracker::github::{
 use mintswarm_core::tracker::handles;
 use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::tracker::{
-    BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind,
+    BlockersListing, CheckRunPosts, Listing, PullConversations, ReadFailure, ReadFailureKind,
 };
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
@@ -482,6 +482,7 @@ fn reads_ask_for_read_only_sets_and_decision_writes_for_a_set_holding_the_decisi
     for read in [
         GitHubTracker::<FixedTokens>::read_permissions(),
         GitHubTracker::<FixedTokens>::issue_read_permissions(),
+        GitHubTracker::<FixedTokens>::pull_conversation_permissions(),
         GitHubRepoReads::permissions(),
     ] {
         assert!(read.is_read_only(), "{read:?}");
@@ -527,6 +528,10 @@ fn every_set_the_plane_s_keeper_client_is_asked_for_lies_within_the_plane_set() 
         (
             "tracker issue read",
             GitHubTracker::<FixedTokens>::issue_read_permissions(),
+        ),
+        (
+            "tracker pull request conversation",
+            GitHubTracker::<FixedTokens>::pull_conversation_permissions(),
         ),
         (
             "tracker thread",
@@ -2349,6 +2354,32 @@ async fn reads_an_artifact_by_its_number() {
         &requests[0],
         "GET",
         "/repos/acme/widgets/issues/7/artifacts/2",
+    );
+}
+
+#[tokio::test]
+async fn a_pull_request_conversation_read_asks_for_pull_requests_read_too() {
+    let responder = Responder::start().await;
+    responder.reply(200, ISSUE_JSON);
+    responder.reply(200, COMMENTS_JSON);
+    let (tracker, asked) = recording_tracker(&responder);
+    tracker.read_pull_conversation(PrNumber(7)).await.unwrap();
+    let conversation = GitHubTracker::<FixedTokens>::pull_conversation_permissions();
+    assert_eq!(
+        asked.lock().expect("poisoned").as_slice(),
+        std::slice::from_ref(&conversation)
+    );
+    assert_eq!(
+        conversation,
+        Permissions::read(["issues", "metadata", "pull_requests"])
+    );
+    assert_ne!(conversation, Permissions::read(["issues", "metadata"]));
+    assert_eq!(
+        summary(&responder.requests()),
+        [
+            "GET /repos/acme/widgets/issues/7".to_owned(),
+            "GET /repos/acme/widgets/issues/7/comments?per_page=100&page=1".to_owned(),
+        ]
     );
 }
 

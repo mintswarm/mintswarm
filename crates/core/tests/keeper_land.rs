@@ -2057,6 +2057,13 @@ async fn a_rate_limited_head_read_is_unknown_and_reads_no_base() {
 }
 
 #[tokio::test]
+async fn a_dry_run_reads_the_pull_request_conversation_through_the_pull_request_read() {
+    let (result, fake) = run_spec(&dry(passing())).await;
+    assert_eq!(result.unwrap().outcome, Outcome::Passed);
+    assert_eq!(fake.pull_conversation_reads(), 1);
+}
+
+#[tokio::test]
 async fn a_refusal_and_a_dry_run_read_no_branch() {
     let mut refused = passing();
     refused.merges = vec![FakeMerge::NotMergeable];
