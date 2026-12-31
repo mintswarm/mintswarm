@@ -1,6 +1,7 @@
 //! The fact feed on the API listener of `serve`, with `--features pg-tests`: `FactsService`'s
 //! `ListFacts` and `GetReport` over the facts table, end to end over gRPC and HTTP JSON, and
-//! `GetTotals` checked only for its session.
+//! the served `GetTotals` checked here only for its session; `crates/core/tests` checks the
+//! totals snapshot itself.
 //!
 //! Each test sets up its own world on a migrated test database. The feed tests append facts
 //! with [`PgFacts::append`] from the journal fixture under `tests/fixtures/journal/`, each
@@ -42,7 +43,9 @@ mod pg {
     use mintswarm_core::plane;
     use mintswarm_core::projects::ProjectRoutes;
     use mintswarm_core::queue::PgJobQueue;
+    use mintswarm_core::telemetry_sink::MemoryTelemetrySink;
     use mintswarm_core::testing::pg::{self, TestDatabase};
+    use mintswarm_core::totals::PgTotals;
     use mintswarm_core::watch::{
         MemoryWatchLog, ProjectAdmission, ProjectSenders, Retention, Senders,
     };
@@ -565,7 +568,13 @@ mod pg {
     async fn an_unset_at_renders_at_the_service_clock() {
         let db = database().await;
         import_fixture(&db).await;
-        let service = FactsServiceImpl::new(store(&db)).with_clock(fixed);
+        let pool = plane::open_pool(db.config()).expect("a pool");
+        let service = FactsServiceImpl::new(
+            store(&db),
+            PgTotals::new(pool),
+            Arc::new(MemoryTelemetrySink::new()),
+        )
+        .with_clock(fixed);
 
         let mut request = report_request(
             INSIDE,

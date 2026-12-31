@@ -1,7 +1,9 @@
-//! The fact feed's pure helpers: the cursor, the limit, the next cursor, the store failures'
-//! statuses, and the report's window, grouping, format and time; and `GetTotals`, which every
-//! instance answers `UNIMPLEMENTED` alike (`get_totals_is_unimplemented_on_every_instance`).
+//! The fact feed's pure helpers: the cursor, the limit, the next cursor, the statuses of the
+//! facts store's, the totals table's and the telemetry sink's failures, and the report's window,
+//! grouping, format and time; and `GetTotals` over a database it cannot reach, which is
+//! `UNAVAILABLE` (`get_totals_over_an_unreachable_database_is_unavailable`).
 
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use deadpool_postgres::{Manager, Pool, PoolError, Runtime};
@@ -16,8 +18,13 @@ use tonic::{Code, Request, Status};
 use tonic_types::StatusExt as _;
 use uuid::Uuid;
 
-use super::service::{after, at_seconds, format, grouping, limit, next, store_status, window};
+use super::service::{
+    after, at_seconds, format, grouping, limit, next, sink_status, store_status, totals_status,
+    window,
+};
 use super::{FactsServiceImpl, PgFacts, PgFactsError, StoredFact};
+use crate::telemetry_sink::{MemoryTelemetrySink, TelemetrySinkError};
+use crate::totals::{PgTotals, PgTotalsError};
 
 const ID: &str = "0194f3a2-7b1c-7def-8abc-0123456789ab";
 
@@ -119,6 +126,23 @@ fn a_closed_pool_is_an_unavailable_database() {
 }
 
 #[test]
+fn a_closed_pool_is_an_unavailable_totals_table_and_sink() {
+    let totals = totals_status(PgTotalsError::Pool(PoolError::Closed));
+    let sink = sink_status(TelemetrySinkError::Pool(PoolError::Closed));
+    for status in [totals, sink] {
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(reason(&status), "DATABASE_UNAVAILABLE");
+    }
+}
+
+#[test]
+fn a_stored_series_that_does_not_read_is_a_failed_read() {
+    let status = totals_status(PgTotalsError::Stored("a negative count -1".to_owned()));
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(reason(&status), "DATABASE_FAILED");
+}
+
+#[test]
 fn a_window_as_the_tool_reads_it_parses() {
     let parsed = window("2025-11-26..2025-11-27").expect("a valid window");
     assert_eq!(parsed.to_string(), "2025-11-26..2025-11-27");
@@ -216,21 +240,16 @@ fn unconnected_pool() -> Pool {
 }
 
 #[tokio::test]
-async fn get_totals_is_unimplemented_on_every_instance() {
-    let first = FactsServiceImpl::new(PgFacts::new(unconnected_pool()));
-    let second = FactsServiceImpl::new(PgFacts::new(unconnected_pool()));
-    let answers = [
-        first
-            .get_totals(Request::new(GetTotalsRequest::default()))
-            .await
-            .expect_err("GetTotals is not served"),
-        second
-            .get_totals(Request::new(GetTotalsRequest::default()))
-            .await
-            .expect_err("GetTotals is not served"),
-    ];
-    for answer in &answers {
-        assert_eq!(answer.code(), Code::Unimplemented);
-    }
-    assert_eq!(answers[0].message(), answers[1].message());
+async fn get_totals_over_an_unreachable_database_is_unavailable() {
+    let service = FactsServiceImpl::new(
+        PgFacts::new(unconnected_pool()),
+        PgTotals::new(unconnected_pool()),
+        Arc::new(MemoryTelemetrySink::new()),
+    );
+    let status = service
+        .get_totals(Request::new(GetTotalsRequest::default()))
+        .await
+        .expect_err("the database is unreachable");
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(reason(&status), "DATABASE_UNAVAILABLE");
 }
