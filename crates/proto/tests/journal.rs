@@ -1,12 +1,15 @@
-//! `mintswarm_proto::otlp::journal`: the fact journal's day-file reader, its skip rules, its
-//! day-file name rule and the export each decoded line gives. The reader's lines are the golden
+//! `mintswarm_proto::otlp::journal`: the fact journal's directory rule, its day-file reader, its
+//! skip rules, its day-file name rule and the export each decoded line gives. The reader's lines are the golden
 //! journal lines.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use mintswarm_proto::otlp::journal::{ReadError, SkipReason, Skipped};
+use mintswarm_proto::otlp::journal::{
+    DEFAULT_UNDER_HOME, NoDirectory, ReadError, SkipReason, Skipped,
+};
 use mintswarm_proto::otlp::{self, journal, json};
 use mintswarm_proto::test_fixtures::JOURNAL_LINES;
 
@@ -125,4 +128,33 @@ fn a_read_error_names_its_path() {
     let text = error.to_string();
     let prefix = format!("cannot read {}: ", path.display());
     assert!(text.starts_with(&prefix), "{text}");
+}
+
+#[test]
+fn directory_prefers_the_env_over_home() {
+    let env = OsStr::new("/data/journal");
+    let home = OsStr::new("/home/bee");
+    assert_eq!(
+        journal::directory(Some(env), Some(home)).unwrap(),
+        Path::new("/data/journal")
+    );
+    assert_eq!(
+        journal::directory(None, Some(home)).unwrap(),
+        Path::new("/home/bee").join(DEFAULT_UNDER_HOME)
+    );
+    assert_eq!(
+        journal::directory(Some(OsStr::new("")), Some(home)).unwrap(),
+        Path::new("/home/bee/mintswarm-data/journal")
+    );
+}
+
+#[test]
+fn directory_without_env_or_home_refused() {
+    for (env, home) in [
+        (None, None),
+        (Some(OsStr::new("")), None),
+        (None, Some(OsStr::new(""))),
+    ] {
+        assert_eq!(journal::directory(env, home), Err(NoDirectory));
+    }
 }

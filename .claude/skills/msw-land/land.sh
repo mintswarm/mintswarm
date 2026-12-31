@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # land.sh PR : closes out a job PR the plane's keeper merged (Session procedure, steps 13 and 14,
 #   the plane-facts pass): takes only a mintswarm/<issue>-<slug> head, requires the PR merged with
-#   a keeper merge-ready record naming its head, then records pr_merged at mergedAt, the item root
-#   when the PR closes the issue, and the latest APPROVED review across every page of the PR's
-#   reviews as the landing's decision_taken; runs finish.sh for the job; last, checks the head
-#   branch: it reads git/ref/heads/<branch> once and, while the branch is still there, up to five
-#   more times 2 s apart, prints `head_branch: deleted`, `head_branch: kept at <sha>` or
-#   `head_branch: unknown (<reason>)`, and deletes a kept or unknown branch as the bee.
+#   a keeper merge-ready record naming its head, then runs finish.sh for the job; last, checks the
+#   head branch: it reads git/ref/heads/<branch> once and, while the branch is still there, up to
+#   five more times 2 s apart, prints `head_branch: deleted`, `head_branch: kept at <sha>` or
+#   `head_branch: unknown (<reason>)`, and deletes a kept or unknown branch as the bee. It records
+#   no fact: the plane's keeper merge records pr_merged, the landing decision and the merged root.
 # land.sh --glossary PR : lands a glossary PR with `mintswarm-server tool land --glossary` and no
 #   steer (step 18), whose merge guard 5 judges the head's checks and skips keeper checks outside
 #   tracker.actions.merge.required_checks; then acts on that tool's own `head_branch:` line the
 #   same way, without reading the branch again.
-# Refuses factory-branch first; pr-not-merged; branch-not-deleted after the last write and fact
-#   when the head branch could not be deleted; fact-not-recorded when a fact was not recorded.
+# Refuses factory-branch first; pr-not-merged; branch-not-deleted after the last write when the
+#   head branch could not be deleted.
 set -euo pipefail
 # shellcheck source=../msw-new-job/common.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../msw-new-job/common.sh"
@@ -88,7 +87,7 @@ job="${branch#mintswarm/}"
 issue="${job%%-*}" slug="${job#*-}"
 view="$(msw_gh pr view "$pr" --json state,mergedAt,headRefOid --jq '"\(.state) \(.mergedAt) \(.headRefOid)"')" ||
     msw_fail "cannot read PR #$pr"
-read -r state merged_at head <<<"$view"
+read -r state _ head <<<"$view"
 [ "$state" = MERGED ] || msw_refuse pr-not-merged "PR #$pr is $state, not merged"
 keeper="$(msw_check python3 -I "$(msw_helper preconditions.py)" identities | sed -n 2p)"
 [ -n "$keeper" ] || msw_fail "preconditions.py identities printed no keeper login"
@@ -110,36 +109,6 @@ for c in items:
 [ -n "$ready" ] || msw_refuse pr-not-merged "PR #$pr has no keeper merge-ready record at its head $head"
 echo "merged #$pr at $head ($ready)"
 
-closes=0
-if msw_gh pr view "$pr" --json closingIssuesReferences --jq '.closingIssuesReferences[].number' |
-    grep -qxF "$issue"; then
-    closes=1
-fi
-msw_merged_facts "$pr" "$issue" "$merged_at" "$closes"
-# Every page of the reviews, slurped (gh refuses --slurp with --jq): the latest APPROVED one by submitted_at.
-if msw_gh api --paginate --slurp "repos/{owner}/{repo}/pulls/$pr/reviews?per_page=100" >"$tmp/reviews.json"; then
-    review="$(python3 -I -c '
-import json, sys
-pages = json.load(open(sys.argv[1]))
-reviews = [r for page in pages for r in (page if isinstance(page, list) else [page])]
-approved = [r for r in reviews if isinstance(r, dict) and r.get("state") == "APPROVED"]
-if approved:
-    r = max(approved, key=lambda r: r.get("submitted_at") or "")
-    login = (r.get("user") or {}).get("login", "")
-    if login:
-        print(r.get("html_url", ""), r.get("submitted_at", ""), login)
-' "$tmp/reviews.json" 2>/dev/null)" || review=""
-else
-    review=""
-fi
-read -r review_url review_at reviewer <<<"$review" || true
-if [ -n "${reviewer:-}" ] && [ "$reviewer" != null ]; then
-    msw_fact decision --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \
-        --url "$review_url" --time "$review_at" --actor-kind human --actor "$reviewer" --verdict approved
-else
-    printf 'fact not recorded: decision landing_approval: no APPROVED review of PR #%s read\n' "$pr" >&2
-    MSW_FACT_FAILED=1
-fi
 bash "$(msw_helper finish.sh)" "$issue" "$slug"
 
 fate="$(head_ref)"
@@ -156,4 +125,3 @@ esac
 delete_head "${fate%% *}"
 [ -z "$branch_failed" ] ||
     msw_refuse branch-not-deleted "the head branch $branch of PR #$pr is still there; delete it by hand"
-msw_facts_done

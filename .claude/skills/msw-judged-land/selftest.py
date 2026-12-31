@@ -99,8 +99,11 @@ It checks, with no network and no credential:
   each `tool fact` call as a JSON line and can be made to fail its Nth call: `package-request.sh`,
   `pr-ready.sh`, `record-approval.sh` (on keeper approval and rejection records, with and without
   an answer marker, the rules crate's approval-record fixture among them, its skip of a judged-80
-  approval, and its `not-a-record` refusal of any other comment), `land.sh` (on a PR the keeper merged, with its merge-ready
-  record at the head, through the real `msw_merged_facts` and `finish.sh`; its `pr-not-merged`
+  approval, and its `not-a-record` refusal of any other comment), `pr-ready.sh`'s journal import
+  right after the request, through the real `msw_facts_import` and a stubbed `mintswarm-server facts
+  import` that exits `$MSW_STUB_IMPORT`, refusing `fact-not-recorded` after the last write on a
+  missing plane settings file or a failed import, `land.sh` (on a PR the keeper merged, with its
+  merge-ready record at the head, through the real `finish.sh`, recording no fact; its `pr-not-merged`
   refusals; its head-branch check, deleted, kept, unknown, gone on a 422 and a failed deletion; its
   `--glossary` mode acting on `tool land`'s `head_branch:` line, and failing with exit 2 and
   nothing deleted or recorded when `tool land` refuses; and its failure on a glossary
@@ -1749,7 +1752,8 @@ msw_as_keeper() {
 }
 # msw_server ARGS: `mintswarm-server ARGS`, logged and echoed. `assign` prints the owner's login
 # and `release` nothing; `request-review` prints the requested login `owner` and exits
-# $MSW_STUB_REVIEW (0 when unset); `tool settle-threads` exits $MSW_STUB_THREADS (0 when unset);
+# $MSW_STUB_REVIEW (0 when unset); `facts import` prints nothing and exits $MSW_STUB_IMPORT (0 when
+# unset), whatever $MSW_STUB_LAND; `tool settle-threads` exits $MSW_STUB_THREADS (0 when unset);
 # none of them printing merge lines; `approvals commands KIND` prints a stand-in
 # Commands section. For `tool land`, $MSW_STUB_LAND 0
 # (the default) merges, printing the merge lines with `closes: #1`, and anything else refuses with
@@ -1768,6 +1772,7 @@ msw_server() {
         echo owner
         return "${MSW_STUB_REVIEW:-0}"
         ;;
+    facts) return "${MSW_STUB_IMPORT:-0}" ;;
     check-run)
         # one JSON line per post in $MSW_STUB/checks.jsonl: the arguments and the summary, text
         # and annotations files' contents; exits $MSW_STUB_CHECK (0 by default)
@@ -2329,6 +2334,9 @@ def stubbed(tmp: Path) -> tuple:
 
 
 def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
+    """Runs `script` in the stub world of `stub`, with `env` over it. The plane settings
+    (MSW_PLANE_SETTINGS) are a stub file under `stub`, unless `env` names them, so no case depends
+    on the runner's HOME."""
     log = stub / "log"
     log.write_text("")
     (stub / "facts.jsonl").write_text("")
@@ -2336,9 +2344,17 @@ def stub_run(script: str, stub: Path, tmp: Path, **env: str) -> tuple:
     (stub / "checks.jsonl").write_text("")
     (stub / "sessions.jsonl").write_text("")
     (stub / "packages.jsonl").write_text("")
+    (stub / "plane.yaml").write_text("{}\n")
+    plane = {"MSW_PLANE_SETTINGS": str(stub / "plane.yaml")}
     done = subprocess.run(["bash", "-c", script], cwd=tmp, capture_output=True, text=True,
-                          env={**HERMETIC, "MSW_STUB": str(stub), **REAL, **env})  # fmt: skip
+                          env={**HERMETIC, "MSW_STUB": str(stub), **plane, **REAL, **env})  # fmt: skip
     return done, log.read_text()
+
+
+def import_line(stub: Path) -> str:
+    """The stub log's line of `msw_facts_import` in the stub world of `stub`: no `--journal`, which
+    the import resolves as the runner does."""
+    return f"server facts import --config {stub / 'plane.yaml'}\n"
 
 
 def finished(log: str) -> bool:
@@ -4064,6 +4080,8 @@ def test_pr_ready(tmp: Path):
         ("done", {}),
         ("partial", {"MSW_STUB_REVIEW": "3"}),
         ("partial-fact", {"MSW_STUB_REVIEW": "3", "MSW_STUB_FACT_FAIL": "1"}),
+        ("missing-settings", {"MSW_PLANE_SETTINGS": "/nonexistent/mintswarm.yaml"}),
+        ("failed-import", {"MSW_STUB_IMPORT": "1"}),
         ("failed", {"MSW_STUB_REVIEW": "1"}),
         ("open-threads", {"MSW_STUB_THREADS": "3"}),
         ("threads-failed", {"MSW_STUB_THREADS": "1"}),
@@ -4083,24 +4101,39 @@ def test_pr_ready(tmp: Path):
         done, log = stub_run(f'bash "{script}" 1 x "{package}"', stub, sub, **env)
         calls = facts(stub)
         started = log.startswith(settle + "comment 5\nready 5\n" + request)
+        imported = log.endswith("state 1 awaiting merge\n" + import_line(stub))
         if case in ("open-threads", "threads-failed"):
             code, refusal = (1, "open-threads") if case == "open-threads" else (2, None)
             ok = done.returncode == code and refused(done) == refusal and log == settle and calls == []
             ok = ok and (stub / "comments.md").read_text() == "" and not posts(stub)
             name = f"pr-ready posts, marks, writes and records nothing on {case}"
         elif case == "done":
-            ok = done.returncode == 0 and calls == [want] and started and log.endswith("state 1 awaiting merge\n")
+            ok = done.returncode == 0 and calls == [want] and started and imported
             ok = ok and assign in log and (stub / "comments.md").read_text() == "## title of pr.md\n"
             bound = bound_package(stub)
             ok = ok and bound["landing"] is None and (bound["plan_mode"], bound["landing_mode"]) == ("judged", "shadow")
-            name = "pr-ready requests review and assigns the code owners as the keeper, then records the request"
+            name = "pr-ready requests review and assigns the code owners as the keeper, then records the request and imports the journal"
         elif case == "failed":
             ok = done.returncode == 2 and refused(done) is None and started and assign not in log and calls == []
-            ok = ok and "awaiting merge" not in log
+            ok = ok and "awaiting merge" not in log and "facts import" not in log
             name = "pr-ready stops at a failed review request, before the assignment"
+        elif case == "missing-settings":
+            ok = done.returncode == 1 and refused(done) == "fact-not-recorded" and started and calls == [want]
+            ok = ok and log.endswith("state 1 awaiting merge\n") and "facts import" not in log
+            ok = (
+                ok
+                and "fact not recorded: facts import: no plane settings at /nonexistent/mintswarm.yaml" in done.stderr
+            )
+            name = (
+                "pr-ready without the plane settings records the request, imports nothing and refuses fact-not-recorded"
+            )
+        elif case == "failed-import":
+            ok = done.returncode == 1 and refused(done) == "fact-not-recorded" and started and calls == [want]
+            ok = ok and imported and "fact not recorded: facts import" in done.stderr
+            name = "pr-ready on a failed journal import refuses fact-not-recorded after the last write"
         else:
             ok = done.returncode == 1 and refused(done) == "review-partial" and started and assign in log
-            ok = ok and log.endswith("state 1 awaiting merge\n")
+            ok = ok and imported
             if case == "partial":
                 ok = ok and calls == [want] and "fact not recorded" not in done.stderr
                 name = "pr-ready on a partial review request assigns, writes the state and the fact, then refuses review-partial"
@@ -4153,34 +4186,20 @@ def merge_ready(stub: Path, login: str = "keeper", head: str = "0" * 39 + "5"):
 
 
 def test_land_facts(tmp: Path):
-    for case, name in (("0", "merged"), ("fact", "merged, a fact not recorded"), ("open", "not closing its issue")):
-        sub = tmp / f"land-{case}"
-        sub.mkdir()
-        repo, job, stub = stubbed(sub)
-        merge_ready(stub)
-        if case == "open":
-            (stub / "closes").write_text("")
-        script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
-        env = {"MSW_STUB_FACT_FAIL": "1"} if case == "fact" else {}
-        done, log = stub_run(f'bash "{script}" 5', stub, sub, **env)
-        calls = facts(stub)
-        want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
-        want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
-        want += ["--url", "https://example.invalid/review", "--time", "2026-12-03T12:00:00Z"]
-        want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
-        if case == "open":
-            ok = [c[0] for c in calls] == ["append", "decision"] and calls[1] == want
-        else:
-            ok = merge_facts(calls) and calls[2:] == [want]
-        ok = ok and finished_then_branch(log) and not job.exists() and "tool land" not in log
-        ok = ok and f"server release --repo example/repo --project-setup {project_setup(repo)} 5 pr\n" in log
-        ok = ok and "head_branch: deleted" in done.stdout
-        if case == "fact":
-            ok = ok and done.returncode == 1 and refused(done) == "fact-not-recorded"
-        else:
-            ok = ok and done.returncode == 0
-        check(f"land.sh on a merged PR, {name}", ok,
-              f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
+    """land.sh on a merged PR records no fact: the plane's keeper merge records them."""
+    sub = tmp / "land-0"
+    sub.mkdir()
+    repo, job, stub = stubbed(sub)
+    merge_ready(stub)
+    script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
+    done, log = stub_run(f'bash "{script}" 5', stub, sub)
+    calls = facts(stub)
+    ok = calls == [] and finished_then_branch(log) and not job.exists() and "tool land" not in log
+    ok = ok and f"server release --repo example/repo --project-setup {project_setup(repo)} 5 pr\n" in log
+    ok = ok and "head_branch: deleted" in done.stdout
+    ok = ok and done.returncode == 0 and refused(done) is None and "fact not recorded" not in done.stderr
+    check("land.sh on a merged PR records no fact", ok,
+          f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
 def finished_then_branch(log: str) -> bool:
@@ -4240,7 +4259,7 @@ def test_land_head_branch(tmp: Path):
         done, log = stub_run(f'bash "{script}" 5', stub, sub)
         reads = [x for x in log.splitlines() if x.startswith("ref read ")]
         ok = line in done.stdout.splitlines() and sum(x.startswith("ref delete ") for x in log.splitlines()) == deletes
-        ok = ok and not job.exists() and merge_facts(facts(stub))
+        ok = ok and not job.exists() and facts(stub) == []
         if name == "kept after six reads, then deleted":
             ok = ok and len(reads) == 6
         if code:
@@ -4294,44 +4313,6 @@ def test_land_glossary(tmp: Path):
           f"exit {done.returncode}, log {log[-300:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
 
 
-def review(state: str, number: int, at: str, login: str = "owner") -> dict:
-    return {"state": state, "html_url": f"https://example.invalid/review-{number}", "submitted_at": at,
-            "user": {"login": login}}  # fmt: skip
-
-
-def test_land_review_pages(tmp: Path):
-    """land.sh reads every page of the reviews and takes the latest APPROVED one, or records nothing."""
-    pages = [
-        [review("APPROVED", 1, "2026-12-02T09:00:00Z", "someone"), review("COMMENTED", 2, "2026-12-02T10:00:00Z")],
-        [review("CHANGES_REQUESTED", 4, "2026-12-03T09:00:00Z")],
-        [review("COMMENTED", 5, "2026-12-03T10:00:00Z"), review("APPROVED", 3, "2026-12-04T09:00:00Z")],
-    ]
-    none = [[review("COMMENTED", 1, "2026-12-02T09:00:00Z"), review("CHANGES_REQUESTED", 2, "2026-12-03T09:00:00Z")]]
-    for name, answer in (("multi-page", pages), ("no approval", none)):
-        sub = tmp / name.replace(" ", "-")
-        sub.mkdir()
-        repo, _, stub = stubbed(sub)
-        write(stub, "reviews.json", answer)
-        merge_ready(stub)
-        script = repo / ".claude" / "skills" / "msw-land" / "land.sh"
-        done, log = stub_run(f'bash "{script}" 5', stub, sub)
-        calls = facts(stub)
-        if answer is pages:
-            want = ["decision", "--repo", "example/repo", "--issue", "1", "--kind", "landing_approval"]
-            want += ["--stage", "landing", "--stage", "review", "--stage", "address"]
-            want += ["--url", "https://example.invalid/review-3", "--time", "2026-12-04T09:00:00Z"]
-            want += ["--actor-kind", "human", "--actor", "owner", "--verdict", "approved"]
-            ok = done.returncode == 0 and merge_facts(calls) and calls[2:] == [want]
-        else:
-            line = "fact not recorded: decision landing_approval: no APPROVED review of PR #5 read"
-            ok = done.returncode == 1 and refused(done) == "fact-not-recorded" and merge_facts(calls)
-            ok = ok and calls[2:] == []
-            ok = ok and line in done.stderr
-        ok = ok and finished_then_branch(log)
-        check(f"land.sh reviews {name}", ok,
-              f"exit {done.returncode}, calls {calls}, log {log[-200:]!r}, {done.stderr.strip()[-300:]}")  # fmt: skip
-
-
 def real_append(journal: Path, fact: dict):
     subprocess.run([REAL["MSW_STUB_REAL"], "tool", "fact", "append", "--json", json.dumps(fact)],
                    env={**HERMETIC, "MINTSWARM_JOURNAL": str(journal)}, check=True, capture_output=True)  # fmt: skip
@@ -4370,7 +4351,7 @@ def journal_lines(journal: Path) -> list:
 
 
 def test_real_facts(tmp: Path):
-    """The real binary writes the request of pr-ready.sh and the decision of land.sh, then a placeholder."""
+    """The real binary writes the request of pr-ready.sh, and nothing for land.sh, then a placeholder."""
     journal = tmp / "journal"
     seed(journal, "landing", "landing")
     repo, job, stub = stubbed(tmp / "landing")
@@ -4381,14 +4362,10 @@ def test_real_facts(tmp: Path):
     landed, _ = stub_run(f'bash "{repo}/.claude/skills/msw-land/land.sh" 5', stub, tmp, MINTSWARM_JOURNAL=str(journal))
     names = [line[0] for line in journal_lines(journal)]
     want = ["mintswarm.stage_run.started", "mintswarm.confidence.scored", "mintswarm.decision.requested",
-            "mintswarm.wait.started", "mintswarm.decision.taken", "mintswarm.wait human"]  # fmt: skip
-    check("rust: pr-ready.sh and land.sh write the request, its wait, the decision and the wait span",
-          ready.returncode == 0 and landed.returncode == 0 and names == want,
+            "mintswarm.wait.started"]  # fmt: skip
+    check("rust: pr-ready.sh writes the request and its wait, and land.sh writes nothing",
+          ready.returncode == 0 and landed.returncode == 0 and names == want and facts(stub) == [],
           f"{ready.returncode} {landed.returncode} {names} {ready.stderr[-300:]} {landed.stderr[-300:]}")  # fmt: skip
-    taken = [line for line in journal_lines(journal) if line[0] == "mintswarm.decision.taken"]
-    keys = set(taken[0]) if taken else set()
-    wanted = {"mintswarm.decision.url", "mintswarm.actor.kind", "mintswarm.actor.id", "mintswarm.decision.verdict"}
-    check("rust: the decision carries its URL, actor and verdict", wanted <= keys, str(sorted(keys)))
     journal = tmp / "placeholder"
     seed(journal, None, "decomposition")
     repo, _, stub = stubbed(tmp / "placeholder-repo")
@@ -8360,7 +8337,6 @@ def main() -> int:
             test_land_refusals,
             test_land_head_branch,
             test_land_glossary,
-            test_land_review_pages,
             test_plan_package_facts,
             test_plan_package_refusals,
             test_pr_package_refusals,

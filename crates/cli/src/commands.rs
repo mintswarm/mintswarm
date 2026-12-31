@@ -1,7 +1,8 @@
 //! The commands: each builds one request, makes its one `ObserveService`, `IntakeService` or
 //! `FactsService` call and prints the answer. The ticket commands are in [`crate::tickets`],
-//! the facts command in [`crate::facts`], and `login`, `logout`, `link` and `unlink` in
-//! [`crate::auth`].
+//! the facts command in [`crate::facts`], `login`, `logout`, `link` and `unlink` in
+//! [`crate::auth`], and `session`, `admin-window open`, `accepted-state` and `accept-owners` in
+//! [`crate::admin`].
 //!
 //! Every call carries the stored session, when there is one, as `authorization: Bearer`. A
 //! command's first call is preceded by one `AuthService.GetSession` check of that session, so a
@@ -36,8 +37,8 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::store::{SessionToken, Store};
 use crate::{
-    Cli, Command, Facts, Items, Jobs, Page, Projects, Pulls, Runs, auth, availability, facts,
-    tickets,
+    AdminWindow, Cli, Command, Facts, Items, Jobs, Page, Projects, Pulls, Runs, admin, auth,
+    availability, facts, tickets,
 };
 
 /// How long the connect to the plane may take.
@@ -215,6 +216,16 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
         Command::Logout => auth::logout(connection).await,
         Command::Link => auth::link(connection).await,
         Command::Unlink => auth::unlink(connection).await,
+        Command::Session => admin::session(connection).await,
+        Command::AdminWindow(AdminWindow::Open { purpose }) => {
+            admin::open(connection, purpose).await
+        }
+        Command::AcceptedState { repository } => {
+            admin::accepted_state(connection, repository).await
+        }
+        Command::AcceptOwners { repository, branch } => {
+            admin::accept_owners(connection, repository, branch).await
+        }
     }
 }
 
@@ -227,7 +238,7 @@ pub(crate) fn paging(page: Page) -> (i32, String) {
 }
 
 /// Splits `OWNER/REPO` into its two non-empty halves.
-fn split_repository(repository: &str) -> Result<(String, String), Error> {
+pub(crate) fn split_repository(repository: &str) -> Result<(String, String), Error> {
     match repository.split_once('/') {
         Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') => {
             Ok((owner.to_owned(), repo.to_owned()))

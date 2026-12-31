@@ -22,7 +22,9 @@
 //! reads the pull request once and, for a pipeline pull request, the facts through
 //! [`merge::read`], asks for dismissed approvals again through [`rerequest`], and then runs
 //! [`merge`] with a merge token the tracker mints itself. [`rerequest`] also runs for a pipeline
-//! pull request whose branch names no issue, which is then skipped.
+//! pull request whose branch names no issue, which is then skipped. [`merge_facts`] turns what a
+//! merge at the recorded head landed into the plane facts of the linked issue: `pr_merged`, the
+//! landing decision with its human wait, and the merged root.
 //!
 //! [`rerequest`] is the keeper's repeated review request: on an open, non-draft pipeline pull
 //! request, a person with write access whose approval was dismissed is asked to review again, once
@@ -52,6 +54,7 @@ pub mod judged;
 pub mod land;
 pub mod landing_success;
 pub mod merge;
+pub mod merge_facts;
 pub mod pipeline_pull;
 pub mod pr;
 pub mod rerequest;

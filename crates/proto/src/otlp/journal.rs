@@ -4,10 +4,12 @@
 //! reports, without failing, a trailing partial line (bytes after the last `\n`, which a torn
 //! write can leave) and a line that does not decode. A missing directory reads as empty.
 //!
-//! Each decoded line comes with its [`Export`] beside its [`Fact`]. The runner's `journal`
-//! module writes the files; `docs/architecture/metrics.md`, under "The journal", is the
+//! Each decoded line comes with its [`Export`] beside its [`Fact`]. [`directory`] is where the
+//! journal is, the one rule the runner's writer and `mintswarm-server facts import` resolve it by.
+//! The runner's `journal` module writes the files; `docs/architecture/metrics.md`, under "The journal", is the
 //! specification both follow.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,6 +17,41 @@ use std::path::{Path, PathBuf};
 use mintswarm_domain::facts::Fact;
 
 use super::{Export, decode, json};
+
+/// The variable that overrides the journal directory.
+pub const JOURNAL_ENV: &str = "MINTSWARM_JOURNAL";
+
+/// The journal directory under `HOME` when [`JOURNAL_ENV`] is not set.
+pub const DEFAULT_UNDER_HOME: &str = "mintswarm-data/journal";
+
+/// Neither [`JOURNAL_ENV`] nor `HOME` names a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoDirectory;
+
+impl std::fmt::Display for NoDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no journal directory: neither {JOURNAL_ENV} nor HOME is set"
+        )
+    }
+}
+
+impl std::error::Error for NoDirectory {}
+
+/// The journal directory: `journal_env`, the value of [`JOURNAL_ENV`], when it is set and not
+/// empty, else [`DEFAULT_UNDER_HOME`] under `home`, the value of `HOME`, when that is set and not
+/// empty.
+pub fn directory(
+    journal_env: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, NoDirectory> {
+    match (journal_env, home) {
+        (Some(dir), _) if !dir.is_empty() => Ok(PathBuf::from(dir)),
+        (_, Some(home)) if !home.is_empty() => Ok(Path::new(home).join(DEFAULT_UNDER_HOME)),
+        _ => Err(NoDirectory),
+    }
+}
 
 /// Why the journal could not be read: a file operation on `path` failed.
 #[derive(Debug)]

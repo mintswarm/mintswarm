@@ -24,6 +24,9 @@
 //!   Only the isolation level is checked in code.
 //! - **Reading.** [`PgFacts::page`] reads the rows after a feed id, in feed order, as bytes, and
 //!   [`PgFacts::every`] reads every row in feed order, page by page, until a short page.
+//!   [`PgFacts::item`] reads one item's rows in feed order over the `facts_item` index, decodes
+//!   them and skips a row that does not decode, with a warning; it is the [`ItemFacts`] reader
+//!   the plane's merge builds its facts over.
 //! - **Serving.** [`FactsServiceImpl`] serves `mintswarm.facts.v1.FactsService` over the store:
 //!   `ListFacts` pages the rows after a feed-id cursor, `GetReport` folds every row through
 //!   `rules::metrics` into the report `tool metrics report` prints; `GetTotals` serves the
@@ -47,10 +50,13 @@ mod service_test;
 pub use service::FactsServiceImpl;
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use deadpool_postgres::{Pool, PoolError};
-use mintswarm_domain::facts::Signal;
+use mintswarm_domain::facts::ids::ItemKey;
+use mintswarm_domain::facts::{Fact, Signal};
 use mintswarm_proto::otlp::{self, Export};
 use uuid::Uuid;
 
@@ -92,6 +98,10 @@ const APPEND: &str = "WITH added AS (\
 /// `$2`.
 const PAGE: &str = "SELECT feed_id, signal, bytes FROM mintswarm.facts \
      WHERE $1::uuid IS NULL OR feed_id > $1::uuid ORDER BY feed_id LIMIT $2::bigint";
+
+/// The rows of the item `$1`, in feed order.
+const ITEM: &str =
+    "SELECT feed_id, signal, bytes FROM mintswarm.facts WHERE item = $1 ORDER BY feed_id";
 
 /// Why a [`PgFacts`] call failed.
 #[derive(Debug, thiserror::Error)]
@@ -233,6 +243,25 @@ fn signal(text: &str) -> Result<Signal, PgFactsError> {
     }
 }
 
+/// The reader of one item's stored facts, in feed order: [`PgFacts::item`], or a test's own.
+pub trait ItemFacts: Send + Sync {
+    /// The decoded facts of the item `key`, in feed order; the failure's text when the read
+    /// fails.
+    fn item_facts<'a>(
+        &'a self,
+        key: &'a ItemKey,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Fact>, String>> + Send + 'a>>;
+}
+
+impl ItemFacts for PgFacts {
+    fn item_facts<'a>(
+        &'a self,
+        key: &'a ItemKey,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Fact>, String>> + Send + 'a>> {
+        Box::pin(async move { self.item(key).await.map_err(|error| error.to_string()) })
+    }
+}
+
 /// The facts table over one database.
 #[derive(Clone, Debug)]
 pub struct PgFacts {
@@ -362,6 +391,27 @@ impl PgFacts {
             .collect()
     }
 
+    /// The committed facts of the item `key`, in feed order, over the `facts_item` index, each
+    /// row decoded with [`otlp::decode_bytes`]; a row that does not decode is skipped with a
+    /// warning, as `GetReport` skips it.
+    pub async fn item(&self, key: &ItemKey) -> Result<Vec<Fact>, PgFactsError> {
+        let object = self.pool.get().await.map_err(PgFactsError::Pool)?;
+        let client = LimitedClient::new(object, self.bounds.statement_limit());
+        let rows = client.query(ITEM, &[&key.to_string()]).await?;
+        let mut facts = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let text: String = row.try_get("signal").map_err(PgFactsError::Query)?;
+            let bytes: Vec<u8> = row.try_get("bytes").map_err(PgFactsError::Query)?;
+            match otlp::decode_bytes(signal(&text)?, &bytes) {
+                Ok(fact) => facts.push(fact),
+                Err(failure) => {
+                    tracing::warn!(error = %failure, "a stored fact does not decode");
+                }
+            }
+        }
+        Ok(facts)
+    }
+
     /// Every committed row, in feed order: [`PgFacts::page`] from the oldest, each page after the
     /// last row of the one before, at most `page_rows` rows a page (0 reads as 1), until a page
     /// shorter than `page_rows`, an empty one included.
@@ -385,9 +435,9 @@ impl PgFacts {
 mod tests {
     use mintswarm_domain::facts::Signal;
 
-    use super::{APPEND, ISOLATION, LOCK_HEAD, PAGE, PgFactsError, signal};
+    use super::{APPEND, ISOLATION, ITEM, LOCK_HEAD, PAGE, PgFactsError, signal};
 
-    const ALL: &[&str] = &[ISOLATION, LOCK_HEAD, APPEND, PAGE];
+    const ALL: &[&str] = &[ISOLATION, LOCK_HEAD, APPEND, PAGE, ITEM];
 
     #[test]
     fn every_table_is_named_in_full() {
@@ -406,6 +456,7 @@ mod tests {
         assert!(APPEND.contains("INTO mintswarm.facts "));
         assert!(APPEND.contains("UPDATE mintswarm.facts_head"));
         assert!(PAGE.contains("FROM mintswarm.facts "));
+        assert!(ITEM.contains("FROM mintswarm.facts "));
     }
 
     #[test]

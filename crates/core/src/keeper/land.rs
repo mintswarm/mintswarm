@@ -36,7 +36,8 @@
 //!    check back to its earlier state, or `action_required` when the head had no keeper run; a
 //!    refusal whose restore failed says so in its detail. A failure that may have landed is
 //!    answered by reading the pull request back. A merge counts only when the pull request then
-//!    reads merged.
+//!    reads merged; a read-back that fails or does not show it merged is read again up to
+//!    [`READ_BACK_RETRIES`] times, [`Request::retry_delay`] apart.
 //! 8. The head branch is read through the repository reads, with the tracker's read-only
 //!    repository token, and the merged outcome says what was found ([`HeadBranch`]). A branch still there is read again up to [`HEAD_BRANCH_RETRIES`] times,
 //!    [`Request::retry_delay`] apart, while GitHub deletes it after the merge, and is then
@@ -108,6 +109,10 @@ pub const MERGEABLE_RETRIES: usize = 5;
 /// How many times a head branch still there after a fresh merge is read again, while GitHub
 /// deletes it.
 pub const HEAD_BRANCH_RETRIES: usize = 5;
+
+/// How many times the read-back after a merge is read again while it fails or does not yet show
+/// the pull request merged, as GitHub may lag behind its own merge.
+pub const READ_BACK_RETRIES: usize = 3;
 
 /// What the head branch's read after a merge found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -780,7 +785,8 @@ pub(super) enum Squashed {
 /// commit list as its message ([`commit_list`]), both neutralised by the tracker on the squash
 /// surfaces ([`Merges::neutralise`]), with one token from `tokens`, dropped when this returns,
 /// and its read-back: a merge that answered, or failed in a way that may have landed, counts
-/// only when the pull request then reads merged. A merged pull request's head branch is then
+/// only when the pull request then reads merged, read again as [`read_back`] reads it, with
+/// [`READ_BACK_RETRIES`] retries `delay` apart. A merged pull request's head branch is then
 /// read as [`head_branch`] reads it, with [`HEAD_BRANCH_RETRIES`] retries `delay` apart.
 ///
 /// With `landing`, the keeper's own `mintswarm/landing` on the head before the call, it runs in
@@ -869,14 +875,14 @@ where
         }
     }
     drop(token);
-    let merged = tracker
-        .read_pull(pr.clone())
-        .await
-        .map_err(LandError::Tracker)?;
-    if !merged.merged {
-        set_back(check).await;
-        return Err(LandError::NotMerged { pr: pr.0 });
-    }
+    let merged = match read_back(tracker, pr, READ_BACK_RETRIES, delay).await {
+        Ok(Some(merged)) => merged,
+        Ok(None) => {
+            set_back(check).await;
+            return Err(LandError::NotMerged { pr: pr.0 });
+        }
+        Err(error) => return Err(LandError::Tracker(error)),
+    };
     let head_branch = head_branch(tracker, &merged, HEAD_BRANCH_RETRIES, delay).await;
     Ok((
         Squashed::Merged {
@@ -885,6 +891,31 @@ where
         },
         check,
     ))
+}
+
+/// The read-back of `pr` after its merge: the pull request once it reads merged, read again up to
+/// `retries` times, `delay` apart, while the read fails or does not show it merged. After the
+/// last read, `None` for a pull request that still reads unmerged and the error of one that
+/// still fails.
+async fn read_back<T: Reviews>(
+    tracker: &T,
+    pr: &PrNumber,
+    retries: usize,
+    delay: Duration,
+) -> Result<Option<PullDetail>, T::Error> {
+    let mut attempt = 0;
+    loop {
+        let read = tracker.read_pull(pr.clone()).await;
+        match read {
+            Ok(pull) if pull.merged => return Ok(Some(pull)),
+            Ok(_) if attempt >= retries => return Ok(None),
+            Err(error) if attempt >= retries => return Err(error),
+            _ => {
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
 }
 
 /// What became of `pull`'s head branch after its merge. A branch that reads is read again up to

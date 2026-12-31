@@ -1,13 +1,17 @@
 //! `mintswarm-server facts import` on the two-day fixture under `tests/fixtures/journal/`:
-//! journal write order, idempotence, the skipped lines, and failures that store nothing.
+//! journal write order, idempotence, the skipped lines, failures that store nothing, and where the
+//! journal is when `--journal` is left out.
 //!
 //! The tests against a migrated database run only with `--features pg-tests` and a local
 //! Postgres or container image; the unreachable-database tests always run.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use mintswarm_core::plane::Config;
-use mintswarm_server::facts_import::{FAILED, run};
+use mintswarm_proto::otlp::journal::{DEFAULT_UNDER_HOME, JOURNAL_ENV, NoDirectory};
+use mintswarm_server::facts_import::{FAILED, REFUSED, journal_dir, run};
 
 /// The fixture journal: `2026-11-21.jsonl` and `2026-11-22.jsonl`.
 fn fixture() -> PathBuf {
@@ -67,6 +71,57 @@ async fn an_unreachable_database_fails() {
 async fn an_unreachable_database_fails_on_an_empty_journal() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     assert_failed(&import(dir.path(), &unreachable()).await);
+}
+
+#[test]
+fn without_the_flag_the_journal_is_mintswarm_journal() {
+    let home = OsStr::new("/home/bee");
+    assert_eq!(
+        journal_dir(None, Some(OsStr::new("/data/journal")), Some(home)),
+        Ok(PathBuf::from("/data/journal"))
+    );
+    assert_eq!(
+        journal_dir(None, None, Some(home)),
+        Ok(Path::new("/home/bee").join(DEFAULT_UNDER_HOME))
+    );
+}
+
+#[test]
+fn without_the_flag_or_either_variable_the_journal_is_refused() {
+    for (env, home) in [(None, None), (Some(OsStr::new("")), Some(OsStr::new("")))] {
+        assert_eq!(journal_dir(None, env, home), Err(NoDirectory));
+    }
+}
+
+#[test]
+fn the_flag_wins_over_the_environment() {
+    assert_eq!(
+        journal_dir(
+            Some(Path::new("/flag/journal")),
+            Some(OsStr::new("/data/journal")),
+            Some(OsStr::new("/home/bee")),
+        ),
+        Ok(PathBuf::from("/flag/journal"))
+    );
+}
+
+#[test]
+fn the_command_without_a_journal_directory_is_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_mintswarm-server"))
+        .args(["facts", "import", "--config", "/nonexistent/mintswarm.yaml"])
+        .env_remove(JOURNAL_ENV)
+        .env_remove("HOME")
+        .output()
+        .expect("the server runs");
+    assert_eq!(output.status.code(), Some(i32::from(REFUSED)));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.starts_with("mintswarm-server facts import: "),
+        "{stderr}"
+    );
+    assert!(stderr.contains(JOURNAL_ENV), "{stderr}");
 }
 
 #[cfg(feature = "pg-tests")]

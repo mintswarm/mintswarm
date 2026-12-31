@@ -14,7 +14,11 @@
 //!   its pending change (the [`pending_diff`] of a row with drift, or the resulting owners at the
 //!   head of a branch with no row), its rules, read or stated, the caller's availability, and
 //!   the Code Owners review warning, set only for an installation administrator on rules read
-//!   from GitHub that do not require Code Owners review. Any failing read answers `UNAVAILABLE`.
+//!   from GitHub that do not require Code Owners review. For the config repository's project, the
+//!   entry that holds the settings location's state (the default entry when the settings location
+//!   is on the default branch, else the settings entry) carries the provider conflict the caller
+//!   passes in, the served providers' [`ProviderConflict`] as held, with its own commit; it is
+//!   unset with no conflict and on every other entry. Any failing read answers `UNAVAILABLE`.
 //! - **`AcceptOwners`.** The admin check runs first, under [`Via::PlaneRecord`]: a refusal is
 //!   `PERMISSION_DENIED` with an `ActionRefusal` of `accept_owners`, an empty URL and a message
 //!   naming a plane record; `confirm` is the same with reason unspecified and `ErrorInfo`
@@ -50,13 +54,14 @@ use mintswarm_github::{BranchRule as GitHubRule, CommitRange, RangeCommit};
 use mintswarm_proto::auth::v1::{
     AcceptOwnersRequest, AcceptOwnersResponse, AcceptedBranch as WireBranch, AcceptedBranchState,
     ActionKind, AvailabilityReason, BranchRule, BranchRuleKind, GetAcceptedStateRequest,
-    GetAcceptedStateResponse, Owners, OwnershipChanges, OwnershipPolicy, PendingChange, RuleSource,
-    pending_change,
+    GetAcceptedStateResponse, Owners, OwnershipChanges, OwnershipPolicy, PendingChange,
+    ProviderConflict as WireConflict, RuleSource, pending_change,
 };
 use tonic::Status;
 
 use super::Caller;
 use super::check::{database_unavailable, store_status};
+use super::providers::ProviderConflict;
 use crate::accepted_states::{
     BranchRules, BranchRulesReads, CommitFacts, DefaultNames, FileList, FileReads, FileText,
     OwnershipRead, OwnershipReads, Placement, PlacementFiles, PlacementReads, PlacementRules,
@@ -105,6 +110,9 @@ pub struct AcceptedStates {
     pool: Pool,
     check: AdminCheck,
     reads: BTreeMap<ProjectId, AcceptedReads>,
+    /// The project of `installation.config_repository`, whose settings location's state carries
+    /// the provider conflict.
+    config_project: Option<ProjectId>,
     stated_default: Option<StatedRules>,
     stated_settings: Option<StatedRules>,
 }
@@ -161,10 +169,16 @@ impl AcceptedStates {
             })
             .collect();
         let stated = config.installation.ownership.as_ref();
+        let config_project = config
+            .installation
+            .config_repository
+            .as_deref()
+            .and_then(|repository| check.project_of(repository));
         Self {
             pool,
             check,
             reads: filled,
+            config_project,
             stated_default: stated.and_then(|ownership| ownership.default_branch),
             stated_settings: stated.and_then(|ownership| ownership.settings_branch),
         }
@@ -188,11 +202,13 @@ impl AcceptedStates {
             .unwrap_or(GITHUB_POLICY)
     }
 
-    /// `GetAcceptedState` for `caller`, at `now`, as the module docs say.
+    /// `GetAcceptedState` for `caller`, with the served providers' `conflict`, at `now`, as the
+    /// module docs say.
     pub(super) async fn get(
         &self,
         caller: &Caller,
         request: GetAcceptedStateRequest,
+        conflict: Option<ProviderConflict>,
         now: SystemTime,
     ) -> Result<GetAcceptedStateResponse, Status> {
         let repository = request.repository;
@@ -221,6 +237,9 @@ impl AcceptedStates {
             .map_err(|unavailable| unavailable_status(&unavailable))?;
         let (default_row, settings_row) = self.rows(&placement.project).await?;
         let policy = self.policy([&default_row, &settings_row]);
+        let conflict =
+            conflict.filter(|_| self.config_project.as_ref() == Some(&placement.project));
+        let on_default = placement.settings_on_default_branch(&name);
         let mut branches = vec![
             self.branch(
                 Shown {
@@ -229,13 +248,14 @@ impl AcceptedStates {
                     row: default_row.as_ref(),
                     placement,
                     reads,
+                    conflict: conflict.as_ref().filter(|_| on_default),
                 },
                 &checked,
                 availability.clone(),
             )
             .await?,
         ];
-        if !placement.settings_on_default_branch(&name) {
+        if !on_default {
             branches.push(
                 self.branch(
                     Shown {
@@ -244,6 +264,7 @@ impl AcceptedStates {
                         row: settings_row.as_ref(),
                         placement,
                         reads,
+                        conflict: conflict.as_ref(),
                     },
                     &checked,
                     availability,
@@ -363,6 +384,7 @@ impl AcceptedStates {
             rules,
             accept_owners: availability,
             code_owner_review_warning: warning,
+            provider_conflict: shown.conflict.map(wire_conflict),
         })
     }
 
@@ -533,6 +555,9 @@ struct Shown<'a> {
     row: Option<&'a AcceptedState>,
     placement: &'a Placement,
     reads: &'a AcceptedReads,
+    /// The provider conflict the branch carries, on the entry that holds the config repository's
+    /// settings location state only.
+    conflict: Option<&'a ProviderConflict>,
 }
 
 /// The branch of `request`, or `INVALID_ARGUMENT` for a malformed repository or an
@@ -606,6 +631,13 @@ fn wire_changes(changes: DomainChanges) -> OwnershipChanges {
     match changes {
         DomainChanges::Github => OwnershipChanges::Github,
         DomainChanges::Reviewed => OwnershipChanges::Reviewed,
+    }
+}
+
+fn wire_conflict(conflict: &ProviderConflict) -> WireConflict {
+    WireConflict {
+        commit: conflict.commit.0.clone(),
+        provider_ids: conflict.ids.iter().map(|id| id.0.clone()).collect(),
     }
 }
 

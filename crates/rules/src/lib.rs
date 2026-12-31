@@ -69,6 +69,11 @@
 //!   approver, and whether a pull request's approvals cover its CODEOWNERS approval groups.
 //! - [`activity`]: the activity a tool call belongs to, by the default and project activity
 //!   rules, with the shell normaliser that finds a command's program.
+//! - [`decision_facts`]: a decision's request with its wait, and the decision taken with the
+//!   `human` wait span, from the facts recorded about the item, which `tool fact request`,
+//!   `tool fact decision` and the plane's merge share.
+//! - [`root_fact`]: an item's root span, from the issue's creation to its landing, with its
+//!   parent link, which `tool fact root` and the plane's merge share.
 //! - [`run_facts`]: the spans of one stage run, built from the [`output::harvest`] of its
 //!   transcript, its started record, its outcome and the activity rules.
 //! - [`metrics`]: the metrics ledger, the facts of a journal read folded into one copy each, the
@@ -87,6 +92,7 @@ pub mod check_verdict;
 pub mod children;
 pub mod cla;
 pub mod command;
+pub mod decision_facts;
 pub mod decomposition_floor;
 pub mod exit;
 pub mod experimental;
@@ -113,6 +119,7 @@ pub mod readiness;
 pub mod related;
 pub mod render;
 pub mod reply;
+pub mod root_fact;
 pub mod run_facts;
 pub mod size;
 pub mod template;

@@ -6,7 +6,11 @@
 #   be asked: it goes on, writes `review requested in part` in the Pipeline state, and refuses
 #   review-partial after its last tracker write and fact; the tracker writes stand, and the skill
 #   is not run again for it. Any other failure of the request stops it there. Last, it records the package's decision_requested
-#   (landing_approval) with msw_fact, and exits 1 (fact-not-recorded) when it was not recorded.
+#   (landing_approval) with msw_fact and, right after it, imports the fact journal into the plane's
+#   facts table with `mintswarm-server facts import` (msw_facts_import), so the plane's merge finds
+#   the request, its run and the landing judge's confidence; a missing plane settings file or a
+#   failed import prints `fact not recorded: facts import ...`. It exits 1 (fact-not-recorded) after
+#   its last write when the request was not recorded or the journal not imported.
 #   After the assignment it sets the keeper check mintswarm/landing on the landing head with
 #   msw_landing_verdict: success when the judged landing's dry run (tool land --judged N --dry-run
 #   on the record landing-post.sh keeps) passes, the auto-approval band, and action_required
@@ -100,6 +104,7 @@ msw_pipeline_state "$issue" "Awaiting approval, PR #$pr" "Reviews done; approval
 msw_state "$issue" "awaiting merge"
 msw_fact request --issue "$issue" --kind landing_approval --stage landing --stage review --stage address \
     --url "$package_url" --time "$package_at"
+msw_facts_import
 [ "$requested" = "review requested" ] ||
     msw_refuse review-partial "an approval group of PR #$pr has no code owner who could be asked; see the notes above"
 msw_facts_done

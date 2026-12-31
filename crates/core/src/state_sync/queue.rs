@@ -59,7 +59,11 @@
 //! [`Evaluator::with_head_shapes`] gives, and its `retry` fails the attempt as approvals'
 //! does. A merge refusal the keeper posted is appended to the watch log as a `plane.merge_refused`
 //! plane event once [`Evaluator::with_plane_events`] gives the appender; a failed append is
-//! reported in the keeper's line and fails nothing. An entry's `label` carries the sender of a `plan approved` label to the approvals
+//! reported in the keeper's line and fails nothing. A merge at the recorded head becomes the
+//! merge's facts on the linked issue ([`crate::keeper::merge_facts`]) once
+//! [`Evaluator::with_facts`] gives the writer, over the item's stored facts
+//! [`Evaluator::with_item_facts`] reads; they join the evaluation's facts, so a completion or a
+//! failure after the merge carries them. An entry's `label` carries the sender of a `plan approved` label to the approvals
 //! evaluation.
 
 use std::collections::BTreeSet;
@@ -102,12 +106,14 @@ use crate::approvals::trigger::{self as approvals_trigger, ApprovalCause, Sender
 use crate::blob::BlobStore;
 use crate::executor::reconcile::pull::reconcile_pull_job;
 use crate::executor::{Done, HandlerFailure, HandlerFuture, PlaneJobHandler, tracking_failure};
+use crate::facts::ItemFacts;
 use crate::facts::plane::{plane_fact, plane_item};
 use crate::item_dag::trigger::{self, PickUp, Target, reconcile_job};
 use crate::keeper::evaluate as keeper_evaluate;
 use crate::keeper::land::MergeTokens;
 use crate::keeper::landing_success::{OnWait, RestoreWait};
-use crate::keeper::merge::MergeTracker;
+use crate::keeper::merge::{Landed, MergeTracker};
+use crate::keeper::merge_facts;
 use crate::keeper::shape::HeadShapes;
 use crate::queue::{PgJobQueue, PgJobQueueError};
 use crate::tracker::handles::{TrackerHandles, TrackingError};
@@ -1018,7 +1024,8 @@ pub struct Evaluated {
     /// The settle repeat the evaluation needs; `None` when it needs none.
     pub settle: Option<SettleNeed>,
     /// The facts of the writes the evaluation made, whatever else it asks: the `state_changed`
-    /// of the value state-sync wrote, when it has a [`FactWriter`].
+    /// of the value state-sync wrote and the facts of the keeper's merge, when it has a
+    /// [`FactWriter`].
     pub facts: Vec<Export>,
 }
 
@@ -1088,8 +1095,10 @@ pub struct Evaluator<T, B> {
     head_shapes: Option<Arc<dyn HeadShapes>>,
     /// What the keeper's posted merge refusals are appended through.
     plane_events: Option<PlaneEvents>,
-    /// What state-sync's transitions are written as facts with.
+    /// What state-sync's transitions and the keeper's merges are written as facts with.
     facts: Option<FactWriter>,
+    /// Where the keeper's merge reads the linked issue's stored facts.
+    item_facts: Option<Arc<dyn ItemFacts>>,
 }
 
 impl<T, B> std::fmt::Debug for Evaluator<T, B> {
@@ -1150,6 +1159,7 @@ where
             head_shapes: None,
             plane_events: None,
             facts: None,
+            item_facts: None,
         }
     }
 
@@ -1196,6 +1206,15 @@ where
         self
     }
 
+    /// The evaluators whose keeper merge reads the linked issue's stored facts from `item_facts`,
+    /// which the landing decision's run, wait and confidence are found in. Without it the merge's
+    /// decision is unrecorded.
+    #[must_use]
+    pub fn with_item_facts(mut self, item_facts: Arc<dyn ItemFacts>) -> Self {
+        self.item_facts = Some(item_facts);
+        self
+    }
+
     /// The evaluators writing each evaluation's line to `sink` instead.
     #[must_use]
     pub fn with_sink(mut self, sink: Sink) -> Self {
@@ -1215,9 +1234,12 @@ where
     /// after approvals; without one it runs nothing. A refusal the keeper posted is then appended
     /// as a plane event, and the keeper's line gets `plane_event`: `appended` or `duplicate`,
     /// `failed` with `plane_event_error` when the append failed, `off` with no appender, and
-    /// `null` when the keeper posted no refusal. The evaluation is tried again when state-sync,
-    /// approvals or the keeper asks for it; a failed append is not tried again. The facts of the
-    /// writes state-sync made are in [`Evaluated::facts`] either way.
+    /// `null` when the keeper posted no refusal. A merge at the recorded head adds the merge's
+    /// facts ([`merge_facts::build`]) to [`Evaluated::facts`], and the keeper's line gets
+    /// `merge_facts`: the builder's summary, `off` without a [`FactWriter`], and `null` when
+    /// nothing landed. Their reads never ask for a retry. The evaluation is tried again when
+    /// state-sync, approvals or the keeper asks for it; a failed append is not tried again. The
+    /// facts of the writes state-sync and the merge made are in [`Evaluated::facts`] either way.
     ///
     /// A tracker key the registry refuses, a source tracker's, or does not know gives its
     /// [`TrackingError`] before any read or write.
@@ -1264,12 +1286,47 @@ where
             if let Some(error) = error {
                 evaluation.line["plane_event_error"] = error.into();
             }
+            evaluation.line["merge_facts"] = match (&evaluation.landed, &self.facts) {
+                (None, _) => Value::Null,
+                (Some(_), None) => "off".into(),
+                (Some(landed), Some(writer)) => {
+                    let built = self.merge_facts(tracker, writer, landed).await;
+                    evaluated.facts.extend(built.exports);
+                    built.summary
+                }
+            };
             (self.sink)(&evaluation.line.to_string());
             if evaluation.retry {
                 evaluated.retry = true;
             }
         }
         Ok(evaluated)
+    }
+
+    /// The facts of what the keeper's merge `landed`, written by `writer`: the linked issue's
+    /// parent is read only when the merge writes its root, and its stored facts only when a
+    /// reader is set, both outside any lock, before the job ends.
+    async fn merge_facts(
+        &self,
+        tracker: &T,
+        writer: &FactWriter,
+        landed: &Landed,
+    ) -> merge_facts::MergeFacts {
+        let facts = match (&self.item_facts, merge_facts::item(writer, landed)) {
+            (Some(reader), Ok(item)) => Some(reader.item_facts(item.key()).await),
+            (Some(_), Err(error)) => Some(Err(error)),
+            (None, _) => None,
+        };
+        let parent = if merge_facts::wants_root(landed) {
+            tracker
+                .read_parent(landed.issue.clone())
+                .await
+                .map(|parent| parent.map(|parent| parent.number))
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(None)
+        };
+        merge_facts::build(writer, landed, parent, facts)
     }
 
     /// Appends the refusal `evaluation` passes out, if any; its `plane_event` value and, for a

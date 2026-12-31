@@ -721,6 +721,22 @@ message AcceptedBranchState {
   // rules the operator stated or that could not be read, and for every other
   // caller.
   bool code_owner_review_warning = 9;
+  // The settings location's provider conflict. Set only on the entry that
+  // holds the config repository's settings location state (the default
+  // branch's entry when the settings location is on it), and unset when there
+  // is no conflict. Its commit may differ from `accepted_commit`, since each
+  // plane instance holds the conflict of its own last read.
+  ProviderConflict provider_conflict = 10;
+}
+
+// The settings entries of the installation document whose provider ids the
+// server config file already defines, which the plane refuses: the file's
+// definitions stay in force.
+message ProviderConflict {
+  // The accepted commit the settings entries were read at.
+  string commit = 1;
+  // The refused provider ids, sorted.
+  repeated string provider_ids = 2;
 }
 
 // The `GetAcceptedState` request.

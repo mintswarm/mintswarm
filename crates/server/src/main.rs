@@ -627,7 +627,7 @@ enum FactsAction {
     /// Load the fact journal's day files into the facts table, oldest day first and each day in
     /// line order, storing each exact copy once; print one line per skipped line and then the
     /// count of records stored, already there and skipped: exit 0 when imported, skipped lines
-    /// included, 2 for settings that do not load, 1 for a journal that cannot be read or a
+    /// included, 2 for no journal directory or settings that do not load, 1 for a journal that cannot be read or a
     /// database failure
     Import(FactsImportArgs),
 }
@@ -635,9 +635,11 @@ enum FactsAction {
 /// The `facts import` options.
 #[derive(Debug, Args)]
 struct FactsImportArgs {
-    /// The fact journal's directory, holding its `<YYYY-MM-DD>.jsonl` day files
+    /// The fact journal's directory, holding its `<YYYY-MM-DD>.jsonl` day files; when left out,
+    /// `MINTSWARM_JOURNAL` when set and not empty, else `mintswarm-data/journal` under `HOME`, as
+    /// the runner resolves it
     #[arg(long, value_name = "DIR")]
-    journal: PathBuf,
+    journal: Option<PathBuf>,
     /// The plane's settings file, of which the database is used
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
@@ -1843,9 +1845,20 @@ fn run_cla(action: ClaAction) -> ExitCode {
 }
 
 /// Runs `facts import` on the database of the settings at `--config`: exit 0 when imported,
-/// with its report on stdout, or one line on stderr and exit 2 for settings that do not load or a
-/// runtime that cannot start, 1 for anything else.
+/// with its report on stdout, or one line on stderr and exit 2 for no journal directory, settings
+/// that do not load or a runtime that cannot start, 1 for anything else.
 fn run_facts_import(args: FactsImportArgs) -> ExitCode {
+    let journal = match facts_import::journal_dir(
+        args.journal.as_deref(),
+        std::env::var_os(mintswarm_proto::otlp::journal::JOURNAL_ENV).as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    ) {
+        Ok(journal) => journal,
+        Err(error) => {
+            eprintln!("mintswarm-server facts import: {error}");
+            return ExitCode::from(facts_import::REFUSED);
+        }
+    };
     let database = match load_config(&args.config)
         .and_then(|config| Ok(plane::database_config(&config.database)?))
     {
@@ -1860,7 +1873,7 @@ fn run_facts_import(args: FactsImportArgs) -> ExitCode {
         return ExitCode::from(facts_import::REFUSED);
     };
     let code = runtime.block_on(facts_import::run(
-        &args.journal,
+        &journal,
         &database,
         &mut std::io::stdout().lock(),
         &mut std::io::stderr(),

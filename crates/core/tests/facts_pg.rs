@@ -2,8 +2,8 @@
 //! untouched by the job log's retention, an exact copy stored once, copies that differ stored
 //! apart, a record that does not decode refused while the rest of its request is stored, a
 //! reader paging by feed id that sees every row of concurrent appenders once, in order, the full
-//! read `PgFacts::every` giving every row past its first page, and the stored bytes decoding to
-//! the facts appended.
+//! read `PgFacts::every` giving every row past its first page, the item read `PgFacts::item`
+//! giving one item's facts in feed order, and the stored bytes decoding to the facts appended.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -225,6 +225,62 @@ async fn copies_that_differ_are_stored_apart() {
         .map(|row| otlp::decode_bytes(row.signal, &row.bytes).unwrap())
         .collect();
     assert_eq!(stored, vec![live, other]);
+}
+
+/// A plane `state_changed` of issue `number`, at second `second` after a fixed time.
+fn state_changed(number: u64, second: u64) -> Export {
+    use mintswarm_core::facts::plane::{plane_fact, plane_item_at, plane_origin};
+    use mintswarm_domain::facts::{LogFact, kinds};
+    use mintswarm_domain::hosting::Host;
+    use mintswarm_domain::ids::IssueNumber;
+    use mintswarm_domain::tracker::IssueType;
+    let item = plane_item_at(
+        Host::Github,
+        "mintswarm/mintswarm",
+        IssueNumber(number),
+        IssueType::Implementation,
+        Vec::new(),
+    )
+    .expect("an item");
+    plane_fact(&plane_origin("i", "h"), item, |item, provenance| {
+        Fact::StateChanged(LogFact {
+            item,
+            time: 1_767_000_000_000_000_000 + second * 1_000_000_000,
+            concerns: None,
+            attributes: kinds::StateChanged {
+                provenance,
+                from: "queued".to_owned(),
+                to: "implementing".to_owned(),
+                cause: None,
+                delivery: None,
+            },
+        })
+    })
+    .expect("a plane fact")
+}
+
+#[tokio::test]
+async fn the_item_read_gives_one_items_facts_in_feed_order() {
+    let (_db, facts, _admin) = setup().await;
+    let key: mintswarm_domain::facts::ids::ItemKey =
+        "github.com/mintswarm/mintswarm#7".parse().unwrap();
+    assert!(facts.item(&key).await.unwrap().is_empty());
+    // Appended out of time order, so feed order is told apart from time order.
+    for (number, second) in [(7, 3), (8, 1), (7, 1), (8, 2), (7, 2)] {
+        facts
+            .append(&[state_changed(number, second)])
+            .await
+            .unwrap();
+    }
+    let read = facts.item(&key).await.unwrap();
+    let seconds: Vec<u64> = read
+        .iter()
+        .map(|fact| {
+            assert_eq!(fact.item().key(), &key);
+            (fact.instant() - 1_767_000_000_000_000_000) / 1_000_000_000
+        })
+        .collect();
+    assert_eq!(seconds, [3, 1, 2]);
 }
 
 #[tokio::test]

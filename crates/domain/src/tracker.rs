@@ -276,6 +276,10 @@ pub struct IssueRead {
     pub issue: Issue,
     pub comments: Vec<Comment>,
     pub cursor: Cursor,
+    /// When the issue was created, as the tracker stamps it (`YYYY-MM-DDTHH:MM:SSZ` on GitHub);
+    /// `None` when the read gives none.
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 /// What a comment is to the pipeline, design §9 "Reads and writes": a steer relays the
