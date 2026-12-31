@@ -112,7 +112,8 @@
 //!   ([`user_writes`](crate::user_writes)).
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
-//! login provider in `auth_service/providers.rs`, the github login provider in
+//! login provider in `auth_service/providers.rs`, the reader of the installation document's
+//! providers in `auth_service/settings_providers.rs` ([`SettingsProviders`]), the github login provider in
 //! `auth_service/github.rs`, the oidc login provider and its issuer client in
 //! `auth_service/oidc.rs` and `auth_service/oidc/issuer.rs`, the device-login bookkeeping both
 //! share in `auth_service/device.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
@@ -133,6 +134,7 @@ mod membership;
 mod oidc;
 mod providers;
 pub mod repo_roles;
+mod settings_providers;
 pub mod web;
 
 use std::collections::BTreeMap;
@@ -188,6 +190,7 @@ pub use providers::{
     Admission, AdmitError, LoginProviders, ProviderConflict, ServedProvider, TokenProvider,
 };
 use repo_roles::RepoRoleCache;
+pub use settings_providers::{SettingsProviders, SettingsRead};
 
 use crate::admin_window;
 use crate::auth_store::{
