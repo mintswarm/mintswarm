@@ -245,10 +245,7 @@ pub fn read_installation(
             && !settings_client_secret(name)
         {
             return Err(Error::schema(
-                &root
-                    .key("providers")
-                    .key(&id.0)
-                    .key("client_secret"),
+                &root.key("providers").key(&id.0).key("client_secret"),
                 format!(
                     "must name an entry under {SETTINGS_CLIENT_SECRET_PREFIX} in the store of secrets"
                 ),
