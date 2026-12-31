@@ -22,6 +22,9 @@
 //! `PollDeviceLink` as `login` does, and prints the `Link`; a poll answered `NOT_FOUND`, the
 //! handle unknown, expired or spent, says to run `mintswarm link` again. `unlink` makes one
 //! `Unlink` and prints its empty answer.
+//!
+//! The admin window's fresh sign-in (see [`crate::admin`]) shows and polls its device challenge
+//! through the same [`device`] helper, and reads the yes of `accept-owners` with [`read_line`].
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::time::{Duration, SystemTime};
@@ -298,14 +301,26 @@ pub async fn unlink(connection: Connection) -> Result<(), Error> {
 
 /// The connection with the stored session, sent unchecked; [`Error::Usage`] when none is
 /// stored.
-async fn signed_in(connection: Connection) -> Result<Connection, Error> {
+pub(crate) async fn signed_in(connection: Connection) -> Result<Connection, Error> {
+    let (connection, token) = stored_token(connection).await?;
+    Ok(connection.with_session(Some(token)))
+}
+
+/// The connection unchanged, its first call still checking the stored session with
+/// `GetSession`; [`Error::Usage`] when none is stored, as for [`signed_in`].
+pub(crate) async fn stored(connection: Connection) -> Result<Connection, Error> {
+    Ok(stored_token(connection).await?.0)
+}
+
+/// The connection and the session stored for its origin; [`Error::Usage`] when none is.
+async fn stored_token(connection: Connection) -> Result<(Connection, SessionToken), Error> {
     let origin = connection.config.origin();
     let Some(token) = connection.store.read(&origin).await else {
         return Err(Error::Usage(format!(
             "no session is stored for {origin}, so run mintswarm login first"
         )));
     };
-    Ok(connection.with_session(Some(token)))
+    Ok((connection, token))
 }
 
 /// One `PollDeviceLink` with `handle`: `None` while pending, else the new link. `NOT_FOUND`
@@ -372,7 +387,7 @@ async fn only_provider(connection: &Connection) -> Result<String, Error> {
 /// `waiting`, and polls it with `poll` until `poll` answers a result: `Ok(None)` is pending,
 /// and an error ends the flow unless it may clear. `command` is the command a person runs again
 /// once the challenge has expired.
-async fn device<T, Fut>(
+pub(crate) async fn device<T, Fut>(
     challenge: DeviceChallenge,
     command: &str,
     waiting: &str,
@@ -451,7 +466,7 @@ async fn poll_login(
 
 /// Whether a failed poll may clear: `UNAVAILABLE` from the plane, no answer at its address, or
 /// a `DEADLINE_EXCEEDED` the transport raised, which carries its cause.
-fn transient(error: &Error) -> bool {
+pub(crate) fn transient(error: &Error) -> bool {
     match error {
         Error::Unreachable { .. } => true,
         Error::Rpc(status) => {
@@ -559,7 +574,7 @@ async fn prompt() -> Result<String, Error> {
 }
 
 /// One line from stdin, read on a blocking thread.
-async fn read_line() -> Result<String, Error> {
+pub(crate) async fn read_line() -> Result<String, Error> {
     let failed = |error: String| Error::Internal(format!("cannot read stdin: {error}"));
     tokio::task::spawn_blocking(|| {
         let mut line = String::new();
