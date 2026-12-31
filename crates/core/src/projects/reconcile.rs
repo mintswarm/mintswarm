@@ -69,15 +69,13 @@ pub enum ReconcileError {
         /// The project that gives it second.
         second_project: ProjectId,
     },
-    /// Two of the file's projects give one installation two App roles, absence counting as a
-    /// role.
+    /// Two of the file's projects give one installation two App roles.
     #[error(
         "the projects of mintswarm.yaml cannot be reconciled: the {host} installation {id} has \
-         {first} in project {first_project:?} and {second} in project {second_project:?}",
+         the App role {first} in project {first_project:?} and the App role {second} in project \
+         {second_project:?}",
         host = host.name(),
         id = id.0,
-        first = role_text(*first),
-        second = role_text(*second),
         first_project = first_project.0,
         second_project = second_project.0
     )]
@@ -86,12 +84,12 @@ pub enum ReconcileError {
         host: Host,
         /// The installation's id.
         id: InstallationId,
-        /// The role the first project gives it, if any.
-        first: Option<AppRole>,
+        /// The role the first project gives it.
+        first: AppRole,
         /// The project that gives it first.
         first_project: ProjectId,
-        /// The role the second project gives it, if any.
-        second: Option<AppRole>,
+        /// The role the second project gives it.
+        second: AppRole,
         /// The project that gives it second.
         second_project: ProjectId,
     },
@@ -135,14 +133,6 @@ impl SessionFailure for ReconcileError {
     }
 }
 
-/// An installation's role as [`ReconcileError::InstallationRole`] names it.
-fn role_text(role: Option<AppRole>) -> String {
-    match role {
-        Some(role) => format!("the App role {role}"),
-        None => "no App role".to_owned(),
-    }
-}
-
 impl From<tokio_postgres::Error> for ReconcileError {
     fn from(error: tokio_postgres::Error) -> Self {
         Self::Postgres(error)
@@ -154,8 +144,7 @@ impl From<tokio_postgres::Error> for ReconcileError {
 /// Before writing anything it refuses two records that name one repository in any roles, as
 /// [`ProjectRoutes::new`] does, a record that names a repository a stored project outside
 /// `records` names, in any role, two records that give one installation different accounts, and
-/// two that give it different App roles, a role given in one and absent in the other counting as
-/// different; each error names both projects. It then upserts `installations` by host and id, a
+/// two that give it different App roles; each error names both projects. It then upserts `installations` by host and id, a
 /// stored account and role taking the file's, and writes the row only when either differs. A
 /// project with no row is inserted as [`ProjectMode::Observed`]; a stored project's mode is never
 /// changed. Its name, owner, weight and decision tracker are updated only when they differ, and its
@@ -201,7 +190,7 @@ async fn write(
 ) -> Result<Ending<Reconciled>, ReconcileError> {
     refuse_stored(transaction, records, routes).await?;
     for ((host, id), (account, role, _)) in installations {
-        let role = role.map(AppRole::as_str);
+        let role = role.as_str();
         transaction
             .execute(
                 "INSERT INTO mintswarm.installations AS stored \
@@ -209,7 +198,7 @@ async fn write(
                  ON CONFLICT (host, installation_id) DO UPDATE \
                  SET account = EXCLUDED.account, role = EXCLUDED.role \
                  WHERE stored.account <> EXCLUDED.account \
-                 OR stored.role IS DISTINCT FROM EXCLUDED.role",
+                 OR stored.role <> EXCLUDED.role",
                 &[host, id, &account.0, &role],
             )
             .await?;
@@ -260,7 +249,7 @@ async fn write(
 
 /// Installations by host name and id, each with its account, its App role and the project that
 /// first gives it.
-type Installations = BTreeMap<(&'static str, i64), (Login, Option<AppRole>, ProjectId)>;
+type Installations = BTreeMap<(&'static str, i64), (Login, AppRole, ProjectId)>;
 
 /// Every installation the records name; refused when two records give one installation
 /// different accounts, or the same account and different App roles.

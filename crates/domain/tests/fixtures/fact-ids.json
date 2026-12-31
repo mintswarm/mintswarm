@@ -671,6 +671,32 @@
     },
     {
       "fact": {
+        "kind": "state_changed",
+        "item": {
+          "mintswarm.item.tracker": "github.com",
+          "mintswarm.item.repository": "mintswarm/mintswarm",
+          "mintswarm.item.number": 412,
+          "mintswarm.item.kind": "implementation",
+          "mintswarm.item.components": [
+            "domain",
+            "api"
+          ]
+        },
+        "time": 1764151200000000007,
+        "attributes": {
+          "mintswarm.provenance": "live",
+          "mintswarm.provenance.source": "session",
+          "mintswarm.state.from": "awaiting approval",
+          "mintswarm.state.to": "implementing",
+          "mintswarm.state.cause": "delivery",
+          "mintswarm.state.delivery": "00000000-0000-4000-8000-0000000000d1"
+        }
+      },
+      "span_id": "37918123b9c931f3",
+      "fact_id": "bde4ecf3aad05c666351158c8edabf61"
+    },
+    {
+      "fact": {
         "kind": "link_changed",
         "item": {
           "mintswarm.item.tracker": "github.com",

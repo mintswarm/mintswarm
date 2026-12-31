@@ -251,7 +251,7 @@ The built-in catalogue is closed in code. The signatures of the built-ins in the
 
 | Built-in | Params | Inputs | Outputs | Outcomes | Identity | Lifetime |
 | --- | --- | --- | --- | --- | --- | --- |
-| `add_label` | `label` | | | `done` | keeper | persistent |
+| `add_label` | `label` or `component`, exactly one | | | `done` | keeper | persistent |
 | `remove_label` | `label` | | | `done` | keeper | persistent |
 | `check_label` | `label` | | | `present`, `absent` | keeper (read) | none |
 | `set_check_run` | `name` (starts `mintswarm/`), `state` (`in_progress`, `success`, `failure`, `action_required`, `neutral` or `skipped`) | `pr: pull_request`, `title: text` (optional), `summary: text` (optional) | | `done` | keeper | persistent |
@@ -920,7 +920,7 @@ The rules below are normative for the types, the loader and the engine.
         - stop
   outcome:
     agents_component_missing:
-      - { call: add_label, params: { label: "component:agents" } }
+      - { call: add_label, params: { component: agents } }
       - restart: write_code
 - call: run_gates
   outcome: { pass: [{ skip_to: push }] }
@@ -951,7 +951,7 @@ The rules below are normative for the types, the loader and the engine.
   - `continue: [do_step]` applies the held gate reset and runs `write_code` once more, in a new pass.
   - `stop: [stop]` stops.
 
-**A missing `agents` component is added once.** The implement stage stops when the work needs a path of the `agents` component and the issue lacks that component. `write_code` then returns its outcome `agents_component_missing`, whose name names the component. Its call site in `implement_stage`, which the four pipelines that implement share, calls `add_label` with `component:agents` and restarts `write_code`, under a guard with `max: 1`. No person takes part.
+**A missing `agents` component is added once.** The implement stage stops when the work needs a path of the `agents` component and the issue lacks that component. `write_code` then returns its outcome `agents_component_missing`, whose name names the component. Its call site in `implement_stage`, which the four pipelines that implement share, calls `add_label` with `component: agents`, the label `tracker.components` names for the `agents` component, whatever its prefix, and restarts `write_code`, under a guard with `max: 1`. No person takes part.
 
 - **Other failures keep their routes.** An outcome is routed at once, while `failed` is retried first and `cannot_proceed` keeps its meaning "plan again" in `implementation`.
 - **The second run sees the label,** because the `issue` provider and the components the job carries are read when each job is made ([6.5](#65-binding-and-definite-assignment)).
@@ -1399,7 +1399,7 @@ The checker is built:
      Planned with [#1418](https://github.com/mintswarm/mintswarm/issues/1418), it also checks:
      - **lifecycle pairs:** `per: pr` and `cancel_on` appear only where they are legal ([6.8](#68-triggers));
      - **unambiguous groups:** no two pipelines in one concurrency group can match the same event;
-     - **no label cycle:** the label graph has an edge from pipeline P to pipeline Q when P's program reaches `add_label` or `remove_label` with a label that Q's trigger fires on, and a cycle is a load error. Labels are load-time strings, so the graph is static;
+     - **no label cycle:** the label graph has an edge from pipeline P to pipeline Q when P's program reaches `add_label` or `remove_label` with a label that Q's trigger fires on, an `add_label` call with `component` counting by the label `tracker.components` builds for that component, and a cycle is a load error. Labels are load-time strings, so the graph is static;
   9. check security:
      - **credentials under command** (`credential_under_command`): no provider that the provider table flags `credential_bearing` reaches a `command` action, directly, through `$in.<name>`, through a template placeholder, or through `check_verdict`'s flat `with` into a command or sequence assessment, every chain of the assessment included. The table is a parameter of the check, so the rule covers any provider that later carries the flag. An assessment's definition is read unsubstituted, so a `$param.<name>` binding inside it, and a nested assessment written as `$param.<name>`, are not followed;
      - **merges only through the `merge` built-in** needs no check of its own. It is enforced by the reserved built-in names, which no project or pack entry may take ([Reserved words](#reserved-words)), plus the [#952](https://github.com/mintswarm/mintswarm/issues/952) §9.4 credential boundary: merging into the work branch is the keeper's, done by the plane's deterministic code, and agent and command actions hold no merge credential. This is the maintainer's decision of 2026-12-10 ([#1242](https://github.com/mintswarm/mintswarm/issues/1242#issuecomment-7574274836));

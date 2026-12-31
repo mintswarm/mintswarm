@@ -174,6 +174,10 @@
 //! A [`Meter`] counts the requests of the work run in its scope and keeps the quota GitHub says is
 //! left, per resource, as [`Metered`].
 //!
+//! [`observe`] holds the request observer, called once per attempt by the retry layer and once
+//! per status-page read with the request's operation class, outcome and elapsed time, and on a
+//! rate limit the limit's resource; `serve` installs one over the plane's totals.
+//!
 //! `test_fixtures`, behind the `test-fixtures` feature: the recorded and hand-written GitHub
 //! replies under `tests/fixtures/` that other crates' tests replay, the scripted responder
 //! that serves them, and a stateful fake GitHub over a local bare repository that serves the
@@ -211,6 +215,7 @@ mod membership;
 mod merged_change;
 mod merges;
 mod meter;
+pub mod observe;
 mod project_reads;
 mod pull_commits;
 mod pull_request;

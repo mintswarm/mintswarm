@@ -60,7 +60,7 @@ struct AlwaysFails;
 
 impl PlaneJobHandler for AlwaysFails {
     fn run(&self, _job: Job) -> HandlerFuture {
-        Box::pin(async { Err(AttemptFailure::failed()) })
+        Box::pin(async { Err(AttemptFailure::failed().into()) })
     }
 }
 
@@ -331,6 +331,7 @@ fn renewing(queue: PgJobQueue, fence: Fence, held_since: Instant, reports: &Repo
         repeating: Vec::new(),
         reopened: Vec::new(),
         reopen_repeating: tokio::sync::Notify::new(),
+        facts: None,
     }
 }
 

@@ -75,6 +75,8 @@
 //! [`JobQueue`]: mintswarm_proto::job::queue::JobQueue
 
 mod assignees;
+#[cfg(all(test, feature = "pg-tests"))]
+mod facts_test;
 mod interactions;
 #[cfg(all(test, feature = "pg-tests"))]
 mod limited_test;
@@ -130,7 +132,7 @@ pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg a
 pub use locked::{LockReport, LockWait};
 pub use notices::{Cleared, NewNotice, OpenNotice, Raised};
 pub(crate) use postgres::{ChargedJob, EndedJob};
-pub use postgres::{JobRefusal, PgJobQueue, PgJobQueueError};
+pub use postgres::{FailedAttempt, JobRefusal, PgJobQueue, PgJobQueueError};
 pub use presence::{PresenceWritten, StoredPresence};
 pub(crate) use question_sets::{SetAsker, SetResult, refused as question_set_refused};
 pub use review_requests::OpenReviewRequest;

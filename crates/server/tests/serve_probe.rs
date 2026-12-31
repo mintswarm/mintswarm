@@ -19,6 +19,7 @@ use mintswarm_core::probe::{
 };
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::record;
+use mintswarm_core::totals::{Polls, Totals};
 use mintswarm_core::watch::{
     AdmissionSettings, ComponentNames, InstallationChanges, ProjectActions, ProjectAdmission,
     Senders, SettingsAdmission, SettingsMarks, normalise,
@@ -402,6 +403,7 @@ async fn the_probes_over_an_empty_host_hold_every_project() {
         &admission,
         &ProbeReruns::new(&projects),
         &loaded,
+        &Polls::new(Arc::new(Totals::new())),
         kept.report(),
     );
     assert_eq!(loops.len(), 2);
@@ -438,7 +440,7 @@ async fn the_installation_hook_runs_the_availability_hook_and_signals_the_projec
         host: mintswarm_domain::hosting::Host::Github,
         id: InstallationId(7),
         account: mintswarm_domain::tracker::Login("acme".to_owned()),
-        role: Some(AppRole::Keeper),
+        role: AppRole::Keeper,
     }];
     let widgets = ProjectRecord::new(parts).expect("a valid record");
     let reruns = ProbeReruns::new(std::slice::from_ref(&widgets));

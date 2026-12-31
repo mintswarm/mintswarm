@@ -1,0 +1,1 @@
+ALTER TABLE installations DROP CONSTRAINT installations_role_required;

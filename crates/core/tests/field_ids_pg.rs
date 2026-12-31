@@ -29,7 +29,7 @@ use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{
     InstallationId, IssueNumber, MappingName, ProjectId, RevId, TrackerKey,
 };
-use mintswarm_domain::project::{Installation, ProjectRecord, Tracker, TrackerRole};
+use mintswarm_domain::project::{AppRole, Installation, ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::tracker::Login;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{FieldClient, RetryPolicy, SecretBytes, Token, TokenClient};
@@ -115,7 +115,7 @@ fn record() -> ProjectRecord {
         host: Host::Github,
         id: InstallationId(INSTALLATION),
         account: Login("acme".to_owned()),
-        role: None,
+        role: AppRole::Keeper,
     }];
     ProjectRecord::new(parts).expect("a valid project record")
 }

@@ -6,10 +6,6 @@
 //!   record's id covers the repository; none, another id or a failed read leaves it
 //!   [`ProbeFailure::NotCovered`]. A role whose key serve does not hold is
 //!   [`ProbeFailure::NotShownCovered`].
-//! - **An installation with no role** is read with each held key in turn, on its repositories,
-//!   until one answers the record's id; that key is then the installation's App, and each of its
-//!   repositories is checked with it as above. When none does, the installation is
-//!   [`ProbeFailure::NotShownCovered`], with the last read error's class.
 //! - **An entry that names no installation** is covered by the first installation a held key
 //!   reads on its repository, and is otherwise [`ProbeFailure::NotCovered`].
 //! - **A source tracker that names no installation** is left out, and read with its target
@@ -170,11 +166,10 @@ pub(super) async fn coverage<H: ProjectProbeHost>(
             .installations()
             .iter()
             .find(|installation| installation.id == *id)
-            .and_then(|installation| installation.role);
+            .map(|installation| installation.role);
         let app = match role {
             Some(role) if held.contains(&role) => Ok(role),
-            Some(_) => Err(None),
-            None => app_reading(reads, &held, &repos, id).await,
+            _ => Err(None),
         };
         let app = match app {
             Ok(app) => app,
@@ -241,27 +236,6 @@ pub(super) async fn coverage<H: ProjectProbeHost>(
         }
     }
     coverage
-}
-
-/// The first held App, in `held`'s order, that reads installation `id` on one of `repos`, or
-/// the class of the last read error when none does.
-async fn app_reading<H: ProjectProbeHost>(
-    reads: &mut Reads<'_, H>,
-    held: &[AppRole],
-    repos: &[&HostedRepo],
-    id: &InstallationId,
-) -> Result<AppRole, Option<&'static str>> {
-    let mut last = None;
-    for app in held {
-        for repo in repos {
-            match reads.installation(*app, repo).await {
-                Ok(Some(installation)) if installation.id == *id => return Ok(*app),
-                Ok(_) => {}
-                Err(error) => last = Some(read_class(&error)),
-            }
-        }
-    }
-    Err(last)
 }
 
 /// The first installation a held App reads on `repo`, in `held`'s order, as its credential,

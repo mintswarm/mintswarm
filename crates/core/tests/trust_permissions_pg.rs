@@ -28,7 +28,7 @@ use mintswarm_core::trust_permissions::{
 };
 use mintswarm_domain::hosting::Host;
 use mintswarm_domain::ids::{InstallationId, ProjectId, TrackerKey};
-use mintswarm_domain::project::{Installation, ProjectRecord, Tracker};
+use mintswarm_domain::project::{AppRole, Installation, ProjectRecord, Tracker};
 use mintswarm_domain::tracker::{Login, RepoRole};
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{RetryPolicy, SecretBytes, TokenClient};
@@ -112,7 +112,7 @@ fn record(id: &str, locator: &str) -> ProjectRecord {
         host: Host::Github,
         id: InstallationId(INSTALLATION),
         account: Login("acme".to_owned()),
-        role: None,
+        role: AppRole::Keeper,
     }];
     ProjectRecord::new(parts).expect("a valid project record")
 }
@@ -603,7 +603,7 @@ async fn a_changed_or_removed_tracker_drops_its_entries() {
         host: Host::Github,
         id: InstallationId(INSTALLATION),
         account: Login("acme".to_owned()),
-        role: None,
+        role: AppRole::Keeper,
     }];
     let changed = ProjectRecord::new(changed).expect("a valid project record");
     projects::reconcile(&world.pool, std::slice::from_ref(&changed))

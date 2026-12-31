@@ -14,8 +14,7 @@
 //!
 //! Beside the uniqueness checks, a source tracker names the tracking tracker it sends its work
 //! to as its target, a tracking tracker names none, and two installations on one host and
-//! account never hold the same [`AppRole`]. An installation's role is optional until it is made
-//! required.
+//! account never hold the same [`AppRole`]. Every installation names its role.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -139,9 +138,8 @@ pub struct Installation {
     pub id: InstallationId,
     /// The account the App is installed on.
     pub account: Login,
-    /// The part the App plays for the project, when one is named; an installation without a
-    /// role resolves no App role.
-    pub role: Option<AppRole>,
+    /// The part the App plays for the project; every installation names one.
+    pub role: AppRole,
 }
 
 /// Where a project keeps one kind of its content (§4.5): a repository, a ref and a path. The
@@ -460,7 +458,7 @@ impl ProjectDraft {
     /// installation, ref and path checks when the parts name one.
     ///
     /// A location's repository is not checked against the code repositories or the trackers: it
-    /// may be any repository. Installations without a role are never compared by role.
+    /// may be any repository.
     pub fn new(parts: ProjectParts) -> Result<Self, ProjectRecordError> {
         let mut repo_keys = HashSet::new();
         for repository in &parts.repositories {
@@ -570,13 +568,15 @@ impl ProjectDraft {
         }
         let mut roles = HashSet::new();
         for installation in &parts.installations {
-            if let Some(role) = installation.role
-                && !roles.insert((installation.host, folded(&installation.account.0), role))
-            {
+            if !roles.insert((
+                installation.host,
+                folded(&installation.account.0),
+                installation.role,
+            )) {
                 return Err(ProjectRecordError::DuplicateRoleInstallation {
                     host: installation.host,
                     account: installation.account.clone(),
-                    role,
+                    role: installation.role,
                 });
             }
         }

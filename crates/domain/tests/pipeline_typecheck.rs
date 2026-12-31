@@ -660,3 +660,32 @@ fn a_sequence_reached_only_through_a_built_in_chain_is_checked_in_full() {
         expected(&[("kind_mismatch", "action seq", "p/push/publish/seq/use")])
     );
 }
+
+#[test]
+fn add_label_takes_a_label_or_a_component_exactly_once() {
+    let calls = |params: Value| {
+        json!({
+            "p": pipeline(json!([{ "call": "add_label", "params": params }])),
+        })
+    };
+    loads(
+        json!({}),
+        json!({}),
+        calls(json!({ "component": "agents" })),
+    );
+    loads(json!({}), json!({}), calls(json!({ "label": "merged" })));
+    let errors = phase_4_errors(json!({}), json!({}), calls(json!({})));
+    assert_eq!(
+        summary(&errors),
+        expected(&[("missing_param", "pipeline p", "p/add_label")])
+    );
+    let errors = phase_4_errors(
+        json!({}),
+        json!({}),
+        calls(json!({ "label": "merged", "component": "agents" })),
+    );
+    assert_eq!(
+        summary(&errors),
+        expected(&[("param_form", "pipeline p", "p/add_label")])
+    );
+}
