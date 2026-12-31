@@ -77,6 +77,18 @@
 //! keeps as its protobuf bytes. [`metrics_sample`] gives those bytes with the request's latest
 //! data-point time, as a plain [`MetricsSample`], so the plane stores a sample without naming an
 //! OTLP type, and [`metrics_from_bytes`] reads the bytes back to the same request.
+//!
+//! # The totals snapshot
+//!
+//! `mintswarm.facts.v1`'s `GetTotals` answers the totals snapshot, which [`totals_snapshot`]
+//! builds from plain values: each live plane instance as a [`TotalsInstance`], its series as
+//! [`TotalsSeries`] of a [`TotalsValue`], and the stored runner samples as their protobuf bytes.
+//! It gives one `ResourceMetrics` per instance, with `service.name` and `service.instance.id`
+//! and one scope with no name or version, its counters as monotonic cumulative `Sum`s and its
+//! histograms as cumulative `Histogram`s with their explicit bounds, every point starting at the
+//! instance's start and timed at its last flush. The `resource_metrics` of each sample follow,
+//! decoded and kept as they are. Everything is in the order given, so the same input gives the
+//! same bytes.
 
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -94,6 +106,9 @@ use crate::opentelemetry::proto::metrics::v1::metric::Data;
 mod fact;
 pub mod journal;
 pub mod json;
+mod totals;
+
+pub use totals::{TotalsInstance, TotalsSeries, TotalsValue, totals_snapshot};
 
 /// One OTLP export request: spans or log records.
 #[derive(Clone, Debug, PartialEq)]
