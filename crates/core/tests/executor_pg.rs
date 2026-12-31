@@ -5,7 +5,8 @@
 //! and never of a refused one, how often an idle executor takes and how soon it takes a job that
 //! becomes due or is added, the job queue's opening once the leader has migrated, the facts a
 //! handler hands to its job's completion or failure, and the executor's own `error`, `retry` and
-//! `rate_limited` on an issue's failed attempt.
+//! `rate_limited` on an issue's failed attempt, and its counts of the jobs with no item in
+//! `mintswarm.operational`.
 //!
 //! Every wait polls with a bounded deadline; the timings are short, with margins for a loaded
 //! machine. Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -29,6 +30,7 @@ use mintswarm_core::migrations;
 use mintswarm_core::plane;
 use mintswarm_core::queue::{LockReport, PgJobQueue, PgJobQueueError};
 use mintswarm_core::testing::pg::{self, TestDatabase};
+use mintswarm_core::totals::{OPERATIONAL, Operational, SeriesValue, Totals, TotalsObserver};
 use mintswarm_core::tracker::{ReadFailure, ReadFailureKind, attempt_failure};
 use mintswarm_domain::facts::{Fact, Item, LogFact, Signal, kinds};
 use mintswarm_domain::hosting::Host;
@@ -36,6 +38,7 @@ use mintswarm_domain::ids::{IssueNumber, JobId, MappingName, ProjectId, TrackerK
 use mintswarm_domain::project::{Tracker, TrackerRole};
 use mintswarm_domain::queue::{Retries, RetryClass};
 use mintswarm_domain::tracker::IssueType;
+use mintswarm_github::observe::{Observed, Operation, Outcome, RateResource, RequestObserver};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
     AttemptFailure, Edge, Holder, Job, JobQueue, JobScope, NewJob, NewJobScope, NewWorkItem,
@@ -1583,8 +1586,25 @@ impl FactItems for IssueOne {
     }
 }
 
-/// An executor on `db` with `handlers` and `retries`, writing failure facts about [`IssueOne`].
-fn facts_executor(db: &TestDatabase, handlers: Handlers, retries: RetrySettings) -> PlaneExecutor {
+/// An executor on `db` with `handlers` and `retries`, writing failure facts about [`IssueOne`]
+/// and counting the item-less jobs into `totals`.
+fn facts_executor(
+    db: &TestDatabase,
+    handlers: Handlers,
+    retries: RetrySettings,
+    totals: Arc<Totals>,
+) -> PlaneExecutor {
+    facts_executor_on(db, handlers, retries, totals, Arc::new(IssueOne))
+}
+
+/// [`facts_executor`], naming the items with `items`.
+fn facts_executor_on(
+    db: &TestDatabase,
+    handlers: Handlers,
+    retries: RetrySettings,
+    totals: Arc<Totals>,
+    items: Arc<dyn FactItems>,
+) -> PlaneExecutor {
     PlaneExecutor::start_with_facts(
         queue_on(db),
         db.config().clone(),
@@ -1595,7 +1615,8 @@ fn facts_executor(db: &TestDatabase, handlers: Handlers, retries: RetrySettings)
         |_: &ExecutorReport<'_>| {},
         FailureFacts {
             origin: facts::plane::plane_origin("0190a9b8-0000-7000-8000-000000000002", "plane"),
-            items: Arc::new(IssueOne),
+            items,
+            counts: Operational::new(totals),
         },
     )
 }
@@ -1773,6 +1794,7 @@ async fn a_retried_failure_of_an_issues_job_stores_an_error_and_a_retry() {
         &db,
         handlers_of(JobKind::Evaluate, FailsOnce::default()),
         retries_of(JobKind::Evaluate, 3),
+        Arc::default(),
     );
     until("the retried run's success", async || {
         attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
@@ -1800,6 +1822,7 @@ async fn a_refused_failure_stores_the_error_and_no_retry() {
         &db,
         handlers_of(JobKind::Evaluate, Refuses),
         retries_of(JobKind::Evaluate, 3),
+        Arc::default(),
     );
     until("the refusal", async || refused(&admin, &id).await).await;
     let facts = stored_facts(&admin).await;
@@ -1823,6 +1846,7 @@ async fn a_rate_limited_tracker_call_stores_rate_limited_until_its_reset() {
         &db,
         handlers_of(JobKind::Evaluate, TrackerLimited(RateLimit(Some(wait)))),
         retries_of(JobKind::Evaluate, 3),
+        Arc::default(),
     );
     until("the throttled run", async || {
         attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_THROTTLED")).await == 1
@@ -1853,6 +1877,7 @@ async fn a_rate_limit_without_a_wait_stores_its_error_alone() {
         &db,
         handlers_of(JobKind::Evaluate, TrackerLimited(RateLimit(None))),
         retries_of(JobKind::Evaluate, 1),
+        Arc::default(),
     );
     until("the throttled run", async || {
         attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_THROTTLED")).await == 1
@@ -1889,7 +1914,7 @@ async fn a_failed_plane_wide_job_or_one_without_a_number_stores_no_fact() {
             backoff_seconds: 0,
         },
     );
-    let _executor = facts_executor(&db, handlers, retries);
+    let _executor = facts_executor(&db, handlers, retries, Arc::default());
     until("both failed runs", async || {
         attempts_logged(&admin, &sweep, Some("ATTEMPT_OUTCOME_KIND_FAILED")).await >= 1
             && attempts_logged(&admin, &prune, Some("ATTEMPT_OUTCOME_KIND_FAILED")).await >= 1
@@ -1911,10 +1936,432 @@ async fn a_failed_pull_requests_job_stores_no_fact_on_its_number() {
         &db,
         handlers_of(JobKind::ReconcilePull, PullFails),
         retries_of(JobKind::ReconcilePull, 1),
+        Arc::default(),
     );
     until("the failed run", async || {
         attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_FAILED")).await == 1
     })
     .await;
     assert_eq!(all_facts(&admin).await, 0);
+}
+
+/// The `mintswarm.operational` series of `totals`, each as its `kind`, `class` (empty for a
+/// dispatch) and `source` labels, with its value, in the accumulator's order.
+fn operational(totals: &Totals) -> Vec<(String, String, String, u64)> {
+    totals
+        .points()
+        .into_iter()
+        .filter(|point| point.name == OPERATIONAL.name)
+        .map(|point| {
+            let labels = point.labels.to_owned_map();
+            let label = |key: &str| labels.get(key).cloned().unwrap_or_default();
+            let SeriesValue::Counter(value) = point.value else {
+                panic!("a counter");
+            };
+            (label("kind"), label("class"), label("source"), value)
+        })
+        .collect()
+}
+
+/// The value of the operational series of `kind`, `class` and `source`, zero when there is none.
+fn counted(totals: &Totals, kind: &str, class: &str, source: &str) -> u64 {
+    operational(totals)
+        .into_iter()
+        .find(|(k, c, s, _)| k == kind && c == class && s == source)
+        .map_or(0, |(_, _, _, value)| value)
+}
+
+/// The operational series of `source`, as `(kind, class, value)`, sorted.
+fn counted_for(totals: &Totals, source: &str) -> Vec<(String, String, u64)> {
+    let mut series: Vec<_> = operational(totals)
+        .into_iter()
+        .filter(|(_, _, s, _)| s == source)
+        .map(|(kind, class, _, value)| (kind, class, value))
+        .collect();
+    series.sort();
+    series
+}
+
+fn series(kind: &str, class: &str, value: u64) -> (String, String, u64) {
+    (kind.to_owned(), class.to_owned(), value)
+}
+
+/// Completes every run.
+struct Completes;
+
+impl PlaneJobHandler for Completes {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        Box::pin(async { Ok(Done::default()) })
+    }
+}
+
+/// Reports one rate-limited request on the `core` resource to its observer from inside its
+/// future, then completes.
+struct MetALimit(TotalsObserver);
+
+impl PlaneJobHandler for MetALimit {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        let observer = self.0.clone();
+        Box::pin(async move {
+            observer.observe(&Observed {
+                operation: Operation::Rest,
+                outcome: Outcome::RateLimited,
+                elapsed: Duration::from_millis(5),
+                resource: Some(RateResource::Core),
+            });
+            Ok(Done::default())
+        })
+    }
+}
+
+/// The four plane-wide repeating jobs, at a test interval.
+fn plane_wide() -> [RepeatingJob; 4] {
+    [
+        RepeatingJob::prune_attempts(),
+        RepeatingJob::prune_job_log(),
+        RepeatingJob::prune_runners(),
+        RepeatingJob::github_status_poll(Duration::from_secs(60)),
+    ]
+}
+
+/// The label value of a plane-wide job's kind, such as `prune_attempts`.
+fn source_of(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::PruneAttempts => "prune_attempts",
+        JobKind::PruneJobLog => "prune_job_log",
+        JobKind::PruneRunners => "prune_runners",
+        JobKind::GithubStatusPoll => "github_status_poll",
+        other => panic!("not a plane-wide kind: {other:?}"),
+    }
+}
+
+/// Waits a few executor polls, so that a count that would follow a job's end has had its chance.
+async fn settle() {
+    tokio::time::sleep(TIMINGS.poll * 3).await;
+}
+
+#[tokio::test]
+async fn each_plane_wide_job_counts_its_dispatch_and_no_fact() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let jobs = plane_wide();
+    let ids = queue
+        .insert(jobs.iter().map(RepeatingJob::new_job).collect(), vec![])
+        .await
+        .unwrap();
+    let mut handlers = Handlers::new();
+    for job in &jobs {
+        handlers.insert(Kind::Job(job.kind), Arc::new(Completes));
+    }
+    let totals = Arc::new(Totals::new());
+    let before = all_facts(&admin).await;
+    let _executor = facts_executor(&db, handlers, RetrySettings::default(), Arc::clone(&totals));
+    for id in &ids {
+        until("each run's success", async || {
+            attempts_logged(&admin, id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+        })
+        .await;
+    }
+    for job in &jobs {
+        assert_eq!(
+            counted_for(&totals, source_of(job.kind)),
+            [series("dispatch", "", 1)],
+            "{:?}",
+            job.kind
+        );
+    }
+    assert_eq!(all_facts(&admin).await, before);
+}
+
+#[tokio::test]
+async fn each_plane_wide_jobs_retried_failure_counts_its_error_and_retry() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let jobs = plane_wide();
+    let ids = queue
+        .insert(jobs.iter().map(RepeatingJob::new_job).collect(), vec![])
+        .await
+        .unwrap();
+    let mut handlers = Handlers::new();
+    let mut retries = RetrySettings::default();
+    for job in &jobs {
+        handlers.insert(Kind::Job(job.kind), Arc::new(FailsOnce::default()));
+        retries.by_kind.insert(
+            job.kind,
+            Retries {
+                max_attempts: 2,
+                backoff_seconds: 0,
+            },
+        );
+    }
+    let totals = Arc::new(Totals::new());
+    let before = all_facts(&admin).await;
+    let _executor = facts_executor(&db, handlers, retries, Arc::clone(&totals));
+    for id in &ids {
+        until("each retried run's success", async || {
+            attempts_logged(&admin, id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+        })
+        .await;
+    }
+    for job in &jobs {
+        let source = source_of(job.kind);
+        until("the counts", async || {
+            counted(&totals, "retry", "failed", source) == 1
+        })
+        .await;
+        assert_eq!(
+            counted_for(&totals, source),
+            [
+                series("dispatch", "", 2),
+                series("error", "failed", 1),
+                series("retry", "failed", 1),
+            ],
+            "{source}"
+        );
+    }
+    assert_eq!(all_facts(&admin).await, before);
+}
+
+#[tokio::test]
+async fn a_reconcile_with_no_item_and_a_sweep_with_no_number_count_and_store_no_fact() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let reconcile = queue
+        .insert(vec![service(JobKind::Reconcile, Some(2))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let sweep = queue
+        .insert(vec![service(JobKind::Sweep, None)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let mut handlers = handlers_of(JobKind::Reconcile, FailsOnce::default());
+    handlers.insert(Kind::Job(JobKind::Sweep), Arc::new(FailsOnce::default()));
+    let mut retries = retries_of(JobKind::Reconcile, 3);
+    retries.by_kind.insert(
+        JobKind::Sweep,
+        Retries {
+            max_attempts: 3,
+            backoff_seconds: 0,
+        },
+    );
+    let totals = Arc::new(Totals::new());
+    let before = all_facts(&admin).await;
+    let _executor = facts_executor(&db, handlers, retries, Arc::clone(&totals));
+    for id in [&reconcile, &sweep] {
+        until("the retried run's success", async || {
+            attempts_logged(&admin, id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+        })
+        .await;
+    }
+    for source in ["reconcile", "sweep"] {
+        until("the counts", async || {
+            counted(&totals, "retry", "failed", source) == 1
+        })
+        .await;
+        assert_eq!(
+            counted_for(&totals, source),
+            [
+                series("dispatch", "", 2),
+                series("error", "failed", 1),
+                series("retry", "failed", 1),
+            ],
+            "{source}"
+        );
+    }
+    assert_eq!(all_facts(&admin).await, before);
+}
+
+#[tokio::test]
+async fn a_rate_limited_reconcile_with_no_item_counts_its_error_as_rate_limited() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![service(JobKind::Reconcile, Some(2))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let totals = Arc::new(Totals::new());
+    let before = all_facts(&admin).await;
+    let _executor = facts_executor(
+        &db,
+        handlers_of(JobKind::Reconcile, TrackerLimited(RateLimit(None))),
+        retries_of(JobKind::Reconcile, 1),
+        Arc::clone(&totals),
+    );
+    until("the throttled run", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_THROTTLED")).await == 1
+    })
+    .await;
+    until("the error's count", async || {
+        counted(&totals, "error", "rate_limited", "reconcile") == 1
+    })
+    .await;
+    settle().await;
+    assert_eq!(
+        counted_for(&totals, "reconcile"),
+        [
+            series("dispatch", "", 1),
+            series("error", "rate_limited", 1)
+        ]
+    );
+    assert_eq!(all_facts(&admin).await, before);
+}
+
+#[tokio::test]
+async fn a_failing_job_with_an_item_counts_nothing() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let reconcile = queue
+        .insert(vec![service(JobKind::Reconcile, Some(1))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let effect_id = queue
+        .insert(vec![effect(1)], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let mut handlers = handlers_of(JobKind::Reconcile, FailsOnce::default());
+    handlers.insert(Kind::Job(JobKind::Effect), Arc::new(FailsOnce::default()));
+    let mut retries = retries_of(JobKind::Reconcile, 3);
+    retries.by_kind.insert(
+        JobKind::Effect,
+        Retries {
+            max_attempts: 3,
+            backoff_seconds: 0,
+        },
+    );
+    let totals = Arc::new(Totals::new());
+    let _executor = facts_executor(&db, handlers, retries, Arc::clone(&totals));
+    for id in [&reconcile, &effect_id] {
+        until("the retried run's success", async || {
+            attempts_logged(&admin, id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+        })
+        .await;
+    }
+    settle().await;
+    assert_eq!(operational(&totals), []);
+    // The issue 1 job still stores its own error and retry.
+    let facts = stored_facts(&admin).await;
+    about_issue_one(&facts);
+    assert_eq!(errors_in(&facts).len(), 1, "{facts:?}");
+    assert_eq!(retries_in(&facts), [2]);
+}
+
+#[tokio::test]
+async fn a_rate_limit_counts_inside_an_item_less_job_only() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let ids = queue
+        .insert(
+            vec![
+                service(JobKind::Sweep, None),
+                service(JobKind::Reconcile, Some(1)),
+                effect(1),
+            ],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let totals = Arc::new(Totals::new());
+    let observer = TotalsObserver::new(Arc::clone(&totals));
+    let mut handlers = Handlers::new();
+    for kind in [JobKind::Sweep, JobKind::Reconcile, JobKind::Effect] {
+        handlers.insert(Kind::Job(kind), Arc::new(MetALimit(observer.clone())));
+    }
+    let before = all_facts(&admin).await;
+    let _executor = facts_executor(&db, handlers, RetrySettings::default(), Arc::clone(&totals));
+    for id in &ids {
+        until("each run's success", async || {
+            attempts_logged(&admin, id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+        })
+        .await;
+    }
+    settle().await;
+    assert_eq!(
+        counted_for(&totals, "sweep"),
+        [series("dispatch", "", 1), series("rate_limited", "core", 1)]
+    );
+    assert_eq!(counted_for(&totals, "reconcile"), []);
+    assert_eq!(counted_for(&totals, "effect"), []);
+    assert_eq!(operational(&totals).len(), 2);
+    assert_eq!(all_facts(&admin).await, before);
+}
+
+/// Names issue 1's item once the flag is set, as a DAG names an item once its row is inserted.
+struct CreatedOnRun(Arc<AtomicBool>);
+
+impl FactItems for CreatedOnRun {
+    fn item<'a>(&'a self, job: &'a Job, issue: IssueNumber) -> ItemFuture<'a> {
+        if self.0.load(Ordering::SeqCst) {
+            IssueOne.item(job, issue)
+        } else {
+            Box::pin(async { None })
+        }
+    }
+}
+
+/// Creates its item by setting the flag, then fails its first two runs and completes the third.
+struct CreatesThenFails {
+    created: Arc<AtomicBool>,
+    runs: AtomicU32,
+}
+
+impl PlaneJobHandler for CreatesThenFails {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        self.created.store(true, Ordering::SeqCst);
+        let run = self.runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if run < 2 {
+                Err(AttemptFailure::failed().into())
+            } else {
+                Ok(Done::default())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_reconcile_whose_run_creates_its_item_counts_that_failure_and_its_retries_store_facts() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![service(JobKind::Reconcile, Some(1))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let created = Arc::new(AtomicBool::new(false));
+    let handler = CreatesThenFails {
+        created: Arc::clone(&created),
+        runs: AtomicU32::new(0),
+    };
+    let totals = Arc::new(Totals::new());
+    let _executor = facts_executor_on(
+        &db,
+        handlers_of(JobKind::Reconcile, handler),
+        retries_of(JobKind::Reconcile, 3),
+        Arc::clone(&totals),
+        Arc::new(CreatedOnRun(created)),
+    );
+    until("the third run's success", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+    })
+    .await;
+    settle().await;
+    // The first attempt found no item before its run: it is counted and stores no fact.
+    assert_eq!(
+        counted_for(&totals, "reconcile"),
+        [
+            series("dispatch", "", 1),
+            series("error", "failed", 1),
+            series("retry", "failed", 1),
+        ]
+    );
+    // The second attempt finds the item: it stores its error and the retry to the third.
+    let facts = stored_facts(&admin).await;
+    about_issue_one(&facts);
+    assert_eq!(errors_in(&facts).len(), 1, "{facts:?}");
+    assert_eq!(retries_in(&facts), [3]);
 }

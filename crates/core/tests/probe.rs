@@ -8,7 +8,8 @@
 //! The report's longest wait, its transient test and its entries' check names and subjects. The
 //! hold: the rerun signals of location pushes and installation events, and the probe loop under
 //! paused time, recording each verdict the admission lookup waits on, rerunning after a run
-//! that failed only on transient reads, and counting each run as a poll by its result.
+//! that failed only on transient reads, counting each run as a poll by its result, and counting
+//! a rerun's transient reads as retries and its rate-limited requests by resource, item-less.
 
 #![cfg(test)]
 
@@ -17,15 +18,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_config::{Action, LocationKind, Trust, TrustPermission};
-use mintswarm_core::pins::HostedRepo;
+use mintswarm_core::pins::{HostedRepo, PinHost};
 use mintswarm_core::probe::{
     Credential, Missing, MissingCapability, NotRun, NotRunReason, ProbeCheck, ProbeFailure,
-    ProbeRead, ProbeReport, ProbeReruns, ProbeRun, ProbeVerdict, ProbeWarning, probe_loop,
-    probe_project,
+    ProbeRead, ProbeReport, ProbeReruns, ProbeRun, ProbeVerdict, ProbeWarning, ProjectProbeHost,
+    RepositoryFacts, probe_loop, probe_project,
 };
 use mintswarm_core::testing::host::{FakeHost, ProbeCall};
 use mintswarm_core::testing::project::parts;
-use mintswarm_core::totals::{POLLS, PollResult, PollSource, Polls, SeriesValue, Totals};
+use mintswarm_core::totals::{
+    OPERATIONAL, POLLS, PollResult, PollSource, Polls, SeriesValue, Totals, TotalsObserver,
+};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, ComponentNames, Normalised, ProjectActions,
     ProjectAdmission, Senders, SettingsAdmission, TRANSIENT_RETRY_MIN, normalise,
@@ -37,8 +40,9 @@ use mintswarm_domain::project::{
 };
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{Kinds, Login};
-use mintswarm_domain::vcs::BranchName;
-use mintswarm_github::IssuesReadable;
+use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
+use mintswarm_github::observe::{Observed, Operation, Outcome, RateResource, RequestObserver};
+use mintswarm_github::{IssuesReadable, RepoInstallation};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
@@ -1302,12 +1306,27 @@ impl Looping {
         admission: &ProjectAdmission,
         signal: Arc<Notify>,
     ) -> Self {
+        Self::start_on(
+            record,
+            Arc::clone(host),
+            admission,
+            signal,
+            Arc::new(Totals::new()),
+        )
+    }
+
+    /// [`Looping::start`] over any `host`, counting into `totals`.
+    fn start_on<H: ProjectProbeHost + 'static>(
+        record: &ProjectRecord,
+        host: Arc<H>,
+        admission: &ProjectAdmission,
+        signal: Arc<Notify>,
+        totals: Arc<Totals>,
+    ) -> Self {
         let (sent, runs) = mpsc::unbounded_channel();
         let record = record.clone();
-        let host = Arc::clone(host);
         let verdicts = admission.verdicts();
         let waiting = Arc::clone(&signal);
-        let totals = Arc::new(Totals::new());
         let polls = Polls::new(Arc::clone(&totals));
         let task = tokio::spawn(async move {
             probe_loop(
@@ -1355,6 +1374,30 @@ impl Looping {
             count(PollResult::Unchanged),
             count(PollResult::Failed),
         )
+    }
+
+    /// The loop's item-less counts, as `(kind, class, value)`, sorted.
+    fn operational(&self) -> Vec<(String, String, u64)> {
+        let mut series: Vec<_> = self
+            .totals
+            .points()
+            .into_iter()
+            .filter(|point| point.name == OPERATIONAL.name)
+            .map(|point| {
+                let labels = point.labels.to_owned_map();
+                assert_eq!(labels["source"], "project_probe", "{labels:?}");
+                let SeriesValue::Counter(value) = point.value else {
+                    panic!("not a counter");
+                };
+                (
+                    labels["kind"].clone(),
+                    labels.get("class").cloned().unwrap_or_default(),
+                    value,
+                )
+            })
+            .collect();
+        series.sort();
+        series
     }
 
     /// The next run.
@@ -1570,4 +1613,184 @@ async fn each_run_counts_one_poll_under_its_result() {
         (2, 1, 1),
         "a run that newly holds the project"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_transient_failures_counts_one_retry_per_transient_read() {
+    let record = one_repo();
+    let host = Arc::new(serve_passing(&record));
+    host.fail_file(
+        REPO,
+        settings_commit(&record),
+        "mappings/default.yaml",
+        RepoReadError::RateLimited { retry_after: None },
+    );
+    host.fail_file(
+        REPO,
+        DEFINITIONS_HEAD,
+        ".mintswarm/repositories/acme--widgets.yaml",
+        RepoReadError::Transport("reset".to_owned()),
+    );
+    let admission = ProjectAdmission::default();
+    let mut looping = Looping::start(&record, &host, &admission, Arc::new(Notify::new()));
+    let run = looping.next().await;
+    assert!(run.rerun_in.is_some(), "{:?}", run.report.failures);
+    let mut reads: Vec<_> = run
+        .report
+        .failures
+        .iter()
+        .flat_map(ProbeFailure::transient_reads)
+        .collect();
+    reads.sort_unstable();
+    assert_eq!(reads, ["read_rate_limited", "read_transport"]);
+    assert_eq!(
+        looping.operational(),
+        [
+            ("retry".to_owned(), "read_rate_limited".to_owned(), 1),
+            ("retry".to_owned(), "read_transport".to_owned(), 1),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_with_a_permanent_failure_counts_no_retry() {
+    let record = one_repo();
+    let host = Arc::new(serve_passing(&record));
+    host.fail_file(
+        REPO,
+        settings_commit(&record),
+        "mappings/default.yaml",
+        RepoReadError::RateLimited { retry_after: None },
+    );
+    host.remove_file(
+        REPO,
+        DEFINITIONS_HEAD,
+        ".mintswarm/repositories/acme--widgets.yaml",
+    );
+    let admission = ProjectAdmission::default();
+    let mut looping = Looping::start(&record, &host, &admission, Arc::new(Notify::new()));
+    let run = looping.next().await;
+    assert_eq!(run.rerun_in, None);
+    assert_eq!(looping.operational(), []);
+}
+
+/// A [`FakeHost`] whose every branch-head read first reports a rate-limited request on the
+/// `core` resource to its observer, as the GitHub client's retry layer would.
+struct Limited {
+    host: Arc<FakeHost>,
+    observer: TotalsObserver,
+}
+
+impl Limited {
+    fn limit(&self) {
+        self.observer.observe(&Observed {
+            operation: Operation::Rest,
+            outcome: Outcome::RateLimited,
+            elapsed: Duration::from_millis(5),
+            resource: Some(RateResource::Core),
+        });
+    }
+}
+
+impl PinHost for Limited {
+    async fn branch_head(
+        &self,
+        repo: &HostedRepo,
+        branch: &BranchName,
+    ) -> Result<RevId, RepoReadError> {
+        self.limit();
+        self.host.branch_head(repo, branch).await
+    }
+
+    async fn read_file(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<Vec<u8>>, RepoReadError> {
+        self.host.read_file(repo, rev, path).await
+    }
+
+    async fn list_files(
+        &self,
+        repo: &HostedRepo,
+        rev: &RevId,
+        dir: &str,
+    ) -> Result<Listing, RepoReadError> {
+        self.host.list_files(repo, rev, dir).await
+    }
+}
+
+impl ProjectProbeHost for Limited {
+    fn held_apps(&self) -> Vec<AppRole> {
+        self.host.held_apps()
+    }
+
+    async fn installation(
+        &self,
+        app: AppRole,
+        repo: &HostedRepo,
+    ) -> Result<Option<RepoInstallation>, RepoReadError> {
+        self.host.installation(app, repo).await
+    }
+
+    async fn branch_head_with(
+        &self,
+        repo: &HostedRepo,
+        branch: &BranchName,
+        credential: &Credential,
+    ) -> Result<RevId, RepoReadError> {
+        self.limit();
+        self.host.branch_head_with(repo, branch, credential).await
+    }
+
+    async fn repository_facts(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<RepositoryFacts, RepoReadError> {
+        self.host.repository_facts(repo, credential).await
+    }
+
+    async fn issues_readable(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<IssuesReadable, RepoReadError> {
+        self.host.issues_readable(repo, credential).await
+    }
+
+    async fn issue_types(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<Vec<String>, RepoReadError> {
+        self.host.issue_types(repo, credential).await
+    }
+
+    async fn labels(
+        &self,
+        repo: &HostedRepo,
+        credential: &Credential,
+    ) -> Result<Vec<String>, RepoReadError> {
+        self.host.labels(repo, credential).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_request_of_the_probe_counts_under_its_resource() {
+    let record = one_repo();
+    let totals = Arc::new(Totals::new());
+    let host = Arc::new(Limited {
+        host: Arc::new(serve_passing(&record)),
+        observer: TotalsObserver::new(Arc::clone(&totals)),
+    });
+    let admission = ProjectAdmission::default();
+    let mut looping = Looping::start_on(&record, host, &admission, Arc::new(Notify::new()), totals);
+    looping.next().await;
+    let series = looping.operational();
+    assert_eq!(series.len(), 1, "{series:?}");
+    let (kind, class, value) = &series[0];
+    assert_eq!((kind.as_str(), class.as_str()), ("rate_limited", "core"));
+    assert!(*value >= 1);
 }

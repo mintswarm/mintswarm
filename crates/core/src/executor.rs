@@ -22,10 +22,19 @@
 //!   facts to the failure of a job whose handler names an issue
 //!   ([`PlaneJobHandler::fact_issue`]): an `error`, a `retry` when the queue retries it, and a
 //!   `rate_limited` for a throttled failure with the host's wait ([`facts`]). It names the
-//!   issue's item before the fail, outside the lock, and builds the facts in the failing's
-//!   locked transaction from the queue's decision, the failed attempt's number and the
-//!   transaction's plane clock. A plane-wide job, one with no number, a pull request's job and
-//!   an issue whose item is not found write none.
+//!   issue's item once, before the handler runs, outside the lock; a look-up that fails names
+//!   none and never fails the job. It builds the facts in the failing's locked transaction from
+//!   the queue's decision, the failed attempt's number and the transaction's plane clock. A
+//!   plane-wide job, one with no number, a pull request's job and an issue whose item is not
+//!   found write none.
+//! - **Item-less counts.** Such an executor counts instead each job it names no item for and
+//!   that is not scoped to a work item, under its kind ([`totals::OperationalSource`]), in
+//!   [`totals::OPERATIONAL`]: a `dispatch` before its handler runs, and, when the queue accepts
+//!   its failing, an `error` under the outcome's class and a `retry` too when the queue retries
+//!   it. A stale or failed failing counts nothing. The handler runs inside the item-less scope
+//!   ([`totals::itemless`]), so a rate-limited request it makes is counted as well. A job whose
+//!   item is named, or that is scoped to a work item, is never counted: each failure is a fact or
+//!   a count, never both.
 //! - **Renewer.** Every [`Timings::renew`] it renews every running lease without the lock. A
 //!   revoked fence aborts its handler at once. A renewal that has not answered within
 //!   [`Timings::renew`] is given up and counts as failed, so a hanging call never holds up the
@@ -99,8 +108,8 @@ use mintswarm_domain::ids::{IssueNumber, JobId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AttemptFailure, Expiry, Fenced, Holder, Job, JobQueue, LoggedOutcome, NewJob, NewJobScope,
-    RetrySettings, Successors, TakeFilter,
+    AttemptFailure, Expiry, Fenced, Holder, Job, JobQueue, JobScope, LoggedOutcome, NewJob,
+    NewJobScope, RetrySettings, Successors, TakeFilter,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
 use mintswarm_proto::otlp::Export;
@@ -115,6 +124,7 @@ use uuid::Uuid;
 
 use crate::facts::{FactsAppended, Refusal};
 use crate::queue::{FailedAttempt, PgJobQueue, PgJobQueueError};
+use crate::totals::{self, OperationalClass, OperationalSource};
 use crate::tracker::handles::TrackingError;
 
 use self::facts::{FailureFacts, failure_facts};
@@ -806,13 +816,34 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
     };
     let id = job.id.clone();
     let kind = job.kind;
-    // The job and its issue, kept only when the executor writes failure facts about it.
-    let fact_job = shared
-        .facts
-        .as_ref()
-        .and_then(|_| handler.fact_issue(&job))
-        .map(|issue| (job.clone(), issue));
-    let mut handle = AbortOnDrop(tokio::spawn(handler.run(job)));
+    // The item is named once, before the run and outside the queue's lock; a look-up that
+    // fails names none. The same answer decides the failure facts and the item-less counts.
+    let named = match (&shared.facts, handler.fact_issue(&job)) {
+        (Some(writer), Some(issue)) => writer
+            .items
+            .item(&job, issue)
+            .await
+            .map(|item| (&writer.origin, item)),
+        _ => None,
+    };
+    // A job not scoped to a work item whose item is not named is counted instead.
+    let itemless = match &shared.facts {
+        Some(writer) if named.is_none() && !matches!(job.scope, JobScope::Item(_)) => {
+            OperationalSource::of_kind(kind).map(|source| (&writer.counts, source))
+        }
+        _ => None,
+    };
+    if let Some((counts, source)) = itemless {
+        counts.dispatch(source);
+    }
+    let run = handler.run(job);
+    let source = itemless.map(|(_, source)| source);
+    let mut handle = AbortOnDrop(tokio::spawn(async move {
+        match source {
+            Some(source) => totals::itemless(source, run).await,
+            None => run.await,
+        }
+    }));
     let result = match (&mut handle.0).await {
         Ok(result) => result,
         Err(error) if error.is_panic() => {
@@ -860,15 +891,6 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 reopen: &shared.reopen_repeating,
                 settled: !repeats,
             };
-            // The item is named before the fail, outside the queue's lock.
-            let named = match (&shared.facts, fact_job) {
-                (Some(writer), Some((job, issue))) => writer
-                    .items
-                    .item(&job, issue)
-                    .await
-                    .map(|item| (&writer.origin, item)),
-                _ => None,
-            };
             let build = move |attempt: &FailedAttempt| {
                 let mut built = facts;
                 if let Some((origin, item)) = &named {
@@ -882,6 +904,13 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 .await
             {
                 Ok(Fenced::Accepted((decision, appended))) => {
+                    if let Some((counts, source)) = itemless {
+                        let class = OperationalClass::of_outcome(outcome);
+                        counts.error(source, class);
+                        if let RetryDecision::Retry { .. } = decision {
+                            counts.retry(source, class);
+                        }
+                    }
                     (shared.report)(&ExecutorReport::Failed {
                         job: &id,
                         outcome,

@@ -3109,6 +3109,7 @@ pub fn spawn_executor<R: ReconcileReads + PullReads + 'static, H: PinHost + 'sta
                 reconcile.admission.clone(),
                 reconcile.projects.clone(),
             )),
+            counts: polls.operational(),
         };
         let mut handlers = Handlers::new();
         handlers.insert(Kind::Job(JobKind::Replan), Arc::new(Replan));

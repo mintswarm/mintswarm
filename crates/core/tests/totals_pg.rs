@@ -5,12 +5,14 @@
 //! histogram's counts and sum surviving a flush and a read with its bounds in code, the start
 //! stamped at plane time, the stop flush of `flush_periodically`, a histogram whose counts do
 //! not match the code's bounds left out, a refused flush writing nothing, and the routine
-//! counters' requests and polls raising only their own instance's series.
+//! counters' requests and polls, and the item-less counts, raising only their own instance's
+//! series.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
 #![cfg(all(test, feature = "pg-tests"))]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,11 +20,12 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::totals::{
-    self as totals_api, Counter, EXPIRY, Histogram, Instance, InstanceTotals, Labels, PgTotals,
-    PgTotalsError, PollResult, PollSource, Polls, REQUEST_DURATION, SeriesValue, Totals,
-    TotalsObserver, UnpairedWhy, flush_periodically,
+    self as totals_api, Counter, EXPIRY, Histogram, Instance, InstanceTotals, Labels, OPERATIONAL,
+    Operational, OperationalClass, OperationalSource, PgTotals, PgTotalsError, PollResult,
+    PollSource, Polls, REQUEST_DURATION, SeriesValue, Totals, TotalsObserver, UnpairedWhy,
+    flush_periodically, itemless,
 };
-use mintswarm_github::observe::{Observed, Operation, Outcome, RequestObserver};
+use mintswarm_github::observe::{Observed, Operation, Outcome, RateResource, RequestObserver};
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
@@ -560,4 +563,83 @@ async fn requests_and_polls_on_one_instance_raise_only_its_series() {
         .expect("the read answers");
     assert_eq!(routine_of(&read.instances, a.id()), (Some(1), Some(1)));
     assert_eq!(routine_of(&read.instances, b.id()), (Some(2), Some(2)));
+}
+
+/// The `mintswarm.operational` series of instance `id` in `read`, by labels, with their values;
+/// empty for an instance not read.
+fn operational_of(read: &[InstanceTotals], id: Uuid) -> BTreeMap<BTreeMap<String, String>, u64> {
+    let Some(instance) = read.iter().find(|one| one.instance.id == id) else {
+        return BTreeMap::new();
+    };
+    instance
+        .series
+        .iter()
+        .filter(|series| series.name == OPERATIONAL.name)
+        .map(|series| match series.value {
+            SeriesValue::Counter(value) => (series.labels.clone(), value),
+            ref other => panic!("not a counter: {other:?}"),
+        })
+        .collect()
+}
+
+/// The expected series of one item-less `dispatch` and `error` of a `sweep` job and one
+/// `rate_limited` on `core` inside its scope, each counted `times`.
+fn itemless_series(times: u64) -> BTreeMap<BTreeMap<String, String>, u64> {
+    [
+        Labels::new([("kind", "dispatch"), ("source", "sweep")]),
+        Labels::new([("kind", "error"), ("class", "failed"), ("source", "sweep")]),
+        Labels::new([
+            ("kind", "rate_limited"),
+            ("class", "core"),
+            ("source", "sweep"),
+        ]),
+    ]
+    .into_iter()
+    .map(|labels| (labels.to_owned_map(), times))
+    .collect()
+}
+
+#[tokio::test]
+async fn an_item_less_event_on_one_instance_raises_only_its_series() {
+    let (_db, store, _admin) = setup().await;
+    let a = Arc::new(Totals::new());
+    let b = Arc::new(Totals::new());
+    let a_at = instance(&a, at(1_800_000_000, 1));
+    let b_at = instance(&b, at(1_800_000_000, 2));
+    let record = async |totals: &Arc<Totals>| {
+        let counts = Operational::new(Arc::clone(totals));
+        counts.dispatch(OperationalSource::Sweep);
+        counts.error(OperationalSource::Sweep, OperationalClass::Failed);
+        let observer = TotalsObserver::new(Arc::clone(totals));
+        itemless(OperationalSource::Sweep, async {
+            observer.observe(&Observed {
+                operation: Operation::Rest,
+                outcome: Outcome::RateLimited,
+                elapsed: Duration::from_millis(5),
+                resource: Some(RateResource::Core),
+            });
+        })
+        .await;
+    };
+
+    record(&a).await;
+    store.flush(&a_at, &a).await.expect("A flushes");
+    store.flush(&b_at, &b).await.expect("B flushes");
+    let read = store
+        .read(&[&REQUEST_DURATION])
+        .await
+        .expect("the read answers");
+    assert_eq!(operational_of(&read.instances, a.id()), itemless_series(1));
+    assert_eq!(operational_of(&read.instances, b.id()), BTreeMap::new());
+
+    record(&b).await;
+    record(&b).await;
+    store.flush(&a_at, &a).await.expect("A flushes again");
+    store.flush(&b_at, &b).await.expect("B flushes again");
+    let read = store
+        .read(&[&REQUEST_DURATION])
+        .await
+        .expect("the read answers");
+    assert_eq!(operational_of(&read.instances, a.id()), itemless_series(1));
+    assert_eq!(operational_of(&read.instances, b.id()), itemless_series(2));
 }

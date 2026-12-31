@@ -32,14 +32,26 @@
 //!   [`PollResult`], through a [`Polls`] recorder, and [`REQUEST_DURATION`] times each GitHub
 //!   request attempt by operation class and outcome, through the [`TotalsObserver`] `serve`
 //!   installs as the process's request observer.
+//! - **The item-less counts.** [`OPERATIONAL`] counts the dispatches, errors, retries and rate
+//!   limits that have no item to write a fact about, by [`OperationalKind`], [`OperationalClass`]
+//!   and [`OperationalSource`], through an [`Operational`] recorder. The plane executor counts
+//!   its item-less jobs, the probe and trust loops their transient retries, and the
+//!   [`TotalsObserver`] the rate limits met inside the item-less scope ([`itemless`]).
 
 #[cfg(test)]
 mod accumulator_test;
+mod operational;
+#[cfg(test)]
+mod operational_test;
 mod routine;
 #[cfg(test)]
 mod routine_test;
 mod store;
 
+pub use operational::{
+    OPERATIONAL, Operational, OperationalClass, OperationalKind, OperationalSource, itemless,
+    itemless_source,
+};
 pub use routine::{POLLS, PollResult, PollSource, Polls, REQUEST_DURATION, TotalsObserver};
 pub use store::{Flushed, PgTotals, PgTotalsError, flush_periodically};
 

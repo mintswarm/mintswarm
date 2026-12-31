@@ -16,7 +16,10 @@
 //!   [`transient_wait`] of the run's longest `retry_after`, whichever comes first; a run with a
 //!   permanent failure waits for the signal alone. Each run counts as one poll of the project
 //!   probe in the instance's totals: `failed` when every failure is transient, otherwise
-//!   `changed` or `unchanged` as [`ProbeRun::changed`] says.
+//!   `changed` or `unchanged` as [`ProbeRun::changed`] says. A run that reruns on its timer also
+//!   counts one `retry` per transient read under source `project_probe`, and the loop runs inside
+//!   the item-less scope, so a rate-limited request it makes is counted too
+//!   ([`crate::totals::OPERATIONAL`]).
 //!
 //! Nothing here is persisted: every instance probes its own projects.
 
@@ -30,7 +33,7 @@ use mintswarm_domain::project::{AppRole, ProjectRecord};
 use mintswarm_domain::vcs::BranchName;
 use tokio::sync::Notify;
 
-use crate::totals::{PollResult, PollSource, Polls};
+use crate::totals::{OperationalClass, OperationalSource, PollResult, PollSource, Polls, itemless};
 
 use super::{
     ProbeFailure, ProbeReport, ProbeWarning, ProjectProbeHost, ServesReport, probe_project,
@@ -199,8 +202,28 @@ type Found = (Vec<ProbeFailure>, Vec<ProbeWarning>, Vec<ServesReport>);
 /// [`ProbeRun`]. The next run starts when `signal` is notified, or, when every failure of the run
 /// is transient, after [`transient_wait`] of its `retry_after`, whichever comes first. Each run
 /// is counted on `polls` before it is reported: `failed` when every failure is transient, else
-/// `changed` or `unchanged`.
+/// `changed` or `unchanged`. A run that reruns on the timer also counts one `retry` per transient
+/// read of its failures ([`ProbeFailure::transient_reads`]), under that read's class and source
+/// `project_probe`. The loop runs inside the item-less scope of `project_probe`
+/// ([`itemless`]), so a rate-limited request it makes is counted under its resource.
 pub async fn probe_loop<H: ProjectProbeHost>(
+    record: &ProjectRecord,
+    host: &H,
+    apps: &[(String, AppRole)],
+    verdicts: &ProbeVerdicts,
+    signal: &Notify,
+    polls: &Polls,
+    report: impl FnMut(ProbeRun),
+) {
+    itemless(
+        OperationalSource::ProjectProbe,
+        probe_runs(record, host, apps, verdicts, signal, polls, report),
+    )
+    .await;
+}
+
+/// The runs of [`probe_loop`], inside its item-less scope.
+async fn probe_runs<H: ProjectProbeHost>(
     record: &ProjectRecord,
     host: &H,
     apps: &[(String, AppRole)],
@@ -209,6 +232,7 @@ pub async fn probe_loop<H: ProjectProbeHost>(
     polls: &Polls,
     mut report: impl FnMut(ProbeRun),
 ) {
+    let counts = polls.operational();
     let mut previous: Option<Found> = None;
     loop {
         let found = probe_project(record, host, apps).await;
@@ -231,6 +255,18 @@ pub async fn probe_loop<H: ProjectProbeHost>(
             PollResult::Unchanged
         };
         polls.record(PollSource::ProjectProbe, result);
+        if rerun_in.is_some() {
+            for class in found
+                .failures
+                .iter()
+                .flat_map(ProbeFailure::transient_reads)
+            {
+                counts.retry(
+                    OperationalSource::ProjectProbe,
+                    OperationalClass::of_read(class),
+                );
+            }
+        }
         report(ProbeRun {
             report: found,
             changed,

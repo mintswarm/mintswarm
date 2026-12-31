@@ -3,8 +3,9 @@
 //! trusted author classed MAINTAINER through `Ingest` in every repository of the project, the
 //! re-read on a settings push and on the periodic head check, the cache that serves an unchanged
 //! head with no settings read, the loop's waits and reports under paused tokio time, one project's
-//! failure leaving the others' deliveries ingested, the not-loaded lookup, and the count of each
-//! head check as a poll by its result.
+//! failure leaving the others' deliveries ingested, the not-loaded lookup, the count of each
+//! head check as a poll by its result, and the item-less counts of its transient retries and its
+//! rate-limited requests.
 //!
 //! The project names two code repositories, `acme/widgets` and `acme/gadgets`, its settings
 //! location in `acme/settings` and its definitions location in `acme/defs`, so each read's
@@ -23,7 +24,9 @@ use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::testing::host::FakeHost;
 use mintswarm_core::testing::project::{parts, record};
-use mintswarm_core::totals::{POLLS, PollResult, PollSource, Polls, SeriesValue, Totals};
+use mintswarm_core::totals::{
+    OPERATIONAL, POLLS, PollResult, PollSource, Polls, SeriesValue, Totals, TotalsObserver,
+};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, ComponentLabels, ComponentNames, Filter, Ingest,
     LocationTrustSource, MemoryWatchLog, Normalised, PERMANENT_RETRY, ProjectActions,
@@ -39,6 +42,7 @@ use mintswarm_domain::project::{
 };
 use mintswarm_domain::tracker::{IssueType, Kinds, Login};
 use mintswarm_domain::vcs::{BranchName, Listing, RepoPath};
+use mintswarm_github::observe::{Observed, Operation, Outcome, RateResource, RequestObserver};
 use mintswarm_proto::watch::v1::{ActorClass, WatchFilter};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc, watch};
@@ -449,10 +453,28 @@ impl Running {
         admission: &ProjectAdmission,
         wake: Arc<Notify>,
     ) -> Self {
+        Self::start_counting(
+            source,
+            project,
+            senders,
+            admission,
+            wake,
+            Arc::new(Totals::new()),
+        )
+    }
+
+    /// [`Running::start`], counting into `totals`.
+    fn start_counting(
+        source: impl TrustSource + 'static,
+        project: ProjectId,
+        senders: &ProjectSenders,
+        admission: &ProjectAdmission,
+        wake: Arc<Notify>,
+        totals: Arc<Totals>,
+    ) -> Self {
         let (sent, reports) = mpsc::unbounded_channel();
         let senders = senders.clone();
         let admission = admission.clone();
-        let totals = Arc::new(Totals::new());
         let polls = Polls::new(Arc::clone(&totals));
         let task = tokio::spawn(async move {
             trust_loop(
@@ -500,6 +522,30 @@ impl Running {
             count(PollResult::Unchanged),
             count(PollResult::Failed),
         )
+    }
+
+    /// The loop's item-less counts, as `(kind, class, value)`, sorted.
+    fn operational(&self) -> Vec<(String, String, u64)> {
+        let mut series: Vec<_> = self
+            .totals
+            .points()
+            .into_iter()
+            .filter(|point| point.name == OPERATIONAL.name)
+            .map(|point| {
+                let labels = point.labels.to_owned_map();
+                assert_eq!(labels["source"], "trust_loop", "{labels:?}");
+                let SeriesValue::Counter(value) = point.value else {
+                    panic!("not a counter");
+                };
+                (
+                    labels["kind"].clone(),
+                    labels.get("class").cloned().unwrap_or_default(),
+                    value,
+                )
+            })
+            .collect();
+        series.sort();
+        series
     }
 
     /// Waits for the next report that `until` accepts, keeping every report seen.
@@ -1700,4 +1746,86 @@ async fn a_failing_head_read_counts_failed_on_every_try() {
         .count();
     assert_eq!(failing, 1, "the class is reported once");
     assert_eq!(running.polls(), (1, 0, 3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_transient_failure_counts_one_retry_under_its_class() {
+    let transport = read(RepoReadError::Transport("reset".to_owned()));
+    let (source, _) = Scripted::new(vec![Err(transport.clone()), Err(transport), Ok(())]);
+    let mut running = Running::start(
+        source,
+        project(),
+        &senders(&[widgets()]),
+        &probed(),
+        Arc::new(Notify::new()),
+    );
+    running.ready().await;
+    assert_eq!(
+        running.operational(),
+        [("retry".to_owned(), "read_transport".to_owned(), 2)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permanent_failure_counts_no_retry() {
+    let (source, _) = Scripted::new(vec![Err(missing()), Ok(())]);
+    let mut running = Running::start(
+        source,
+        project(),
+        &senders(&[widgets()]),
+        &probed(),
+        Arc::new(Notify::new()),
+    );
+    running.ready().await;
+    assert_eq!(running.operational(), []);
+}
+
+/// A source whose every head check first reports a rate-limited request on the `core`
+/// resource to its observer, as the GitHub client's retry layer would, and then reads the head.
+struct Limited {
+    inner: Scripted,
+    observer: TotalsObserver,
+}
+
+impl TrustSource for Limited {
+    async fn settings_head(&self) -> Result<RevId, TrustError> {
+        self.observer.observe(&Observed {
+            operation: Operation::Rest,
+            outcome: Outcome::RateLimited,
+            elapsed: Duration::from_millis(5),
+            resource: Some(RateResource::Core),
+        });
+        self.inner.settings_head().await
+    }
+
+    async fn read_settings(&self, commit: &RevId) -> Result<SettingsAdmission, TrustError> {
+        self.inner.read_settings(commit).await
+    }
+
+    async fn read_components(&self) -> Result<ComponentNames, TrustError> {
+        self.inner.read_components().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_request_of_the_loop_counts_under_its_resource() {
+    let totals = Arc::new(Totals::new());
+    let (inner, _) = Scripted::new(vec![Ok(())]);
+    let source = Limited {
+        inner,
+        observer: TotalsObserver::new(Arc::clone(&totals)),
+    };
+    let mut running = Running::start_counting(
+        source,
+        project(),
+        &senders(&[widgets()]),
+        &probed(),
+        Arc::new(Notify::new()),
+        totals,
+    );
+    running.ready().await;
+    assert_eq!(
+        running.operational(),
+        [("rate_limited".to_owned(), "core".to_owned(), 1)]
+    );
 }
