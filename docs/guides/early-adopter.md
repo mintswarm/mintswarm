@@ -777,6 +777,17 @@ Then, in the keeper App's settings (organisation settings, Developer settings, G
 
 GitHub sends a `ping` at once; the App's **Advanced**, **Recent Deliveries** shows it answered `202`. The bee keeps no webhook.
 
+### Choose the ownership policy
+
+The plane trusts the owners that `CODEOWNERS` names for `.mintswarm/config.yaml` only at an accepted state, which the host operator records once. From your checkout with the environment file sourced, run:
+
+```sh
+MINTSWARM_DATABASE_PASSWORD_FILE=~/.config/mintswarm/acme/widgets/db-password \
+  mintswarm-server setup ownership --config ~/.config/mintswarm/acme/widgets/serve.yaml
+```
+
+It shows the rules of `main` read from its rulesets as the keeper, or asks whether `main` requires Code Owners review and dismisses stale approvals when they cannot be read; classic branch protection is never read. It then asks `changes`, `github` or `reviewed`, and `bypass_by_owner` under `reviewed`, and shows the config owners at the head of `main`. Only `yes` records that head as the first accepted state and writes `installation.ownership` into `serve.yaml`; anything else writes nothing. Then `systemctl --user restart mintswarm-serve`, since `serve` reads the policy at start. [Setting up ownership](../architecture/authentication.md#setting-up-ownership-setup-ownership) describes the prompts, the writes and what a failed write leaves.
+
 ### The runner directory
 
 The session runs its runner daemon in `build/runner` of your main checkout, joined to the development runner. Join it, then write its plane into its `runner.yaml`, replacing the empty config `join` wrote:
