@@ -246,13 +246,28 @@ pub const DEFAULT_BRANCH: &str = "master";
 pub const DEFAULT_HEAD: &str = "abcdef0123456789abcdef0123456789abcdef01";
 
 /// The smallest repository config the loader accepts, with the merge row trusting
-/// [`KEEPER_APP`] and requiring `required`.
+/// [`KEEPER_APP`] and requiring `required`, and the components `core` and `docs` labelled
+/// `component:{name}`.
 pub fn repo_config(required: &[&str]) -> String {
+    labelled_config(
+        required,
+        "    source: labels\n    label: \"component:{name}\"\n",
+        &["core", "docs"],
+    )
+}
+
+/// [`repo_config`] with the `tracker.components` block `components`, indented under it, and the
+/// components `names`.
+pub fn labelled_config(required: &[&str], components: &str, names: &[&str]) -> String {
     let required = required
         .iter()
         .map(|name| format!("\"{name}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    let names: String = names
+        .iter()
+        .map(|name| format!("  {name}:\n    paths: [\"{name}/**\"]\n"))
+        .collect();
     format!(
         "tracker:
   ingest:
@@ -264,10 +279,9 @@ pub fn repo_config(required: &[&str]) -> String {
     approve_decomposition: {{ people: issue_owner, apps: [] }}
     approve_pr:            {{ people: codeowners,  apps: [] }}
     merge:                 {{ people: none, apps: [{KEEPER_APP}], required_checks: [{required}] }}
-components:
-  core:
-    paths: [\"x/**\"]
-pipeline:
+  components:
+{components}components:
+{names}pipeline:
   plan:
     approval:
       mode: human

@@ -39,11 +39,14 @@ const PROJECT: &str = "p";
 const REPO: &str = "o/p";
 /// A project whose settings never load.
 const UNLOADED: &str = "unloaded";
-/// A project whose settings load without a label pattern.
+/// A project whose components are kept in a field, so its labels name none.
 const BARE: &str = "bare";
+/// A project with a bare `{name}` template and `svc:station` for its component `station`.
+const MIXED: &str = "mixed";
 
-/// The settings of a project, with the label pattern `pattern`.
-fn settings(pattern: Option<&str>) -> AdmissionSettings {
+/// The settings of a project, with the `tracker.components` block `block`, `None` for field mode,
+/// and the components `core`, `docs` and `station`.
+fn settings(block: Option<serde_json::Value>) -> AdmissionSettings {
     AdmissionSettings {
         trust: Trust::default(),
         permission: TrustPermission::Off,
@@ -58,8 +61,8 @@ fn settings(pattern: Option<&str>) -> AdmissionSettings {
         state: None,
         short_title: None,
         actions: ProjectActions::default(),
-        components: pattern.map(|pattern| ComponentLabels::parse(pattern).expect("a pattern")),
-        component_names: BTreeSet::from(["core".to_owned(), "docs".to_owned()]),
+        components: Some(ComponentLabels::from_block(block.as_ref()).expect("the block resolves")),
+        component_names: BTreeSet::from(["core", "docs", "station"].map(str::to_owned)),
         settings_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
         definitions_commit: RevId("0123456789abcdef0123456789abcdef01234567".to_owned()),
     }
@@ -78,7 +81,7 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
         .await
         .expect("the test database accepts connections");
     tokio::spawn(connection);
-    for project in [PROJECT, UNLOADED, BARE] {
+    for project in [PROJECT, UNLOADED, BARE, MIXED] {
         admin
             .batch_execute(&format!(
                 "INSERT INTO mintswarm.projects \
@@ -100,11 +103,22 @@ async fn setup() -> (TestDatabase, IntakeService, Client) {
     let admission = ProjectAdmission::default();
     admission.set(
         &ProjectId(PROJECT.to_owned()),
-        settings(Some("component:{name}")),
+        settings(Some(
+            serde_json::json!({ "source": "labels", "label": "component:{name}" }),
+        )),
     );
     admission.record_verdict(&ProjectId(PROJECT.to_owned()), ProbeVerdict::Passed);
     admission.set(&ProjectId(BARE.to_owned()), settings(None));
     admission.record_verdict(&ProjectId(BARE.to_owned()), ProbeVerdict::Passed);
+    admission.set(
+        &ProjectId(MIXED.to_owned()),
+        settings(Some(serde_json::json!({
+            "source": "labels",
+            "label": "{name}",
+            "labels": { "station": "svc:station" },
+        }))),
+    );
+    admission.record_verdict(&ProjectId(MIXED.to_owned()), ProbeVerdict::Passed);
     (
         db,
         IntakeService::new(
@@ -398,7 +412,7 @@ async fn a_query_answers_full_rows_by_title_or_short_title_whatever_the_case() {
             }),
             title: None,
             short_title: String::new(),
-            components: texts(&["Core"]),
+            components: texts(&["core"]),
             url: "https://github.com/o/p/issues/6".to_owned(),
         },
         "a row without tracker fields answers none"
@@ -506,7 +520,7 @@ async fn filters_combine_with_and_and_values_with_or() {
 }
 
 #[tokio::test]
-async fn components_match_exactly_need_the_settings_only_when_given_and_match_nothing_without_a_pattern()
+async fn components_match_exactly_need_the_settings_only_when_given_and_match_nothing_in_field_mode()
  {
     let (_db, service, admin) = setup().await;
     seed(&admin).await;
@@ -584,9 +598,52 @@ async fn components_match_exactly_need_the_settings_only_when_given_and_match_no
     assert_eq!(
         numbers(&service, &components(BARE, &["core"])).await,
         Vec::<u64>::new(),
-        "settings without a pattern match no component"
+        "components kept in a field match no label"
     );
     assert_eq!(numbers(&service, &components(BARE, &[])).await, vec![1]);
+}
+
+#[tokio::test]
+async fn a_bare_template_and_per_name_labels_name_and_match_components() {
+    let (_db, service, admin) = setup().await;
+    write(
+        &admin,
+        &[
+            Node {
+                project: MIXED,
+                repository: "o/mixed",
+                title: Some("Station"),
+                labels: &["svc:station", "bug", "core"],
+                ..node(1)
+            },
+            Node {
+                project: MIXED,
+                repository: "o/mixed",
+                title: Some("Not a station"),
+                labels: &["station", "component:core"],
+                ..node(2)
+            },
+        ],
+    )
+    .await;
+    let components = |names: &[&str]| pb::SearchTicketsRequest {
+        components: texts(names),
+        ..search(MIXED, "")
+    };
+    assert_eq!(numbers(&service, &components(&["station"])).await, vec![1]);
+    assert_eq!(numbers(&service, &components(&["core"])).await, vec![1]);
+    let named: Vec<(u64, Vec<String>)> = answer(&service, &components(&[]))
+        .await
+        .expect("the search is answered")
+        .tickets
+        .into_iter()
+        .map(|ticket| (ticket.number, ticket.components))
+        .collect();
+    assert_eq!(
+        named,
+        [(2, Vec::new()), (1, texts(&["station", "core"]))],
+        "only the labels built for declared components name them"
+    );
 }
 
 #[tokio::test]

@@ -1,10 +1,12 @@
 //! The pull request labelling rule: which labels a factory PR should carry.
 //!
 //! Two label families are mirrored on a PR. A component label names each component whose
-//! `paths` a changed path matches, unless the path also matches `shared`. A band label,
+//! `paths` a changed path matches, unless the path also matches `shared`: the label
+//! `tracker.components` builds for it ([`ComponentLabels`]), whatever its prefix or none. A band label,
 //! `msw-verdict:<band>`, names the PR's band when one is given. [`changes`] compares those with
 //! the PR's current labels and the repository's labels, and returns the labels to add, remove
-//! and create. Labels outside the two families are never touched.
+//! and create. Labels outside the two families are never touched, and a label is in the
+//! component family only when it is the label of a declared component.
 //!
 //! Label names compare ASCII case-insensitively, as GitHub compares them. The band label's
 //! template, colour and description are those `msw-state.py` writes, so the two writers agree.
@@ -13,10 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use mintswarm_config::RepoConfig;
+use mintswarm_domain::component_label::{ComponentLabels, Error as ComponentLabelError};
 use mintswarm_domain::field::LabelPattern;
 use mintswarm_domain::records::Band;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::exit::Unusable;
 use crate::glob;
@@ -27,10 +29,6 @@ use crate::plan_floor::config::{layout, load};
 pub const COMPONENT_COLOUR: &str = "1d76db";
 /// The description of a component label the rule creates.
 pub const COMPONENT_DESCRIPTION: &str = "mintswarm component";
-/// The placeholder a component label pattern holds once, for the component's name.
-pub const COMPONENT_PLACEHOLDER: &str = "{name}";
-/// The component label pattern in field mode, and when `tracker.components` names no source.
-pub const FIELD_COMPONENT_LABEL: &str = "component:{name}";
 /// The band label template, as `msw-state.py` writes it.
 pub const VERDICT_LABEL: &str = "msw-verdict:{value}";
 /// The placeholder the band label template holds once, for the band's identifier.
@@ -49,17 +47,13 @@ pub const MAX_DESCRIPTION: usize = 100;
 /// Why the rule cannot give the changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The config at the base does not load, or its `tracker.components.source` is neither
-    /// `labels` nor `field`.
+    /// The config at the base does not load.
     Config(Unusable),
-    /// The component label pattern does not hold `{name}` exactly once with text around it, it
-    /// builds band labels or other `msw-<family>:<value>` labels, or labels mode names no
-    /// pattern.
-    Pattern {
-        /// The pattern as configured, empty when absent.
-        pattern: String,
-    },
-    /// The label the component pattern builds for a configured component is a band label or
+    /// `tracker.components` does not resolve, or its labels do not suit the components: a
+    /// source neither `labels` nor `field`, a template without `{name}` exactly once, labels mode
+    /// without a template, a per-name label for no component, or two components given one label.
+    Components(ComponentLabelError),
+    /// The label `tracker.components` builds for a configured component is a band label or
     /// another `msw-<family>:<value>` label.
     ComponentLabel {
         /// The component's name.
@@ -83,16 +77,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Config(unusable) => write!(f, "{unusable}"),
-            Error::Pattern { pattern } => write!(
-                f,
-                "config: tracker.components.label {pattern:?} must hold {COMPONENT_PLACEHOLDER} \
-                 exactly once, with text around it, and must not build \
-                 {FAMILY_PREFIX}<family>:<value> labels"
-            ),
+            Error::Components(error) => write!(f, "{error}"),
             Error::ComponentLabel { component, label } => write!(
                 f,
-                "config: tracker.components.label builds {label:?} for component {component:?}, \
-                 which is a {FAMILY_PREFIX}<family>:<value> label"
+                "config: tracker.components builds {label:?} for component {component:?}, which \
+                 is a {FAMILY_PREFIX}<family>:<value> label"
             ),
             Error::NameTooLong { name } => {
                 write!(f, "label {name:?} is longer than {MAX_NAME} characters")
@@ -123,8 +112,8 @@ pub struct View {
     pub paths: BTreeMap<String, Vec<String>>,
     /// `shared`, empty when absent.
     pub shared: Vec<String>,
-    /// The component label pattern, holding `{name}` once.
-    pub label: String,
+    /// The component labels `tracker.components` gives, checked against the components.
+    pub labels: ComponentLabels,
 }
 
 /// The rule's view of the config `bytes` at the base, read from the source document at `path`:
@@ -136,67 +125,47 @@ pub fn view(path: &str, bytes: &[u8]) -> Result<View, Error> {
 /// The rule's view of a loaded repository `config`, such as a repository view's, which holds the
 /// mapping of the repository's tracker under `tracker`.
 ///
-/// The pattern is `tracker.components.label` when `tracker.components.source` is `labels`, and
-/// [`FIELD_COMPONENT_LABEL`] when it is `field` or absent.
+/// The labels are [`RepoConfig::component_labels`], in either mode: in field mode, and when
+/// `tracker.components` is absent, its template defaults to `component:{name}`. They must suit
+/// the components ([`ComponentLabels::checked`]) and build no `msw-<family>:<value>` label.
 pub fn view_of(config: &RepoConfig) -> Result<View, Error> {
-    let value = config.value();
-    let (paths, shared) = layout(value);
-    let block = value.get("tracker").and_then(|t| t.get("components"));
-    let label = match block.and_then(|b| b.get("source")).and_then(Value::as_str) {
-        None | Some("field") => FIELD_COMPONENT_LABEL.to_owned(),
-        Some("labels") => block
-            .and_then(|b| b.get("label"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        Some(_) => {
-            return Err(Error::Config(Unusable::new(
-                "config: tracker.components.source must be labels or field",
-            )));
-        }
-    };
-    component_pattern(&label, &paths)?;
+    let (paths, shared) = layout(config.value());
+    let labels = config
+        .component_labels()
+        .and_then(|labels| labels.checked(paths.keys()))
+        .map_err(Error::Components)?;
+    guard(&labels, &paths)?;
     Ok(View {
         paths,
         shared,
-        label,
+        labels,
     })
 }
 
-/// `label` split at its one `{name}`; an error unless it holds `{name}` exactly once with some
-/// text around it, since a bare `{name}` would match every label, and unless the labels it
-/// builds, for any name and for each component in `paths`, are neither band labels nor other
-/// `msw-<family>:<value>` labels, which the rule never reads as component labels.
-fn component_pattern<'l>(
-    label: &'l str,
-    paths: &BTreeMap<String, Vec<String>>,
-) -> Result<LabelPattern<'l>, Error> {
+/// An error unless the label of each component in `paths` is neither a band label nor another
+/// `msw-<family>:<value>` label, which the rule never reads as component labels. Whether
+/// `labels` suit the components ([`ComponentLabels::checked`]) is not checked here: a [`View`]'s
+/// labels were checked when [`view_of`] built it.
+fn guard(labels: &ComponentLabels, paths: &BTreeMap<String, Vec<String>>) -> Result<(), Error> {
     let verdict = verdict_pattern()?;
-    let own = |built: &str| verdict.option_of(built).is_some() || is_family(built);
-    let pattern = LabelPattern::with_placeholder(label, COMPONENT_PLACEHOLDER)
-        .filter(|pattern| !(pattern.prefix().is_empty() && pattern.suffix().is_empty()))
-        .filter(|pattern| !own(&pattern.label("x")))
-        .ok_or_else(|| Error::Pattern {
-            pattern: label.to_owned(),
-        })?;
     for component in paths.keys() {
-        let built = pattern.label(component);
-        if own(&built) {
+        let built = labels.label(component);
+        if verdict.option_of(&built).is_some() || is_family(&built) {
             return Err(Error::ComponentLabel {
                 component: component.clone(),
                 label: built,
             });
         }
     }
-    Ok(pattern)
+    Ok(())
 }
 
 /// [`VERDICT_LABEL`] split at its one [`VERDICT_PLACEHOLDER`].
 fn verdict_pattern() -> Result<LabelPattern<'static>, Error> {
     LabelPattern::with_placeholder(VERDICT_LABEL, VERDICT_PLACEHOLDER).ok_or_else(|| {
-        Error::Pattern {
-            pattern: VERDICT_LABEL.to_owned(),
-        }
+        Error::Config(Unusable::new(format!(
+            "the band label template {VERDICT_LABEL:?} must hold {VERDICT_PLACEHOLDER} once"
+        )))
     })
 }
 
@@ -280,11 +249,12 @@ struct Wanted {
 ///
 /// - A path that matches `shared` touches no component; any other path touches every component
 ///   whose `paths` it matches. A path in no component is not an error.
-/// - A PR label the component pattern matches is kept when it names a touched component,
-///   ignoring ASCII case, and removed otherwise.
+/// - A PR label that is a declared component's label, ignoring ASCII case, is kept when that
+///   component is touched and removed otherwise. Any other label, such as `bug` under a bare
+///   `{name}` template, is left alone.
 /// - With a band, band labels naming another band are removed; without one, band labels are left
 ///   alone. Band labels and other `msw-<family>:<value>` labels are never read as component
-///   labels, whatever the pattern.
+///   labels, whatever the template.
 /// - Of kept labels that differ only in case, one stays: the name as built when present, else the
 ///   first in byte order.
 /// - A touched component's label and the band label are added unless a kept label names them.
@@ -301,7 +271,7 @@ where
     L: AsRef<str>,
     R: AsRef<str>,
 {
-    let component = component_pattern(&view.label, &view.paths)?;
+    guard(&view.labels, &view.paths)?;
     let verdict = verdict_pattern()?;
 
     let mut touched = BTreeSet::new();
@@ -320,7 +290,7 @@ where
     // The wanted labels, keyed by their ASCII-lowercase names.
     let mut wanted: BTreeMap<String, Wanted> = BTreeMap::new();
     for name in &touched {
-        let name = component.label(name);
+        let name = view.labels.label(name);
         wanted.insert(
             name.to_ascii_lowercase(),
             Wanted {
@@ -348,7 +318,7 @@ where
     let mut kept: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for &label in &present {
         // The band template goes first and mintswarm's own families are never component
-        // labels, so a pattern such as `msw-{name}` cannot reach them.
+        // labels, so a template such as `msw-{name}` cannot reach them.
         let keep = if let Some(value) = verdict.option_of(label) {
             match band {
                 Some(band) => band.eq_ignore_ascii_case(value),
@@ -356,8 +326,8 @@ where
             }
         } else if is_family(label) {
             continue;
-        } else if let Some(name) = component.option_of(label) {
-            touched.iter().any(|t| t.eq_ignore_ascii_case(name))
+        } else if let Some(name) = view.labels.name_of(label, view.paths.keys()) {
+            touched.contains(name.as_str())
         } else {
             continue;
         };

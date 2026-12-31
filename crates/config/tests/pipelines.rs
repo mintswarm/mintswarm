@@ -1701,19 +1701,21 @@ fn the_label_added_is_the_agents_components_label() {
         config["components"].get("agents").is_some(),
         "`agents` is a component"
     );
-    let label = config["tracker"]["components"]["label"]
-        .as_str()
-        .expect("the config writes tracker.components.label")
-        .replace("{name}", "agents");
     let program = compile_worked_example(DEFINITIONS);
     for (pipeline, implement, _) in LANDINGS {
         let at = format!("{pipeline}/{implement}/write_code/add_label");
-        let labels: Vec<Value> = program.calls[&path(&at)]
-            .occurrences
+        let occurrences = &program.calls[&path(&at)].occurrences;
+        let components: Vec<Value> = occurrences
             .iter()
-            .map(|o| serde_json::to_value(&o.site.params[&name("label")]).unwrap())
+            .map(|o| serde_json::to_value(&o.site.params[&name("component")]).unwrap())
             .collect();
-        assert_eq!(labels, [label.as_str()], "{at}");
+        assert_eq!(components, ["agents"], "{at}");
+        assert!(
+            occurrences
+                .iter()
+                .all(|o| !o.site.params.contains_key(&name("label"))),
+            "{at} names the component, not its label"
+        );
     }
 }
 
@@ -1812,8 +1814,8 @@ fn the_worked_example_compiles() {
     assert_eq!(
         (program.canonical_bytes().len(), program.sha256()),
         (
-            359_144,
-            "01ff3bfd0dc4830b60abb603d4bcf103b36027e7c6f57454d8001ba1dab00907".to_owned()
+            358_970,
+            "6cd5f7ae9270f76f08cc4583b0a4eb34f6da5e56a6bf8e0e2abd25cf096414e0".to_owned()
         ),
         "the worked example compiles to the same bytes"
     );

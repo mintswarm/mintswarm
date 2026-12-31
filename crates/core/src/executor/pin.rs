@@ -42,7 +42,7 @@ use mintswarm_proto::job::queue::{AttemptFailure, Job, JobScope};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::{Value, json};
 
-use super::{Done, HandlerFuture, PlaneJobHandler};
+use super::{Done, HandlerFailure, HandlerFuture, PlaneJobHandler};
 use crate::blob::BlobStore;
 use crate::job_log::{JobEvents, NewEvent, PgJobLog, PgJobLogError, Source};
 use crate::pins::{DroppedGrant, PgPins, PinError, PinHost, Pinned, pin_item};
@@ -374,7 +374,7 @@ pub fn failure(error: &PinError) -> AttemptFailure {
 impl<H: PinHost + 'static, B: BlobStore + 'static> PlaneJobHandler for PinHandler<H, B> {
     fn run(&self, job: Job) -> HandlerFuture {
         let handler = self.clone();
-        Box::pin(async move { handler.pin(&job).await })
+        Box::pin(async move { handler.pin(&job).await.map_err(HandlerFailure::from) })
     }
 
     fn reopen_exhausted(&self) -> Option<Duration> {

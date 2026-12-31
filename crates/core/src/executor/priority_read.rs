@@ -538,7 +538,7 @@ where
         };
         Box::pin(async move {
             let Some(project) = project else {
-                return Err(AttemptFailure::failed());
+                return Err(AttemptFailure::failed().into());
             };
             let previous = carried(&job.payload);
             let marks = marked_issues(&job.payload);
@@ -568,6 +568,7 @@ where
                     }),
                     ..Successors::default()
                 },
+                facts: Vec::new(),
             })
         })
     }

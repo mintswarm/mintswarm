@@ -70,8 +70,28 @@
 //! that record, and [`list_facts_page`] builds a page of rows in the order given, with its `next`
 //! cursor, so the plane passes bytes and never names an OTLP type. [`export_of`] gives back the
 //! request a record holds.
+//!
+//! # The metrics
+//!
+//! A runner's `Telemetry` carries one metrics export request, which the plane's telemetry sink
+//! keeps as its protobuf bytes. [`metrics_sample`] gives those bytes with the request's latest
+//! data-point time, as a plain [`MetricsSample`], so the plane stores a sample without naming an
+//! OTLP type, and [`metrics_from_bytes`] reads the bytes back to the same request.
+//!
+//! # The totals snapshot
+//!
+//! `mintswarm.facts.v1`'s `GetTotals` answers the totals snapshot, which [`totals_snapshot`]
+//! builds from plain values: each live plane instance as a [`TotalsInstance`], its series as
+//! [`TotalsSeries`] of a [`TotalsValue`], and the stored runner samples as their protobuf bytes.
+//! It gives one `ResourceMetrics` per instance, with `service.name` and `service.instance.id`
+//! and one scope with no name or version, its counters as monotonic cumulative `Sum`s and its
+//! histograms as cumulative `Histogram`s with their explicit bounds, every point starting at the
+//! instance's start and timed at its last flush. The `resource_metrics` of each sample follow,
+//! decoded and kept as they are. Everything is in the order given, so the same input gives the
+//! same bytes.
 
 use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mintswarm_domain::facts::{Fact, Signal};
 use prost::Message as _;
@@ -79,11 +99,16 @@ use sha2::{Digest as _, Sha256};
 
 use crate::facts::v1::{FactRecord, ListFactsResponse, fact_record};
 use crate::opentelemetry::proto::collector::logs::v1::ExportLogsServiceRequest;
+use crate::opentelemetry::proto::collector::metrics::v1::ExportMetricsServiceRequest;
 use crate::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
+use crate::opentelemetry::proto::metrics::v1::metric::Data;
 
 mod fact;
 pub mod journal;
 pub mod json;
+mod totals;
+
+pub use totals::{TotalsInstance, TotalsSeries, TotalsValue, totals_snapshot};
 
 /// One OTLP export request: spans or log records.
 #[derive(Clone, Debug, PartialEq)]
@@ -260,4 +285,63 @@ pub fn encode_line(fact: &Fact, origin: &Origin) -> Result<String, Error> {
 /// The fact a journal line holds.
 pub fn decode_line(line: &str) -> Result<Fact, Error> {
     decode(&json::from_json(line)?)
+}
+
+/// A metrics export request as the plane stores it: its protobuf bytes and its latest data-point
+/// time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetricsSample {
+    /// The protobuf encoding of the request.
+    pub bytes: Vec<u8>,
+    /// The greatest `time_unix_nano` of the request's data points; `None` when it has no point
+    /// with a time set.
+    pub latest_point: Option<SystemTime>,
+}
+
+/// The [`MetricsSample`] of `request`: its protobuf bytes, and the greatest `time_unix_nano`
+/// over every data point of every gauge, sum, histogram, exponential histogram and summary under
+/// every resource and scope, a time of 0 read as unset.
+pub fn metrics_sample(request: &ExportMetricsServiceRequest) -> MetricsSample {
+    let latest = request
+        .resource_metrics
+        .iter()
+        .flat_map(|resource| &resource.scope_metrics)
+        .flat_map(|scope| &scope.metrics)
+        .filter_map(|metric| metric.data.as_ref())
+        .flat_map(point_times)
+        .filter(|time| *time != 0)
+        .max();
+    MetricsSample {
+        bytes: request.encode_to_vec(),
+        latest_point: latest.map(|nanos| UNIX_EPOCH + Duration::from_nanos(nanos)),
+    }
+}
+
+/// The `time_unix_nano` of each data point of `data`.
+fn point_times(data: &Data) -> Vec<u64> {
+    match data {
+        Data::Gauge(gauge) => gauge.data_points.iter().map(|p| p.time_unix_nano).collect(),
+        Data::Sum(sum) => sum.data_points.iter().map(|p| p.time_unix_nano).collect(),
+        Data::Histogram(histogram) => histogram
+            .data_points
+            .iter()
+            .map(|p| p.time_unix_nano)
+            .collect(),
+        Data::ExponentialHistogram(histogram) => histogram
+            .data_points
+            .iter()
+            .map(|p| p.time_unix_nano)
+            .collect(),
+        Data::Summary(summary) => summary
+            .data_points
+            .iter()
+            .map(|p| p.time_unix_nano)
+            .collect(),
+    }
+}
+
+/// The metrics export request whose protobuf encoding is `bytes`; [`Error::Protobuf`] when they
+/// are not one.
+pub fn metrics_from_bytes(bytes: &[u8]) -> Result<ExportMetricsServiceRequest, Error> {
+    ExportMetricsServiceRequest::decode(bytes).map_err(|error| Error::Protobuf(error.to_string()))
 }

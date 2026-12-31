@@ -5009,3 +5009,103 @@ terms:
     kind: "project"
     see: ["plane administration action", "admin window", "accepted state", "bootstrap fallback"]
     refs: ["docs/architecture/authentication.md"]
+
+  - term: "running totals"
+    aliases: ["totals"]
+    definition: >-
+      The plane's cumulative counters and fixed-bucket histograms. Each plane instance keeps its
+      own in memory under its service.instance.id and start time and flushes them to a shared
+      Postgres table, from which every live instance's series is read back. A series that goes
+      unflushed for longer than the expiry is dropped.
+    kind: "project"
+    see: ["operational fact", "plane time"]
+    not: ["facts table"]
+    refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2502"]
+
+  - term: "totals snapshot"
+    definition: >-
+      FactsService.GetTotals' answer: one OTLP ExportMetricsServiceRequest holding one
+      ResourceMetrics per live plane instance and, passed through unchanged, the resources of
+      every runner sample the telemetry sink holds, the same whichever plane instance serves it.
+    kind: "project"
+    see: ["running totals", "fact feed", "telemetry sink"]
+    refs: ["docs/architecture/control-api.md#facts", "docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2502"]
+
+  - term: "branch rules"
+    definition: >-
+      The rules GitHub applies to one branch, gathered from every active ruleset whose
+      conditions cover it, the organisation's rulesets included, as GitHub's rules-for-a-branch
+      endpoint lists them; classic branch protection is not among them.
+    kind: "domain"
+    see: ["ruleset"]
+    refs: ["https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch"]
+    symbols: ["BranchRule"]
+
+  - term: "stated branch rules"
+    definition: >-
+      Whether a branch requires Code Owners review and whether it dismisses stale approvals, as
+      the host operator stated them at mintswarm-server setup ownership because the plane could
+      not read them from the branch's rules; kept under installation.ownership.stated and shown
+      as stated, not read.
+    kind: "project"
+    see: ["branch rules", "ownership policy"]
+    refs: ["crates/config/src/installation.rs"]
+    symbols: ["StatedRules"]
+
+  - term: "telemetry sink"
+    definition: >-
+      The plane's Postgres store of the Telemetry exports runners send. It keeps each runner's
+      samples from the last 15 minutes and always its latest one, until the runner has sent
+      nothing for the expiry, and every plane instance reads every runner's samples.
+    kind: "project"
+    see: ["control plane", "runner"]
+    not: ["facts table"]
+    refs: ["docs/architecture/runner-protocol.md", "docs/architecture/metrics.md"]
+
+  - term: "state cause"
+    definition: >-
+      The optional value of a state_changed fact, mintswarm.state.cause, that says what caused
+      the transition: a webhook delivery, the sweep, an approval or the session.
+    kind: "project"
+    see: ["fact", "sweep", "catalogue version"]
+    refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2501"]
+    symbols: ["StateCause"]
+
+  - term: "plane fact"
+    definition: >-
+      A fact the control plane writes about its own act on a work item, with live provenance and
+      source plane, appended in the completion or failure of the plane job that took the act, or
+      by a one-shot plane tool after its tracker writes.
+    kind: "project"
+    see: ["fact", "operational fact", "facts table", "locked transaction"]
+    refs: ["docs/architecture/metrics.md", "docs/architecture/job-log.md#sequencing"]
+    symbols: ["plane_fact", "plane_item", "plane_provenance"]
+
+  - term: "plane executor"
+    definition: >-
+      The part of each control-plane instance that takes the plane's jobs from the job queue,
+      runs each under its kind's handler outside the queue's lock, renews their leases, and
+      completes or fails them under the kind's retry settings.
+    kind: "project"
+    see: ["executor", "job queue", "lease"]
+    refs: ["crates/core/src/executor.rs"]
+    symbols: ["PlaneExecutor"]
+
+  - term: "request observer"
+    definition: >-
+      The hook crates/github calls once per GitHub request attempt, from the retry layer and
+      from the status-page read, with the request's operation class, outcome and elapsed time,
+      and on a rate-limited outcome the limit's resource.
+    kind: "project"
+    see: ["running totals"]
+    refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2602"]
+
+  - term: "item-less scope"
+    definition: >-
+      The task-local mark the control plane sets around the run of an item-less plane job (one
+      not scoped to a work item that the executor names no fact item for), the project probe and
+      the trust loop, holding the counting source. Inside it the request observer counts a
+      rate-limited GitHub request in the running totals; outside it, it counts none.
+    kind: "project"
+    see: ["request observer", "running totals", "operational fact"]
+    refs: ["docs/architecture/metrics.md#totals", "https://github.com/mintswarm/mintswarm/issues/2603"]

@@ -18,12 +18,14 @@ use mintswarm_config::{
 };
 use mintswarm_core::approvals::trigger::{ApprovalCause, Sender, reduce as approvals_reduce};
 use mintswarm_core::blob::{BlobStore, MemoryBlobs};
+use mintswarm_core::facts::plane::plane_origin;
 use mintswarm_core::item_dag::trigger::{PickUp, Target, reduce};
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::StateSync;
 use mintswarm_core::state_sync::queue::{
-    Entry, Evaluated, Evaluator, SETTLE, SettleNeed, completion, evaluate_key, settle_marker,
+    Entry, Evaluated, Evaluator, FactWriter, SETTLE, SettleNeed, completion, evaluate_key,
+    settle_marker,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::testing::handles::{tracker_key, tracking_handles};
@@ -36,9 +38,14 @@ use mintswarm_core::watch::{
     WEBHOOK_KIND, WatchLog, appender, normalise, untrusted,
 };
 use mintswarm_domain::artefact::ArtefactKind;
+use mintswarm_domain::component_label::ComponentLabels;
+use mintswarm_domain::facts::Fact;
+use mintswarm_domain::facts::catalogue::StateCause;
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
+use mintswarm_domain::hosting::Host;
 use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
-use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+use mintswarm_domain::ids::{IssueNumber, MappingName, PrNumber, ProjectId, RevId, TrackerKey};
+use mintswarm_domain::project::{Tracker, TrackerRole};
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CheckRun, CheckSuite,
@@ -51,6 +58,7 @@ use mintswarm_domain::tracker::{
 use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::CheckRunState;
 use mintswarm_proto::job::queue::Carry;
+use mintswarm_proto::otlp::{self, Export};
 use mintswarm_proto::watch::v1::{
     Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, WatchFilter,
     watch_event,
@@ -714,6 +722,126 @@ fn a_cause_arriving_during_the_attempt_survives_the_carry() {
     );
 }
 
+/// A triggered entry with no blocker change, given by the deliveries `ids`.
+fn delivered_by(ids: &[&str]) -> Entry {
+    let mut entry = Entry::triggered(Vec::new());
+    entry.deliveries = ids.iter().map(|id| (*id).to_owned()).collect();
+    entry
+}
+
+/// The delivery ids `payload` decodes to, sorted.
+fn ids_of(payload: &Value) -> Vec<String> {
+    let mut ids = Entry::from_payload(payload, now()).entry.deliveries;
+    ids.sort();
+    ids
+}
+
+#[test]
+fn the_delivery_ids_round_trip_one_key_each() {
+    let one = delivered_by(&["d-1"]).to_payload("h");
+    assert_eq!(one["delivery:d-1"], json!({ "id": "h" }));
+    assert_eq!(
+        Entry::from_payload(&one, now()).entry,
+        delivered_by(&["d-1"])
+    );
+    let two = delivered_by(&["d-1", "d-2"]).to_payload("h");
+    assert!(two.get("delivery:d-1").is_some() && two.get("delivery:d-2").is_some());
+    assert_eq!(ids_of(&two), ["d-1", "d-2"]);
+    assert!(
+        Entry::none()
+            .to_payload("h")
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_merge_unions_the_delivery_ids_and_keeps_a_repeated_one_once() {
+    let mut merged = delivered_by(&["d-1"]);
+    merged.merge(delivered_by(&["d-2"]));
+    assert_eq!(merged.deliveries, ["d-1", "d-2"]);
+    merged.merge(delivered_by(&["d-1"]));
+    assert_eq!(merged.deliveries, ["d-1", "d-2"]);
+    let mut swept = Entry::swept();
+    swept.merge(Entry::none());
+    assert!(swept.deliveries.is_empty());
+}
+
+#[test]
+fn the_shallow_merge_of_two_deliveries_payloads_decodes_as_two_ids() {
+    let merged = shallow(
+        &delivered_by(&["d-1"]).to_payload("a"),
+        &delivered_by(&["d-2"]).to_payload("b"),
+    );
+    assert_eq!(ids_of(&merged), ["d-1", "d-2"]);
+    // A redelivery of the same id adds no second key.
+    let again = shallow(
+        &delivered_by(&["d-1"]).to_payload("a"),
+        &delivered_by(&["d-1"]).to_payload("b"),
+    );
+    assert_eq!(ids_of(&again), ["d-1"]);
+}
+
+#[test]
+fn the_carry_drops_the_delivery_ids_the_attempt_took() {
+    let taken = delivered_by(&["d-1"]).to_payload("a");
+    let current = shallow(&taken, &delivered_by(&["d-2"]).to_payload("b"));
+    let carried = Carry {
+        taken,
+        base: Value::Object(Map::new()),
+    }
+    .payload(&current);
+    assert_eq!(ids_of(&carried), ["d-2"]);
+}
+
+/// `delivery` with its X-GitHub-Delivery id set to `id`.
+fn with_id(mut delivery: Normalised, id: &str) -> Normalised {
+    if let Some(watch_event::Body::GithubWebhook(webhook)) = delivery.event.body.as_mut() {
+        webhook.delivery = id.to_owned();
+    }
+    delivery
+}
+
+#[test]
+fn the_hand_off_puts_the_delivery_id_on_state_sync_entries_only() {
+    let on = hand_off(&labels_source()).with_approvals();
+    let closed = with_id(
+        Normalised {
+            event: issues_event("closed", 7),
+            payload: b"{}".to_vec(),
+        },
+        "d-1",
+    );
+    let entries = entries_of(on.reduce(&closed));
+    assert!(!entries.is_empty());
+    for (_, entry) in &entries {
+        assert_eq!(entry.deliveries, ["d-1"], "{entry:?}");
+    }
+    // A comment gives an approvals entry only, which carries no id.
+    let comment = with_id(
+        Normalised {
+            event: comment_event(7),
+            payload: b"{}".to_vec(),
+        },
+        "d-2",
+    );
+    let entries = entries_of(on.reduce(&comment));
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].1.cause.is_none());
+    assert!(entries[0].1.deliveries.is_empty());
+    // A delivery without an id gives no id.
+    let unnamed = Normalised {
+        event: issues_event("closed", 7),
+        payload: b"{}".to_vec(),
+    };
+    assert!(
+        entries_of(on.reduce(&unnamed))
+            .iter()
+            .all(|(_, entry)| entry.deliveries.is_empty())
+    );
+}
+
 #[test]
 fn the_evaluate_key_names_the_project_and_number() {
     assert_eq!(
@@ -858,6 +986,7 @@ async fn two_deliveries_for_one_issue_make_one_evaluation() {
                 fan_out_failed: false,
                 children: false,
             }),
+            facts: Vec::new(),
         }
     );
 }
@@ -2861,4 +2990,156 @@ async fn a_wait_before_the_landing_check_is_set_back_is_a_line_of_its_own() {
     assert_eq!(lines[0]["head"], head.0.as_str());
     assert_eq!(lines[0]["wait_secs"], 600);
     assert_eq!(lines[1]["landing_check"], "restored", "{lines:?}");
+}
+
+/// The fact writer of [`REPO`]'s tracker, reading `component:<name>` labels of `core` and `docs`.
+fn fact_writer() -> FactWriter {
+    FactWriter {
+        origin: plane_origin("0190a9b8-0000-7000-8000-000000000001", "plane-host"),
+        tracker: Tracker {
+            tracker_key: TrackerKey::new("main").unwrap(),
+            kind: Host::Github,
+            locator: REPO.to_owned(),
+            field_account: None,
+            installation_id: None,
+            role: TrackerRole::Tracking,
+            mapping: MappingName::new("default").unwrap(),
+            target: None,
+        },
+        components: Some(
+            ComponentLabels::from_block(Some(
+                &json!({ "source": "labels", "label": "component:{name}" }),
+            ))
+            .unwrap(),
+        ),
+        component_names: ["core", "docs"].map(str::to_owned).into_iter().collect(),
+    }
+}
+
+/// [`rig`] whose evaluator writes facts with [`fact_writer`].
+fn fact_rig(fake: FakeTracker) -> Rig<FakeTracker> {
+    let Rig {
+        fake,
+        blobs,
+        evaluator,
+        lines,
+    } = rig(fake);
+    Rig {
+        fake,
+        blobs,
+        evaluator: evaluator.with_facts(fact_writer()),
+        lines,
+    }
+}
+
+/// The `state_changed` attributes `export` decodes to, with its item's number and components.
+fn state_changed_in(
+    export: &Export,
+) -> (
+    u64,
+    Vec<String>,
+    mintswarm_domain::facts::kinds::StateChanged,
+) {
+    match otlp::decode(export).expect("the fact decodes") {
+        Fact::StateChanged(fact) => (
+            fact.item.key().number(),
+            fact.item.components().to_vec(),
+            fact.attributes,
+        ),
+        other => panic!("not a state_changed: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_write_gives_a_state_changed_of_cause_sweep() {
+    let fake = tracker();
+    seed(&fake, 7, true, BLOCKED, &[]);
+    let mut issue = fake.read_issue(IssueNumber(7), None).await.unwrap().issue;
+    issue.labels.push("component:docs".to_owned());
+    issue.labels.push("component:other".to_owned());
+    fake.add_issue(issue);
+    let rig = fact_rig(fake);
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(7), &Entry::of(Cause::Sweep))
+        .await
+        .unwrap();
+    assert_eq!(evaluated.facts.len(), 1);
+    let (number, components, state) = state_changed_in(&evaluated.facts[0]);
+    assert_eq!(number, 7);
+    assert_eq!(components, ["docs"]);
+    assert_eq!((state.from.as_str(), state.to.as_str()), (BLOCKED, QUEUED));
+    assert_eq!(state.cause, Some(StateCause::Sweep));
+    assert_eq!(state.delivery, None);
+    assert_eq!(rig.lines()[0]["fact"], "built");
+}
+
+#[tokio::test]
+async fn one_delivery_gives_its_id_and_two_give_none() {
+    for (ids, expected) in [
+        (vec!["d-1"], Some("d-1".to_owned())),
+        (vec!["d-1", "d-2"], None),
+        (vec![], None),
+    ] {
+        let fake = tracker();
+        seed(&fake, 7, true, BLOCKED, &[]);
+        let rig = fact_rig(fake);
+        let evaluated = rig
+            .evaluator
+            .run(IssueNumber(7), &delivered_by(&ids))
+            .await
+            .unwrap();
+        assert_eq!(evaluated.facts.len(), 1, "{ids:?}");
+        let (_, _, state) = state_changed_in(&evaluated.facts[0]);
+        assert_eq!(state.cause, Some(StateCause::Delivery), "{ids:?}");
+        assert_eq!(state.delivery, expected, "{ids:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_value_written_gives_no_fact() {
+    let fake = tracker();
+    seed(&fake, 7, true, QUEUED, &[]);
+    let rig = fact_rig(fake);
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(7), &delivered_by(&["d-1"]))
+        .await
+        .unwrap();
+    assert!(evaluated.facts.is_empty());
+    assert_eq!(rig.lines()[0]["fact"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_issue_with_no_mapped_kind_writes_and_records_nothing() {
+    let fake = tracker();
+    seed(&fake, 7, true, BLOCKED, &[]);
+    let mut issue = fake.read_issue(IssueNumber(7), None).await.unwrap().issue;
+    issue.issue_type = None;
+    fake.add_issue(issue);
+    let rig = fact_rig(fake);
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(7), &Entry::of(Cause::Sweep))
+        .await
+        .unwrap();
+    assert!(evaluated.facts.is_empty());
+    let line = &rig.lines()[0];
+    assert_eq!(line["outcome"], "written");
+    assert_eq!(line["fact"], "unrecorded");
+    assert!(line["fact_error"].is_string());
+}
+
+#[tokio::test]
+async fn without_a_fact_writer_the_line_says_off() {
+    let fake = tracker();
+    seed(&fake, 7, true, BLOCKED, &[]);
+    let rig = rig(fake);
+    let evaluated = rig
+        .evaluator
+        .run(IssueNumber(7), &Entry::of(Cause::Sweep))
+        .await
+        .unwrap();
+    assert!(evaluated.facts.is_empty());
+    assert_eq!(rig.lines()[0]["fact"], "off");
 }

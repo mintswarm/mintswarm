@@ -10,9 +10,31 @@
 //!   `not_before` that passes, so after such a take the loop asks the queue when its next job
 //!   is due ([`PgJobQueue::next_plane_due`]) and waits no longer than that.
 //! - **Handlers.** Each taken job runs in its own task under its kind's [`PlaneJobHandler`].
-//!   [`Done`] completes the job with its successors; an [`AttemptFailure`] or a panic fails it
+//!   [`Done`] completes the job with its successors; a [`HandlerFailure`] or a panic fails it
 //!   under the kind's [`Retries`], waiting at least the failure's host wait before a retry; a
 //!   [`Fenced::Stale`] answer means another holder owns the job, and is reported and dropped.
+//!   A job's facts, the facts of the act it took, go with its completion or failure:
+//!   [`PgJobQueue::complete_with_facts`] and [`PgJobQueue::fail_with_facts`] append them in the
+//!   queue's locked transaction, so they are stored exactly when that end commits. The records
+//!   the append refuses are reported as [`ExecutorReport::FactsRefused`], and the end commits
+//!   all the same.
+//! - **Failure facts.** An executor started with [`PlaneExecutor::start_with_facts`] adds its own
+//!   facts to the failure of a job whose handler names an issue
+//!   ([`PlaneJobHandler::fact_issue`]): an `error`, a `retry` when the queue retries it, and a
+//!   `rate_limited` for a throttled failure with the host's wait ([`facts`]). It names the
+//!   issue's item once, before the handler runs, outside the lock; a look-up that fails names
+//!   none and never fails the job. It builds the facts in the failing's locked transaction from
+//!   the queue's decision, the failed attempt's number and the transaction's plane clock. A
+//!   plane-wide job, one with no number, a pull request's job and an issue whose item is not
+//!   found write none.
+//! - **Item-less counts.** Such an executor counts instead each job it names no item for and
+//!   that is not scoped to a work item, under its kind ([`totals::OperationalSource`]), in
+//!   [`totals::OPERATIONAL`]: a `dispatch` before its handler runs, and, when the queue accepts
+//!   its failing, an `error` under the outcome's class and a `retry` too when the queue retries
+//!   it. A stale or failed failing counts nothing. The handler runs inside the item-less scope
+//!   ([`totals::itemless`]), so a rate-limited request it makes is counted as well. A job whose
+//!   item is named, or that is scoped to a work item, is never counted: each failure is a fact or
+//!   a count, never both.
 //! - **Renewer.** Every [`Timings::renew`] it renews every running lease without the lock. A
 //!   revoked fence aborts its handler at once. A renewal that has not answered within
 //!   [`Timings::renew`] is given up and counts as failed, so a hanging call never holds up the
@@ -60,6 +82,9 @@
 pub mod effect;
 #[cfg(all(test, feature = "pg-tests"))]
 mod effect_test;
+pub mod facts;
+#[cfg(test)]
+mod facts_test;
 pub mod github_status;
 #[cfg(all(test, feature = "pg-tests"))]
 mod grace_test;
@@ -79,14 +104,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mintswarm_domain::ids::Fence;
-use mintswarm_domain::ids::JobId;
+use mintswarm_domain::ids::{IssueNumber, JobId};
 use mintswarm_domain::queue::{Retries, RetryDecision};
 use mintswarm_proto::job::kind::Kind;
 use mintswarm_proto::job::queue::{
-    AttemptFailure, Expiry, Fenced, Holder, Job, JobQueue, LoggedOutcome, NewJob, NewJobScope,
-    RetrySettings, Successors, TakeFilter,
+    AttemptFailure, Expiry, Fenced, Holder, Job, JobQueue, JobScope, LoggedOutcome, NewJob,
+    NewJobScope, RetrySettings, Successors, TakeFilter,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
+use mintswarm_proto::otlp::Export;
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -96,9 +122,12 @@ use tokio_postgres::Config;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
-use crate::queue::{PgJobQueue, PgJobQueueError};
+use crate::facts::{FactsAppended, Refusal};
+use crate::queue::{FailedAttempt, PgJobQueue, PgJobQueueError};
+use crate::totals::{self, OperationalClass, OperationalSource};
 use crate::tracker::handles::TrackingError;
 
+use self::facts::{FailureFacts, failure_facts};
 use self::prune::PRUNE_INTERVAL;
 
 /// The coalesce key of the one `prune_attempts` job.
@@ -177,18 +206,49 @@ impl RepeatingJob {
     }
 }
 
-/// How a handled job ended well: the usage to log and what [`JobQueue::complete`] writes.
+/// How a handled job ended well: the usage to log, what [`JobQueue::complete`] writes, and the
+/// facts of the act the job took.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Done {
     /// The usage report the attempt log keeps.
     pub usage: Value,
     /// The successors, and the delay before the job runs again, if it plans itself again.
     pub successors: Successors,
+    /// The facts of the job's act, appended in its completion's locked transaction; none sends
+    /// no facts statement.
+    pub facts: Vec<Export>,
 }
 
-/// The future a [`PlaneJobHandler`] returns: [`Done`], or how the job fails: its outcome and,
-/// when the host asked for one, the wait before its next attempt.
-pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Done, AttemptFailure>> + Send>>;
+/// How a handled job failed: its [`AttemptFailure`], and the facts of what the attempt did,
+/// appended in its failing's locked transaction. A handler's `?` makes one from an
+/// [`AttemptFailure`], with no facts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandlerFailure {
+    /// The outcome and, when the host asked for one, the wait before the next attempt.
+    pub failure: AttemptFailure,
+    /// The facts of the failed attempt's act.
+    pub facts: Vec<Export>,
+}
+
+impl HandlerFailure {
+    /// The failure `failure` with the facts `facts`.
+    pub fn with_facts(failure: AttemptFailure, facts: Vec<Export>) -> Self {
+        Self { failure, facts }
+    }
+}
+
+impl From<AttemptFailure> for HandlerFailure {
+    fn from(failure: AttemptFailure) -> Self {
+        Self {
+            failure,
+            facts: Vec::new(),
+        }
+    }
+}
+
+/// The future a [`PlaneJobHandler`] returns: [`Done`], or how the job fails, as a
+/// [`HandlerFailure`].
+pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Done, HandlerFailure>> + Send>>;
 
 /// How an attempt whose handler could not resolve its write handle fails: a
 /// [`TrackingError::Refused`] source write is refused under the never-retry class, logged once
@@ -214,6 +274,14 @@ pub trait PlaneJobHandler: Send + Sync {
     /// to leave it exhausted for its escalation. `None` by default.
     fn reopen_exhausted(&self) -> Option<Duration> {
         None
+    }
+
+    /// The issue a failed `job` of this kind writes the executor's failure facts about, or
+    /// `None` for none: the number of a service job of one issue by default
+    /// ([`crate::facts::plane::job_issue`]). A handler whose number is a pull request's gives
+    /// `None`.
+    fn fact_issue(&self, job: &Job) -> Option<IssueNumber> {
+        crate::facts::plane::job_issue(job)
     }
 }
 
@@ -344,6 +412,14 @@ pub enum ExecutorReport<'a> {
     Exhausted(&'a JobId),
     /// A lease grace succeeded, and moved the expiries of this many leases.
     Graced(u64),
+    /// A job's completion or failure committed, and its facts append refused these records,
+    /// whose facts did not decode.
+    FactsRefused {
+        /// The job.
+        job: &'a JobId,
+        /// The records refused.
+        refused: &'a [Refusal],
+    },
 }
 
 /// How the executor reports.
@@ -380,6 +456,8 @@ struct Shared {
     /// Asks the re-open task to re-open the exhausted repeating jobs and the exhausted jobs of
     /// the re-opened kinds. A request made while the task is busy is kept, so none is lost.
     reopen_repeating: Notify,
+    /// What the executor writes its failure facts with; `None` writes none.
+    facts: Option<FailureFacts>,
 }
 
 /// A running executor. Dropping it aborts every task it started, handlers included.
@@ -412,6 +490,54 @@ impl PlaneExecutor {
         timings: Timings,
         report: impl Fn(&ExecutorReport<'_>) + Send + Sync + 'static,
     ) -> Self {
+        Self::launch(
+            queue, listen, handlers, repeating, retries, timings, report, None,
+        )
+    }
+
+    /// [`PlaneExecutor::start`], writing the executor's own failure facts with `facts` on each
+    /// failed attempt of a job whose handler names an issue ([`facts`](self::facts)).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "start's arguments and the failure facts' writer, each given"
+    )]
+    pub fn start_with_facts(
+        queue: PgJobQueue,
+        listen: Config,
+        handlers: Handlers,
+        repeating: Vec<RepeatingJob>,
+        retries: RetrySettings,
+        timings: Timings,
+        report: impl Fn(&ExecutorReport<'_>) + Send + Sync + 'static,
+        facts: FailureFacts,
+    ) -> Self {
+        Self::launch(
+            queue,
+            listen,
+            handlers,
+            repeating,
+            retries,
+            timings,
+            report,
+            Some(facts),
+        )
+    }
+
+    /// Starts the executor of [`PlaneExecutor::start`], with failure facts when `facts` is set.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "start's arguments and the optional failure facts' writer, each given"
+    )]
+    fn launch(
+        queue: PgJobQueue,
+        listen: Config,
+        handlers: Handlers,
+        repeating: Vec<RepeatingJob>,
+        retries: RetrySettings,
+        timings: Timings,
+        report: impl Fn(&ExecutorReport<'_>) + Send + Sync + 'static,
+        facts: Option<FailureFacts>,
+    ) -> Self {
         let holder = Holder::Plane(Uuid::now_v7().to_string());
         let reopened = handlers
             .iter()
@@ -428,6 +554,7 @@ impl PlaneExecutor {
             repeating,
             reopened,
             reopen_repeating: Notify::new(),
+            facts,
         });
         let notify = Arc::new(Notify::new());
         let mut tasks = JoinSet::new();
@@ -689,12 +816,39 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
     };
     let id = job.id.clone();
     let kind = job.kind;
-    let mut handle = AbortOnDrop(tokio::spawn(handler.run(job)));
+    // The item is named once, before the run and outside the queue's lock; a look-up that
+    // fails names none. The same answer decides the failure facts and the item-less counts.
+    let named = match (&shared.facts, handler.fact_issue(&job)) {
+        (Some(writer), Some(issue)) => writer
+            .items
+            .item(&job, issue)
+            .await
+            .map(|item| (&writer.origin, item)),
+        _ => None,
+    };
+    // A job not scoped to a work item whose item is not named is counted instead.
+    let itemless = match &shared.facts {
+        Some(writer) if named.is_none() && !matches!(job.scope, JobScope::Item(_)) => {
+            OperationalSource::of_kind(kind).map(|source| (&writer.counts, source))
+        }
+        _ => None,
+    };
+    if let Some((counts, source)) = itemless {
+        counts.dispatch(source);
+    }
+    let run = handler.run(job);
+    let source = itemless.map(|(_, source)| source);
+    let mut handle = AbortOnDrop(tokio::spawn(async move {
+        match source {
+            Some(source) => totals::itemless(source, run).await,
+            None => run.await,
+        }
+    }));
     let result = match (&mut handle.0).await {
         Ok(result) => result,
         Err(error) if error.is_panic() => {
             (shared.report)(&ExecutorReport::Panicked(&id));
-            Err(AttemptFailure::failed())
+            Err(HandlerFailure::from(AttemptFailure::failed()))
         }
         // Aborted from outside: the lease is no longer ours to end.
         Err(_) => return,
@@ -703,16 +857,17 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
         Ok(done) => {
             match shared
                 .queue
-                .complete(
+                .complete_with_facts(
                     fence,
                     LoggedOutcome::Attempt(AttemptOutcomeKind::Succeeded),
                     done.usage,
                     done.successors,
                     None,
+                    &done.facts,
                 )
                 .await
             {
-                Ok(Fenced::Accepted(_)) => {}
+                Ok(Fenced::Accepted((_, appended))) => report_refused(&shared, &id, &appended),
                 Ok(Fenced::Stale) => (shared.report)(&ExecutorReport::Stale(&id)),
                 Err(error) => (shared.report)(&ExecutorReport::QueueFailed {
                     step: Step::Complete,
@@ -720,7 +875,7 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 }),
             }
         }
-        Err(failure) => {
+        Err(HandlerFailure { failure, facts }) => {
             let retries: Retries = shared.retries.for_kind(kind);
             let outcome = failure.outcome;
             // Only a repeating job or one of a re-opened kind is ever re-opened by the task.
@@ -736,17 +891,32 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 reopen: &shared.reopen_repeating,
                 settled: !repeats,
             };
+            let build = move |attempt: &FailedAttempt| {
+                let mut built = facts;
+                if let Some((origin, item)) = &named {
+                    built.extend(failure_facts(origin, item, &failure, attempt));
+                }
+                built
+            };
             match shared
                 .queue
-                .fail(fence, failure, Value::Null, retries)
+                .fail_with_facts(fence, failure, Value::Null, retries, build)
                 .await
             {
-                Ok(Fenced::Accepted(decision)) => {
+                Ok(Fenced::Accepted((decision, appended))) => {
+                    if let Some((counts, source)) = itemless {
+                        let class = OperationalClass::of_outcome(outcome);
+                        counts.error(source, class);
+                        if let RetryDecision::Retry { .. } = decision {
+                            counts.retry(source, class);
+                        }
+                    }
                     (shared.report)(&ExecutorReport::Failed {
                         job: &id,
                         outcome,
                         decision,
                     });
+                    report_refused(&shared, &id, &appended);
                     if decision != RetryDecision::Escalate {
                         reopening.settled = true;
                     }
@@ -758,6 +928,16 @@ async fn run_job(shared: Arc<Shared>, handler: Arc<dyn PlaneJobHandler>, job: Jo
                 }),
             }
         }
+    }
+}
+
+/// Reports the records the facts append of job `id`'s committed end refused, if any.
+fn report_refused(shared: &Shared, id: &JobId, appended: &FactsAppended) {
+    if !appended.refused.is_empty() {
+        (shared.report)(&ExecutorReport::FactsRefused {
+            job: id,
+            refused: &appended.refused,
+        });
     }
 }
 

@@ -37,7 +37,8 @@
 //!   through the environment closure) with `mintswarm.state.from` the value its check read, or
 //!   `none` when the issue held no single value of `tracker.state.options` (none, several, or
 //!   one that is not among them), `mintswarm.state.to` the
-//!   value, and provenance `live` from `tool`. `state: unchanged` records nothing. A failed read
+//!   value, cause `session` (`mintswarm.state.cause`) with no delivery id, and provenance
+//!   `live` from `tool`. `state: unchanged` records nothing. A failed read
 //!   or append is one `field: wrote <value> but state_changed was not recorded: …` line on
 //!   stderr and exit 1: the write stands.
 //! - **`short-title`** writes only when the issue holds none: a non-blank text in field mode
@@ -72,7 +73,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use mintswarm_config::{RepoConfig, StateSettings, StatusMode, TrackerField, TrackerMapping};
-use mintswarm_domain::facts::catalogue::{Provenance, ProvenanceKind, ProvenanceSource};
+use mintswarm_domain::facts::catalogue::{
+    Provenance, ProvenanceKind, ProvenanceSource, StateCause,
+};
 use mintswarm_domain::facts::{Fact, LogFact, kinds};
 use mintswarm_domain::field::{FieldError, FieldFinding, FieldRead, FieldRef, FieldSource};
 use mintswarm_domain::ids::IssueNumber;
@@ -311,6 +314,8 @@ async fn record_state(
             },
             from: from.unwrap_or_else(|| NO_STATE.to_owned()),
             to: to.to_owned(),
+            cause: Some(StateCause::Session),
+            delivery: None,
         },
     });
     fact::write(&state, &dir, &fact::origin(), SystemTime::now)

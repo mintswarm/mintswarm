@@ -9,10 +9,11 @@
 //! reviews; and, when the plan asks for it, one unlabelled listing of the issues updated in the
 //! last [`RECENT_SECS`], for the state of blockers that are no board items.
 //!
-//! Each refresh also reads the merge row of the repository config, `.mintswarm/config.yaml` at
-//! the head of the default branch, through [`load_admission`]: the repository, that branch and
-//! the file's contents. Its `apps` and `required_checks` are the [`KeeperChecks`] the checks
-//! count skips by.
+//! Each refresh also reads the repository config, `.mintswarm/config.yaml` at the head of the
+//! default branch, through [`load_admission`]: the repository, that branch and the file's
+//! contents. Its merge row's `apps` and `required_checks` are the [`KeeperChecks`] the checks
+//! count skips by, and its component labels and component names the [`ItemComponents`] items'
+//! components are named by ([`RepoSettings`]).
 //!
 //! One [`Reader`] lives as long as the service, so its clients' ETag caches persist.
 
@@ -32,7 +33,7 @@ use mintswarm_github::{
 };
 
 use crate::config::Config;
-use crate::view::Checks;
+use crate::view::{Checks, ItemComponents};
 
 /// The label every work item carries.
 pub const ITEM_LABEL: &str = "mintswarm";
@@ -110,6 +111,15 @@ pub struct KeeperChecks {
     pub apps: Vec<String>,
     /// The required keeper check names.
     pub required: Vec<String>,
+}
+
+/// What the board reads from the repository config.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoSettings {
+    /// The keeper's checks.
+    pub keeper: KeeperChecks,
+    /// How items' components are named.
+    pub components: ItemComponents,
 }
 
 /// What the listings found.
@@ -257,9 +267,9 @@ impl Reader {
             .await?)
     }
 
-    /// The merge row of `.mintswarm/config.yaml` at the head of the repository's default
-    /// branch, as [`KeeperChecks`].
-    pub async fn keeper_checks(&self, token: &Token) -> Result<KeeperChecks, LoadTrustError> {
+    /// The merge row, component labels and component names of `.mintswarm/config.yaml` at the
+    /// head of the repository's default branch, as [`RepoSettings`].
+    pub async fn repo_settings(&self, token: &Token) -> Result<RepoSettings, LoadTrustError> {
         let repo = self.reads.repo_reads(token);
         let branch = repo.default_branch().await.map_err(LoadTrustError::Read)?;
         let settings = load_admission(&repo, &branch).await?;
@@ -267,9 +277,16 @@ impl Reader {
             .actions
             .for_repository(&format!("{}/{}", self.owner, self.repo))
             .get(Action::Merge);
-        Ok(KeeperChecks {
+        let keeper = KeeperChecks {
             apps: merge.apps.clone(),
             required: merge.required_checks.clone(),
+        };
+        Ok(RepoSettings {
+            keeper,
+            components: ItemComponents {
+                labels: settings.components,
+                names: settings.component_names,
+            },
         })
     }
 

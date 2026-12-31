@@ -6,10 +6,11 @@
 //! - **The kind** is [`Kinds::resolve`](mintswarm_domain::tracker::Kinds::resolve) of the issue
 //!   type's name and the label names, under `tracker.kinds` of the config; an issue it maps to no
 //!   kind is an error naming the issue.
-//! - **The components** are, with `tracker.components.source: labels`, the names that the labels
-//!   matching `tracker.components.label` (a pattern holding `{name}` once) put in place of
-//!   `{name}`, kept when `components` defines them, in label order; with any other source, or
-//!   without the block, none.
+//! - **The components** are, with `tracker.components.source: labels`, the components
+//!   `components` defines whose label `tracker.components` builds (their per-name label, else
+//!   the template `label` with the name in place of `{name}`) is one of the labels, ignoring
+//!   ASCII case, in label order; with any other source, without the block, or when it does not
+//!   resolve, none.
 //! - **The creation time** is the reply's `created_at`, `YYYY-MM-DDTHH:MM:SSZ`, in Unix
 //!   nanoseconds.
 //!
@@ -26,7 +27,6 @@ use std::path::Path;
 use mintswarm_config::{IntakeTrust, ProjectConfig, RepoConfig, load_project_config};
 use mintswarm_domain::facts::Item;
 use mintswarm_domain::facts::ids::ItemKey;
-use mintswarm_domain::field::LabelPattern;
 use mintswarm_domain::ids::{IssueNumber, RepoKey};
 use mintswarm_domain::time::parse_utc_seconds;
 use mintswarm_github::{GitHubReads, Token};
@@ -39,9 +39,6 @@ use crate::tool::tracker::runtime;
 
 /// The tracker host of every item these tools key.
 pub const HOST: &str = "github.com";
-
-/// The placeholder `tracker.components.label` holds once.
-pub const NAME_PLACEHOLDER: &str = "{name}";
 
 /// An issue as a fact's item, with its creation time.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,28 +94,12 @@ pub fn resolve(
 
 /// The components `labels` name under `config`'s `tracker.components`.
 pub fn components(config: &RepoConfig, labels: &[String]) -> Vec<String> {
-    let block = config.value().pointer("/tracker/components");
-    let source = block
-        .and_then(|block| block.get("source"))
-        .and_then(Value::as_str);
-    let pattern = block
-        .and_then(|block| block.get("label"))
-        .and_then(Value::as_str)
-        .and_then(|label| LabelPattern::with_placeholder(label, NAME_PLACEHOLDER));
-    let (Some("labels"), Some(pattern)) = (source, pattern) else {
-        return Vec::new();
-    };
-    let defined = config.components();
-    let mut names: Vec<String> = Vec::new();
-    for label in labels {
-        if let Some(name) = pattern.option_of(label)
-            && defined.contains_key(name)
-            && !names.iter().any(|known| known == name)
-        {
-            names.push(name.to_owned());
+    match config.component_labels() {
+        Ok(components) if components.reads_labels() => {
+            components.names_of(labels, config.components().keys())
         }
+        _ => Vec::new(),
     }
-    names
 }
 
 /// The number of issue `number`'s parent, or `None` for a top-level issue.
@@ -174,11 +155,16 @@ pub async fn base_config_async(cwd: &Path, base: &str) -> Result<RepoConfig, Str
         .ok_or_else(|| format!("the project config at {base} has no view of {repo_key}"))
 }
 
-/// The intake trust of the project config at `base`, read as [`base_config`] reads it. A
-/// repository's view does not hold it, since it is the project's.
-pub async fn base_intake_trust(cwd: &Path, base: &str) -> Result<IntakeTrust, String> {
-    let (config, _) = base_project(cwd, base).await?;
-    Ok(config.intake_trust().clone())
+/// The intake trust of the project config at `base`, with the checkout repository's view of it,
+/// both from one read as [`base_config`] reads it. A repository's view does not hold the intake
+/// trust, since it is the project's.
+pub async fn base_intake(cwd: &Path, base: &str) -> Result<(IntakeTrust, RepoConfig), String> {
+    let (config, repo_key) = base_project(cwd, base).await?;
+    let view = config
+        .view(&repo_key)
+        .map(|view| view.config().clone())
+        .ok_or_else(|| format!("the project config at {base} has no view of {repo_key}"))?;
+    Ok((config.intake_trust().clone(), view))
 }
 
 /// The project config at `base`, with the key of the checkout's repository.
