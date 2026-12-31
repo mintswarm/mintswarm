@@ -110,6 +110,15 @@ const TIMINGS: Timings = Timings {
     max_running: 4,
 };
 
+/// The keeper executors' timings: [`TIMINGS`] with a lease no attempt outlives under load, so
+/// the attempt that merges is the one that ends with the merge's facts, never a lost lease's
+/// retry.
+const KEEPER_TIMINGS: Timings = Timings {
+    lease: Duration::from_secs(30),
+    renew: Duration::from_secs(1),
+    ..TIMINGS
+};
+
 /// The bound on every wait.
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -2957,7 +2966,7 @@ impl World {
             handlers,
             Vec::new(),
             retries(),
-            TIMINGS,
+            KEEPER_TIMINGS,
             |_: &ExecutorReport<'_>| {},
         )
     }
@@ -2965,6 +2974,20 @@ impl World {
     /// The keeper's lines of pull request `pr`, in order.
     fn keeper_lines_of(&self, pr: u64) -> Vec<Value> {
         self.lines_where(|line| line["evaluator"] == "keeper-merge" && line["pr"] == pr)
+    }
+
+    /// The keeper's line of pull request `pr` that built the merge's facts, waited for: the
+    /// attempt that merged, whatever lines came before it.
+    async fn built_line_of(&self, pr: u64) -> Value {
+        let built = |line: &Value| line["merge_facts"]["pr_merged"] == "built";
+        until("the merge's line", async || {
+            self.keeper_lines_of(pr).iter().any(built)
+        })
+        .await;
+        self.keeper_lines_of(pr)
+            .into_iter()
+            .find(built)
+            .expect("the line was seen")
     }
 
     /// Every stored fact whose item is issue `number`, in feed order.
@@ -2999,10 +3022,8 @@ async fn a_merges_facts_follow_the_row_locks_and_precede_the_job_log_head() {
     let holder = hold(&world, FACTS_HEAD_ROW).await;
     let _executor = world.keeper_executor(&fake);
     plan_at(&world, 40, &Entry::pull(), TRIGGERED_PRIORITY).await;
-    until("the merge", async || world.keeper_lines_of(40).len() == 1).await;
-    let line = &world.keeper_lines_of(40)[0];
+    let line = world.built_line_of(40).await;
     assert_eq!(line["outcome"], "merged", "{line}");
-    assert_eq!(line["merge_facts"]["pr_merged"], "built", "{line}");
     until_waiting(&world).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
@@ -3028,6 +3049,7 @@ async fn a_merges_facts_follow_the_row_locks_and_precede_the_job_log_head() {
     let holder = hold(&world, JOB_LOG_HEAD_ROW).await;
     let _executor = world.keeper_executor(&fake);
     plan_at(&world, 40, &Entry::pull(), TRIGGERED_PRIORITY).await;
+    world.built_line_of(40).await;
     until("the facts while the head is held", async || {
         world.merged_of(4).await == 1
     })
@@ -3105,10 +3127,9 @@ async fn a_merge_whose_evaluation_then_fails_stores_its_facts_once() {
     let mut entry = Entry::pull();
     entry.merge(Entry::approvals(ApprovalCause::Triggered));
     plan_at(&world, 40, &entry, TRIGGERED_PRIORITY).await;
-    until("the merge", async || world.keeper_lines_of(40).len() == 1).await;
+    assert_eq!(world.built_line_of(40).await["outcome"], "merged");
     let approvals = world.approvals_lines_of(40);
     assert_eq!(approvals[0]["retry"], true, "{approvals:?}");
-    assert_eq!(world.keeper_lines_of(40)[0]["outcome"], "merged");
     until_waiting(&world).await;
     assert!(
         held(&world.admin, EVALUATE_ROWS).await,
@@ -3121,10 +3142,10 @@ async fn a_merge_whose_evaluation_then_fails_stores_its_facts_once() {
     })
     .await;
     until("the retried evaluation", async || {
-        world.keeper_lines_of(40).len() == 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+        world.keeper_lines_of(40).len() >= 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
     })
     .await;
-    let second = &world.keeper_lines_of(40)[1];
+    let second = &world.keeper_lines_of(40).pop().expect("a line");
     assert_eq!(second["outcome"], "merged", "the completion pass: {second}");
     assert!(second["merge_facts"].is_null(), "{second}");
     let facts = world.facts_of(4).await;
@@ -3145,5 +3166,46 @@ async fn a_merge_whose_evaluation_then_fails_stores_its_facts_once() {
             .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
             .await,
         1
+    );
+}
+
+#[tokio::test]
+async fn a_merge_whose_release_then_fails_stores_its_facts_once() {
+    let world = world().await;
+    let fake = Arc::new(FakeTracker::new(Login(BOT.to_owned())));
+    seed_ready_pull(&fake, 40, 4);
+    // The release after the merge fails in a way that may clear: the merge landed.
+    fake.fail_next_call(FakeCall::Release);
+    let _executor = world.keeper_executor(&fake);
+    plan_at(&world, 40, &Entry::pull(), TRIGGERED_PRIORITY).await;
+    let line = world.built_line_of(40).await;
+    assert_eq!(line["outcome"], "merged", "{line}");
+    assert_eq!(line["release"], "failed", "{line}");
+    until("the retried evaluation", async || {
+        world.keeper_lines_of(40).len() >= 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    let last = world.keeper_lines_of(40).pop().expect("a line");
+    assert_eq!(last["outcome"], "merged", "the completion pass: {last}");
+    assert!(last["merge_facts"].is_null(), "{last}");
+    let facts = world.facts_of(4).await;
+    let count = |pick: fn(&Fact) -> bool| facts.iter().filter(|fact| pick(fact)).count();
+    assert_eq!(
+        count(|fact| matches!(fact, Fact::PrMerged(_))),
+        1,
+        "{facts:?}"
+    );
+    assert_eq!(count(|fact| matches!(fact, Fact::DecisionTaken(_))), 1);
+    assert_eq!(count(|fact| matches!(fact, Fact::ItemRoot(_))), 1);
+    assert!(
+        world.facts_of(40).await.is_empty(),
+        "no fact on the PR's number"
+    );
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await,
+        1,
+        "the release's attempt failed and was tried again"
     );
 }
