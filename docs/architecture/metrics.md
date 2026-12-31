@@ -142,7 +142,7 @@ A tool call's activity (`mintswarm.activity`) comes from rules applied to the ca
 - **The dispatch label** is `<stage>:<issue>` at the start of the dispatch description, for example `plan:536`, with an optional `#` before the number and an optional `msw-` before the stage; the session writes it on each stage dispatch. It is read from the subagent's `meta.json` `description`, otherwise from the parent session's `Agent` or `Task` call whose result names the agent id. Without one, the stage comes from the agent type and the issue from the first job worktree path, `.mintswarm/worktrees/<name>` with `-<N>-` in the name or `-<N>` at its end, in the run's first prompt.
 - **The project limit.** A run without a started record is rebuilt only from a Claude Code project directory of one of the repository's worktrees, as `git worktree list` names them with every character that is not an ASCII letter or digit replaced by `-`, so another project's runs are never filed on this one.
 - **Skips.** A run from another project, and one with no label and an agent type that names no stage, such as an `Explore` or `general-purpose` subagent, are skipped silently. A run with a stage signal that cannot be built, such as a stage outside the catalogue, no issue or an issue that cannot be read, is one `fact sweep: <id>: skipped <reason>` line, and a later sweep retries it; the sweep still exits 0.
-- **When it runs.** The session runs it at session start and before each metrics report (`.mintswarm/dogfood/github/README.md`, Session procedure, step 19).
+- **When it runs.** The session runs it at session start and as the first step of each metrics report (`.mintswarm/dogfood/github/README.md`, Session procedure, step 19).
 - **A later live end.** A swept run whose live `tool fact end` later succeeds has two stage-run spans with one id, one `reconstructed` and one `live`; the ledger fold (`rules::metrics::fold`) keeps the live one, whatever their order.
 
 ### Fact markers
@@ -164,6 +164,8 @@ with single spaces, and `<kind>` and `<value>` each ASCII lower-case letters, di
 The ledger, every figure's definition, numerator, denominator, attribution, window and source facts, and the three report formats are the rustdoc of [`crates/rules/src/metrics.rs`](../../crates/rules/src/metrics.rs) and its submodules, which `cargo doc -p mintswarm-rules` renders; read the definitions there, as this document does not restate them. The command's arguments, output and exit codes are the rustdoc of [`crates/runner/src/tool/metrics.rs`](../../crates/runner/src/tool/metrics.rs).
 
 The plane serves the same report as `FactsService.GetReport` ([facts](control-api.md#facts)): it reads every row of [the facts table](#the-planes-facts-table) in feed order, decodes each, and folds, reports and renders them through the same `rules::metrics` calls, `fold`, `report` and `render`, so for the same facts its text is byte for byte the tool's. It renders at the request's `at`, or at the plane's clock when `at` is unset, and caches nothing: each request folds the whole table.
+
+`mintswarm facts report --window FROM..TO --by item|stage|week --format md|jsonl|csv [--at TIME]` prints `GetReport`'s text byte for byte ([the CLI](control-api.md#the-cli)). The session's metrics reports run the fact sweep, then `mintswarm-server facts import --journal`, then `mintswarm facts report`, so that they hold the facts the plane writes itself as well as the journal's; `tool metrics report` reads the journal alone.
 
 ## The plane's log
 
