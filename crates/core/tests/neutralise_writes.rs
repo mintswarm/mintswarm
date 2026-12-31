@@ -26,8 +26,8 @@ use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::source_ref::{RepoLocator, SourceRefs, SourceRepo, Surface, neutralise};
 use mintswarm_domain::tracker::{
-    Comment, CommentEdits, Comments, Dependency, IssueType, Issues, Login, Merges, ReviewApprovals,
-    SubItem, ThreadWrites,
+    Comment, CommentEdits, Comments, Dependency, IssueBodies, IssueType, Issues, Login, Merges,
+    ReviewApprovals, SubItem, ThreadWrites,
 };
 use mintswarm_github::test_fixtures::pulls::PR_400;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
@@ -380,8 +380,8 @@ fn a_key_naming_no_source_is_spelt_as_before() {
 }
 
 /// Runs every text write of the tracker on `landing` with `text`, and gives what each sent,
-/// with the surface it was written on: the comment, its edit, the artefact update, the thread
-/// reply and the approving review.
+/// with the surface it was written on: the comment, its edit, the artefact update, the issue
+/// body rewrite, the thread reply and the approving review.
 async fn tracker_writes(landing: &str, text: &str) -> Vec<(&'static str, Surface, String, String)> {
     let github = Responder::start().await;
     let tracker = tracker(&github, landing);
@@ -416,6 +416,19 @@ async fn tracker_writes(landing: &str, text: &str) -> Vec<(&'static str, Surface
     written.push((
         "artefact update",
         Surface::Artefact,
+        text.to_owned(),
+        field(&request, "body"),
+    ));
+
+    github.reply(200, r#"{"title": "An issue", "body": "The body."}"#);
+    tracker
+        .rewrite_issue_body(ISSUE, text.to_owned())
+        .await
+        .unwrap();
+    let request = github.requests().pop().unwrap();
+    written.push((
+        "issue body rewrite",
+        Surface::IssueText,
         text.to_owned(),
         field(&request, "body"),
     ));
@@ -577,7 +590,7 @@ async fn keeper_writes(landing: &str, text: &str) -> Vec<(&'static str, Surface,
 async fn every_text_write_sends_the_neutralised_text() {
     let mut writes = tracker_writes(LANDING, SOURCED).await;
     writes.extend(keeper_writes(LANDING, SOURCED).await);
-    assert_eq!(writes.len(), 9);
+    assert_eq!(writes.len(), 10);
     for (what, surface, raw, sent) in writes {
         assert_ne!(sent, raw, "{what}: the source references went out");
         assert_eq!(sent, neutralised(&raw, surface, LANDING), "{what}");
