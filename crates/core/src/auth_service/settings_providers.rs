@@ -26,8 +26,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use deadpool_postgres::Pool;
-use mintswarm_config::{PlaneConfig, ProviderKind, read_installation, settings_client_secret};
-use mintswarm_domain::ids::{ProviderId, RevId};
+use mintswarm_config::{
+    PlaneConfig, ProviderKind, ProviderSettings, SETTINGS_CLIENT_SECRET_PREFIX, read_installation,
+    settings_client_secret,
+};
+use mintswarm_domain::ids::{ProjectId, ProviderId, RevId};
 use mintswarm_domain::project::Location;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -97,7 +100,7 @@ impl SettingsProviders {
         config: &PlaneConfig,
         providers: Arc<LoginProviders>,
         source: Arc<dyn AcceptedStateSource>,
-        reads: &BTreeMap<mintswarm_domain::ids::ProjectId, PlacementReads>,
+        reads: &BTreeMap<ProjectId, PlacementReads>,
         secrets: Option<(PgSecretStore, Pool)>,
         http: Option<IssuerHttp>,
     ) -> Option<Self> {
@@ -122,7 +125,7 @@ impl SettingsProviders {
     }
 
     /// The config repository's project, whose accepted-state loop wakes the reader.
-    pub fn project(&self) -> &mintswarm_domain::ids::ProjectId {
+    pub fn project(&self) -> &ProjectId {
         &self.placement.project
     }
 
@@ -199,7 +202,7 @@ impl SettingsProviders {
     /// value.
     async fn client_secrets(
         &self,
-        providers: &BTreeMap<ProviderId, mintswarm_config::ProviderSettings>,
+        providers: &BTreeMap<ProviderId, ProviderSettings>,
     ) -> BTreeMap<ProviderId, ClientSecret> {
         let mut secrets = BTreeMap::new();
         for (id, provider) in providers {
@@ -213,7 +216,7 @@ impl SettingsProviders {
                 tracing::warn!(
                     "providers.{id}.client_secret of installation.yaml must name an entry under {prefix}, so provider {id} is not served",
                     id = id.0,
-                    prefix = mintswarm_config::SETTINGS_CLIENT_SECRET_PREFIX,
+                    prefix = SETTINGS_CLIENT_SECRET_PREFIX,
                 );
                 continue;
             }
