@@ -26,8 +26,8 @@ use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::source_ref::{RepoLocator, SourceRefs, SourceRepo, Surface, neutralise};
 use mintswarm_domain::tracker::{
-    Comment, CommentEdits, Comments, Dependency, IssueType, Issues, Login, Merges,
-    ReviewApprovals, SubItem, ThreadWrites,
+    Comment, CommentEdits, Comments, Dependency, IssueType, Issues, Login, Merges, ReviewApprovals,
+    SubItem, ThreadWrites,
 };
 use mintswarm_github::test_fixtures::pulls::PR_400;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};

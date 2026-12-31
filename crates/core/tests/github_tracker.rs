@@ -1715,8 +1715,7 @@ fn merge_token() -> Token {
 }
 
 /// A squash message of several commits with a trailer, as `commit_list` writes one.
-const SQUASH_MESSAGE: &str =
-    "* feat(domain): read issues\n\n* fix(domain): read pulls\n\n---------\n\nCo-authored-by: Ann <ann@example.com>";
+const SQUASH_MESSAGE: &str = "* feat(domain): read issues\n\n* fix(domain): read pulls\n\n---------\n\nCo-authored-by: Ann <ann@example.com>";
 
 #[tokio::test]
 async fn pull_commits_are_read_with_a_read_token() {
