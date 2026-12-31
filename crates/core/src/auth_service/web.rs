@@ -409,6 +409,7 @@ impl WebSignIn {
         self.sweep().await?;
         let return_to = return_to(request.return_to)?;
         let (provider, github) = self.github_provider(request.provider)?;
+        let (provider, github) = (&provider, &github);
         let purpose = match request.purpose.unwrap_or("login") {
             "login" => PreSessionPurpose::Login,
             "link" => PreSessionPurpose::Link,
@@ -530,6 +531,7 @@ impl WebSignIn {
             ));
         }
         let (provider, oidc) = self.oidc_provider(request.provider)?;
+        let (provider, oidc) = (&provider, &oidc);
         let mint = || {
             oidc.mint().map_err(|_| {
                 WebRefusal::new(Code::Internal, "INTERNAL", "no random value could be made")
@@ -651,6 +653,7 @@ impl WebSignIn {
             }
         };
         let (provider, oidc) = self.served_oidc(&pre_session.provider)?;
+        let (provider, oidc) = (&provider, &oidc);
         let (PreSessionPurpose::Login, Some(verifier), Some(nonce)) = (
             pre_session.purpose,
             pre_session.pkce_verifier.as_deref(),
@@ -722,6 +725,7 @@ impl WebSignIn {
             }
         };
         let (provider, github) = self.served_github(&pre_session.provider)?;
+        let (provider, github) = (&provider, &github);
         let client = self.code_client.as_ref().ok_or_else(|| {
             WebRefusal::new(
                 Code::FailedPrecondition,
@@ -931,6 +935,7 @@ impl WebSignIn {
             return Err(WebRefusal::pre_session());
         }
         let (provider, github) = self.served_github(&pre_session.provider)?;
+        let (provider, github) = (&provider, &github);
         let (admitted, tokens, handle_hash) = match github.poll(&device, cookie).await {
             Ok(DevicePollOutcome::Pending) => {
                 let shown = device
@@ -1031,7 +1036,7 @@ impl WebSignIn {
     fn github_provider(
         &self,
         named: Option<&str>,
-    ) -> Result<(&ProviderId, &GitHubProvider), WebRefusal> {
+    ) -> Result<(ProviderId, GitHubProvider), WebRefusal> {
         let unknown = || {
             WebRefusal::new(
                 Code::InvalidArgument,
@@ -1055,16 +1060,13 @@ impl WebSignIn {
             }
         };
         match providers.get(&id) {
-            Some(ServedProvider::GitHub(github)) => Ok((github.id(), github)),
+            Some(ServedProvider::GitHub(github)) => Ok((github.id().clone(), github)),
             _ => Err(unknown()),
         }
     }
 
     /// The oidc provider `named`, or the single one served when none is named.
-    fn oidc_provider(
-        &self,
-        named: Option<&str>,
-    ) -> Result<(&ProviderId, &OidcProvider), WebRefusal> {
+    fn oidc_provider(&self, named: Option<&str>) -> Result<(ProviderId, OidcProvider), WebRefusal> {
         let unknown = || {
             WebRefusal::new(
                 Code::InvalidArgument,
@@ -1088,15 +1090,15 @@ impl WebSignIn {
             }
         };
         match providers.get(&id) {
-            Some(ServedProvider::Oidc(oidc)) => Ok((oidc.id(), oidc)),
+            Some(ServedProvider::Oidc(oidc)) => Ok((oidc.id().clone(), oidc)),
             _ => Err(unknown()),
         }
     }
 
     /// The served oidc provider `id`, as a served provider and as the oidc provider.
-    fn served_oidc(&self, id: &ProviderId) -> Result<(&ServedProvider, &OidcProvider), WebRefusal> {
+    fn served_oidc(&self, id: &ProviderId) -> Result<(ServedProvider, OidcProvider), WebRefusal> {
         match self.service.providers.get(id) {
-            Some(provider @ ServedProvider::Oidc(oidc)) => Ok((provider, oidc)),
+            Some(ServedProvider::Oidc(oidc)) => Ok((ServedProvider::Oidc(oidc.clone()), oidc)),
             _ => Err(WebRefusal::pre_session()),
         }
     }
@@ -1120,9 +1122,11 @@ impl WebSignIn {
     fn served_github(
         &self,
         id: &ProviderId,
-    ) -> Result<(&ServedProvider, &GitHubProvider), WebRefusal> {
+    ) -> Result<(ServedProvider, GitHubProvider), WebRefusal> {
         match self.service.providers.get(id) {
-            Some(provider @ ServedProvider::GitHub(github)) => Ok((provider, github)),
+            Some(ServedProvider::GitHub(github)) => {
+                Ok((ServedProvider::GitHub(github.clone()), github))
+            }
             _ => Err(WebRefusal::pre_session()),
         }
     }

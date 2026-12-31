@@ -55,10 +55,10 @@ use crate::auth_store::{
 use crate::ext::{AuthProvider as _, PgTx};
 
 /// The provider a fresh sign-in runs through.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum FreshProvider<'a> {
+#[derive(Clone, Debug)]
+pub(crate) enum FreshProvider {
     /// A github provider: the session's own, or the one its link goes through.
-    GitHub(&'a GitHubProvider),
+    GitHub(GitHubProvider),
     /// The session's own oidc provider, whose fresh sign-in is not built yet.
     Oidc,
 }
@@ -154,7 +154,7 @@ impl AuthServiceImpl {
         &self,
         caller: &Caller,
         provider: &ProviderId,
-    ) -> Result<FreshProvider<'_>, FreshRefusal> {
+    ) -> Result<FreshProvider, FreshRefusal> {
         let session = &caller.session;
         if !session.interactive {
             return Err(FreshRefusal::NonInteractive);
