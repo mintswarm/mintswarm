@@ -5,10 +5,11 @@
 //!   the only writer, written by [`Marker::lines`] and read back by [`read`] and [`answer_of`];
 //!   `mintswarm_domain::corpus::KNOWN_MARKERS` lists the decision-record lines, and a test
 //!   checks them against [`Marker`];
-//! - [`record`]: the approval and rejection record of a plan, design or decomposition, which
-//!   repeats the package's binding list right after its digest line, [`judged_record`]: the
-//!   record of an approval under the maintainer's standing judged-80 policy, and [`bound`], which
-//!   reads what a record binds back: its binding list, or the one digest of a record without one;
+//! - [`record`]: the approval, changes request and rejection record of a plan, design or
+//!   decomposition, which repeats the package's binding list right after its digest line,
+//!   [`judged_record`]: the record of an approval under the maintainer's standing judged-80
+//!   policy, and [`bound`], which reads what a record binds back: its binding list, or the one
+//!   digest of a record without one;
 //! - the stable lines, which code reads back in place of the wording around them:
 //!   [`DecisionLine`], which [`record`] and [`judged_record`] write and [`decision_line`] reads, and [`RefusalLine`],
 //!   which [`named_refusal`] and [`merge_refused`] write and [`refusal_line`] reads. Each is one
@@ -117,8 +118,9 @@ const MIN_FENCE: usize = 3;
 /// The opening marker of a record.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Marker {
-    /// An approval or rejection record: `<!-- mintswarm: <kind> <ruling> -->`, the steer line,
-    /// and `<!-- mintswarm: answer <id> -->` when the record answers a command comment.
+    /// An approval, changes request or rejection record: `<!-- mintswarm: <kind> <ruling> -->`,
+    /// the steer line, and `<!-- mintswarm: answer <id> -->` when the record answers a command
+    /// comment.
     Decision {
         /// What was decided.
         kind: PackageKind,
@@ -482,7 +484,13 @@ fn package_block(kind: PackageKind, url: &str, sha256: &str, entries: &[BindingE
     ))
 }
 
-/// The approval or rejection record, rendered by `record.md`: the [`Marker::Decision`] lines
+/// The ruling as the record's sentence writes it: its word with spaces for underscores, such as
+/// `changes requested`.
+fn ruling_words(ruling: Ruling) -> String {
+    ruling.word().replace('_', " ")
+}
+
+/// The approval, changes request or rejection record, rendered by `record.md`: the [`Marker::Decision`] lines
 /// and the [`DecisionLine`] of a person's decision, the ruling with the approver and time, the
 /// package's URL and digest line with the binding list right after it as [`binding_list`]
 /// renders it, nothing for none, and the note.
@@ -501,7 +509,7 @@ pub fn record(messages: &Messages, record: &Record<'_>) -> Result<Rendered, Rend
     let data = json!({
         "markers": block(format!("{}{}", marker.lines(), line.line())),
         "label": record.kind.label(),
-        "ruling": record.ruling.word(),
+        "ruling": ruling_words(record.ruling),
         "approver": span(&record.approver.0),
         "time": span(record.time),
         "package": package_block(record.kind, record.package_url, record.sha256, record.entries),
@@ -585,7 +593,7 @@ pub fn decided_by(body: &str) -> Option<(Login, String)> {
         Decided::Unusable => return None,
         Decided::Absent => {}
     }
-    let opening = format!("**{} {}** by `", kind.label(), ruling.word());
+    let opening = format!("**{} {}** by `", kind.label(), ruling_words(ruling));
     let text = body.replace("\r\n", "\n");
     let line = text
         .split('\n')
@@ -967,7 +975,7 @@ pub fn review_again(
 }
 
 /// Whether the maintainer's ruling agrees with the judged decision: an approval with `auto`, a
-/// rejection with `human`.
+/// rejection with `human`; a changes request agrees with neither.
 pub fn agrees(ruling: Ruling, judged: Decision) -> bool {
     matches!(
         (ruling, judged),

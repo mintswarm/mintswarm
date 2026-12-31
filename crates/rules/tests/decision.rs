@@ -344,8 +344,35 @@ fn record_fields_follow_the_markers() {
 }
 
 #[test]
+fn a_changes_record_spells_its_ruling_once() {
+    for kind in PackageKind::ALL {
+        let body = decision_record(kind, Ruling::ChangesRequested, Some(7), "Split it.");
+        assert!(
+            body.starts_with(&format!(
+                "<!-- mintswarm: {} changes_requested -->\n",
+                kind.noun()
+            )),
+            "{body}"
+        );
+        assert!(body.contains("{\"ruling\":\"changes_requested\","), "{body}");
+        assert!(
+            body.contains(&format!("**{} changes requested** by `zmij`", kind.label())),
+            "{body}"
+        );
+        assert_eq!(
+            decision_line(&body),
+            by_zmij(Ruling::ChangesRequested, None)
+        );
+    }
+}
+
+#[test]
 fn a_record_reads_back_who_decided_and_when() {
-    for (ruling, answer) in [(Ruling::Approved, None), (Ruling::Rejected, Some(7))] {
+    for (ruling, answer) in [
+        (Ruling::Approved, None),
+        (Ruling::ChangesRequested, Some(7)),
+        (Ruling::Rejected, Some(7)),
+    ] {
         let body = decision_record(PackageKind::Plan, ruling, answer, "a note");
         let decided = Some((login("zmij"), "2026-11-26T10:00:00Z".to_owned()));
         assert_eq!(decided_by(&body), decided);
@@ -378,12 +405,13 @@ fn by_zmij(ruling: Ruling, policy: Option<&str>) -> Decided {
 /// the old wording, which a change to what [`record`] renders leaves alone.
 fn old_record(ruling: Ruling, answer: Option<u64>) -> String {
     let word = ruling.word();
+    let words = word.replace('_', " ");
     let answer = answer.map_or_else(String::new, |id| {
         format!("<!-- mintswarm: answer {id} -->\n")
     });
     format!(
         "<!-- mintswarm: plan {word} -->\n{STEER}\n{answer}\n\
-         **Plan {word}** by `zmij` at `2026-11-26T10:00:00Z`.\n\n\
+         **Plan {words}** by `zmij` at `2026-11-26T10:00:00Z`.\n\n\
          - Package: https://github.com/o/r/issues/5#issuecomment-77\n\
          - Plan sha256: {SHA256}\n\nNote: none.\n"
     )

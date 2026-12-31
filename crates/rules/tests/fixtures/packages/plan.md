@@ -141,5 +141,6 @@ select count(*) from drafts;
 <details><summary>Commands</summary>
 
 - `approve`: approve the plan in the latest approval package; the comment's other lines are a note.
+- `changes`: ask for changes to the plan in the latest approval package; the comment's other lines say what to change.
 
 </details>

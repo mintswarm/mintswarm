@@ -1,6 +1,6 @@
 //! The command reader, its hints, the Commands section and the package reader, with the parsing
 //! cases of the retired session watcher's `command_of` translated to the
-//! `approve`, `reject` and `help` words.
+//! `approve`, `changes`, `reject` and `help` words.
 
 use std::fs;
 use std::path::Path;
@@ -52,6 +52,8 @@ fn command_lines_parse_with_their_note() {
     let cases = [
         ("Approve", Command::Approve),
         ("APPROVE", Command::Approve),
+        ("changes", Command::Changes),
+        ("Changes", Command::Changes),
         ("reject", Command::Reject),
         ("help", Command::Help),
     ];
@@ -187,7 +189,6 @@ fn hidden_and_mixed_near_misses_get_nothing() {
 #[test]
 fn session_and_prose_words_get_nothing() {
     for word in [
-        "changes",
         "veto",
         "steer",
         "continue",
@@ -198,6 +199,40 @@ fn session_and_prose_words_get_nothing() {
         "This looks fine to me, thanks.",
     ] {
         assert_eq!(read(word), None, "{word:?}");
+    }
+}
+
+#[test]
+fn a_changes_command_carries_its_note() {
+    assert_eq!(
+        target("changes\nSplit the reader from the writer.\n"),
+        Some((Command::Changes, None))
+    );
+    assert_eq!(
+        command("Please rework.\n\nchanges\nSplit the reader from the writer."),
+        Some((
+            Command::Changes,
+            "Please rework.\n\nSplit the reader from the writer.".to_owned()
+        ))
+    );
+    assert_eq!(hint("change"), Some(Hint::DidYouMean(Command::Changes)));
+}
+
+#[test]
+fn a_changes_command_with_more_text_is_partial() {
+    for (body, line) in [
+        ("changes please", "changes please"),
+        ("changes plan", "changes plan"),
+    ] {
+        assert_eq!(
+            read(body),
+            Some(Reading::Partial {
+                command: Command::Changes,
+                line: line.to_owned(),
+                hint: None,
+            }),
+            "{body:?}"
+        );
     }
 }
 
