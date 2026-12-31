@@ -1453,7 +1453,10 @@ impl World {
         self.clock.advance(INTERVAL);
         let polled = self.poll_fresh(token, &handle).await;
         if polled.is_err() {
-            assert!(!self.flow_left(&handle).await, "a refused flow is forgotten");
+            assert!(
+                !self.flow_left(&handle).await,
+                "a refused flow is forgotten"
+            );
         }
         polled
     }
