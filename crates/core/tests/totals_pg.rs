@@ -4,7 +4,8 @@
 //! an expired series left out of the read and deleted by the next flush of any instance, a
 //! histogram's counts and sum surviving a flush and a read with its bounds in code, the start
 //! stamped at plane time, the stop flush of `flush_periodically`, a histogram whose counts do
-//! not match the code's bounds left out, and a refused flush writing nothing.
+//! not match the code's bounds left out, a refused flush writing nothing, and the routine
+//! counters' requests and polls raising only their own instance's series.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -17,9 +18,11 @@ use deadpool_postgres::{Manager, Pool, Runtime};
 use mintswarm_core::migrations;
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::totals::{
-    Counter, EXPIRY, Histogram, Instance, InstanceTotals, Labels, PgTotals, PgTotalsError,
-    SeriesValue, Totals, UnpairedWhy, flush_periodically,
+    self as totals_api, Counter, EXPIRY, Histogram, Instance, InstanceTotals, Labels, PgTotals,
+    PgTotalsError, PollResult, PollSource, Polls, REQUEST_DURATION, SeriesValue, Totals,
+    TotalsObserver, UnpairedWhy, flush_periodically,
 };
+use mintswarm_github::observe::{Observed, Operation, Outcome, RequestObserver};
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
@@ -477,4 +480,84 @@ async fn a_failed_flush_writes_nothing() {
         .expect("the test database answers")
         .get(0);
     assert_eq!(count, 0);
+}
+
+/// One REST request of 0.3 s that succeeded, as the request observer is given it.
+fn a_request() -> Observed {
+    Observed {
+        operation: Operation::Rest,
+        outcome: Outcome::Success,
+        elapsed: Duration::from_millis(300),
+        resource: None,
+    }
+}
+
+/// The routine series of instance `id` in `read`, by name, as `(request count, poll count)`;
+/// `None` for a series it lacks, and both `None` for an instance not read.
+fn routine_of(read: &[InstanceTotals], id: Uuid) -> (Option<u64>, Option<u64>) {
+    let Some(instance) = read.iter().find(|one| one.instance.id == id) else {
+        return (None, None);
+    };
+    let request_labels =
+        Labels::new([("operation", "rest"), ("outcome", "success")]).to_owned_map();
+    let poll_labels = Labels::new([
+        ("source", PollSource::GithubStatusPoll.as_str()),
+        ("result", PollResult::Changed.as_str()),
+    ])
+    .to_owned_map();
+    let requests = instance
+        .series
+        .iter()
+        .find(|series| series.name == REQUEST_DURATION.name && series.labels == request_labels)
+        .map(|series| match &series.value {
+            SeriesValue::Histogram { bounds, counts, .. } => {
+                assert!(std::ptr::eq(*bounds, REQUEST_DURATION.bounds));
+                counts.iter().sum()
+            }
+            other => panic!("not a histogram: {other:?}"),
+        });
+    let polls = instance
+        .series
+        .iter()
+        .find(|series| series.name == totals_api::POLLS.name && series.labels == poll_labels)
+        .map(|series| match series.value {
+            SeriesValue::Counter(value) => value,
+            ref other => panic!("not a counter: {other:?}"),
+        });
+    (requests, polls)
+}
+
+#[tokio::test]
+async fn requests_and_polls_on_one_instance_raise_only_its_series() {
+    let (_db, store, _admin) = setup().await;
+    let a = Arc::new(Totals::new());
+    let b = Arc::new(Totals::new());
+    let a_at = instance(&a, at(1_800_000_000, 1));
+    let b_at = instance(&b, at(1_800_000_000, 2));
+    let record = |totals: &Arc<Totals>| {
+        TotalsObserver::new(Arc::clone(totals)).observe(&a_request());
+        Polls::new(Arc::clone(totals)).record(PollSource::GithubStatusPoll, PollResult::Changed);
+    };
+
+    record(&a);
+    store.flush(&a_at, &a).await.expect("A flushes");
+    store.flush(&b_at, &b).await.expect("B flushes");
+    let read = store
+        .read(&[&REQUEST_DURATION])
+        .await
+        .expect("the read answers");
+    assert!(read.unpaired.is_empty(), "{:?}", read.unpaired);
+    assert_eq!(routine_of(&read.instances, a.id()), (Some(1), Some(1)));
+    assert_eq!(routine_of(&read.instances, b.id()), (None, None));
+
+    record(&b);
+    record(&b);
+    store.flush(&a_at, &a).await.expect("A flushes again");
+    store.flush(&b_at, &b).await.expect("B flushes again");
+    let read = store
+        .read(&[&REQUEST_DURATION])
+        .await
+        .expect("the read answers");
+    assert_eq!(routine_of(&read.instances, a.id()), (Some(1), Some(1)));
+    assert_eq!(routine_of(&read.instances, b.id()), (Some(2), Some(2)));
 }
