@@ -23,9 +23,11 @@
 //!   notification on `msw_jobs`, which an assigner pass that assigns sends, wakes every waiting
 //!   claim; the poll is the fallback when one is lost. The take sets every stage and step job's
 //!   `sources` from the runner's project's resolved sources, given by
-//!   [`RunnerLink::with_sources`], over whatever its payload holds. A runner whose project has
-//!   none resolved takes nothing: the claim reports [`LinkReport::SourcesUnresolved`], waits out
-//!   its claim wait and answers [`ClaimAnswer::NoWork`].
+//!   [`RunnerLink::with_sources`], over whatever its payload holds; a project resolved with no
+//!   sources gets an empty `SourceRefs`. A runner whose project's sources failed to resolve, or
+//!   are missing from the table, takes nothing: the claim reports
+//!   [`LinkReport::SourcesUnresolved`], waits out its claim wait and answers
+//!   [`ClaimAnswer::NoWork`].
 //! - **Heartbeat** renews every held attempt with [`JobQueue::renew`], then writes presence. No
 //!   presence field can stop the renewal: an unreadable `throttled_until` is stored as throttled
 //!   and listed, and a failed presence write is reported in the answer.
@@ -636,8 +638,9 @@ impl RunnerLink {
     /// the claim wait outside the lock when there are none.
     /// [`RunnerLinkError::UnknownRunner`] or [`RunnerLinkError::Revoked`] with nothing taken:
     /// each take locks the runner's row `FOR SHARE`, so a revocation committed while the claim
-    /// waits is seen too. Every job taken carries the runner's project's resolved sources; a
-    /// project without them takes nothing, and the claim answers `NoWork` after its claim wait.
+    /// waits is seen too. Every job taken carries the runner's project's resolved sources. A
+    /// runner whose project's sources failed to resolve, or are missing from the table, takes
+    /// nothing, and the claim answers `NoWork` after its claim wait.
     pub async fn claim(
         &self,
         runner: &RunnerId,
