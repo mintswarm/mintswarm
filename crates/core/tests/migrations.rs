@@ -6,8 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mintswarm_core::migrations::{
-    Down, MintError, TreeError, Warning, embedded, embedded_tree, is_valid_version, mint, plan,
-    read_tree, recorded, validate, version_of,
+    Down, DownError, DownWarning, Drift, IrreversibleEnum, LedgerRow, MintError, TreeError,
+    Warning, down_plan, embedded, embedded_tree, is_valid_version, mint, plan, read_tree, recorded,
+    validate, version_of,
 };
 
 const DIR: &str = "mintswarm/migrations";
@@ -232,10 +233,6 @@ fn keys_not_implemented_yet_are_refused_on_an_up_file() {
             "depends-on",
             "-- migrate: depends-on mintswarm/20250101000000_b",
         ),
-        (
-            "irreversible-enum",
-            "-- migrate: irreversible-enum mintswarm.kind.new",
-        ),
         ("code-floor", "-- migrate: code-floor 450"),
         ("replaces", "-- migrate: replaces 20250101000000"),
         ("pile-hash", "-- migrate: pile-hash abc"),
@@ -253,6 +250,90 @@ fn keys_not_implemented_yet_are_refused_on_an_up_file() {
             "{key}"
         );
     }
+}
+
+#[test]
+fn an_up_file_declares_its_irreversible_enum_value() {
+    let file = path("20260101000000_a.up.sql");
+    let text = "-- A value.\n-- migrate: irreversible-enum mintswarm.kind.new\nALTER TYPE kind ADD VALUE 'new';\n";
+    let report = check(&[(&file, text)]).expect("the tree is valid");
+    let [migration] = report.migrations.as_slice() else {
+        panic!("one migration: {:?}", report.migrations);
+    };
+    assert_eq!(
+        migration.irreversible_enum,
+        Some(IrreversibleEnum {
+            schema: "mintswarm".to_owned(),
+            type_name: "kind".to_owned(),
+            value: "new".to_owned(),
+        })
+    );
+    assert!(!migration.no_transaction);
+}
+
+#[test]
+fn an_up_file_without_the_header_declares_no_enum_value() {
+    let file = path("20260101000000_a.up.sql");
+    let report = check(&[(&file, "CREATE TABLE a ();\n")]).expect("the tree is valid");
+    assert_eq!(report.migrations[0].irreversible_enum, None);
+}
+
+#[test]
+fn an_irreversible_enum_header_without_one_schema_type_and_value_is_refused() {
+    let file = path("20260101000000_a.up.sql");
+    for value in [
+        "mintswarm.kind",
+        "kind",
+        "a.b.c.d",
+        "a..c",
+        ".b.c",
+        "a.b.c extra",
+    ] {
+        let text = format!("-- A value.\n-- migrate: irreversible-enum {value}\nSELECT 1;\n");
+        assert_eq!(
+            errors(&[(&file, &text)]),
+            vec![TreeError::BadIrreversibleEnum {
+                file: file.clone(),
+                line: 2
+            }],
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn an_irreversible_enum_header_without_a_value_or_repeated_is_malformed() {
+    let file = path("20260101000000_a.up.sql");
+    for (text, line) in [
+        ("-- migrate: irreversible-enum\nSELECT 1;\n", 1),
+        (
+            "-- migrate: irreversible-enum a.b.c\n-- migrate: irreversible-enum a.b.d\nSELECT 1;\n",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            errors(&[(&file, text)]),
+            vec![TreeError::MalformedHeader {
+                file: file.clone(),
+                line
+            }],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn an_irreversible_enum_header_on_a_down_file_is_refused() {
+    let up = path("20260101000000_a.up.sql");
+    let down = path("20260101000000_a.down.sql");
+    let text = "-- migrate: irreversible-enum mintswarm.kind.new\nSELECT 1;\n";
+    assert_eq!(
+        errors(&[(&up, ""), (&down, text)]),
+        vec![TreeError::NotOnDown {
+            file: down,
+            key: "irreversible-enum".to_owned()
+        }]
+    );
 }
 
 #[test]
@@ -564,4 +645,240 @@ fn the_plan_of_a_fully_applied_tree_is_empty() {
     let plan = plan(&report, &tree, &recorded(&report, &tree)).expect("nothing drifts");
     assert!(plan.pending.is_empty());
     assert!(plan.orphans.is_empty());
+}
+
+const V1: &str = "20260101000000";
+const V2: &str = "20260102000000";
+const V3: &str = "20260103000000";
+const V4: &str = "20260104000000";
+
+/// Four migrations, each with its down file, as `(path, text)` pairs.
+fn four() -> Vec<(String, &'static str)> {
+    let mut files = Vec::new();
+    for (version, name) in [(V1, "one"), (V2, "two"), (V3, "three"), (V4, "four")] {
+        files.push((path(&format!("{version}_{name}.up.sql")), "SELECT 1;"));
+        files.push((path(&format!("{version}_{name}.down.sql")), "SELECT 2;"));
+    }
+    files
+}
+
+/// The migration ledger rows of every migration of `files`, as apply records them.
+fn rows_of(files: &[(String, &str)]) -> Vec<LedgerRow> {
+    let tree = pairs(files);
+    let report = validate(&tree).expect("the tree is valid");
+    recorded(&report, &tree)
+}
+
+/// The down files a plan reverts, in order.
+fn reverted(files: &[(String, &str)], rows: &[LedgerRow], to: &str) -> Vec<String> {
+    let tree = pairs(files);
+    let report = validate(&tree).expect("the tree is valid");
+    let plan = down_plan(&report, &tree, rows, to).expect("the plan is made");
+    plan.reverts
+        .iter()
+        .map(|(_, down)| down.file.clone())
+        .collect()
+}
+
+/// The refusal of a plan.
+fn refusal(files: &[(String, &str)], rows: &[LedgerRow], to: &str) -> DownError {
+    let tree = pairs(files);
+    let report = validate(&tree).expect("the tree is valid");
+    down_plan(&report, &tree, rows, to).expect_err("the plan is refused")
+}
+
+#[test]
+fn down_reverts_the_migrations_above_the_target_newest_first() {
+    let files = four();
+    let rows = rows_of(&files);
+    assert_eq!(
+        reverted(&files, &rows, V2),
+        [
+            path("20260104000000_four.down.sql"),
+            path("20260103000000_three.down.sql")
+        ]
+    );
+    assert!(
+        reverted(&files, &rows, V4).is_empty(),
+        "the target stays applied"
+    );
+}
+
+#[test]
+fn down_to_a_version_without_a_row_is_refused() {
+    let files = four();
+    let rows = rows_of(&files);
+    for (rows, to) in [(rows.as_slice(), "20260105000000"), (&[][..], V1)] {
+        let error = refusal(&files, rows, to);
+        assert!(
+            matches!(&error, DownError::NoTarget { version } if version == to),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn down_across_a_code_floor_or_a_baseline_is_refused_with_the_rebuild_advice() {
+    let files = four();
+    let marks: [fn(&mut LedgerRow); 4] = [
+        |row| row.floor_change = Some(455),
+        |row| row.floor_commit = Some("abc".to_owned()),
+        |row| row.floor_source = Some("main".to_owned()),
+        |row| row.kind = "baseline".to_owned(),
+    ];
+    for mark in marks {
+        let mut rows = rows_of(&files);
+        mark(&mut rows[2]);
+        let error = refusal(&files, &rows, V2);
+        let DownError::Crossing { rows: crossed } = &error else {
+            panic!("a crossing: {error:?}");
+        };
+        assert_eq!(crossed.len(), 1);
+        assert_eq!(crossed[0].version, V3);
+        assert!(
+            error.to_string().contains("rebuild the database"),
+            "{error}"
+        );
+
+        // The same row below the target, or on it, is not crossed.
+        assert_eq!(
+            reverted(&files, &rows, V3),
+            [path("20260104000000_four.down.sql")]
+        );
+        let mut below = rows_of(&files);
+        mark(&mut below[0]);
+        assert_eq!(reverted(&files, &below, V2).len(), 2);
+    }
+}
+
+#[test]
+fn a_baseline_row_on_the_target_with_its_up_file_neither_drifts_nor_crosses() {
+    let files = four();
+    let mut rows = rows_of(&files);
+    rows[1].kind = "baseline".to_owned();
+    assert_eq!(reverted(&files, &rows, V2).len(), 2);
+    let mut rows = rows_of(&files);
+    rows[1].floor_change = Some(455);
+    rows[1].floor_commit = Some("abc".to_owned());
+    rows[1].floor_source = Some("main".to_owned());
+    assert_eq!(reverted(&files, &rows, V2).len(), 2);
+}
+
+#[test]
+fn a_crossing_is_reported_before_a_drift() {
+    let mut files = four();
+    let rows = rows_of(&files);
+    files[6].1 = "SELECT 4;";
+    let mut rows = rows;
+    rows[2].floor_change = Some(455);
+    let error = refusal(&files, &rows, V2);
+    assert!(matches!(error, DownError::Crossing { .. }), "{error:?}");
+}
+
+#[test]
+fn a_drift_of_a_migration_row_is_refused() {
+    let mut files = four();
+    let rows = rows_of(&files);
+    files[0].1 = "SELECT 10;";
+    let error = refusal(&files, &rows, V2);
+    let DownError::Drift { drifts } = &error else {
+        panic!("a drift: {error:?}");
+    };
+    assert_eq!(
+        drifts,
+        &[Drift::Edited {
+            file: files[0].0.clone()
+        }]
+    );
+}
+
+#[test]
+fn an_orphan_above_the_target_is_refused_and_one_below_it_warned() {
+    let files = four();
+    let rows = rows_of(&files);
+    // V1 and V4 lose their files.
+    let kept: Vec<(String, &str)> = files[2..6].to_vec();
+    let error = refusal(&kept, &rows, V2);
+    let DownError::Orphans { rows: orphans } = &error else {
+        panic!("orphans: {error:?}");
+    };
+    let versions: Vec<&str> = orphans.iter().map(|row| row.version.as_str()).collect();
+    assert_eq!(versions, [V4]);
+
+    let tree = pairs(&kept);
+    let report = validate(&tree).expect("the tree is valid");
+    let plan = down_plan(&report, &tree, &rows[..3], V2).expect("the plan is made");
+    assert_eq!(
+        plan.warnings,
+        [DownWarning::Orphan {
+            schema: "mintswarm".to_owned(),
+            version: V1.to_owned(),
+            name: "one".to_owned(),
+        }]
+    );
+    assert_eq!(plan.reverts.len(), 1);
+}
+
+#[test]
+fn a_migration_without_a_down_is_warned_and_the_ones_below_it_reverted() {
+    let files: Vec<(String, &str)> = four()
+        .into_iter()
+        .filter(|(file, _)| file != &path("20260103000000_three.down.sql"))
+        .collect();
+    let rows = rows_of(&files);
+    let tree = pairs(&files);
+    let report = validate(&tree).expect("the tree is valid");
+    let plan = down_plan(&report, &tree, &rows, V1).expect("the plan is made");
+    assert_eq!(
+        plan.warnings,
+        [DownWarning::MissingDown {
+            file: path("20260103000000_three.up.sql")
+        }]
+    );
+    let downs: Vec<&str> = plan
+        .reverts
+        .iter()
+        .map(|(_, down)| down.file.as_str())
+        .collect();
+    assert_eq!(
+        downs,
+        [
+            path("20260104000000_four.down.sql"),
+            path("20260102000000_two.down.sql")
+        ]
+    );
+}
+
+#[test]
+fn an_irreversible_enum_migration_in_the_range_warns_of_a_partial_revert() {
+    let mut files = four();
+    let header = "-- migrate: irreversible-enum mintswarm.kind.new\nSELECT 1;";
+    files[2].1 = header;
+    let rows = rows_of(&files);
+    let tree = pairs(&files);
+    let report = validate(&tree).expect("the tree is valid");
+    let plan = down_plan(&report, &tree, &rows, V1).expect("the plan is made");
+    assert_eq!(
+        plan.warnings,
+        [DownWarning::PartialEnum {
+            file: path("20260102000000_two.up.sql"),
+            schema: "mintswarm".to_owned(),
+            type_name: "kind".to_owned(),
+            value: "new".to_owned(),
+        }]
+    );
+    let plan = down_plan(&report, &tree, &rows, V2).expect("the plan is made");
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+}
+
+#[test]
+fn a_row_above_the_target_of_another_kind_is_a_drift() {
+    let files = four();
+    let mut rows = rows_of(&files);
+    rows[2].kind = "compaction".to_owned();
+    let error = refusal(&files, &rows, V2);
+    assert!(
+        matches!(&error, DownError::Drift { drifts } if matches!(drifts.as_slice(), [Drift::Renamed { .. }])),
+        "{error:?}"
+    );
 }

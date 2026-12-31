@@ -1026,7 +1026,7 @@ fn parse_age(text: &str) -> Result<Duration, String> {
 /// The `migrate` options.
 #[derive(Debug, Args)]
 struct MigrateArgs {
-    /// The plane's settings file, of which bare `migrate` uses the database
+    /// The plane's settings file, of which bare `migrate` and `migrate down` use the database
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
     #[command(subcommand)]
@@ -1044,6 +1044,12 @@ enum MigrateAction {
         /// The migration tree to create it in
         #[arg(long, default_value = "crates/core/migrations")]
         tree: PathBuf,
+    },
+    /// Revert the applied migrations above a version, newest first; the version stays applied
+    Down {
+        /// The version to revert to, which must be applied: YYYYMMDDhhmmss
+        #[arg(long)]
+        to: String,
     },
 }
 
@@ -1572,6 +1578,8 @@ enum MainError {
     Database(#[from] plane::DatabaseConfigError),
     #[error(transparent)]
     Migrate(#[from] migrations::ApplyError),
+    #[error(transparent)]
+    MigrateDown(#[from] migrations::DownError),
     #[error(transparent)]
     Retention(#[from] WatchError),
 }
@@ -2680,10 +2688,15 @@ fn run_serve(args: &ServeArgs) -> Result<(), MainError> {
 const RUNTIME_STOP: Duration = Duration::from_secs(1);
 
 /// Runs `migrate`: bare, it applies the embedded migrations to the database of the settings
-/// and prints how many it applied; `new` mints a migration and prints its path.
+/// and prints how many it applied; `down` reverts them to a version; `new` mints a migration
+/// and prints its path.
 fn run_migrate(args: MigrateArgs) -> ExitCode {
-    let Some(MigrateAction::New { name, tree }) = args.action else {
-        return exit_code("migrate", apply_migrations(&args.config));
+    let (name, tree) = match args.action {
+        None => return exit_code("migrate", apply_migrations(&args.config)),
+        Some(MigrateAction::Down { to }) => {
+            return exit_code("migrate down", revert_migrations(&args.config, &to));
+        }
+        Some(MigrateAction::New { name, tree }) => (name, tree),
     };
     let minted = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(now) => migrations::mint(&tree, &name, now.as_secs()).map_err(|error| error.to_string()),
@@ -2708,6 +2721,21 @@ fn apply_migrations(config: &std::path::Path) -> Result<(), MainError> {
     let database = plane::database_config(&config.database)?;
     let outcome = runtime()?.block_on(plane::migrate(&database))?;
     println!("applied {} migration(s)", outcome.applied.len());
+    Ok(())
+}
+
+/// Reverts the database the settings at `config` name to the version `to`, printing each down
+/// file as it starts and then how many were reverted. The whole file must load, though only
+/// `database` is used.
+fn revert_migrations(config: &std::path::Path, to: &str) -> Result<(), MainError> {
+    let config = load_config(config)?;
+    let database = plane::database_config(&config.database)?;
+    let outcome = runtime()?.block_on(plane::migrate_down(&database, to, |event| {
+        if let migrations::DownEvent::Reverting { file } = event {
+            println!("reverting {file}");
+        }
+    }))?;
+    println!("reverted {} migration(s)", outcome.reverted.len());
     Ok(())
 }
 

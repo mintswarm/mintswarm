@@ -30,7 +30,9 @@ use tokio_postgres::NoTls;
 pub use tokio_postgres::Config;
 
 use crate::limited::{AnswerLimit, LimitedClient};
-use crate::migrations::{self, ApplyError, Outcome, plan_on, validate};
+use crate::migrations::{
+    self, ApplyError, DownError, DownEvent, DownOutcome, Outcome, plan_on, validate,
+};
 use crate::projects::{self, ReconcileError};
 use crate::queue::{LockBounds, PgJobQueue, PgJobQueueError};
 use crate::watch::{PgWatchLog, PgWatchLogError, WatchLog};
@@ -382,6 +384,16 @@ fn spawn_probe(
 /// Applies the embedded migrations to the database of `config`, and gives what was applied.
 pub async fn migrate(config: &Config) -> Result<Outcome, ApplyError> {
     migrations::apply(config, migrations::embedded()).await
+}
+
+/// Reverts the database of `config` to the version `to` with the embedded migrations' down
+/// files, giving each event to `on_event` as it happens, and gives what was reverted.
+pub async fn migrate_down(
+    config: &Config,
+    to: &str,
+    on_event: impl FnMut(&DownEvent),
+) -> Result<DownOutcome, DownError> {
+    migrations::down(config, migrations::embedded(), to, on_event).await
 }
 
 /// Opens the watch log on the database of `config`, on a pool of its own, from any instance.
