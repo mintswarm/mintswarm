@@ -9,7 +9,9 @@
 //! `kept at SHA` or `unknown (...)`, a refused read never counting as a deletion. Right before
 //! the `PUT`, after the merge token's mint, a pipeline pull request's head gets
 //! `mintswarm/landing` at `success` with a check-run token, unless the keeper's run is already
-//! `success`; a refused merge sets it back, and a refused post sends no `PUT`.
+//! `success`; a refused merge sets it back, and a refused post sends no `PUT`. Before the merge
+//! token's mint the pull request's commits are read, and the `PUT` sends their rebuilt list as
+//! `commit_message` beside `commit_title`.
 //!
 //! These carry the token and config cases of the retired Python landing script's selftest: the bee's file or
 //! slug as the keeper's config, a slug not in merge.apps at `--base`, a malformed slug, no
@@ -490,11 +492,56 @@ fn checks_write_set() -> serde_json::Value {
     serde_json::json!({"checks": "write", "metadata": "read"})
 }
 
+/// One commit of pull request 7 as GitHub lists it, by `name` with `message`.
+fn pull_commit(sha: char, name: &str, message: &str) -> serde_json::Value {
+    let identity = serde_json::json!({
+        "name": name, "email": format!("{}@example.com", name.to_lowercase()),
+        "date": "2026-12-01T09:00:00Z",
+    });
+    serde_json::json!({
+        "sha": sha.to_string().repeat(40),
+        "commit": {
+            "author": identity, "committer": identity, "message": message,
+            "verification": {"verified": false},
+        },
+        "author": null, "committer": null,
+    })
+}
+
+/// The squash message the commits of [`script_commits`] give.
+const SQUASH_MESSAGE: &str = "* feat(core): land seven\n\n* fix(core): land it right\n\n\
+    ---------\n\nCo-authored-by: Ann <ann@example.com>\nCo-authored-by: Bob <bob@example.com>";
+
+/// Scripts the read of the pull request's commits before the merge token's mint: the list of
+/// two commits, then the pull request's own count, with the read token already held.
+fn script_commits(server: &Responder) {
+    server.reply(
+        200,
+        serde_json::json!([
+            pull_commit('a', "Ann", "feat(core): land seven"),
+            pull_commit('b', "Bob", "fix(core): land it right"),
+        ])
+        .to_string(),
+    );
+    let mut counted: serde_json::Value = serde_json::from_str(&pull(false)).unwrap();
+    counted["commits"] = 2.into();
+    server.reply(200, counted.to_string());
+}
+
+/// The requests of [`script_commits`].
+fn commits_reads() -> Vec<String> {
+    vec![
+        format!("GET /repos/{REPO}/pulls/{PR}/commits?per_page=100&page=1"),
+        format!("GET /repos/{REPO}/pulls/{PR}"),
+    ]
+}
+
 /// Scripts a plain landing up to the merge's read-back, the head branch reads left to the caller.
 fn script_merge(server: &Responder) {
     script_passing(server, SHA);
     server.reply(200, pull(false));
     script_checks(server, false, SHA);
+    script_commits(server);
     script_mint(server, MERGE_TOKEN);
     script_success_post(server, None);
     server.reply(
@@ -679,6 +726,7 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
     script_passing(&server, SHA);
     server.reply(200, pull(false));
     script_checks(&server, false, SHA);
+    script_commits(&server);
     script_mint(&server, MERGE_TOKEN);
     script_success_post(&server, None);
     server.reply(
@@ -704,6 +752,7 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
     expected.push(pull_read.clone());
     expected.extend(check_reads());
     expected.extend(steer_reads());
+    expected.extend(commits_reads());
     expected.extend(mint_requests());
     expected.extend(success_post_requests(None));
     expected.push(format!("PUT /repos/{REPO}/pulls/{PR}/merge"));
@@ -716,6 +765,7 @@ async fn a_landing_on_develop_sends_one_squash_put_with_the_keepers_merge_token(
         serde_json::from_str::<serde_json::Value>(&puts[0].body).unwrap(),
         serde_json::json!({
             "merge_method": "squash", "sha": SHA, "commit_title": format!("feat(core): land seven (#{PR})"),
+            "commit_message": SQUASH_MESSAGE,
         })
     );
     assert_eq!(
@@ -803,6 +853,7 @@ async fn a_refused_merge_call_exits_1_saying_nothing_was_merged() {
     script_passing(&server, SHA);
     server.reply(200, pull(false));
     script_checks(&server, false, SHA);
+    script_commits(&server);
     script_mint(&server, MERGE_TOKEN);
     script_success_post(&server, None);
     server.reply(405, r#"{"message": "Pull Request is not mergeable"}"#);
@@ -1755,6 +1806,7 @@ async fn judged_mints_the_review_token_within_the_keeper_grant() {
         server.reply(200, "[]");
         script_issue_comments(&server);
     }
+    script_commits(&server);
     script_mint(&server, MERGE_TOKEN);
     script_success_post(&server, None);
     server.reply(
@@ -2134,6 +2186,7 @@ async fn a_landing_on_a_head_with_a_keeper_run_updates_it_to_success() {
     script_passing(&server, SHA);
     server.reply(200, pull(false));
     script_checks(&server, false, SHA);
+    script_commits(&server);
     script_mint(&server, MERGE_TOKEN);
     script_success_post(&server, Some(44));
     server.reply(
@@ -2176,6 +2229,7 @@ async fn a_landing_whose_head_has_keeper_success_sends_no_check_run_write() {
     script_checks_with(&server, true, SHA, with_success());
     server.reply(200, pull(false));
     script_checks_with(&server, false, SHA, with_success());
+    script_commits(&server);
     script_mint(&server, MERGE_TOKEN);
     server.reply(
         200,
@@ -2207,6 +2261,7 @@ async fn a_refused_merge_call_sets_mintswarm_landing_back_to_action_required() {
     script_passing(&server, SHA);
     server.reply(200, pull(false));
     script_checks(&server, false, SHA);
+    script_commits(&server);
     script_mint(&server, MERGE_TOKEN);
     script_success_post(&server, None);
     server.reply(405, r#"{"message": "Pull Request is not mergeable"}"#);
@@ -2244,6 +2299,7 @@ async fn a_wait_before_mintswarm_landing_is_set_back_is_one_line_on_stderr() {
     script_passing(&server, SHA);
     server.reply(200, pull(false));
     script_checks(&server, false, SHA);
+    script_commits(&server);
     script_mint(&server, MERGE_TOKEN);
     script_success_post(&server, None);
     server.reply(405, r#"{"message": "Pull Request is not mergeable"}"#);
@@ -2275,6 +2331,7 @@ async fn a_refused_check_run_post_exits_1_and_sends_no_put() {
     script_passing(&server, SHA);
     server.reply(200, pull(false));
     script_checks(&server, false, SHA);
+    script_commits(&server);
     script_mint(&server, MERGE_TOKEN);
     script_mint(&server, CHECKS_TOKEN);
     server.reply(200, r#"{"total_count": 0, "check_runs": []}"#);
