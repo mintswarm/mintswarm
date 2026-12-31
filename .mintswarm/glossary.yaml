@@ -4305,11 +4305,12 @@ terms:
 
   - term: "record options"
     definition: >-
-      The options --config and --project-setup, exactly one of which every keeper command takes:
-      the project records the command resolves its repository against, from the plane's config
-      and its store, or from one project setup file.
+      The options --config and --project-setup, exactly one of which every keeper command and
+      the token command take: the project records the command resolves its repository against,
+      or the token command takes its token sources from, read from the plane's config and its
+      store, or from one project setup file.
     kind: "project"
-    see: ["project record", "project setup file", "handle registry"]
+    see: ["project record", "project setup file", "handle registry", "token sources"]
     refs: ["crates/server/README.md"]
 
   - term: "domain error"
@@ -5182,3 +5183,24 @@ terms:
     see: ["source tracker", "neutraliser", "project record", "assignment"]
     refs: ["crates/core/src/tracker/sources.rs"]
     symbols: ["ResolvedSources", "ResolvedProjectSources", "SourceRefs"]
+
+  - term: "token sources"
+    definition: >-
+      The source-tracker repositories a token client is built with, taken from the project
+      records. A token for one of them may ask only for issues read and metadata read, or, where
+      the same record also names it as a code repository, for anything but issues write; a
+      caller with no records takes the read-only exemption instead.
+    kind: "project"
+    see: ["read-only exemption", "source tracker", "installation token", "record options"]
+    refs: ["docs/architecture/projects.md#tracker-handles"]
+    symbols: ["Sources", "SourceRepository"]
+
+  - term: "read-only exemption"
+    definition: >-
+      The token sources of a caller that holds no project records, given with a stated reason.
+      Its client refuses every token that asks for a write permission, on any repository, before
+      GitHub is reached.
+    kind: "project"
+    see: ["token sources"]
+    refs: ["docs/architecture/projects.md#tracker-handles"]
+    symbols: ["Sources::read_only_without_records"]
