@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ControlApiError, createAuthClient, CSRF_HEADER, isUnauthenticated } from "../src/index";
+import {
+  ControlApiError,
+  createAuthClient,
+  CSRF_HEADER,
+  isConfirmRefusal,
+  isUnauthenticated,
+} from "../src/index";
 import { WatchStreamError } from "../src/watch";
 
 /** A `fetch` that answers each request with the next of `replies`, and the requests it got. */
@@ -120,6 +126,83 @@ describe("createAuthClient", () => {
     expect(auth.startUrl("github", "/items?x=1", "link")).toBe(
       `${baseUrl}/auth/github/start?provider=github&return_to=%2Fitems%3Fx%3D1&purpose=link`,
     );
+    expect(auth.startUrl("github", "/", "fresh_sign_in")).toBe(
+      `${baseUrl}/auth/github/start?provider=github&return_to=%2F&purpose=fresh_sign_in`,
+    );
+  });
+
+  it("begins a host confirmation with a JSON POST to the API listener", async () => {
+    const answer = { code: "XKCD-1234", expiresAt: "2026-12-31T12:05:00Z" };
+    const { fetch, requests } = stubFetch([200, JSON.stringify(answer)]);
+    const auth = createAuthClient({ baseUrl, fetch, clientName: "web" });
+
+    expect(await auth.beginHostConfirm("ACTION_KIND_ACCEPT_OWNERS")).toEqual(answer);
+
+    const [request] = requests;
+    expect(requests.map((sent) => `${sent.method} ${sent.url}`)).toEqual([
+      `POST ${baseUrl}/v1/auth/host-confirmations`,
+    ]);
+    expect(await request?.text()).toBe('{"purpose":"ACTION_KIND_ACCEPT_OWNERS"}');
+    expect(request?.headers.get("content-type")).toBe("application/json");
+    expect(request?.headers.get(CSRF_HEADER)).toBe("1");
+    expect(request?.headers.get("x-mintswarm-client")).toBe("web");
+    expect(request?.credentials).toBe("include");
+  });
+
+  it("reads a repository's accepted state with a GET that carries no CSRF header", async () => {
+    const answer = {
+      policy: { changes: "OWNERSHIP_CHANGES_GITHUB" },
+      branches: [{ branch: "ACCEPTED_BRANCH_DEFAULT", branchName: "master" }],
+    };
+    const { fetch, requests } = stubFetch([200, JSON.stringify(answer)]);
+    const auth = createAuthClient({ baseUrl, fetch, clientName: "web" });
+
+    expect(await auth.getAcceptedState("acme/widgets")).toEqual(answer);
+
+    const [request] = requests;
+    expect(requests.map((sent) => `${sent.method} ${sent.url}`)).toEqual([
+      `GET ${baseUrl}/v1/auth/accepted-state?repository=acme%2Fwidgets`,
+    ]);
+    expect(request?.headers.has(CSRF_HEADER)).toBe(false);
+    expect(request?.headers.get("x-mintswarm-client")).toBe("web");
+  });
+
+  it("accepts owners with a JSON POST of the repository, branch and commit", async () => {
+    const { fetch, requests } = stubFetch([200, "{}"]);
+    const auth = createAuthClient({ baseUrl, fetch, clientName: "web" });
+
+    await auth.acceptOwners({
+      repository: "acme/widgets",
+      branch: "ACCEPTED_BRANCH_SETTINGS",
+      commit: "abc123",
+    });
+
+    const [request] = requests;
+    expect(requests.map((sent) => `${sent.method} ${sent.url}`)).toEqual([
+      `POST ${baseUrl}/v1/auth/accepted-state/accept`,
+    ]);
+    expect(JSON.parse((await request?.text()) ?? "")).toEqual({
+      repository: "acme/widgets",
+      branch: "ACCEPTED_BRANCH_SETTINGS",
+      commit: "abc123",
+    });
+    expect(request?.headers.get(CSRF_HEADER)).toBe("1");
+    expect(request?.headers.get("x-mintswarm-client")).toBe("web");
+  });
+});
+
+describe("isConfirmRefusal", () => {
+  const refusal = (code: number, state: string | undefined) =>
+    new ControlApiError(403, { code, message: undefined, reason: "ACTION_REFUSED", state });
+
+  it("is true for PERMISSION_DENIED with the state confirm", () => {
+    expect(isConfirmRefusal(refusal(7, "confirm"))).toBe(true);
+  });
+
+  it("is false for a PERMISSION_DENIED without the state, other codes and other errors", () => {
+    expect(isConfirmRefusal(refusal(7, undefined))).toBe(false);
+    expect(isConfirmRefusal(refusal(9, "confirm"))).toBe(false);
+    expect(isConfirmRefusal(new Error("confirm"))).toBe(false);
   });
 });
 
