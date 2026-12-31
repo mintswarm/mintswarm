@@ -198,8 +198,10 @@ impl PgGithubStatus {
 
     /// Records one good read of the status page, one reading per watched component, in one
     /// transaction stamped by one clock reading taken after the rows are locked. A watched
-    /// component without a reading in `readings` is flagged unreachable.
-    pub async fn record(&self, readings: &[ComponentReading]) -> Result<(), PgGithubStatusError> {
+    /// component without a reading in `readings` is flagged unreachable. Answers whether any
+    /// watched component's status moved under the lock, its first known status included; a
+    /// flag of unreachable, set or cleared, moves no status.
+    pub async fn record(&self, readings: &[ComponentReading]) -> Result<bool, PgGithubStatusError> {
         let object = self.pool.get().await.map_err(PgGithubStatusError::Pool)?;
         let tx = LimitedTx::begin(object, &self.bounds.tx_limits(false)).await?;
         let outcome = Self::write(&tx, readings).await;
@@ -210,7 +212,7 @@ impl PgGithubStatus {
     async fn write(
         tx: &LimitedTx,
         readings: &[ComponentReading],
-    ) -> Result<Ending<()>, PgGithubStatusError> {
+    ) -> Result<Ending<bool>, PgGithubStatusError> {
         let names = watched_names();
         let seeded: Vec<String> = tx
             .query(SEED, &[&names])
@@ -225,6 +227,7 @@ impl PgGithubStatus {
             .map(|row| (row.get(0), row.get(1)))
             .collect();
         let now: SystemTime = tx.query_one(CLOCK, &[]).await?.get(0);
+        let mut moved = false;
         for (name, before) in &stored {
             let reading = readings
                 .iter()
@@ -236,6 +239,7 @@ impl PgGithubStatus {
                 continue;
             };
             let changed = before.as_deref() != Some(status);
+            moved |= changed;
             tx.execute(READ_OK, &[name, &now, &status, &changed])
                 .await?;
             match (is_outage(before.as_deref()), is_outage(Some(status))) {
@@ -248,7 +252,7 @@ impl PgGithubStatus {
                 _ => {}
             }
         }
-        Ok(Ending::Commit(()))
+        Ok(Ending::Commit(moved))
     }
 
     /// Flags every watched component as unreachable: the status page could not be read, or its
@@ -256,7 +260,7 @@ impl PgGithubStatus {
     /// readings, so its stamp is read after the rows are locked; no status, `since` or outage
     /// changes.
     pub async fn mark_unreachable(&self) -> Result<(), PgGithubStatusError> {
-        self.record(&[]).await
+        self.record(&[]).await.map(|_| ())
     }
 
     /// Every stored component row, in bytewise order of the name.

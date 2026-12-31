@@ -1,7 +1,9 @@
 //! The `github_status_poll` handler: reads GitHub's status page, stores the readings or flags
 //! every watched component unreachable, which opens and closes outages on the edges the store
 //! sees, then plans the job again the configured interval later. The job is re-opened with the
-//! same id and key, so exactly one stays queued. It writes nowhere but the store.
+//! same id and key, so exactly one stays queued. It writes nowhere but the store, and counts each
+//! poll in the instance's totals: `changed` when a watched component's status moved, `unchanged`
+//! when none did, and `failed` when the page or its body could not be read or the write failed.
 
 use std::time::Duration;
 
@@ -11,6 +13,7 @@ use serde_json::json;
 
 use super::{Done, HandlerFuture, PlaneJobHandler};
 use crate::github_status::PgGithubStatus;
+use crate::totals::{PollResult, PollSource, Polls};
 
 /// The handler of `github_status_poll`.
 #[derive(Clone, Debug)]
@@ -18,15 +21,23 @@ pub struct GithubStatusPoll {
     client: StatusPageClient,
     store: PgGithubStatus,
     interval: Duration,
+    polls: Polls,
 }
 
 impl GithubStatusPoll {
-    /// The handler that reads the status page with `client` into `store`, every `interval`.
-    pub fn new(client: StatusPageClient, store: PgGithubStatus, interval: Duration) -> Self {
+    /// The handler that reads the status page with `client` into `store`, every `interval`,
+    /// counting each poll on `polls`.
+    pub fn new(
+        client: StatusPageClient,
+        store: PgGithubStatus,
+        interval: Duration,
+        polls: Polls,
+    ) -> Self {
         Self {
             client,
             store,
             interval,
+            polls,
         }
     }
 }
@@ -40,8 +51,17 @@ impl PlaneJobHandler for GithubStatusPoll {
         Box::pin(async move {
             let (written, reachable) = match handler.client.read().await {
                 Ok(readings) => (handler.store.record(&readings).await, true),
-                Err(_) => (handler.store.mark_unreachable().await, false),
+                Err(_) => (
+                    handler.store.mark_unreachable().await.map(|()| false),
+                    false,
+                ),
             };
+            let result = match (reachable, &written) {
+                (true, Ok(true)) => PollResult::Changed,
+                (true, Ok(false)) => PollResult::Unchanged,
+                (false, _) | (_, Err(_)) => PollResult::Failed,
+            };
+            handler.polls.record(PollSource::GithubStatusPoll, result);
             if let Err(error) = written {
                 tracing::warn!(
                     target: "github_status",
