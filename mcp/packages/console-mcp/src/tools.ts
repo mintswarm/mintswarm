@@ -261,7 +261,7 @@ const methods = ObserveService.method;
 const AVAILABILITY =
   "Each item or pull request carries availability: per action, its state. " +
   "AVAILABILITY_STATE_ACT: the plane performs the action as the person. " +
-  "AVAILABILITY_STATE_CONFIRM: a fresh sign-in is needed first. " +
+  "AVAILABILITY_STATE_CONFIRM: the session's admin window is closed, and a fresh sign-in through fresh_sign_in, or for a plane administration action a host confirmation, opens it. " +
   "AVAILABILITY_STATE_OPEN_ON_GITHUB: the person performs it on GitHub at url, the fallback URL. " +
   "AVAILABILITY_STATE_HIDDEN: not offered, as for a non-interactive session. " +
   "reason comes with open_on_github and hidden, and url only with open_on_github. " +

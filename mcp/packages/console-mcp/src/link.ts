@@ -27,8 +27,8 @@ interface HeldLink {
   readonly challenge: JsonObject;
 }
 
-/** The poll failures that end the link: its handle is forgotten. */
-const ENDING_CODES: ReadonlySet<Code> = new Set([
+/** The poll failures that end a link or a fresh sign-in: its handle is forgotten. */
+export const ENDING_CODES: ReadonlySet<Code> = new Set([
   Code.NotFound,
   Code.PermissionDenied,
   Code.AlreadyExists,
@@ -59,7 +59,7 @@ function readNone(args: JsonObject): void {
 }
 
 /** The challenge's fields as the tool answers them, built one by one, never its handle. */
-function challengeJson(challenge: DeviceChallenge): JsonObject {
+export function challengeJson(challenge: DeviceChallenge): JsonObject {
   const fields: JsonObject = {
     user_code: challenge.userCode,
     verification_url: challenge.verificationUrl,

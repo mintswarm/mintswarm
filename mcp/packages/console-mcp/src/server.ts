@@ -6,8 +6,11 @@ import {
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import manifest from "../package.json" with { type: "json" };
+import { adminTools, findAdminTool, type AdminTool } from "./admin.js";
+import { ConfirmPrompter } from "./confirm.js";
 import { DIRECTIVE_TOOLS, findDirectiveTool, type DirectiveContext } from "./directives.js";
 import { errorLine, failedResult } from "./errors.js";
+import { FreshSignInTool } from "./fresh-sign-in.js";
 import { SessionRecord, type ProcessIdentity } from "./identity.js";
 import { Leases, type Scheduler } from "./leases.js";
 import type { Limits } from "./limits.js";
@@ -36,10 +39,18 @@ const LOGIN = "login";
 /** The name of the link tool. */
 const LINK = "link";
 
-/** The login and link tools, which hold their device flows for the process. */
+/** The name of the fresh sign-in tool. */
+const FRESH_SIGN_IN = "fresh_sign_in";
+
+/**
+ * The login, link and fresh sign-in tools, which hold their device flows for the process, and the
+ * administration tools, which hold their shown commits and, through the prompter, host codes.
+ */
 interface FlowTools {
   readonly login: LoginTool;
   readonly link: LinkTool;
+  readonly freshSignIn: FreshSignInTool;
+  readonly admin: Readonly<Record<string, AdminTool>>;
 }
 
 /** Runs the tool `name` with `args`; every thrown failure is one `isError` line. */
@@ -55,6 +66,13 @@ async function callTool(
     }
     if (name === LINK) {
       return await flows.link.call(args as JsonObject);
+    }
+    if (name === FRESH_SIGN_IN) {
+      return await flows.freshSignIn.call(args as JsonObject);
+    }
+    const admin = findAdminTool(flows.admin, name);
+    if (admin !== undefined) {
+      return await admin.call(args as JsonObject);
     }
     const directive = findDirectiveTool(name);
     if (directive !== undefined) {
@@ -103,10 +121,11 @@ export interface Console {
 
 /**
  * Composes the console MCP: loads or creates the session record, builds the leases, and the
- * server serving the login, link, observe, directive and ticket tools through its own `tools/list`
- * and `tools/call` handlers, so an argument failure is one line too, as an error the plane sends
- * is. The login tool signs in through `signIn` with the `AuthService` client, and the link tool
- * links the signed-in identity to GitHub with the same client. The caller connects `mcp` and then
+ * server serving the login, link, administration, observe, directive and ticket tools through its
+ * own `tools/list` and `tools/call` handlers, so an argument failure is one line too, as an error
+ * the plane sends is. The login tool signs in through `signIn` with the `AuthService` client, the
+ * link tool links the signed-in identity to GitHub with the same client, and the fresh sign-in and
+ * administration tools share one confirm prompter over it. The caller connects `mcp` and then
  * awaits `leases.start()`.
  */
 export function startConsole(options: ConsoleOptions): Console {
@@ -130,6 +149,16 @@ export function startConsole(options: ConsoleOptions): Console {
     auth: options.clients.auth,
     now: () => options.scheduler.now(),
   });
+  const prompter = new ConfirmPrompter({
+    auth: options.clients.auth,
+    now: () => options.scheduler.now(),
+  });
+  const freshSignIn = new FreshSignInTool({
+    auth: options.clients.auth,
+    now: () => options.scheduler.now(),
+    prompter,
+  });
+  const admin = adminTools({ auth: options.clients.auth, prompter });
   // No tools capability in the options and no registerTool: the SDK then installs no tool handlers.
   const mcp = new McpServer({ name: manifest.name, version: manifest.version });
   mcp.server.registerCapabilities({ tools: {} });
@@ -137,6 +166,8 @@ export function startConsole(options: ConsoleOptions): Console {
     tools: [
       [LOGIN, login] as const,
       [LINK, link] as const,
+      [FRESH_SIGN_IN, freshSignIn] as const,
+      ...Object.entries(admin),
       ...Object.entries(TOOLS),
       ...Object.entries(DIRECTIVE_TOOLS),
       ...Object.entries(TICKET_TOOLS),
@@ -147,7 +178,12 @@ export function startConsole(options: ConsoleOptions): Console {
     })),
   }));
   mcp.server.setRequestHandler(CallToolRequestSchema, (request) =>
-    callTool(context, { login, link }, request.params.name, request.params.arguments ?? {}),
+    callTool(
+      context,
+      { login, link, freshSignIn, admin },
+      request.params.name,
+      request.params.arguments ?? {},
+    ),
   );
   return { mcp, leases, session };
 }
