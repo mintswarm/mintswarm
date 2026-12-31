@@ -5215,3 +5215,53 @@ terms:
     see: ["neutraliser", "source reference"]
     refs: ["crates/domain/src/source_ref.rs"]
     symbols: ["NeutraliserMode", "mode_for", "DROP_MARKER"]
+
+  - term: "migration ledger"
+    definition: >-
+      The table mintswarm_migrations.ledger that records each applied migration of a database by
+      schema and version, with its name, kind, the sha256 of its up file and its floor columns.
+      Apply adds a row and down deletes it.
+    kind: "project"
+    see: ["migration lock"]
+    not: ["metrics ledger"]
+    refs: ["crates/core/src/migrations/ledger.rs"]
+    symbols: ["LEDGER_SCHEMA", "LEDGER_TABLE", "LedgerRow"]
+
+  - term: "migration lock"
+    definition: >-
+      The Postgres session advisory lock that a migration run, up or down, holds on its own
+      connection while it reads the migration ledger and runs files, taken by polling so that no
+      statement is open while it waits.
+    kind: "project"
+    see: ["migration ledger"]
+    not: ["leader lock"]
+    refs: ["crates/core/src/migrations/apply.rs"]
+    symbols: ["MIGRATION_LOCK_KEY"]
+
+  - term: "no-transaction header"
+    definition: >-
+      The header line '-- migrate: no-transaction' of an up or down migration file. The file
+      then runs statement by statement outside a transaction, and its migration ledger row is
+      written or deleted only after its last statement succeeds.
+    kind: "project"
+    see: ["migration ledger"]
+    refs: ["crates/core/src/migrations/tree.rs"]
+
+  - term: "irreversible-enum header"
+    definition: >-
+      The header line '-- migrate: irreversible-enum <schema>.<type>.<value>' of an up migration
+      file, naming the one schema, enum type and value the file adds. Postgres cannot drop an
+      enum value, so a down across that migration reverts it only in part and warns first.
+    kind: "project"
+    see: ["migration ledger"]
+    refs: ["crates/core/src/migrations/tree.rs"]
+
+  - term: "code floor"
+    definition: >-
+      The oldest change of the code that may run against a database once a migration is applied.
+      It is declared by a migration's code-floor header and kept in the migration ledger's floor
+      columns, and down refuses to revert across a row that has one.
+    kind: "project"
+    see: ["migration ledger"]
+    not: ["floor"]
+    refs: ["crates/core/src/migrations/ledger.rs"]
