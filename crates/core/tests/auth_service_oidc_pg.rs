@@ -1123,6 +1123,7 @@ impl World {
             .begin_fresh_sign_in(with_bearer(
                 BeginFreshSignInRequest {
                     provider: provider.to_owned(),
+                    loopback_redirect_uri: String::new(),
                 },
                 token,
             ))

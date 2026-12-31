@@ -339,7 +339,10 @@ async fn fresh_sign_in(
     provider: String,
     command: &str,
 ) -> Result<Session, Error> {
-    let begin = BeginFreshSignInRequest { provider };
+    let begin = BeginFreshSignInRequest {
+        provider,
+        loopback_redirect_uri: String::new(),
+    };
     let started = call(
         connection,
         AuthServiceClient::new,
