@@ -22,8 +22,10 @@
 //!   the command's URL and `created_at`, or a label record's own, and the stable line's
 //!   approver. Its decision, wait and root are built only when the item's stored facts hold no
 //!   `decision_taken` with the decision's id, which is deterministic, or with its kind and URL;
-//!   otherwise the summary names them `stored`. When the item's facts cannot be read, nothing is
-//!   built and both are `unrecorded` with the read's error, for the next evaluation to try.
+//!   otherwise the summary names the decision `stored`, and the root `stored` only when the
+//!   item's facts hold its `decomposed` root, which is built otherwise. When the item's facts or,
+//!   for an approved decomposition, its parent cannot be read, neither is built and both are
+//!   `unrecorded` with the read's error, for the next evaluation to try.
 //! - **`state_changed`.** One per `msw-state` write of the approvals that changed the value, cause
 //!   `approval` and no delivery, from the value read again to the value written, at the plane's
 //!   clock after the write. A write for a record decided under a policy gets none.
@@ -228,15 +230,33 @@ pub(crate) fn build(
                 summary.insert("wait".to_owned(), Value::Null);
                 return state_changes(writer, subject, transitions, summary, exports);
             }
+            if fresh.recovered
+                && wants_root(fresh)
+                && let Err(error) = &parent
+            {
+                // A recovered decomposition's decision and root go together: without the parent
+                // neither is built, and the next evaluation tries again.
+                let error = format!("the parent of #{} cannot be read: {error}", subject.issue.0);
+                for key in ["decision", "root"] {
+                    summary.insert(key.to_owned(), "unrecorded".into());
+                    summary.insert(format!("{key}_error"), error.clone().into());
+                }
+                summary.insert("wait".to_owned(), Value::Null);
+                return state_changes(writer, subject, transitions, summary, exports);
+            }
             let built = decision(item, fresh, facts.clone());
             if fresh.recovered && already_stored(&built, facts.as_ref()) {
-                let root = if wants_root(fresh) {
-                    "stored"
+                if wants_root(fresh) && !root_stored(facts.as_ref()) {
+                    record("root", root(item, subject, fresh, parent));
                 } else {
-                    "skipped"
-                };
+                    let root = if wants_root(fresh) {
+                        "stored"
+                    } else {
+                        "skipped"
+                    };
+                    summary.insert("root".to_owned(), root.into());
+                }
                 summary.insert("decision".to_owned(), "stored".into());
-                summary.insert("root".to_owned(), root.into());
                 summary.insert("wait".to_owned(), Value::Null);
                 return state_changes(writer, subject, transitions, summary, exports);
             }
@@ -255,6 +275,16 @@ pub(crate) fn build(
         }
     }
     state_changes(writer, subject, transitions, summary, exports)
+}
+
+/// Whether the item's stored `facts` hold its `decomposed` root.
+fn root_stored(facts: Option<&Result<Vec<Fact>, String>>) -> bool {
+    let Some(Ok(stored)) = facts else {
+        return false;
+    };
+    stored.iter().any(|fact| {
+        matches!(fact, Fact::ItemRoot(root) if root.attributes.outcome == ItemOutcome::Decomposed)
+    })
 }
 
 /// Whether the `decision_taken` among `built` is in the item's stored `facts` already: one with

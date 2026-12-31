@@ -1198,6 +1198,93 @@ async fn a_failed_facts_read_beside_a_completed_record_fails_nothing() {
 }
 
 #[tokio::test]
+async fn a_recovered_decomposition_whose_parent_read_fails_stores_its_root_once_later() {
+    let number = 20;
+    let fake = issue(number, AWAITING_APPROVAL, PackageKind::Decomposition);
+    with_parent(&fake, number);
+    command(&fake, number, "approve");
+    let journal = journal(number, PackageKind::Decomposition);
+    // The first evaluation's facts are lost, as after a crash or a lapsed lease.
+    let (_, line) = evaluate(
+        &fake,
+        number,
+        &triggered(),
+        Some(Stored(Some(journal.clone()))),
+    )
+    .await;
+    assert_eq!(line["facts"]["root"], "built", "{line}");
+    // The completion pass reads the facts but not the parent: it builds neither the decision nor
+    // the root, and fails nothing.
+    fake.fail_next_call(FakeCall::ReadParent);
+    let (evaluated, line) = evaluate(
+        &fake,
+        number,
+        &triggered(),
+        Some(Stored(Some(journal.clone()))),
+    )
+    .await;
+    assert_eq!(
+        (&line["outcome"], &line["retry"]),
+        (&"judged".into(), &false.into()),
+        "{line}"
+    );
+    assert_eq!(line["facts"]["decision"], "unrecorded", "{line}");
+    assert_eq!(line["facts"]["root"], "unrecorded", "{line}");
+    let facts = decoded(&evaluated);
+    assert!(
+        taken(&facts).is_empty() && roots(&facts).is_empty(),
+        "{line}"
+    );
+    // The next one reads both and builds both.
+    let (evaluated, line) = evaluate(
+        &fake,
+        number,
+        &triggered(),
+        Some(Stored(Some(journal.clone()))),
+    )
+    .await;
+    assert_eq!(line["facts"]["decision"], "built", "{line}");
+    assert_eq!(line["facts"]["root"], "built", "{line}");
+    let built = decoded(&evaluated);
+    assert_eq!((taken(&built).len(), roots(&built).len()), (1, 1), "{line}");
+    let Fact::ItemRoot(root) = roots(&built)[0] else {
+        unreachable!()
+    };
+    assert_eq!(root.links.len(), 1, "{line}");
+    // Once both are stored, nothing more is built.
+    let mut stored = journal.clone();
+    stored.extend(built.iter().cloned());
+    let (evaluated, line) = evaluate(&fake, number, &triggered(), Some(Stored(Some(stored)))).await;
+    assert_eq!(line["facts"]["decision"], "stored", "{line}");
+    assert_eq!(line["facts"]["root"], "stored", "{line}");
+    assert!(roots(&decoded(&evaluated)).is_empty(), "{line}");
+    // A stored decision without its root gets the root alone.
+    let mut stored = journal;
+    stored.extend(
+        built
+            .iter()
+            .filter(|fact| !matches!(fact, Fact::ItemRoot(_)))
+            .cloned(),
+    );
+    let (evaluated, line) = evaluate(&fake, number, &triggered(), Some(Stored(Some(stored)))).await;
+    assert_eq!(line["facts"]["decision"], "stored", "{line}");
+    assert_eq!(line["facts"]["root"], "built", "{line}");
+    let facts = decoded(&evaluated);
+    assert!(taken(&facts).is_empty(), "{line}");
+    assert_eq!(
+        roots(&facts)
+            .iter()
+            .map(|root| root.span_id())
+            .collect::<Vec<_>>(),
+        roots(&built)
+            .iter()
+            .map(|root| root.span_id())
+            .collect::<Vec<_>>(),
+        "{line}"
+    );
+}
+
+#[tokio::test]
 async fn without_a_reader_the_decision_is_unrecorded() {
     let number = 13;
     let fake = issue(number, AWAITING_APPROVAL, PackageKind::Plan);
