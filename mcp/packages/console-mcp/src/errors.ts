@@ -93,6 +93,26 @@ export function fallbackUrl(error: unknown): string | undefined {
   return url === "" ? undefined : url;
 }
 
+/** The `ErrorInfo` metadata key that names a refusal's state, and its value for `confirm`. */
+const STATE_KEY = "state";
+const STATE_CONFIRM = "confirm";
+
+/**
+ * Whether `error` is a `confirm` refusal: a `PERMISSION_DENIED` status the plane sent whose
+ * `ErrorInfo` in the Control API's domain has the reason `ACTION_REFUSED` and the metadata `state`
+ * `confirm`, the session's admin window being closed.
+ */
+export function isConfirmRefusal(error: unknown): boolean {
+  const connectError = ConnectError.from(error);
+  if (!connectError.isWireError || connectError.code !== Code.PermissionDenied) {
+    return false;
+  }
+  const info = connectError
+    .findDetails(ErrorInfoSchema)
+    .find((found) => found.domain === ERROR_DOMAIN);
+  return info?.reason === ACTION_REFUSED && info.metadata[STATE_KEY] === STATE_CONFIRM;
+}
+
 /** What a result says when the plane refused the call's session: an `UNAUTHENTICATED` failure. */
 export const LOGIN_HINT = "log in again with the login tool";
 
