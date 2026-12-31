@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mintswarm_github::observe::{Observed, Operation, Outcome, RateResource, RequestObserver};
+use mintswarm_proto::job::kind::Kind;
+use mintswarm_proto::job::v1::{InteractionKind, JobKind};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 
 use super::{
@@ -207,4 +209,36 @@ async fn a_rate_limit_outside_the_scope_or_with_no_resource_counts_nothing() {
     assert_eq!(operational(&totals), vec![]);
     // The latency of each attempt is still recorded.
     assert_eq!(totals.points().len(), 2);
+}
+
+#[test]
+fn a_job_kind_has_a_source_exactly_when_it_may_lack_a_work_item() {
+    let jobs: Vec<JobKind> = (0..=i32::from(u8::MAX))
+        .filter_map(|number| JobKind::try_from(number).ok())
+        .collect();
+    assert!(
+        jobs.iter()
+            .filter(|kind| Kind::Job(**kind).may_lack_work_item())
+            .count()
+            >= 12,
+        "{jobs:?}"
+    );
+    for kind in jobs {
+        assert_eq!(
+            OperationalSource::of_kind(Kind::Job(kind)).is_some(),
+            Kind::Job(kind).may_lack_work_item(),
+            "{kind:?}"
+        );
+    }
+    let interactions: Vec<InteractionKind> = (0..=i32::from(u8::MAX))
+        .filter_map(|number| InteractionKind::try_from(number).ok())
+        .collect();
+    assert!(interactions.len() > 1, "{interactions:?}");
+    for kind in interactions {
+        assert_eq!(
+            OperationalSource::of_kind(Kind::Interaction(kind)),
+            None,
+            "{kind:?}"
+        );
+    }
 }
