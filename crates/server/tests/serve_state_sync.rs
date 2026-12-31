@@ -30,6 +30,7 @@ use mintswarm_core::blob::MemoryBlobs;
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
+use mintswarm_core::facts::plane::plane_origin;
 use mintswarm_core::item_dag::PgItemDag;
 use mintswarm_core::item_dag::sweep::sweep_key;
 use mintswarm_core::migrations;
@@ -41,6 +42,7 @@ use mintswarm_core::state_sync::{EvaluateHandler, Served};
 use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::testing::project::{parts, record};
 use mintswarm_core::testing::tracker::{FakePulls, FakeTracker, FakeWrite};
+use mintswarm_core::totals::{Polls, Totals};
 use mintswarm_core::tracker::handles::TrackingError;
 use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::watch::{
@@ -386,6 +388,7 @@ impl World {
             tables: self.tables.clone(),
             relay: self.relay.clone(),
             sink: self.sink(),
+            origin: plane_origin("0190a9b8-0000-7000-8000-000000000001", "plane-host"),
             priority,
         };
         let reports = collect(&self.reports);
@@ -529,6 +532,7 @@ impl PlaneJobHandler for Reconciled {
             Ok(Done {
                 usage: Value::Null,
                 successors: Successors::default(),
+                facts: Vec::new(),
             })
         })
     }
@@ -811,6 +815,7 @@ async fn a_project_is_swept_when_its_trust_loads() {
         ),
         world.admission.clone(),
         loaded.clone(),
+        Polls::new(Arc::new(Totals::new())),
         |_| {},
     ));
     until("the trust load", async || {
@@ -956,7 +961,7 @@ impl PlaneJobHandler for Held {
         Box::pin(async move {
             held.fetch_add(1, Ordering::SeqCst);
             if released.wait_for(|released| *released).await.is_err() {
-                return Err(AttemptFailure::failed());
+                return Err(AttemptFailure::failed().into());
             }
             inner.run(job).await
         })

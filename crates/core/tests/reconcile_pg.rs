@@ -356,7 +356,10 @@ impl Fixture {
         self.plan(key).await;
         let taken = self.take(JobKind::Reconcile).await;
         let id = taken.job.id.clone();
-        let result = handler.run(taken.job).await;
+        let result = handler
+            .run(taken.job)
+            .await
+            .map_err(|failed| failed.failure);
         match &result {
             Ok(done) => {
                 self.complete(taken.fence, done.clone()).await;

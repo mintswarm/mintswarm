@@ -231,10 +231,11 @@ fn render(entry: &BuiltinSignature) -> String {
 /// Design §11's table, one row per built-in in `BUILTIN_ACTIONS` order: name, inputs, outputs,
 /// params, outcomes, fixed state and lifetime. `check_verdict`'s `mode` and `threshold` follow the
 /// #1242 decision that makes them call-site arguments, and its outcome `unsafe` is #2055's.
-/// `add_label` is not in that table: its signature is the one `pipelines.md` plans with #1418.
+/// `add_label` is not in that table: its row is the q4 and q10 signature of #2522, `label` or
+/// `component`, exactly one, checked at load.
 /// Nor is `await_event`: its row follows #1403's design and its row in `pipelines.md`.
 const DESIGN_11: [&str; 31] = [
-    "add_label | - | - | label | done | - | persistent",
+    "add_label | - | - | label?, component? | done | - | persistent",
     "assign | - | - | reason | done | - | resource, its interaction",
     "await_children | - | - | - | done | implementing | none",
     "await_event | pr: pr_ref? | refusal: refusal? | events (events) | checks_passed, checks_failed, conflict, mergeable, approved, changes_requested, commented, merged, closed | - | none",

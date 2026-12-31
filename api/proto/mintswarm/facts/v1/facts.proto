@@ -5,6 +5,7 @@ package mintswarm.facts.v1;
 import "google/api/annotations.proto";
 import "google/protobuf/timestamp.proto";
 import "opentelemetry/proto/collector/logs/v1/logs_service.proto";
+import "opentelemetry/proto/collector/metrics/v1/metrics_service.proto";
 import "opentelemetry/proto/collector/trace/v1/trace_service.proto";
 
 // The facts: the plane's pull feed of facts and its reports over them. The
@@ -37,6 +38,20 @@ service FactsService {
   // as for every RPC.
   rpc GetReport(GetReportRequest) returns (GetReportResponse) {
     option (google.api.http) = {get: "/v1/facts/report"};
+  }
+
+  // Returns the totals snapshot: the running totals as OTel metrics. It holds
+  // one `ResourceMetrics` per live plane instance, keyed by its
+  // `service.instance.id`, with `service.name` set, and the resources of every
+  // runner sample the plane holds, passed through as the runner sent them.
+  // Cumulative counters and histograms carry their instance's start as
+  // `start_time_unix_nano` and its last flush as `time_unix_nano`. The answer
+  // is the same whichever plane instance serves it.
+  //
+  // Errors: `UNAUTHENTICATED`, `PERMISSION_DENIED` and `UNAVAILABLE` as for
+  // every RPC.
+  rpc GetTotals(GetTotalsRequest) returns (GetTotalsResponse) {
+    option (google.api.http) = {get: "/v1/facts/totals"};
   }
 }
 
@@ -89,6 +104,20 @@ message GetReportRequest {
 message GetReportResponse {
   // The report's text, byte for byte as the tool prints it.
   string text = 1;
+}
+
+// The request of `GetTotals`: empty, since the totals snapshot takes no filter,
+// window or history.
+message GetTotalsRequest {}
+
+// The totals snapshot.
+message GetTotalsResponse {
+  // The totals snapshot as one OTLP metrics export request: one
+  // `ResourceMetrics` per live plane instance, keyed by its
+  // `service.instance.id`, its points timed at the instance's last flush, and
+  // the resources of every runner sample the plane holds, passed through as
+  // the runner sent them, the same whichever plane instance serves it.
+  opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest metrics = 1;
 }
 
 // How a report groups its rows, as the tool's `--by` takes it.

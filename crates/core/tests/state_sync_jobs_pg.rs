@@ -28,17 +28,20 @@ use mintswarm_core::executor::reconcile::{NamedFieldReads, Reconcile, TrackerRea
 use mintswarm_core::executor::{
     Done, ExecutorReport, HandlerFuture, Handlers, PlaneExecutor, PlaneJobHandler, Timings,
 };
+use mintswarm_core::facts::PgFacts;
+use mintswarm_core::facts::plane::{plane_fact, plane_item, plane_origin};
 use mintswarm_core::item_dag::sweep::{SweepCommitHandler, SweepHandler, SweepProject, plan_sweep};
 use mintswarm_core::item_dag::trigger::reconcile_job;
 use mintswarm_core::item_dag::{ItemDag, PgItemDag};
+use mintswarm_core::job_log::{NewEvent, PgJobLog, Source};
 use mintswarm_core::migrations;
 use mintswarm_core::probe::ProbeVerdict;
 use mintswarm_core::projects::ProjectRoutes;
 use mintswarm_core::queue::PgJobQueue;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::state_sync::queue::{
-    Entry, EvaluateHandler, Evaluator, SWEEP_PRIORITY, StateSync, TRIGGERED_PRIORITY, evaluate_key,
-    plan_evaluate, plan_pair,
+    Entry, EvaluateHandler, Evaluator, FactWriter, SWEEP_PRIORITY, StateSync, TRIGGERED_PRIORITY,
+    evaluate_key, plan_evaluate, plan_pair,
 };
 use mintswarm_core::state_sync::rule::{BlockerChange, BlockerChangeKind, Cause};
 use mintswarm_core::state_sync::store::{CheckpointStore, PgCheckpoints};
@@ -50,11 +53,14 @@ use mintswarm_core::watch::{
     AdmissionSettings, Normalised, ProjectActions, ProjectAdmission, ProjectSenders, Senders,
     WEBHOOK_KIND, untrusted,
 };
+use mintswarm_domain::facts::catalogue::StateCause;
+use mintswarm_domain::facts::{Fact, LogFact, kinds};
 use mintswarm_domain::field::{FieldChange, FieldError, FieldRead, FieldRef, FieldSource};
-use mintswarm_domain::hosting::{CodeOwnersFile, RepoReadError, RepoReads};
-use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
+use mintswarm_domain::hosting::{CodeOwnersFile, Host, RepoReadError, RepoReads};
+use mintswarm_domain::ids::{IssueNumber, MappingName, PrNumber, ProjectId, RevId, TrackerKey};
 use mintswarm_domain::item_dag::pull::{PullKey, reconcile_pull_key};
 use mintswarm_domain::item_dag::{ItemKey, ItemState, reconcile_key};
+use mintswarm_domain::project::{Tracker, TrackerRole};
 use mintswarm_domain::queue::{Retries, RetryClass, RetryDecision};
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
@@ -70,12 +76,14 @@ use mintswarm_proto::job::queue::{
     Successors, TakeFilter, Taken,
 };
 use mintswarm_proto::job::v1::{Executor, JobKind};
+use mintswarm_proto::otlp::{self, Export};
 use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use mintswarm_proto::watch::v1::{
     Actor, GitHubWebhook, IssueDependency, ItemKind, ItemRef, Subject, WatchEvent, watch_event,
 };
 use serde_json::Value;
 use tokio::time::Instant;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls};
 
 const PROJECT: &str = "p";
@@ -774,6 +782,7 @@ impl World {
             settings(served.repository),
         )
         .with_approvals()
+        .with_facts(fact_writer(served.repository))
         .with_sink(Arc::new(move |line: &str| {
             let line: Value = serde_json::from_str(line).expect("a line is JSON");
             if line["evaluator"] == "state_sync"
@@ -928,6 +937,30 @@ impl World {
     }
 }
 
+/// The `issues` tracker record of `repository`, as the world's projects store it.
+fn issues_tracker(repository: &str) -> Tracker {
+    Tracker {
+        tracker_key: TrackerKey::new("issues").expect("a tracker key"),
+        kind: Host::Github,
+        locator: repository.to_owned(),
+        field_account: None,
+        installation_id: None,
+        role: TrackerRole::Tracking,
+        mapping: MappingName::new("default").expect("a mapping name"),
+        target: None,
+    }
+}
+
+/// The fact writer of the evaluators of `repository`, with no components.
+fn fact_writer(repository: &str) -> FactWriter {
+    FactWriter {
+        origin: plane_origin("0190a9b8-0000-7000-8000-000000000001", "plane-host"),
+        tracker: issues_tracker(repository),
+        components: None,
+        component_names: BTreeSet::new(),
+    }
+}
+
 /// A `reconcile` handler that completes at once, so the `evaluate` each delivery blocks on its
 /// number's `reconcile` runs.
 struct Reconciled;
@@ -938,6 +971,7 @@ impl PlaneJobHandler for Reconciled {
             Ok(Done {
                 usage: Value::Null,
                 successors: Successors::default(),
+                facts: Vec::new(),
             })
         })
     }
@@ -1815,7 +1849,8 @@ async fn an_evaluation_of_a_project_whose_tracker_is_a_source_is_refused_for_goo
     let failure = handler
         .run(taken.job)
         .await
-        .expect_err("a source write is refused");
+        .expect_err("a source write is refused")
+        .failure;
     assert_eq!(failure.class, RetryClass::Never);
     let decision = world
         .queue
@@ -2346,5 +2381,390 @@ async fn an_evaluate_waits_for_a_leased_reconcile_and_its_rerun() {
             project: world.p.project.clone(),
             issue: Some(IssueNumber(7)),
         })
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The transitions state-sync records.
+
+/// `event` as the ingest hands it off, with the X-GitHub-Delivery id `id`.
+fn delivery_with_id(event: WatchEvent, id: &str) -> Normalised {
+    let mut delivery = delivery(event);
+    if let Some(watch_event::Body::GithubWebhook(webhook)) = delivery.event.body.as_mut() {
+        webhook.delivery = id.to_owned();
+    }
+    delivery
+}
+
+/// The `blocked_by_removed` delivery of the link of `blocked` to `blocking`.
+fn unlinked(blocked: u64, blocking: u64) -> WatchEvent {
+    webhook(
+        "issue_dependencies",
+        "blocked_by_removed",
+        REPO,
+        blocked,
+        Some((blocked, blocking)),
+    )
+}
+
+impl World {
+    /// The facts store, on a pool of its own.
+    fn facts(&self) -> PgFacts {
+        PgFacts::new(pool_on(&self.db))
+    }
+
+    /// The stored `state_changed` facts of issue `number`, in feed order; every other fact, of
+    /// another kind or another issue, is left out.
+    async fn state_changed_of(&self, number: u64) -> Vec<kinds::StateChanged> {
+        self.facts()
+            .every(100)
+            .await
+            .expect("the facts store answers")
+            .iter()
+            .filter_map(|row| match otlp::decode_bytes(row.signal, &row.bytes) {
+                Ok(Fact::StateChanged(fact)) if fact.item.key().number() == number => {
+                    Some(fact.attributes)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Whether another transaction holds the rows `select` names: `select ... FOR UPDATE NOWAIT`
+/// in a transaction of `prober`'s, rolled back after.
+async fn held(prober: &Client, select: &str) -> bool {
+    prober.batch_execute("BEGIN").await.expect("a transaction");
+    let probed = prober
+        .query(&format!("{select} FOR UPDATE NOWAIT"), &[])
+        .await;
+    prober
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("the probe rolls back");
+    match probed {
+        Ok(_) => false,
+        Err(error) if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => true,
+        Err(error) => panic!("the probe failed: {error}"),
+    }
+}
+
+const EVALUATE_ROWS: &str = "SELECT id FROM mintswarm.jobs WHERE kind = 'JOB_KIND_EVALUATE'";
+const FACTS_HEAD_ROW: &str = "SELECT feed_id FROM mintswarm.facts_head";
+const JOB_LOG_HEAD_ROW: &str = "SELECT item_seq FROM mintswarm.job_log_head";
+
+/// A connection of its own that holds `row` `FOR UPDATE` in an open transaction.
+async fn hold(world: &World, row: &str) -> Client {
+    let (holder, connection) = world
+        .db
+        .config()
+        .connect(NoTls)
+        .await
+        .expect("the test database accepts connections");
+    tokio::spawn(connection);
+    holder.batch_execute("BEGIN").await.expect("a transaction");
+    holder
+        .batch_execute(&format!("{row} FOR UPDATE"))
+        .await
+        .expect("the lock is taken");
+    holder
+}
+
+/// Waits until a session of the test database waits on a lock.
+async fn until_waiting(world: &World) {
+    until("a session waiting on a lock", async || {
+        world
+            .count(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .await
+            > 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn one_delivery_that_changes_the_value_stores_one_state_changed_with_its_id() {
+    let world = world().await;
+    seed(&world.p.tracker.inner, 7, true, BLOCKED, &[]);
+    let _executor = world.executor(&[&world.p], SETTLE);
+    world
+        .hand_off(&world.p)
+        .on_delivery(&delivery_with_id(unlinked(7, 3), "d-1"))
+        .await
+        .expect("the hand-off plans");
+    until("the evaluation and its settle repeat", async || {
+        world.lines_of(7).len() == 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    assert_eq!(world.field(&world.p, 7).as_deref(), Some(QUEUED));
+    let facts = world.state_changed_of(7).await;
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(
+        (facts[0].from.as_str(), facts[0].to.as_str()),
+        (BLOCKED, QUEUED)
+    );
+    assert_eq!(facts[0].cause, Some(StateCause::Delivery));
+    assert_eq!(facts[0].delivery.as_deref(), Some("d-1"));
+}
+
+#[tokio::test]
+async fn a_sweep_evaluation_that_changes_the_value_stores_cause_sweep_and_no_delivery() {
+    let world = world().await;
+    seed(&world.p.tracker.inner, 7, true, BLOCKED, &[]);
+    let _executor = world.executor(&[&world.p], SETTLE);
+    plan_at(&world, 7, &Entry::swept(), SWEEP_PRIORITY).await;
+    until("the evaluation", async || {
+        world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    let facts = world.state_changed_of(7).await;
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(
+        (facts[0].from.as_str(), facts[0].to.as_str()),
+        (BLOCKED, QUEUED)
+    );
+    assert_eq!(facts[0].cause, Some(StateCause::Sweep));
+    assert_eq!(facts[0].delivery, None);
+}
+
+#[tokio::test]
+async fn an_evaluation_that_writes_no_new_value_stores_no_state_changed() {
+    let world = world().await;
+    seed(&world.p.tracker.inner, 7, true, QUEUED, &[]);
+    let _executor = world.executor(&[&world.p], SETTLE);
+    world
+        .hand_off(&world.p)
+        .on_delivery(&delivery_with_id(unlinked(7, 3), "d-1"))
+        .await
+        .expect("the hand-off plans");
+    until("the evaluation and its settle repeat", async || {
+        world.lines_of(7).len() == 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    assert!(world.lines_of(7).iter().all(|line| line["fact"].is_null()));
+    assert!(world.state_changed_of(7).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_evaluation_coalesced_from_two_deliveries_stores_cause_delivery_with_no_id() {
+    let world = world().await;
+    seed(&world.p.tracker.inner, 7, true, BLOCKED, &[]);
+    let hand_off = world.hand_off(&world.p);
+    for (blocker, id) in [(3, "d-1"), (4, "d-2")] {
+        hand_off
+            .on_delivery(&delivery_with_id(unlinked(7, blocker), id))
+            .await
+            .expect("the hand-off plans");
+    }
+    assert_eq!(world.jobs("JOB_KIND_EVALUATE").await, 1);
+    let _executor = world.executor(&[&world.p], SETTLE);
+    until("the evaluation and its settle repeat", async || {
+        world.lines_of(7).len() == 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    let facts = world.state_changed_of(7).await;
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(facts[0].cause, Some(StateCause::Delivery));
+    assert_eq!(facts[0].delivery, None);
+}
+
+#[tokio::test]
+async fn an_evaluations_fact_follows_the_row_locks_and_precedes_the_job_log_head() {
+    // With `facts_head` held, the completion waits on it holding the job's row and not the job
+    // log's head.
+    let world = world().await;
+    seed(&world.p.tracker.inner, 7, true, BLOCKED, &[]);
+    let holder = hold(&world, FACTS_HEAD_ROW).await;
+    let _executor = world.executor(&[&world.p], SETTLE);
+    plan_at(&world, 7, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
+    until("the evaluation", async || world.lines_of(7).len() == 1).await;
+    until_waiting(&world).await;
+    assert!(
+        held(&world.admin, EVALUATE_ROWS).await,
+        "the job's row is locked"
+    );
+    assert!(
+        !held(&world.admin, JOB_LOG_HEAD_ROW).await,
+        "the job log's head is not taken yet"
+    );
+    assert!(world.state_changed_of(7).await.is_empty());
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+    until("the fact", async || {
+        world.state_changed_of(7).await.len() == 1
+    })
+    .await;
+
+    // With the job log's head held, the completion still commits its fact: nothing before the
+    // append takes the head.
+    let world = self::world().await;
+    seed(&world.p.tracker.inner, 7, true, BLOCKED, &[]);
+    let holder = hold(&world, JOB_LOG_HEAD_ROW).await;
+    let _executor = world.executor(&[&world.p], SETTLE);
+    plan_at(&world, 7, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
+    until("the fact while the head is held", async || {
+        world.state_changed_of(7).await.len() == 1
+    })
+    .await;
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+}
+
+/// A plane `state_changed` of issue `number`, unique to `round`, as another writer appends it.
+fn other_fact(number: u64, round: usize) -> Export {
+    let item = plane_item(
+        &issues_tracker(REPO),
+        IssueNumber(number),
+        IssueType::Implementation,
+        Vec::new(),
+    )
+    .expect("an item");
+    let origin = plane_origin("0190a9b8-0000-7000-8000-000000000002", "other-host");
+    plane_fact(&origin, item, |item, provenance| {
+        Fact::StateChanged(LogFact {
+            item,
+            time: 1_767_000_000_000_000_000 + u64::try_from(round).unwrap_or(0),
+            concerns: None,
+            attributes: kinds::StateChanged {
+                provenance,
+                from: PLANNING.to_owned(),
+                to: QUEUED.to_owned(),
+                cause: None,
+                delivery: None,
+            },
+        })
+    })
+    .expect("a plane fact")
+}
+
+/// A plane event of a job no test plans, as another writer appends it.
+fn other_event() -> NewEvent {
+    NewEvent {
+        job_id: Some(1_000_000),
+        project_id: None,
+        issue: None,
+        attempt: None,
+        lease_epoch: None,
+        source: Source::Plane { runner: None },
+        at: None,
+        kind: "k".into(),
+        body: Vec::new(),
+        runner_job: None,
+    }
+}
+
+#[tokio::test]
+async fn evaluations_recording_transitions_beside_job_log_appends_finish_without_deadlock() {
+    const ISSUES: u64 = 8;
+    const ROUNDS: usize = 20;
+    let world = world().await;
+    for number in 1..=ISSUES {
+        seed(&world.p.tracker.inner, number, true, BLOCKED, &[]);
+    }
+    let _first = world.executor(&[&world.p], SETTLE);
+    let _second = world.executor(&[&world.p], SETTLE);
+    for number in 1..=ISSUES {
+        plan_at(&world, number, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
+    }
+    let log = PgJobLog::new(pool_on(&world.db));
+    let facts = world.facts();
+    let logs = async {
+        for _ in 0..ROUNDS {
+            log.append(other_event())
+                .await
+                .expect("the job log appends");
+        }
+    };
+    let appends = async {
+        for round in 0..ROUNDS {
+            let appended = facts
+                .append(&[other_fact(100, round)])
+                .await
+                .expect("the facts append");
+            assert_eq!(appended.stored, 1);
+        }
+    };
+    let evaluations = until("every evaluation", async || {
+        world.jobs("JOB_KIND_EVALUATE").await == 0
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(logs, appends, evaluations)
+    })
+    .await
+    .expect("every writer ends");
+    for number in 1..=ISSUES {
+        let recorded = world.state_changed_of(number).await;
+        assert_eq!(recorded.len(), 1, "#{number}: {recorded:?}");
+    }
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await,
+        0,
+        "no attempt failed, on a deadlock or otherwise"
+    );
+    assert_eq!(world.state_changed_of(100).await.len(), ROUNDS);
+}
+
+#[tokio::test]
+async fn a_write_then_an_approvals_retry_stores_its_state_changed_in_the_failure_once() {
+    let world = world().await;
+    let fake = &world.p.tracker.inner;
+    seed(fake, 7, true, BLOCKED, &[]);
+    let at = "2026-11-29T10:30:00Z";
+    fake.add_comment(
+        &IssueNumber(7),
+        Comment {
+            id: 1007,
+            author: Login(MAINTAINER.to_owned()),
+            author_is_bot: false,
+            body: "help".to_owned(),
+            created_at: at.to_owned(),
+            updated_at: at.to_owned(),
+            url: format!("https://github.com/{REPO}/issues/7#issuecomment-1"),
+        },
+    );
+    fake.fail_next_call(FakeCall::PostComment);
+    let holder = hold(&world, FACTS_HEAD_ROW).await;
+    let _executor = world.executor(&[&world.p], SETTLE);
+    plan_at(&world, 7, &Entry::swept(), SWEEP_PRIORITY).await;
+    until("the first approvals line", async || {
+        world.approvals_lines_of(7).len() == 1
+    })
+    .await;
+    until_waiting(&world).await;
+    assert!(
+        held(&world.admin, EVALUATE_ROWS).await,
+        "the job's row is locked"
+    );
+    let lines = world.approvals_lines_of(7);
+    assert_eq!(lines[0]["retry"], true, "{lines:?}");
+    assert!(world.state_changed_of(7).await.is_empty());
+    holder.batch_execute("COMMIT").await.expect("the hold ends");
+    until("the failure's fact", async || {
+        world.state_changed_of(7).await.len() == 1
+    })
+    .await;
+    until("the second evaluation", async || {
+        world.approvals_lines_of(7).len() == 2 && world.jobs("JOB_KIND_EVALUATE").await == 0
+    })
+    .await;
+    assert_eq!(
+        world.approvals_lines_of(7)[1]["wrote"],
+        serde_json::json!(["answer"])
+    );
+    let facts = world.state_changed_of(7).await;
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert_eq!(
+        (facts[0].from.as_str(), facts[0].to.as_str()),
+        (BLOCKED, QUEUED)
+    );
+    assert_eq!(facts[0].cause, Some(StateCause::Sweep));
+    assert_eq!(
+        world
+            .attempts("JOB_KIND_EVALUATE", "ATTEMPT_OUTCOME_KIND_FAILED")
+            .await,
+        1
     );
 }

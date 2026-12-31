@@ -233,6 +233,7 @@ impl PlaneJobHandler for Completes {
             Ok(Done {
                 usage: Value::Null,
                 successors: Successors::default(),
+                facts: Vec::new(),
             })
         })
     }

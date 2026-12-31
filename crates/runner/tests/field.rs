@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mintswarm_domain::facts::Fact;
+use mintswarm_domain::facts::catalogue::StateCause;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
 use mintswarm_rules::exit;
 use mintswarm_runner::tool::field;
@@ -382,6 +383,8 @@ fn state_changes(facts: &[Fact]) -> Vec<(String, String)> {
             Fact::StateChanged(log) => {
                 assert_eq!(log.item.key().to_string(), "github.com/acme/widgets#7");
                 assert_eq!(log.item.components(), ["runner"]);
+                assert_eq!(log.attributes.cause, Some(StateCause::Session));
+                assert_eq!(log.attributes.delivery, None);
                 Some((log.attributes.from.clone(), log.attributes.to.clone()))
             }
             _ => None,

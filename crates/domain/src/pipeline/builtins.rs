@@ -155,6 +155,8 @@ pub struct BuiltinSignature {
     pub outputs: &'static [OutputSig],
     /// Its load-time parameters.
     pub params: &'static [ParamSig],
+    /// Optional parameters of which a call gives exactly one, empty when there are none.
+    pub one_of: &'static [&'static str],
     /// Its outcomes.
     pub outcomes: &'static [&'static str],
     /// The lifecycle state it always runs in, when fixed in code.
@@ -196,6 +198,7 @@ const fn sig(name: &'static str) -> BuiltinSignature {
         inputs: Inputs::Fixed(&[]),
         outputs: &[],
         params: &[],
+        one_of: &[],
         outcomes: DONE,
         fixed_state: None,
         lifetime: Lifetime::NoEffect,
@@ -225,6 +228,11 @@ impl BuiltinSignature {
 
     const fn with_params(self, params: &'static [ParamSig]) -> Self {
         BuiltinSignature { params, ..self }
+    }
+
+    /// A call gives exactly one of the optional parameters `one_of`.
+    const fn with_one_of(self, one_of: &'static [&'static str]) -> Self {
+        BuiltinSignature { one_of, ..self }
     }
 
     const fn with_outcomes(self, outcomes: &'static [&'static str]) -> Self {
@@ -332,8 +340,13 @@ const REASON: ParamSig = param("reason", ParamType::String, false);
 /// The built-in actions' signatures, one per name in
 /// [`BUILTIN_ACTIONS`](super::reserved::BUILTIN_ACTIONS), in its order.
 pub const BUILTIN_SIGNATURES: [BuiltinSignature; 31] = [
+    // A literal label, or a component whose label `tracker.components` builds (#2522).
     sig("add_label")
-        .with_params(&[param("label", ParamType::String, false)])
+        .with_params(&[
+            param("label", ParamType::String, true),
+            param("component", ParamType::String, true),
+        ])
+        .with_one_of(&["label", "component"])
         .with_lifetime(Persistent),
     sig("assign")
         .with_params(&[REASON])

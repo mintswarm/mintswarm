@@ -30,6 +30,10 @@
 //! the total run out, the call gives up with [`Exhausted`]. A create's probe is the caller's own
 //! call, not bounded by the create's total; its gate is, and a gate still waiting when the total
 //! ends is cut off and ends the call. A gated idempotent call's gate is bounded the same way.
+//!
+//! Each attempt sent, a retry or one cut off at the total included, is given to the
+//! [request observer](crate::observe) with its operation class, its outcome and the time it took;
+//! a request that could not be built was never sent and is not.
 
 use std::fmt;
 use std::future::Future;
@@ -45,7 +49,8 @@ use tokio::time::Instant;
 
 use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
 
-use crate::rest::Reply;
+use crate::observe::{self, Observed, Operation, Outcome};
+use crate::rest::{GRAPHQL_PATH, Reply};
 use crate::secret::Token;
 
 /// How long to wait after a rate-limited reply that names no wait: GitHub's "Rate limits for the
@@ -444,6 +449,7 @@ impl<T: Transport> Retrying<T> {
         let mut unnamed_limits = 0;
         loop {
             attempts += 1;
+            let started = Instant::now();
             let attempt = match end {
                 // Whatever is left of the total bounds the attempt; one cut off may have landed.
                 Some(end) => tokio::time::timeout_at(end, self.transport.send(request))
@@ -451,6 +457,22 @@ impl<T: Transport> Retrying<T> {
                     .unwrap_or(Err(Failure::Timeout)),
                 None => self.transport.send(request).await,
             };
+            if let Some(outcome) = outcome(&attempt) {
+                let operation = if request.path == GRAPHQL_PATH {
+                    Operation::Graphql
+                } else {
+                    Operation::Rest
+                };
+                observe::notify(&Observed {
+                    operation,
+                    outcome,
+                    elapsed: started.elapsed(),
+                    resource: match &attempt {
+                        Ok(reply) if outcome == Outcome::RateLimited => Some(reply.resource),
+                        _ => None,
+                    },
+                });
+            }
             let (failure, floor) = match attempt {
                 Ok(reply) if reply.rate_limited => {
                     let named = reply.retry_after.or(reply.reset_wait);
@@ -533,6 +555,29 @@ impl<T: Transport> Retrying<T> {
     }
 }
 
+/// How an attempt ended, for the request observer: a rate-limited reply is a rate limit, any
+/// other 5xx a server error and any other 4xx a client error, and every other reply a success; a
+/// failure to get a reply is a transport error, but a request that could not be built was never
+/// sent and is not observed.
+fn outcome(attempt: &Attempt) -> Option<Outcome> {
+    match attempt {
+        Ok(reply) if reply.rate_limited => Some(Outcome::RateLimited),
+        Ok(reply) if reply.status.is_server_error() => Some(Outcome::ServerError),
+        Ok(reply) if reply.status.is_client_error() => Some(Outcome::ClientError),
+        Ok(_) => Some(Outcome::Success),
+        Err(Failure::Request) => None,
+        Err(Failure::RateLimited { .. }) => Some(Outcome::RateLimited),
+        Err(Failure::Status(status)) if (500..600).contains(status) => Some(Outcome::ServerError),
+        Err(Failure::Status(_)) => Some(Outcome::ClientError),
+        Err(Failure::Connect | Failure::Timeout | Failure::Reset | Failure::Body) => {
+            Some(Outcome::TransportError)
+        }
+    }
+}
+
+#[cfg(test)]
+mod observe_test;
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -590,6 +635,7 @@ mod tests {
             rate_limited: status == 429,
             retry_after: None,
             reset_wait: None,
+            resource: crate::observe::RateResource::Core,
             next_page: None,
             date: None,
             body: Vec::new(),

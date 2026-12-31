@@ -442,7 +442,7 @@ actions:
               exceeded: [{ call: escalate, params: { reason: "The implement stage still misses the agents component after its label was added" } }, stop]
           outcome:
             agents_component_missing:             # the second run reads the issue afresh
-              - { call: add_label, params: { label: "component:agents" } }
+              - { call: add_label, params: { component: agents } }
               - restart: write_code
           check:                                  # posted only on a restart from review_code
             name: mintswarm/address
