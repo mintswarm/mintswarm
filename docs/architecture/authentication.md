@@ -193,7 +193,7 @@ The calls of the settings-branch write and of both admin families are planned, i
 
 `serve` builds the keeper's token client limited to that set, with `TokenClient::with_limit`. A token asking for any permission outside the set, or above its level, is refused as `TokenError::OutsideLimit` before the token cache or any request. The plane's tracker, its keeper module and the keeper's filing (`KeeperFilers`, which `IntakeService`'s submit files through on that client) all mint within it. The bee's token client and the keeper's client behind `mintswarm-server token` are built without a limit.
 
-`CommentClient` and `IssueWrites` declare pull requests write beside issues write, since the plane comments, reacts and releases assignees on pull request numbers too. `GitHubTracker::permissions()` and `read_permissions()` are the unions of the clients each token serves.
+`CommentClient` and `IssueWrites` declare pull requests write beside issues write, since the plane comments, reacts and releases assignees on pull request numbers too. `GitHubTracker::permissions()` and `read_permissions()` are the unions of the clients each token serves. The keeper reads a pull request's issue and conversation comments with `GitHubTracker::pull_conversation_permissions()`, issues, pull requests and metadata read, because GitHub refuses an issues-only token on a pull request's number; other issue reads keep `issue_read_permissions()`, issues and metadata read.
 
 ### Reading the granted permissions
 

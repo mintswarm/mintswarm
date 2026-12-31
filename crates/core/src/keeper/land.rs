@@ -94,12 +94,12 @@ use super::landing_success::{self, Before, LandingCheck, OnWait, SuccessPost};
 use super::pipeline_pull::is_pipeline_pull;
 use super::threads::{Answered, Resolution, resolve_answered};
 use crate::mint::{MintError, MintSource, keeper_token_client};
-use crate::tracker::CheckRunPosts;
 use crate::tracker::github::{
     GitHubClients, GitHubTracker, GitHubTrackerError, InstallationTokens,
 };
 use crate::tracker::handles;
 use crate::tracker::sources::{RecordSources, SourcesError, TokenParents, resolve};
+use crate::tracker::{CheckRunPosts, PullConversations};
 use crate::watch::bee_configs;
 
 /// How many times a pull request whose mergeability GitHub has not worked out is read again.
@@ -270,6 +270,7 @@ pub trait LandTracker:
     + ArtifactReads
     + Merges
     + RepoReads
+    + PullConversations
     + TrackerBase
 {
 }
@@ -284,6 +285,7 @@ impl<T> LandTracker for T where
         + ArtifactReads
         + Merges
         + RepoReads
+        + PullConversations
         + TrackerBase
 {
 }
@@ -422,7 +424,7 @@ async fn check_rest<T: LandTracker>(
     }
     check_threads(&threads, reasons);
     let comments = tracker
-        .read_issue(IssueNumber(request.pr.0), None)
+        .read_pull_conversation(request.pr.clone())
         .await?
         .comments;
     let inline = tracker.read_review_comments(request.pr.clone()).await?;
