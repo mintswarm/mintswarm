@@ -54,6 +54,11 @@
 //!   gets reads that fail every read as unavailable: with no default row nothing is read, and with
 //!   one the check answers unavailable rather than use a possibly stale state. The check writes
 //!   nothing itself; only the recompute writes, and only when it succeeds.
+//! - **The role answer.** [`AdminCheck::check_with_role`] gives the answer with whether the
+//!   caller is an installation administrator, from the facts the check already read: its
+//!   `active` link's login is one of the config owners of the config repository's project. It is
+//!   false for an answer decided before any read. `GetAcceptedState` uses it to warn only
+//!   installation administrators of a branch that does not require Code Owners review.
 //! - **Callers.** A caller runs the check right before its write, since an owner removed after
 //!   the check answers is not caught later, and then performs its window step,
 //!   [`admin_window::perform`](crate::admin_window::perform), with [`purpose`] and [`scope`] of the action, in the transaction
@@ -161,6 +166,17 @@ impl AdminAnswer {
             reason: reason as i32,
         })
     }
+}
+
+/// What [`AdminCheck::check_with_role`] answered: the check's answer and the caller's role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    /// The admin check's answer.
+    pub answer: AdminAnswer,
+    /// Whether the caller is an installation administrator: its `active` link's login is a
+    /// config owner of the config repository's project. False when the answer was decided before
+    /// any read, or a read was unavailable.
+    pub installation_administrator: bool,
 }
 
 /// The caller's GitHub link, as the check needs it.
@@ -521,6 +537,30 @@ impl AdminCheck {
         via: Via,
         now: SystemTime,
     ) -> Result<AdminAnswer, AuthStoreError> {
+        Ok(self
+            .check_with_role(session, action, repository, via, now)
+            .await?
+            .answer)
+    }
+
+    /// The answer of [`Self::check`], with whether the caller is an installation administrator,
+    /// from the facts the check read.
+    ///
+    /// # Errors
+    ///
+    /// An [`AuthStoreError`] of the recompute's store, or of the link and binding reads.
+    pub async fn check_with_role(
+        &self,
+        session: &Session,
+        action: ActionKind,
+        repository: &str,
+        via: Via,
+        now: SystemTime,
+    ) -> Result<Checked, AuthStoreError> {
+        let early = |answer| Checked {
+            answer,
+            installation_administrator: false,
+        };
         let action_project = project_of(&self.projects, repository);
         let mut facts = AdminFacts {
             session,
@@ -535,10 +575,10 @@ impl AdminCheck {
             bootstrap_operator: false,
         };
         let Some(action_project) = facts.action_project.clone() else {
-            return Ok(decide(&facts, action, via));
+            return Ok(early(decide(&facts, action, via)));
         };
         if !is_plane_administration(action) {
-            return Ok(decide(&facts, action, via));
+            return Ok(early(decide(&facts, action, via)));
         }
         // An installation-wide action rests on the config repository's project alone, so its
         // answer does not depend on the served repository passed.
@@ -550,7 +590,7 @@ impl AdminCheck {
         }
         for project in &concerned {
             if let Err(unavailable) = self.recompute(project).await? {
-                return Ok(AdminAnswer::Unavailable(unavailable));
+                return Ok(early(AdminAnswer::Unavailable(unavailable)));
             }
         }
         let (link, bootstrap_operator) = self.caller(session).await?;
@@ -559,7 +599,7 @@ impl AdminCheck {
         if let Some(config_project) = &self.config_project {
             match self.owners(config_project).await {
                 Ok(owners) => facts.config_owners = owners,
-                Err(unavailable) => return Ok(AdminAnswer::Unavailable(unavailable)),
+                Err(unavailable) => return Ok(early(AdminAnswer::Unavailable(unavailable))),
             }
         }
         facts.project_owners = if wide {
@@ -569,10 +609,39 @@ impl AdminCheck {
         } else {
             match self.owners(&action_project).await {
                 Ok(owners) => owners,
-                Err(unavailable) => return Ok(AdminAnswer::Unavailable(unavailable)),
+                Err(unavailable) => return Ok(early(AdminAnswer::Unavailable(unavailable))),
             }
         };
-        Ok(decide(&facts, action, via))
+        Ok(Checked {
+            answer: decide(&facts, action, via),
+            installation_administrator: facts.config_project.is_some()
+                && facts.owner_of(&facts.config_owners),
+        })
+    }
+
+    /// The project that serves `repository`, `owner/name`, ignoring ASCII case: the first in
+    /// the file's order.
+    #[must_use]
+    pub fn project_of(&self, repository: &str) -> Option<ProjectId> {
+        project_of(&self.projects, repository)
+    }
+
+    /// `project`'s placement.
+    #[must_use]
+    pub fn placement(&self, project: &ProjectId) -> Option<&Placement> {
+        self.placements.get(project)
+    }
+
+    /// The ownership policy of `installation.ownership`, when it is set.
+    #[must_use]
+    pub fn policy(&self) -> Option<AcceptancePolicy> {
+        self.policy
+    }
+
+    /// How long an admin window stays open: `installation.admin_window`.
+    #[must_use]
+    pub fn window_length(&self) -> Duration {
+        self.window_length
     }
 
     /// Whether the bootstrap fallback is in force, after recomputing the config repository's

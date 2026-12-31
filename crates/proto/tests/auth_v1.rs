@@ -614,6 +614,18 @@ fn accepted_state_marks_rules_and_carries_availability() {
     );
 }
 
+/// `AcceptedBranchState.code_owner_review_warning` is field 9, a bool, so
+/// the plane warns installation administrators of a branch whose rules, read
+/// from GitHub, do not require Code Owners review.
+#[test]
+fn accepted_state_carries_the_code_owner_review_warning() {
+    use mintswarm_proto::prost_types::field_descriptor_proto::Type;
+
+    let warning = field("AcceptedBranchState", "code_owner_review_warning");
+    assert_eq!(warning.number(), 9);
+    assert_eq!(warning.r#type(), Type::Bool);
+}
+
 #[test]
 fn client_kind_values() {
     assert_values("ClientKind", "CLIENT_KIND", &["web", "cli", "console_mcp"]);
