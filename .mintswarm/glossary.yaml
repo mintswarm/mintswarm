@@ -4996,9 +4996,10 @@ terms:
     definition: >-
       The state in which no config owner with write access resolves for .mintswarm/config.yaml
       in the config repository, during which bootstrap operators hold the installation
-      administrators' plane-record actions and the config repository's accept owners.
+      administrators' plane-record actions and the config repository's accept owners, and the
+      server config file is the only source of login providers.
     kind: "project"
-    see: ["bootstrap operator", "config owner", "installation administrator"]
+    see: ["bootstrap operator", "config owner", "installation administrator", "login provider"]
     refs: ["docs/architecture/authentication.md"]
 
   - term: "admin check"
@@ -5140,3 +5141,14 @@ terms:
     kind: "domain"
     see: ["admin window"]
     refs: ["https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/sudo-mode"]
+
+  - term: "provider conflict"
+    definition: >-
+      A login provider entry of the installation document whose id the server config file
+      already defines, which the plane skips in favour of the file's provider and keeps, with
+      the accepted commit it was read at, until a read at an accepted commit no longer finds the
+      entry or serves no settings providers.
+    kind: "project"
+    see: ["login provider", "installation document", "accepted state"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["ProviderConflict"]
