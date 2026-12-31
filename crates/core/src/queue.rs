@@ -130,7 +130,7 @@ pub use crate::limited::Unanswered;
 pub(crate) use crate::limited::{LimitedClient, StatementError};
 pub(crate) use assignees::{Asked, SYNC_ASSIGNMENT, action, idle_payload};
 pub(crate) use body_rewrite::{
-    ISSUE_BODY_LIMIT, NEUTRALISE_BODY, Rewrite, body_digest, body_rewrite_job, body_rewrite_key,
+    ISSUE_BODY_LIMIT, NEUTRALISE_BODY, Rewrite, body_digest, body_rewrite_job,
 };
 pub(crate) use locked::{LockBounds, LockedTx, Snapshot, TxError, TxFailure, pg as tx_error};
 pub use locked::{LockReport, LockWait};
