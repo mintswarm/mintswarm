@@ -5090,3 +5090,12 @@ terms:
     see: ["executor", "job queue", "lease"]
     refs: ["crates/core/src/executor.rs"]
     symbols: ["PlaneExecutor"]
+
+  - term: "request observer"
+    definition: >-
+      The hook crates/github calls once per GitHub request attempt, from the retry layer and
+      from the status-page read, with the request's operation class, outcome and elapsed time,
+      and on a rate-limited outcome the limit's resource.
+    kind: "project"
+    see: ["running totals"]
+    refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2602"]
