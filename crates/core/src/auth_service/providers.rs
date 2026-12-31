@@ -493,6 +493,18 @@ impl LoginProviders {
             .collect()
     }
 
+    /// The github providers of the file layer, the server config's, by id: the providers the
+    /// GitHub link falls back to, whatever the settings layer serves.
+    pub fn file_github(&self) -> Vec<GitHubProvider> {
+        self.file
+            .values()
+            .filter_map(|entry| match &entry.provider {
+                ServedProvider::GitHub(github) => Some(github.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether no provider is served.
     pub fn is_empty(&self) -> bool {
         self.file.is_empty() && self.layer().served.is_empty()

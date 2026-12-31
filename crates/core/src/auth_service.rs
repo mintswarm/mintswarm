@@ -1390,17 +1390,13 @@ impl AuthService for AuthServiceImpl {
 
 impl AuthServiceImpl {
     /// The github provider a session of `provider` links through: that provider when it is a
-    /// served github one, or else the single github provider served.
+    /// served github one, or else the single github provider of the server config, whatever
+    /// github providers the installation document adds.
     fn link_provider(&self, provider: &ProviderId) -> Result<GitHubProvider, Status> {
         if let Some(ServedProvider::GitHub(github)) = self.providers.get(provider) {
             return Ok(github);
         }
-        let mut served = self.providers.list().into_iter().filter_map(|listed| {
-            match self.providers.get(&ProviderId(listed.id)) {
-                Some(ServedProvider::GitHub(github)) => Some(github),
-                _ => None,
-            }
-        });
+        let mut served = self.providers.file_github().into_iter();
         match (served.next(), served.next()) {
             (Some(github), None) => Ok(github),
             _ => Err(Status::failed_precondition(
