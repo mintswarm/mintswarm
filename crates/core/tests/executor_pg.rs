@@ -1594,6 +1594,17 @@ fn facts_executor(
     retries: RetrySettings,
     totals: Arc<Totals>,
 ) -> PlaneExecutor {
+    facts_executor_on(db, handlers, retries, totals, Arc::new(IssueOne))
+}
+
+/// [`facts_executor`], naming the items with `items`.
+fn facts_executor_on(
+    db: &TestDatabase,
+    handlers: Handlers,
+    retries: RetrySettings,
+    totals: Arc<Totals>,
+    items: Arc<dyn FactItems>,
+) -> PlaneExecutor {
     PlaneExecutor::start_with_facts(
         queue_on(db),
         db.config().clone(),
@@ -1604,7 +1615,7 @@ fn facts_executor(
         |_: &ExecutorReport<'_>| {},
         FailureFacts {
             origin: facts::plane::plane_origin("0190a9b8-0000-7000-8000-000000000002", "plane"),
-            items: Arc::new(IssueOne),
+            items,
             counts: Operational::new(totals),
         },
     )
@@ -2277,4 +2288,80 @@ async fn a_rate_limit_counts_inside_an_item_less_job_only() {
     assert_eq!(counted_for(&totals, "effect"), []);
     assert_eq!(operational(&totals).len(), 2);
     assert_eq!(all_facts(&admin).await, before);
+}
+
+/// Names issue 1's item once the flag is set, as a DAG names an item once its row is inserted.
+struct CreatedOnRun(Arc<AtomicBool>);
+
+impl FactItems for CreatedOnRun {
+    fn item<'a>(&'a self, job: &'a Job, issue: IssueNumber) -> ItemFuture<'a> {
+        if self.0.load(Ordering::SeqCst) {
+            IssueOne.item(job, issue)
+        } else {
+            Box::pin(async { None })
+        }
+    }
+}
+
+/// Creates its item by setting the flag, then fails its first two runs and completes the third.
+struct CreatesThenFails {
+    created: Arc<AtomicBool>,
+    runs: AtomicU32,
+}
+
+impl PlaneJobHandler for CreatesThenFails {
+    fn run(&self, _job: Job) -> HandlerFuture {
+        self.created.store(true, Ordering::SeqCst);
+        let run = self.runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if run < 2 {
+                Err(AttemptFailure::failed().into())
+            } else {
+                Ok(Done::default())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_reconcile_whose_run_creates_its_item_counts_that_failure_and_its_retries_store_facts() {
+    let (db, admin) = setup().await;
+    let queue = queue_on(&db);
+    let id = queue
+        .insert(vec![service(JobKind::Reconcile, Some(1))], vec![])
+        .await
+        .unwrap()
+        .remove(0);
+    let created = Arc::new(AtomicBool::new(false));
+    let handler = CreatesThenFails {
+        created: Arc::clone(&created),
+        runs: AtomicU32::new(0),
+    };
+    let totals = Arc::new(Totals::new());
+    let _executor = facts_executor_on(
+        &db,
+        handlers_of(JobKind::Reconcile, handler),
+        retries_of(JobKind::Reconcile, 3),
+        Arc::clone(&totals),
+        Arc::new(CreatedOnRun(created)),
+    );
+    until("the third run's success", async || {
+        attempts_logged(&admin, &id, Some("ATTEMPT_OUTCOME_KIND_SUCCEEDED")).await == 1
+    })
+    .await;
+    settle().await;
+    // The first attempt found no item before its run: it is counted and stores no fact.
+    assert_eq!(
+        counted_for(&totals, "reconcile"),
+        [
+            series("dispatch", "", 1),
+            series("error", "failed", 1),
+            series("retry", "failed", 1),
+        ]
+    );
+    // The second attempt finds the item: it stores its error and the retry to the third.
+    let facts = stored_facts(&admin).await;
+    about_issue_one(&facts);
+    assert_eq!(errors_in(&facts).len(), 1, "{facts:?}");
+    assert_eq!(retries_in(&facts), [3]);
 }
