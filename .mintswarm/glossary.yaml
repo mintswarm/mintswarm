@@ -5204,3 +5204,14 @@ terms:
     see: ["token sources"]
     refs: ["docs/architecture/projects.md#tracker-handles"]
     symbols: ["Sources::read_only_without_records"]
+
+  - term: "neutraliser mode"
+    aliases: ["Drop mode", "Span mode"]
+    definition: >-
+      The rule by which the neutraliser rewrites a source reference on one surface, Drop, which
+      replaces each one by a removal marker, or Span, which puts each one GitHub renders as text
+      into a code span; mode_for gives each surface its mode.
+    kind: "project"
+    see: ["neutraliser", "source reference"]
+    refs: ["crates/domain/src/source_ref.rs"]
+    symbols: ["NeutraliserMode", "mode_for", "DROP_MARKER"]
