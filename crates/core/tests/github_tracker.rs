@@ -29,14 +29,14 @@ use mintswarm_core::tracker::github::{
 use mintswarm_core::tracker::handles;
 use mintswarm_core::tracker::sources::ResolvedSources;
 use mintswarm_core::tracker::{
-    BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind,
+    BlockersListing, CheckRunPosts, Listing, PullConversations, ReadFailure, ReadFailureKind,
 };
 use mintswarm_domain::field::{
     FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, Host, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, ProjectId, RevId};
-use mintswarm_domain::source_ref::SourceRefs;
+use mintswarm_domain::source_ref::{SourceRefs, Surface};
 use mintswarm_domain::tracker::{
     ArtifactReads, AssignmentReason, Assignments, CodeOwners, Collaborators, CommentEdits,
     CommentReads, Comments, Cursor, Dependency, Fields, IssueType, Issues, LabelHistory,
@@ -493,6 +493,7 @@ fn reads_ask_for_read_only_sets_and_decision_writes_for_a_set_holding_the_decisi
     for read in [
         GitHubTracker::<FixedTokens>::read_permissions(),
         GitHubTracker::<FixedTokens>::issue_read_permissions(),
+        GitHubTracker::<FixedTokens>::pull_conversation_permissions(),
         GitHubRepoReads::permissions(),
     ] {
         assert!(read.is_read_only(), "{read:?}");
@@ -538,6 +539,10 @@ fn every_set_the_plane_s_keeper_client_is_asked_for_lies_within_the_plane_set() 
         (
             "tracker issue read",
             GitHubTracker::<FixedTokens>::issue_read_permissions(),
+        ),
+        (
+            "tracker pull request conversation",
+            GitHubTracker::<FixedTokens>::pull_conversation_permissions(),
         ),
         (
             "tracker thread",
@@ -588,7 +593,13 @@ async fn a_limited_merge_refuses_the_next_merge_token() {
     let tracker = shared_tracker(&github);
     tracker.merge_token().await.unwrap();
     let limited = tracker
-        .merge(&merge_token(), PR, RevId(HEAD.into()), "a title".into())
+        .merge(
+            &merge_token(),
+            PR,
+            RevId(HEAD.into()),
+            tracker.neutralise("a title", Surface::SquashTitle),
+            tracker.neutralise("", Surface::SquashMessage),
+        )
         .await;
     assert!(
         matches!(
@@ -1719,6 +1730,73 @@ fn merge_token() -> Token {
     Token::new(MERGE_TOKEN.to_owned(), u64::MAX)
 }
 
+/// A squash message of several commits with a trailer, as `commit_list` writes one.
+const SQUASH_MESSAGE: &str = "* feat(domain): read issues\n\n* fix(domain): read pulls\n\n---------\n\nCo-authored-by: Ann <ann@example.com>";
+
+#[tokio::test]
+async fn a_pull_request_with_more_commits_than_github_lists_fails_the_read() {
+    let responder = Responder::start().await;
+    let commits: Value =
+        serde_json::from_str(mintswarm_github::test_fixtures::cla::PULL_COMMITS).unwrap();
+    let page = |from: usize, count: usize| {
+        let page: Vec<Value> = (from..from + count)
+            .map(|n| {
+                let mut commit = commits[0].clone();
+                commit["sha"] = format!("{n:040x}").into();
+                commit
+            })
+            .collect();
+        Value::Array(page).to_string()
+    };
+    responder.reply(200, page(0, 100));
+    responder.reply(200, page(100, 100));
+    responder.reply(200, page(200, 50));
+    let mut pull: Value =
+        serde_json::from_str(mintswarm_github::test_fixtures::cla::PULL_COMMITS_PULL).unwrap();
+    pull["commits"] = 251.into();
+    responder.reply(200, pull.to_string());
+    let error = tracker(&responder).read_pull_commits(PR).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            GitHubTrackerError::CommitsTruncated { pr: PR, total: 251 }
+        ),
+        "{error:?}"
+    );
+    assert!(!error.may_clear(), "a longer list never clears");
+}
+
+#[tokio::test]
+async fn pull_commits_are_read_with_a_read_token() {
+    let responder = Responder::start().await;
+    responder.reply(200, mintswarm_github::test_fixtures::cla::PULL_COMMITS);
+    responder.reply(200, mintswarm_github::test_fixtures::cla::PULL_COMMITS_PULL);
+    let (tracker, asked) = recording_tracker(&responder);
+    let commits = tracker.read_pull_commits(PR).await.unwrap();
+    assert_eq!(
+        commits
+            .iter()
+            .map(|commit| commit.sha.as_str())
+            .collect::<Vec<_>>(),
+        ["1".repeat(40), "2".repeat(40), "3".repeat(40)]
+    );
+    assert_eq!(
+        commits[0].message,
+        "feat(widgets): add the gear\n\nThe gear turns the wheel.\n\nCo-authored-by: Charles Babbage <charles@example.com>"
+    );
+    assert_eq!(
+        summary(&responder.requests()),
+        [
+            format!("GET {PULL_PATH}/commits?per_page=100&page=1"),
+            format!("GET {PULL_PATH}"),
+        ]
+    );
+    assert_eq!(
+        *asked.lock().expect("poisoned"),
+        [GitHubTracker::<FixedTokens>::read_permissions()]
+    );
+}
+
 #[tokio::test]
 async fn merges_with_the_given_token_and_mints_none() {
     let responder = Responder::start().await;
@@ -1729,7 +1807,11 @@ async fn merges_with_the_given_token_and_mints_none() {
             &merge_token(),
             PR,
             RevId(HEAD.into()),
-            "feat(domain): GitHub REST reads (#400)".into(),
+            tracker.neutralise(
+                "feat(domain): GitHub REST reads (#400)",
+                Surface::SquashTitle,
+            ),
+            tracker.neutralise(SQUASH_MESSAGE, Surface::SquashMessage),
         )
         .await
         .unwrap();
@@ -1748,6 +1830,7 @@ async fn merges_with_the_given_token_and_mints_none() {
         body["commit_title"],
         "feat(domain): GitHub REST reads (#400)"
     );
+    assert_eq!(body["commit_message"], SQUASH_MESSAGE);
     let authorization = requests[0].header("authorization");
     assert!(
         authorization == Some(format!("Bearer {MERGE_TOKEN}").as_str()),
@@ -1773,7 +1856,13 @@ async fn a_moved_head_and_a_refusal_are_outcomes() {
     for _ in 0..2 {
         outcomes.push(
             tracker
-                .merge(&merge_token(), PR, RevId(HEAD.into()), "Title".into())
+                .merge(
+                    &merge_token(),
+                    PR,
+                    RevId(HEAD.into()),
+                    tracker.neutralise("Title", Surface::SquashTitle),
+                    tracker.neutralise("", Surface::SquashMessage),
+                )
                 .await
                 .unwrap(),
         );
@@ -1794,7 +1883,13 @@ async fn a_failed_merge_says_whether_it_may_have_landed() {
     let mut landed = Vec::new();
     for _ in 0..2 {
         let error = tracker
-            .merge(&merge_token(), PR, RevId(HEAD.into()), "Title".into())
+            .merge(
+                &merge_token(),
+                PR,
+                RevId(HEAD.into()),
+                tracker.neutralise("Title", Surface::SquashTitle),
+                tracker.neutralise("", Surface::SquashMessage),
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, GitHubTrackerError::Merge(_)), "{error:?}");
@@ -2270,6 +2365,32 @@ async fn reads_an_artifact_by_its_number() {
         &requests[0],
         "GET",
         "/repos/acme/widgets/issues/7/artifacts/2",
+    );
+}
+
+#[tokio::test]
+async fn a_pull_request_conversation_read_asks_for_pull_requests_read_too() {
+    let responder = Responder::start().await;
+    responder.reply(200, ISSUE_JSON);
+    responder.reply(200, COMMENTS_JSON);
+    let (tracker, asked) = recording_tracker(&responder);
+    tracker.read_pull_conversation(PrNumber(7)).await.unwrap();
+    let conversation = GitHubTracker::<FixedTokens>::pull_conversation_permissions();
+    assert_eq!(
+        asked.lock().expect("poisoned").as_slice(),
+        std::slice::from_ref(&conversation)
+    );
+    assert_eq!(
+        conversation,
+        Permissions::read(["issues", "metadata", "pull_requests"])
+    );
+    assert_ne!(conversation, Permissions::read(["issues", "metadata"]));
+    assert_eq!(
+        summary(&responder.requests()),
+        [
+            "GET /repos/acme/widgets/issues/7".to_owned(),
+            "GET /repos/acme/widgets/issues/7/comments?per_page=100&page=1".to_owned(),
+        ]
     );
 }
 

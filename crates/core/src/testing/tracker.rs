@@ -49,6 +49,11 @@
 //! and a team never seeded is not found; [`FakeTracker::fail_team_members`] makes a team's reads
 //! fail as not found or otherwise.
 //!
+//! It implements the keeper's [`PullConversations`]: each read is counted
+//! ([`FakeTracker::pull_conversation_reads`]) and then answered as [`Issues::read_issue`] answers
+//! the pull request's number from its start, so it counts as an issue read too and takes the
+//! failures a test scripts for one.
+//!
 //! It implements the keeper's [`CheckRunPosts`]: each post is recorded
 //! ([`FakeTracker::posted_check_runs`]) with the number of writes accepted before it
 //! ([`PostedCheckRun::writes_before`]), so a test can order it against a merge, and not seen by
@@ -114,14 +119,16 @@
 //! [`Fields::set_field`] of an issue once, and no read.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mintswarm_domain::cla::PrCommit;
 use mintswarm_domain::field::{
     FieldChange, FieldError, FieldFinding, FieldRead, FieldRef, FieldSource, FieldValue,
 };
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
+use mintswarm_domain::source_ref::{Neutralised, RepoLocator, SourceRefs, Surface, neutralise};
 use mintswarm_domain::tracker::{
     Artifact, ChangedFile, CheckRun, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
     Comment, CommentEdits, Comments, Cursor, Dependency, Direction, Fields, Issue, IssueRead,
@@ -148,7 +155,9 @@ use crate::intake::TicketFiler;
 use crate::item_dag::sweep::PullListing;
 use crate::keeper::land::MergeTokens;
 use crate::tracker::github::comment_key;
-use crate::tracker::{BlockersListing, CheckRunPosts, Listing, ReadFailure, ReadFailureKind};
+use crate::tracker::{
+    BlockersListing, CheckRunPosts, Listing, PullConversations, ReadFailure, ReadFailureKind,
+};
 use crate::watch::AdmissionSettings;
 
 /// The repository the fake's dependencies name, in `owner/name` form.
@@ -242,12 +251,13 @@ pub enum FakeWrite {
         issue: IssueNumber,
         blocker: IssueNumber,
     },
-    /// [`Merges::merge`], recorded on every call whatever its outcome, with the token it was
-    /// given. The token's `Debug` is redacted.
+    /// [`Merges::merge`], recorded on every call whatever its outcome, with the title, message
+    /// and token it was given. The token's `Debug` is redacted.
     Merge {
         pr: PrNumber,
         sha: RevId,
         title: String,
+        message: String,
         token: Token,
     },
 }
@@ -376,6 +386,8 @@ pub enum FakeCall {
     RequestReviewers,
     /// [`ReviewTimeline::read_review_timeline`].
     ReadReviewTimeline,
+    /// [`Merges::read_pull_commits`].
+    ReadPullCommits,
 }
 
 /// Why a fake tracker call failed.
@@ -582,6 +594,9 @@ struct State {
     /// How many times [`Teams::read_team_members`] was called, failed reads included.
     team_member_reads: usize,
     changed_files: HashMap<PrNumber, Vec<ChangedFile>>,
+    /// Each pull request's commits, oldest first, as [`FakeTracker::set_pull_commits`] seeded
+    /// them.
+    pull_commits: HashMap<PrNumber, Vec<PrCommit>>,
     check_runs: HashMap<RevId, Vec<CheckRun>>,
     /// The commits whose check run reads fail.
     failing_check_reads: HashSet<RevId>,
@@ -624,6 +639,8 @@ struct State {
     parent_reads: usize,
     /// How many times [`Issues::read_issue`] was called.
     issue_reads: usize,
+    /// How many times [`PullConversations::read_pull_conversation`] was called.
+    pull_conversation_reads: usize,
     /// How many times [`NamedFieldReads::read_named_fields`] was called.
     named_field_reads: usize,
     /// How many times [`Fields::read_field`] was called.
@@ -1104,6 +1121,7 @@ impl FakeTracker {
                 failing_teams: HashMap::new(),
                 team_member_reads: 0,
                 changed_files: HashMap::new(),
+                pull_commits: HashMap::new(),
                 check_runs: HashMap::new(),
                 failing_check_reads: HashSet::new(),
                 posted_check_runs: Vec::new(),
@@ -1127,6 +1145,7 @@ impl FakeTracker {
                 permission_reads: 0,
                 parent_reads: 0,
                 issue_reads: 0,
+                pull_conversation_reads: 0,
                 field_reads: 0,
                 named_field_reads: 0,
                 dependency_reads: 0,
@@ -1482,6 +1501,11 @@ impl FakeTracker {
         self.state().changed_files.insert(pr.clone(), files);
     }
 
+    /// Seeds the commits of `pr`, oldest first, replacing any, for [`Merges::read_pull_commits`].
+    pub fn set_pull_commits(&self, pr: &PrNumber, commits: Vec<PrCommit>) {
+        self.state().pull_commits.insert(pr.clone(), commits);
+    }
+
     /// Seeds the check runs on commit `sha`, replacing any.
     pub fn set_check_runs(&self, sha: &RevId, runs: Vec<CheckRun>) {
         self.state().check_runs.insert(sha.clone(), runs);
@@ -1660,6 +1684,11 @@ impl FakeTracker {
     /// How many times [`Issues::read_issue`] was called.
     pub fn issue_reads(&self) -> usize {
         self.state().issue_reads
+    }
+
+    /// How many times [`PullConversations::read_pull_conversation`] was called.
+    pub fn pull_conversation_reads(&self) -> usize {
+        self.state().pull_conversation_reads
     }
 
     /// How many times [`Fields::read_field`] was called, failed calls included.
@@ -3002,8 +3031,27 @@ impl MergeTokens<FakeTracker> for FakeTracker {
     }
 }
 
+/// The repository the fake's texts land on, `fake/fake`, which reads from no source.
+static FAKE_LANDING: LazyLock<RepoLocator> =
+    LazyLock::new(|| RepoLocator::parse("fake/fake").expect("a repository locator"));
+
 impl Merges for FakeTracker {
     type MergeToken = Token;
+
+    /// [`neutralise`] on `FAKE_LANDING`, `fake/fake`, with no sources, so every text comes back
+    /// byte-identical.
+    fn neutralise(&self, text: &str, surface: Surface) -> Neutralised {
+        neutralise(text, surface, &FAKE_LANDING, &SourceRefs::empty())
+    }
+
+    /// The commits [`FakeTracker::set_pull_commits`] seeded, none when it seeded none; a pull
+    /// request that was not seeded is [`FakeTrackerError::NoSuchPull`]. It fails when the test
+    /// made [`FakeCall::ReadPullCommits`] fail.
+    async fn read_pull_commits(&self, pr: PrNumber) -> Result<Vec<PrCommit>, Self::Error> {
+        let mut state = self.state();
+        state.call(FakeCall::ReadPullCommits)?;
+        state.pr_list(&pr, &state.pull_commits)
+    }
 
     /// Records the call, then answers the pull request's next script if one is queued, applying
     /// its effect on the pull request's state (see [`FakeMerge`]), and otherwise its state, in
@@ -3021,13 +3069,15 @@ impl Merges for FakeTracker {
         token: &Token,
         pr: PrNumber,
         sha: RevId,
-        title: String,
+        title: Neutralised,
+        message: Neutralised,
     ) -> Result<MergeOutcome, Self::Error> {
         let mut state = self.state();
         state.writes.push(FakeWrite::Merge {
             pr: pr.clone(),
             sha: sha.clone(),
-            title,
+            title: title.into_string(),
+            message: message.into_string(),
             token: token.clone(),
         });
         state.merge(&pr, &sha)
@@ -3035,6 +3085,15 @@ impl Merges for FakeTracker {
 
     fn may_have_landed(error: &FakeTrackerError) -> bool {
         matches!(error, FakeTrackerError::MergeLost { landed: true })
+    }
+}
+
+impl PullConversations for FakeTracker {
+    /// Counts the read, then answers as [`Issues::read_issue`] does for the pull request's number
+    /// from its start.
+    async fn read_pull_conversation(&self, pr: PrNumber) -> Result<IssueRead, Self::Error> {
+        self.state().pull_conversation_reads += 1;
+        Issues::read_issue(self, IssueNumber(pr.0), None).await
     }
 }
 

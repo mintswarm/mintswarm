@@ -157,9 +157,16 @@ impl SessionCheck {
         }
     }
 
-    /// Whether the plane serves at least one login provider.
+    /// Whether the plane serves at least one login provider now, from the server config or
+    /// from the installation document.
     pub fn serves_providers(&self) -> bool {
         !self.providers.is_empty()
+    }
+
+    /// A receiver of whether the plane serves at least one login provider, which changes when
+    /// the served set first serves one or stops serving the last.
+    pub fn served_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.providers.served_changes()
     }
 
     /// The time on the check's clock.

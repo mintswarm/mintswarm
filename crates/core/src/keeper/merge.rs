@@ -127,7 +127,7 @@ use super::land::{
 };
 use super::landing_success::{self, LandingCheck, OnWait};
 use super::pipeline_pull::is_pipeline_pull;
-use crate::tracker::{CheckRunPosts, is_eligible};
+use crate::tracker::{CheckRunPosts, PullConversations, is_eligible};
 use crate::trust_permissions::TrustRule;
 
 /// What [`merge`] is asked to do.
@@ -172,6 +172,7 @@ pub trait MergeTracker:
     + Merges
     + ReviewRequests
     + ReviewTimeline
+    + PullConversations
 {
 }
 
@@ -188,6 +189,7 @@ impl<T> MergeTracker for T where
         + Merges
         + ReviewRequests
         + ReviewTimeline
+        + PullConversations
 {
 }
 
@@ -622,7 +624,7 @@ pub async fn read<T: MergeTracker>(
     base: &BranchName,
 ) -> Result<Read, MergeError<T::Error>> {
     let comments = tracker
-        .read_issue(IssueNumber(pull.number.0), None)
+        .read_pull_conversation(pull.number.clone())
         .await
         .map_err(MergeError::Tracker)?
         .comments;

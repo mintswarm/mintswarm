@@ -13,8 +13,8 @@ use std::time::Duration;
 use mintswarm_config::{
     BootstrapOperator, ClaimRule, Error, FORWARDING_INSTRUCTIONS, GitHubAdmission,
     INSTALLATION_FILE, LISTEN_ENV, OidcSettings, OwnershipSettings, PlaneConfig, ProviderKind,
-    StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, installation_path, load_plane_config,
-    read_installation, webhook_path,
+    SETTINGS_CLIENT_SECRET_PREFIX, StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, installation_path,
+    load_plane_config, read_installation, webhook_path,
 };
 use mintswarm_domain::auth::{
     AcceptancePolicy, DEFAULT_ABSOLUTE_LIMIT, DEFAULT_ADMIN_WINDOW, DEFAULT_IDLE_LIMIT,
@@ -1041,6 +1041,62 @@ fn installation_yaml_refuses_keys_homed_elsewhere() {
     let error = read_installation("bogus: 1\n", &home, Some(&home)).expect_err("refused");
     assert_eq!(error.path(), "bogus", "{error}");
     assert!(error.message().starts_with("unknown key"), "{error}");
+}
+
+/// An `installation.yaml` with one oidc provider `sso` whose `client_secret` is `name`.
+fn oidc_installation(name: &str) -> String {
+    format!(
+        "providers:\n  sso:\n    kind: oidc\n    issuer: https://id.example.test\n    client_id: mintswarm\n    client_secret: {name}\n    admission:\n      claims: {{ groups: [engineers] }}\n"
+    )
+}
+
+#[test]
+fn installation_yaml_bounds_an_oidc_client_secret_to_its_prefix() {
+    let home = location("o/s", "mintswarm-settings", "");
+    for name in [
+        "apps-sign-in-client-secret",
+        "oidc-clients/",
+        "github-link/1",
+    ] {
+        let error = read_installation(&oidc_installation(name), &home, Some(&home))
+            .expect_err("a client secret outside oidc-clients/ is refused");
+        assert!(matches!(error, Error::Schema { .. }), "{error:?}");
+        assert_eq!(error.path(), "providers.sso.client_secret", "{error}");
+        assert_eq!(
+            error.message(),
+            "must name an entry under oidc-clients/ in the store of secrets",
+            "{error}"
+        );
+        // The message names the prefix, never the value; the prefix alone is the prefix.
+        if name != SETTINGS_CLIENT_SECRET_PREFIX {
+            assert!(!error.to_string().contains(name), "{error}");
+        }
+    }
+    let content = read_installation(&oidc_installation("oidc-clients/sso"), &home, Some(&home))
+        .expect("a client secret under oidc-clients/ is read");
+    let ProviderKind::Oidc(settings) = &content.providers[&ProviderId("sso".to_owned())].kind
+    else {
+        panic!("an oidc provider");
+    };
+    assert_eq!(
+        settings.client_secret,
+        Some(SecretRef("oidc-clients/sso".to_owned()))
+    );
+    assert_eq!(SETTINGS_CLIENT_SECRET_PREFIX, "oidc-clients/");
+    // The server config's own oidc providers still name any entry.
+    let config = oidc_entry(
+        OIDC_ISSUER,
+        &format!("{OIDC_CLIENT}\nclient_secret: oidc-sso-client"),
+        OIDC_CLAIMS,
+    )
+    .expect("loads");
+    let ProviderKind::Oidc(settings) = &config.providers[&ProviderId("sso".to_owned())].kind else {
+        panic!("an oidc provider");
+    };
+    assert_eq!(
+        settings.client_secret,
+        Some(SecretRef("oidc-sso-client".to_owned()))
+    );
 }
 
 #[test]

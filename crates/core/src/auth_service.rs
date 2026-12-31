@@ -95,8 +95,16 @@
 //!     the purpose's value name, expiring 10 minutes after issue, and returns the code with its
 //!     expiry. A host operator uses it with `mintswarm-server confirm`.
 //!
-//!   `GetAcceptedState` and `AcceptOwners` are not built yet: each answers `UNIMPLEMENTED` at
-//!   once, with no session check. `GetSession` and `ListSessions` report each session's admin
+//!   - `GetAcceptedState` and `AcceptOwners` call the session check first; their rules are in
+//!     `auth_service/accepted.rs`. On a plane that serves no accepted states
+//!     ([`AuthServiceImpl::with_accepted_states`]), `GetAcceptedState` refuses a repository that
+//!     is not `owner/name` with `INVALID_ARGUMENT` and any other with `NOT_FOUND`, and
+//!     `AcceptOwners` refuses a malformed repository or an unspecified branch with
+//!     `INVALID_ARGUMENT` and any other request as the admin check refuses an unserved
+//!     repository: `PERMISSION_DENIED` with an `ActionRefusal` of `accept_owners` and reason
+//!     `insufficient_role`.
+//!
+//!   `GetSession` and `ListSessions` report each session's admin
 //!   window from the domain's window state, with the service's window length
 //!   ([`AuthServiceImpl::with_admin_window`]): open at the time of the read, with its purpose
 //!   (unspecified for every purpose) and its closing time, `admin_window_at` plus the length;
@@ -112,17 +120,20 @@
 //!   ([`user_writes`](crate::user_writes)).
 //!
 //! The session check is in `auth_service/check.rs`, the served login providers and the token
-//! login provider in `auth_service/providers.rs`, the github login provider in
+//! login provider in `auth_service/providers.rs`, the reader of the installation document's
+//! providers in `auth_service/settings_providers.rs` ([`SettingsProviders`]), the github login provider in
 //! `auth_service/github.rs`, the oidc login provider and its issuer client in
 //! `auth_service/oidc.rs` and `auth_service/oidc/issuer.rs`, the device-login bookkeeping both
 //! share in `auth_service/device.rs`, the GitHub link in `auth_service/links.rs`, its on-demand refresh
 //! and the broken-link transition in `auth_service/link_refresh.rs`, the GitHub fresh sign-in in
-//! `auth_service/fresh_sign_in.rs`, the RepoRole cache in
+//! `auth_service/fresh_sign_in.rs`, `GetAcceptedState` and `AcceptOwners` in
+//! `auth_service/accepted.rs` ([`AcceptedStates`]), the RepoRole cache in
 //! `auth_service/repo_roles.rs`, the membership hook, which ends the sessions an organisation
 //! admitted on a removal and drops RepoRole entries, in `auth_service/membership.rs`
 //! ([`MembershipChanges`]), and the HTTP edge's web sign-in flows in `auth_service/web.rs`
 //! ([`web::WebSignIn`]).
 
+mod accepted;
 mod check;
 mod device;
 mod fresh_sign_in;
@@ -133,6 +144,7 @@ mod membership;
 mod oidc;
 mod providers;
 pub mod repo_roles;
+mod settings_providers;
 pub mod web;
 
 use std::collections::BTreeMap;
@@ -172,6 +184,7 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
+pub use accepted::{AcceptedReads, AcceptedStates, HEAD_READ_LIMIT};
 pub use check::{Caller, Clock, LAST_SEEN_DEBOUNCE, Right, SessionCheck, system_clock};
 pub use device::DevicePollError;
 pub use github::{
@@ -183,10 +196,13 @@ pub use links::GitHubLinks;
 pub use membership::{MembershipChanges, MembershipEffects};
 pub use oidc::{
     ClientSecret, DeviceAnswer, DeviceGrant, Issuer, IssuerHttp, IssuerHttpError, Metadata,
-    OidcLogin, OidcPoll, OidcProvider, loopback_uri,
+    OidcLogin, OidcPoll, OidcProvider, SecretUnusable, loopback_uri, read_client_secret,
 };
-pub use providers::{Admission, AdmitError, LoginProviders, ServedProvider, TokenProvider};
+pub use providers::{
+    Admission, AdmitError, LoginProviders, ProviderConflict, ServedProvider, TokenProvider,
+};
 use repo_roles::RepoRoleCache;
+pub use settings_providers::{SettingsProviders, SettingsRead};
 
 use crate::admin_window;
 use crate::auth_store::{
@@ -208,6 +224,7 @@ pub struct AuthServiceImpl {
     links: Option<Arc<GitHubLinks>>,
     roles: Option<RepoRoleCache>,
     admin_window: Duration,
+    accepted: Option<Arc<AcceptedStates>>,
 }
 
 impl std::fmt::Debug for AuthServiceImpl {
@@ -284,6 +301,7 @@ impl AuthServiceImpl {
             links: None,
             roles: github.map(|github| github.roles),
             admin_window: DEFAULT_ADMIN_WINDOW,
+            accepted: None,
         }
     }
 
@@ -304,9 +322,22 @@ impl AuthServiceImpl {
         self
     }
 
+    /// The service serving `GetAcceptedState` and `AcceptOwners` over `accepted`.
+    #[must_use]
+    pub fn with_accepted_states(mut self, accepted: AcceptedStates) -> Self {
+        self.accepted = Some(Arc::new(accepted));
+        self
+    }
+
     /// How long an admin window stays open.
     pub fn admin_window(&self) -> Duration {
         self.admin_window
+    }
+
+    /// The served login providers, shared with the session check and the HTTP edge, which the
+    /// settings provider reader fills with the installation document's.
+    pub fn login_providers(&self) -> Arc<LoginProviders> {
+        self.providers.clone()
     }
 
     /// The session check the service's guarded RPCs call, for other services to share.
@@ -320,7 +351,7 @@ impl AuthServiceImpl {
     }
 
     /// The served provider `id` and whether `client_kind` may log in through it.
-    fn login_provider(&self, id: &str, client_kind: i32) -> Result<&ServedProvider, Status> {
+    fn login_provider(&self, id: &str, client_kind: i32) -> Result<ServedProvider, Status> {
         client_kind_name(client_kind)?;
         self.providers
             .get(&ProviderId(id.to_owned()))
@@ -706,11 +737,6 @@ fn proto_admin_window(session: &Session, length: Duration, now: SystemTime) -> A
     }
 }
 
-/// The `UNIMPLEMENTED` status of an administration RPC that is not built yet.
-fn not_built(rpc: &str) -> Status {
-    Status::unimplemented(format!("{rpc} is not built yet"))
-}
-
 /// The `FAILED_PRECONDITION` status of a link RPC on a plane that serves no links.
 fn links_not_served() -> Status {
     Status::failed_precondition("the plane does not serve GitHub links")
@@ -786,7 +812,7 @@ impl AuthService for AuthServiceImpl {
             .providers
             .get(&stored.provider)
             .ok_or_else(device_not_found)?;
-        let (subject, facts, tokens, handle_hash) = match provider {
+        let (subject, facts, tokens, handle_hash) = match &provider {
             ServedProvider::GitHub(github) => match github.poll(&stored, &handle).await {
                 Ok(DevicePollOutcome::Pending) => return pending(),
                 Ok(DevicePollOutcome::Granted(granted)) => {
@@ -816,7 +842,7 @@ impl AuthService for AuthServiceImpl {
         };
         let opened = self
             .open_session(
-                provider,
+                &provider,
                 OpenedLogin {
                     client_kind: stored.client_kind.clone(),
                     host: stored.host.as_deref().unwrap_or_default(),
@@ -831,7 +857,7 @@ impl AuthService for AuthServiceImpl {
         drop(tokens);
         if opened.is_err() {
             // The issuer has spent the device code, so the device login goes whatever happened.
-            match provider {
+            match &provider {
                 ServedProvider::GitHub(github) => github.forget_device_login(&handle_hash).await,
                 ServedProvider::Oidc(oidc) => oidc.forget_device_login(&handle_hash).await,
                 ServedProvider::Token(_) => {}
@@ -862,7 +888,7 @@ impl AuthService for AuthServiceImpl {
             .map_err(|error| login_refused(&error))?;
         let grant = self
             .open_session(
-                provider,
+                &provider,
                 OpenedLogin {
                     client_kind: client_kind_name(request.client_kind)?,
                     host: &request.host,
@@ -1095,7 +1121,7 @@ impl AuthService for AuthServiceImpl {
         let linked = self
             .link_granted(
                 links,
-                github,
+                &github,
                 &caller.identity.id,
                 &hash,
                 &handle_hash,
@@ -1276,7 +1302,7 @@ impl AuthService for AuthServiceImpl {
         };
         let opened = self
             .fresh_granted(
-                github,
+                &github,
                 self.links.as_deref(),
                 &caller.session.id,
                 Some((&hash, &handle_hash)),
@@ -1365,32 +1391,46 @@ impl AuthService for AuthServiceImpl {
 
     async fn get_accepted_state(
         &self,
-        _request: Request<GetAcceptedStateRequest>,
+        request: Request<GetAcceptedStateRequest>,
     ) -> Result<Response<GetAcceptedStateResponse>, Status> {
-        Err(not_built("GetAcceptedState"))
+        let caller = self.check.authenticate(request.metadata()).await?;
+        let request = request.into_inner();
+        let Some(accepted) = &self.accepted else {
+            accepted::check_repository(&request.repository)?;
+            return Err(accepted::not_served());
+        };
+        let now = (self.clock)();
+        accepted.get(&caller, request, now).await.map(Response::new)
     }
 
     async fn accept_owners(
         &self,
-        _request: Request<AcceptOwnersRequest>,
+        request: Request<AcceptOwnersRequest>,
     ) -> Result<Response<AcceptOwnersResponse>, Status> {
-        Err(not_built("AcceptOwners"))
+        let caller = self.check.authenticate(request.metadata()).await?;
+        let request = request.into_inner();
+        let Some(accepted) = &self.accepted else {
+            accepted::check_request(&request)?;
+            return Err(accepted::refused(
+                mintswarm_proto::auth::v1::AvailabilityReason::InsufficientRole,
+            ));
+        };
+        accepted
+            .accept(&caller, request, &self.clock)
+            .await
+            .map(Response::new)
     }
 }
 
 impl AuthServiceImpl {
     /// The github provider a session of `provider` links through: that provider when it is a
-    /// served github one, or else the single github provider served.
-    fn link_provider(&self, provider: &ProviderId) -> Result<&GitHubProvider, Status> {
+    /// served github one, or else the single github provider of the server config, whatever
+    /// github providers the installation document adds.
+    fn link_provider(&self, provider: &ProviderId) -> Result<GitHubProvider, Status> {
         if let Some(ServedProvider::GitHub(github)) = self.providers.get(provider) {
             return Ok(github);
         }
-        let mut served = self.providers.list().into_iter().filter_map(|listed| {
-            match self.providers.get(&ProviderId(listed.id)) {
-                Some(ServedProvider::GitHub(github)) => Some(github),
-                _ => None,
-            }
-        });
+        let mut served = self.providers.file_github().into_iter();
         match (served.next(), served.next()) {
             (Some(github), None) => Ok(github),
             _ => Err(Status::failed_precondition(

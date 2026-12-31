@@ -4,7 +4,10 @@
 //! stored session and its expiry cap; a revoked, expired or removed static login token ending its
 //! sessions at the next request; the caller's own sessions listed and revoked; the
 //! `last_seen` debounce; and `BeginHostConfirm` storing a code bound to the calling session and
-//! refusing a purpose outside plane administration. No real credential or network is used.
+//! refusing a purpose outside plane administration; and `GetAcceptedState` and `AcceptOwners`
+//! checking the session first and, on a plane that serves no accepted states, answering
+//! `NOT_FOUND` and the admin check's refusal of an unserved repository. No real credential or
+//! network is used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
 
@@ -28,15 +31,17 @@ use mintswarm_proto::auth::v1::auth_service_server::AuthService;
 use mintswarm_proto::auth::v1::begin_login_response::Start;
 use mintswarm_proto::auth::v1::complete_login_request::Credentials;
 use mintswarm_proto::auth::v1::{
-    AcceptOwnersRequest, ActionKind, BeginFreshSignInRequest, BeginHostConfirmRequest,
-    BeginLinkRequest, BeginLoginRequest, ClientKind, CompleteFreshSignInRequest,
-    CompleteLinkRequest, CompleteLoginRequest, GetAcceptedStateRequest, GetLinkRequest,
-    GetSessionRequest, ListProvidersRequest, ListSessionsRequest, LogoutRequest, LoopbackRedirect,
+    AcceptOwnersRequest, AcceptedBranch as WireBranch, ActionKind, ActionRefusal,
+    AvailabilityReason, BeginFreshSignInRequest, BeginHostConfirmRequest, BeginLinkRequest,
+    BeginLoginRequest, ClientKind, CompleteFreshSignInRequest, CompleteLinkRequest,
+    CompleteLoginRequest, GetAcceptedStateRequest, GetLinkRequest, GetSessionRequest,
+    ListProvidersRequest, ListSessionsRequest, LogoutRequest, LoopbackRedirect,
     PollDeviceLinkRequest, PollDeviceLoginRequest, PollFreshSignInRequest,
     ProviderKind as WireKind, RevokeSessionRequest, SessionGrant, UnlinkRequest,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::prost_types;
+use prost::{Message as _, Name as _};
 use tokio_postgres::{Client, NoTls};
 use tonic::metadata::MetadataValue;
 use tonic::{Code, Request, Status};
@@ -398,48 +403,81 @@ async fn every_guarded_rpc_without_a_session_is_unauthenticated() {
     }
 }
 
-/// The result of each administration RPC not built yet for a default request, with the session
-/// `token` or none.
-async fn every_administration_rpc(service: &AuthServiceImpl, token: Option<&str>) -> Vec<Status> {
+/// `GetAcceptedState` for `repository` and `AcceptOwners` for `repository` and `branch`, with
+/// the session `token` or none.
+async fn accepted_state_rpcs(
+    service: &AuthServiceImpl,
+    token: Option<&str>,
+    repository: &str,
+    branch: WireBranch,
+) -> (Status, Status) {
     fn request<T>(message: T, token: Option<&str>) -> Request<T> {
         match token {
             Some(token) => with_bearer(message, token),
             None => Request::new(message),
         }
     }
-    let mut results = Vec::new();
-    let mut push = |result: Result<(), Status>| {
-        results.push(result.expect_err("the RPC is refused"));
-    };
-    push(
-        service
-            .get_accepted_state(request(GetAcceptedStateRequest::default(), token))
-            .await
-            .map(drop),
-    );
-    push(
-        service
-            .accept_owners(request(AcceptOwnersRequest::default(), token))
-            .await
-            .map(drop),
-    );
-    results
+    let get = service
+        .get_accepted_state(request(
+            GetAcceptedStateRequest {
+                repository: repository.to_owned(),
+            },
+            token,
+        ))
+        .await
+        .expect_err("the plane serves no accepted states");
+    let accept = service
+        .accept_owners(request(
+            AcceptOwnersRequest {
+                repository: repository.to_owned(),
+                branch: branch as i32,
+                commit: "0".repeat(40),
+            },
+            token,
+        ))
+        .await
+        .expect_err("the plane serves no accepted states");
+    (get, accept)
 }
 
 #[tokio::test]
-async fn the_administration_rpcs_answer_unimplemented() {
+async fn the_accepted_state_rpcs_check_the_session_and_answer_without_accepted_states() {
     let world = setup().await;
+    let (get, accept) =
+        accepted_state_rpcs(&world.service, None, "acme/widgets", WireBranch::Default).await;
+    assert_eq!(get.code(), Code::Unauthenticated, "{get:?}");
+    assert_eq!(accept.code(), Code::Unauthenticated, "{accept:?}");
     world
         .store_token("ci", TOKEN, CI_TOKEN, t0() + 90 * DAY)
         .await;
     let token = session_token(&world.login(TOKEN, CI_TOKEN, "laptop").await.unwrap());
-    for session in [None, Some(token.as_str())] {
-        let results = every_administration_rpc(&world.service, session).await;
-        assert_eq!(results.len(), 2);
-        for status in results {
-            assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
-        }
-    }
+    let session = Some(token.as_str());
+    let (get, accept) =
+        accepted_state_rpcs(&world.service, session, "acme/widgets", WireBranch::Default).await;
+    assert_eq!(get.code(), Code::NotFound, "{get:?}");
+    assert_eq!(accept.code(), Code::PermissionDenied, "{accept:?}");
+    let details = tonic_types::pb::Status::decode(accept.details()).expect("the details decode");
+    let refusal = details
+        .details
+        .iter()
+        .find(|any| any.type_url.ends_with(&ActionRefusal::full_name()))
+        .expect("the status carries an ActionRefusal");
+    let refusal =
+        ActionRefusal::decode(refusal.value.as_slice()).expect("the ActionRefusal decodes");
+    assert_eq!(refusal.action, ActionKind::AcceptOwners as i32);
+    assert_eq!(refusal.reason, AvailabilityReason::InsufficientRole as i32);
+    let (get, accept) =
+        accepted_state_rpcs(&world.service, session, "widgets", WireBranch::Unspecified).await;
+    assert_eq!(get.code(), Code::InvalidArgument, "{get:?}");
+    assert_eq!(accept.code(), Code::InvalidArgument, "{accept:?}");
+    let (_, accept) = accepted_state_rpcs(
+        &world.service,
+        session,
+        "acme/widgets",
+        WireBranch::Unspecified,
+    )
+    .await;
+    assert_eq!(accept.code(), Code::InvalidArgument, "{accept:?}");
 }
 
 /// The number of `host_confirmations` rows.

@@ -1,7 +1,7 @@
-//! A scripted [`OwnershipReads`] and [`BranchRulesReads`] of one repository for tests: a commit
-//! graph, branch heads, merged changes, CODEOWNERS texts, roles and branch rules set by the test,
-//! with comparisons computed from the graph as GitHub's compare answers them, one read the test
-//! names failing, and every read logged.
+//! A scripted [`OwnershipReads`], [`BranchRulesReads`] and [`FileReads`] of one repository for
+//! tests: a commit graph, branch heads, merged changes, CODEOWNERS texts, other files, roles and
+//! branch rules set by the test, with comparisons computed from the graph as GitHub's compare
+//! answers them, one read the test names failing, and every read logged.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
@@ -14,8 +14,12 @@ use mintswarm_domain::vcs::{BranchName, RepoPath};
 use mintswarm_github::{BranchRule, CommitRange, CompareStatus, RangeCommit};
 
 use crate::accepted_states::{
-    BranchRulesReads, CommitFacts, OwnershipRead, OwnershipReads, Unavailable,
+    BranchRulesReads, CommitFacts, FileList, FileReads, FileText, OwnershipRead, OwnershipReads,
+    Unavailable,
 };
+
+/// The path the CODEOWNERS texts of [`FakeOwnership::codeowners`] are read at.
+const CODEOWNERS: &str = ".github/CODEOWNERS";
 
 /// One commit of the graph.
 #[derive(Clone, Debug)]
@@ -35,13 +39,18 @@ struct State {
     codeowners: HashMap<RevId, String>,
     roles: HashMap<String, RepoRole>,
     rules: HashMap<String, Vec<BranchRule>>,
+    /// Each file set at a commit: its content, or `None` where the commit removes it.
+    files: HashMap<(RevId, String), Option<FileText>>,
+    /// The directories whose listing is too large, at every commit.
+    too_large_dirs: BTreeSet<String>,
     fail: Option<&'static str>,
     calls: Vec<String>,
 }
 
 /// The scripted reads of one repository. A commit's CODEOWNERS file is the text set at the
-/// nearest commit of its first-parent line; a login without a role set has no access, and a
-/// branch without rules set has none.
+/// nearest commit of its first-parent line, and so is any other file set with
+/// [`FakeOwnership::file`]; a login without a role set has no access, and a branch without rules
+/// set has none.
 #[derive(Debug, Default)]
 pub struct FakeOwnership {
     state: Mutex<State>,
@@ -117,6 +126,60 @@ impl FakeOwnership {
             node.codeowners_change = true;
         }
         self
+    }
+
+    /// Sets the file at `path` to `text` from `commit` on.
+    pub fn file(&self, commit: &RevId, path: &str, text: &str) -> &Self {
+        self.set_file(commit, path, Some(FileText::Text(text.to_owned())))
+    }
+
+    /// Sets the file at `path` to bytes that are not UTF-8 text from `commit` on.
+    pub fn binary_file(&self, commit: &RevId, path: &str) -> &Self {
+        self.set_file(commit, path, Some(FileText::NotText))
+    }
+
+    /// Sets the file at `path` to one too large to read inline from `commit` on.
+    pub fn too_large_file(&self, commit: &RevId, path: &str) -> &Self {
+        self.set_file(commit, path, Some(FileText::TooLarge))
+    }
+
+    /// Makes the listing of `dir` too large at every commit.
+    pub fn too_large_dir(&self, dir: &str) -> &Self {
+        self.state().too_large_dirs.insert(dir.to_owned());
+        self
+    }
+
+    /// Removes the file at `path` from `commit` on.
+    pub fn remove_file(&self, commit: &RevId, path: &str) -> &Self {
+        self.set_file(commit, path, None)
+    }
+
+    fn set_file(&self, commit: &RevId, path: &str, content: Option<FileText>) -> &Self {
+        self.state()
+            .files
+            .insert((commit.clone(), path.to_owned()), content);
+        self
+    }
+
+    /// The content of `path` at `commit`: the nearest one set on its first-parent line, a
+    /// CODEOWNERS text standing for `.github/CODEOWNERS`.
+    fn file_at(state: &State, commit: &RevId, path: &str) -> Option<FileText> {
+        let mut at = Some(commit.clone());
+        while let Some(commit) = at {
+            if let Some(content) = state.files.get(&(commit.clone(), path.to_owned())) {
+                return content.clone();
+            }
+            if path == CODEOWNERS
+                && let Some(text) = state.codeowners.get(&commit)
+            {
+                return Some(FileText::Text(text.clone()));
+            }
+            at = state
+                .nodes
+                .get(&commit)
+                .and_then(|node| node.parents.first().cloned());
+        }
+        None
     }
 
     /// Sets the merged change whose merge commit `commit` is.
@@ -341,6 +404,47 @@ impl BranchRulesReads for FakeOwnership {
                     .get(&branch.0)
                     .cloned()
                     .unwrap_or_default()
+            });
+        Box::pin(async move { result })
+    }
+}
+
+impl FileReads for FakeOwnership {
+    fn text_at<'a>(
+        &'a self,
+        commit: &'a RevId,
+        path: &'a str,
+    ) -> OwnershipRead<'a, Option<FileText>> {
+        let result = self
+            .read("file_text", format!("file_text {} {path}", commit.0))
+            .map(|()| Self::file_at(&self.state(), commit, path));
+        Box::pin(async move { result })
+    }
+
+    fn files_under<'a>(&'a self, commit: &'a RevId, dir: &'a str) -> OwnershipRead<'a, FileList> {
+        let result = self
+            .read("file_list", format!("file_list {} {dir}", commit.0))
+            .map(|()| {
+                let state = self.state();
+                if state.too_large_dirs.contains(dir) {
+                    return FileList::TooLarge;
+                }
+                let mut paths: BTreeSet<String> =
+                    state.files.keys().map(|(_, path)| path.clone()).collect();
+                if Self::file_at(&state, commit, CODEOWNERS).is_some() {
+                    paths.insert(CODEOWNERS.to_owned());
+                }
+                let paths = paths
+                    .into_iter()
+                    .filter(|path| {
+                        dir.is_empty()
+                            || path
+                                .strip_prefix(dir)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                    .filter(|path| Self::file_at(&state, commit, path).is_some())
+                    .collect();
+                FileList::Files(paths)
             });
         Box::pin(async move { result })
     }

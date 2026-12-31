@@ -175,7 +175,7 @@ impl UserWrite {
 
     /// Whether `target` fits the write, with no call: an edit and a reaction need a comment, a
     /// review a pull request, an artefact update, a field and the three approvals an issue, and a
-    /// comment and the labels take an issue or a pull request.
+    /// comment and the labels take an issue or a pull request. No item write takes a repository.
     ///
     /// # Errors
     ///
@@ -242,8 +242,8 @@ pub enum UserWriteError {
 /// only.
 #[derive(Clone, Debug)]
 pub struct UserWrites {
-    api_base: String,
-    clock: Clock,
+    pub(super) api_base: String,
+    pub(super) clock: Clock,
 }
 
 impl UserWrites {
@@ -279,7 +279,11 @@ impl UserWrites {
                 value: target.repository().to_owned(),
             })
         })?;
-        let issue = IssueNumber(target.number());
+        let issue = IssueNumber(
+            target
+                .number()
+                .ok_or(InvalidTarget { kind: write.kind() })?,
+        );
         match write {
             UserWrite::Comment { body }
             | UserWrite::ApproveDesign { body }
@@ -374,7 +378,7 @@ impl UserWrites {
     }
 
     /// A content budget of the write's own.
-    fn limiter(&self) -> Arc<ContentLimiter> {
+    pub(super) fn limiter(&self) -> Arc<ContentLimiter> {
         Arc::new(ContentLimiter::new(self.clock.clone()))
     }
 
@@ -416,12 +420,14 @@ async fn set_field(
 fn comment_of(target: &Target, kind: ActionKind) -> Result<u64, UserWriteError> {
     match target {
         Target::Comment { comment, .. } => Ok(*comment),
-        Target::Item { .. } | Target::Pull { .. } => Err(InvalidTarget { kind }.into()),
+        Target::Item { .. } | Target::Pull { .. } | Target::Repository { .. } => {
+            Err(InvalidTarget { kind }.into())
+        }
     }
 }
 
 /// A client that could not be built: its repository's name is not one GitHub takes.
-fn not_built(error: &ClientError) -> UserWriteError {
+pub(super) fn not_built(error: &ClientError) -> UserWriteError {
     UserWriteError::Failed {
         detail: error.to_string(),
         may_clear: false,
@@ -431,7 +437,7 @@ fn not_built(error: &ClientError) -> UserWriteError {
 
 /// A call its retries gave up on: a rate limit ends it with its wait, anything else may have
 /// landed when an attempt was made.
-fn exhausted(exhausted: &Exhausted) -> UserWriteError {
+pub(super) fn exhausted(exhausted: &Exhausted) -> UserWriteError {
     match exhausted.last {
         Failure::RateLimited { wait } => UserWriteError::RateLimited {
             wait: wait.unwrap_or(SECONDARY_LIMIT_WAIT),
@@ -445,7 +451,7 @@ fn exhausted(exhausted: &Exhausted) -> UserWriteError {
 }
 
 /// A status that is not a refusal: a server error may clear.
-fn status(detail: String, status: u16) -> UserWriteError {
+pub(super) fn status(detail: String, status: u16) -> UserWriteError {
     match status {
         401 => UserWriteError::Unauthorised { detail },
         _ => UserWriteError::Failed {
@@ -457,7 +463,7 @@ fn status(detail: String, status: u16) -> UserWriteError {
 }
 
 /// An answer GitHub gave with a success that cannot be read: the write landed.
-fn unreadable(detail: String) -> UserWriteError {
+pub(super) fn unreadable(detail: String) -> UserWriteError {
     UserWriteError::Failed {
         detail,
         may_clear: false,
@@ -502,7 +508,7 @@ fn comment_error(error: CommentError) -> UserWriteError {
 }
 
 /// A review's error.
-fn pull_error(error: PullWriteError) -> UserWriteError {
+pub(super) fn pull_error(error: PullWriteError) -> UserWriteError {
     let detail = error.to_string();
     match error {
         PullWriteError::Refused { .. } | PullWriteError::NotFound { .. } => {

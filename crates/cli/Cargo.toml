@@ -14,10 +14,16 @@ workspace = true
 name = "mintswarm"
 path = "src/main.rs"
 
+[features]
+# The Postgres test of `tests/facts_import.rs`, through `mintswarm_core::testing::pg`; enabled
+# only explicitly, as in mintswarm-core.
+pg-tests = ["mintswarm-core/pg-tests"]
+
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 # The Control API's generated client and messages, and the descriptor pool the output is
-# written through. The CLI's only workspace dependency: it links no server or runner code.
+# written through. The only workspace dependency of the binary: it links no server or runner
+# code.
 mintswarm-proto = { path = "../proto" }
 # `Message` and `Name`, for the output's descriptor lookup and binary round trip.
 prost = { workspace = true }
@@ -44,6 +50,13 @@ tonic-types = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# The facts table, its migrations and test database, and the `FactsService` the test hosts;
+# only for `tests/facts_import.rs`.
+mintswarm-core = { path = "../core" }
+# The tool's report pipeline the output is compared with; only for `tests/facts_import.rs`.
+mintswarm-rules = { path = "../rules" }
+# `facts import`, which loads the fixture journal; only for `tests/facts_import.rs`.
+mintswarm-server = { path = "../server" }
 # The pty, its termios and the SIGINT of the token prompt tests.
 rustix = { workspace = true, features = ["pty", "termios", "process"] }
 tempfile = { workspace = true }

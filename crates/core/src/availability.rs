@@ -1,5 +1,6 @@
-//! Action availability (design #634 §5, §9 and §14): for each action on an item or pull request,
-//! whether a client offers it, asks for confirmation first, or opens GitHub at a fallback URL.
+//! Action availability (design #634 §5, §9 and §14): for each action on an item, a pull request
+//! or a repository, whether a client offers it, asks for confirmation first, or opens GitHub at a
+//! fallback URL.
 //!
 //! [`decide`] is a pure function over the [`Facts`] of one caller on one repository, which
 //! [`load`] fills once per caller and repository. It checks, in this order, for one action:
@@ -52,7 +53,8 @@ use mintswarm_rules::approver::{IssueOwner, NotApprover, issue_approver};
 
 use crate::action_endpoints::{self, Endpoint};
 
-/// What an item or pull request's action is decided on.
+/// What an action is decided on: an item, a pull request, a comment, or a repository for the
+/// admin writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// An issue, with its owner when the plane knows it.
@@ -80,6 +82,12 @@ pub enum Target {
         /// The comment's id.
         comment: u64,
     },
+    /// A repository, for the endpoint admin rows: its settings, and its owner organisation's
+    /// issue types and issue fields.
+    Repository {
+        /// `owner/name`.
+        repository: String,
+    },
 }
 
 impl Target {
@@ -88,16 +96,18 @@ impl Target {
         match self {
             Self::Item { repository, .. }
             | Self::Pull { repository, .. }
-            | Self::Comment { repository, .. } => repository,
+            | Self::Comment { repository, .. }
+            | Self::Repository { repository } => repository,
         }
     }
 
-    /// The target's issue or pull request number.
-    pub fn number(&self) -> u64 {
+    /// The target's issue or pull request number; `None` for a repository.
+    pub fn number(&self) -> Option<u64> {
         match self {
             Self::Item { number, .. }
             | Self::Pull { number, .. }
-            | Self::Comment { number, .. } => *number,
+            | Self::Comment { number, .. } => Some(*number),
+            Self::Repository { .. } => None,
         }
     }
 }

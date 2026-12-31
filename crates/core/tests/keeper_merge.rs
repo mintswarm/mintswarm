@@ -1477,6 +1477,8 @@ async fn the_evaluation_merges_a_ready_pr_on_its_own_reads() {
     assert!(!evaluation.retry, "{evaluation:?}");
     assert_eq!(evaluation.line["evaluator"], "keeper-merge");
     assert_eq!(evaluation.line["outcome"], "merged", "{evaluation:?}");
+    // `merge::read` reads the PR's conversation through the pull request read, once.
+    assert_eq!(fake.pull_conversation_reads(), 1);
     assert_eq!(records(&fake), 1);
     assert_eq!(merges(&fake), vec![(head(), format!("{TITLE} (#{PR})"))]);
     assert_eq!(releases(&fake), 1);

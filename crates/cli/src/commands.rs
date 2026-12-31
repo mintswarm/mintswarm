@@ -1,6 +1,7 @@
-//! The commands: each builds one request, makes its one `ObserveService` or `IntakeService`
-//! call and prints the answer. The ticket commands are in [`crate::tickets`], and `login`,
-//! `logout`, `link` and `unlink` in [`crate::auth`].
+//! The commands: each builds one request, makes its one `ObserveService`, `IntakeService` or
+//! `FactsService` call and prints the answer. The ticket commands are in [`crate::tickets`],
+//! the facts command in [`crate::facts`], and `login`, `logout`, `link` and `unlink` in
+//! [`crate::auth`].
 //!
 //! Every call carries the stored session, when there is one, as `authorization: Bearer`. A
 //! command's first call is preceded by one `AuthService.GetSession` check of that session, so a
@@ -34,7 +35,10 @@ use tonic::{Code, Request, Response, Status};
 use crate::config::Config;
 use crate::error::Error;
 use crate::store::{SessionToken, Store};
-use crate::{Cli, Command, Items, Jobs, Page, Projects, Pulls, Runs, auth, availability, tickets};
+use crate::{
+    Cli, Command, Facts, Items, Jobs, Page, Projects, Pulls, Runs, auth, availability, facts,
+    tickets,
+};
 
 /// How long the connect to the plane may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -201,6 +205,12 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
             )
         }
         Command::Tickets(command) => tickets::run(&connection, project, *command).await,
+        Command::Facts(Facts::Report {
+            window,
+            by,
+            format,
+            at,
+        }) => facts::report(&connection, window, by, format, at).await,
         Command::Login { provider } => auth::login(connection.without_session(), provider).await,
         Command::Logout => auth::logout(connection).await,
         Command::Link => auth::link(connection).await,

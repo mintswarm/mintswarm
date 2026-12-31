@@ -1,7 +1,7 @@
 //! The plane's tracker adapters: implementations of the capability traits of
 //! [`mintswarm_domain::tracker`] over a tracker's API, design §9, and the plane's own
 //! capabilities beside them: the sweep's [`Listing`] and [`BlockersListing`], and the keeper's
-//! [`CheckRunPosts`].
+//! [`CheckRunPosts`] and [`PullConversations`].
 
 pub mod github;
 pub mod handles;
@@ -16,11 +16,11 @@ use mintswarm_config::Eligibility;
 use mintswarm_domain::engine::IssueFacts;
 use mintswarm_domain::field::FieldError;
 use mintswarm_domain::hosting::RepoReadError;
-use mintswarm_domain::ids::IssueNumber;
 use mintswarm_domain::ids::RevId;
+use mintswarm_domain::ids::{IssueNumber, PrNumber};
 use mintswarm_domain::queue::RetryClass;
 use mintswarm_domain::retry::{Exhausted, Failure};
-use mintswarm_domain::tracker::{Issue, Issues, LabelHistory, TrackerBase};
+use mintswarm_domain::tracker::{Issue, IssueRead, Issues, LabelHistory, TrackerBase};
 use mintswarm_github::{
     CheckRunContent, CheckRunState, IssueFilter, IssueList, IssueQuery, OpenIssues, PullSummary,
 };
@@ -189,6 +189,21 @@ pub trait BlockersListing: Listing {
         &self,
         filter: &IssueFilter,
     ) -> impl Future<Output = Result<OpenIssues, Self::Error>> + Send;
+}
+
+/// Reads a pull request's conversation: its issue and its conversation comments, which the
+/// keeper's merge and landing read the steers and approvals from.
+///
+/// It is a core-side capability, beside the domain traits, as [`CheckRunPosts`] is: only the
+/// plane's keeper reads a pull request's conversation under its own token set, since a host may
+/// refuse an issue read's narrower token on a pull request's number.
+pub trait PullConversations: TrackerBase {
+    /// Reads pull request `pr`'s issue and every conversation comment on it, as
+    /// [`Issues::read_issue`] reads an issue from its start.
+    fn read_pull_conversation(
+        &self,
+        pr: PrNumber,
+    ) -> impl Future<Output = Result<IssueRead, Self::Error>> + Send;
 }
 
 /// Posts a check run on a commit as the tracker's App: the keeper's skipped poster and its merge

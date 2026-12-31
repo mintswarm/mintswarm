@@ -99,7 +99,8 @@ pub use homes::{
 pub use installation::{
     BootstrapOperator, ClaimRule, FORWARDING_INSTRUCTIONS, GitHubAdmission, InstallationContent,
     InstallationSettings, OidcSettings, OwnershipSettings, ProviderKind, ProviderSettings,
-    StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, read_installation, webhook_path,
+    SETTINGS_CLIENT_SECRET_PREFIX, StatedRules, WEBHOOK_PATH, WEBHOOK_ROLES, read_installation,
+    settings_client_secret, webhook_path,
 };
 pub use mapping::TrackerMapping;
 pub use permission_sources::{

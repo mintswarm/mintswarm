@@ -55,8 +55,9 @@ use mintswarm_core::keeper::land::{
 use mintswarm_core::keeper::landing_success::OnWait;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::testing::tracker::{
-    FakeChange, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
+    FakeCall, FakeChange, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
 };
+use mintswarm_domain::cla::{CommitIdentity, PrCommit};
 use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::setup::ProjectSetup;
@@ -560,6 +561,7 @@ async fn check_case(name: &str, spec: &Spec, expect: Expect) {
                 pr,
                 sha: at,
                 title,
+                message,
                 token,
             } = &merges[0]
             else {
@@ -572,6 +574,8 @@ async fn check_case(name: &str, spec: &Spec, expect: Expect) {
                 &format!("{} (#{})", spec.pull.title, spec.pull.number.0),
                 "{name}"
             );
+            // No commits are seeded, so the rebuilt list is empty.
+            assert_eq!(message, "", "{name}");
             assert_eq!(token.expose(), MERGE_TOKEN, "{name}");
         }
         Expect::Passed => {
@@ -1891,6 +1895,73 @@ async fn a_merge_reads_back_merged_at_and_what_it_closes() {
     assert!(!closes("Closes #3910", &IssueNumber(391)));
 }
 
+fn pr_commit(sha: char, name: &str, email: &str, message: &str) -> PrCommit {
+    PrCommit {
+        sha: sha.to_string().repeat(40),
+        author: CommitIdentity {
+            name: Some(name.to_owned()),
+            email: Some(email.to_owned()),
+            account: None,
+        },
+        committer: CommitIdentity {
+            name: Some("GitHub".to_owned()),
+            email: Some("noreply@github.com".to_owned()),
+            account: None,
+        },
+        message: message.to_owned(),
+        verified: true,
+    }
+}
+
+#[tokio::test]
+async fn the_squash_sends_the_rebuilt_commit_list_and_the_numbered_title() {
+    let spec = passing();
+    let fake = seed(&spec);
+    fake.set_pull_commits(
+        &PrNumber(PR),
+        vec![
+            pr_commit('1', "Ann", "ann@example.com", "feat(core): one"),
+            pr_commit(
+                '2',
+                "Bob",
+                "bob@example.com",
+                "fix(core): two\n\nWhy it was wrong.",
+            ),
+        ],
+    );
+    let result = land_on(&fake, &spec).await;
+    assert!(matches!(result.unwrap().outcome, Outcome::Merged(_)));
+    let merges = merges(&fake);
+    let [FakeWrite::Merge { title, message, .. }] = merges.as_slice() else {
+        panic!("not one merge: {merges:?}");
+    };
+    assert_eq!(title, &format!("{} (#{PR})", spec.pull.title));
+    assert_eq!(
+        message,
+        "* feat(core): one\n\n* fix(core): two\n\nWhy it was wrong.\n\n---------\n\n\
+         Co-authored-by: Ann <ann@example.com>\nCo-authored-by: Bob <bob@example.com>"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_commit_read_mints_posts_and_merges_nothing() {
+    let spec = passing();
+    let fake = seed(&spec);
+    fake.fail_next_call(FakeCall::ReadPullCommits);
+    let result = land_on(&fake, &spec).await;
+    assert!(
+        matches!(
+            result,
+            Err(LandError::Tracker(FakeTrackerError::CallFailed(
+                FakeCall::ReadPullCommits
+            )))
+        ),
+        "{result:?}"
+    );
+    assert!(merges(&fake).is_empty());
+    assert!(fake.posted_check_runs().is_empty());
+}
+
 /// The head branch of [`passing`], and its base.
 fn head_ref() -> BranchName {
     passing().pull.branch
@@ -1983,6 +2054,13 @@ async fn a_rate_limited_head_read_is_unknown_and_reads_no_base() {
     ));
     assert_eq!(fake.branch_reads(&head_ref()), 1);
     assert_eq!(fake.branch_reads(&base_ref()), 0);
+}
+
+#[tokio::test]
+async fn a_dry_run_reads_the_pull_request_conversation_through_the_pull_request_read() {
+    let (result, fake) = run_spec(&dry(passing())).await;
+    assert_eq!(result.unwrap().outcome, Outcome::Passed);
+    assert_eq!(fake.pull_conversation_reads(), 1);
 }
 
 #[tokio::test]

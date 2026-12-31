@@ -332,7 +332,7 @@ fn crate_links_only_proto() {
         .expect("the manifest reads");
     let manifest: toml::Table = toml::from_str(&manifest).expect("the manifest parses");
     let mut paths = Vec::new();
-    for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+    for table in ["dependencies", "build-dependencies", "dev-dependencies"] {
         let Some(deps) = manifest.get(table).and_then(toml::Value::as_table) else {
             continue;
         };
@@ -347,15 +347,32 @@ fn crate_links_only_proto() {
             }
         }
     }
+    let path = |table, name: &str, dir: &str| {
+        (
+            table,
+            name.to_owned(),
+            toml::Value::String(dir.to_owned()),
+            None,
+        )
+    };
     assert_eq!(
         paths,
-        vec![(
-            "dependencies",
-            "mintswarm-proto".to_owned(),
-            toml::Value::String("../proto".to_owned()),
-            None,
-        )],
-        "the only workspace dependency is mintswarm-proto, with no features"
+        vec![
+            path("dependencies", "mintswarm-proto", "../proto"),
+            path("dev-dependencies", "mintswarm-core", "../core"),
+            path("dev-dependencies", "mintswarm-rules", "../rules"),
+            path("dev-dependencies", "mintswarm-server", "../server"),
+        ],
+        "the binary's only workspace dependency is mintswarm-proto, with no features; the \
+         Postgres test alone dev-depends on mintswarm-core, mintswarm-rules and \
+         mintswarm-server, with no features"
+    );
+    let features: toml::Table = toml::from_str("pg-tests = [\"mintswarm-core/pg-tests\"]")
+        .expect("the expected features parse");
+    assert_eq!(
+        manifest.get("features").and_then(toml::Value::as_table),
+        Some(&features),
+        "the only feature is pg-tests, which enables only mintswarm-core/pg-tests"
     );
     let deps = manifest
         .get("dependencies")

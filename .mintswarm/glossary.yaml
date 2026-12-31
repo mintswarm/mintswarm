@@ -4996,9 +4996,10 @@ terms:
     definition: >-
       The state in which no config owner with write access resolves for .mintswarm/config.yaml
       in the config repository, during which bootstrap operators hold the installation
-      administrators' plane-record actions and the config repository's accept owners.
+      administrators' plane-record actions and the config repository's accept owners, and the
+      server config file is the only source of login providers.
     kind: "project"
-    see: ["bootstrap operator", "config owner", "installation administrator"]
+    see: ["bootstrap operator", "config owner", "installation administrator", "login provider"]
     refs: ["docs/architecture/authentication.md"]
 
   - term: "admin check"
@@ -5109,3 +5110,65 @@ terms:
     kind: "project"
     see: ["request observer", "running totals", "operational fact"]
     refs: ["docs/architecture/metrics.md#totals", "https://github.com/mintswarm/mintswarm/issues/2603"]
+
+  - term: "endpoint admin row"
+    aliases: ["admin-level GitHub action"]
+    definition: >-
+      One of the five rows of the action endpoint table that change GitHub through an
+      administration or organisation permission (branch protection, rulesets, repository
+      settings, issue types and issue fields), which only a window a GitHub fresh sign-in opened
+      holds.
+    kind: "project"
+    see: ["action endpoint table", "admin window", "confirm hook"]
+    refs: ["crates/core/src/admin_window.rs"]
+    symbols: ["ENDPOINT_ADMIN_ROWS"]
+
+  - term: "window step"
+    aliases: ["perform step"]
+    definition: >-
+      The step an admin action runs before its write: it locks the session's row, tests the
+      admin window again, and either resets admin_window_at to the action's time or answers
+      confirm and writes nothing.
+    kind: "project"
+    see: ["admin window", "confirm hook"]
+    refs: ["crates/core/src/admin_window.rs"]
+    symbols: ["WindowStep"]
+
+  - term: "sudo mode"
+    definition: >-
+      GitHub's re-authentication of a signed-in person before a protected high-impact action on
+      GitHub.com, valid for two hours and reset by each such action.
+    kind: "domain"
+    see: ["admin window"]
+    refs: ["https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/sudo-mode"]
+
+  - term: "accept owners"
+    definition: >-
+      The plane administration action that records a branch's pending head as its accepted
+      state, after the administrator has seen the pending change: it clears ownership drift, or
+      records the first accepted state of a served repository.
+    kind: "project"
+    see: ["accepted state", "ownership drift", "plane administration action", "admin check"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["AcceptOwners", "ACTION_KIND_ACCEPT_OWNERS"]
+
+  - term: "pending change"
+    definition: >-
+      What lies past a branch's accepted state at its current head: the diff of the files at the
+      CODEOWNERS paths or of the settings since the accepted commit, or the resulting owners for
+      a branch with no accepted state yet.
+    kind: "project"
+    see: ["accepted state", "accept owners", "config owner"]
+    refs: ["api/proto/mintswarm/auth/v1/auth.proto"]
+    symbols: ["PendingChange"]
+
+  - term: "provider conflict"
+    definition: >-
+      A login provider entry of the installation document whose id the server config file
+      already defines, which the plane skips in favour of the file's provider and keeps, with
+      the accepted commit it was read at, until a read at an accepted commit no longer finds the
+      entry or serves no settings providers.
+    kind: "project"
+    see: ["login provider", "installation document", "accepted state"]
+    refs: ["docs/architecture/authentication.md"]
+    symbols: ["ProviderConflict"]

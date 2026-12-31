@@ -894,7 +894,8 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
             .await;
         assert_eq!(reply.status, 404, "{rpc}: {reply:?}");
     }
-    // The administration routes are served, and answer `UNIMPLEMENTED` as 501 until built.
+    // The administration routes are served, not 404, and run the session check first, so
+    // without a session they answer `UNAUTHENTICATED` as 401.
     for (method, path) in [
         (Method::GET, "/v1/auth/accepted-state?repository=o%2Fr"),
         (Method::POST, "/v1/auth/accepted-state/accept"),
@@ -902,7 +903,7 @@ async fn only_the_annotated_auth_rpcs_are_reachable_over_http() {
         let reply = world
             .api_call(method, path, &[(CSRF, "1".to_owned())])
             .await;
-        assert_eq!(reply.status, 501, "{path}: {reply:?}");
+        assert_eq!(reply.status, 401, "{path}: {reply:?}");
     }
     world.stop().await;
 }

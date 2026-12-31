@@ -12,7 +12,7 @@
 //!   decode included, is `INTERNAL` `DATABASE_FAILED`. This holds alike for the facts table, the
 //!   totals table and the telemetry sink. Each failure is logged.
 //! - **Sessions.** With [`FactsServiceImpl::with_sessions`], every RPC calls the session check
-//!   first.
+//!   first while at least one login provider is served at the time of the call.
 //! - **Report.** `GetReport` reads every row in feed order through [`PgFacts::every`], decodes
 //!   each with [`otlp::decode_bytes`], and folds, reports and renders them with
 //!   `rules::metrics`'s `fold`, `report` and `render`, so it computes no figure itself. Before any
@@ -89,7 +89,8 @@ impl FactsServiceImpl {
         self
     }
 
-    /// The service requiring a session on every RPC through `check`: a refused session is
+    /// The service requiring a session through `check` on every RPC called while at least one
+    /// login provider is served at the time of the call: a refused session is
     /// `UNAUTHENTICATED`, before the request is read.
     #[must_use]
     pub fn with_sessions(mut self, check: SessionCheck) -> Self {
@@ -97,9 +98,12 @@ impl FactsServiceImpl {
         self
     }
 
-    /// Checks the session of `request`, when the service requires one.
+    /// Checks the session of `request`, when the service requires one now: it holds a check
+    /// and a login provider is served.
     async fn authenticate<T>(&self, request: &Request<T>) -> Result<(), Status> {
-        if let Some(check) = &self.sessions {
+        if let Some(check) = &self.sessions
+            && check.serves_providers()
+        {
             check.authenticate(request.metadata()).await?;
         }
         Ok(())

@@ -1,5 +1,6 @@
 //! The merge of a pull request: one squash `PUT pulls/{n}/merge` pinned to the head it was
-//! judged at, with a token its caller passes in and this module never mints.
+//! judged at, with the neutralised title and message its caller gives, and a token its caller
+//! passes in and this module never mints.
 //!
 //! A merge that landed answers a repeated attempt with a refusal, so the PUT is sent again only
 //! after an attempt that was not carried out (see `retry.rs`). An attempt that may have been
@@ -17,6 +18,7 @@ use serde_json::Value;
 
 use mintswarm_domain::ids::{PrNumber, RevId};
 use mintswarm_domain::retry::{Exhausted, Failure, RetryPolicy};
+use mintswarm_domain::source_ref::Neutralised;
 use mintswarm_domain::tracker::Merged;
 
 use crate::repo::is_commit_id;
@@ -126,14 +128,15 @@ impl MergeClient {
     }
 
     /// Squash-merges pull request `pr` if its head is still `sha`, with `title` as the commit
-    /// title, verbatim. A `sha` that is not a full commit id is refused before anything is
-    /// sent.
+    /// title and `message` as its message, both verbatim, so GitHub's default message is never
+    /// used. A `sha` that is not a full commit id is refused before anything is sent.
     pub async fn merge(
         &self,
         token: &Token,
         pr: PrNumber,
         sha: &RevId,
-        title: &str,
+        title: &Neutralised,
+        message: &Neutralised,
     ) -> Result<Merged, MergeError> {
         if !is_commit_id(&sha.0) {
             return Err(MergeError::InvalidSha { sha: sha.0.clone() });
@@ -142,7 +145,8 @@ impl MergeClient {
         let body = serde_json::json!({
             "merge_method": "squash",
             "sha": sha.0,
-            "commit_title": title,
+            "commit_title": title.as_str(),
+            "commit_message": message.as_str(),
         });
         let reply = self.rest.put(&path, token, &body).await?;
         let endpoint = reply.endpoint;

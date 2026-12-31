@@ -25,8 +25,8 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use super::subscribe::{
-    self, Outbound, SUBSCRIBE_CHANNEL_CAPACITY, SUBSCRIBE_STREAMS_MAX, Start, StreamSession,
-    Subscription, heartbeat_period,
+    self, Outbound, SUBSCRIBE_CHANNEL_CAPACITY, SUBSCRIBE_STREAMS_MAX, Start, StreamAuth,
+    StreamSession, Subscription, heartbeat_period,
 };
 use super::{
     AVAILABILITY_ITEM_CHANGED_KIND, Cursor, DIRECTIVE_PENDING_KIND, Filter, Gap, ITEM_CHANGED_KIND,
@@ -75,8 +75,10 @@ const PRODUCED_KINDS: &[&str] = &[
 /// `GetServerInfo`, over the store `S` with the retention bounds it reports. At most
 /// [`SUBSCRIBE_STREAMS_MAX`] `Subscribe` streams are open at once.
 ///
-/// With [`WatchService::with_sessions`], every RPC calls the session check first, and each
-/// open `Subscribe` stream checks its session again while it is open. `Subscribe`,
+/// With [`WatchService::with_sessions`], every RPC calls the session check first while at least
+/// one login provider is served at the time of the call, and each `Subscribe` stream opened with
+/// a session checks it again while it is open. A `Subscribe` stream opened without one, while no
+/// provider was served, ends with UNAUTHENTICATED once one is first served. `Subscribe`,
 /// `ListWatchEvents` and `GetWatchEvent` read with the session's identity as the filter's viewer
 /// ([`Filter::with_viewer`]), so an `availability.link_changed` event reaches only its own
 /// identity, and without sessions none does.
@@ -109,35 +111,45 @@ impl<S> WatchService<S> {
         }
     }
 
-    /// The service requiring a session on every RPC through `check`. A refused session is
-    /// `UNAUTHENTICATED`, before the request is read. An open `Subscribe` stream checks its
-    /// session again at most every `recheck_max`, sooner as
+    /// The service requiring a session through `check` on every RPC called while at least one
+    /// login provider is served ([`SessionCheck::serves_providers`]) at the time of the call. A
+    /// refused session is `UNAUTHENTICATED`, before the request is read. A `Subscribe` stream
+    /// opened with a session checks it again at most every `recheck_max`, sooner as
     /// [`SESSION_RECHECK_INTERVAL`](super::SESSION_RECHECK_INTERVAL) describes, and ends with
-    /// the check's status when the check refuses it or fails.
+    /// the check's status when the check refuses it or fails. A stream opened without one ends
+    /// with `UNAUTHENTICATED` once a login provider is first served.
     #[must_use]
     pub fn with_sessions(mut self, check: SessionCheck, recheck_max: Duration) -> Self {
         self.sessions = Some((check, recheck_max));
         self
     }
 
-    /// Checks the session of a request with `metadata`, when the service requires one: its
-    /// caller, `None` when the service requires no session.
+    /// Checks the session of a request with `metadata`, when the service requires one now: its
+    /// caller, `None` when the service holds no check or no login provider is served.
     async fn authenticate(&self, metadata: &MetadataMap) -> Result<Option<Caller>, Status> {
         match &self.sessions {
-            Some((check, _)) => Ok(Some(check.authenticate(metadata).await?)),
-            None => Ok(None),
+            Some((check, _)) if check.serves_providers() => {
+                Ok(Some(check.authenticate(metadata).await?))
+            }
+            _ => Ok(None),
         }
     }
 
-    /// The session a `Subscribe` stream with `metadata` keeps checking, checked now, and its
-    /// caller; `None` when the service requires no session.
-    async fn stream_session(
+    /// How a `Subscribe` stream with `metadata` is guarded while it is open, and its caller:
+    /// its session, checked now, while a login provider is served, and otherwise the served
+    /// watch with no caller; neither when the service holds no check.
+    async fn stream_auth(
         &self,
         metadata: &MetadataMap,
-    ) -> Result<Option<(StreamSession, Caller)>, Status> {
+    ) -> Result<(Option<StreamAuth>, Option<Caller>), Status> {
         let Some((check, recheck_max)) = &self.sessions else {
-            return Ok(None);
+            return Ok((None, None));
         };
+        // Taken before the test, so a swap between the two still ends the stream.
+        let served = check.served_changes();
+        if !check.serves_providers() {
+            return Ok((Some(StreamAuth::Sessionless(served)), None));
+        }
         let hash = SessionCheck::token_hash(metadata)?;
         let caller = check.keep_alive(&hash).await?;
         let session = StreamSession {
@@ -147,7 +159,7 @@ impl<S> WatchService<S> {
             idle_limit: caller.session.idle_limit,
             recheck_max: *recheck_max,
         };
-        Ok(Some((session, caller)))
+        Ok((Some(StreamAuth::Session(session)), Some(caller)))
     }
 }
 
@@ -260,7 +272,7 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         // Before the filter is read or a slot taken, so callers without a session use none.
-        let (session, caller) = self.stream_session(request.metadata()).await?.unzip();
+        let (auth, caller) = self.stream_auth(request.metadata()).await?;
         let request = request.into_inner();
         let filter = requested_filter(request.filter, caller.as_ref())?;
         // An empty `after` and an unknown `start_at` read as unset, which is `START_AT_NOW`.
@@ -291,7 +303,7 @@ impl<S: WatchLog + 'static> v1::watch_service_server::WatchService for WatchServ
             include_payload: request.include_payload,
             period,
             head: self.head.clone(),
-            session,
+            auth,
         };
         tokio::spawn(subscribe::run(subscription, tx, status_tx, permit));
         Ok(Response::new(Box::pin(Outbound::new(messages, status))))
