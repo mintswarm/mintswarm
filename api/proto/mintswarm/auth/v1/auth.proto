@@ -24,11 +24,10 @@ import "mintswarm/watch/v1/github.proto";
 // A session is presented as `authorization: Bearer <token>`. Every RPC except
 // `ListProviders` and the login RPCs (`BeginLogin`, `PollDeviceLogin` and
 // `CompleteLogin`) returns `UNAUTHENTICATED` for an unknown, expired, revoked
-// or no longer admitted session (§8.1). The six administration RPCs need a
-// session: `BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn` and
-// `BeginHostConfirm` check it, and the other two (`GetAcceptedState` and
-// `AcceptOwners`) will once they are built; until then the plane answers each
-// of them with `UNIMPLEMENTED`, before any session check. Every RPC returns `UNAVAILABLE` when
+// or no longer admitted session (§8.1). The six administration RPCs
+// (`BeginFreshSignIn`, `PollFreshSignIn`, `CompleteFreshSignIn`,
+// `BeginHostConfirm`, `GetAcceptedState` and `AcceptOwners`) all check the
+// session first. Every RPC returns `UNAVAILABLE` when
 // the server is shutting down or its database is unreachable, or when a login
 // provider's own service, such as GitHub, cannot be reached.
 service AuthService {
@@ -190,9 +189,13 @@ service AuthService {
   // owners it gives, the pending change, the branch's rules and the
   // caller's availability for `accept_owners`.
   //
+  // Any admitted session may call it; each branch carries the caller's own
+  // availability.
+  //
   // Errors: `INVALID_ARGUMENT` for a repository that is not `owner/name`;
-  // `NOT_FOUND` for a repository the plane does not serve. The plane answers
-  // `UNIMPLEMENTED` until it is built.
+  // `NOT_FOUND` for a repository the plane does not serve; `UNAVAILABLE`
+  // when a read it rests on, such as a branch head, a CODEOWNERS file or a
+  // role on GitHub, is unavailable.
   rpc GetAcceptedState(GetAcceptedStateRequest) returns (GetAcceptedStateResponse) {
     option (google.api.http) = {get: "/v1/auth/accepted-state"};
   }
@@ -202,9 +205,14 @@ service AuthService {
   //
   // Errors: `INVALID_ARGUMENT` for a repository that is not `owner/name` or
   // an unspecified branch; `PERMISSION_DENIED` with an `ActionRefusal` when
-  // `accept_owners` is not `act` for the caller; `FAILED_PRECONDITION` for a
-  // commit other than the pending head. The plane answers `UNIMPLEMENTED`
-  // until it is built.
+  // `accept_owners` is not `act` for the caller. A closed admin window
+  // answers `PERMISSION_DENIED` with an `ActionRefusal` of `accept_owners`
+  // whose reason is unspecified, and a `google.rpc.ErrorInfo` whose metadata
+  // `state` is `confirm`: the caller opens the window and tries again.
+  // `FAILED_PRECONDITION` for a commit other than the pending head, a branch
+  // with nothing pending, a branch with no head, and a settings branch the
+  // repository keeps no separate state for; `UNAVAILABLE` when a read it
+  // rests on is unavailable, as for `GetAcceptedState`.
   rpc AcceptOwners(AcceptOwnersRequest) returns (AcceptOwnersResponse) {
     option (google.api.http) = {
       post: "/v1/auth/accepted-state/accept"
@@ -706,6 +714,12 @@ message AcceptedBranchState {
   repeated BranchRule rules = 7;
   // The caller's availability for `accept_owners` on the branch.
   ActionAvailability accept_owners = 8;
+  // Whether to warn the caller that the branch does not require Code Owners
+  // review: true only when the caller is an installation administrator and
+  // the branch's rules were read from GitHub and do not require it; false for
+  // rules the operator stated or that could not be read, and for every other
+  // caller.
+  bool code_owner_review_warning = 9;
 }
 
 // The `GetAcceptedState` request.
