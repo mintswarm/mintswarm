@@ -183,6 +183,26 @@ fn a_fact_with_another_provenance_is_refused() {
 }
 
 #[test]
+fn a_plane_fact_may_carry_gaps() {
+    let item =
+        plane_item(&tracker("o/r"), IssueNumber(5), IssueType::Plan, Vec::new()).expect("an item");
+    let gaps = vec!["request_unrecorded".to_owned()];
+    let export = plane_fact(&origin(), item, |item, provenance| {
+        state_changed(
+            item,
+            Provenance {
+                gaps: Some(gaps.clone()),
+                ..provenance
+            },
+        )
+    })
+    .expect("a plane fact with gaps");
+    let fact = otlp::decode(&export).expect("the plane fact decodes");
+    assert_plane(&fact, "github.com/o/r#5");
+    assert_eq!(fact.provenance().gaps, Some(gaps));
+}
+
+#[test]
 fn a_fact_about_another_item_is_refused() {
     let item =
         plane_item(&tracker("o/r"), IssueNumber(5), IssueType::Plan, Vec::new()).expect("an item");

@@ -89,6 +89,12 @@
 //! - a refusal before the record, and [`Outcome::NotReady`]: no event; the job stays in
 //!   `ReviewPr`, and the next evaluation decides.
 //!
+//! Only step 8's merge at the recorded head reports what it landed ([`Report::landed`],
+//! [`Landed`]): the pull request, its read-back `merged_at` and body, the linked issue with its
+//! kind, labels and creation time, and the latest `APPROVED` review of the re-read by
+//! `submitted_at`, which the plane's merge facts are built from. The completion pass, a merge at
+//! another head and every refusal report none.
+//!
 //! Each run also gives one JSON line ([`Report::line`]), whose `head_branch` is the head branch's
 //! fact for a merged outcome (`deleted`, `kept` or `unknown`) and `null` for any other, and whose
 //! `landing_check` says what became of `mintswarm/landing` on the head: `kept`, `posted`,
@@ -109,9 +115,9 @@ use mintswarm_domain::hosting::{RepoReadError, RepoReads};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::tracker::{
     Assignments, CheckRun, CheckState, CheckSuite, CodeOwners, Collaborators, CombinedStatus,
-    Comment, Comments, Fields, Issue, Issues, LabelHistory, Login, Merges, PullDetail, RepoRole,
-    RequestedReviewers, Review, ReviewRequests, ReviewThread, ReviewTimeline, Reviews, is_bot,
-    skips_keeper_check,
+    Comment, Comments, Fields, Issue, IssueType, Issues, LabelHistory, Login, Merges, PullDetail,
+    RepoRole, RequestedReviewers, Review, ReviewRequests, ReviewThread, ReviewTimeline, Reviews,
+    is_bot, skips_keeper_check,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_rules::render::decision::{
@@ -320,11 +326,49 @@ pub struct Refusal {
     pub comment: u64,
 }
 
+/// What a merge at the recorded head landed, which the plane's merge facts are built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Landed {
+    /// The pull request.
+    pub pr: PrNumber,
+    /// When it was merged, as the read-back gives it; `None` when it gives none.
+    pub merged_at: Option<String>,
+    /// Its body, as the read-back gives it.
+    pub body: String,
+    /// The linked issue, the one its head branch names.
+    pub issue: IssueNumber,
+    /// The linked issue's kind; `None` when `tracker.kinds` maps it to none.
+    pub kind: Option<IssueType>,
+    /// The linked issue's labels.
+    pub labels: Vec<String>,
+    /// When the linked issue was created; `None` when the read gives none.
+    pub created_at: Option<String>,
+    /// The latest `APPROVED` review of the re-read by `submitted_at`, the first of equals, whose
+    /// author has a login; `None` when there is none.
+    pub review: Option<Review>,
+}
+
+/// The latest `APPROVED` review of `reviews` by `submitted_at`, a missing time reading as the
+/// earliest and the first of equals winning, whose author has a login: the approver `land.sh`
+/// recorded.
+pub fn latest_approval(reviews: &[Review]) -> Option<&Review> {
+    let mut best: Option<&Review> = None;
+    for review in reviews.iter().filter(|review| review.state == "APPROVED") {
+        let at = review.submitted_at.as_deref().unwrap_or_default();
+        if best.is_none_or(|best| at > best.submitted_at.as_deref().unwrap_or_default()) {
+            best = Some(review);
+        }
+    }
+    best.filter(|review| !review.author.0.is_empty())
+}
+
 /// What [`merge`] did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
     /// How it ended.
     pub outcome: Outcome,
+    /// What the merge landed: set only for a merge at the recorded head made by this run.
+    pub landed: Option<Landed>,
     /// The comments it posted, in order.
     pub posted: Vec<Posted>,
     /// The merge refusal it posted; `None` when it posted none, a refusal skipped as a repeat
@@ -543,6 +587,8 @@ pub struct Linked {
     pub state: Option<String>,
     /// Whether it passes intake trust.
     pub trusted: bool,
+    /// When it was created, as the issue read gives it; `None` when it gives none.
+    pub created_at: Option<String>,
 }
 
 /// Every fact [`evaluate`] judges, read from the tracker by [`read`] and owned.
@@ -669,11 +715,11 @@ async fn reread<T: MergeTracker>(
         .map_err(tracker_error)?;
     let linked = match linked {
         Some(number) => {
-            let issue = tracker
+            let read = tracker
                 .read_issue(number.clone(), None)
                 .await
-                .map_err(tracker_error)?
-                .issue;
+                .map_err(tracker_error)?;
+            let (issue, created_at) = (read.issue, read.created_at);
             let trusted = is_eligible(tracker, trust, &issue)
                 .await
                 .map_err(tracker_error)?;
@@ -689,6 +735,7 @@ async fn reread<T: MergeTracker>(
                 issue,
                 state,
                 trusted,
+                created_at,
             })
         }
         None => None,
@@ -787,6 +834,7 @@ where
         hints.push(hint.comment);
     }
     let mut landing = None;
+    let mut landed = None;
     let outcome = decide(
         tracker,
         tokens,
@@ -795,6 +843,7 @@ where
         &first,
         &mut writer,
         &mut landing,
+        &mut landed,
     )
     .await?;
     let line = json!({
@@ -812,6 +861,7 @@ where
     });
     Ok(Report {
         outcome,
+        landed,
         posted: writer.posted,
         refusal: writer.refusal,
         line,
@@ -830,7 +880,12 @@ fn bounding_refusal<'c>(own: &[&'c Comment], head: &RevId) -> Option<(Reason, &'
 }
 
 /// Steps 2 to 9 of [`merge`], after the hints, with what became of `mintswarm/landing` on the
-/// head set in `landing` for the JSON line.
+/// head set in `landing` for the JSON line, and what a merge at the recorded head landed in
+/// `landed`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the run's inputs and the two things it reports beside the outcome"
+)]
 async fn decide<T, M>(
     tracker: &T,
     tokens: &M,
@@ -839,6 +894,7 @@ async fn decide<T, M>(
     first: &checks::Outcome,
     writer: &mut Writer<'_, T>,
     landing: &mut Option<&'static str>,
+    landed: &mut Option<Landed>,
 ) -> Result<Outcome, MergeError<T::Error>>
 where
     T: MergeTracker + CheckRunPosts,
@@ -1039,6 +1095,16 @@ where
             })
         }
         Squashed::Merged { pull, head_branch } if &pull.head == head => {
+            *landed = fresh.linked.as_ref().map(|linked| Landed {
+                pr: pull.number.clone(),
+                merged_at: pull.merged_at.clone(),
+                body: pull.body.clone(),
+                issue: linked.issue.number.clone(),
+                kind: linked.issue.issue_type,
+                labels: linked.issue.labels.clone(),
+                created_at: linked.created_at.clone(),
+                review: latest_approval(&fresh.reviews).cloned(),
+            });
             tracker
                 .release(writer.issue.clone())
                 .await

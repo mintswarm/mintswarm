@@ -565,6 +565,7 @@ async fn read_issue_maps_type_and_comments_since_cursor() {
     assert_eq!(read.comments[1].author, Login(BOT.into()));
     assert_eq!(read.comments[1].body, "Noted.");
     assert_eq!(read.cursor, Cursor("2026-11-24T11:30:00Z".into()));
+    assert_eq!(read.created_at.as_deref(), Some("2026-11-20T09:00:00Z"));
     assert_eq!(
         responder.requests()[1].path,
         format!("{ISSUE_PATH}/comments?since=2026-11-24T10%3A00%3A00Z&per_page=100&page=1")

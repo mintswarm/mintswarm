@@ -403,11 +403,12 @@ impl GitHubReads {
             .max()
             .map(|latest| Cursor(latest.to_owned()))
             .or(since)
-            .unwrap_or(Cursor(created_at));
+            .unwrap_or_else(|| Cursor(created_at.clone()));
         Ok(IssueRead {
             issue: read,
             comments,
             cursor,
+            created_at: Some(created_at),
         })
     }
 

@@ -18,12 +18,14 @@ use mintswarm_core::keeper::checks::{Facts, LinkedIssue, Reason};
 use mintswarm_core::keeper::evaluate as keeper_evaluate;
 use mintswarm_core::keeper::land::{HeadBranch, MergeTokens};
 use mintswarm_core::keeper::landing_success::{OnWait, RestoreWait};
-use mintswarm_core::keeper::merge::{MergeError, Outcome, Posted, Refusal, Report, Request, merge};
+use mintswarm_core::keeper::merge::{
+    Landed, MergeError, Outcome, Posted, Refusal, Report, Request, latest_approval, merge,
+};
 use mintswarm_core::keeper::shape::{HeadShape, HeadShapes, MemoryHeadShapes};
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::state_sync::Settings;
 use mintswarm_core::testing::tracker::{
-    FakeCall, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
+    FakeCall, FakeChange, FakeMerge, FakeTracker, FakeTrackerError, FakeWrite,
 };
 use mintswarm_domain::approval::{ApprovalGroup, Eligibility, GroupKey};
 use mintswarm_domain::codeowners::Owner;
@@ -32,8 +34,9 @@ use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::setup::ProjectSetup;
 use mintswarm_domain::tracker::{
-    ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, LabelSetter,
-    Login, Merged, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread, SetBy,
+    ChangedFile, CheckRun, CheckState, CheckSuite, CombinedStatus, Comment, Issue, IssueType,
+    LabelSetter, Login, Merged, PullDetail, RepoRole, RequestedReviewers, Review, ReviewThread,
+    SetBy,
 };
 use mintswarm_domain::vcs::BranchName;
 use mintswarm_github::{AssignedEvent, CheckRunContent, CheckRunState, Token};
@@ -493,6 +496,132 @@ async fn merge_ready_pr_is_recorded_merged_read_back_and_released() {
     assert_eq!(report.line["evaluator"], "keeper-merge");
     assert_eq!(report.line["outcome"], "merged");
     assert_eq!(tokens.count(), 1);
+}
+
+/// The creation time the fake gives the linked issue in the landed cases.
+const CREATED_AT: &str = "2026-11-30T09:00:00Z";
+
+/// [`passing`] for an implementation issue whose pull request closes it, with the fake dating
+/// the issue's creation and merging at [`LATER`].
+fn landing() -> (World, FakeTracker) {
+    let mut world = passing();
+    world.issue.issue_type = Some(IssueType::Implementation);
+    world.pull.body = format!("Summary.\n\nCloses #{ISSUE}\n");
+    let fake = fake_of(&world);
+    fake.set_created_at(&IssueNumber(ISSUE), CREATED_AT);
+    fake.set_now(LATER);
+    (world, fake)
+}
+
+#[tokio::test]
+async fn a_merge_at_the_recorded_head_reports_what_it_landed() {
+    let (world, fake) = landing();
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(matches!(report.outcome, Outcome::Merged { .. }));
+    assert_eq!(
+        report.landed,
+        Some(Landed {
+            pr: PrNumber(PR),
+            merged_at: Some(LATER.to_owned()),
+            body: world.pull.body.clone(),
+            issue: IssueNumber(ISSUE),
+            kind: Some(IssueType::Implementation),
+            labels: world.issue.labels.clone(),
+            created_at: Some(CREATED_AT.to_owned()),
+            review: Some(world.reviews[0].clone()),
+        })
+    );
+}
+
+#[tokio::test]
+async fn no_run_but_the_merge_at_the_recorded_head_reports_a_landing() {
+    // Not ready on the caller's facts.
+    let (mut world, fake) = landing();
+    world.threads = vec![thread("T1", false)];
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(matches!(report.outcome, Outcome::NotReady { .. }));
+    assert_eq!(report.landed, None);
+
+    // Refused by GitHub after the record.
+    let (world, fake) = landing();
+    fake.script_merge(&PrNumber(PR), FakeMerge::NotMergeable);
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Refused { .. }),
+        "{report:?}"
+    );
+    assert_eq!(report.landed, None);
+
+    // The head moved during the merge.
+    let (world, fake) = landing();
+    fake.script_merge(&PrNumber(PR), FakeMerge::HeadMoved { head: sha('b') });
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::HeadMoved { .. }),
+        "{report:?}"
+    );
+    assert_eq!(report.landed, None);
+
+    // The completion pass on the merged pull request.
+    let (world, fake) = landing();
+    let tokens = CountingTokens::default();
+    let first = run_merge(&fake, &tokens, &world).await.unwrap();
+    assert!(first.landed.is_some());
+    let merged = World {
+        pull: fake.pull(&PrNumber(PR)).unwrap(),
+        ..reread(&world, &fake)
+    };
+    let report = run_merge(&fake, &tokens, &merged).await.unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::Merged { .. }),
+        "{report:?}"
+    );
+    assert_eq!(report.landed, None);
+
+    // Merged, but at another head than the recorded one.
+    let (world, fake) = landing();
+    let moved = PullDetail {
+        head: sha('b'),
+        ..world.pull.clone()
+    };
+    fake.script_reads(&PrNumber(PR), vec![FakeChange::Pull(Box::new(moved))]);
+    fake.script_merge(&PrNumber(PR), FakeMerge::Merged(Merged { sha: sha('e') }));
+    let report = run_merge(&fake, &CountingTokens::default(), &world)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcome, Outcome::MergedAtOtherHead { .. }),
+        "{report:?}"
+    );
+    assert_eq!(report.landed, None);
+}
+
+#[test]
+fn the_approver_is_the_latest_approved_review_the_first_of_equals() {
+    let early = review(1, "a", "APPROVED", APPROVED_AT, head());
+    let late = review(2, "b", "APPROVED", LATER, head());
+    let tied = review(3, "c", "APPROVED", LATER, head());
+    let changes = review(4, "d", "CHANGES_REQUESTED", "2026-12-02T10:00:00Z", head());
+    let reviews = [early.clone(), late.clone(), tied, changes.clone()];
+    assert_eq!(latest_approval(&reviews), Some(&late));
+    assert_eq!(latest_approval(&[changes]), None);
+    let pending = Review {
+        submitted_at: None,
+        ..early.clone()
+    };
+    assert_eq!(
+        latest_approval(&[pending.clone(), early.clone()]),
+        Some(&early)
+    );
+    assert_eq!(latest_approval(&[pending.clone()]), Some(&pending));
 }
 
 #[tokio::test]

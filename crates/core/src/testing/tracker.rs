@@ -676,6 +676,8 @@ struct State {
     lagging: HashMap<IssueNumber, usize>,
     /// The update time of the issues the fake filed or a test dated, RFC 3339.
     updated: HashMap<IssueNumber, String>,
+    /// The creation time a test gave each issue, RFC 3339, which its reads carry.
+    created: HashMap<IssueNumber, String>,
 }
 
 impl State {
@@ -878,20 +880,21 @@ impl State {
     }
 
     /// The answer to a merge of `pr` at `sha`: its script if one is queued, and otherwise its
-    /// state, not mergeable first, then head moved, else merged.
+    /// state, not mergeable first, then head moved, else merged at the fake's current time.
     fn merge(&mut self, pr: &PrNumber, sha: &RevId) -> Result<MergeOutcome, FakeTrackerError> {
         let script = self
             .merges
             .get_mut(pr)
             .filter(|queue| !queue.is_empty())
             .map(|queue| queue.remove(0));
+        let now = self.now.clone();
         let pull = self
             .pulls
             .get_mut(pr)
             .ok_or_else(|| FakeTrackerError::NoSuchPull { pr: pr.clone() })?;
         match script {
             Some(FakeMerge::Merged(merged)) => {
-                mark_merged(pull, &merged.sha);
+                mark_merged(pull, &merged.sha, &now);
                 Ok(MergeOutcome::Merged(merged))
             }
             Some(FakeMerge::HeadMoved { head }) => {
@@ -901,7 +904,7 @@ impl State {
             Some(FakeMerge::NotMergeable) => Ok(MergeOutcome::NotMergeable),
             Some(FakeMerge::Lost { landed }) => Err(FakeTrackerError::MergeLost { landed }),
             Some(FakeMerge::LostButMerged(merged)) => {
-                mark_merged(pull, &merged.sha);
+                mark_merged(pull, &merged.sha, &now);
                 Err(FakeTrackerError::MergeLost { landed: true })
             }
             None => {
@@ -912,7 +915,7 @@ impl State {
                     return Ok(MergeOutcome::HeadMoved);
                 }
                 let commit = RevId(format!("{:040x}", pr.0));
-                mark_merged(pull, &commit);
+                mark_merged(pull, &commit, &now);
                 Ok(MergeOutcome::Merged(Merged { sha: commit }))
             }
         }
@@ -1158,6 +1161,7 @@ impl FakeTracker {
                 lag: 0,
                 lagging: HashMap::new(),
                 updated: HashMap::new(),
+                created: HashMap::new(),
             }),
         }
     }
@@ -1796,6 +1800,12 @@ impl FakeTracker {
         self.state().updated.insert(issue.clone(), time.to_owned());
     }
 
+    /// Dates `issue`'s creation at `time`, RFC 3339, which [`Issues::read_issue`] gives as the
+    /// read's `created_at`; an issue without one reads `None`.
+    pub fn set_created_at(&self, issue: &IssueNumber, time: &str) {
+        self.state().created.insert(issue.clone(), time.to_owned());
+    }
+
     /// Keeps each issue the fake files from now on out of the next `n` listings, while reads of
     /// the issue and its links see it at once.
     pub fn lag_listings(&self, n: usize) {
@@ -2030,6 +2040,7 @@ impl Issues for FakeTracker {
             issue: read,
             comments,
             cursor,
+            created_at: state.created.get(&issue).cloned(),
         })
     }
 
@@ -3140,10 +3151,11 @@ impl CheckRunPosts for FakeTracker {
 }
 
 /// Marks `pull` merged and closed with the merge commit `commit`.
-fn mark_merged(pull: &mut PullDetail, commit: &RevId) {
+fn mark_merged(pull: &mut PullDetail, commit: &RevId, now: &str) {
     pull.merged = true;
     pull.state = "closed".into();
     pull.merge_commit = Some(commit.clone());
+    pull.merged_at = Some(now.to_owned());
 }
 
 /// One call [`FakePulls`] answered or failed: the repository as asked, the state and the page
