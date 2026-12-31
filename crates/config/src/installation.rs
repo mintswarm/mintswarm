@@ -163,11 +163,29 @@ impl InstallationSettings {
     }
 }
 
+/// The store namespace that the installation document's oidc providers may name as their
+/// `client_secret`: [`read_installation`] refuses any other entry.
+///
+/// The operator stores here only client secrets meant for the installation document's
+/// providers, which the config repository's owners may use. It never holds those of the server
+/// config's own oidc providers, which name entries outside it.
+pub const SETTINGS_CLIENT_SECRET_PREFIX: &str = "oidc-clients/";
+
+/// Whether `name` may be an installation document oidc provider's `client_secret`: it starts
+/// with [`SETTINGS_CLIENT_SECRET_PREFIX`] and has at least one character after it.
+#[must_use]
+pub fn settings_client_secret(name: &SecretRef) -> bool {
+    name.0
+        .strip_prefix(SETTINGS_CLIENT_SECRET_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
+}
+
 /// What `installation.yaml` holds, read by [`read_installation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallationContent {
     /// `providers`: further login providers by id, in the grammar of `providers` in
-    /// `mintswarm.yaml`; empty when absent.
+    /// `mintswarm.yaml`, except that an oidc entry's `client_secret` must name an entry under
+    /// [`SETTINGS_CLIENT_SECRET_PREFIX`]; empty when absent.
     pub providers: BTreeMap<ProviderId, ProviderSettings>,
 }
 
@@ -179,7 +197,10 @@ pub struct InstallationContent {
 /// host, the same repository ignoring ASCII case, the same ref and the same path. The message
 /// names `found` and its home. Then the text is parsed, a null document reading as an empty
 /// mapping, checked against the home table, a misplaced or unknown key being refused at the key,
-/// and its `providers` parsed as `mintswarm.yaml`'s are.
+/// and its `providers` parsed as `mintswarm.yaml`'s are, except that an oidc entry's
+/// `client_secret` must name an entry under [`SETTINGS_CLIENT_SECRET_PREFIX`]: the first that
+/// does not is refused at `providers.<id>.client_secret`, with a message that never holds the
+/// name.
 ///
 /// [`PlaneConfig::config_settings_location`]: crate::PlaneConfig::config_settings_location
 pub fn read_installation(
@@ -216,6 +237,24 @@ pub fn read_installation(
         None | Some(Value::Null) => BTreeMap::new(),
         Some(value) => providers(value, &root.key("providers"))?,
     };
+    for (id, provider) in &providers {
+        if let ProviderKind::Oidc(OidcSettings {
+            client_secret: Some(name),
+            ..
+        }) = &provider.kind
+            && !settings_client_secret(name)
+        {
+            return Err(Error::schema(
+                &root
+                    .key("providers")
+                    .key(&id.0)
+                    .key("client_secret"),
+                format!(
+                    "must name an entry under {SETTINGS_CLIENT_SECRET_PREFIX} in the store of secrets"
+                ),
+            ));
+        }
+    }
     Ok(InstallationContent { providers })
 }
 
