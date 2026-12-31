@@ -70,6 +70,8 @@ Ported tools:
 | `metrics` | none | `mintswarm-runner tool metrics report` | `rust-test` |
 | `job-inputs` | none | `mintswarm-runner tool job-inputs` | `rust-test` |
 
+`tool metrics report` reads only the journal. The session's metrics reports go through `mintswarm-server facts import` and then `mintswarm facts report`, the plane's report over the facts table (`github/README.md`, "Session procedure", step 19).
+
 `save-output.py` keeps its operands but holds no rules of its own: it runs `$MSW_RUST_BIN tool save-output`, or `runner-at-base.sh save-output` beside it when `MSW_RUST_BIN` is unset, and passes stdout, stderr and the exit code through. Its self-test therefore needs `MSW_RUST_BIN` under both settings of `MSW_IMPL`.
 
 ## Plane-side scripts
