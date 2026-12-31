@@ -9,7 +9,9 @@
 //! owners and its record by an installation administrator; the window sliding on a performed
 //! accept; a window that closes while the write waits for the accepted-state lock; unavailable
 //! reads, a commit other than the head, an unspecified branch, and the answers without the
-//! keeper. The ownership reads are a scripted `FakeOwnership`; no real credential or network is
+//! keeper; the settings location's provider conflict, set by serving a settings `ci` entry,
+//! shown on the default entry or on a separate settings branch's entry, and unset for another
+//! project and after `clear_settings`. The ownership reads are a scripted `FakeOwnership`; no real credential or network is
 //! used.
 //!
 //! Runs only with `--features pg-tests` and a local Postgres or container image.
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use mintswarm_config::{PlaneConfig, load_plane_config};
+use mintswarm_config::{PlaneConfig, ProviderKind, ProviderSettings, load_plane_config};
 use mintswarm_core::accepted_states::{
     DefaultNames, Placement, PlacementFiles, PlacementReads, PlacementRules, StoredAcceptedStates,
 };
@@ -37,7 +39,7 @@ use mintswarm_core::testing::pg::{self, TestDatabase};
 use mintswarm_core::user_writes::{ACTION_REFUSED, refusal};
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, GitHubLink, LinkStateName,
-    LoginToken, OwnershipChanges, SecretRef, TokenHash,
+    LoginToken, OwnershipChanges, SecretRef, SessionLimits, TokenHash,
 };
 use mintswarm_domain::ids::{GitHubUserId, IdentityId, ProjectId, ProviderId, RevId, SessionId};
 use mintswarm_domain::tracker::RepoRole;
@@ -48,8 +50,8 @@ use mintswarm_proto::auth::v1::{
     AcceptOwnersRequest, AcceptedBranch as WireBranch, AcceptedBranchState, ActionKind,
     ActionRefusal, AvailabilityReason, AvailabilityState, BeginHostConfirmRequest, BranchRule,
     BranchRuleKind, ClientKind, CompleteLoginRequest, GetAcceptedStateRequest,
-    GetAcceptedStateResponse, GetSessionRequest, OwnershipChanges as WireChanges, RuleSource,
-    pending_change,
+    GetAcceptedStateResponse, GetSessionRequest, OwnershipChanges as WireChanges, ProviderConflict,
+    RuleSource, pending_change,
 };
 use mintswarm_proto::common::v1::Secret;
 use prost::{Message, Name};
@@ -597,6 +599,25 @@ impl World {
             ))
             .await
             .map(drop)
+    }
+
+    /// Serves the installation document's settings read at `commit` with a `ci` token entry,
+    /// whose id the server config's `providers` already defines, so the plane holds the conflict.
+    fn serve_conflicting_settings(&self, commit: &RevId) {
+        let settings = BTreeMap::from([(
+            ProviderId(PROVIDER.to_owned()),
+            ProviderSettings {
+                kind: ProviderKind::Token,
+                session_limits: SessionLimits::default(),
+            },
+        )]);
+        let refused = self.service.login_providers().serve_settings(
+            &settings,
+            None,
+            &BTreeMap::new(),
+            commit,
+        );
+        assert_eq!(refused, [ProviderId(PROVIDER.to_owned())]);
     }
 
     /// The closing time `GetSession` reports for `person`'s window.
@@ -1315,4 +1336,110 @@ async fn without_the_keeper_every_read_is_unavailable() {
         .expect_err("the admin check's reads are unavailable");
     assert_eq!(failed.code(), Code::Unavailable, "{failed:?}");
     assert_eq!(world.table().await, before);
+}
+
+/// The conflict of a settings `ci` entry read at `c(5)`.
+fn ci_conflict() -> ProviderConflict {
+    ProviderConflict {
+        commit: c(5).0,
+        provider_ids: vec![PROVIDER.to_owned()],
+    }
+}
+
+#[tokio::test]
+async fn the_config_repositorys_project_shows_its_provider_conflict_on_the_default_entry() {
+    let world = setup().await;
+    world.steady_widgets().await;
+    world
+        .gadgets
+        .line(None, &[c(1)])
+        .codeowners(&c(1), "* @bob\n")
+        .head(MAIN, &c(1));
+    world.accept(gadgets(), &c(1), GITHUB_POLICY, None).await;
+    let alice = world.sign_in("alice", true).await;
+    let shown = world
+        .get(&alice, WIDGETS)
+        .await
+        .expect("alice reads the state");
+    assert_eq!(
+        default_branch(&shown).provider_conflict,
+        None,
+        "nothing conflicts before the read"
+    );
+
+    world.serve_conflicting_settings(&c(5));
+    let shown = world
+        .get(&alice, WIDGETS)
+        .await
+        .expect("alice reads the state");
+    assert_eq!(
+        default_branch(&shown).provider_conflict,
+        Some(ci_conflict()),
+        "the settings location is on the default branch, whose entry carries the conflict"
+    );
+    let shown = world
+        .get(&alice, GADGETS)
+        .await
+        .expect("alice reads the state");
+    assert_eq!(
+        default_branch(&shown).provider_conflict,
+        None,
+        "gadgets is not the config repository"
+    );
+
+    world.service.login_providers().clear_settings();
+    let shown = world
+        .get(&alice, WIDGETS)
+        .await
+        .expect("alice reads the state");
+    assert_eq!(
+        default_branch(&shown).provider_conflict,
+        None,
+        "the cleared settings hold no conflict"
+    );
+}
+
+#[tokio::test]
+async fn a_separate_settings_branch_carries_the_provider_conflict() {
+    let world = setup_with(config_with_settings_ref(), true).await;
+    world
+        .widgets
+        .line(None, &[c(1)])
+        .codeowners(&c(1), "* @alice\n")
+        .head(MAIN, &c(1))
+        .line(Some(&c(1)), &[c(11)])
+        .codeowners(&c(11), "* @carol\n")
+        .head(SETTINGS, &c(11));
+    world.accept(widgets(), &c(1), GITHUB_POLICY, None).await;
+    world
+        .accept_branch(
+            widgets(),
+            AcceptedBranch::Settings,
+            &c(11),
+            GITHUB_POLICY,
+            None,
+        )
+        .await;
+    let alice = world.sign_in("alice", true).await;
+    world.serve_conflicting_settings(&c(5));
+
+    let shown = world
+        .get(&alice, WIDGETS)
+        .await
+        .expect("alice reads the state");
+    assert_eq!(shown.branches.len(), 2, "{shown:?}");
+    let default = &shown.branches[0];
+    assert_eq!(default.branch, WireBranch::Default as i32);
+    assert_eq!(
+        default.provider_conflict, None,
+        "the default branch does not hold the settings location"
+    );
+    let settings = &shown.branches[1];
+    assert_eq!(settings.branch, WireBranch::Settings as i32);
+    assert_eq!(settings.accepted_commit, c(11).0);
+    assert_eq!(
+        settings.provider_conflict,
+        Some(ci_conflict()),
+        "the conflict keeps its own commit"
+    );
 }
