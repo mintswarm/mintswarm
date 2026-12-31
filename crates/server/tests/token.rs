@@ -721,3 +721,36 @@ async fn without_a_record_option_every_request_is_refused_before_github() {
         );
     }
 }
+
+#[test]
+fn every_token_command_in_the_readme_names_a_record_option() {
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
+        .expect("the README is read");
+    let mut fenced = false;
+    let mut commands = 0;
+    let mut joined = String::new();
+    for line in readme.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            joined.clear();
+            continue;
+        }
+        if !fenced {
+            continue;
+        }
+        if let Some(head) = line.strip_suffix('\\') {
+            joined.push_str(head);
+            continue;
+        }
+        joined.push_str(line);
+        if joined.contains("mintswarm-server token") {
+            commands += 1;
+            assert!(
+                joined.contains("--project-setup") || joined.contains("--config"),
+                "a token command without a record option: {joined}"
+            );
+        }
+        joined.clear();
+    }
+    assert!(commands > 0, "the README shows no token command");
+}

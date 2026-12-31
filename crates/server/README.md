@@ -458,19 +458,20 @@ Each finding is one line on stdout, `<flag>: <message>`, and the run exits 1. Wi
 ## Minting an installation token
 
 ```sh
-msw_token="$(mintswarm-server token --role bee --repo OWNER/NAME --permissions '{"contents":"write","issues":"read"}')"
+msw_token="$(mintswarm-server token --role bee --repo OWNER/NAME --project-setup .mintswarm/dogfood/project-setup.yaml --permissions '{"contents":"write","issues":"read"}')"
 ```
 
-`token` mints an installation token as one of the factory's GitHub Apps and prints it. Every option is required:
+`token` mints an installation token as one of the factory's GitHub Apps and prints it. Every option is required, and so is one of the record options:
 
 - `--role bee|keeper`: the App to mint as. The bee's App config is the file `MSW_APP_CONFIG` names, or `~/.config/mintswarm/bee-app.json`. The keeper's is the file `MSW_KEEPER_CONFIG` names, or `~/.config/mintswarm/keeper-app.json`; it is refused when it is missing, has no usable slug, is the bee's file, or has the bee's slug or the bee's app id or client id, before any key is read or GitHub contacted. The App's private key is read from the key store its config names, as `MSW_KEY_STORE_TIMEOUT` bounds.
 - `--repo OWNER/NAME`: the one repository the token is for. The token request names this repository alone.
 - `--permissions JSON`: a JSON object of permission names to `"read"` or `"write"`, each name once, such as `{"contents":"write","issues":"read"}`. The token request asks for exactly these. An empty object, a repeated name or any other level is refused, so a token is never minted with the installation's full permissions.
+- `--project-setup PATH` or `--config PATH`, exactly one ("The record options"): the project records whose source trackers the token client is built with. A token for a source tracker's repository may ask only for `issues: read` and `metadata: read`; for a source the same record also names as a code repository, for anything but `issues: write` (`docs/architecture/projects.md`, "Tracker handles"). With neither option, every request is refused, whatever its permissions.
 
 stdout carries the token and a newline, nothing else, so callers capture it into a variable and never run the command bare where its output is seen. Neither the App JWT nor any part of the private key appears on stdout or stderr. Exit codes:
 
 - `0`: the token is on stdout.
-- `2`: refused before GitHub is reached: a bad argument or permission set, an unusable environment (no `HOME`, a bad `MSW_KEY_STORE_TIMEOUT`), a role config that is missing, invalid or, for the keeper, has no usable slug or is the bee's (its file, slug, app id or client id), a key that cannot be read or is not an RSA private key, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
+- `2`: refused before GitHub is reached: neither record option, or records that do not load; a bad argument or permission set; a permission beyond what a source tracker's repository allows; an unusable environment (no `HOME`, a bad `MSW_KEY_STORE_TIMEOUT`), a role config that is missing, invalid or, for the keeper, has no usable slug or is the bee's (its file, slug, app id or client id), a key that cannot be read or is not an RSA private key, or an HTTP client or runtime that cannot start. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
 - `1`: a failure while reaching GitHub or answered by it: a request whose retries ran out, an error status, such as GitHub's refusal of a permission the App's installation does not grant, or a response that is not an installation token; or the token could not be written to stdout. Nothing is on stdout, and one `mintswarm-server token: ` line on stderr says why.
 
 ## Posting a comment as the keeper
@@ -685,12 +686,14 @@ On success `assign` prints each login assigned and a newline on stdout, and `rel
 
 ## The record options
 
-Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads` and `close-issue`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options; giving both is a usage error, exit 2:
+Every keeper command (`comment`, `assign`, `release`, `pr snapshot|close|reopen`, `label add|remove`, `check-run`, `workflow-runs approve`, `review post`, `request-review`, `reclassify split|check-parent`, and `tool file-tickets`, `land`, `settle-threads` and `close-issue`) writes to a repository only when the project records name it, and never to a source tracker (`docs/architecture/projects.md`, "Tracker handles"). Each takes exactly one of two options, as `token` does; giving both is a usage error, exit 2:
 
 - `--project-setup PATH`: one project setup file, such as `.mintswarm/dogfood/project-setup.yaml`, read as `load_project_setup` reads it, and its project record.
 - `--config PATH`: the plane's `mintswarm.yaml`: the `projects` it holds, and the trackers its `database` holds in `project_trackers`, each with its role. The store is read once, waiting at most 30 s for the connection and the answer.
 
 `--repo` is matched, ignoring ASCII case, against the locators of the records' GitHub trackers, and the write handle is taken from that project's handle registry by the tracker's key. A tracker the records name as a source is refused with its key, as is a locator the config and the store name with different roles. A repository the records name only as a code repository, such as the one a pull request is in, is written as one. One exception: `tool land --glossary` is given the handle of a repository the records name as a source tracker when the same project's record also names it as a code repository, and lands the glossary pull request there as that code repository, its texts still neutralised with the project's sources; every other command, and `tool land` without `--glossary`, refuses such a repository.
+
+Every token client these commands and `token` build carries the records' source trackers: a token for a source tracker's repository may ask only for `issues: read` and `metadata: read`, or, for a source the record also names as a code repository, for anything but `issues: write`, and any other request is refused before GitHub is reached.
 
 Each of these exits 2 with nothing sent and one line on stderr: neither option given; a file that cannot be read or does not load; a config whose `database` is not a connection string, or whose store cannot be reached; a repository the records do not name; and a source tracker's repository, whose line names the tracker's key.
 
