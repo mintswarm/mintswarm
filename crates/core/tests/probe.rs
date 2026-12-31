@@ -7,8 +7,8 @@
 //!
 //! The report's longest wait, its transient test and its entries' check names and subjects. The
 //! hold: the rerun signals of location pushes and installation events, and the probe loop under
-//! paused time, recording each verdict the admission lookup waits on and rerunning after a run
-//! that failed only on transient reads.
+//! paused time, recording each verdict the admission lookup waits on, rerunning after a run
+//! that failed only on transient reads, and counting each run as a poll by its result.
 
 #![cfg(test)]
 
@@ -25,6 +25,7 @@ use mintswarm_core::probe::{
 };
 use mintswarm_core::testing::host::{FakeHost, ProbeCall};
 use mintswarm_core::testing::project::parts;
+use mintswarm_core::totals::{POLLS, PollResult, PollSource, Polls, SeriesValue, Totals};
 use mintswarm_core::watch::{
     AdmissionLookup, AdmissionSettings, ComponentNames, Normalised, ProjectActions,
     ProjectAdmission, Senders, SettingsAdmission, TRANSIENT_RETRY_MIN, normalise,
@@ -1278,6 +1279,8 @@ async fn location_pushes_and_installation_events_signal_their_project_only() {
 struct Looping {
     runs: mpsc::UnboundedReceiver<ProbeRun>,
     signal: Arc<Notify>,
+    /// The totals the loop counts its runs in.
+    totals: Arc<Totals>,
     _task: AbortOnDrop,
 }
 
@@ -1304,17 +1307,54 @@ impl Looping {
         let host = Arc::clone(host);
         let verdicts = admission.verdicts();
         let waiting = Arc::clone(&signal);
+        let totals = Arc::new(Totals::new());
+        let polls = Polls::new(Arc::clone(&totals));
         let task = tokio::spawn(async move {
-            probe_loop(&record, host.as_ref(), &[], &verdicts, &waiting, |run| {
-                let _ = sent.send(run);
-            })
+            probe_loop(
+                &record,
+                host.as_ref(),
+                &[],
+                &verdicts,
+                &waiting,
+                &polls,
+                |run| {
+                    let _ = sent.send(run);
+                },
+            )
             .await;
         });
         Self {
             runs,
             signal,
+            totals,
             _task: AbortOnDrop(task),
         }
+    }
+
+    /// The runs counted so far, as changed, unchanged and failed.
+    fn polls(&self) -> (u64, u64, u64) {
+        let count = |result: PollResult| {
+            self.totals
+                .points()
+                .into_iter()
+                .filter(|point| {
+                    point.name == POLLS.name
+                        && point.labels.iter().eq([
+                            ("result", result.as_str()),
+                            ("source", PollSource::ProjectProbe.as_str()),
+                        ])
+                })
+                .map(|point| match point.value {
+                    SeriesValue::Counter(value) => value,
+                    other => panic!("not a counter: {other:?}"),
+                })
+                .sum::<u64>()
+        };
+        (
+            count(PollResult::Changed),
+            count(PollResult::Unchanged),
+            count(PollResult::Failed),
+        )
     }
 
     /// The next run.
@@ -1499,4 +1539,35 @@ async fn a_short_retry_after_waits_the_least_transient_wait() {
     let run = looping.next().await;
     assert!(run.report.all_transient());
     assert_eq!(run.rerun_in, Some(TRANSIENT_RETRY_MIN));
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_run_counts_one_poll_under_its_result() {
+    let record = one_repo();
+    let host = Arc::new(serve_passing(&record));
+    let admission = ProjectAdmission::default();
+    let mut looping = Looping::start(&record, &host, &admission, Arc::new(Notify::new()));
+    assert!(looping.next().await.changed);
+    assert_eq!(looping.polls(), (1, 0, 0), "the first run is a change");
+
+    looping.signal.notify_one();
+    assert!(!looping.next().await.changed);
+    assert_eq!(looping.polls(), (1, 1, 0), "the same findings again");
+
+    host.fail_with(RepoReadError::Transport("reset".to_owned()));
+    looping.signal.notify_one();
+    assert!(looping.next().await.report.all_transient());
+    assert_eq!(looping.polls(), (1, 1, 1), "only transient failures");
+
+    host.clear_failure();
+    host.remove_head(REPO, "mintswarm-settings");
+    looping.signal.notify_one();
+    let run = looping.next().await;
+    assert!(!run.report.passed() && !run.report.all_transient());
+    assert!(run.changed);
+    assert_eq!(
+        looping.polls(),
+        (2, 1, 1),
+        "a run that newly holds the project"
+    );
 }
