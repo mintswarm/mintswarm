@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mintswarm_core::migrations::{
-    Down, MintError, TreeError, Warning, embedded, embedded_tree, is_valid_version, mint, plan,
-    read_tree, recorded, validate, version_of,
+    Down, IrreversibleEnum, MintError, TreeError, Warning, embedded, embedded_tree,
+    is_valid_version, mint, plan, read_tree, recorded, validate, version_of,
 };
 
 const DIR: &str = "mintswarm/migrations";
@@ -232,10 +232,6 @@ fn keys_not_implemented_yet_are_refused_on_an_up_file() {
             "depends-on",
             "-- migrate: depends-on mintswarm/20250101000000_b",
         ),
-        (
-            "irreversible-enum",
-            "-- migrate: irreversible-enum mintswarm.kind.new",
-        ),
         ("code-floor", "-- migrate: code-floor 450"),
         ("replaces", "-- migrate: replaces 20250101000000"),
         ("pile-hash", "-- migrate: pile-hash abc"),
@@ -253,6 +249,90 @@ fn keys_not_implemented_yet_are_refused_on_an_up_file() {
             "{key}"
         );
     }
+}
+
+#[test]
+fn an_up_file_declares_its_irreversible_enum_value() {
+    let file = path("20260101000000_a.up.sql");
+    let text = "-- A value.\n-- migrate: irreversible-enum mintswarm.kind.new\nALTER TYPE kind ADD VALUE 'new';\n";
+    let report = check(&[(&file, text)]).expect("the tree is valid");
+    let [migration] = report.migrations.as_slice() else {
+        panic!("one migration: {:?}", report.migrations);
+    };
+    assert_eq!(
+        migration.irreversible_enum,
+        Some(IrreversibleEnum {
+            schema: "mintswarm".to_owned(),
+            type_name: "kind".to_owned(),
+            value: "new".to_owned(),
+        })
+    );
+    assert!(!migration.no_transaction);
+}
+
+#[test]
+fn an_up_file_without_the_header_declares_no_enum_value() {
+    let file = path("20260101000000_a.up.sql");
+    let report = check(&[(&file, "CREATE TABLE a ();\n")]).expect("the tree is valid");
+    assert_eq!(report.migrations[0].irreversible_enum, None);
+}
+
+#[test]
+fn an_irreversible_enum_header_without_one_schema_type_and_value_is_refused() {
+    let file = path("20260101000000_a.up.sql");
+    for value in [
+        "mintswarm.kind",
+        "kind",
+        "a.b.c.d",
+        "a..c",
+        ".b.c",
+        "a.b.c extra",
+    ] {
+        let text = format!("-- A value.\n-- migrate: irreversible-enum {value}\nSELECT 1;\n");
+        assert_eq!(
+            errors(&[(&file, &text)]),
+            vec![TreeError::BadIrreversibleEnum {
+                file: file.clone(),
+                line: 2
+            }],
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn an_irreversible_enum_header_without_a_value_or_repeated_is_malformed() {
+    let file = path("20260101000000_a.up.sql");
+    for (text, line) in [
+        ("-- migrate: irreversible-enum\nSELECT 1;\n", 1),
+        (
+            "-- migrate: irreversible-enum a.b.c\n-- migrate: irreversible-enum a.b.d\nSELECT 1;\n",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            errors(&[(&file, text)]),
+            vec![TreeError::MalformedHeader {
+                file: file.clone(),
+                line
+            }],
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn an_irreversible_enum_header_on_a_down_file_is_refused() {
+    let up = path("20260101000000_a.up.sql");
+    let down = path("20260101000000_a.down.sql");
+    let text = "-- migrate: irreversible-enum mintswarm.kind.new\nSELECT 1;\n";
+    assert_eq!(
+        errors(&[(&up, ""), (&down, text)]),
+        vec![TreeError::NotOnDown {
+            file: down,
+            key: "irreversible-enum".to_owned()
+        }]
+    );
 }
 
 #[test]

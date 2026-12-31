@@ -33,8 +33,8 @@ pub use ledger::{
     Drift, LEDGER_SCHEMA, LEDGER_TABLE, LedgerRow, Plan, PlanError, plan, plan_database, recorded,
 };
 pub use tree::{
-    Down, Migration, Report, SCHEMA, TreeError, Warning, is_valid_name, is_valid_version,
-    read_tree, validate,
+    Down, IrreversibleEnum, Migration, Report, SCHEMA, TreeError, Warning, is_valid_name,
+    is_valid_version, read_tree, validate,
 };
 
 /// Every file of the tree as `(path relative to the tree root, bytes)`, sorted by path, as the
