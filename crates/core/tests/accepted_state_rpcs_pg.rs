@@ -3,7 +3,8 @@
 //! `acme/widgets` the config repository and `acme/gadgets`, a `ci` token provider and the
 //! `token:ops` bootstrap operator: each branch's rules read from GitHub, stated or neither, with
 //! the Code Owners review warning for installation administrators only; a drifted branch's
-//! accepted commit, drift and CODEOWNERS diff; accept owners by a config owner and by a
+//! accepted commit, drift and CODEOWNERS diff; a separate settings branch's state, its diff of
+//! CODEOWNERS and the settings files, and its accept; accept owners by a config owner and by a
 //! repository administrator; refusals and `confirm` recording nothing; a first state's resulting
 //! owners and its record by an installation administrator; the window sliding on a performed
 //! accept; a window that closes while the write waits for the accepted-state lock; unavailable
@@ -62,6 +63,10 @@ const GADGETS: &str = "acme/gadgets";
 const MAIN: &str = "main";
 const PROVIDER: &str = "ci";
 const CODEOWNERS: &str = ".github/CODEOWNERS";
+/// The ref of a settings location on its own branch.
+const SETTINGS: &str = "settings";
+/// The settings file whose CODEOWNERS rule names the settings owners.
+const INSTALLATION: &str = ".mintswarm/installation.yaml";
 
 const MINUTE: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -156,6 +161,40 @@ installation:
 {ownership}{PROJECTS}"
     );
     load_plane_config(&text, |_| None).expect("the settings load")
+}
+
+/// The plane config with `acme/widgets`'s settings location on its own ref, `settings`.
+fn config_with_settings_ref() -> PlaneConfig {
+    let text = format!(
+        "listen: 127.0.0.1:8080
+database:
+  url: postgres://unused/mintswarm
+secret_store:
+  key:
+    store: file
+    service: mintswarm-secret-store
+    account: plane
+installation:
+  config_repository: acme/widgets
+  admin_window: 1800
+{}",
+        PROJECTS.replacen(
+            "settings:\n        repo: acme/widgets\n        ref: main",
+            &format!("settings:\n        repo: acme/widgets\n        ref: {SETTINGS}"),
+            1
+        )
+    );
+    let config = load_plane_config(&text, |_| None).expect("the settings load");
+    assert_eq!(
+        Placement::of(&config.projects[0])
+            .expect("widgets has a placement")
+            .settings
+            .git_ref
+            .0,
+        SETTINGS,
+        "the settings location is on its own ref"
+    );
+    config
 }
 
 fn t0() -> SystemTime {
@@ -432,12 +471,25 @@ impl World {
         policy: AcceptancePolicy,
         drift: Option<RevId>,
     ) {
+        self.accept_branch(project, AcceptedBranch::Default, commit, policy, drift)
+            .await;
+    }
+
+    /// Stores `project`'s row of `branch` at `commit` under `policy`, with `drift`.
+    async fn accept_branch(
+        &self,
+        project: ProjectId,
+        branch: AcceptedBranch,
+        commit: &RevId,
+        policy: AcceptancePolicy,
+        drift: Option<RevId>,
+    ) {
         let tx = self.begin().await;
         accepted::upsert(
             &tx,
             &AcceptedState {
                 project,
-                branch: AcceptedBranch::Default,
+                branch,
                 commit: commit.clone(),
                 origin: AcceptanceOrigin::Onboarding {
                     operator: "root".to_owned(),
@@ -473,8 +525,13 @@ impl World {
 
     /// The default row of `project`.
     async fn default_row(&self, project: &ProjectId) -> Option<AcceptedState> {
+        self.row(project, AcceptedBranch::Default).await
+    }
+
+    /// The row of `project`'s `branch`.
+    async fn row(&self, project: &ProjectId, branch: AcceptedBranch) -> Option<AcceptedState> {
         let tx = self.begin().await;
-        let found = accepted::find(&tx, project, AcceptedBranch::Default)
+        let found = accepted::find(&tx, project, branch)
             .await
             .expect("the state reads");
         tx.commit().await.expect("the transaction commits");
@@ -737,6 +794,105 @@ async fn a_drifted_branch_shows_its_accepted_commit_drift_and_codeowners_diff() 
         diff.text
     );
     assert!(!diff.truncated);
+}
+
+#[tokio::test]
+async fn a_separate_settings_branch_shows_its_state_and_accepts_its_head() {
+    let world = setup_with(config_with_settings_ref(), true).await;
+    // The default branch, steady at c(1) under `reviewed`; the settings branch forks from it,
+    // is accepted at c(11), whose CODEOWNERS names carol, drifted at c(12), and has its head at
+    // c(13), which adds erin and changes the installation file.
+    world
+        .widgets
+        .line(None, &[c(1)])
+        .codeowners(&c(1), "* @alice\n")
+        .head(MAIN, &c(1))
+        .line(Some(&c(1)), &[c(11), c(12), c(13)])
+        .codeowners(&c(11), "* @carol\n")
+        .file(&c(11), INSTALLATION, "a: 1\n")
+        .codeowners(&c(13), "* @carol @erin\n")
+        .file(&c(13), INSTALLATION, "a: 2\n")
+        .file(&c(13), "src/main.rs", "fn main() {}\n")
+        .head(SETTINGS, &c(13));
+    world.accept(widgets(), &c(1), REVIEWED, None).await;
+    world
+        .accept_branch(
+            widgets(),
+            AcceptedBranch::Settings,
+            &c(11),
+            REVIEWED,
+            Some(c(12)),
+        )
+        .await;
+    let alice = world.sign_in("alice", true).await;
+    world.open_window(&alice).await;
+
+    let shown = world
+        .get(&alice, WIDGETS)
+        .await
+        .expect("alice reads the state");
+    assert_eq!(shown.branches.len(), 2, "{shown:?}");
+    let default = &shown.branches[0];
+    assert_eq!(default.branch, WireBranch::Default as i32);
+    assert_eq!(default.branch_name, MAIN);
+    assert_eq!(default.accepted_commit, c(1).0);
+    assert_eq!(
+        default.owners.as_ref().expect("owners are served").logins,
+        ["alice"]
+    );
+    assert_eq!(default.pending, None, "the default branch is steady");
+    let settings = &shown.branches[1];
+    assert_eq!(settings.branch, WireBranch::Settings as i32);
+    assert_eq!(settings.branch_name, SETTINGS);
+    assert_eq!(settings.accepted_commit, c(11).0);
+    assert_eq!(settings.drift, c(12).0);
+    assert_eq!(
+        settings.owners.as_ref().expect("owners are served").logins,
+        ["carol"],
+        "the owners of the installation file at the accepted commit"
+    );
+    let pending = settings.pending.as_ref().expect("a change is pending");
+    assert_eq!(pending.commit, c(13).0);
+    let Some(pending_change::Change::Diff(diff)) = &pending.change else {
+        panic!("a drifted settings branch shows a diff: {pending:?}");
+    };
+    assert!(
+        diff.text.contains("-* @carol\n+* @carol @erin\n"),
+        "the CODEOWNERS change is shown: {}",
+        diff.text
+    );
+    assert!(
+        diff.text
+            .contains(&format!("--- a/{INSTALLATION}\n+++ b/{INSTALLATION}\n")),
+        "{}",
+        diff.text
+    );
+    assert!(diff.text.contains("-a: 1\n+a: 2\n"), "{}", diff.text);
+    assert!(!diff.text.contains("src/main.rs"), "{}", diff.text);
+    assert!(!diff.truncated);
+
+    world
+        .accept_owners(&alice, WIDGETS, WireBranch::Settings, &c(13))
+        .await
+        .expect("alice accepts the settings owners");
+    let row = world
+        .row(&widgets(), AcceptedBranch::Settings)
+        .await
+        .expect("the settings row is kept");
+    assert_eq!(row.commit, c(13));
+    assert_eq!(
+        row.origin,
+        AcceptanceOrigin::AcceptOwners {
+            by: alice.identity.clone()
+        }
+    );
+    assert_eq!(row.policy, REVIEWED, "the policy of the default row");
+    assert_eq!(row.drift, None);
+    let default_row = world
+        .default_row(&widgets())
+        .await
+        .expect("the default row is kept");
+    assert_eq!(default_row.commit, c(1), "the default row is untouched");
 }
 
 #[tokio::test]
