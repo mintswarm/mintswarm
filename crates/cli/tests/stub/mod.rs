@@ -50,9 +50,13 @@
 //!
 //! `BeginFreshSignIn` answers, for [`SESSION_TOKEN`] alone, a device challenge as the plane's
 //! builds it: the handle `fresh-<provider>`, [`USER_CODE`] and [`VERIFY_URL`], no description,
-//! an interval of 1 s and an expiry of 60 s. `PollFreshSignIn` answers that handle `pending`
-//! once, then the session with its window open for every purpose, closing at [`CLOSES_AT`], and
-//! `NOT_FOUND` for any other. `BeginHostConfirm` answers [`HOST_CODE`] expiring as
+//! an interval of 1 s and an expiry of 60 s; for `oidc` after [`Stub::set_fresh_redirect`], a
+//! `redirect` to an authorise URL carrying [`OIDC_STATE`] and the request's loopback URI
+//! instead. `PollFreshSignIn` answers a `fresh-<provider>` handle `pending` once, then the
+//! session with its window open for every purpose, closing at [`CLOSES_AT`], and `NOT_FOUND`
+//! for any other. `CompleteFreshSignIn` answers that session for a loopback redirect with
+//! [`OIDC_CODE`] and [`OIDC_STATE`], and `UNAUTHENTICATED` otherwise. `GetLink` answers the
+//! link of `octocat` in the state [`Stub::set_link_state`] set, and no link by default. `BeginHostConfirm` answers [`HOST_CODE`] expiring as
 //! [`Stub::set_host_confirm`] set, 600 s by default, and the window then opens, for the purpose
 //! asked, at the `GetSession` that set allows after it, the first by default.
 //!
@@ -254,6 +258,8 @@ pub enum Logged {
     Unlink(UnlinkRequest),
     BeginFreshSignIn(BeginFreshSignInRequest),
     PollFreshSignIn(PollFreshSignInRequest),
+    CompleteFreshSignIn(CompleteFreshSignInRequest),
+    GetLink(GetLinkRequest),
     BeginHostConfirm(BeginHostConfirmRequest),
     GetAcceptedState(GetAcceptedStateRequest),
     AcceptOwners(AcceptOwnersRequest),
@@ -289,6 +295,10 @@ struct Admin {
     accepted: AcceptedMode,
     /// The default branch's `accept_owners` availability.
     availability: AvailabilityState,
+    /// Whether an `oidc` `BeginFreshSignIn` answers a redirect, not a device challenge.
+    fresh_redirect: bool,
+    /// The state of the link `GetLink` answers, `None` for no link.
+    link: Option<LinkState>,
 }
 
 impl Default for Admin {
@@ -300,6 +310,8 @@ impl Default for Admin {
             confirming: None,
             accepted: AcceptedMode::default(),
             availability: AvailabilityState::Act,
+            fresh_redirect: false,
+            link: None,
         }
     }
 }
@@ -346,6 +358,8 @@ impl Logged {
             Self::Unlink(request) => ("Unlink", request.encode_to_vec()),
             Self::BeginFreshSignIn(request) => ("BeginFreshSignIn", request.encode_to_vec()),
             Self::PollFreshSignIn(request) => ("PollFreshSignIn", request.encode_to_vec()),
+            Self::CompleteFreshSignIn(request) => ("CompleteFreshSignIn", request.encode_to_vec()),
+            Self::GetLink(request) => ("GetLink", request.encode_to_vec()),
             Self::BeginHostConfirm(request) => ("BeginHostConfirm", request.encode_to_vec()),
             Self::GetAcceptedState(request) => ("GetAcceptedState", request.encode_to_vec()),
             Self::AcceptOwners(request) => ("AcceptOwners", request.encode_to_vec()),
@@ -759,6 +773,20 @@ impl Service {
     }
 
     /// Logs `request` as `wrap` makes it, with its client value, and returns its message.
+    /// Opens the window for every purpose and gives the session with it open.
+    fn window_opened(&self) -> Session {
+        let mut admin = self.admin();
+        admin.window = Some(ActionKind::Unspecified);
+        Session {
+            id: "session-1".to_owned(),
+            provider: admin.provider.clone(),
+            current: true,
+            interactive: true,
+            admin_window: Some(window(admin.window)),
+            ..Session::default()
+        }
+    }
+
     fn record<M: Clone>(&self, request: Request<M>, wrap: impl FnOnce(M) -> Logged) -> M {
         self.logged(request, wrap).0
     }
@@ -1206,9 +1234,18 @@ impl AuthService for Service {
 
     async fn get_link(
         &self,
-        _request: Request<GetLinkRequest>,
+        request: Request<GetLinkRequest>,
     ) -> Result<Response<GetLinkResponse>, Status> {
-        Err(Status::unimplemented("the CLI does not link"))
+        let (_, authorization) = self.logged(request, Logged::GetLink);
+        if authorization != Some(bearer(SESSION_TOKEN)) {
+            return Err(Status::unauthenticated("no session"));
+        }
+        let link = self.admin().link.map(|state| Link {
+            state: state as i32,
+            login: "octocat".to_owned(),
+            github_user_id: 1,
+        });
+        Ok(Response::new(GetLinkResponse { link }))
     }
 
     async fn begin_fresh_sign_in(
@@ -1218,6 +1255,16 @@ impl AuthService for Service {
         let (request, authorization) = self.logged(request, Logged::BeginFreshSignIn);
         if authorization != Some(bearer(SESSION_TOKEN)) {
             return Err(Status::unauthenticated("no session"));
+        }
+        if request.provider == "oidc" && self.admin().fresh_redirect {
+            return Ok(Response::new(BeginFreshSignInResponse {
+                start: Some(begin_fresh_sign_in_response::Start::Redirect(Redirect {
+                    url: format!(
+                        "https://id.example.test/authorize?client_id=mintswarm&prompt=login&max_age=0&state={OIDC_STATE}&redirect_uri={}",
+                        request.loopback_redirect_uri
+                    ),
+                })),
+            }));
         }
         let challenge = DeviceChallenge {
             user_code: USER_CODE.to_owned(),
@@ -1246,8 +1293,7 @@ impl AuthService for Service {
             .handle
             .map(|handle| handle.value)
             .unwrap_or_default();
-        let provider = self.admin().provider.clone();
-        if handle != format!("fresh-{provider}") {
+        if !handle.starts_with("fresh-") {
             return Err(Status::not_found("no such fresh sign-in"));
         }
         if self.count_poll(&handle) == 1 {
@@ -1257,27 +1303,31 @@ impl AuthService for Service {
                 )),
             }));
         }
-        let mut admin = self.admin();
-        admin.window = Some(ActionKind::Unspecified);
         Ok(Response::new(PollFreshSignInResponse {
-            result: Some(poll_fresh_sign_in_response::Result::Session(Session {
-                id: "session-1".to_owned(),
-                provider: admin.provider.clone(),
-                current: true,
-                interactive: true,
-                admin_window: Some(window(admin.window)),
-                ..Session::default()
-            })),
+            result: Some(poll_fresh_sign_in_response::Result::Session(
+                self.window_opened(),
+            )),
         }))
     }
 
     async fn complete_fresh_sign_in(
         &self,
-        _request: Request<CompleteFreshSignInRequest>,
+        request: Request<CompleteFreshSignInRequest>,
     ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
-        Err(Status::unimplemented(
-            "the CLI completes no redirect fresh sign-in",
-        ))
+        let (request, authorization) = self.logged(request, Logged::CompleteFreshSignIn);
+        let redirected = request.redirect.is_some_and(|redirect| {
+            redirect
+                .code
+                .as_ref()
+                .is_some_and(|code| code.value == OIDC_CODE)
+                && redirect.state == OIDC_STATE
+        });
+        if authorization != Some(bearer(SESSION_TOKEN)) || !redirected {
+            return Err(Status::unauthenticated("the fresh sign-in is not valid"));
+        }
+        Ok(Response::new(CompleteFreshSignInResponse {
+            session: Some(self.window_opened()),
+        }))
     }
 
     async fn begin_host_confirm(
@@ -1510,6 +1560,17 @@ impl Stub {
     /// Sets the default branch's `accept_owners` availability.
     pub fn set_accept_availability(&self, state: AvailabilityState) {
         self.admin().availability = state;
+    }
+
+    /// Makes an `oidc` `BeginFreshSignIn` answer a redirect, as for an issuer with no device
+    /// grant.
+    pub fn set_fresh_redirect(&self) {
+        self.admin().fresh_redirect = true;
+    }
+
+    /// Sets the state of the link `GetLink` answers, `None` for no link.
+    pub fn set_link_state(&self, state: Option<LinkState>) {
+        self.admin().link = state;
     }
 
     /// The stub's origin, which keys the CLI's stored session.

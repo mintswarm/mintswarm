@@ -1,23 +1,28 @@
 #![cfg(test)]
 //! `mintswarm session`, `admin-window open`, `accepted-state` and `accept-owners` against the
-//! stub `AuthService`: the fresh sign-in of a github session, the host confirmation of any
-//! other, the pending change shown and the explicit yes, the window opened on `confirm`, and
-//! the stored session each needs. The checks read the exit code, the class and the CLI's own
-//! lines only, never the plane's text.
+//! stub `AuthService`: the fresh sign-in of a github session, the oidc session's own fresh
+//! sign-in by the device grant and by the browser redirect, the endpoint admin row's GitHub
+//! fresh sign-in through an active link or its refusal without one, the host confirmation of
+//! any other, the pending change shown and the explicit yes, the window opened on `confirm`,
+//! and the stored session each needs. The checks read the exit code, the class and the CLI's
+//! own lines only, never the plane's text.
 
 mod stub;
 
-use std::process::Output;
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 
 use mintswarm_proto::auth::v1::{
     AcceptOwnersRequest, AcceptedBranch, ActionKind, AvailabilityState, BeginFreshSignInRequest,
-    BeginHostConfirmRequest, GetSessionRequest, PollFreshSignInRequest,
+    BeginHostConfirmRequest, CompleteFreshSignInRequest, GetSessionRequest, LinkState,
+    PollFreshSignInRequest,
 };
 use serde_json::Value;
 use stub::{
-    AcceptedMode, DIFF, DIFF_LENGTH, EXPIRED_TOKEN, HOST_CODE, Home, PENDING_COMMIT,
-    RESULTING_OWNERS, SESSION_TOKEN, Stub, USER_CODE, VERIFY_URL,
+    AcceptedMode, DIFF, DIFF_LENGTH, EXPIRED_TOKEN, HOST_CODE, Home, OIDC_CODE, OIDC_STATE,
+    PENDING_COMMIT, RESULTING_OWNERS, SESSION_TOKEN, Stub, USER_CODE, VERIFY_URL,
 };
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// A home whose config points at `stub`, with `token` stored when there is one.
 fn home_for(stub: &Stub, token: Option<&str>) -> Home {
@@ -190,20 +195,230 @@ async fn a_token_session_shows_the_host_code_and_waits_for_the_window() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn oidc_and_unknown_providers_take_the_host_arm() {
-    for (provider, providers) in [("oidc", ["oidc"]), ("gone", ["github"])] {
+async fn an_unknown_provider_takes_the_host_arm() {
+    let stub = Stub::start().await;
+    host_session(&stub, "gone", &["github"]);
+    let home = signed_in(&stub);
+    let output = home
+        .run(&["admin-window", "open", "--purpose", "plane-settings"])
+        .await;
+    assert_ok(&output);
+    let begin: Vec<(BeginHostConfirmRequest, _)> = stub.requests("BeginHostConfirm");
+    assert_eq!(begin.len(), 1);
+    assert_eq!(begin[0].0.purpose, ActionKind::PlaneSettings as i32);
+    assert!(!stub.rpcs().contains(&"BeginFreshSignIn"));
+    assert_host_prompt(&output, "plane-settings");
+}
+
+/// Asserts that stderr shows no host code.
+fn assert_no_host_prompt(output: &Output) {
+    let text = stderr(output);
+    assert!(!text.contains("mintswarm-server confirm"), "{text}");
+    assert!(!text.contains(HOST_CODE), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oidc_session_opens_the_window_by_its_own_device_fresh_sign_in() {
+    for purpose in [None, Some("plane-settings"), Some("accept-owners")] {
         let stub = Stub::start().await;
-        host_session(&stub, provider, &providers);
+        host_session(&stub, "oidc", &["oidc", "github"]);
+        let home = signed_in(&stub);
+        let mut args = vec!["admin-window", "open"];
+        args.extend(
+            purpose
+                .map(|purpose| ["--purpose", purpose])
+                .into_iter()
+                .flatten(),
+        );
+        let output = home.run(&args).await;
+        assert_ok(&output);
+        assert_eq!(
+            stub.rpcs(),
+            [
+                "GetSession",
+                "ListProviders",
+                "BeginFreshSignIn",
+                "PollFreshSignIn",
+                "PollFreshSignIn"
+            ],
+            "{purpose:?}"
+        );
+        let begin: Vec<(BeginFreshSignInRequest, _)> = stub.requests("BeginFreshSignIn");
+        assert_eq!(begin[0].0.provider, "oidc");
+        assert!(
+            begin[0]
+                .0
+                .loopback_redirect_uri
+                .starts_with("http://127.0.0.1:"),
+            "{begin:?}"
+        );
+        assert_fresh_prompt(&output);
+        assert_no_host_prompt(&output);
+        assert_eq!(json(&output)["adminWindow"]["open"], true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn confirm_on_an_oidc_session_runs_its_own_fresh_sign_in_first() {
+    let stub = Stub::start().await;
+    host_session(&stub, "oidc", &["oidc"]);
+    stub.set_accept_availability(AvailabilityState::Confirm);
+    let home = signed_in(&stub);
+    let output = home
+        .run_stdin(&["accept-owners", "acme/widgets"], b"yes\n")
+        .await;
+    assert_ok(&output);
+    assert_eq!(
+        stub.rpcs(),
+        [
+            "GetSession",
+            "GetAcceptedState",
+            "GetSession",
+            "ListProviders",
+            "BeginFreshSignIn",
+            "PollFreshSignIn",
+            "PollFreshSignIn",
+            "AcceptOwners"
+        ]
+    );
+    let begin: Vec<(BeginFreshSignInRequest, _)> = stub.requests("BeginFreshSignIn");
+    assert_eq!(begin[0].0.provider, "oidc");
+    assert_no_host_prompt(&output);
+    assert_accepts_shown(&stub, 1);
+}
+
+/// The loopback URI the CLI sent in its first `BeginFreshSignIn`, once the stub has it.
+async fn fresh_loopback_uri(stub: &Stub) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let begin: Vec<(BeginFreshSignInRequest, _)> = stub.requests("BeginFreshSignIn");
+        if let Some((request, _)) = begin.first() {
+            return request.loopback_redirect_uri.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the CLI sends BeginFreshSignIn in time"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Sends `GET <target>` to the `host:port` of `uri` as a browser would, and gives the answer's
+/// status.
+async fn browse(uri: &str, target: &str) -> Option<u16> {
+    let authority = uri
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .expect("an http URI");
+    let mut stream = tokio::net::TcpStream::connect(authority).await.ok()?;
+    stream
+        .write_all(format!("GET {target} HTTP/1.1\r\nhost: {authority}\r\n\r\n").as_bytes())
+        .await
+        .expect("the request is written");
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer).await;
+    answer
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|status| status.parse().ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oidc_session_opens_the_window_by_its_own_browser_fresh_sign_in() {
+    let stub = Stub::start().await;
+    host_session(&stub, "oidc", &["oidc"]);
+    stub.set_fresh_redirect();
+    let home = signed_in(&stub);
+    let child = home
+        .command(&["admin-window", "open", "--purpose", "plane-settings"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts");
+    let uri = fresh_loopback_uri(&stub).await;
+    assert_eq!(
+        browse(
+            &uri,
+            &format!("/callback?code={OIDC_CODE}&state={OIDC_STATE}")
+        )
+        .await,
+        Some(200)
+    );
+    let output = child.wait_with_output().await.expect("the command ends");
+    assert_ok(&output);
+    assert_eq!(
+        stub.rpcs(),
+        [
+            "GetSession",
+            "ListProviders",
+            "BeginFreshSignIn",
+            "CompleteFreshSignIn"
+        ]
+    );
+    let complete: Vec<(CompleteFreshSignInRequest, _)> = stub.requests("CompleteFreshSignIn");
+    assert_eq!(complete[0].0.provider, "oidc");
+    assert!(
+        stderr(&output).contains("in a browser to sign in"),
+        "{output:?}"
+    );
+    assert_no_host_prompt(&output);
+    assert_eq!(json(&output)["adminWindow"]["open"], true);
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(OIDC_CODE), "the code in {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_row_on_a_linked_oidc_session_begins_the_github_fresh_sign_in() {
+    let stub = Stub::start().await;
+    host_session(&stub, "oidc", &["oidc", "github"]);
+    stub.set_link_state(Some(LinkState::Active));
+    let home = signed_in(&stub);
+    let output = home
+        .run(&["admin-window", "open", "--purpose", "branch-protection"])
+        .await;
+    assert_ok(&output);
+    assert_eq!(
+        stub.rpcs(),
+        [
+            "GetSession",
+            "ListProviders",
+            "GetLink",
+            "BeginFreshSignIn",
+            "PollFreshSignIn",
+            "PollFreshSignIn"
+        ]
+    );
+    let begin: Vec<(BeginFreshSignInRequest, _)> = stub.requests("BeginFreshSignIn");
+    assert_eq!(begin[0].0.provider, "github");
+    assert_fresh_prompt(&output);
+    assert_no_host_prompt(&output);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_row_without_an_active_link_ends_before_any_sign_in() {
+    for (provider, link) in [
+        ("oidc", None),
+        ("oidc", Some(LinkState::RefreshFailed)),
+        ("token", None),
+    ] {
+        let stub = Stub::start().await;
+        host_session(&stub, provider, &[provider, "github"]);
+        stub.set_link_state(link);
         let home = signed_in(&stub);
         let output = home
-            .run(&["admin-window", "open", "--purpose", "plane-settings"])
+            .run(&["admin-window", "open", "--purpose", "branch-protection"])
             .await;
-        assert_ok(&output);
-        let begin: Vec<(BeginHostConfirmRequest, _)> = stub.requests("BeginHostConfirm");
-        assert_eq!(begin.len(), 1, "{provider}");
-        assert_eq!(begin[0].0.purpose, ActionKind::PlaneSettings as i32);
-        assert!(!stub.rpcs().contains(&"BeginFreshSignIn"), "{provider}");
-        assert_host_prompt(&output, "plane-settings");
+        assert_fails(&output, "FAILED_PRECONDITION", 1);
+        assert!(last_line(&output).contains("mintswarm link"), "{output:?}");
+        assert_eq!(
+            stub.rpcs(),
+            ["GetSession", "ListProviders", "GetLink"],
+            "{provider} {link:?}"
+        );
     }
 }
 
