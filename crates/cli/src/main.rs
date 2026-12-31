@@ -115,18 +115,22 @@ enum Command {
 /// `admin-window` verbs.
 #[derive(Debug, Subcommand)]
 enum AdminWindow {
-    /// Open the admin window: a fresh sign-in by device flow for a github session, else a host
-    /// confirmation code to enter on the plane's host (GetSession, ListProviders,
-    /// BeginFreshSignIn and PollFreshSignIn, or BeginHostConfirm)
+    /// Open the admin window: a fresh sign-in for a github or oidc session, by device flow or a
+    /// browser sign-in, a GitHub fresh sign-in through the GitHub link for an admin-level GitHub
+    /// action, else a host confirmation code to enter on the plane's host (GetSession,
+    /// ListProviders, GetLink, BeginFreshSignIn with PollFreshSignIn or CompleteFreshSignIn, or
+    /// BeginHostConfirm)
     Open {
-        /// The plane administration action the window is for; needed only for a host
-        /// confirmation, since a fresh sign-in's window covers every purpose
+        /// The action the window is for: a plane administration action, needed for a host
+        /// confirmation, or an admin-level GitHub action, which needs a GitHub fresh sign-in; a
+        /// fresh sign-in's window covers every purpose
         #[arg(long, value_name = "PURPOSE", value_enum)]
         purpose: Option<Purpose>,
     },
 }
 
-/// A plane administration purpose, as `admin-window open --purpose` takes it.
+/// An admin window purpose, as `admin-window open --purpose` takes it: the five plane
+/// administration values, then the five endpoint admin rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Purpose {
     AcceptOwners,
@@ -134,6 +138,11 @@ enum Purpose {
     LoginToken,
     RevokeAnySession,
     PlaneSettings,
+    BranchProtection,
+    Rulesets,
+    RepositorySettings,
+    IssueTypes,
+    IssueFields,
 }
 
 /// A branch with an accepted state, as `accept-owners --branch` takes it.

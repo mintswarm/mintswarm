@@ -5,11 +5,21 @@
 //! `accepted-state` a repository's `GetAcceptedState` answer, with each branch's rules and
 //! where their values come from.
 //!
-//! The admin window opens one of two ways, chosen by the kind of the session's `provider` in
-//! `ListProviders` (see [`open_window`]):
-//! - a `PROVIDER_KIND_GITHUB` provider gets a fresh sign-in: one `BeginFreshSignIn` with the
-//!   session's own provider, whose device challenge is shown and polled with `PollFreshSignIn`
-//!   as `login` polls its own (see [`crate::auth`]);
+//! The admin window opens one of four ways, chosen in this order by the kind of the session's
+//! `provider` in `ListProviders` and by the purpose (see [`open_window`]):
+//! - a `PROVIDER_KIND_GITHUB` provider gets its own fresh sign-in: one `BeginFreshSignIn` with
+//!   the session's own provider, whose device challenge is shown and polled with
+//!   `PollFreshSignIn` as `login` polls its own (see [`crate::auth`]);
+//! - any other kind asking for an endpoint admin row, such as `branch-protection`, makes one
+//!   `GetLink`: with an `active` link it gets the GitHub fresh sign-in through the first github
+//!   provider `ListProviders` lists, whose callback checks the linked account; without one it
+//!   ends with `FAILED_PRECONDITION` saying to run `mintswarm link`, before any
+//!   `BeginFreshSignIn` or `BeginHostConfirm`, since only a GitHub fresh sign-in's window holds
+//!   those rows;
+//! - a `PROVIDER_KIND_OIDC` provider asking for a plane administration value, or for no
+//!   purpose, gets its own fresh sign-in: by the device grant as a github one, or, when its
+//!   issuer offers none, by a browser sign-in to a listener on 127.0.0.1 whose redirect is sent
+//!   with `CompleteFreshSignIn`, as `login` waits for its own;
 //! - any other kind, a provider missing from the list included, gets a host confirmation: one
 //!   `BeginHostConfirm` for the purpose, whose code is shown with the `mintswarm-server confirm`
 //!   line to run on the plane's host, and `GetSession` is then polled every 2 seconds until the
@@ -35,19 +45,32 @@ use mintswarm_proto::auth::v1::pending_change::Change;
 use mintswarm_proto::auth::v1::poll_fresh_sign_in_response::Result as FreshPoll;
 use mintswarm_proto::auth::v1::{
     AcceptOwnersRequest, AcceptOwnersResponse, AcceptedBranch, AcceptedBranchState, ActionKind,
-    AvailabilityState, BeginFreshSignInRequest, BeginHostConfirmRequest, GetAcceptedStateRequest,
-    GetSessionRequest, ListProvidersRequest, PendingChange, PollFreshSignInRequest, ProviderKind,
-    Session,
+    AvailabilityState, BeginFreshSignInRequest, BeginHostConfirmRequest,
+    CompleteFreshSignInRequest, GetAcceptedStateRequest, GetLinkRequest, GetSessionRequest,
+    LinkState, ListProvidersRequest, LoopbackRedirect, PendingChange, PollFreshSignInRequest,
+    ProviderKind, Session,
 };
 use mintswarm_proto::common::v1::Secret;
 use tonic::{Code, Status};
 
 use crate::commands::{Connection, call, print, split_repository};
 use crate::error::{Error, needs_confirm};
+use crate::loopback::Loopback;
 use crate::{Branch, Purpose, auth, availability};
 
 /// How often the host confirmation's wait asks `GetSession` whether the window is open.
 const HOST_POLL: Duration = Duration::from_secs(2);
+
+/// The endpoint table's admin rows: the admin-level GitHub actions, which only a window a GitHub
+/// fresh sign-in opened holds. The plane's own list is `admin_window::ENDPOINT_ADMIN_ROWS` in
+/// `mintswarm-core`, which a test compares this one with.
+const ENDPOINT_ADMIN_ROWS: [ActionKind; 5] = [
+    ActionKind::BranchProtection,
+    ActionKind::Rulesets,
+    ActionKind::RepositorySettings,
+    ActionKind::IssueTypes,
+    ActionKind::IssueFields,
+];
 
 /// Prints the stored session's `GetSession` answer, with its admin window.
 ///
@@ -279,17 +302,21 @@ fn is_yes(line: &str) -> bool {
     line.trim().eq_ignore_ascii_case("yes")
 }
 
-/// Opens the admin window of the connection's session and gives the session with it open: a
-/// fresh sign-in for a github session, else a host confirmation for `purpose`. `command` is the
-/// command a person runs again when a code expires.
+/// Opens the admin window of the connection's session and gives the session with it open, in
+/// the module docs' order: a github session's own fresh sign-in; for an endpoint admin row on
+/// any other session, the GitHub fresh sign-in through its active link; an oidc session's own
+/// fresh sign-in; else a host confirmation for `purpose`. `command` is the command a person
+/// runs again when a flow ends.
 ///
 /// # Errors
 ///
 /// [`Error::Usage`] when the window opens by host confirmation and `purpose` is `None`, before
-/// `BeginHostConfirm`; [`Error::Internal`] when the plane's answer is unusable, such as a
-/// `redirect` start, a device challenge without a handle or a host code without an expiry; the
-/// poll's `NOT_FOUND` and an expired code as [`Error::Rpc`], each saying to run `command`
-/// again; and otherwise the errors of [`call`].
+/// `BeginHostConfirm`; [`Error::Rpc`] with `FAILED_PRECONDITION` for an endpoint admin row on a
+/// session of another kind without an active GitHub link, or on a plane that lists no github
+/// provider, before any `BeginFreshSignIn`; [`Error::Internal`] when the plane's answer is
+/// unusable, such as a device challenge without a handle or a host code without an expiry; the
+/// poll's `NOT_FOUND`, an expired code and a browser sign-in that does not come back as
+/// [`Error::Rpc`], each saying to run `command` again; and otherwise the errors of [`call`].
 pub(crate) async fn open_window(
     connection: &Connection,
     purpose: Option<ActionKind>,
@@ -303,22 +330,55 @@ pub(crate) async fn open_window(
     )
     .await?
     .providers;
-    let github = providers
+    let own = providers
         .iter()
         .find(|provider| provider.id == session.provider)
-        .is_some_and(|provider| provider.kind == ProviderKind::Github as i32);
-    if github {
-        fresh_sign_in(connection, session.provider, command).await
-    } else {
-        let purpose = purpose.ok_or_else(|| {
-            Error::Usage(format!(
-                "the session's provider {} opens the admin window by host confirmation, which \
-                 needs --purpose P",
-                shown(&session.provider)
-            ))
-        })?;
-        host_confirm(connection, purpose, command).await
+        .map(|provider| provider.kind);
+    if own == Some(ProviderKind::Github as i32) {
+        return fresh_sign_in(connection, session.provider, command).await;
     }
+    if let Some(row) = purpose.filter(|purpose| ENDPOINT_ADMIN_ROWS.contains(purpose)) {
+        if !linked(connection).await? {
+            return Err(Error::Rpc(Status::failed_precondition(format!(
+                "{} needs a fresh GitHub sign-in through a GitHub link, and this session has no \
+                 active link: run mintswarm link, then mintswarm {command} again",
+                purpose_name(row)
+            ))));
+        }
+        let github = providers
+            .iter()
+            .find(|provider| provider.kind == ProviderKind::Github as i32)
+            .ok_or_else(|| {
+                Error::Rpc(Status::failed_precondition(format!(
+                    "{} needs a fresh GitHub sign-in, and the plane lists no github provider",
+                    purpose_name(row)
+                )))
+            })?;
+        return fresh_sign_in(connection, github.id.clone(), command).await;
+    }
+    if own == Some(ProviderKind::Oidc as i32) {
+        return fresh_sign_in(connection, session.provider, command).await;
+    }
+    let purpose = purpose.ok_or_else(|| {
+        Error::Usage(format!(
+            "the session's provider {} opens the admin window by host confirmation, which needs \
+             --purpose P",
+            shown(&session.provider)
+        ))
+    })?;
+    host_confirm(connection, purpose, command).await
+}
+
+/// Whether the connection's identity has an `active` GitHub link, from one `GetLink`.
+async fn linked(connection: &Connection) -> Result<bool, Error> {
+    let link = call(
+        connection,
+        AuthServiceClient::new,
+        |mut client| async move { client.get_link(GetLinkRequest {}).await },
+    )
+    .await?
+    .link;
+    Ok(link.is_some_and(|link| link.state == LinkState::Active as i32))
 }
 
 /// The connection's session, from one `GetSession`.
@@ -333,15 +393,21 @@ async fn current(connection: &Connection) -> Result<Session, Error> {
     .ok_or_else(|| Error::Internal("the plane's GetSession answer has no session".to_owned()))
 }
 
-/// The fresh sign-in with `provider` by device flow, giving the session with its window open.
+/// The fresh sign-in with `provider`, giving the session with its window open: by device flow,
+/// or by a browser sign-in to a listener on 127.0.0.1 whose redirect is sent with
+/// `CompleteFreshSignIn`. The listener is opened before `BeginFreshSignIn`, which names it, and
+/// closed on any answer but a redirect.
 async fn fresh_sign_in(
     connection: &Connection,
     provider: String,
     command: &str,
 ) -> Result<Session, Error> {
+    let loopback = Loopback::open()
+        .await
+        .map_err(|error| Error::Internal(format!("cannot listen on 127.0.0.1: {error}")))?;
     let begin = BeginFreshSignInRequest {
-        provider,
-        loopback_redirect_uri: String::new(),
+        provider: provider.clone(),
+        loopback_redirect_uri: loopback.uri().to_owned(),
     };
     let started = call(
         connection,
@@ -351,6 +417,7 @@ async fn fresh_sign_in(
     .await?;
     match started.start {
         Some(Start::Device(challenge)) => {
+            drop(loopback);
             auth::device(
                 challenge,
                 command,
@@ -359,10 +426,27 @@ async fn fresh_sign_in(
             )
             .await
         }
-        Some(Start::Redirect(_)) => Err(Error::Internal(
-            "the plane's BeginFreshSignIn answer is a redirect, which the CLI does not follow"
-                .to_owned(),
-        )),
+        Some(Start::Redirect(redirect)) => {
+            let (state, code) = auth::redirected(&loopback, &redirect, command).await?;
+            drop(loopback);
+            let complete = CompleteFreshSignInRequest {
+                provider,
+                redirect: Some(LoopbackRedirect {
+                    code: Some(Secret { value: code }),
+                    state,
+                }),
+            };
+            call(
+                connection,
+                AuthServiceClient::new,
+                |mut client| async move { client.complete_fresh_sign_in(complete).await },
+            )
+            .await?
+            .session
+            .ok_or_else(|| {
+                Error::Internal("the plane's CompleteFreshSignIn answer has no session".to_owned())
+            })
+        }
         None => Err(Error::Internal(
             "the plane's BeginFreshSignIn answer starts no fresh sign-in".to_owned(),
         )),
@@ -478,6 +562,11 @@ fn action(purpose: Purpose) -> ActionKind {
         Purpose::LoginToken => ActionKind::LoginToken,
         Purpose::RevokeAnySession => ActionKind::RevokeAnySession,
         Purpose::PlaneSettings => ActionKind::PlaneSettings,
+        Purpose::BranchProtection => ActionKind::BranchProtection,
+        Purpose::Rulesets => ActionKind::Rulesets,
+        Purpose::RepositorySettings => ActionKind::RepositorySettings,
+        Purpose::IssueTypes => ActionKind::IssueTypes,
+        Purpose::IssueFields => ActionKind::IssueFields,
     }
 }
 
@@ -607,6 +696,22 @@ mod tests {
             assert_eq!(purpose_name(action(*purpose)), flag.get_name());
             assert_ne!(action(*purpose), ActionKind::Unspecified);
         }
-        assert_eq!(Purpose::value_variants().len(), 5);
+        assert_eq!(Purpose::value_variants().len(), 10);
+    }
+
+    #[test]
+    fn the_endpoint_admin_rows_are_the_planes() {
+        assert_eq!(
+            ENDPOINT_ADMIN_ROWS,
+            mintswarm_core::admin_window::ENDPOINT_ADMIN_ROWS
+        );
+        for purpose in Purpose::value_variants() {
+            let kind = action(*purpose);
+            assert_ne!(
+                ENDPOINT_ADMIN_ROWS.contains(&kind),
+                mintswarm_core::admin_window::is_plane_administration(kind),
+                "{kind:?} is either an endpoint admin row or a plane administration value"
+            );
+        }
     }
 }
