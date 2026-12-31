@@ -4881,7 +4881,7 @@ terms:
       The figures of a window of facts, grouped by item, stage or week and printed as Markdown,
       JSON Lines or CSV, built by rules::metrics from the ledger of every fact: printed by tool
       metrics report from the fact journal and served by FactsService.GetReport from the facts
-      table, byte for byte alike for the same facts.
+      table, which mintswarm facts report prints, byte for byte alike for the same facts.
     kind: "project"
     see: ["figure", "metrics ledger", "facts table", "fact journal"]
     refs: ["docs/architecture/metrics.md#reports", "crates/rules/src/metrics.rs"]
