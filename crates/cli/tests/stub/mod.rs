@@ -42,6 +42,30 @@
 //! `PERMISSION_DENIED`, `ACTION_REFUSED` and an `ActionRefusal` of `comment`, `link_broken` and
 //! [`REFUSED_URL`].
 //!
+//! `ListProviders` gives each provider the kind its id names: `github` is
+//! `PROVIDER_KIND_GITHUB`, `oidc` is `PROVIDER_KIND_OIDC`, and any other is
+//! `PROVIDER_KIND_TOKEN`. `GetSession`'s session has the provider [`Stub::set_session_provider`]
+//! set, `github` by default, and the admin window [`Stub::set_admin_window`] set, closed by
+//! default.
+//!
+//! `BeginFreshSignIn` answers, for [`SESSION_TOKEN`] alone, a device challenge as the plane's
+//! builds it: the handle `fresh-<provider>`, [`USER_CODE`] and [`VERIFY_URL`], no description,
+//! an interval of 1 s and an expiry of 60 s. `PollFreshSignIn` answers that handle `pending`
+//! once, then the session with its window open for every purpose, closing at [`CLOSES_AT`], and
+//! `NOT_FOUND` for any other. `BeginHostConfirm` answers [`HOST_CODE`] expiring as
+//! [`Stub::set_host_confirm`] set, 600 s by default, and the window then opens, for the purpose
+//! asked, at the `GetSession` that set allows after it, the first by default.
+//!
+//! `GetAcceptedState` answers one default branch `main` with two rules, Code Owners review read
+//! from GitHub and dismiss stale approvals stated by the operator, the Code Owners review
+//! warning, the `accept_owners` availability [`Stub::set_accept_availability`] set, `act` by
+//! default, and the pending change [`Stub::set_accepted`] set: by default the cut diff
+//! [`DIFF`], which holds an ESC sequence, at [`PENDING_COMMIT`]. `AcceptOwners` answers `{}`
+//! while the window is open for `accept_owners` or every purpose, and otherwise the plane's
+//! `confirm` refusal: `PERMISSION_DENIED` with the `ErrorInfo` reason `ACTION_REFUSED` and
+//! metadata `state` `confirm`, and an `ActionRefusal` of `accept_owners` with no reason or URL.
+//! Each logs its request.
+//!
 //! `GetReport` answers [`REPORT_TEXT`], a text with a CRLF, a non-ASCII character and no final
 //! newline. It refuses the window [`REFUSE_INVALID`] with `INVALID_ARGUMENT` and the
 //! `ErrorInfo` reason `WINDOW_INVALID`, [`REFUSE_UNAUTHENTICATED`] with `UNAUTHENTICATED`,
@@ -57,20 +81,23 @@ use std::sync::{Arc, Mutex};
 
 use mintswarm_proto::auth::v1::auth_service_server::{AuthService, AuthServiceServer};
 use mintswarm_proto::auth::v1::{
-    AcceptOwnersRequest, AcceptOwnersResponse, ActionAvailability, ActionKind, ActionRefusal,
-    AvailabilityReason, BeginFreshSignInRequest, BeginFreshSignInResponse, BeginHostConfirmRequest,
+    AcceptOwnersRequest, AcceptOwnersResponse, AcceptedBranch, AcceptedBranchState,
+    ActionAvailability, ActionKind, ActionRefusal, AdminWindow, AvailabilityReason,
+    AvailabilityState, BeginFreshSignInRequest, BeginFreshSignInResponse, BeginHostConfirmRequest,
     BeginHostConfirmResponse, BeginLinkRequest, BeginLinkResponse, BeginLoginRequest,
-    BeginLoginResponse, CompleteFreshSignInRequest, CompleteFreshSignInResponse,
-    CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest, CompleteLoginResponse,
-    CredentialsExpected, DeviceChallenge, DevicePending, GetAcceptedStateRequest,
-    GetAcceptedStateResponse, GetLinkRequest, GetLinkResponse, GetSessionRequest,
-    GetSessionResponse, Link, LinkState, ListProvidersRequest, ListProvidersResponse,
-    ListSessionsRequest, ListSessionsResponse, LogoutRequest, LogoutResponse,
+    BeginLoginResponse, BranchRule, BranchRuleKind, CompleteFreshSignInRequest,
+    CompleteFreshSignInResponse, CompleteLinkRequest, CompleteLinkResponse, CompleteLoginRequest,
+    CompleteLoginResponse, CredentialsExpected, DeviceChallenge, DevicePending,
+    GetAcceptedStateRequest, GetAcceptedStateResponse, GetLinkRequest, GetLinkResponse,
+    GetSessionRequest, GetSessionResponse, Link, LinkState, ListProvidersRequest,
+    ListProvidersResponse, ListSessionsRequest, ListSessionsResponse, LogoutRequest,
+    LogoutResponse, Owners, OwnershipChanges, OwnershipPolicy, PendingChange,
     PollDeviceLinkRequest, PollDeviceLinkResponse, PollDeviceLoginRequest, PollDeviceLoginResponse,
     PollFreshSignInRequest, PollFreshSignInResponse, Provider, ProviderKind as WireKind, Redirect,
-    RevokeSessionRequest, RevokeSessionResponse, Session, SessionGrant, UnlinkRequest,
-    UnlinkResponse, begin_link_response, begin_login_response, complete_login_request,
-    poll_device_link_response, poll_device_login_response,
+    RevokeSessionRequest, RevokeSessionResponse, RuleSource, Session, SessionGrant, UnlinkRequest,
+    UnlinkResponse, begin_fresh_sign_in_response, begin_link_response, begin_login_response,
+    complete_login_request, pending_change, poll_device_link_response, poll_device_login_response,
+    poll_fresh_sign_in_response,
 };
 use mintswarm_proto::common::v1::Secret;
 use mintswarm_proto::control::v1::intake_service_server::{IntakeService, IntakeServiceServer};
@@ -150,7 +177,7 @@ const FIRST_ISSUE: u64 = 100;
 pub const SESSION_TOKEN: &str = "c2Vzc2lvbi10b2tlbg";
 
 /// A token whose session has ended: `GetSession` and `Logout` answer `UNAUTHENTICATED`.
-#[allow(dead_code, reason = "tests/login.rs alone uses it")]
+#[allow(dead_code, reason = "tests/login.rs and tests/admin.rs alone use it")]
 pub const EXPIRED_TOKEN: &str = "ZXhwaXJlZC10b2tlbg";
 
 /// A token `Logout` answers `UNAVAILABLE` for.
@@ -176,6 +203,31 @@ pub const VERIFY_URL: &str = "https://github.com/login/device";
 /// The device challenge's request description.
 pub const DESCRIPTION: &str = "Sign-in request from the mintswarm CLI on testhost at 12:00 UTC";
 
+/// The host confirmation code `BeginHostConfirm` answers.
+#[allow(dead_code, reason = "tests/admin.rs alone uses it")]
+pub const HOST_CODE: &str = "aG9zdC1jb25maXJtLWNvZGU";
+
+/// The pending head commit of `GetAcceptedState`'s default branch.
+#[allow(dead_code, reason = "tests/admin.rs alone uses it")]
+pub const PENDING_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The pending diff of `GetAcceptedState`'s default branch, cut short: an ESC sequence on its
+/// second line.
+#[allow(dead_code, reason = "tests/admin.rs alone uses it")]
+pub const DIFF: &str = "-* @acme/core\n+* @acme/core \u{1b}[8m@mallory\n";
+
+/// The original length, in bytes, of the cut diff.
+#[allow(dead_code, reason = "tests/admin.rs alone uses it")]
+pub const DIFF_LENGTH: u32 = 4096;
+
+/// The resulting owners of [`AcceptedMode::Owners`].
+#[allow(dead_code, reason = "tests/admin.rs alone uses it")]
+pub const RESULTING_OWNERS: [&str; 2] = ["octocat", "acme/core"];
+
+/// When an opened admin window closes, in seconds since the epoch: 2027-01-01T02:00:00Z.
+#[allow(dead_code, reason = "tests/admin.rs alone uses it")]
+pub const CLOSES_AT: i64 = 1_798_768_800;
+
 /// One request the stub received, by its RPC.
 #[derive(Debug)]
 pub enum Logged {
@@ -200,7 +252,56 @@ pub enum Logged {
     BeginLink(BeginLinkRequest),
     PollDeviceLink(PollDeviceLinkRequest),
     Unlink(UnlinkRequest),
+    BeginFreshSignIn(BeginFreshSignInRequest),
+    PollFreshSignIn(PollFreshSignInRequest),
+    BeginHostConfirm(BeginHostConfirmRequest),
+    GetAcceptedState(GetAcceptedStateRequest),
+    AcceptOwners(AcceptOwnersRequest),
     GetReport(GetReportRequest),
+}
+
+/// What `GetAcceptedState`'s default branch holds pending.
+#[allow(dead_code, reason = "tests/admin.rs alone uses it")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AcceptedMode {
+    /// The cut diff [`DIFF`].
+    #[default]
+    Diff,
+    /// The [`RESULTING_OWNERS`], for a branch with no accepted state yet.
+    Owners,
+    /// Nothing.
+    Nothing,
+}
+
+/// The stub's admin window and accepted state.
+#[derive(Debug, Clone)]
+struct Admin {
+    /// The provider of `GetSession`'s session.
+    provider: String,
+    /// The open window's purpose, `None` while it is closed.
+    window: Option<ActionKind>,
+    /// The `GetSession` after `BeginHostConfirm` that opens the window, and the code's expiry
+    /// in seconds from its `BeginHostConfirm`.
+    host: (u32, i64),
+    /// The purpose of the host confirmation begun, and the `GetSession` calls since.
+    confirming: Option<(ActionKind, u32)>,
+    /// What the default branch holds pending.
+    accepted: AcceptedMode,
+    /// The default branch's `accept_owners` availability.
+    availability: AvailabilityState,
+}
+
+impl Default for Admin {
+    fn default() -> Self {
+        Self {
+            provider: "github".to_owned(),
+            window: None,
+            host: (1, 600),
+            confirming: None,
+            accepted: AcceptedMode::default(),
+            availability: AvailabilityState::Act,
+        }
+    }
 }
 
 /// How the stub's link flow answers.
@@ -243,6 +344,11 @@ impl Logged {
             Self::BeginLink(request) => ("BeginLink", request.encode_to_vec()),
             Self::PollDeviceLink(request) => ("PollDeviceLink", request.encode_to_vec()),
             Self::Unlink(request) => ("Unlink", request.encode_to_vec()),
+            Self::BeginFreshSignIn(request) => ("BeginFreshSignIn", request.encode_to_vec()),
+            Self::PollFreshSignIn(request) => ("PollFreshSignIn", request.encode_to_vec()),
+            Self::BeginHostConfirm(request) => ("BeginHostConfirm", request.encode_to_vec()),
+            Self::GetAcceptedState(request) => ("GetAcceptedState", request.encode_to_vec()),
+            Self::AcceptOwners(request) => ("AcceptOwners", request.encode_to_vec()),
             Self::GetReport(request) => ("GetReport", request.encode_to_vec()),
         }
     }
@@ -469,6 +575,127 @@ fn refused_write() -> Status {
     )
 }
 
+/// The plane's `confirm` refusal of `accept_owners`, as `accepted::confirm` builds it: an
+/// `ErrorInfo` of `ACTION_REFUSED` with metadata `state` `confirm`, and an `ActionRefusal` of
+/// `accept_owners` with no reason and no URL.
+fn confirm_refusal() -> Status {
+    let message = "accepting owners needs an open admin window; a fresh sign-in or a host \
+                   confirmation opens it";
+    let info = tonic_types::pb::ErrorInfo {
+        reason: "ACTION_REFUSED".to_owned(),
+        domain: "mintswarm.dev".to_owned(),
+        metadata: HashMap::from([("state".to_owned(), "confirm".to_owned())]),
+    };
+    let detail = ActionRefusal {
+        action: ActionKind::AcceptOwners as i32,
+        reason: AvailabilityReason::Unspecified as i32,
+        url: String::new(),
+    };
+    let status = tonic_types::pb::Status {
+        code: Code::PermissionDenied.into(),
+        message: message.to_owned(),
+        details: vec![
+            prost_types::Any {
+                type_url: "type.googleapis.com/google.rpc.ErrorInfo".to_owned(),
+                value: info.encode_to_vec(),
+            },
+            prost_types::Any {
+                type_url: format!("type.googleapis.com/{}", ActionRefusal::full_name()),
+                value: detail.encode_to_vec(),
+            },
+        ],
+    };
+    Status::with_details(
+        Code::PermissionDenied,
+        message,
+        status.encode_to_vec().into(),
+    )
+}
+
+/// The stub's admin window: open for `purpose` until [`CLOSES_AT`], or closed.
+fn window(purpose: Option<ActionKind>) -> AdminWindow {
+    match purpose {
+        Some(purpose) => AdminWindow {
+            open: true,
+            purpose: purpose as i32,
+            closes_at: Some(prost_types::Timestamp {
+                seconds: CLOSES_AT,
+                nanos: 0,
+            }),
+        },
+        None => AdminWindow {
+            open: false,
+            purpose: ActionKind::Unspecified as i32,
+            closes_at: None,
+        },
+    }
+}
+
+/// The stub's `GetAcceptedState` answer, its default branch holding `accepted` with the
+/// `accept_owners` availability `availability`.
+fn accepted_state(
+    accepted: AcceptedMode,
+    availability: AvailabilityState,
+) -> GetAcceptedStateResponse {
+    let change = match accepted {
+        AcceptedMode::Diff => Some(pending_change::Change::Diff(UntrustedText {
+            text: DIFF.to_owned(),
+            truncated: true,
+            original_length: DIFF_LENGTH,
+        })),
+        AcceptedMode::Owners => Some(pending_change::Change::ResultingOwners(Owners {
+            logins: RESULTING_OWNERS
+                .iter()
+                .map(|&login| login.to_owned())
+                .collect(),
+        })),
+        AcceptedMode::Nothing => None,
+    };
+    let reason = if availability == AvailabilityState::Hidden {
+        AvailabilityReason::InsufficientRole
+    } else {
+        AvailabilityReason::Unspecified
+    };
+    GetAcceptedStateResponse {
+        policy: Some(OwnershipPolicy {
+            changes: OwnershipChanges::Reviewed as i32,
+            bypass_by_owner: false,
+        }),
+        branches: vec![AcceptedBranchState {
+            branch: AcceptedBranch::Default as i32,
+            branch_name: "main".to_owned(),
+            accepted_commit: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+            drift: String::new(),
+            owners: Some(Owners {
+                logins: vec!["acme/core".to_owned()],
+            }),
+            pending: change.map(|change| PendingChange {
+                commit: PENDING_COMMIT.to_owned(),
+                change: Some(change),
+            }),
+            rules: vec![
+                BranchRule {
+                    rule: BranchRuleKind::CodeOwnerReview as i32,
+                    required: false,
+                    source: RuleSource::Github as i32,
+                },
+                BranchRule {
+                    rule: BranchRuleKind::DismissStaleApprovals as i32,
+                    required: true,
+                    source: RuleSource::Operator as i32,
+                },
+            ],
+            accept_owners: Some(ActionAvailability {
+                action: ActionKind::AcceptOwners as i32,
+                state: availability as i32,
+                url: String::new(),
+                reason: reason as i32,
+            }),
+            code_owner_review_warning: true,
+        }],
+    }
+}
+
 /// The service: logs the request with its `x-mintswarm-client` and `authorization` values,
 /// then answers.
 #[derive(Clone)]
@@ -479,9 +706,15 @@ struct Service {
     polls: Arc<Mutex<HashMap<String, u32>>>,
     link_mode: Arc<Mutex<LinkMode>>,
     availability: Arc<Mutex<Vec<ActionAvailability>>>,
+    admin: Arc<Mutex<Admin>>,
 }
 
 impl Service {
+    /// The stub's admin window and accepted state, to read or change.
+    fn admin(&self) -> std::sync::MutexGuard<'_, Admin> {
+        self.admin.lock().expect("the admin state is not poisoned")
+    }
+
     /// The availability every item and pull request carries.
     fn availability(&self) -> Vec<ActionAvailability> {
         self.availability
@@ -734,7 +967,11 @@ impl AuthService for Service {
             .map(|id| Provider {
                 id: id.clone(),
                 display_name: id.clone(),
-                kind: WireKind::Token as i32,
+                kind: match id.as_str() {
+                    "github" => WireKind::Github,
+                    "oidc" => WireKind::Oidc,
+                    _ => WireKind::Token,
+                } as i32,
             })
             .collect();
         Ok(Response::new(ListProvidersResponse { providers }))
@@ -836,11 +1073,23 @@ impl AuthService for Service {
         if authorization != Some(bearer(SESSION_TOKEN)) {
             return Err(Status::unauthenticated("no session"));
         }
+        let mut admin = self.admin();
+        if let Some((purpose, polls)) = admin.confirming {
+            let polls = polls + 1;
+            if polls >= admin.host.0 {
+                admin.window = Some(purpose);
+                admin.confirming = None;
+            } else {
+                admin.confirming = Some((purpose, polls));
+            }
+        }
         Ok(Response::new(GetSessionResponse {
             session: Some(Session {
                 id: "session-1".to_owned(),
-                provider: "github".to_owned(),
+                provider: admin.provider.clone(),
                 current: true,
+                interactive: true,
+                admin_window: Some(window(admin.window)),
                 ..Session::default()
             }),
         }))
@@ -964,44 +1213,111 @@ impl AuthService for Service {
 
     async fn begin_fresh_sign_in(
         &self,
-        _request: Request<BeginFreshSignInRequest>,
+        request: Request<BeginFreshSignInRequest>,
     ) -> Result<Response<BeginFreshSignInResponse>, Status> {
-        Err(Status::unimplemented("not in the CLI tests"))
+        let (request, authorization) = self.logged(request, Logged::BeginFreshSignIn);
+        if authorization != Some(bearer(SESSION_TOKEN)) {
+            return Err(Status::unauthenticated("no session"));
+        }
+        let challenge = DeviceChallenge {
+            user_code: USER_CODE.to_owned(),
+            verification_url: VERIFY_URL.to_owned(),
+            interval: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            expires_at: Some(in_seconds(60)),
+            handle: Some(Secret {
+                value: format!("fresh-{}", request.provider),
+            }),
+            description: String::new(),
+        };
+        Ok(Response::new(BeginFreshSignInResponse {
+            start: Some(begin_fresh_sign_in_response::Start::Device(challenge)),
+        }))
     }
 
     async fn poll_fresh_sign_in(
         &self,
-        _request: Request<PollFreshSignInRequest>,
+        request: Request<PollFreshSignInRequest>,
     ) -> Result<Response<PollFreshSignInResponse>, Status> {
-        Err(Status::unimplemented("not in the CLI tests"))
+        let request = self.record(request, Logged::PollFreshSignIn);
+        let handle = request
+            .handle
+            .map(|handle| handle.value)
+            .unwrap_or_default();
+        let provider = self.admin().provider.clone();
+        if handle != format!("fresh-{provider}") {
+            return Err(Status::not_found("no such fresh sign-in"));
+        }
+        if self.count_poll(&handle) == 1 {
+            return Ok(Response::new(PollFreshSignInResponse {
+                result: Some(poll_fresh_sign_in_response::Result::Pending(
+                    DevicePending {},
+                )),
+            }));
+        }
+        let mut admin = self.admin();
+        admin.window = Some(ActionKind::Unspecified);
+        Ok(Response::new(PollFreshSignInResponse {
+            result: Some(poll_fresh_sign_in_response::Result::Session(Session {
+                id: "session-1".to_owned(),
+                provider: admin.provider.clone(),
+                current: true,
+                interactive: true,
+                admin_window: Some(window(admin.window)),
+                ..Session::default()
+            })),
+        }))
     }
 
     async fn complete_fresh_sign_in(
         &self,
         _request: Request<CompleteFreshSignInRequest>,
     ) -> Result<Response<CompleteFreshSignInResponse>, Status> {
-        Err(Status::unimplemented("not in the CLI tests"))
+        Err(Status::unimplemented(
+            "the CLI completes no redirect fresh sign-in",
+        ))
     }
 
     async fn begin_host_confirm(
         &self,
-        _request: Request<BeginHostConfirmRequest>,
+        request: Request<BeginHostConfirmRequest>,
     ) -> Result<Response<BeginHostConfirmResponse>, Status> {
-        Err(Status::unimplemented("not in the CLI tests"))
+        let request = self.record(request, Logged::BeginHostConfirm);
+        let purpose = ActionKind::try_from(request.purpose)
+            .map_err(|_| Status::invalid_argument("no such purpose"))?;
+        let mut admin = self.admin();
+        admin.confirming = Some((purpose, 0));
+        Ok(Response::new(BeginHostConfirmResponse {
+            code: HOST_CODE.to_owned(),
+            expires_at: Some(in_seconds(admin.host.1)),
+        }))
     }
 
     async fn get_accepted_state(
         &self,
-        _request: Request<GetAcceptedStateRequest>,
+        request: Request<GetAcceptedStateRequest>,
     ) -> Result<Response<GetAcceptedStateResponse>, Status> {
-        Err(Status::unimplemented("not in the CLI tests"))
+        self.record(request, Logged::GetAcceptedState);
+        let admin = self.admin();
+        Ok(Response::new(accepted_state(
+            admin.accepted,
+            admin.availability,
+        )))
     }
 
     async fn accept_owners(
         &self,
-        _request: Request<AcceptOwnersRequest>,
+        request: Request<AcceptOwnersRequest>,
     ) -> Result<Response<AcceptOwnersResponse>, Status> {
-        Err(Status::unimplemented("not in the CLI tests"))
+        self.record(request, Logged::AcceptOwners);
+        match self.admin().window {
+            Some(ActionKind::AcceptOwners | ActionKind::Unspecified) => {
+                Ok(Response::new(AcceptOwnersResponse {}))
+            }
+            _ => Err(confirm_refusal()),
+        }
     }
 }
 
@@ -1052,6 +1368,8 @@ pub struct Stub {
     link_mode: Arc<Mutex<LinkMode>>,
     #[allow(dead_code, reason = "tests/availability.rs alone sets it")]
     availability: Arc<Mutex<Vec<ActionAvailability>>>,
+    #[allow(dead_code, reason = "tests/admin.rs alone sets it")]
+    admin: Arc<Mutex<Admin>>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -1066,6 +1384,7 @@ impl Stub {
         let providers = Arc::new(Mutex::new(vec!["github".to_owned()]));
         let link_mode = Arc::new(Mutex::new(LinkMode::default()));
         let availability = Arc::new(Mutex::new(Vec::new()));
+        let admin = Arc::new(Mutex::new(Admin::default()));
         let service = Service {
             log: Arc::clone(&log),
             issues: Arc::new(Mutex::new(HashMap::new())),
@@ -1073,6 +1392,7 @@ impl Stub {
             polls: Arc::new(Mutex::new(HashMap::new())),
             link_mode: Arc::clone(&link_mode),
             availability: Arc::clone(&availability),
+            admin: Arc::clone(&admin),
         };
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(
@@ -1091,6 +1411,7 @@ impl Stub {
             providers,
             link_mode,
             availability,
+            admin,
             _stop: stop,
         }
     }
@@ -1157,6 +1478,38 @@ impl Stub {
             .lock()
             .expect("the providers are not poisoned") =
             ids.iter().map(|&id| id.to_owned()).collect();
+    }
+
+    /// The stub's admin window and accepted state, to change.
+    fn admin(&self) -> std::sync::MutexGuard<'_, Admin> {
+        self.admin.lock().expect("the admin state is not poisoned")
+    }
+
+    /// Sets the provider of `GetSession`'s session.
+    pub fn set_session_provider(&self, provider: &str) {
+        provider.clone_into(&mut self.admin().provider);
+    }
+
+    /// Opens the admin window for `purpose`, `ACTION_KIND_UNSPECIFIED` for every purpose, or
+    /// closes it with `None`.
+    pub fn set_admin_window(&self, purpose: Option<ActionKind>) {
+        self.admin().window = purpose;
+    }
+
+    /// Sets the `GetSession` after `BeginHostConfirm` that opens the window, from 1, and the
+    /// code's expiry in seconds.
+    pub fn set_host_confirm(&self, after_polls: u32, expires_in: i64) {
+        self.admin().host = (after_polls, expires_in);
+    }
+
+    /// Sets what `GetAcceptedState`'s default branch holds pending.
+    pub fn set_accepted(&self, mode: AcceptedMode) {
+        self.admin().accepted = mode;
+    }
+
+    /// Sets the default branch's `accept_owners` availability.
+    pub fn set_accept_availability(&self, state: AvailabilityState) {
+        self.admin().availability = state;
     }
 
     /// The stub's origin, which keys the CLI's stored session.

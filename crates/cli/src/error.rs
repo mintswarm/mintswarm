@@ -30,6 +30,12 @@ use crate::availability::{LINK_AGAIN, reason_name};
 /// The `ErrorInfo` reason of a write refused for its availability.
 const ACTION_REFUSED: &str = "ACTION_REFUSED";
 
+/// The `ErrorInfo` metadata key of a refusal's availability state.
+const STATE_KEY: &str = "state";
+
+/// The availability state of a refusal that the admin window clears.
+const CONFIRM: &str = "confirm";
+
 /// Why a command failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -130,6 +136,20 @@ fn rpc_message(status: &tonic::Status) -> String {
         }
     }
     message
+}
+
+/// Whether `error` is the plane's `confirm` refusal of a plane administration action:
+/// `PERMISSION_DENIED` with the `ErrorInfo` reason `ACTION_REFUSED` and the metadata `state`
+/// `confirm`, which asks the caller to open the admin window and try again.
+pub(crate) fn needs_confirm(error: &Error) -> bool {
+    let Error::Rpc(status) = error else {
+        return false;
+    };
+    status.code() == Code::PermissionDenied
+        && status.get_details_error_info().is_some_and(|info| {
+            info.reason == ACTION_REFUSED
+                && info.metadata.get(STATE_KEY).map(String::as_str) == Some(CONFIRM)
+        })
 }
 
 /// The `ActionRefusal` of a `PERMISSION_DENIED` with the `ErrorInfo` reason `ACTION_REFUSED`,
@@ -308,6 +328,70 @@ mod tests {
         assert_eq!(text, message, "another ErrorInfo reason");
         let (text, message) = plain(Status::permission_denied("denied"));
         assert_eq!(text, message, "a plain PERMISSION_DENIED");
+    }
+
+    /// A `refused` status of `code` and `info` whose `ErrorInfo` metadata is `metadata`.
+    fn refused_with(code: Code, info: &str, metadata: &[(&str, &str)]) -> Status {
+        let metadata: HashMap<String, String> = metadata
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        Status::with_error_details(
+            code,
+            "accepting owners needs an open admin window",
+            ErrorDetails::with_error_info(info, "mintswarm.dev", metadata),
+        )
+    }
+
+    #[test]
+    fn the_confirm_refusal_is_recognised() {
+        let confirm = Error::Rpc(refused_with(
+            Code::PermissionDenied,
+            ACTION_REFUSED,
+            &[("state", "confirm")],
+        ));
+        assert!(needs_confirm(&confirm));
+        assert_eq!(confirm.class(), "PERMISSION_DENIED ACTION_REFUSED");
+    }
+
+    #[test]
+    fn other_refusals_are_not_confirm() {
+        let without_state = Error::Rpc(refused_with(Code::PermissionDenied, ACTION_REFUSED, &[]));
+        assert!(
+            !needs_confirm(&without_state),
+            "ACTION_REFUSED without state"
+        );
+        let other_state = Error::Rpc(refused_with(
+            Code::PermissionDenied,
+            ACTION_REFUSED,
+            &[("state", "hidden")],
+        ));
+        assert!(!needs_confirm(&other_state), "another state");
+        let other_code = Error::Rpc(refused_with(
+            Code::FailedPrecondition,
+            ACTION_REFUSED,
+            &[("state", "confirm")],
+        ));
+        assert!(!needs_confirm(&other_code), "another code");
+        let other_reason = Error::Rpc(refused_with(
+            Code::PermissionDenied,
+            "NOT_TRUSTED",
+            &[("state", "confirm")],
+        ));
+        assert!(!needs_confirm(&other_reason), "another ErrorInfo reason");
+        assert!(
+            !needs_confirm(&Error::Usage(String::new())),
+            "a non-RPC error"
+        );
+        let ended = Error::SessionEnded {
+            origin: String::new(),
+            status: refused_with(
+                Code::PermissionDenied,
+                ACTION_REFUSED,
+                &[("state", "confirm")],
+            ),
+        };
+        assert!(!needs_confirm(&ended), "an ended session");
     }
 
     #[test]
