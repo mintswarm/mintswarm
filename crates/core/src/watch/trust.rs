@@ -81,6 +81,7 @@ use tokio::time::Instant;
 use super::{Normalised, ProjectSenders, chain};
 use crate::pins::{HostedLocations, HostedRepo, PinHost};
 use crate::probe::{ProbeVerdict, ProbeVerdicts};
+use crate::totals::{PollResult, PollSource, Polls};
 use crate::trust_permissions::{TrackerRoles, TrustRule};
 
 /// The least wait after a transient error: 30 s, or the host's `retry_after` when longer.
@@ -1031,12 +1032,17 @@ async fn sleep_until(at: Option<Instant>) {
 /// [`TrustReport::Failing`] only when the error's class differs from that of the same read's
 /// previous failure, and that read is tried again after [`TrustError::wait`], or at once when
 /// `wake` is notified.
+///
+/// Each check of the head counts as one poll of the trust loop on `polls`: `changed` when it read
+/// a new settings commit, `unchanged` when the head was the one it holds, and `failed` when the
+/// check failed, on every try. Reads of the component names count nothing.
 pub async fn trust_loop(
     source: impl TrustSource,
     project: &ProjectId,
     senders: &ProjectSenders,
     admission: &ProjectAdmission,
     wake: &Notify,
+    polls: &Polls,
     mut report: impl FnMut(TrustReport),
 ) {
     let mut settings: Option<SettingsAdmission> = None;
@@ -1050,7 +1056,16 @@ pub async fn trust_loop(
         let mut changed = false;
         if check_at <= Instant::now() {
             let held = settings.as_ref().map(|settings| &settings.commit);
-            match check_settings(&source, held).await {
+            let checked = check_settings(&source, held).await;
+            polls.record(
+                PollSource::TrustLoop,
+                match &checked {
+                    Ok(Some(_)) => PollResult::Changed,
+                    Ok(None) => PollResult::Unchanged,
+                    Err(_) => PollResult::Failed,
+                },
+            );
+            match checked {
                 Ok(read) => {
                     settings_failures = Failures::default();
                     check_at = Instant::now() + SETTINGS_CHECK;
