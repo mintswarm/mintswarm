@@ -291,7 +291,7 @@ fn each_sample_is_passed_through_byte_equal() {
 
 #[test]
 fn the_same_input_gives_the_same_bytes() {
-    let samples = vec![otlp::metrics_sample(&metrics_export(&[10])).bytes];
+    let samples = [otlp::metrics_sample(&metrics_export(&[10])).bytes];
     let first = otlp::totals_snapshot(SERVICE, &two_instances(), samples.iter().map(Vec::as_slice))
         .expect("the snapshot builds");
     let second =
