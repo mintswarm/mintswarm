@@ -256,6 +256,7 @@ fn installation_reader(tokens_base: &str, api_base: &str) -> Arc<InstallationPer
             APP_ID,
             SecretBytes::new(private_key().to_vec()),
             mintswarm_github::Clock::from_fn(|| MINT_NOW),
+            mintswarm_github::Sources::from_records([]),
         )
         .expect("the test App key builds a client")
         .with_retry(single_attempt()),

@@ -51,7 +51,7 @@ use mintswarm_core::watch::{
     Senders, SettingsAdmission, StoreFailure, TrustError, TrustSource, WEBHOOK_KIND, WatchLog,
 };
 use mintswarm_domain::field::FieldSource;
-use mintswarm_domain::ids::{IssueNumber, ProjectId, RevId, TrackerKey};
+use mintswarm_domain::ids::{InstallationId, IssueNumber, ProjectId, RevId, TrackerKey};
 use mintswarm_domain::project::{ProjectRecord, Tracker, TrackerRole};
 use mintswarm_domain::source_ref::SourceRefs;
 use mintswarm_domain::tracker::{Dependency, Direction, Issue, IssueType, Kinds, Login};
@@ -182,7 +182,13 @@ struct FakeBuilder {
     fail: bool,
     /// The repository whose build fails, when one does.
     failing: Option<String>,
+    /// Each build's repository, with the target repository of a build through
+    /// [`ProjectBuilder::build_source`].
+    builds: Builds,
 }
+
+/// The builds a [`FakeBuilder`] was asked for, in order.
+type Builds = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 impl ProjectBuilder for FakeBuilder {
     type Tracker = FakeTracker;
@@ -194,6 +200,34 @@ impl ProjectBuilder for FakeBuilder {
         repository: &str,
         _: &AdmissionSettings,
         _: &ResolvedSources,
+    ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
+        self.builds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((repository.to_owned(), None));
+        self.built(repository)
+    }
+
+    fn build_source(
+        &self,
+        repository: &str,
+        target: &str,
+        _: &AdmissionSettings,
+        _: &ResolvedSources,
+    ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
+        self.builds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((repository.to_owned(), Some(target.to_owned())));
+        self.built(repository)
+    }
+}
+
+impl FakeBuilder {
+    /// What a build of `repository` gives, the same through either method.
+    fn built(
+        &self,
+        repository: &str,
     ) -> Result<Built<FakeTracker, MemoryBlobs, MemoryCheckpoints>, String> {
         if self.fail || self.failing.as_deref() == Some(repository) {
             return Err("the tracker cannot be built".to_owned());
@@ -260,6 +294,8 @@ struct World {
     failing_build: Option<String>,
     /// The project's sources as serve resolved them.
     sources: Result<ResolvedSources, String>,
+    /// The builds the loader's builder was asked for.
+    builds: Builds,
     lines: Lines,
     reports: Reports,
     // Held for the world's life: dropping them stops the tasks.
@@ -331,6 +367,7 @@ async fn world() -> World {
         trackers: record(PROJECT, &[(REPO, "main")], REPO).trackers().to_vec(),
         failing_build: None,
         sources: Ok(ResolvedSources::fixture(SourceRefs::empty())),
+        builds: Builds::default(),
         lines: Lines::default(),
         reports,
         tasks: vec![drained],
@@ -367,6 +404,7 @@ impl World {
                 fake: Arc::clone(&self.fake),
                 fail: self.fail_build,
                 failing: self.failing_build.clone(),
+                builds: Arc::clone(&self.builds),
             },
             queue: self.queue.clone(),
             admission: self.admission.clone(),
@@ -1365,6 +1403,49 @@ fn source_tracker(world: &World) -> Tracker {
 
 /// A source tracker's locator.
 const SOURCE: &str = "up/widgets";
+
+#[tokio::test]
+async fn a_public_source_is_built_through_its_target_and_one_with_an_installation_as_usual() {
+    let mut world = world().await;
+    let public = source_tracker(&world);
+    let mut installed = source_tracker(&world);
+    installed.tracker_key = TrackerKey::new("installed").expect("a tracker key");
+    installed.locator = "up/installed".to_owned();
+    installed.installation_id = Some(InstallationId(77));
+    world.trackers.push(public);
+    world.trackers.push(installed);
+    world.load().await;
+    until("the project's loaded line", async || {
+        world
+            .state_sync_reports()
+            .contains(&(PROJECT.to_owned(), "loaded"))
+    })
+    .await;
+    let builds = world
+        .builds
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        builds,
+        [
+            (REPO.to_owned(), None),
+            (SOURCE.to_owned(), Some(REPO.to_owned())),
+            ("up/installed".to_owned(), None),
+        ]
+    );
+    let effect = world
+        .tables
+        .effects
+        .get(&project())
+        .expect("an effect entry");
+    assert!(
+        effect
+            .trackers
+            .source(&TrackerKey::new("upstream").unwrap())
+            .is_some()
+    );
+}
 
 #[tokio::test]
 async fn a_source_trackers_label_and_comment_plan_no_evaluation_and_the_tracked_repository_still_does()

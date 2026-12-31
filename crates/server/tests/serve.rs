@@ -228,6 +228,7 @@ fn a_github_provider_with_the_sign_in_client_id_builds() {
             102,
             mintswarm_github::SecretBytes::new(b"never parsed here".to_vec()),
             mintswarm_github::Clock::system(),
+            mintswarm_github::Sources::from_records([]),
         )
         .expect("the client builds"),
     );
@@ -743,6 +744,7 @@ fn load_with(api_base: &str, bee: bool) -> Result<Keeper, AppKeyError> {
         api_base,
         &apps(bee),
         Ok(support::secret_entry(support::private_key())),
+        mintswarm_github::Sources::from_records([]),
     )
 }
 
@@ -781,6 +783,7 @@ fn without_apps_keeper_the_keeper_is_absent() {
         &closed_api_base(),
         &widgets_config("").apps,
         Ok(support::secret_entry(support::private_key())),
+        mintswarm_github::Sources::from_records([]),
     )
     .expect_err("no apps.keeper");
     assert!(
@@ -804,6 +807,7 @@ fn an_entry_with_no_version_is_passed_through() {
             role: AppRole::Keeper,
             entry: SecretRef(support::KEEPER_ENTRY.to_owned()),
         }),
+        mintswarm_github::Sources::from_records([]),
     )
     .expect_err("no version");
     assert!(
@@ -818,6 +822,7 @@ fn a_keeper_key_that_is_not_an_rsa_pem_is_key_check_and_not_echoed() {
         &closed_api_base(),
         &apps(false),
         Ok(support::secret_entry(b"not a private key")),
+        mintswarm_github::Sources::from_records([]),
     )
     .expect_err("a key that does not sign is refused");
     assert!(
@@ -872,6 +877,59 @@ async fn a_keeper_of_its_own_loads_without_a_request_and_starts_one_loop_per_pro
     assert_eq!(loops.len(), 2);
     loops.abort_all();
     while loops.join_next().await.is_some() {}
+}
+
+#[tokio::test]
+async fn the_loaded_keeper_carries_the_configs_sources_and_refuses_issues_write_on_one() {
+    let server = Responder::start().await;
+    let source = "      - tracker_key: upstream
+        repo: up/widgets
+        mapping: default
+        role: source
+        target: acme--widgets
+";
+    let mut text = String::from(WIDGETS);
+    let at = text
+        .find("    locations:")
+        .expect("the fixture has locations");
+    text.insert_str(at, source);
+    let with_source = load_plane_config(
+        &format!(
+            "listen: 127.0.0.1:0\ndatabase:\n  url: postgres://127.0.0.1:1/mintswarm\nsecret_store:\n  key:\n    store: file\n    service: mintswarm-secret-store\n    account: plane\n{text}"
+        ),
+        |_| None,
+    )
+    .expect("the settings load");
+    let keeper = load_keeper(
+        &server.base,
+        &apps(false),
+        Ok(support::secret_entry(support::private_key())),
+        mintswarm_core::tracker::sources::token_sources_of(&with_source.projects),
+    )
+    .expect("the keeper loads");
+    let error = keeper
+        .tokens
+        .token("up", "widgets", &Permissions::write(["issues"]))
+        .await
+        .expect_err("issues write on a source is refused");
+    assert!(
+        matches!(&error, TokenError::SourceRead { repository, name }
+            if repository == "up/widgets" && name == "issues"),
+        "{error:?}"
+    );
+    assert!(server.requests().is_empty(), "refused before any request");
+    // Within the plane permission set elsewhere, the mint reaches GitHub, which answers 404.
+    server.reply(404, r#"{"message": "Not Found"}"#);
+    let error = keeper
+        .tokens
+        .token(
+            "acme",
+            "widgets",
+            &GitHubTracker::<TokenClient>::permissions(),
+        )
+        .await
+        .expect_err("the lookup is answered 404");
+    assert!(matches!(error, TokenError::Status { .. }), "{error:?}");
 }
 
 #[tokio::test]

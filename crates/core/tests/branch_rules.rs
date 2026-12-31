@@ -212,6 +212,7 @@ fn keeper_tokens(base: &str) -> Arc<TokenClient> {
             KEEPER_APP,
             SecretBytes::new(private_key().to_vec()),
             Clock::system(),
+            mintswarm_github::Sources::from_records([]),
         )
         .unwrap()
         .with_retry(RetryPolicy {

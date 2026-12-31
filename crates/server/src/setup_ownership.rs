@@ -56,6 +56,7 @@ use mintswarm_core::auth_store::accepted;
 use mintswarm_core::availability::ownership::CONFIG_PATH;
 use mintswarm_core::ext::{PgSecretStore, PgTx};
 use mintswarm_core::plane;
+use mintswarm_core::tracker::sources::token_sources_of;
 use mintswarm_domain::auth::{
     AcceptanceOrigin, AcceptancePolicy, AcceptedBranch, AcceptedState, OwnershipChanges,
 };
@@ -256,12 +257,17 @@ where
         .unwrap_or(Err(AppKeyError::Absent {
             role: AppRole::Keeper,
         }));
-    let built = load_keeper(&settings.github.api, &settings.apps, read)
-        .map_err(|error| chain(&error))
-        .and_then(|keeper| {
-            keeper_reads(&settings.github.api, &keeper.tokens, &resolved.placement)
-                .map_err(|error| chain(&error))
-        });
+    let built = load_keeper(
+        &settings.github.api,
+        &settings.apps,
+        read,
+        token_sources_of(&settings.projects),
+    )
+    .map_err(|error| chain(&error))
+    .and_then(|keeper| {
+        keeper_reads(&settings.github.api, &keeper.tokens, &resolved.placement)
+            .map_err(|error| chain(&error))
+    });
     let (reads, rules) = match built {
         Ok(built) => built,
         Err(error) => {

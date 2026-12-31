@@ -78,7 +78,9 @@ enum Command {
     Check(CheckArgs),
     /// Mint an installation token for one repository, narrowed to the permissions given, and
     /// print it alone on stdout: exit 0 with the token, 2 when refused before GitHub is reached,
-    /// 1 when reaching GitHub fails, GitHub refuses, or the token cannot be written to stdout
+    /// 1 when reaching GitHub fails, GitHub refuses, or the token cannot be written to stdout.
+    /// The record options give the project records: a token for a source tracker's repository
+    /// asks only for issues and metadata read, and with neither option every request is refused
     Token(TokenArgs),
     /// Post a UTF-8 body from a file as one comment as the keeper, with the config
     /// MSW_KEEPER_CONFIG names (a missing config, one with no usable slug, and the bee's file,
@@ -1136,6 +1138,8 @@ struct TokenArgs {
     /// '{"contents":"write","issues":"read"}'
     #[arg(long, value_name = "JSON")]
     permissions: String,
+    #[command(flatten)]
+    records: RecordArgs,
 }
 
 /// The `comment` options.
@@ -2570,6 +2574,7 @@ fn run_token(args: TokenArgs) -> ExitCode {
         role: args.role.into(),
         repo: args.repo,
         permissions: args.permissions,
+        records: args.records,
     };
     let source = MintSource {
         api_base: GITHUB_API.to_owned(),

@@ -480,6 +480,9 @@ pub enum MissingCapability {
         /// The missing types, in the mapping's order.
         names: Vec<String>,
     },
+    /// In `issue_types` mode, the tracker's record role is source, whose tokens ask for no more
+    /// than `issues: read` and `metadata: read`, so the issue types were not read.
+    IssueTypesUnchecked,
     /// In labels mode, labels the mapping names are missing, and its installation cannot create
     /// them.
     LabelsMissing {
@@ -511,6 +514,7 @@ impl MissingCapability {
             Self::IssueTypesMissing { names } => {
                 format!("issue_types_missing {}", names.join(" "))
             }
+            Self::IssueTypesUnchecked => "issue_types_unchecked".to_owned(),
             Self::LabelsMissing { labels } => format!("labels_missing {}", labels.join(" ")),
             Self::ReadFailed { read, class } => {
                 format!("read_failed {} ({class})", read.as_str())

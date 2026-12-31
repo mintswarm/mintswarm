@@ -15,7 +15,9 @@
 //! - [`load_projects`] reads the id of each project whose trust loop has loaded its settings,
 //!   builds the project's tracker, blobs and checkpoints with a [`ProjectBuilder`], and its
 //!   handle registry ([`TrackerHandles`]) from its record's trackers: a handle for each GitHub
-//!   tracker, the decision tracker's the one just built, and every tracker's role kept whether
+//!   tracker, the decision tracker's the one just built, a source whose record names no
+//!   installation built with [`ProjectBuilder::build_source`] to read through its target
+//!   tracker's repository, and every tracker's role kept whether
 //!   or not its handle was built, a failed build of any other tracker leaving that handle out
 //!   with a `handle_off` line. The evaluators and the effect entry take their write handle from
 //!   the registry by the decision tracker's key on every run, and the sweep and the priority
@@ -307,6 +309,17 @@ pub trait ProjectBuilder: Send + Sync + 'static {
         settings: &AdmissionSettings,
         sources: &ResolvedSources,
     ) -> Result<BuiltBy<Self>, String>;
+
+    /// What [`build`](Self::build) gives for the public source tracker in `repository`
+    /// (`owner/name`) whose record names no installation, its issue reads minted for `target`
+    /// (`owner/name`), its target tracker's repository, with issues and metadata read only.
+    fn build_source(
+        &self,
+        repository: &str,
+        target: &str,
+        settings: &AdmissionSettings,
+        sources: &ResolvedSources,
+    ) -> Result<BuiltBy<Self>, String>;
 }
 
 pub use mintswarm_core::tracker::sources::ResolvedProjectSources;
@@ -479,6 +492,47 @@ impl ProjectBuilder for GitHubBuilder {
             bees: self.bees.clone(),
         })
     }
+
+    fn build_source(
+        &self,
+        repository: &str,
+        target: &str,
+        settings: &AdmissionSettings,
+        sources: &ResolvedSources,
+    ) -> Result<Built<Self::Tracker, PgBlobs, PgCheckpoints>, String> {
+        let (owner, repo) = target
+            .split_once('/')
+            .ok_or_else(|| format!("the target repository {target:?} is not owner/name"))?;
+        let tracker = keeper_tracker(
+            &self.api_base,
+            Arc::clone(&self.tokens),
+            self.app_id,
+            &self.keeper,
+            &self.peers,
+            repository,
+            settings,
+            sources,
+        )?
+        .with_public_source_reads(owner, repo);
+        Ok(Built {
+            tracker: Arc::new(tracker),
+            blobs: Arc::clone(&self.blobs),
+            store: Arc::clone(&self.store),
+            keeper: self.keeper.clone(),
+            peers: self.peers.clone(),
+            bees: self.bees.clone(),
+        })
+    }
+}
+
+/// The locator of the GitHub tracker among `trackers` that `source` names as its target, or
+/// `None` when it names none or its target is not on GitHub.
+fn public_source_target<'a>(trackers: &'a [Tracker], source: &Tracker) -> Option<&'a str> {
+    let target = source.target.as_ref()?;
+    trackers
+        .iter()
+        .find(|tracker| &tracker.tracker_key == target && tracker.kind == Host::Github)
+        .map(|tracker| tracker.locator.as_str())
 }
 
 /// The repository a project tracks, the branch its factory pull requests merge into and the CI
@@ -822,7 +876,24 @@ pub async fn load_projects<P>(
             if tracker.kind != Host::Github {
                 return None;
             }
-            match setup.builder.build(&tracker.locator, &settings, &sources) {
+            let other = if tracker.role == TrackerRole::Source && tracker.installation_id.is_none()
+            {
+                // A public source with no installation is read with tokens for its target
+                // tracker's repository.
+                match public_source_target(trackers, tracker) {
+                    Some(target) => {
+                        setup
+                            .builder
+                            .build_source(&tracker.locator, target, &settings, &sources)
+                    }
+                    None => Err(String::from(
+                        "the source names no installation and no GitHub target tracker",
+                    )),
+                }
+            } else {
+                setup.builder.build(&tracker.locator, &settings, &sources)
+            };
+            match other {
                 Ok(other) => Some(other.tracker),
                 Err(error) => {
                     report(&Report::StateSync {

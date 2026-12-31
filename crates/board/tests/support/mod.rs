@@ -613,6 +613,8 @@ pub struct Recorded {
     pub path: String,
     /// The whole query, `per_page` and `page` included.
     pub query: String,
+    /// The body, as UTF-8 text; empty for a GET.
+    pub body: String,
 }
 
 impl Recorded {
@@ -748,10 +750,15 @@ async fn answer(inner: &Inner, request: Request) -> Response {
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or_default().to_owned();
     let key = key(&method, &path, &query);
+    let body = to_bytes(request.into_body(), usize::MAX)
+        .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
     inner.requests.lock().expect("poisoned").push(Recorded {
         method,
         path,
         query,
+        body,
     });
     let hold = inner
         .holds

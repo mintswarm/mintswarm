@@ -298,12 +298,23 @@ async fn at_once<T>(call: impl Future<Output = T>) -> T {
 
 /// The clients of a tracker on the API at `base`, as [`tracker_with`] describes them.
 fn clients(base: &str, clock: Clock, comments: RetryPolicy) -> GitHubClients {
+    clients_for(base, "acme", "widgets", clock, comments)
+}
+
+/// The clients of a tracker on `owner/repo`, on the API at `base`, as [`clients`] builds them.
+fn clients_for(
+    base: &str,
+    owner: &str,
+    repo: &str,
+    clock: Clock,
+    comments: RetryPolicy,
+) -> GitHubClients {
     let limiter = Arc::new(ContentLimiter::new(clock.clone()));
     GitHubClients {
         reads: GitHubReads::new(
             base,
-            "acme",
-            "widgets",
+            owner,
+            repo,
             Kinds::issue_types([
                 (IssueType::Implementation, "Task".to_owned()),
                 (IssueType::Plan, "Epic".to_owned()),
@@ -313,35 +324,35 @@ fn clients(base: &str, clock: Clock, comments: RetryPolicy) -> GitHubClients {
         )
         .unwrap()
         .with_retry(single_attempt()),
-        fields: FieldClient::new(base, "acme", "widgets")
+        fields: FieldClient::new(base, owner, repo)
             .unwrap()
             .with_retry(single_attempt()),
-        statuses: StatusClient::new(base, "acme", "widgets")
+        statuses: StatusClient::new(base, owner, repo)
             .unwrap()
             .with_retry(single_attempt()),
         comments: CommentClient::new(
             base,
-            "acme",
-            "widgets",
+            owner,
+            repo,
             Login(BOT.into()),
             Arc::clone(&limiter),
             clock,
         )
         .unwrap()
         .with_retry(comments),
-        writes: IssueWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
+        writes: IssueWrites::new(base, owner, repo, Arc::clone(&limiter))
             .unwrap()
             .with_retry(single_attempt()),
-        merges: MergeClient::new(base, "acme", "widgets")
+        merges: MergeClient::new(base, owner, repo)
             .unwrap()
             .with_retry(single_attempt()),
-        pulls: PullWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
+        pulls: PullWrites::new(base, owner, repo, Arc::clone(&limiter))
             .unwrap()
             .with_retry(single_attempt()),
-        reviews: ReviewWrites::new(base, "acme", "widgets", Arc::clone(&limiter))
+        reviews: ReviewWrites::new(base, owner, repo, Arc::clone(&limiter))
             .unwrap()
             .with_retry(single_attempt()),
-        checks: CheckRunWrites::new(base, "acme", "widgets", APP_ID, limiter)
+        checks: CheckRunWrites::new(base, owner, repo, APP_ID, limiter)
             .unwrap()
             .with_retry(single_attempt()),
     }
@@ -2516,6 +2527,7 @@ fn keeper_tokens(github: &SharedResponder) -> Arc<TokenClient> {
             APP_ID,
             SecretBytes::new(private_key().to_vec()),
             Clock::from_fn(|| NOW),
+            mintswarm_github::Sources::from_records([]),
         )
         .unwrap()
         .with_retry(single_attempt()),
@@ -3396,4 +3408,75 @@ async fn a_restore_that_finds_its_own_content_writes_nothing() {
         LandingCheck::Restored(CheckRunState::ActionRequired)
     );
     assert_eq!(methods, ["GET"]);
+}
+
+/// Every repository and permission set a source handle on `upstream/widgets` asks its token
+/// source for while it reads an issue and a comment and fetches the ready list, built with
+/// `public_reads` when given; and the requests the handle sends.
+async fn source_handle_reads(
+    public_reads: Option<(&str, &str)>,
+) -> (Vec<String>, Vec<Permissions>, Vec<String>) {
+    let responder = Responder::start().await;
+    responder.reply(200, ISSUE_JSON);
+    responder.reply(200, COMMENTS_JSON);
+    responder.reply(404, r#"{"message":"Not Found"}"#);
+    let asked = Asked::default();
+    let scoped = Scoped::default();
+    let tokens = FixedTokens {
+        asked: Arc::clone(&asked),
+        scoped: Arc::clone(&scoped),
+    };
+    let clients = clients_for(
+        &responder.base,
+        "upstream",
+        "widgets",
+        Clock::system(),
+        single_attempt(),
+    );
+    let mut tracker =
+        handles::github_tracker("upstream", "widgets", tokens, clients, &no_sources()).unwrap();
+    if let Some((owner, repo)) = public_reads {
+        tracker = tracker.with_public_source_reads(owner, repo);
+    }
+    let key = mintswarm_domain::ids::TrackerKey::new("upstream").unwrap();
+    let registry = handles::TrackerHandles::new([(
+        key.clone(),
+        mintswarm_domain::project::TrackerRole::Source,
+        Some(Arc::new(tracker)),
+    )]);
+    let source = registry.source(&key).expect("the source has a handle");
+    source.read_issue(ISSUE, None).await.unwrap();
+    assert_eq!(source.read_comment(404).await.unwrap(), None);
+    assert!(source.fetch_ready().await.is_err());
+    let scoped = scoped.lock().expect("poisoned").clone();
+    let asked = asked.lock().expect("poisoned").clone();
+    (scoped, asked, summary(&responder.requests()))
+}
+
+#[tokio::test]
+async fn a_source_handle_asks_only_for_issues_and_metadata_read_on_its_own_repository() {
+    let (scoped, asked, sent) = source_handle_reads(None).await;
+    // One token for the issue read and one for the comment read; `fetch_ready` asks for none.
+    assert_eq!(scoped, ["upstream/widgets", "upstream/widgets"]);
+    let pair = Permissions::read(["issues", "metadata"]);
+    assert_eq!(asked, [pair.clone(), pair]);
+    assert!(
+        sent.iter()
+            .all(|line| line.contains("/repos/upstream/widgets/")),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_public_source_handle_mints_for_the_target_repository_and_reads_the_source() {
+    let (scoped, asked, sent) = source_handle_reads(Some(("acme", "home"))).await;
+    assert_eq!(scoped, ["acme/home", "acme/home"]);
+    let pair = Permissions::read(["issues", "metadata"]);
+    assert_eq!(asked, [pair.clone(), pair]);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        sent.iter()
+            .all(|line| line.contains("/repos/upstream/widgets/")),
+        "{sent:?}"
+    );
 }

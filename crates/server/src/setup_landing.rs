@@ -44,6 +44,7 @@ use mintswarm_config::load_project_setup;
 use mintswarm_core::keeper::checks::ACTIONS_APP;
 use mintswarm_core::keeper::skipped::LANDING_CHECK;
 use mintswarm_core::mint::{MintError, MintSource, Role, mint_token};
+use mintswarm_core::tracker::sources::RecordSources;
 use mintswarm_core::watch::{KeeperConfigError, keeper_config};
 use mintswarm_domain::ids::RevId;
 use mintswarm_domain::time::parse_utc_seconds;
@@ -53,7 +54,7 @@ use mintswarm_github::{
     ActorType, BypassActor, BypassMode, ClientError, Clock, Conditions, ContentLimiter,
     Enforcement, EnvoyConfig, EnvoyConfigError, GitHubReads, KeyStoreEnv, KeyStoreError, Kinds,
     Permissions, ReadError, RefNameCondition, RequiredStatusChecksRule, Rule, Ruleset,
-    RulesetClient, RulesetError, RulesetTarget, StatusCheck, TimedCheckRun, Token,
+    RulesetClient, RulesetError, RulesetTarget, Sources, StatusCheck, TimedCheckRun, Token,
 };
 
 use crate::setup_envoy::{EnvoyError, present, say, sign_in, state};
@@ -346,8 +347,10 @@ pub async fn run(
 }
 
 /// The repository's locator as its entry names it, its work branch and its required CI
-/// checks, from the setup file at `path`.
-fn entry(path: &Path, repo: &str) -> Result<(String, BranchName, Vec<String>), StepError> {
+/// checks, from the setup file at `path`, and the token sources the file names: its source
+/// trackers, each marked as a code repository where the file also names it as one. The file is
+/// read as a draft, as a setup step's project may have no settings location yet.
+fn entry(path: &Path, repo: &str) -> Result<(String, BranchName, Vec<String>, Sources), StepError> {
     let text = std::fs::read_to_string(path).map_err(|source| StepError::ReadSetup {
         path: path.to_owned(),
         source,
@@ -368,6 +371,7 @@ fn entry(path: &Path, repo: &str) -> Result<(String, BranchName, Vec<String>), S
         found.repository.clone(),
         found.setup.work_branch.clone(),
         found.setup.required_ci(),
+        RecordSources::of_draft(&draft).token_sources(),
     ))
 }
 
@@ -380,7 +384,7 @@ async fn settle(
     stdout: &mut impl Write,
 ) -> Result<(), StepError> {
     let api = source.api_base.as_str();
-    let (repository, branch, required_ci) = entry(&request.setup, &request.repo)?;
+    let (repository, branch, required_ci, sources) = entry(&request.setup, &request.repo)?;
     let (owner, repo) =
         split_repo(&repository).ok_or_else(|| StepError::Repository(repository.clone()))?;
 
@@ -389,7 +393,7 @@ async fn settle(
     let (_, keeper) = keeper_config(&lookup, &env.home)?;
     let envoy = EnvoyConfig::resolve(&lookup, &env.home)?;
 
-    // The bootstrap check, as the keeper.
+    // The bootstrap check, as the keeper, minted with the setup record's token sources.
     let keeper_token = mint_token(
         Role::Keeper,
         owner,
@@ -398,6 +402,7 @@ async fn settle(
         source,
         &lookup,
         Ok(env),
+        sources,
     )
     .await
     .map_err(StepError::Mint)?;

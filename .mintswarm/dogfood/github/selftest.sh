@@ -4088,6 +4088,9 @@ pub_at_base() {
   eq "$(tail -n 2 "$MSW_FAKE_PUBLISH_LOG" | jq -cs --arg top "$pub_tree" 'map(.pwd == $top) | all')" true || return 1
   eq "$(tail -n 2 "$MSW_FAKE_PUBLISH_LOG" | head -n 1 | jq -c '[.argv[0:4], .token]')" \
      '[["--server","--head","origin/develop","token"],false]' || return 1
+  # The mint names the tree's dogfood setup file as its record option.
+  eq "$(tail -n 2 "$MSW_FAKE_PUBLISH_LOG" | head -n 1 | jq -r '.argv | .[(index("--project-setup") // -2) + 1]')" \
+     "$pub_tree/.mintswarm/dogfood/project-setup.yaml" || return 1
   eq "$(tail -n 1 "$MSW_FAKE_PUBLISH_LOG" | jq -c '.argv[0:4] + [.argv[-1], .token]')" \
      "$(jq -cn --arg r "$pub/plan.result.json" '["--head","origin/develop","artefact","publish",$r,true]')"
 }
@@ -4484,6 +4487,62 @@ check "the step 12 check fails on a bee mint in its code block" \
 check "the keeper checks fail on a missing README" \
   fails_saying "cannot read" readme_keeper_waits "$sandbox/no-such-README.md"
 rm -f "$sandbox/README-keeper.md"
+
+# Every token command under .mintswarm/dogfood/ and .claude/skills/ names a record option. A line
+# ending in a backslash is joined with the next, and a shell comment line is skipped. A joined line
+# is a command when it holds runner-at-base.sh, then --server, then `token --role`, in that order,
+# or when its command text, after an optional msw_token="$(, begins with `mintswarm-server token`;
+# a command passes when it also holds --project-setup or --config.
+token_sweep() {  # token_sweep DIR...: each token command without a record option, as FILE:LINE
+  local found
+  found="$(find "$@" -type f \( -name '*.md' -o -name '*.sh' \) -print0 | LC_ALL=C sort -z |
+    xargs -0 awk '
+      FNR == 1 { joined = ""; start = 0 }
+      {
+        line = $0
+        if (joined == "") {
+          start = FNR
+          if (line ~ /^[[:space:]]*#/) next
+        }
+        if (line ~ /\\$/) { joined = joined substr(line, 1, length(line) - 1) " "; next }
+        joined = joined line
+        text = joined
+        sub(/^[[:space:]]*/, "", text)
+        sub(/^msw_token="\$\(/, "", text)
+        command = (joined ~ /runner-at-base\.sh.*--server.*token --role/) || (text ~ /^mintswarm-server token/)
+        if (command && joined !~ /--project-setup|--config/) print FILENAME ":" start
+        joined = ""
+      }')" || return 2
+  [ -z "$found" ] || { printf 'a token command without --project-setup or --config:\n%s\n' "$found"; return 1; }
+}
+token_sweep_case() {  # token_sweep_case DIR: the sweep over scratch files, built in DIR
+  local runner="runner-at-base" token="token --role"
+  mkdir -p "$1/pass" "$1/fail"
+  {
+    printf 'The session mints with `%s bee` tokens, never bare.\n' "$token"
+    printf '# bash %s.sh --server --head origin/master %s bee\n' "$runner" "$token"
+    printf 'msw_token="$(bash %s.sh --server --head origin/master \\\n' "$runner"
+    printf '  %s bee --repo o/n --project-setup .mintswarm/dogfood/project-setup.yaml \\\n' "$token"
+    printf "  --permissions '{\"issues\":\"read\"}')\"\n"
+  } >"$1/pass/notes.md"
+  {
+    printf 'msw_token="$(bash %s.sh --server --head origin/master \\\n' "$runner"
+    printf "  %s bee --repo o/n --permissions '{\"issues\":\"read\"}')\"\n" "$token"
+  } >"$1/fail/mint.sh"
+  token_sweep "$1/pass" || { echo "the sweep fails a mention and a command with a record option"; return 1; }
+  fails_saying "$1/fail/mint.sh:1" token_sweep "$1/fail"
+}
+check "msw_mint_as's token command names the dogfood's setup file" \
+  present '--project-setup "$MSW_ROOT/.mintswarm/dogfood/project-setup.yaml"' "$repo_top/.claude/skills/msw-new-job/common.sh"
+if [ -d "$repo_top/.claude/skills" ]; then
+  check "every token command under .mintswarm/dogfood/ and .claude/skills/ names a record option" \
+    token_sweep "$repo_top/.mintswarm/dogfood" "$repo_top/.claude/skills"
+else
+  skip "the token command sweep needs .claude/skills"
+fi
+check "the token sweep passes a mention and fails a command with no record option" \
+  token_sweep_case "$sandbox/token-sweep"
+rm -rf "$sandbox/token-sweep"
 
 # --- summary -----------------------------------------------------------------
 

@@ -13,10 +13,11 @@ use std::ffi::OsString;
 use mintswarm_core::mint::{MintSource, Role};
 use mintswarm_github::RetryPolicy;
 use mintswarm_github::test_fixtures::responder::{Request, Responder};
+use mintswarm_server::records::RecordArgs;
 use mintswarm_server::token::{self, FAILED, REFUSED};
 use support::{
-    BEE_CLIENT, BEE_SLUG, Home, KEEPER_APP_ID, KEEPER_CLIENT, assert_no_leak, binary, pem_body,
-    private_key, script_mint, windows,
+    BEE_CLIENT, BEE_SLUG, Home, KEEPER_APP_ID, KEEPER_CLIENT, Named, assert_no_leak, binary,
+    pem_body, private_key, put_project_setup, script_mint, tracking_records, windows,
 };
 
 const TOKEN: &str = "ghs_T0kenSecretValue0123456789abcdef";
@@ -38,12 +39,21 @@ struct Outcome {
     requests: Vec<Request>,
 }
 
+/// The record options of a case.
+enum CaseRecords {
+    /// A project setup file naming [`REPO`] as its tracking tracker and code repository.
+    Tracking,
+    /// The options given.
+    Given(RecordArgs),
+}
+
 /// What a case asks for and the environment it runs in.
 struct Case<'a> {
     role: Role,
     repo: &'a str,
     permissions: &'a str,
     vars: Vec<(&'static str, OsString)>,
+    records: CaseRecords,
 }
 
 impl Default for Case<'_> {
@@ -53,16 +63,22 @@ impl Default for Case<'_> {
             repo: REPO,
             permissions: PERMISSIONS,
             vars: Vec::new(),
+            records: CaseRecords::Tracking,
         }
     }
 }
 
 /// Runs `token::run` for `case` in `home` against `server`, one attempt per request.
 async fn run(home: &Home, server: &Responder, case: &Case<'_>) -> Outcome {
+    let records = match &case.records {
+        CaseRecords::Tracking => tracking_records(home.path(), REPO),
+        CaseRecords::Given(records) => records.clone(),
+    };
     let request = token::Request {
         role: case.role,
         repo: case.repo.to_owned(),
         permissions: case.permissions.to_owned(),
+        records,
     };
     let source = MintSource {
         api_base: server.base.clone(),
@@ -539,15 +555,20 @@ async fn neither_the_jwt_nor_the_key_appears_in_the_output_on_any_path() {
     }
 }
 
-const TOKEN_ARGS: [&str; 7] = [
-    "token",
-    "--role",
-    "keeper",
-    "--repo",
-    REPO,
-    "--permissions",
-    PERMISSIONS,
-];
+/// The `token` arguments of a keeper mint on [`REPO`], with `--project-setup` naming `setup`.
+fn token_args(setup: &str) -> [&str; 9] {
+    [
+        "token",
+        "--role",
+        "keeper",
+        "--repo",
+        REPO,
+        "--permissions",
+        PERMISSIONS,
+        "--project-setup",
+        setup,
+    ]
+}
 
 #[test]
 fn the_binary_refuses_the_keeper_the_bees_config() {
@@ -557,9 +578,11 @@ fn the_binary_refuses_the_keeper_the_bees_config() {
     let slug = home
         .put_config("keeper-app.json", KEEPER_APP_ID, BEE_SLUG, KEEPER_CLIENT)
         .into_os_string();
+    let setup = put_project_setup(home.path(), REPO, Named::Tracking);
+    let setup = setup.to_str().expect("a UTF-8 path");
     for (keeper, wording) in [(&bee, "is the bee's config"), (&slug, "has the bee's slug")] {
         let output = binary(
-            &TOKEN_ARGS,
+            &token_args(setup),
             &[("HOME", &home_var), ("MSW_KEEPER_CONFIG", keeper)],
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -579,6 +602,7 @@ fn the_binary_refuses_an_unusable_key_store_environment() {
     let home = Home::new();
     let home_var = home.path().as_os_str().to_owned();
     let bad_timeout = OsString::from("soon");
+    let setup = put_project_setup(home.path(), REPO, Named::Tracking);
     let args = [
         "token",
         "--role",
@@ -587,6 +611,8 @@ fn the_binary_refuses_an_unusable_key_store_environment() {
         REPO,
         "--permissions",
         PERMISSIONS,
+        "--project-setup",
+        setup.to_str().expect("a UTF-8 path"),
     ];
     for (what, vars) in [
         ("no HOME", vec![]),
@@ -617,4 +643,114 @@ fn the_binary_needs_permissions() {
     );
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+}
+
+/// The record options of a project setup file under `home` naming `upstream/widgets` as a
+/// source tracker, whose work goes to `octo/home`.
+fn source_records(home: &Home) -> RecordArgs {
+    let dir = home.path().join("source-records");
+    std::fs::create_dir_all(&dir).expect("cannot make the records directory");
+    RecordArgs {
+        config: None,
+        project_setup: Some(put_project_setup(&dir, "upstream/widgets", Named::Source)),
+    }
+}
+
+#[tokio::test]
+async fn a_source_named_by_the_project_setup_is_refused_issues_write_and_mints_the_read_pair() {
+    let home = Home::new();
+    for role in [Role::Bee, Role::Keeper] {
+        let server = Responder::start().await;
+        script_mint(&server, TOKEN);
+        let refused = Case {
+            role,
+            repo: "upstream/widgets",
+            permissions: r#"{"issues":"write"}"#,
+            records: CaseRecords::Given(source_records(&home)),
+            ..Case::default()
+        };
+        let outcome = run(&home, &server, &refused).await;
+        assert_failed(&outcome, REFUSED, "issues write on a source");
+        assert!(outcome.requests.is_empty(), "GitHub was contacted");
+    }
+    let server = Responder::start().await;
+    script_mint(&server, TOKEN);
+    let read = Case {
+        repo: "upstream/widgets",
+        permissions: r#"{"issues":"read","metadata":"read"}"#,
+        records: CaseRecords::Given(source_records(&home)),
+        ..Case::default()
+    };
+    let outcome = run(&home, &server, &read).await;
+    assert_eq!(outcome.code, 0, "stderr {:?}", outcome.stderr);
+    assert_eq!(outcome.stdout, format!("{TOKEN}\n"));
+    assert_eq!(
+        mint_body(&outcome),
+        serde_json::json!({
+            "repositories": ["widgets"],
+            "permissions": {"issues": "read", "metadata": "read"},
+        })
+    );
+}
+
+#[tokio::test]
+async fn without_a_record_option_every_request_is_refused_before_github() {
+    let home = Home::new();
+    for permissions in [
+        r#"{"issues":"write"}"#,
+        r#"{"contents":"read"}"#,
+        r#"{"issues":"read","metadata":"read"}"#,
+    ] {
+        let server = Responder::start().await;
+        script_mint(&server, TOKEN);
+        let case = Case {
+            permissions,
+            records: CaseRecords::Given(RecordArgs::default()),
+            ..Case::default()
+        };
+        let outcome = run(&home, &server, &case).await;
+        assert_failed(&outcome, REFUSED, permissions);
+        assert!(
+            outcome.stderr.contains("--project-setup"),
+            "{:?}",
+            outcome.stderr
+        );
+        assert!(
+            outcome.requests.is_empty(),
+            "{permissions}: GitHub was contacted"
+        );
+    }
+}
+
+#[test]
+fn every_token_command_in_the_readme_names_a_record_option() {
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
+        .expect("the README is read");
+    let mut fenced = false;
+    let mut commands = 0;
+    let mut joined = String::new();
+    for line in readme.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            joined.clear();
+            continue;
+        }
+        if !fenced {
+            continue;
+        }
+        if let Some(head) = line.strip_suffix('\\') {
+            joined.push_str(head);
+            continue;
+        }
+        joined.push_str(line);
+        if joined.contains("mintswarm-server token") {
+            commands += 1;
+            assert!(
+                joined.contains("--project-setup") || joined.contains("--config"),
+                "a token command without a record option: {joined}"
+            );
+        }
+        joined.clear();
+    }
+    assert!(commands > 0, "the README shows no token command");
 }

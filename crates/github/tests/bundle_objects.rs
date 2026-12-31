@@ -18,7 +18,7 @@ use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::tracker::{IssueType, Login};
 use mintswarm_github::test_fixtures::fake_github::{FakeApp, FakeGitHub, FakeInstallation};
 use mintswarm_github::{
-    Clock, GitHubReads, GitHubRepoReads, Kinds, RetryPolicy, Token, TokenClient,
+    Clock, GitHubReads, GitHubRepoReads, Kinds, RetryPolicy, Sources, Token, TokenClient,
 };
 use serde_json::{Value, json};
 use support::{Fakes, Home, Responder, key_pair};
@@ -335,6 +335,7 @@ async fn the_fake_serves_a_commits_tree_and_a_tree_that_hash_to_their_ids() {
         fakes.tools.clone(),
         home.env.clone(),
         Clock::system(),
+        Sources::from_records([]),
     )
     .unwrap()
     .token("acme", "widgets", &GitHubRepoReads::permissions())

@@ -277,6 +277,7 @@ fn bee_client(github: &Responder) -> TokenClient {
         1,
         SecretBytes::new(private_key().to_vec()),
         Clock::from_fn(|| NOW),
+        mintswarm_github::Sources::from_records([]),
     )
     .unwrap()
     .with_retry(RetryPolicy {

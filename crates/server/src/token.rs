@@ -1,6 +1,12 @@
 //! `mintswarm-server token`: an installation token for one repository, narrowed to the
 //! permissions asked for, printed alone on stdout. The App JWT and the private key never reach
 //! stdout or stderr.
+//!
+//! The record options, `--config` or `--project-setup`, give the project records whose token
+//! sources the client carries: a token for a source tracker's repository asks only for
+//! `issues: read` and `metadata: read`, or anything but `issues: write` on a source that is also
+//! a code repository. With neither option, and for a record that does not load, every request is
+//! refused before GitHub is reached.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -8,6 +14,8 @@ use std::io::Write;
 
 use mintswarm_core::mint::{MintError, MintSource, Role, mint_token};
 use mintswarm_github::{KeyStoreEnv, KeyStoreError, Permissions, PermissionsError};
+
+use crate::records::{RecordArgs, RecordError};
 
 /// The exit code of a refusal before GitHub is reached.
 pub const REFUSED: u8 = 2;
@@ -23,6 +31,9 @@ pub struct Request {
     pub repo: String,
     /// The permissions, as a JSON object of names to `read` or `write`.
     pub permissions: String,
+    /// The record options: where the project records whose token sources the client carries
+    /// come from.
+    pub records: RecordArgs,
 }
 
 /// Why `token` printed no token.
@@ -30,6 +41,8 @@ pub struct Request {
 enum TokenCommandError {
     #[error("--repo must be OWNER/NAME, not '{0}'")]
     Repo(String),
+    #[error(transparent)]
+    Records(#[from] RecordError),
     #[error(transparent)]
     Permissions(#[from] PermissionsError),
     #[error(transparent)]
@@ -41,16 +54,17 @@ enum TokenCommandError {
 impl TokenCommandError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Repo(_) | Self::Permissions(_) => REFUSED,
+            Self::Repo(_) | Self::Records(_) | Self::Permissions(_) => REFUSED,
             Self::Mint(error) if error.before_request() => REFUSED,
             Self::Mint(_) | Self::Write => FAILED,
         }
     }
 }
 
-/// Runs `token`: mints the token `request` asks for from GitHub at `source`, with `lookup`
-/// reading the environment and `key_env` the key store's environment, and writes `<token>\n` to
-/// `stdout`. Gives 0 with the token; otherwise writes nothing to `stdout` and one
+/// Runs `token`: loads the records `request`'s record options name, then mints the token it asks
+/// for from GitHub at `source` with the records' token sources, with `lookup` reading the
+/// environment and `key_env` the key store's environment, and writes `<token>\n` to `stdout`.
+/// Records that do not load, or no record option, are a refusal. Gives 0 with the token; otherwise writes nothing to `stdout` and one
 /// `mintswarm-server token: ` line to `stderr`, and gives [`REFUSED`] for a failure before GitHub
 /// is reached and [`FAILED`] for one while reaching it or answered by it, or for a token that
 /// cannot be written to `stdout`.
@@ -79,6 +93,7 @@ async fn mint(
     key_env: Result<KeyStoreEnv, KeyStoreError>,
     stdout: &mut impl Write,
 ) -> Result<(), TokenCommandError> {
+    let records = request.records.load(&lookup).await?;
     let (owner, repo) =
         split_repo(&request.repo).ok_or_else(|| TokenCommandError::Repo(request.repo.clone()))?;
     let permissions = Permissions::from_json(&request.permissions)?;
@@ -90,6 +105,7 @@ async fn mint(
         source,
         lookup,
         key_env,
+        records.token_sources(),
     )
     .await?;
     let line = format!("{}\n", token.expose());
