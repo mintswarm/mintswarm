@@ -16,7 +16,7 @@ use mintswarm_domain::hosting::RepoReadError;
 use mintswarm_domain::ids::RevId;
 use mintswarm_github::test_fixtures::responder::Responder;
 use mintswarm_github::{
-    Clock, RetryPolicy, SecretBytes, TokenClient, plane_installation_permissions,
+    Clock, RetryPolicy, SecretBytes, Sources, TokenClient, plane_installation_permissions,
 };
 
 const KEEPER_APP: u64 = 2;
@@ -64,6 +64,7 @@ fn keeper_tokens(base: &str) -> Arc<TokenClient> {
             KEEPER_APP,
             SecretBytes::new(private_key().to_vec()),
             Clock::system(),
+            Sources::from_records([]),
         )
         .unwrap()
         .with_retry(RetryPolicy {
