@@ -5099,3 +5099,13 @@ terms:
     kind: "project"
     see: ["running totals"]
     refs: ["docs/architecture/metrics.md", "https://github.com/mintswarm/mintswarm/issues/2602"]
+
+  - term: "item-less scope"
+    definition: >-
+      The task-local mark the control plane sets around the run of an item-less plane job (one
+      not scoped to a work item that the executor names no fact item for), the project probe and
+      the trust loop, holding the counting source. Inside it the request observer counts a
+      rate-limited GitHub request in the running totals; outside it, it counts none.
+    kind: "project"
+    see: ["request observer", "running totals", "operational fact"]
+    refs: ["docs/architecture/metrics.md#totals", "https://github.com/mintswarm/mintswarm/issues/2603"]
