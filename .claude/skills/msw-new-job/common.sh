@@ -214,7 +214,8 @@ msw_changed_paths() {
 msw_mint_as() {
     msw_setup
     msw_token="$(cd "$MSW_ROOT" && bash "$MSW_DOGFOOD/runner-at-base.sh" --server --head "origin/$MSW_WORK_BRANCH" \
-        token --role "$1" --repo "$MSW_REPO" --permissions "$2")"
+        token --role "$1" --repo "$MSW_REPO" --project-setup "$MSW_ROOT/.mintswarm/dogfood/project-setup.yaml" \
+        --permissions "$2")"
 }
 
 # msw_mint PERMS_JSON: a bee token into msw_token, never echoed. Use as

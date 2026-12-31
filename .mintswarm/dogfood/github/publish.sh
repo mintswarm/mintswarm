@@ -15,8 +15,8 @@
 #
 # PATH may be relative to the caller's directory. The token is $MSW_TOKEN when set, otherwise a
 # bee token with issues write minted through `runner-at-base.sh --server --head origin/<work
-# branch> token --role bee`; it is never printed and reaches the runner only through its
-# environment. The runner is $MSW_RUST_BIN when set (selftest.sh), otherwise the one
+# branch> token --role bee`, with the dogfood's setup file as its record option; it is never
+# printed and reaches the runner only through its environment. The runner is $MSW_RUST_BIN when set (selftest.sh), otherwise the one
 # runner-at-base.sh builds at origin/<work branch>.
 #
 # Bad arguments exit 2, before any token is minted or the runner is started.
@@ -80,7 +80,8 @@ if [ -z "${MSW_TOKEN:-}" ]; then
   work="${work:-}"
   [ -n "$work" ] || { work="$(msw_work_branch)" || exit 2; }
   MSW_TOKEN="$(cd "$top" && bash .mintswarm/dogfood/runner-at-base.sh --server --head "origin/$work" \
-    token --role bee --repo "$MSW_REPO" --permissions '{"issues":"write"}')" || {
+    token --role bee --repo "$MSW_REPO" --project-setup "$top/.mintswarm/dogfood/project-setup.yaml" \
+    --permissions '{"issues":"write"}')" || {
     printf '%s\n' "publish.sh: minting a bee token failed" >&2
     exit 2
   }

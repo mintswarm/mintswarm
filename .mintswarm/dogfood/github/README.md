@@ -135,7 +135,7 @@ The App already exists and is installed on `mintswarm/mintswarm`. On another mac
    3. GitHub redirects to `http://127.0.0.1:8765/?code=…&state=…`, where `create` is listening. It accepts only a redirect with its own `state`, then converts the code, stores the key, writes `bee-app.json`, adds `bot_user_id` to it (or, when GitHub's bot user cannot be read, warns and prints the `bot-id` command to run next) and prints the key's fingerprint; compare it with the App's settings page. The client secret and webhook secret are discarded. With no matching redirect within `MSW_MANIFEST_TIMEOUT` seconds (default 600) it gives up; Ctrl-C stops it at once.
 2. **Install the App** on `mintswarm/mintswarm` only (organisation settings, GitHub Apps, `mintswarm-dev-bee`, Configure).
    1. **Workflows permission**, the maintainer's step on GitHub, for an App created before its manifest asked for `workflows`, such as App 5874301: in the App's settings (organisation settings, Developer settings, GitHub Apps, `mintswarm-dev-bee`, Edit, Permissions & events, Repository permissions), set *Workflows* to *Read and write* and save. Then an owner of the `mintswarm` organisation accepts the updated permissions on the installation (organisation settings, GitHub Apps, `mintswarm-dev-bee`, Configure: review and accept the requested permissions; owners are also emailed); until then the installation lacks the permission and minting a token that asks for it fails.
-   2. Check it, without printing the token, after `git fetch origin <work branch>`: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm --permissions '{"contents":"write","workflows":"write"}' >/dev/null && echo ok`. Do this before the first push that touches `.github/workflows/`; ordinary pushes ask only for `contents: write` and do not depend on it.
+   2. Check it, without printing the token, after `git fetch origin <work branch>`: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm --project-setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml --permissions '{"contents":"write","workflows":"write"}' >/dev/null && echo ok`. Do this before the first push that touches `.github/workflows/`; ordinary pushes ask only for `contents: write` and do not depend on it.
 3. **Bot commit identity:** from any worktree of the repository, `bot-identity.sh install`. It needs `bot_user_id` in `bee-app.json`; a copied file without it gets it with `store-credentials.sh bot-id`. Check with `bot-identity.sh status` on a `mintswarm/*` branch.
 4. **Check the token works:** `bot-gh.sh api repos/{owner}/{repo} --jq .full_name` prints `mintswarm/mintswarm`.
 5. **Run the self-test** after changing any script: `selftest.sh`. Its re-classification `split` cases and its `msw-state.py short-title read` and `set` cases read the analysis frontmatter, so they need `MSW_RUST_BIN` set to a built `mintswarm-runner` (`make -f Makefile cargo-build -- -p mintswarm-runner`, then `MSW_RUST_BIN=build/target/debug/mintswarm-runner`, as the `github-selftest` gate runs it); without it they print `skip`.
@@ -326,7 +326,7 @@ The session mints its bee tokens with `mintswarm-server token` (`crates/server/R
 **First push (ship):** a job's first push, draft PR, handoff artefact, Pipeline state and `in review` state are one `tool ship` run (`.mintswarm/dogfood/README.md`, "Ship"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
 
 ```
-msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --project-setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml \
   --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --work-dir <work-branch checkout>/build/runner ship --worktree . --repo <repo> --issue <issue> \
   --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
@@ -397,17 +397,17 @@ For each record it copies the one document the record lists, checked against the
 1. **Push:** with the job worktree as the working directory, run `tool push` through the work-branch checkout's runner-at-base.sh:
 
    ```
-   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --project-setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml \
      --permissions '{"contents":"write"}')" && MSW_TOKEN="$msw_token" \
      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --work-dir <work-branch checkout>/build/runner push --worktree . mintswarm/<id>-<slug> \
      --repo <repo> --work-branch <work branch>
    ```
 
-   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. `--work-dir` names the runner directory whose `run/tools.sock` the session's daemon serves, so the push reports its shape to the plane (`.mintswarm/dogfood/README.md`, "Ship"); ship and address pass it for the same reason. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --permissions '{"contents":"write","workflows":"write"}'` and add `--workflows-write`. No script runs from the job worktree's copy: the job branch is what is being pushed, and its scripts are not trusted. The token is minted before runner-at-base.sh may build the tool at the base, and a cold build can outlast it, so a push that fails for authentication is retried with a freshly minted token.
+   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. `--work-dir` names the runner directory whose `run/tools.sock` the session's daemon serves, so the push reports its shape to the plane (`.mintswarm/dogfood/README.md`, "Ship"); ship and address pass it for the same reason. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --project-setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml --permissions '{"contents":"write","workflows":"write"}'` and add `--workflows-write`. No script runs from the job worktree's copy: the job branch is what is being pushed, and its scripts are not trusted. The token is minted before runner-at-base.sh may build the tool at the base, and a cold build can outlast it, so a push that fails for authentication is retried with a freshly minted token.
 2. **Open the PR** as a draft with `tool pr open`, never with `gh pr create`, run through `runner-at-base.sh` (`.mintswarm/dogfood/README.md`, "Running a ported tool") with a bee token minted into `MSW_TOKEN` in the same shell:
 
    ```
-   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --project-setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml \
      --permissions '{"pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh pr --worktree . open --repo mintswarm/mintswarm \
      --head mintswarm/<id>-<slug> --base <work branch> --title 'feat(<components>): …' --body-file <file> \
@@ -439,7 +439,7 @@ For each record it copies the one document the record lists, checked against the
    An issue is filed as the bee with `tool issue file`, run through `runner-at-base.sh` after `git fetch origin <work branch>`, with a bee token minted just before into `MSW_TOKEN` in the same shell:
 
    ```
-   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --project-setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml \
      --permissions '{"issues":"write","metadata":"read"}')" && MSW_TOKEN="$msw_token" \
      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> issue --worktree . file \
      --title '<title>' --body-file <file> --key <key> --base "$(git rev-parse origin/<work branch>)" --repo <repo> \
@@ -493,7 +493,7 @@ For each record it copies the one document the record lists, checked against the
 12. **`msw-state`:** the session writes an issue's `msw-state` value, and its short title, with `tool field` (`.mintswarm/dogfood/README.md`, "Ported tools"), run through `runner-at-base.sh` with a keeper token minted with `'{"issues":"write"}'` into `MSW_TOKEN` in the same shell:
 
     ```
-    msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role keeper --repo <repo> \
+    msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role keeper --repo <repo> --project-setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml \
       --permissions '{"issues":"write"}')" && MSW_TOKEN="$msw_token" \
       bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh field --worktree . state set <value> \
       --issue <issue> --base <base commit> --repo mintswarm/mintswarm
@@ -556,7 +556,7 @@ For each record it copies the one document the record lists, checked against the
     2. From the main checkout, after `git fetch origin`, mint a bee token into `MSW_TOKEN` and run the tool, in the same shell:
 
        ```
-       msw_token="$(bash .mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm \
+       msw_token="$(bash .mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm --project-setup .mintswarm/dogfood/project-setup.yaml \
          --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
          mintswarm-runner tool glossary --worktree . propose --changes-from <the approved artefact file> --base "$(git rev-parse origin/master)" \
          --into master --branch mintswarm-glossary/<slug> --repo mintswarm/mintswarm --source <URL of the approval record or the approving comment>
@@ -601,7 +601,7 @@ For each record it copies the one document the record lists, checked against the
 
     ```
     cd <main checkout> && \
-      msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+      msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --project-setup <main checkout>/.mintswarm/dogfood/project-setup.yaml \
       --permissions '{"issues":"read","pull_requests":"read","metadata":"read"}')" && MSW_TOKEN="$msw_token" \
       bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> --work-dir build/corpus \
       corpus sync --project-setup .mintswarm/dogfood/project-setup.yaml
@@ -625,7 +625,7 @@ For each record it copies the one document the record lists, checked against the
 
     ```
     cd <main checkout> && \
-      msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role keeper --repo <repo> \
+      msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role keeper --repo <repo> --project-setup <main checkout>/.mintswarm/dogfood/project-setup.yaml \
       --permissions '{"issues":"write","metadata":"read"}')" && MSW_TOKEN="$msw_token" \
       bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
       related --worktree . write --artefact <approved artefact> --repo <repo> --issue <issue> \
