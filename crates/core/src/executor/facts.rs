@@ -15,6 +15,10 @@
 //!   [`crate::tracker::attempt_failure`] is the plane's one producer of a throttled failure.
 //! - **When.** Every fact's time is [`FailedAttempt::at`], the failing transaction's kept plane
 //!   clock, and every fact attaches to the item's root.
+//! - **Or a count.** The executor names a job's item once, before its handler runs, and that one
+//!   answer decides both: a job whose item is named writes these facts on a failure, and a job
+//!   that is not scoped to a work item and has no item named is counted instead, in
+//!   [`FailureFacts::counts`] ([`crate::totals::OPERATIONAL`]). A failure is never both.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -36,6 +40,7 @@ use mintswarm_proto::runner::v1::AttemptOutcomeKind;
 use crate::facts::plane::{plane_fact, plane_item_at};
 use crate::item_dag::ItemDag;
 use crate::queue::FailedAttempt;
+use crate::totals::Operational;
 use crate::watch::{AdmissionLookup, ProjectAdmission};
 
 /// The `error` class of every rate limit, with or without the host's wait.
@@ -44,10 +49,11 @@ pub const RATE_LIMITED_CLASS: &str = "rate_limited";
 /// The future of [`FactItems::item`].
 pub type ItemFuture<'a> = Pin<Box<dyn Future<Output = Option<Item>> + Send + 'a>>;
 
-/// Names the item a failed job's facts are about.
+/// Names the item a job's failure facts are about.
 pub trait FactItems: Send + Sync {
     /// The item of issue `issue`, which `job` serves, with its kind and components; `None` when
-    /// it cannot be named, and the executor then writes none of its facts.
+    /// it cannot be named, a failed read included, and the executor then writes none of its
+    /// facts. The executor asks before the job's handler runs.
     fn item<'a>(&'a self, job: &'a Job, issue: IssueNumber) -> ItemFuture<'a>;
 }
 
@@ -100,7 +106,7 @@ impl<D: ItemDag + 'static> FactItems for DagItems<D> {
                     tracing::warn!(
                         job = %job.id.0,
                         error = %error,
-                        "the failed job's item could not be read; it writes no failure facts"
+                        "the job's item could not be read; it writes no failure facts"
                     );
                     return None;
                 }
@@ -122,7 +128,7 @@ impl<D: ItemDag + 'static> FactItems for DagItems<D> {
                     tracing::warn!(
                         job = %job.id.0,
                         error = %error,
-                        "the failed job's item has no fact key; it writes no failure facts"
+                        "the job's item has no fact key; it writes no failure facts"
                     );
                     None
                 }
@@ -131,14 +137,16 @@ impl<D: ItemDag + 'static> FactItems for DagItems<D> {
     }
 }
 
-/// What the executor writes its failure facts with: the plane's [`Origin`] and the lookup of
-/// a failed job's item.
+/// What the executor writes its failure facts with: the plane's [`Origin`], the lookup of a
+/// job's item, and the recorder of the item-less jobs' counts.
 #[derive(Clone)]
 pub struct FailureFacts {
     /// The plane process as the facts' writer.
     pub origin: Origin,
-    /// Names the item of a failed job's issue.
+    /// Names the item of a job's issue.
     pub items: Arc<dyn FactItems>,
+    /// Counts the dispatch, error and retry of each job with no item named.
+    pub counts: Operational,
 }
 
 impl std::fmt::Debug for FailureFacts {
