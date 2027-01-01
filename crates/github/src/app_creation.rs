@@ -544,7 +544,7 @@ impl Report {
                 }
                 (Some(url), None) => format!("the page is served at {url}"),
                 (None, Some(file)) => format!("the page is written to {file}"),
-                (None, None) => "the page is served".to_owned(),
+                (None, None) => "the page is ready".to_owned(),
             },
             Step::Form => format!("GitHub's form for {app} was confirmed"),
             Step::Redirect => format!("GitHub's redirect brought {app}'s code"),
@@ -614,7 +614,11 @@ impl Report {
                     },
                     (Some(url), None) => format!("open {url} in a browser"),
                     (None, Some(file)) => format!("open {file} in a browser"),
-                    (None, None) => "open the page in a browser".to_owned(),
+                    (None, None) => {
+                        "once the listener says it is listening, open the page it names in a \
+                         browser"
+                            .to_owned()
+                    }
                 };
                 (
                     format!(
