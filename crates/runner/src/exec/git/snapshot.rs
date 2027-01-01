@@ -6,6 +6,9 @@
 //! its bytes are the blobs' bytes: no attributes, filters or umask apply. Every path component is
 //! checked, nothing is written through a symlink, and the tree is written into a temporary
 //! sibling of its destination that is renamed into place.
+//!
+//! [`write_location_tree`] writes the part of a commit's tree under a location's path the same
+//! way, with that path stripped, into a directory of the caller's: a work root's `definitions/`.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -20,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use mintswarm_domain::ids::{RepoKey, RevId};
-use mintswarm_domain::vcs::{TreeEntry, TreeMode, Workspace};
+use mintswarm_domain::vcs::{RepoPath, TreeEntry, TreeMode, Workspace};
 
 use super::env::failure;
 use super::{GitError, GitStore, read};
@@ -273,6 +276,76 @@ pub(super) fn materialise(
         parent: rev.clone(),
         mode: TreeMode::ReadOnly,
     })
+}
+
+/// Write the entries of `rev`'s tree under the location path `path`, with `path/` stripped,
+/// read-only at `dest`, which must not exist, and give how many regular files were written. An
+/// empty `path` takes the whole tree.
+///
+/// Files are 0444 (0555 when executable), gitlinks empty directories, and `dest` and every
+/// directory under it 0555, as in a snapshot. A commit the store lacks, an existing `dest`, a
+/// `path` under which the tree holds nothing, and a symlink under it are refused before `dest` is
+/// made; a failure after that removes `dest`.
+pub fn write_location_tree(
+    store: &GitStore,
+    rev: &RevId,
+    path: &str,
+    dest: &Path,
+) -> Result<usize, GitError> {
+    let id = read::commit(store, rev)?.to_owned();
+    match std::fs::symlink_metadata(dest) {
+        Ok(_) => return Err(GitError::Exists(dest.to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(GitError::Io {
+                context: format!("cannot read {}", dest.display()),
+                source,
+            });
+        }
+    }
+    let prefix = if path.is_empty() {
+        Vec::new()
+    } else {
+        components(path.as_bytes())?;
+        format!("{path}/").into_bytes()
+    };
+    let mut entries = Vec::new();
+    for entry in read::list_tree(store, rev)? {
+        let Some(rest) = entry.path.0.strip_prefix(prefix.as_slice()) else {
+            continue;
+        };
+        components(rest)?;
+        if entry.mode & TYPE_MASK == SYMLINK {
+            return Err(GitError::UnsafePath(shown(&entry.path.0)));
+        }
+        entries.push(TreeEntry {
+            path: RepoPath(rest.to_vec()),
+            mode: entry.mode,
+            blob: entry.blob,
+        });
+    }
+    if entries.is_empty() {
+        return Err(GitError::EmptyLocation {
+            path: path.to_owned(),
+            commit: id,
+        });
+    }
+    DirBuilder::new()
+        .mode(PRIVATE_MODE)
+        .create(dest)
+        .map_err(io(format!("cannot create {}", dest.display())))?;
+    let written = write_tree(store, &entries, dest).and_then(|()| {
+        std::fs::set_permissions(dest, Permissions::from_mode(EXEC_MODE))
+            .map_err(io(format!("cannot set the mode of {}", dest.display())))
+    });
+    if let Err(error) = written {
+        let _ = remove_tree(dest);
+        return Err(error);
+    }
+    Ok(entries
+        .iter()
+        .filter(|entry| entry.mode & TYPE_MASK == REGULAR)
+        .count())
 }
 
 /// Write `entries` under `root`, then set every directory under it to 0555, leaves first.
