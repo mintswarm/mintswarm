@@ -613,6 +613,61 @@ async fn a_headerless_cascade_drop_above_the_cut_over_of_a_schema_a_pending_file
 }
 
 #[tokio::test]
+async fn a_headerless_narrowing_above_the_cut_over_of_each_applied_class_is_refused() {
+    let db = pg::database().await.unwrap();
+    let a = (
+        up(V1, "objects"),
+        "CREATE TABLE t (id int, name text);\n\
+         CREATE TYPE d AS ENUM ('a');\n\
+         CREATE DOMAIN dm AS int CONSTRAINT p CHECK (VALUE > 0);\n\
+         CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\n\
+         CREATE SCHEMA s;\n\
+         CREATE EXTENSION pgcrypto;",
+    );
+    apply(db.config(), &tree(std::slice::from_ref(&a)))
+        .await
+        .unwrap();
+    let client = connect(db.config()).await;
+    let before = ledger(&client).await;
+
+    let narrow = up(ABOVE_1, "narrow_each");
+    let files = [
+        a,
+        (
+            narrow.clone(),
+            "ALTER TABLE t DROP COLUMN id;\n\
+             DROP TYPE d;\n\
+             ALTER DOMAIN dm RENAME CONSTRAINT p TO q;\n\
+             DROP FUNCTION f();\n\
+             DROP SCHEMA s;\n\
+             DROP EXTENSION pgcrypto;",
+        ),
+    ];
+    let error = apply(db.config(), &tree(&files)).await.unwrap_err();
+    let objects: Vec<String> = headerless(error)
+        .into_iter()
+        .map(|(file, object)| {
+            assert_eq!(file, narrow);
+            object
+        })
+        .collect();
+    assert_eq!(
+        objects,
+        [
+            "column mintswarm.t.id",
+            "type mintswarm.d",
+            "constraint p on mintswarm.dm",
+            "function mintswarm.f",
+            "schema s",
+            "extension pgcrypto",
+        ]
+    );
+    assert_eq!(ledger(&client).await, before);
+    assert!(exists(&client, "mintswarm.t").await);
+    assert!(schema_exists(&client, "s").await);
+}
+
+#[tokio::test]
 async fn a_headerless_narrowing_of_an_applied_table_at_the_cut_over_is_applied() {
     let db = pg::database().await.unwrap();
     let a = (up(V1, "create_t"), "CREATE TABLE t (id int);");
