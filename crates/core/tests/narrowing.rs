@@ -1206,10 +1206,6 @@ fn brings_holds_the_new_name_of_a_rename_or_move() {
         ("ALTER TABLE t RENAME COLUMN a TO b", column("t", "b")),
         ("ALTER TABLE t RENAME a TO b", column("t", "b")),
         (
-            "ALTER TABLE t RENAME CONSTRAINT a TO b",
-            Object::Constraint(name("t"), "b".to_owned()),
-        ),
-        (
             "ALTER FUNCTION f(int) RENAME TO g",
             Object::Function(name("g")),
         ),
@@ -1237,6 +1233,19 @@ fn brings_holds_the_new_name_of_a_rename_or_move() {
         assert!(reading.creates.is_empty(), "{text}");
         assert!(!reading.brings_unnamed, "{text}");
     }
+}
+
+#[test]
+fn brings_holds_the_index_of_a_renamed_table_constraint() {
+    let text = "ALTER TABLE t RENAME CONSTRAINT a TO b";
+    let reading = reading(text);
+    assert_eq!(
+        reading.brings,
+        [relation("b"), Object::Constraint(name("t"), "b".to_owned())],
+        "{text}"
+    );
+    assert!(reading.creates.is_empty(), "{text}");
+    assert!(!reading.brings_unnamed, "{text}");
 }
 
 #[test]
@@ -1458,6 +1467,18 @@ fn a_base_primary_key_index_is_a_code_floor_narrowing() {
         found.contains(&(Narrowing::Rename, relation("runs_pkey"))),
         "{found:?}"
     );
+}
+
+#[test]
+fn the_index_of_a_renamed_base_constraint_is_a_code_floor_narrowing() {
+    let found = floor_objects(
+        "CREATE TABLE runs (code text UNIQUE);\nALTER TABLE runs RENAME CONSTRAINT runs_code_key TO runs_code_uq;",
+        &[
+            (SECOND, "ALTER INDEX runs_code_uq RENAME TO x;"),
+            (THIRD, "CREATE SEQUENCE runs_code_uq;"),
+        ],
+    );
+    assert_eq!(found, [(Narrowing::Rename, relation("runs_code_uq"))]);
 }
 
 #[test]

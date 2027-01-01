@@ -576,6 +576,10 @@ fn rename_or_move(relation: &Name, cursor: &mut Cursor<'_>, reading: &mut Readin
                 reading.narrows(Narrowing::Rename, object);
             }
             let new = cursor.eat("to").then(|| cursor.ident()).flatten();
+            // A primary key or unique constraint's index is renamed with it.
+            if let Some(new) = &new {
+                reading.brings_relation(relation, new);
+            }
             reading.brings_new(new.map(|new| Object::Constraint(relation.clone(), new)));
         } else {
             cursor.eat("column");
