@@ -48,6 +48,15 @@
 //! and line comments on the comment surface, and an issue's title and body on the issue surface.
 //! Check runs are written as they are.
 //!
+//! For the keeper's release tag it is the [`ReleaseTagHost`] that
+//! [`tag_release`](crate::keeper::release_tag::tag_release) runs on, and so [`CommentReads`] for
+//! its record check. Each call mints a token for its own set: the record and the issue are read
+//! with the issues-read set, the work branch's head, the ancestry, the manifest and the tag with
+//! [`GitHubRepoReads::permissions`], and the tag is created with [`GitDataWrites::permissions`].
+//! A comparison GitHub does not answer is settled with [`GitHubRepoReads::has_commit`]: a commit
+//! it knows shares no history with the head and does not descend, and only one it does not show
+//! is unknown. The note goes through [`KeeperClient::post_comment`].
+//!
 //! For a submitted ticket, [`KeeperClient::create_item`] files an issue with no parent, checked
 //! as a decomposition's child is, and [`KeeperClient::add_labels`] adds labels to an existing
 //! issue, keeping its others.
@@ -71,26 +80,29 @@ use mintswarm_config::LocationReader;
 use mintswarm_domain::hosting::{CODEOWNERS_PATHS, CodeOwnersFile, RepoReadError};
 use mintswarm_domain::ids::{IssueNumber, PrNumber, RevId};
 use mintswarm_domain::project::{AppRole, Location};
+use mintswarm_domain::release::{ReleaseTag, TaggedCommit};
 use mintswarm_domain::source_ref::Surface;
 use mintswarm_domain::tracker::{
     Artifact, ArtifactReads, AssignmentReason, Assignments, ChangedFile, CodeOwners, Collaborators,
-    Comment, Cursor, Dependency, Direction, Issue, IssueRead, IssueState, IssueType, Issues, Link,
-    Links, Login, ParentIssue, RepoRole, ReviewRequests, SubIssue, SubItem, TrackerBase,
+    Comment, CommentReads, Cursor, Dependency, Direction, Issue, IssueRead, IssueState, IssueType,
+    Issues, Link, Links, Login, ParentIssue, RepoRole, ReviewRequests, SubIssue, SubItem,
+    TrackerBase,
 };
-use mintswarm_domain::vcs::{self, RepoPath};
+use mintswarm_domain::vcs::{self, BranchName, RepoPath};
 use mintswarm_github::{
-    CheckRunError, ClientError, Clock, CommentClient, CommentError, ContentLimiter, CreatedIssue,
-    GitHubReads, GitHubRepoReads, IssueList, IssueQuery, IssueWrites, KeyStoreEnv, KeyStoreError,
-    Kinds, LabelWrites, MAX_PAGES, NewIssue, Permissions, PullState, PullSummary, PullWriteError,
-    PullWrites, ReadError, RetryPolicy, ReviewWrites, Token, TokenClient, WriteError, is_commit_id,
-    is_readable_path,
+    CheckRunError, ClientError, Clock, CommentClient, CommentError, CompareStatus, ContentLimiter,
+    CreatedIssue, GitDataError, GitDataWrites, GitHubReads, GitHubRepoReads, IssueList, IssueQuery,
+    IssueWrites, KeyStoreEnv, KeyStoreError, Kinds, LabelWrites, MAX_PAGES, NewIssue, Permissions,
+    PullState, PullSummary, PullWriteError, PullWrites, ReadError, RetryPolicy, ReviewWrites,
+    Token, TokenClient, WriteError, is_commit_id, is_readable_path,
 };
 
+use crate::keeper::release_tag::{Ancestry, ReleaseTagHost};
 use crate::mint::{MintError, MintSource, keeper_token_client};
 use crate::tracker::Listing;
 use crate::tracker::github::{
-    GitHubTrackerError, assign_missing, comment_key, issue_type_name, own_assignees, release_own,
-    request_and_check, write_issue_type,
+    GitHubTracker, GitHubTrackerError, assign_missing, comment_key, issue_type_name, own_assignees,
+    release_own, request_and_check, write_issue_type,
 };
 use crate::tracker::handles::RegistryKey;
 use crate::tracker::sources::{LandingRefs, RecordSources, SourcesError, TokenParents, resolve};
@@ -801,6 +813,122 @@ impl ReviewRequests for KeeperClient {
         .with_retry(self.retry);
         let token = self.token(&ReviewWrites::permissions()).await?;
         Ok(request_and_check(&pulls, &token, pr, &logins).await?)
+    }
+}
+
+impl CommentReads for KeeperClient {
+    /// The comment `id` of the repository, read with a token for the issues-read set.
+    async fn read_comment(&self, id: u64) -> Result<Option<Comment>, Self::Error> {
+        let token = self
+            .token(&GitHubTracker::<TokenClient>::issue_read_permissions())
+            .await?;
+        self.reads
+            .read_issue_comment(&token, id)
+            .await
+            .map_err(tracker)
+    }
+}
+
+impl ReleaseTagHost for KeeperClient {
+    /// Whether `issue` exists, read with a token for the issues-read set: a 404 is `false`.
+    async fn has_issue(&self, issue: &IssueNumber) -> Result<bool, Self::Error> {
+        let token = self
+            .token(&GitHubTracker::<TokenClient>::issue_read_permissions())
+            .await?;
+        match self.reads.read_issue_reply(&token, issue.clone()).await {
+            Ok(_) => Ok(true),
+            Err(ReadError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(tracker(error)),
+        }
+    }
+
+    /// The head of `branch`; a branch GitHub does not show is [`RepoReadError::Inaccessible`].
+    async fn branch_head(&self, branch: &BranchName) -> Result<RevId, Self::Error> {
+        let token = self.token(&GitHubRepoReads::permissions()).await?;
+        self.reads
+            .repo_reads(&token)
+            .find_branch_head(branch)
+            .await?
+            .ok_or(KeeperError::Read(RepoReadError::Inaccessible))
+    }
+
+    /// How `head` stands to `commit`, from `compare/{commit}...{head}`: `identical` or `ahead`
+    /// descends. A comparison GitHub does not answer is settled by
+    /// [`has_commit`](GitHubRepoReads::has_commit): a commit it shows does not descend, and one
+    /// it does not show is unknown.
+    async fn ancestry(&self, commit: &RevId, head: &RevId) -> Result<Ancestry, Self::Error> {
+        let token = self.token(&GitHubRepoReads::permissions()).await?;
+        let reads = self.reads.repo_reads(&token);
+        Ok(match reads.compare_range(commit, head).await? {
+            Some(range) => match range.status {
+                CompareStatus::Identical | CompareStatus::Ahead => Ancestry::Descends,
+                CompareStatus::Behind | CompareStatus::Diverged => Ancestry::DoesNotDescend,
+            },
+            None if reads.has_commit(commit).await? => Ancestry::DoesNotDescend,
+            None => Ancestry::UnknownCommit,
+        })
+    }
+
+    /// The file's text, through [`KeeperClient::read_file_at`].
+    async fn read_text_at(
+        &self,
+        rev: &RevId,
+        path: &RepoPath,
+    ) -> Result<Option<String>, Self::Error> {
+        self.read_file_at(rev, path).await
+    }
+
+    /// What `tag` names, read with a token for [`GitHubRepoReads::permissions`].
+    async fn read_tag(&self, tag: &ReleaseTag) -> Result<Option<TaggedCommit>, Self::Error> {
+        let token = self.token(&GitHubRepoReads::permissions()).await?;
+        self.git_data()?
+            .read_tag(&token, tag)
+            .await
+            .map_err(git_data)
+    }
+
+    /// Creates the annotated tag with a token for [`GitDataWrites::permissions`].
+    async fn create_tag(
+        &self,
+        tag: &ReleaseTag,
+        commit: &RevId,
+        message: &str,
+    ) -> Result<RevId, Self::Error> {
+        let calls = self.git_data()?;
+        let token = self.token(&GitDataWrites::permissions()).await?;
+        calls
+            .create_annotated_tag(&token, tag, commit, message)
+            .await
+            .map_err(git_data)
+    }
+
+    /// Posts the keyed note through [`KeeperClient::post_comment`].
+    async fn post_note(&self, issue: &IssueNumber, body: &str) -> Result<Comment, Self::Error> {
+        self.post_comment(issue.clone(), body).await
+    }
+}
+
+impl KeeperClient {
+    /// The git data calls on the client's repository, sharing its retry policy and limiter.
+    fn git_data(&self) -> Result<GitDataWrites, KeeperError> {
+        Ok(GitDataWrites::new(
+            &self.api_base,
+            &self.owner,
+            &self.repo,
+            Arc::clone(&self.limiter),
+        )?
+        .with_retry(self.retry))
+    }
+}
+
+/// A git data error as a keeper error: a name or commit refused before any request as the read
+/// refusal it is, a read as a pull request read's, and a write as a pull request write's.
+fn git_data(error: GitDataError) -> KeeperError {
+    match error {
+        GitDataError::InvalidBranch => KeeperError::Read(RepoReadError::InvalidBranch),
+        GitDataError::InvalidCommit => KeeperError::Read(RepoReadError::InvalidRev),
+        GitDataError::Read(error) => KeeperError::PullRead(error),
+        GitDataError::Write(error) => KeeperError::PullWrite(error),
     }
 }
 
