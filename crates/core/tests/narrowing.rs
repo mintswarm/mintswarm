@@ -3,8 +3,8 @@
 #![cfg(test)]
 
 use mintswarm_core::migrations::narrowing::{
-    Advisory, CodeFloorNarrowing, Name, Narrowing, Object, Reading, Refusal, check,
-    code_floor_narrowings, read,
+    Advisory, CodeFloorNarrowing, Name, Narrowing, Object, Places, Reading, Refusal, check,
+    code_floor_narrowings, covers, pending_places, read, read_files, stored,
 };
 use mintswarm_core::migrations::sql::{Kind, LexError, Statement, Token, classify, split};
 
@@ -1547,4 +1547,125 @@ fn drop_owned_is_always_a_code_floor_narrowing() {
         found,
         [(Narrowing::Drop, Object::Dependants("DROP OWNED".to_owned()))]
     );
+}
+
+// Reading a list of files, the pending places and stored names.
+
+#[test]
+fn read_files_keeps_list_and_statement_order_and_reports_an_unsplit_file() {
+    let reading = read_files(&[
+        (FIRST, "CREATE TABLE a (id int);\nDROP TABLE a;"),
+        (SECOND, "SELECT 'open"),
+        (THIRD, "SELECT 1;\n\nCREATE TABLE b (id int);"),
+    ]);
+    let read: Vec<(&str, usize, &str)> = reading
+        .statements
+        .iter()
+        .map(|read| {
+            (
+                read.file.as_str(),
+                read.statement.line,
+                read.statement.text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (FIRST, 1, "CREATE TABLE a (id int)"),
+            (FIRST, 2, "DROP TABLE a"),
+            (THIRD, 1, "SELECT 1"),
+            (THIRD, 3, "CREATE TABLE b (id int)"),
+        ]
+    );
+    assert_eq!(
+        reading.statements[1].reading.narrowings,
+        [(Narrowing::Drop, relation("a"))]
+    );
+    assert_eq!(
+        reading.unsplit,
+        [(SECOND.to_owned(), lex_error("SELECT 'open"))]
+    );
+}
+
+#[test]
+fn stored_cuts_a_name_to_63_bytes_on_a_character_boundary() {
+    let whole = "a".repeat(63);
+    assert_eq!(stored(&whole), whole);
+    let long = "b".repeat(64);
+    assert_eq!(stored(&long), "b".repeat(63));
+    let crossing = format!("{}é", "c".repeat(62));
+    assert_eq!(crossing.len(), 64);
+    assert_eq!(stored(&crossing), "c".repeat(62));
+}
+
+#[test]
+fn object_stored_cuts_every_schema_and_name() {
+    let long = "l".repeat(70);
+    let cut = "l".repeat(63);
+    assert_eq!(
+        Object::Relation(Name::new(&long, &long)).stored(),
+        Object::Relation(Name::new(&cut, &cut))
+    );
+    assert_eq!(
+        Object::Column(Name::new(&long, &long), long.clone()).stored(),
+        Object::Column(Name::new(&cut, &cut), cut.clone())
+    );
+    let dependants = Object::Dependants(format!("DROP {long}"));
+    assert_eq!(dependants.stored(), dependants);
+}
+
+fn places(texts: &[&str]) -> Places {
+    let files: Vec<(&str, &str)> = texts.iter().map(|text| (FIRST, *text)).collect();
+    pending_places(&read_files(&files))
+}
+
+#[test]
+fn existed_by_reading_holds_what_a_statement_brings_without_creating() {
+    let places = places(&[
+        "ALTER TABLE t RENAME TO u;",
+        "CREATE TABLE IF NOT EXISTS v (id int);",
+        "CREATE TABLE w (id int);",
+    ]);
+    assert!(places.existed_by_reading(&relation("u")));
+    assert!(places.existed_by_reading(&relation("v")));
+    assert!(places.existed_by_reading(&column("u", "id")));
+    assert!(!places.existed_by_reading(&relation("w")));
+    assert!(!places.existed_by_reading(&relation("t")));
+}
+
+#[test]
+fn after_an_unnamed_bringing_every_object_no_statement_creates_existed() {
+    let moved = places(&["ALTER SCHEMA other RENAME TO moved;"]);
+    assert!(moved.existed_by_reading(&relation_in("moved", "t")));
+    let created = places(&[
+        "ALTER SCHEMA other RENAME TO moved;",
+        "CREATE TABLE moved.n (id int);",
+    ]);
+    assert!(created.existed_by_reading(&relation_in("moved", "t")));
+    assert!(!created.existed_by_reading(&relation_in("moved", "n")));
+}
+
+#[test]
+fn two_long_names_sharing_63_bytes_are_one_stored_object() {
+    let prefix = "n".repeat(63);
+    let a = format!("{prefix}_aaaaaa");
+    let b = format!("{prefix}_bbbbbb");
+    assert_eq!(a.len(), 70);
+    let places = places(&[&format!("ALTER TABLE t RENAME TO {a};")]);
+    assert!(places.existed_by_reading(&relation(&b)));
+}
+
+#[test]
+fn covers_follows_the_holder_rule() {
+    let set: std::collections::BTreeSet<Object> = [relation("t"), Object::Type(name("d"))]
+        .into_iter()
+        .collect();
+    assert!(covers(&set, &relation("t")));
+    assert!(covers(&set, &column("t", "c")));
+    assert!(covers(&set, &Object::Constraint(name("t"), "k".to_owned())));
+    assert!(covers(&set, &Object::Constraint(name("d"), "k".to_owned())));
+    assert!(!covers(&set, &relation("u")));
+    assert!(!covers(&set, &column("u", "c")));
+    assert!(!covers(&set, &Object::Type(name("t"))));
 }

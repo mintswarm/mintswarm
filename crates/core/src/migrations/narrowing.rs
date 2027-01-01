@@ -1093,7 +1093,7 @@ pub fn check(files: &[(&str, &str)]) -> Verdict {
         for statement in &statements {
             let reading = read(statement);
             for (narrowing, object) in reading.narrowings {
-                if !is_exempt(&created, &object) {
+                if !covers(&created, &object) {
                     verdict.refusals.push(Refusal::Narrowing {
                         file: (*file).to_owned(),
                         line: statement.line,
@@ -1104,7 +1104,7 @@ pub fn check(files: &[(&str, &str)]) -> Verdict {
                 }
             }
             for (advisory, object) in reading.advisories {
-                if !is_exempt(&created, &object) {
+                if !covers(&created, &object) {
                     verdict.advisories.push(Notice {
                         file: (*file).to_owned(),
                         line: statement.line,
@@ -1123,17 +1123,148 @@ pub fn check(files: &[(&str, &str)]) -> Verdict {
     verdict
 }
 
-/// Whether an earlier statement created the object, or the table or type holding it.
-fn is_exempt(created: &BTreeSet<Object>, object: &Object) -> bool {
-    if created.contains(object) {
+/// A statement of a list of files, with its file and what [`read`] gives for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadStatement {
+    /// The file, relative to the tree root.
+    pub file: String,
+    /// The statement.
+    pub statement: Statement,
+    /// What the statement narrows, advises, creates and brings.
+    pub reading: Reading,
+}
+
+/// What [`read_files`] gives for a list of files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilesReading {
+    /// Every statement of the files that split, in list and statement order.
+    pub statements: Vec<ReadStatement>,
+    /// Each file that cannot be split, with why, in list order. None of its statements is read.
+    pub unsplit: Vec<(String, LexError)>,
+}
+
+/// Splits each of `(path relative to the tree root, text)` pairs once, in list order, and reads
+/// each statement with [`read`]. A file that cannot be split is reported in
+/// [`FilesReading::unsplit`], and the files after it are still read.
+pub fn read_files(files: &[(&str, &str)]) -> FilesReading {
+    let mut reading = FilesReading::default();
+    for (file, text) in files {
+        match split(text) {
+            Ok(statements) => {
+                reading
+                    .statements
+                    .extend(statements.into_iter().map(|statement| ReadStatement {
+                        file: (*file).to_owned(),
+                        reading: read(&statement),
+                        statement,
+                    }));
+            }
+            Err(error) => reading.unsplit.push(((*file).to_owned(), error)),
+        }
+    }
+    reading
+}
+
+/// The longest identifier Postgres stores, in bytes: `NAMEDATALEN - 1`.
+const STORED_NAME_BYTES: usize = 63;
+
+/// A name as Postgres stores it: cut to at most 63 bytes, on a UTF-8 character boundary, so a
+/// character that crosses byte 63 is dropped whole.
+pub fn stored(name: &str) -> &str {
+    if name.len() <= STORED_NAME_BYTES {
+        return name;
+    }
+    let mut end = STORED_NAME_BYTES;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+impl Name {
+    /// The name with its schema and name as Postgres stores them.
+    pub fn stored(&self) -> Self {
+        Self::new(stored(&self.schema), stored(&self.name))
+    }
+}
+
+impl Object {
+    /// The object with every schema and name in it as Postgres stores them, cut by [`stored`].
+    /// [`Object::Dependants`] is kept as it is.
+    pub fn stored(&self) -> Self {
+        match self {
+            Self::Relation(name) => Self::Relation(name.stored()),
+            Self::Column(holder, column) => {
+                Self::Column(holder.stored(), stored(column).to_owned())
+            }
+            Self::Constraint(holder, constraint) => {
+                Self::Constraint(holder.stored(), stored(constraint).to_owned())
+            }
+            Self::Type(name) => Self::Type(name.stored()),
+            Self::Function(name) => Self::Function(name.stored()),
+            Self::Schema(name) => Self::Schema(stored(name).to_owned()),
+            Self::Extension(name) => Self::Extension(stored(name).to_owned()),
+            Self::Dependants(drop) => Self::Dependants(drop.clone()),
+        }
+    }
+}
+
+/// Whether `set` holds the object or, for a column or constraint, the relation or type holding
+/// it.
+pub fn covers(set: &BTreeSet<Object>, object: &Object) -> bool {
+    if set.contains(object) {
         return true;
     }
     match object {
         Object::Column(holder, _) | Object::Constraint(holder, _) => {
-            created.contains(&Object::Relation(holder.clone()))
-                || created.contains(&Object::Type(holder.clone()))
+            set.contains(&Object::Relation(holder.clone()))
+                || set.contains(&Object::Type(holder.clone()))
         }
         _ => false,
+    }
+}
+
+/// What the pending statements of a run bring into place, by stored names: what they bring
+/// without creating it, what they create, and whether any may bring objects it does not name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Places {
+    /// Each object a statement brings that is not among its own creations: the new name of a
+    /// rename or move, the target of `CREATE OR REPLACE`, `IF NOT EXISTS` or a temporary-flagged
+    /// create, and an implicitly named index or sequence.
+    brought: BTreeSet<Object>,
+    /// Each object a statement creates.
+    created: BTreeSet<Object>,
+    /// Whether a statement may bring objects it does not name.
+    unnamed: bool,
+}
+
+/// The pending places of a reading of the pending files.
+pub fn pending_places(reading: &FilesReading) -> Places {
+    let mut places = Places::default();
+    for ReadStatement { reading, .. } in &reading.statements {
+        places.unnamed |= reading.brings_unnamed;
+        places.brought.extend(
+            reading
+                .brings
+                .iter()
+                .filter(|object| !reading.creates.contains(object))
+                .map(Object::stored),
+        );
+        places
+            .created
+            .extend(reading.creates.iter().map(Object::stored));
+    }
+    places
+}
+
+impl Places {
+    /// Whether the object, by its stored names, counts as existing before the pending
+    /// statements by their reading alone: a statement brings it, or the relation or type holding
+    /// it, without creating it; or a statement may bring objects it does not name, and no
+    /// statement creates the object or its holder.
+    pub fn existed_by_reading(&self, object: &Object) -> bool {
+        let object = object.stored();
+        covers(&self.brought, &object) || (self.unnamed && !covers(&self.created, &object))
     }
 }
 
@@ -1165,32 +1296,16 @@ pub fn code_floor_narrowings(
     base: &[(&str, &str)],
     change: &[(&str, &str)],
 ) -> Vec<CodeFloorNarrowing> {
+    let base = read_files(base);
+    let mut voided = !base.unsplit.is_empty();
     let mut brought = BTreeSet::new();
-    let mut voided = false;
-    for (_, text) in base {
-        match split(text) {
-            Ok(statements) => {
-                for statement in &statements {
-                    let reading = read(statement);
-                    voided |= reading.brings_unnamed;
-                    brought.extend(reading.brings);
-                }
-            }
-            Err(_) => voided = true,
-        }
+    for ReadStatement { reading, .. } in base.statements {
+        voided |= reading.brings_unnamed;
+        brought.extend(reading.brings);
     }
-    let readings: Vec<(&str, Statement, Reading)> = change
-        .iter()
-        .filter_map(|(file, text)| Some((*file, split(text).ok()?)))
-        .flat_map(|(file, statements)| {
-            statements.into_iter().map(move |statement| {
-                let reading = read(&statement);
-                (file, statement, reading)
-            })
-        })
-        .collect();
+    let change = read_files(change);
     let mut created = BTreeSet::new();
-    for (_, _, reading) in &readings {
+    for ReadStatement { reading, .. } in &change.statements {
         voided |= reading.temporary;
         created.extend(reading.creates.iter().cloned());
     }
@@ -1198,13 +1313,18 @@ pub fn code_floor_narrowings(
         created.clear();
     }
     let mut found = Vec::new();
-    for (file, statement, reading) in readings {
+    for ReadStatement {
+        file,
+        statement,
+        reading,
+    } in change.statements
+    {
         for (narrowing, object) in reading.narrowings {
-            if is_exempt(&created, &object) && !is_exempt(&brought, &object) {
+            if covers(&created, &object) && !covers(&brought, &object) {
                 continue;
             }
             found.push(CodeFloorNarrowing {
-                file: file.to_owned(),
+                file: file.clone(),
                 line: statement.line,
                 statement: statement.text.clone(),
                 narrowing,
