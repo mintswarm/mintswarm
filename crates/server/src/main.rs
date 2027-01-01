@@ -58,7 +58,11 @@ use tokio::sync::oneshot;
 
 /// The mintswarm control plane
 #[derive(Debug, Parser)]
-#[command(name = "mintswarm-server", version, arg_required_else_help = true)]
+#[command(
+    name = "mintswarm-server",
+    version = mintswarm_server::VERSION,
+    arg_required_else_help = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

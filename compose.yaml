@@ -20,6 +20,9 @@ services:
     build:
       context: .
       dockerfile: docker/server/Dockerfile
+      # The build commit, empty when the variable is unset (crates/server/README.md).
+      args:
+        MINTSWARM_BUILD_COMMIT: "${MINTSWARM_BUILD_COMMIT:-}"
     restart: unless-stopped
     depends_on: [postgres]
     # The owner of the mounted keys/, which the file key store checks.

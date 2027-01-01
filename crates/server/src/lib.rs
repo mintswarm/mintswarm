@@ -52,10 +52,12 @@
 //! close-issue` closes an issue a merged pull request delivered or another issue replaced, and
 //! `tool settle-threads` resolves a pull request's settled review threads before approval is asked.
 //! Every subcommand writes the warnings raised while it runs to stderr, through
-//! [`mintswarm_domain::process_log`].
+//! [`mintswarm_domain::process_log`]. [`build_commit`] checks the build commit the binary was
+//! built from, which [`BUILD_COMMIT`] holds and [`VERSION`], the version output, shows.
 
 pub mod assign;
 pub mod auth_edge;
+pub mod build_commit;
 pub mod check;
 pub mod check_run;
 pub mod cla;
@@ -86,3 +88,19 @@ pub mod token;
 pub mod tool;
 pub mod webhooks;
 pub mod workflow_runs;
+
+/// The build commit: the full commit id this binary was built from, given to the build in
+/// `MINTSWARM_BUILD_COMMIT` and checked by `build.rs`, or `None` for a build without one. The
+/// descent gate reads it.
+pub const BUILD_COMMIT: Option<&str> = {
+    let commit = env!("MINTSWARM_BUILD_COMMIT");
+    if commit.is_empty() {
+        None
+    } else {
+        Some(commit)
+    }
+};
+
+/// The version output: the package version, followed by the build commit in brackets when there
+/// is one, as [`build_commit::version_line`] makes it.
+pub const VERSION: &str = env!("MINTSWARM_SERVER_VERSION");

@@ -265,6 +265,14 @@ docker compose -f docker/compose.yaml up -d serve
 
 `serve` publishes `listen` on the host's `127.0.0.1:8787`; a forwarder or a reverse proxy brings GitHub's webhooks and the browsers to it. Stop it with `docker compose -f docker/compose.yaml down`.
 
+Both compose files pass `MINTSWARM_BUILD_COMMIT` to the image build, empty when it is unset. It is the build commit, a full commit id that `mintswarm-server --version` shows in brackets after the version; `.git` never enters the build context, so the commit comes only from the variable. Build from a clean checkout:
+
+```sh
+MINTSWARM_BUILD_COMMIT=$(git rev-parse HEAD) docker compose build
+```
+
+Without the variable, or with it empty, the binary has no build commit. A value that is not 40 lower-case hex digits fails the build.
+
 The rest of this section is the factory's own development compose. The root `compose.yaml` runs `serve` as the service `serve`, against the compose `postgres`, and an ngrok agent forwarding its endpoint to it as the service `ngrok`. All three, `serve`, `ngrok` and `postgres`, restart unless stopped, so they come back after a crash, a Docker restart or the machine waking, and `serve` after a lost leader lock too. Docker with Compose v2.24 or later and BuildKit is needed.
 
 - **The command.** `serve` runs with `--config /home/msw/.config/mintswarm/serve.yaml`, `--api-listen 0.0.0.0:8788`, `--api-origin http://localhost:5173` for the UI's development server, `--log /var/log/mintswarm/webhooks.jsonl`, `--secret-env MSW_KEEPER_WEBHOOK_SECRET` and the keeper's and the bee's bot logins as `--self-login`. Compose sets `listen` and the database through `MINTSWARM_LISTEN=0.0.0.0:8787` and `MINTSWARM_DATABASE_URL`, which names the compose `postgres`.
