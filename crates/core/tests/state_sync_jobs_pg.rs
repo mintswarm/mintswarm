@@ -119,8 +119,9 @@ const KEEPER_TIMINGS: Timings = Timings {
     ..TIMINGS
 };
 
-/// The lock-order tests' timings: [`TIMINGS`] with a 30 s lease renewed every 1 s, so that the
-/// executor never aborts a completion waiting on a held row.
+/// The lock-order and contention tests' timings: [`TIMINGS`] with a 30 s lease renewed every
+/// 1 s, so that the executor never aborts a completion waiting on a held or contended row, and
+/// no lost attempt's retry finds its change already written.
 const HOLD_TIMINGS: Timings = Timings {
     lease: Duration::from_secs(30),
     renew: Duration::from_secs(1),
@@ -2690,8 +2691,8 @@ async fn evaluations_recording_transitions_beside_job_log_appends_finish_without
     for number in 1..=ISSUES {
         seed(&world.p.tracker.inner, number, true, BLOCKED, &[]);
     }
-    let _first = world.executor(&[&world.p], SETTLE);
-    let _second = world.executor(&[&world.p], SETTLE);
+    let _first = world.executor_with(&[&world.p], SETTLE, Arc::new(Reconciled), HOLD_TIMINGS);
+    let _second = world.executor_with(&[&world.p], SETTLE, Arc::new(Reconciled), HOLD_TIMINGS);
     for number in 1..=ISSUES {
         plan_at(&world, number, &Entry::of(Cause::Sweep), SWEEP_PRIORITY).await;
     }
