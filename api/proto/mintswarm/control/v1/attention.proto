@@ -146,8 +146,10 @@ service AttentionService {
   // `INTERACTION_WITHDRAWN`, `INTERACTION_HELD`, `NOT_ANSWERABLE` for an
   // interaction a job still blocks, such as a human call whose `before`
   // hooks still run, `OUTCOME_NOT_OFFERED` for an outcome the entry does not
-  // offer, as at a kind `Answer` does not end, `TEXT_NOT_TAKEN`,
-  // `TEXT_REQUIRED`, `UNSENT_RESPONSES` or `OVERRULE_PENDING`;
+  // offer, or for an interaction of a kind `Answer` does not end (a question
+  // set, an assumption or a permission request) whatever the outcome,
+  // `TEXT_NOT_TAKEN`, `TEXT_REQUIRED`, `UNSENT_RESPONSES` or
+  // `OVERRULE_PENDING`;
   // `ACTION_REFUSED` (`PERMISSION_DENIED`) with an `ActionRefusal`. Each
   // planned one carries an `ErrorInfo` naming the interaction.
   rpc Answer(AnswerRequest) returns (AnswerResponse) {

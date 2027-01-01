@@ -321,7 +321,7 @@ The writes' error reasons, beside the reads' and `REQUEST_INVALID`:
 | `INTERACTION_NOT_FOUND` | `NOT_FOUND` | planned: an interaction that is not of the project, whatever its state |
 | `ALREADY_RESOLVED`, `INTERACTION_WITHDRAWN`, `INTERACTION_HELD`, `NOT_ANSWERABLE` | `FAILED_PRECONDITION` | planned: the interaction takes no answer: answered already, withdrawn, held by a `cancelled` job, or not answerable yet because a job still blocks it, such as a human call whose `before` hooks still run (design #926, section 8.2) |
 | `STALE_SUBJECT` | `ABORTED` | planned: a `subject_sha256` that is not the entry's served one |
-| `OUTCOME_NOT_OFFERED` | `FAILED_PRECONDITION` | planned: an `outcome` the entry does not offer, which every outcome is at an interaction of a kind `Answer` does not end, such as a question set or a permission request, whose entry offers none |
+| `OUTCOME_NOT_OFFERED` | `FAILED_PRECONDITION` | planned: an `outcome` the entry does not offer; or an interaction of a kind `Answer` does not end, a question set, an assumption or a permission request, whatever the outcome |
 | `TEXT_NOT_TAKEN` | `FAILED_PRECONDITION` | planned: a `text` with an outcome that takes none |
 | `TEXT_REQUIRED` | `FAILED_PRECONDITION` | planned: no `text`, or a blank one, with an outcome that needs text |
 | `UNSENT_RESPONSES` | `FAILED_PRECONDITION` | planned: at a human call with `approves`, while the caller's or the owner's draft holds unsent answers |
