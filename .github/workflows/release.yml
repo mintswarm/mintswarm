@@ -23,7 +23,9 @@
 # - custom-pack-tooling and custom-pack-plugin have contents: read and no secrets: inherit,
 #   because neither job needs a secret;
 # - host's if requires custom-pack-tooling and custom-pack-plugin to succeed, where dist also
-#   accepts them skipped, so a release never goes out without the tooling or plugin archive.
+#   accepts them skipped, so a release never goes out without the tooling or plugin archive;
+# - the dist build steps of build-local-artifacts and build-global-artifacts set
+#   MINTSWARM_BUILD_COMMIT to github.sha, the build commit mintswarm-server reports.
 # The pull_request trigger is absent because dist-workspace.toml sets pr-run-mode = "skip", as
 # `dist generate` emits for that mode.
 # With allow-dirty = ["ci"], `dist generate` skips this file rather than overwriting it, so a dist
@@ -170,6 +172,8 @@ jobs:
         run: |
           ${{ matrix.packages_install }}
       - name: Build artifacts
+        env:
+          MINTSWARM_BUILD_COMMIT: ${{ github.sha }}
         run: |
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
@@ -226,6 +230,8 @@ jobs:
           merge-multiple: true
       - id: cargo-dist
         shell: bash
+        env:
+          MINTSWARM_BUILD_COMMIT: ${{ github.sha }}
         run: |
           dist build ${{ needs.plan.outputs.tag-flag }} --output-format=json "--artifacts=global" > dist-manifest.json
           echo "dist ran successfully"
