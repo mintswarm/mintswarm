@@ -3462,9 +3462,9 @@ fn start_state_sync(
 /// `waiting_to_open` line whenever the failure's class changes. Binding does not wait for it,
 /// but every use of the database does: the App keys' read and the read of the Apps' own webhook
 /// secrets, and the opens of the watch logs and of every job queue pool, so nothing reads or
-/// writes the database before it passes. [`plane::start`] checks again under the migration lock before it applies
-/// and once more after, answering from the same floors' memo. A refusal of any of them stops
-/// `serve` with that error, as a failed start does.
+/// writes the database before it passes, [`plane::start`] included, which then checks again
+/// under the migration lock before it applies and once more after, answering from the same
+/// floors' memo. A refusal of any of them stops `serve` with that error, as a failed start does.
 ///
 /// Beside the host task it starts the trust loops with [`spawn_trust`], as the keeper App on
 /// `config.github.api` ([`GITHUB_API`](mintswarm_github::GITHUB_API) by default), with the one
@@ -4096,12 +4096,16 @@ async fn serve_plane(
         write_report,
     ));
 
-    let start = plane::start(
-        &database,
-        &config.projects,
-        &readiness_tx,
-        Intervals::default(),
-        &*floors,
+    // The leader lock's connection and the migrations wait for the gate's first check too.
+    let start = gated(
+        passed.clone(),
+        plane::start(
+            &database,
+            &config.projects,
+            &readiness_tx,
+            Intervals::default(),
+            &*floors,
+        ),
     );
     let started = tokio::select! {
         started = start => Ok(started),
