@@ -1,11 +1,13 @@
 //! Tests of stage rendering: fragments as `render-agents-selftest.py` checks them, the agent
 //! precedence, reads from the trusted store only, and the agent a settings document names, through
 //! the repository's view of the project config. The Claude Code adapter's tests are in
-//! [`claude_stream`], [`claude_launch`] and [`claude_adapter`].
+//! [`claude_stream`], [`claude_launch`] and [`claude_adapter`], and the exclude lines' in
+//! [`exclude`].
 
 mod claude_adapter;
 mod claude_launch;
 mod claude_stream;
+mod exclude;
 mod recorded;
 
 use std::ffi::OsStr;

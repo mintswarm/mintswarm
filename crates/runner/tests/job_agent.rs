@@ -2,9 +2,13 @@
 //! `JobToolsService` on a Unix socket in a temporary runner directory, with a temporary directory
 //! built inline: binding writes the per-job agent after one `BindStage`, in any directory,
 //! rebinding keeps an identical file, a refused name makes no call and writes nothing, and
-//! `--remove` ends the job and deletes only its own agents, even when `EndJob` fails.
+//! `--remove` ends the job and deletes only its own agents, even when `EndJob` fails. In a git
+//! work tree, the main checkout, a linked worktree or a subdirectory, the agent is listed once in
+//! the exclude file git reads, so `git status` and `tool commit` leave it out, and `--remove`
+//! drops the lines of the agents it deleted. Git runs with no global or system config.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -207,7 +211,7 @@ impl Fixture {
     }
 
     fn run_in(&self, worktree: &Path, args: &[&str]) -> Output {
-        Command::new(BIN)
+        hermetic(&mut Command::new(BIN))
             .arg("--work-dir")
             .arg(self.runner.path())
             .args(["tool", "job-agent", "--worktree"])
@@ -216,7 +220,69 @@ impl Fixture {
             .output()
             .expect("mintswarm-runner runs")
     }
+
+    /// Makes the main checkout a git repository on `main` whose first commit holds its files.
+    fn init_git(&self) {
+        let main = self.main.path();
+        git(main, &["init", "-q", "-b", "main"]);
+        git(main, &["add", "."]);
+        git(main, &["commit", "-q", "-m", "base"]);
+    }
 }
+
+/// The variables that name a repository, which no git command of these tests inherits.
+const GIT_LOCATION_VARIABLES: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+];
+
+/// `command` without [`GIT_LOCATION_VARIABLES`], with no global or system git config and the
+/// fixture's author and committer.
+fn hermetic(command: &mut Command) -> &mut Command {
+    for name in GIT_LOCATION_VARIABLES {
+        command.env_remove(name);
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Fixture Author")
+        .env("GIT_AUTHOR_EMAIL", "author@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture Committer")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.invalid")
+}
+
+/// `git ARGS` in `dir`, which must succeed; its stdout.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = hermetic(&mut Command::new("git"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git's stdout is UTF-8")
+}
+
+/// The exclude file git reads for the work tree `dir` is in.
+fn exclude_file(dir: &Path) -> PathBuf {
+    let path = git(dir, &["rev-parse", "--git-path", "info/exclude"]);
+    dir.join(path.trim_end_matches('\n'))
+}
+
+/// How many lines of `text` are `line`.
+fn count(text: &str, line: &str) -> usize {
+    text.lines().filter(|candidate| *candidate == line).count()
+}
+
+/// The exclude line of the plan agent of job `j` at the top of the work tree.
+const PLAN_LINE: &str = "/.claude/agents/msw-job-j--plan.md";
 
 fn write(root: &Path, path: &str, text: &str) {
     let path = root.join(path);
@@ -374,6 +440,8 @@ fn in_any_directory_it_binds_and_writes() {
                 .is_file(),
             "{name}"
         );
+        assert!(!dir.path().join("real-git/info").exists(), "{name}");
+        assert!(!dir.path().join(".git/info").exists(), "{name}");
     }
     assert_eq!(fixture.calls(), ["BindStage j plan"; 3]);
 }
@@ -421,4 +489,193 @@ fn an_absent_socket_says_the_runner_is_not_running() {
         stderr(&output)
     );
     assert!(!fixture.agent("msw-job-j--plan.md").exists());
+}
+
+#[test]
+fn in_a_git_work_tree_the_agent_is_excluded_and_git_status_is_clean() {
+    let fixture = Fixture::new();
+    let main = fixture.main.path();
+    write(main, "sub/.mintswarm/pipelines/agents/plan.md", PLAN);
+    fixture.init_git();
+    let status = |dir: &Path| git(dir, &["status", "--porcelain", "--untracked-files=all"]);
+
+    let output = fixture.run(&["--job", "j", "--stage", "plan"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        format!("pin {PIN}\nwrote .claude/agents/msw-job-j--plan.md\n")
+    );
+    assert!(fixture.agent("msw-job-j--plan.md").is_file());
+    assert_eq!(status(main), "");
+    let exclude = exclude_file(main);
+    assert_eq!(count(&fs::read_to_string(&exclude).unwrap(), PLAN_LINE), 1);
+
+    // a linked worktree: the common directory's exclude file
+    let linked_parent = TempDir::new().unwrap();
+    let linked = linked_parent.path().join("linked");
+    git(main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let output = fixture.run_in(&linked, &["--job", "k", "--stage", "plan"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(linked.join(".claude/agents/msw-job-k--plan.md").is_file());
+    assert_eq!(status(&linked), "");
+    assert_eq!(
+        exclude_file(&linked).canonicalize().unwrap(),
+        exclude.canonicalize().unwrap()
+    );
+    let text = fs::read_to_string(&exclude).unwrap();
+    assert_eq!(count(&text, PLAN_LINE), 1, "{text}");
+    assert_eq!(
+        count(&text, "/.claude/agents/msw-job-k--plan.md"),
+        1,
+        "{text}"
+    );
+
+    // a subdirectory: the line is anchored under its prefix
+    let sub = main.join("sub");
+    let output = fixture.run_in(&sub, &["--job", "j", "--stage", "plan"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(sub.join(".claude/agents/msw-job-j--plan.md").is_file());
+    assert_eq!(status(main), "");
+    let text = fs::read_to_string(&exclude).unwrap();
+    assert_eq!(
+        count(&text, "/sub/.claude/agents/msw-job-j--plan.md"),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn a_commit_by_tool_commit_after_binding_holds_no_per_job_agent() {
+    let fixture = Fixture::new();
+    let main = fixture.main.path();
+    fixture.init_git();
+    let output = fixture.run(&["--job", "j", "--stage", "plan"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    write(main, "change.txt", "change\n");
+
+    let bee = TempDir::new().unwrap();
+    fs::create_dir(bee.path().join("home")).unwrap();
+    fs::write(
+        bee.path().join("bee-app.json"),
+        r#"{"app_id": 1, "slug": "test-bee", "client_id": "Iv1test",
+            "keychain_service": "test-bee", "key_store": "file", "bot_user_id": 42}"#,
+    )
+    .unwrap();
+    let output = hermetic(
+        Command::new(BIN)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", bee.path().join("home"))
+            .env("MSW_APP_CONFIG", bee.path().join("bee-app.json")),
+    )
+    .current_dir(main)
+    .args([
+        "tool",
+        "commit",
+        "--worktree",
+        ".",
+        "-m",
+        "change",
+        "--",
+        ".",
+    ])
+    .output()
+    .expect("the tool runs");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    assert_eq!(
+        git(main, &["show", "--name-only", "--format=", "HEAD"]),
+        "change.txt\n"
+    );
+    let files = git(main, &["ls-files"]);
+    assert!(!files.contains("msw-job-"), "{files}");
+    assert!(fixture.agent("msw-job-j--plan.md").is_file());
+}
+
+#[test]
+fn binding_twice_lists_the_path_once_and_keeps_other_lines() {
+    let fixture = Fixture::new();
+    let main = fixture.main.path();
+    fixture.init_git();
+    let exclude = exclude_file(main);
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    fs::write(&exclude, "# mine\n*.log").unwrap();
+    for done in ["wrote", "kept"] {
+        let output = fixture.run(&["--job", "j", "--stage", "plan"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            format!("pin {PIN}\n{done} .claude/agents/msw-job-j--plan.md\n")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&exclude).unwrap(),
+        format!("# mine\n*.log\n{PLAN_LINE}\n")
+    );
+}
+
+#[test]
+fn remove_drops_the_lines_of_the_agents_it_deletes() {
+    for (failure, code) in [(None, 0), (Some(Status::internal("scripted")), 2)] {
+        let fixture = Fixture::with(failure);
+        let main = fixture.main.path();
+        fixture.init_git();
+        let exclude = exclude_file(main);
+        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        fs::write(&exclude, format!("# mine\n{PLAN_LINE}\n*.log\n")).unwrap();
+        fs::write(fixture.agent("msw-job-j--plan.md"), "agent\n").unwrap();
+        fs::set_permissions(&exclude, fs::Permissions::from_mode(0o640)).unwrap();
+        let output = fixture.run(&["--job", "j", "--remove"]);
+        assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            "removed .claude/agents/msw-job-j--plan.md\n"
+        );
+        assert!(!fixture.agent("msw-job-j--plan.md").exists());
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), "# mine\n*.log\n");
+        let mode = fs::metadata(&exclude).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640, "the exclude file keeps its mode");
+    }
+
+    let fixture = Fixture::new();
+    let main = fixture.main.path();
+    fixture.init_git();
+    let output = fixture.run(&["--job", "j", "--stage", "plan"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let output = fixture.run(&["--job", "j", "--remove"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = fs::read_to_string(exclude_file(main)).unwrap();
+    assert_eq!(count(&text, PLAN_LINE), 0, "{text}");
+}
+
+#[test]
+fn a_failed_deletion_still_drops_the_lines_of_the_agents_deleted_before_it() {
+    let fixture = Fixture::new();
+    let main = fixture.main.path();
+    fixture.init_git();
+    let review_line = "/.claude/agents/msw-job-j--review.md";
+    let exclude = exclude_file(main);
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    fs::write(&exclude, format!("{PLAN_LINE}\n{review_line}\n")).unwrap();
+    fs::write(fixture.agent("msw-job-j--plan.md"), "agent\n").unwrap();
+    // a non-empty directory that cannot be deleted as a file
+    write(main, ".claude/agents/msw-job-j--review.md/keep", "keep\n");
+
+    let output = fixture.run(&["--job", "j", "--remove"]);
+    assert_refused(&output);
+    assert!(
+        stderr(&output)
+            .starts_with("job-agent: cannot remove .claude/agents/msw-job-j--review.md: "),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stdout(&output),
+        "removed .claude/agents/msw-job-j--plan.md\n"
+    );
+    assert!(!fixture.agent("msw-job-j--plan.md").exists());
+    assert_eq!(
+        fs::read_to_string(&exclude).unwrap(),
+        format!("{review_line}\n")
+    );
 }

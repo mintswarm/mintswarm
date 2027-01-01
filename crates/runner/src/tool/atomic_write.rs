@@ -30,6 +30,11 @@ impl Staged {
         &self.path
     }
 
+    /// Sets the temporary file's permissions, which it keeps when it is renamed onto its target.
+    pub fn set_permissions(&self, permissions: fs::Permissions) -> io::Result<()> {
+        self.temp.as_file().set_permissions(permissions)
+    }
+
     /// Renames the temporary file onto its target, replacing what was there. On an error the
     /// temporary file is removed and the target is left as it was.
     pub fn persist(self) -> io::Result<()> {
